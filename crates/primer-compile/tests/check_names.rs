@@ -236,7 +236,7 @@ fn shipped(site: Site, kind: Kind) -> Option<(Kind, String)> {
                 Declaration::Send(declared) => (&declared.name, if declared.answer.is_some() { Kind::Answered } else { Kind::Told }),
                 Declaration::Function(declared) => (&declared.name, Kind::Function),
                 Declaration::Derive(declared) => (&declared.name, Kind::Fact),
-                Declaration::Style(_) | Declaration::Theme(_) | Declaration::Font(_) | Declaration::Keyframes(_) | Declaration::Haptic(_) | Declaration::Event(_) | Declaration::Tag(_) => return None,
+                Declaration::Operation(_) | Declaration::Style(_) | Declaration::Theme(_) | Declaration::Font(_) | Declaration::Keyframes(_) | Declaration::Haptic(_) | Declaration::Event(_) | Declaration::Tag(_) => return None,
             };
             (name.text == word && takes(site, declared)).then(|| (declared, path.to_string()))
         })

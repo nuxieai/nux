@@ -25,7 +25,7 @@ use crate::refusals::{
 };
 use crate::syntax::{
     Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element,
-    Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Node, Nodes, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
+    Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Node, Nodes, Operation, OperationCase, OperationStep, OperationSteps, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
      Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, TagEvent, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
     StepCase, ThenAt, Typed, Unit, Use, UseName, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
 };
@@ -44,6 +44,7 @@ const TOP: &[&str] = &[
     words::EVENT,
     words::GOAL,
     words::FN,
+    words::OPERATION,
     words::DERIVE,
     words::STYLE,
     words::THEME,
@@ -733,6 +734,18 @@ fn open_nodes(nodes: &mut [Node], chain: usize) -> Option<&mut Option<Nodes>> {
     for _ in 0..chain {
         let Some(Nodes { nodes, .. }) = at else { return None };
         let Some(Node::If { otherwise, .. }) = nodes.last_mut() else { return None };
+        at = otherwise;
+    }
+    Some(at)
+}
+
+/// [`open_steps`], for the lines of an `export operation`.
+fn open_operation_steps(steps: &mut [OperationStep], chain: usize) -> Option<&mut Option<OperationSteps>> {
+    let Some(OperationStep::If { otherwise, .. }) = steps.last_mut() else { return None };
+    let mut at = otherwise;
+    for _ in 0..chain {
+        let Some(OperationSteps { steps, .. }) = at else { return None };
+        let Some(OperationStep::If { otherwise, .. }) = steps.last_mut() else { return None };
         at = otherwise;
     }
     Some(at)
@@ -1526,6 +1539,18 @@ impl Beneath for StepCase {
     }
 }
 
+impl Beneath for OperationStep {
+    fn owns_beneath(&self) -> bool {
+        !matches!(self, OperationStep::If { .. } | OperationStep::Match { .. })
+    }
+}
+
+impl Beneath for OperationCase {
+    fn owns_beneath(&self) -> bool {
+        false
+    }
+}
+
 /// An element's lines beneath are its attribute lines and its children,
 /// each read as a line of its own, as an `if`'s are.
 impl Beneath for Node {
@@ -1847,6 +1872,7 @@ impl Reader<'_> {
             }
             words::ENUM => return Err(enum_declared(cursor, line)),
             words::FN => Declaration::Function(function(cursor, line)?),
+            words::OPERATION => Declaration::Operation(self.operation(cursor, line)?),
             words::DERIVE => Declaration::Derive(derive(cursor, line).map_err(|refused| persist_refused(line, refused, PERSIST_DERIVE))?),
             words::STYLE => Declaration::Style(self.style(cursor, line)?),
             words::THEME => Declaration::Theme(self.theme(cursor, line)?),
@@ -1942,6 +1968,146 @@ impl Reader<'_> {
             self.keep(last, read).map(|Answer(value)| value)
         });
         SendBody { span, steps, answer }
+    }
+
+    /// `export operation name(params...): ReturnType` and its bounded steps.
+    fn operation(&mut self, mut cursor: Cursor, line: &Line) -> Read<Operation> {
+        cursor.expect_word(words::OPERATION)?;
+        let name = cursor.name("the operation's name")?;
+        let parameters = cursor.parameters((&line.text, line.start))?;
+        cursor.expect(words::COLON)?;
+        let returns = cursor.a_type()?;
+        cursor.finish()?;
+        if line.children.is_empty() {
+            return Err(cursor.expected(SYNTAX_NOTHING_BENEATH, "the operation's steps indented beneath it"));
+        }
+        let steps = self.operation_steps(&line.children);
+        Ok(Operation { span: line.block(), name, parameters, returns, steps, comments: noted(line) })
+    }
+
+    fn operation_steps(&mut self, lines: &[Line]) -> Vec<OperationStep> {
+        let mut steps = Vec::new();
+        let mut before: Option<bool> = None;
+        let mut chain = 0usize;
+        let mut follows: &[&str] = &[];
+        for line in lines {
+            if foreign::follows_on(line, follows) {
+                continue;
+            }
+            let starts = first_word(line);
+            if starts.as_deref() == Some(words::ELSE) {
+                let read = self.otherwise(line, before, chain);
+                let (next, found) = self.keep_step(line, read);
+                follows = next;
+                let open = open_operation_steps(&mut steps, chain);
+                match (found, open) {
+                    (Some(Otherwise::Block(span)), Some(open)) => {
+                        let nested = self.beneath(chain, |reader| reader.operation_steps(&line.children));
+                        *open = Some(OperationSteps { span, steps: nested, comments: noted(line) });
+                        before = None;
+                    }
+                    (Some(Otherwise::If(span, condition)), Some(open)) => {
+                        let then = self.beneath(chain.saturating_add(1), |reader| reader.operation_steps(&line.children));
+                        let step = OperationStep::If { span: line.block(), condition, then, otherwise: None, comments: noted(line) };
+                        *open = Some(OperationSteps { span, steps: vec![step], comments: Vec::new() });
+                        before = Some(true);
+                        chain = chain.saturating_add(1);
+                    }
+                    (Some(Otherwise::If(..)), None) | (None, _) if else_if(line) => before = Some(false),
+                    _ => before = None,
+                }
+                continue;
+            }
+            let read = self.operation_step(line).map_err(|refused| foreign::step(line, refused));
+            follows = read.as_ref().err().map_or(&[], |refused| foreign::follows(refused.id));
+            let step = self.keep(line, read);
+            before = (starts.as_deref() == Some(words::IF)).then_some(step.is_some());
+            chain = 0;
+            steps.extend(step);
+        }
+        steps
+    }
+
+    fn operation_step(&mut self, line: &Line) -> Read<OperationStep> {
+        let span = line.block();
+        let mut cursor = start(line)?;
+        if cursor.is_word(words::LET) && cursor.name_follows() {
+            cursor.expect_word(words::LET)?;
+            let name = cursor.name("the value's name")?;
+            let is = if cursor.eat(words::COLON) { Some(cursor.a_type()?) } else { None };
+            cursor.expect(words::EQUALS)?;
+            let (value, beneath) = value(cursor, line)?;
+            let mut comments = noted(line);
+            comments.extend(beneath);
+            return Ok(OperationStep::Let { span, name, is, value, comments });
+        }
+        if conditional_value(line) {
+            let (value, beneath) = whole_value(line)?;
+            let mut comments = noted(line);
+            comments.extend(beneath);
+            return Ok(OperationStep::Expr { span, value, comments });
+        }
+        if cursor.eat_word(words::IF) {
+            let condition = cursor.expression()?;
+            if_then(line, &cursor)?;
+            cursor.finish()?;
+            if line.children.is_empty() {
+                return Err(cursor.expected(SYNTAX_NOTHING_BENEATH, "the steps indented beneath `if`"));
+            }
+            return Ok(OperationStep::If {
+                span,
+                condition,
+                then: self.operation_steps(&line.children),
+                otherwise: None,
+                comments: noted(line),
+            });
+        }
+        if cursor.is_word(words::MATCH) && !cursor.at_assignment() && !cursor.braced_match() {
+            return self.operation_match(line, cursor);
+        }
+        let (value, beneath) = whole_value(line)?;
+        let mut comments = noted(line);
+        comments.extend(beneath);
+        Ok(OperationStep::Expr { span, value, comments })
+    }
+
+    fn operation_match(&mut self, line: &Line, mut cursor: Cursor) -> Read<OperationStep> {
+        cursor.expect_word(words::MATCH)?;
+        let subject = cursor.expression()?;
+        cursor.finish()?;
+        if line.children.is_empty() {
+            let message = format!("expected the cases of a `{}` indented beneath it", words::MATCH);
+            return Err(Refused::new(SYNTAX_NOTHING_BENEATH, cursor.last_token(), message));
+        }
+        let option = option_cases(&line.children);
+        let mut cases = Vec::new();
+        for child in &line.children {
+            let read = self.operation_case(child, option);
+            if let Some(case) = self.keep(child, read) {
+                cases.push(case);
+            }
+        }
+        Ok(OperationStep::Match { span: line.block(), subject, cases, comments: noted(line) })
+    }
+
+    fn operation_case(&mut self, case: &Line, option: bool) -> Read<OperationCase> {
+        let CaseHead { start, one } = case_head(case, Chooses::Lines, option)?;
+        let steps = match &one {
+            Some(one) => {
+                if let Some(refused) = not_one_line(one) {
+                    return Err(refused);
+                }
+                vec![self.operation_step(one).map_err(|refused| foreign::step(one, refused))?]
+            }
+            None => self.operation_steps(&case.children),
+        };
+        Ok(OperationCase {
+            span: case.block(),
+            at: start.at,
+            pattern: start.pattern,
+            steps,
+            comments: noted(case),
+        })
     }
 
     /// `style Name`, or `style Name from Base`, and its lines: attribute
@@ -3661,6 +3827,7 @@ const NAMED: &[(&str, &[&str], bool)] = &[
     (words::STATE, &[words::COLON, words::EQUALS], false),
     (words::DERIVE, &[words::EQUALS], false),
     (words::FN, &[words::OPEN], false),
+    (words::OPERATION, &[words::OPEN], false),
     (words::STYLE, &[words::FROM], true),
     (words::HAPTIC, &[words::EQUALS], true),
     (words::SEND, &[words::OPEN], false),

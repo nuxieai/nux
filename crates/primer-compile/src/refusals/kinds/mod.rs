@@ -257,6 +257,9 @@ mod on_twice;
 mod once_inside;
 mod once_per;
 mod once_task_per;
+mod operation_body;
+mod operation_declaration;
+mod operation_host_ui;
 mod option_fallback;
 mod option_nested;
 mod option_question_dot;
@@ -796,6 +799,9 @@ pub mod public {
     pub use super::once_inside::ONCE_INSIDE;
     pub use super::once_per::ONCE_PER;
     pub use super::once_task_per::ONCE_TASK_PER;
+    pub use super::operation_body::OPERATION_BODY;
+    pub use super::operation_declaration::OPERATION_DECLARATION;
+    pub use super::operation_host_ui::OPERATION_HOST_UI;
     pub use super::option_fallback::OPTION_FALLBACK;
     pub use super::option_nested::OPTION_NESTED;
     pub use super::option_question_dot::OPTION_QUESTION_DOT;
@@ -1336,6 +1342,9 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(once_inside::ORDER), once_inside::ONCE_INSIDE),
     (Some(once_per::ORDER), once_per::ONCE_PER),
     (Some(once_task_per::ORDER), once_task_per::ONCE_TASK_PER),
+    (Some(operation_body::ORDER), operation_body::OPERATION_BODY),
+    (Some(operation_declaration::ORDER), operation_declaration::OPERATION_DECLARATION),
+    (Some(operation_host_ui::ORDER), operation_host_ui::OPERATION_HOST_UI),
     (Some(option_fallback::ORDER), option_fallback::OPTION_FALLBACK),
     (Some(option_nested::ORDER), option_nested::OPTION_NESTED),
     (Some(option_question_dot::ORDER), option_question_dot::OPTION_QUESTION_DOT),
@@ -1961,6 +1970,9 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/once_inside.rs", once_inside::ONCE_INSIDE),
     ("src/refusals/kinds/once_per.rs", once_per::ONCE_PER),
     ("src/refusals/kinds/once_task_per.rs", once_task_per::ONCE_TASK_PER),
+    ("src/refusals/kinds/operation_body.rs", operation_body::OPERATION_BODY),
+    ("src/refusals/kinds/operation_declaration.rs", operation_declaration::OPERATION_DECLARATION),
+    ("src/refusals/kinds/operation_host_ui.rs", operation_host_ui::OPERATION_HOST_UI),
     ("src/refusals/kinds/option_fallback.rs", option_fallback::OPTION_FALLBACK),
     ("src/refusals/kinds/option_nested.rs", option_nested::OPTION_NESTED),
     ("src/refusals/kinds/option_question_dot.rs", option_question_dot::OPTION_QUESTION_DOT),
@@ -2973,6 +2985,9 @@ const _: () = {
     let _: bool = once_per::READER;
     let _: u32 = once_task_per::ORDER;
     let _: bool = once_task_per::READER;
+    let _: u32 = operation_body::ORDER;
+    let _: u32 = operation_declaration::ORDER;
+    let _: u32 = operation_host_ui::ORDER;
     let _: u32 = option_fallback::ORDER;
     let _: &[&str] = option_fallback::WRITTEN;
     let _: u32 = option_nested::ORDER;

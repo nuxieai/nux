@@ -119,6 +119,12 @@ pub struct Publication {
     /// The server program, when a send has steps. A phone never reads it,
     /// so the manifest does not name it.
     pub server: Option<Stored>,
+    /// Compiled bounded operations JSON (`operations.json`, `nux.operations.v1`),
+    /// present when the program declares at least one `export operation`.
+    pub operations: Option<Stored>,
+    /// Generated Markdown discovery guide (`SKILL.md`), present when the
+    /// program declares at least one `export operation`.
+    pub generated_skill_md: Option<Stored>,
     /// Each file the views draw, once, in the order the views number them.
     /// A face the platform fills is no file of the folder, so is not here.
     pub drawn: Vec<Drawn>,
@@ -337,9 +343,31 @@ pub fn publication_for_target(
         };
         drawn.push(Drawn { path: path.clone(), kind, content_type: resolved_ct, file: Stored::of(bytes) });
     }
+    let (operations, generated_skill_md) = if built.exported_operations.is_empty() {
+        (None, None)
+    } else {
+        let ops_json = built.exported_operations.to_operations_json();
+        let mut required_caps: BTreeSet<String> = BTreeSet::new();
+        for cap in built.loaded_plan().tables().required_capabilities() {
+            required_caps.insert(cap.id().to_owned());
+        }
+        for cap in &built.required_capabilities {
+            required_caps.insert(cap.clone());
+        }
+        let caps_vec: Vec<String> = required_caps.into_iter().collect();
+        let skill_md = built
+            .exported_operations
+            .render_skill_md(Some(&built.name), &caps_vec);
+        (
+            Some(Stored::of(ops_json.into_bytes())),
+            Some(Stored::of(skill_md.into_bytes())),
+        )
+    };
     Ok(Publication {
         plan: Stored::of(built.plan.clone()),
         server: built.server.clone().map(Stored::of),
+        operations,
+        generated_skill_md,
         drawn,
         shader_target,
     })
@@ -603,18 +631,47 @@ impl Publication {
         };
         fields.push(format!("\"expiresAt\":{expires_json}"));
 
-        // 7. "host" (optional)
+        // 7. "exportedOperations" (optional)
+        if !built.exported_operations.is_empty() {
+            let ops_json: Vec<String> = built
+                .exported_operations
+                .descriptors
+                .iter()
+                .map(primer_plan::OperationDescriptor::to_json)
+                .collect();
+            fields.push(format!("\"exportedOperations\":[{}]", ops_json.join(",")));
+        }
+
+        // 8. "generatedSkillMd" (optional)
+        if let Some(skill) = &self.generated_skill_md {
+            fields.push(format!(
+                "\"generatedSkillMd\":{{\"contentType\":\"text/markdown; charset=utf-8\",\"key\":\"SKILL.md\",\"sha256\":{},\"sizeBytes\":{}}}",
+                json_string(&skill.sha256),
+                skill.bytes.len(),
+            ));
+        }
+
+        // 9. "host" (optional)
         if let Some(host) = opts.host {
             fields.push(format!("\"host\":{}", json_string(host)));
         }
 
-        // 8. "minRuntime"
+        // 10. "minRuntime"
         fields.push(format!(
             "\"minRuntime\":{{\"engineApi\":{ENGINE_API_VERSION},\"planFormat\":{PLAN_FORMAT_VERSION}}}"
         ));
 
-        // 9. "mode"
+        // 11. "mode"
         fields.push(format!("\"mode\":{}", json_string(opts.mode)));
+
+        // 12. "operations" (optional)
+        if let Some(ops) = &self.operations {
+            fields.push(format!(
+                "\"operations\":{{\"contentType\":\"application/json\",\"key\":\"operations.json\",\"sha256\":{},\"sizeBytes\":{}}}",
+                json_string(&ops.sha256),
+                ops.bytes.len(),
+            ));
+        }
 
         // 10. "packageLock" (optional; sorted by package name)
         if !opts.package_lock.is_empty() {

@@ -27,6 +27,7 @@ fn names(file: &File) -> Vec<&str> {
             Declaration::Resource(declared) => declared.name.text.as_str(),
             Declaration::Send(declared) => declared.name.text.as_str(),
             Declaration::Function(declared) => declared.name.text.as_str(),
+            Declaration::Operation(declared) => declared.name.text.as_str(),
             Declaration::Derive(declared) => declared.name.text.as_str(),
             Declaration::Style(declared) => declared.name.text.as_str(),
             Declaration::Event(declared) => declared.name.text.as_str(),

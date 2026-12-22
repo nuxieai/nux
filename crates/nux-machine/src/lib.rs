@@ -42,6 +42,7 @@ mod fault;
 mod known;
 mod made;
 mod move_version;
+pub mod operation;
 pub mod page;
 mod record;
 mod router;
@@ -74,6 +75,9 @@ pub use move_version::{
     MoveOutcome, SetAsideEntry, SetAsideKind, adapt_known_item, adapt_known_item_with, adapt_saved_slots, adapt_sent,
     adapt_start_fields, can_move, move_record, move_record_unsettled, preview_move, remap_entry,
     remap_entry_unambiguous, remap_known, remap_known_with,
+};
+pub use operation::{
+    OpValue, OperationFault, OperationHostCall, OperationMachine, OperationOutcome,
 };
 pub use record::{
     Cause, HeldExposure, OnStack, Owed, OwedEntry, Presented, Record, RecordId, Saved, Sent, Shown, Taken, WebRollbackSlot, WebSurfaceWait, admission_work, ends, load_plan,

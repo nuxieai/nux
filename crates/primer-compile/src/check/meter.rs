@@ -163,7 +163,7 @@ mod tests {
     use super::*;
 
     /// The checker's sources, each up to its tests.
-    const SOURCES: [(&str, &str); 20] = [
+    const SOURCES: [(&str, &str); 21] = [
         ("mod.rs", include_str!("mod.rs")),
         ("capabilities.rs", include_str!("capabilities.rs")),
         ("expr.rs", include_str!("expr.rs")),
@@ -184,6 +184,7 @@ mod tests {
         ("gradient.rs", include_str!("gradient.rs")),
         ("tags.rs", include_str!("tags.rs")),
         ("shadow.rs", include_str!("shadow.rs")),
+        ("operations.rs", include_str!("operations.rs")),
     ];
 
     /// What starts a loop, or walks or allocates by a count that may not be

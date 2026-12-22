@@ -47,6 +47,21 @@ pub const MAX_MANIFEST_PACKAGE_LOCK: usize = 256;
 /// Maximum number of direct dependencies accepted on one `packageLock[]` entry.
 pub const MAX_MANIFEST_PACKAGE_DEPS: usize = 128;
 
+/// Maximum number of exported operations accepted in `manifest.json`'s `exportedOperations[]`.
+pub const MAX_MANIFEST_OPERATIONS: usize = 128;
+
+/// Maximum byte length of an exported operation name in `manifest.json`.
+pub const MAX_MANIFEST_OPERATION_NAME_BYTES: usize = 64;
+
+/// Maximum byte length of an exported operation description in `manifest.json`.
+pub const MAX_MANIFEST_OPERATION_DESC_BYTES: usize = 1024;
+
+/// Maximum number of capabilities listed on a single `exportedOperations[]` entry.
+pub const MAX_MANIFEST_OPERATION_CAPABILITIES: usize = 64;
+
+/// Maximum canonical JSON byte length of an operation `inputSchema` or `outputSchema`.
+pub const MAX_MANIFEST_OPERATION_SCHEMA_BYTES: usize = 65_536;
+
 /// Maximum accepted byte length of `manifest.json` (`1 MiB`).
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
@@ -141,6 +156,19 @@ pub struct ManifestLockedPackage {
     pub dependencies: Vec<String>,
 }
 
+/// One bounded exported operation descriptor recorded in `nux.bundle.v2`'s
+/// `exportedOperations[]` array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestExportedOperation {
+    pub name: String,
+    pub description: Option<String>,
+    pub mode: String,
+    pub required_capabilities: Vec<String>,
+    pub input_schema_json: String,
+    pub output_schema_json: String,
+    pub entrypoint: String,
+}
+
 /// Parsed, strictly validated manifest (`nuxie.nux-publication.v1` or `nux.bundle.v2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedManifest {
@@ -162,6 +190,9 @@ pub struct ParsedManifest {
     pub program: ManifestFile,
     pub assets: Vec<ManifestAsset>,
     pub web_dom_files: Vec<ManifestFile>,
+    pub operations: Option<ManifestFile>,
+    pub generated_skill_md: Option<ManifestFile>,
+    pub exported_operations: Vec<ManifestExportedOperation>,
     pub required_capabilities: Vec<String>,
     pub required_widgets: Vec<String>,
     pub libraries: Vec<String>,
@@ -357,6 +388,26 @@ fn enforce_total_size_limit(
             web_file.size_bytes,
         )?;
     }
+    if let Some(ops) = &manifest.operations {
+        record_manifest_key(
+            &mut seen_keys,
+            &mut seen_meta,
+            &mut total,
+            &ops.key,
+            &ops.sha256,
+            ops.size_bytes,
+        )?;
+    }
+    if let Some(skill) = &manifest.generated_skill_md {
+        record_manifest_key(
+            &mut seen_keys,
+            &mut seen_meta,
+            &mut total,
+            &skill.key,
+            &skill.sha256,
+            skill.size_bytes,
+        )?;
+    }
 
     if let Some(max_total) = size_policy.max_total_bytes
         && total > max_total
@@ -488,6 +539,9 @@ fn parse_v1(
         program,
         assets,
         web_dom_files,
+        operations: None,
+        generated_skill_md: None,
+        exported_operations: Vec::new(),
         required_capabilities: Vec::new(),
         required_widgets: Vec::new(),
         libraries: Vec::new(),
@@ -619,8 +673,11 @@ fn parse_v2(
                 | "host"
                 | "createdAt"
                 | "expiresAt"
+                | "exportedOperations"
+                | "generatedSkillMd"
                 | "minRuntime"
                 | "compiler"
+                | "operations"
                 | "program"
                 | "assets"
                 | "webDom"
@@ -737,6 +794,25 @@ fn parse_v2(
     };
     let (required_capabilities, required_widgets, libraries) = parse_v2_capabilities(obj.get("capabilities"))?;
     let package_lock = parse_v2_package_lock(obj.get("packageLock"), host.as_deref())?;
+    let exported_operations =
+        parse_v2_exported_operations(obj.get("exportedOperations"), &required_capabilities)?;
+    let operations = match obj.get("operations") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) => Some(parse_file_entry(value, "operations", size_policy.max_file_bytes)?),
+    };
+    let generated_skill_md = match obj.get("generatedSkillMd") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) => Some(parse_file_entry(
+            value,
+            "generatedSkillMd",
+            size_policy.max_file_bytes,
+        )?),
+    };
+    if !exported_operations.is_empty() && operations.is_none() {
+        return Err(VerifyError::InvalidManifest(
+            "`exportedOperations` requires a bound `operations` file entry".to_owned(),
+        ));
+    }
     Ok(ParsedManifest {
         schema: schema.to_owned(),
         bundle_id,
@@ -756,11 +832,233 @@ fn parse_v2(
         program,
         assets,
         web_dom_files,
+        operations,
+        generated_skill_md,
+        exported_operations,
         required_capabilities,
         required_widgets,
         libraries,
         package_lock,
     })
+}
+
+fn is_valid_manifest_operation_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if bytes.len() > MAX_MANIFEST_OPERATION_NAME_BYTES || !first.is_ascii_lowercase() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn parse_v2_exported_operations(
+    value: Option<&JsonValue>,
+    manifest_required_capabilities: &[String],
+) -> Result<Vec<ManifestExportedOperation>, VerifyError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if matches!(value, JsonValue::Null) {
+        return Ok(Vec::new());
+    }
+    let arr = value.as_array().ok_or_else(|| {
+        VerifyError::InvalidManifest("`exportedOperations` must be an array".to_owned())
+    })?;
+    if arr.len() > MAX_MANIFEST_OPERATIONS {
+        return Err(VerifyError::LimitExceeded {
+            what: "exportedOperations",
+            limit: MAX_MANIFEST_OPERATIONS as u64,
+            actual: arr.len() as u64,
+        });
+    }
+    let manifest_caps: BTreeSet<&str> = manifest_required_capabilities
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object().ok_or_else(|| {
+            VerifyError::InvalidManifest("`exportedOperations[]` entries must be objects".to_owned())
+        })?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "name"
+                    | "description"
+                    | "mode"
+                    | "requiredCapabilities"
+                    | "inputSchema"
+                    | "outputSchema"
+                    | "entrypoint"
+            ) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "unexpected `exportedOperations[]` field `{key}`"
+                )));
+            }
+        }
+        let name = obj
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                VerifyError::InvalidManifest("`exportedOperations[]` missing string `name`".to_owned())
+            })?;
+        if !is_valid_manifest_operation_name(name) {
+            return Err(VerifyError::InvalidManifest(format!(
+                "invalid operation name `{name}` in `exportedOperations`"
+            )));
+        }
+        if !seen_names.insert(name.to_owned()) {
+            return Err(VerifyError::InvalidManifest(format!(
+                "duplicate operation `{name}` in `exportedOperations`"
+            )));
+        }
+        let description = match obj.get("description") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => {
+                if s.len() > MAX_MANIFEST_OPERATION_DESC_BYTES {
+                    return Err(VerifyError::LimitExceeded {
+                        what: "exportedOperations[].description",
+                        limit: MAX_MANIFEST_OPERATION_DESC_BYTES as u64,
+                        actual: s.len() as u64,
+                    });
+                }
+                Some(s.clone())
+            }
+            Some(_) => {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` `description` must be a string"
+                )));
+            }
+        };
+        let mode = obj
+            .get("mode")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` missing string `mode`"
+                ))
+            })?;
+        if !matches!(mode, "read" | "stage_draft") {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`exportedOperations` entry `{name}` has invalid `mode` `{mode}`"
+            )));
+        }
+        let expected_entrypoint = format!("ops/{name}");
+        let entrypoint = obj
+            .get("entrypoint")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` missing string `entrypoint`"
+                ))
+            })?;
+        if entrypoint != expected_entrypoint {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`exportedOperations` entry `{name}` `entrypoint` must be `{expected_entrypoint}`, found `{entrypoint}`"
+            )));
+        }
+        let caps_arr = obj
+            .get("requiredCapabilities")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| {
+                VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` missing array `requiredCapabilities`"
+                ))
+            })?;
+        if caps_arr.len() > MAX_MANIFEST_OPERATION_CAPABILITIES {
+            return Err(VerifyError::LimitExceeded {
+                what: "exportedOperations[].requiredCapabilities",
+                limit: MAX_MANIFEST_OPERATION_CAPABILITIES as u64,
+                actual: caps_arr.len() as u64,
+            });
+        }
+        let mut seen_caps: BTreeSet<String> = BTreeSet::new();
+        let mut required_capabilities = Vec::with_capacity(caps_arr.len());
+        for cap_val in caps_arr {
+            let cap = cap_val.as_str().ok_or_else(|| {
+                VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` `requiredCapabilities[]` must be strings"
+                ))
+            })?;
+            if !is_valid_manifest_capability_id(cap) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` has invalid capability `{cap}`"
+                )));
+            }
+            if !seen_caps.insert(cap.to_owned()) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` has duplicate capability `{cap}`"
+                )));
+            }
+            if !manifest_caps.contains(cap) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` requires capability `{cap}`, which is missing from manifest `capabilities.requiredCapabilities`"
+                )));
+            }
+            required_capabilities.push(cap.to_owned());
+        }
+        let input_schema_val = obj.get("inputSchema").ok_or_else(|| {
+            VerifyError::InvalidManifest(format!(
+                "`exportedOperations` entry `{name}` missing object `inputSchema`"
+            ))
+        })?;
+        let input_schema_obj = input_schema_val.as_object().ok_or_else(|| {
+            VerifyError::InvalidManifest(format!(
+                "`exportedOperations` entry `{name}` `inputSchema` must be an object"
+            ))
+        })?;
+        if input_schema_obj.get("type").and_then(JsonValue::as_str) != Some("object") {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`exportedOperations` entry `{name}` `inputSchema.type` must be `\"object\"`"
+            )));
+        }
+        let input_schema_json = input_schema_val
+            .to_canonical_json_bounded(MAX_MANIFEST_OPERATION_SCHEMA_BYTES)
+            .map_err(|msg| {
+                VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` invalid `inputSchema`: {msg}"
+                ))
+            })?;
+
+        let output_schema_val = obj.get("outputSchema").ok_or_else(|| {
+            VerifyError::InvalidManifest(format!(
+                "`exportedOperations` entry `{name}` missing object `outputSchema`"
+            ))
+        })?;
+        let output_schema_obj = output_schema_val.as_object().ok_or_else(|| {
+            VerifyError::InvalidManifest(format!(
+                "`exportedOperations` entry `{name}` `outputSchema` must be an object"
+            ))
+        })?;
+        if output_schema_obj.get("type").and_then(JsonValue::as_str) != Some("object") {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`exportedOperations` entry `{name}` `outputSchema.type` must be `\"object\"`"
+            )));
+        }
+        let output_schema_json = output_schema_val
+            .to_canonical_json_bounded(MAX_MANIFEST_OPERATION_SCHEMA_BYTES)
+            .map_err(|msg| {
+                VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` invalid `outputSchema`: {msg}"
+                ))
+            })?;
+
+        out.push(ManifestExportedOperation {
+            name: name.to_owned(),
+            description,
+            mode: mode.to_owned(),
+            required_capabilities,
+            input_schema_json,
+            output_schema_json,
+            entrypoint: entrypoint.to_owned(),
+        });
+    }
+    Ok(out)
 }
 
 fn is_valid_manifest_host_contract(host: &str) -> bool {

@@ -4551,6 +4551,7 @@ fn covered(program: &Checked) {
         targets: _,      // deployment targets used by target-compatibility warnings (`warnings::target_web_only`)
         required_capabilities: _, // statically derived capability IDs carried to `primer-folder` & bundle manifests
         used_library_widgets: _,  // statically derived external-library host widget tags carried to `primer-folder` & bundle manifests
+        compiled_operations: _,   // compiled bounded operations carried to `primer-folder` & `operations.json`
     } = program;
     for component in components { // unmetered: a check the compiler makes, never run
         let ComponentDecl {

@@ -32,6 +32,10 @@ impl JsonObject {
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.entries.iter().map(|(key, _)| key)
     }
+
+    pub fn entries(&self) -> &[(String, JsonValue)] {
+        &self.entries
+    }
 }
 
 /// Lightweight JSON value parsed by [`parse_strict_json`].
@@ -41,7 +45,7 @@ pub enum JsonValue {
     Bool(bool),
     U64(u64),
     I64(i64),
-    NumberOther,
+    NumberOther(String),
     String(String),
     Array(Vec<JsonValue>),
     Object(JsonObject),
@@ -98,6 +102,73 @@ impl JsonValue {
     pub(crate) fn is_array(&self) -> bool {
         matches!(self, Self::Array(_))
     }
+
+    /// Serializes `self` as deterministic compact JSON with sorted object keys,
+    /// failing closed if the encoded byte length exceeds `max_bytes`.
+    pub fn to_canonical_json_bounded(&self, max_bytes: usize) -> Result<String, String> {
+        let mut out = String::new();
+        write_canonical_json(self, &mut out, max_bytes, 0)?;
+        Ok(out)
+    }
+}
+
+fn write_canonical_json(
+    value: &JsonValue,
+    out: &mut String,
+    max_bytes: usize,
+    depth: usize,
+) -> Result<(), String> {
+    use std::fmt::Write as _;
+    if depth > MAX_JSON_DEPTH {
+        return Err("JSON nesting depth exceeds limit".to_owned());
+    }
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonValue::U64(n) => {
+            let _ = write!(out, "{n}");
+        }
+        JsonValue::I64(n) => {
+            let _ = write!(out, "{n}");
+        }
+        JsonValue::NumberOther(raw) => out.push_str(raw),
+        JsonValue::String(s) => out.push_str(&json_escape_string(s)),
+        JsonValue::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out, max_bytes, depth.saturating_add(1))?;
+            }
+            out.push(']');
+        }
+        JsonValue::Object(obj) => {
+            let mut sorted: Vec<(&str, &JsonValue)> = obj
+                .entries()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v))
+                .collect();
+            sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
+            out.push('{');
+            for (idx, (key, val)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_escape_string(key));
+                out.push(':');
+                if out.len() > max_bytes {
+                    return Err(format!("canonical JSON exceeds {max_bytes} bytes"));
+                }
+                write_canonical_json(val, out, max_bytes, depth.saturating_add(1))?;
+            }
+            out.push('}');
+        }
+    }
+    if out.len() > max_bytes {
+        return Err(format!("canonical JSON exceeds {max_bytes} bytes"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -614,7 +685,7 @@ fn parse_json_number(bytes: &[u8], pos: &mut usize) -> Result<JsonValue, String>
         return Ok(JsonValue::I64(n));
     }
     if text.parse::<f64>().is_ok_and(f64::is_finite) {
-        return Ok(JsonValue::NumberOther);
+        return Ok(JsonValue::NumberOther(text.to_owned()));
     }
     Err("JSON number out of range".to_owned())
 }

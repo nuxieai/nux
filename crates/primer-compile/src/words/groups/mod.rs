@@ -349,6 +349,7 @@ pub(crate) mod internal {
     pub(crate) use super::top::GOAL;
     pub(crate) use super::top::IN_SEGMENT;
     pub(crate) use super::top::LIGHT;
+    pub(crate) use super::top::OPERATION;
     pub(crate) use super::top::RESOURCE;
     pub(crate) use super::top::SEGMENT;
     pub(crate) use super::top::SEND;

@@ -500,6 +500,8 @@ pub enum Declaration {
     Resource(Resource),
     Send(Send),
     Function(Function),
+    /// `export operation name(params...): Shape` and its bounded steps.
+    Operation(Operation),
     /// A `derive` outside any component: a fact.
     Derive(Derive),
     /// A reused look, which an element takes with `class=`.
@@ -1083,6 +1085,67 @@ pub struct Function {
     pub comments: Vec<Comment>,
 }
 
+/// `export operation name(params...): Shape` and its bounded body steps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Operation {
+    pub span: Span,
+    pub name: Name,
+    pub parameters: Vec<Parameter>,
+    pub returns: Type,
+    pub steps: Vec<OperationStep>,
+    /// The comments kept with it ([`Comment`]).
+    pub comments: Vec<Comment>,
+}
+
+/// An `else` block inside an [`OperationStep::If`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationSteps {
+    pub span: Span,
+    pub steps: Vec<OperationStep>,
+    pub comments: Vec<Comment>,
+}
+
+/// One step inside an `export operation` body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OperationStep {
+    Let {
+        span: Span,
+        name: Name,
+        is: Option<Type>,
+        value: Expr,
+        comments: Vec<Comment>,
+    },
+    If {
+        span: Span,
+        condition: Expr,
+        then: Vec<OperationStep>,
+        otherwise: Option<OperationSteps>,
+        comments: Vec<Comment>,
+    },
+    Match {
+        span: Span,
+        subject: Expr,
+        cases: Vec<OperationCase>,
+        comments: Vec<Comment>,
+    },
+    /// Terminal return expression (or disallowed bare statement caught by checker).
+    Expr {
+        span: Span,
+        value: Expr,
+        comments: Vec<Comment>,
+    },
+}
+
+/// One `case` arm of an [`OperationStep::Match`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationCase {
+    pub span: Span,
+    pub at: Span,
+    pub pattern: Pattern,
+    pub steps: Vec<OperationStep>,
+    pub comments: Vec<Comment>,
+}
+
 /// One parameter of a declaration. A parameter of a `source` or `send`
 /// line the host answers may leave out its type, `props`, and the call
 /// states it by handing a value of a declared shape; written `props?`,
@@ -1227,6 +1290,7 @@ impl Declaration {
             Self::Resource(resource) => resource.span,
             Self::Send(send) => send.span,
             Self::Function(function) => function.span,
+            Self::Operation(operation) => operation.span,
             Self::Derive(derive) => derive.span,
             Self::Style(style) => style.span,
             Self::Theme(theme) => theme.span,

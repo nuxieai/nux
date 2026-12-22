@@ -159,7 +159,7 @@ main.pr:2:3 syntax.unknown_declaration
   expected a declaration inside a component: `props`, `state`, `derive`, `mutation`, `action`, `slot`, `view`, `animator`, `on` or `task`
   fix: Start the line with a declaration its place takes, or take the line out; a value worked out from others is a `derive`.
 
-syntax.unknown_declaration: A line at the top of a file starts with `use`, `component`, `shape`, `resource`, `send`, `source`, `event`, `goal`, `fn`, `derive`, `style`, `theme`, `font`, `keyframes`, `haptic`, `take`, `preview`, `person` or `routes`, and in a test file with `test`; a line in a component starts with `props`, `state`, `derive`, `mutation`, `action`, `slot`, `view`, `animator`, `on` or `task`.
+syntax.unknown_declaration: A line at the top of a file starts with `use`, `component`, `shape`, `resource`, `send`, `source`, `event`, `goal`, `fn`, `operation`, `derive`, `style`, `theme`, `font`, `keyframes`, `haptic`, `take`, `preview`, `person` or `routes`, and in a test file with `test`; a line in a component starts with `props`, `state`, `derive`, `mutation`, `action`, `slot`, `view`, `animator`, `on` or `task`.
 
 1 refusal. Read and checked; the plan is written once this is fixed.
 `nux explain syntax.unknown_declaration` shows a program refused with that id and the same program corrected.
@@ -179,7 +179,7 @@ fn lines_no_send_form_starts_or_ends() {
             "extern ping() runs client\n  outcomes ok, failed\n\ncomponent App\n",
             ("syntax.unknown_declaration", "Start the line with a declaration its place takes, or take the line out; a value worked out from others is a `derive`."),
             (1, 1, 1, 26),
-            "expected a declaration: `use`, `component`, `shape`, `resource`, `send`, `source`, `event`, `goal`, `fn`, `derive`, `style`, `theme`, `font`, `keyframes`, `haptic`, `take`, `preview`, `person` or `routes`, and in a test file `test`",
+            "expected a declaration: `use`, `component`, `shape`, `resource`, `send`, `source`, `event`, `goal`, `fn`, `operation`, `derive`, `style`, `theme`, `font`, `keyframes`, `haptic`, `take`, `preview`, `person` or `routes`, and in a test file `test`",
         ),
         ("send ping() runs client\n\ncomponent App\n", after_end, (1, 13, 1, 17), "expected the end of the line, found `runs`"),
         (

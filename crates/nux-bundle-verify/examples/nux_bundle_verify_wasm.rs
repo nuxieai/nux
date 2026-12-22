@@ -29,7 +29,8 @@ use nux_bundle_verify::__wasm_json::{
     JsonObject, JsonValue, json_escape_string, parse_strict_json,
 };
 use nux_bundle_verify::{
-    DEFAULT_CLOCK_SKEW_SECS, MAX_PINNED_KEYS, MAX_SAFE_JSON_INTEGER, ManifestAsset, ManifestFile,
+    DEFAULT_CLOCK_SKEW_SECS, MAX_PINNED_KEYS, MAX_SAFE_JSON_INTEGER, ManifestAsset,
+    ManifestExportedOperation, ManifestFile,
     ManifestLockedPackage, ManifestSizePolicy, ParsedManifest, PinnedKey, PublicKey,
     VerifiedSignature, VerifyError, VerifyPolicy, decode_signature_base64_strict, parse_manifest,
     parse_manifest_with_size_policy, parse_rfc3339_utc_secs, sha256_hex, validate_relative_path,
@@ -46,6 +47,7 @@ enum OutValue {
     U64(u64),
     I64(i64),
     String(String),
+    RawJson(String),
     Array(Vec<OutValue>),
     Object(OutMap),
 }
@@ -139,6 +141,7 @@ fn write_out_value(val: &OutValue, out: &mut String) {
             let _ = write!(out, "{n}");
         }
         OutValue::String(s) => out.push_str(&json_escape_string(s)),
+        OutValue::RawJson(raw) => out.push_str(raw),
         OutValue::Array(items) => {
             out.push('[');
             for (idx, item) in items.iter().enumerate() {
@@ -631,6 +634,31 @@ fn serialize_locked_package(pkg: &ManifestLockedPackage) -> OutValue {
     OutValue::Object(obj)
 }
 
+fn serialize_exported_operation(op: &ManifestExportedOperation) -> OutValue {
+    let mut obj = OutMap::new();
+    obj.insert("name".to_owned(), OutValue::String(op.name.clone()));
+    if let Some(desc) = &op.description {
+        obj.insert("description".to_owned(), OutValue::String(desc.clone()));
+    }
+    obj.insert("mode".to_owned(), OutValue::String(op.mode.clone()));
+    let caps: Vec<OutValue> = op
+        .required_capabilities
+        .iter()
+        .map(|c| OutValue::String(c.clone()))
+        .collect();
+    obj.insert("requiredCapabilities".to_owned(), OutValue::Array(caps));
+    obj.insert(
+        "inputSchema".to_owned(),
+        OutValue::RawJson(op.input_schema_json.clone()),
+    );
+    obj.insert(
+        "outputSchema".to_owned(),
+        OutValue::RawJson(op.output_schema_json.clone()),
+    );
+    obj.insert("entrypoint".to_owned(), OutValue::String(op.entrypoint.clone()));
+    OutValue::Object(obj)
+}
+
 fn serialize_manifest(manifest: &ParsedManifest) -> OutValue {
     let assets: Vec<OutValue> = manifest.assets.iter().map(serialize_manifest_asset).collect();
     let web_dom_files: Vec<OutValue> = manifest
@@ -706,6 +734,20 @@ fn serialize_manifest(manifest: &ParsedManifest) -> OutValue {
     obj.insert("program".to_owned(), serialize_manifest_file(&manifest.program));
     obj.insert("assets".to_owned(), OutValue::Array(assets));
     obj.insert("webDomFiles".to_owned(), OutValue::Array(web_dom_files));
+    if let Some(ops) = &manifest.operations {
+        obj.insert("operations".to_owned(), serialize_manifest_file(ops));
+    }
+    if let Some(skill) = &manifest.generated_skill_md {
+        obj.insert("generatedSkillMd".to_owned(), serialize_manifest_file(skill));
+    }
+    if !manifest.exported_operations.is_empty() {
+        let ops: Vec<OutValue> = manifest
+            .exported_operations
+            .iter()
+            .map(serialize_exported_operation)
+            .collect();
+        obj.insert("exportedOperations".to_owned(), OutValue::Array(ops));
+    }
     if !manifest.required_capabilities.is_empty() {
         let caps: Vec<OutValue> = manifest
             .required_capabilities

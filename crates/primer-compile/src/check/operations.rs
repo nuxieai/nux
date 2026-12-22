@@ -1,0 +1,2471 @@
+//! Checker and bounded-IR lowerer for `export operation` declarations (phase 6c).
+//!
+//! Responsibilities:
+//! 1. Validate declaration rules (`export` required, root file only, unique
+//!    valid identifier, JSON-serializable parameters, `shape` return type,
+//!    bounded operation count, doc comment description extraction).
+//! 2. Type-check operation steps (`let`, awaited library extern calls, `if`/
+//!    `else`, `match`/`case`, and terminal return expressions), refusing
+//!    `effect=host_ui` externs statically and deriving `OperationMode`
+//!    (`read` vs `stage_draft`).
+//! 3. Lower each checked operation into `primer_plan::OperationProgram` +
+//!    `OperationDescriptor` (with canonical JSON Schemas and static step /
+//!    host-call ceiling enforcement).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use primer_plan::operations::write_json_string;
+use primer_plan::{
+    MAX_OPERATION_DEPTH, MAX_OPERATION_DESCRIPTION_BYTES, MAX_OPERATION_HOST_CALLS,
+    MAX_OPERATION_STEPS, MAX_OPERATIONS_PER_BUNDLE, OperationBinOp, OperationCallKind,
+    OperationDescriptor, OperationExpr, OperationLogicOp, OperationMode, OperationProgram,
+    OperationSortDir, OperationStep, is_forbidden_operation_key, is_valid_operation_name,
+    is_valid_operation_path,
+};
+
+use crate::capabilities::CapabilityEffect;
+use crate::checked::{self as out, Call, Expr, ExprKind, Field, FieldDecl, Read, ShapeId, Ty};
+use crate::hashed::HashSet;
+use crate::refusals as ids;
+use crate::syntax::{self as syn, Operator, Span};
+use crate::words;
+
+use super::expr::{Callee, Found, Space};
+use super::flow::called;
+use super::names::Declares;
+use super::scope::{Cx, Site};
+use super::types::{Fit, bare, fits, is_poison, optional, poison};
+use super::{Checker, Item, Signature};
+
+/// Internal checked representation of one operation step before lowering.
+pub(super) enum CheckedOpStep {
+    Call {
+        span: Span,
+        local: usize,
+        ext: usize,
+        arguments: Vec<out::Argument>,
+    },
+    Let {
+        local: usize,
+        value: Expr,
+    },
+    If {
+        condition: Expr,
+        then: Vec<CheckedOpStep>,
+        otherwise: Option<Vec<CheckedOpStep>>,
+    },
+    MatchOption {
+        subject: Expr,
+        none_steps: Vec<CheckedOpStep>,
+        some_local: Option<usize>,
+        some_steps: Vec<CheckedOpStep>,
+    },
+    MatchEnum {
+        subject: Expr,
+        cases: Vec<(Option<String>, Vec<CheckedOpStep>)>,
+    },
+    Return {
+        value: Expr,
+    },
+}
+
+/// One `operation` declaration tracked by [`Checker`].
+pub(super) struct OperationInfo<'a> {
+    pub(super) file: usize,
+    pub(super) exported: bool,
+    pub(super) syntax: &'a syn::Operation,
+    pub(super) signature: Signature<'a>,
+    pub(super) returns: Ty,
+    pub(super) mode: OperationMode,
+    pub(super) extern_calls: Vec<(Span, usize, Vec<out::Argument>)>,
+    pub(super) descriptor: Option<OperationDescriptor>,
+    pub(super) program: Option<OperationProgram>,
+}
+
+struct OpCheckStats {
+    mode: OperationMode,
+    extern_calls: Vec<(Span, usize, Vec<out::Argument>)>,
+    local_names: Vec<String>,
+}
+
+struct LowerState<'c, 'a> {
+    checker: &'c mut Checker<'a>,
+    file: usize,
+    param_names: Vec<String>,
+    local_vars: Vec<String>,
+    reserved_vars: HashSet<String>,
+    next_synth: usize,
+    steps_emitted: usize,
+    host_calls_emitted: usize,
+    failed: bool,
+}
+
+impl<'c, 'a> LowerState<'c, 'a> {
+    fn alloc_var(&mut self, base: &str) -> String {
+        let clean = sanitize_var_base(base);
+        if self.reserved_vars.insert(clean.clone()) {
+            return clean;
+        }
+        let mut suffix = 2usize;
+        loop {
+            if !self.checker.meter.charge(1) {
+                return clean;
+            }
+            let candidate = format!("{clean}_{suffix}");
+            if self.reserved_vars.insert(candidate.clone()) {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+
+    fn alloc_synth(&mut self, prefix: &str) -> String {
+        loop {
+            if !self.checker.meter.charge(1) {
+                return format!("{prefix}_0");
+            }
+            self.next_synth = self.next_synth.saturating_add(1);
+            let candidate = format!("{prefix}_{}", self.next_synth);
+            if self.reserved_vars.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
+    fn fail(&mut self, span: Span, message: String) {
+        self.failed = true;
+        self.checker.refuse(
+            self.file,
+            span,
+            ids::OPERATION_BODY,
+            message,
+            ids::OPERATION_BODY.remedy(),
+        );
+    }
+
+    fn lower_steps(&mut self, steps: &[CheckedOpStep], out_steps: &mut Vec<OperationStep>) {
+        for step in self.checker.meter.each(steps) {
+            if self.failed {
+                return;
+            }
+            match step {
+                CheckedOpStep::Call {
+                    span,
+                    local,
+                    ext,
+                    arguments,
+                } => {
+                    self.steps_emitted = self.steps_emitted.saturating_add(1);
+                    self.host_calls_emitted = self.host_calls_emitted.saturating_add(1);
+                    if self.steps_emitted > MAX_OPERATION_STEPS {
+                        self.fail(
+                            *span,
+                            format!("operation exceeds maximum of {MAX_OPERATION_STEPS} steps"),
+                        );
+                        return;
+                    }
+                    if self.host_calls_emitted > MAX_OPERATION_HOST_CALLS {
+                        self.fail(
+                            *span,
+                            format!(
+                                "operation exceeds maximum of {MAX_OPERATION_HOST_CALLS} host extern calls"
+                            ),
+                        );
+                        return;
+                    }
+                    let Some(ext_info) = self.checker.externs.get(*ext) else {
+                        self.fail(*span, "unknown extern in operation call".to_owned());
+                        return;
+                    };
+                    let lib_path = self
+                        .checker
+                        .files
+                        .get(ext_info.file)
+                        .map(|f| f.path.to_owned())
+                        .unwrap_or_default();
+                    let ext_name = ext_info.syntax.name.text.clone();
+                    let call_kind = if ext_info.source {
+                        OperationCallKind::Read
+                    } else {
+                        OperationCallKind::Send
+                    };
+                    let param_count = ext_info.signature.parameters.len();
+                    let mut arg_exprs: Vec<OperationExpr> = Vec::new();
+                    for param_idx in self.checker.meter.each(0..param_count) {
+                        let matched_arg = self
+                            .checker
+                            .meter
+                            .each(arguments)
+                            .find(|a| a.to == out::To::Parameter(param_idx));
+                        match matched_arg {
+                            Some(arg) => {
+                                let Some(lowered) = self.lower_expr(&arg.value, &LowerCtx::root())
+                                else {
+                                    return;
+                                };
+                                arg_exprs.push(lowered);
+                            }
+                            None => arg_exprs.push(OperationExpr::Null),
+                        }
+                    }
+                    let bind = self
+                        .local_vars
+                        .get(*local)
+                        .cloned()
+                        .unwrap_or_else(|| self.alloc_synth("op_res"));
+                    out_steps.push(OperationStep::Call {
+                        bind,
+                        library: lib_path,
+                        name: ext_name,
+                        call_kind,
+                        args: arg_exprs,
+                    });
+                }
+                CheckedOpStep::Let { local, value } => {
+                    self.steps_emitted = self.steps_emitted.saturating_add(1);
+                    if self.steps_emitted > MAX_OPERATION_STEPS {
+                        self.fail(
+                            value.span,
+                            format!("operation exceeds maximum of {MAX_OPERATION_STEPS} steps"),
+                        );
+                        return;
+                    }
+                    let Some(lowered) = self.lower_expr(value, &LowerCtx::root()) else {
+                        return;
+                    };
+                    let bind = self
+                        .local_vars
+                        .get(*local)
+                        .cloned()
+                        .unwrap_or_else(|| self.alloc_synth("op_let"));
+                    out_steps.push(OperationStep::Let {
+                        bind,
+                        value: lowered,
+                    });
+                }
+                CheckedOpStep::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    self.steps_emitted = self.steps_emitted.saturating_add(1);
+                    if self.steps_emitted > MAX_OPERATION_STEPS {
+                        self.fail(
+                            condition.span,
+                            format!("operation exceeds maximum of {MAX_OPERATION_STEPS} steps"),
+                        );
+                        return;
+                    }
+                    let Some(cond) = self.lower_expr(condition, &LowerCtx::root()) else {
+                        return;
+                    };
+                    let mut then_steps = Vec::new();
+                    self.lower_steps(then, &mut then_steps);
+                    let else_steps = match otherwise {
+                        Some(other) => {
+                            let mut lowered_else = Vec::new();
+                            self.lower_steps(other, &mut lowered_else);
+                            Some(lowered_else)
+                        }
+                        None => None,
+                    };
+                    out_steps.push(OperationStep::If {
+                        cond,
+                        then_steps,
+                        else_steps,
+                    });
+                }
+                CheckedOpStep::MatchOption {
+                    subject,
+                    none_steps,
+                    some_local,
+                    some_steps,
+                } => {
+                    let Some(subj_expr) = self.lower_expr(subject, &LowerCtx::root()) else {
+                        return;
+                    };
+                    let subj_ref = if is_trivial_ref(&subj_expr) {
+                        subj_expr
+                    } else {
+                        self.steps_emitted = self.steps_emitted.saturating_add(1);
+                        if self.steps_emitted > MAX_OPERATION_STEPS {
+                            self.fail(
+                                subject.span,
+                                format!("operation exceeds maximum of {MAX_OPERATION_STEPS} steps"),
+                            );
+                            return;
+                        }
+                        let tmp = self.alloc_synth("op_match");
+                        out_steps.push(OperationStep::Let {
+                            bind: tmp.clone(),
+                            value: subj_expr,
+                        });
+                        OperationExpr::Var {
+                            name: tmp,
+                            path: None,
+                        }
+                    };
+                    self.steps_emitted = self.steps_emitted.saturating_add(1);
+                    if self.steps_emitted > MAX_OPERATION_STEPS {
+                        self.fail(
+                            subject.span,
+                            format!("operation exceeds maximum of {MAX_OPERATION_STEPS} steps"),
+                        );
+                        return;
+                    }
+                    let mut lowered_none = Vec::new();
+                    self.lower_steps(none_steps, &mut lowered_none);
+                    let mut lowered_some = Vec::new();
+                    if let Some(local_idx) = some_local {
+                        self.steps_emitted = self.steps_emitted.saturating_add(1);
+                        if self.steps_emitted > MAX_OPERATION_STEPS {
+                            self.fail(
+                                subject.span,
+                                format!("operation exceeds maximum of {MAX_OPERATION_STEPS} steps"),
+                            );
+                            return;
+                        }
+                        let bind = self
+                            .local_vars
+                            .get(*local_idx)
+                            .cloned()
+                            .unwrap_or_else(|| self.alloc_synth("op_some"));
+                        lowered_some.push(OperationStep::Let {
+                            bind,
+                            value: subj_ref.clone(),
+                        });
+                    }
+                    self.lower_steps(some_steps, &mut lowered_some);
+                    out_steps.push(OperationStep::If {
+                        cond: OperationExpr::Binary {
+                            op: OperationBinOp::Eq,
+                            left: Box::new(subj_ref),
+                            right: Box::new(OperationExpr::Null),
+                        },
+                        then_steps: lowered_none,
+                        else_steps: Some(lowered_some),
+                    });
+                }
+                CheckedOpStep::MatchEnum { subject, cases } => {
+                    let Some(subj_expr) = self.lower_expr(subject, &LowerCtx::root()) else {
+                        return;
+                    };
+                    let subj_ref = if is_trivial_ref(&subj_expr) {
+                        subj_expr
+                    } else {
+                        self.steps_emitted = self.steps_emitted.saturating_add(1);
+                        if self.steps_emitted > MAX_OPERATION_STEPS {
+                            self.fail(
+                                subject.span,
+                                format!("operation exceeds maximum of {MAX_OPERATION_STEPS} steps"),
+                            );
+                            return;
+                        }
+                        let tmp = self.alloc_synth("op_match");
+                        out_steps.push(OperationStep::Let {
+                            bind: tmp.clone(),
+                            value: subj_expr,
+                        });
+                        OperationExpr::Var {
+                            name: tmp,
+                            path: None,
+                        }
+                    };
+                    let mut lowered_cases: Vec<(Option<String>, Vec<OperationStep>)> = Vec::new();
+                    for (variant, branch_steps) in self.checker.meter.each(cases) {
+                        let mut lowered_branch = Vec::new();
+                        self.lower_steps(branch_steps, &mut lowered_branch);
+                        lowered_cases.push((variant.clone(), lowered_branch));
+                    }
+                    let mut built_else: Option<Vec<OperationStep>> = None;
+                    for (variant, branch) in self.checker.meter.each(lowered_cases.into_iter().rev()) {
+                        match variant {
+                            None => {
+                                built_else = Some(branch);
+                            }
+                            Some(val) => {
+                                if built_else.is_none() {
+                                    // Last exhaustive enum branch becomes the `else` block.
+                                    built_else = Some(branch);
+                                } else {
+                                    self.steps_emitted = self.steps_emitted.saturating_add(1);
+                                    if self.steps_emitted > MAX_OPERATION_STEPS {
+                                        self.fail(
+                                            subject.span,
+                                            format!(
+                                                "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
+                                            ),
+                                        );
+                                        return;
+                                    }
+                                    built_else = Some(vec![OperationStep::If {
+                                        cond: OperationExpr::Binary {
+                                            op: OperationBinOp::Eq,
+                                            left: Box::new(subj_ref.clone()),
+                                            right: Box::new(OperationExpr::String(val)),
+                                        },
+                                        then_steps: branch,
+                                        else_steps: built_else,
+                                    }]);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(top) = built_else {
+                        for step in self.checker.meter.each(top) {
+                            out_steps.push(step);
+                        }
+                    }
+                }
+                CheckedOpStep::Return { value } => {
+                    self.steps_emitted = self.steps_emitted.saturating_add(1);
+                    if self.steps_emitted > MAX_OPERATION_STEPS {
+                        self.fail(
+                            value.span,
+                            format!("operation exceeds maximum of {MAX_OPERATION_STEPS} steps"),
+                        );
+                        return;
+                    }
+                    let Some(lowered) = self.lower_expr(value, &LowerCtx::root()) else {
+                        return;
+                    };
+                    out_steps.push(OperationStep::Return { value: lowered });
+                }
+            }
+        }
+    }
+
+    fn lower_expr(&mut self, expr: &Expr, ctx: &LowerCtx<'_>) -> Option<OperationExpr> {
+        if self.failed || !self.checker.meter.charge(1) {
+            return None;
+        }
+        if ctx.depth > MAX_OPERATION_DEPTH {
+            self.fail(
+                expr.span,
+                format!("operation expression exceeds maximum nesting depth of {MAX_OPERATION_DEPTH}"),
+            );
+            return None;
+        }
+        let next_ctx = ctx.deeper();
+        match &expr.kind {
+            ExprKind::Number(n) => Some(OperationExpr::Number(*n)),
+            ExprKind::Boolean(b) => Some(OperationExpr::Bool(*b)),
+            ExprKind::Text(s) => Some(OperationExpr::String(s.clone())),
+            ExprKind::None => Some(OperationExpr::Null),
+            ExprKind::List(items) => {
+                let mut lowered = Vec::new();
+                for item in self.checker.meter.each(items) {
+                    lowered.push(self.lower_expr(item, &next_ctx)?);
+                }
+                Some(OperationExpr::Array(lowered))
+            }
+            ExprKind::Read(read) => match read {
+                Read::Parameter(idx) => {
+                    if let Some(subst) = ctx.fn_subst {
+                        return subst.get(*idx).cloned();
+                    }
+                    if let Some(name) = self.param_names.get(*idx) {
+                        Some(OperationExpr::Input {
+                            path: Some(name.clone()),
+                        })
+                    } else {
+                        let var = self.local_vars.get(*idx)?;
+                        Some(OperationExpr::Var {
+                            name: var.clone(),
+                            path: None,
+                        })
+                    }
+                }
+                Read::Let(idx) => {
+                    let var = self.local_vars.get(*idx)?;
+                    Some(OperationExpr::Var {
+                        name: var.clone(),
+                        path: None,
+                    })
+                }
+                Read::Resource(res_id) => {
+                    let res = self.checker.resources.get(res_id.0)?;
+                    let name = res.syntax.name.text.clone();
+                    if is_forbidden_operation_key(&name) {
+                        self.fail(
+                            expr.span,
+                            format!("resource `{name}` uses a forbidden key name"),
+                        );
+                        return None;
+                    }
+                    Some(OperationExpr::Var { name, path: None })
+                }
+                Read::Value { of, value } => {
+                    let member = self
+                        .checker
+                        .sets
+                        .get(of.set)
+                        .and_then(|s| s.members.get(*value))?;
+                    Some(OperationExpr::String(member.clone()))
+                }
+                Read::Matched(id) => {
+                    if ctx.item_id == Some(*id) {
+                        return Some(OperationExpr::Item { path: None });
+                    }
+                    if let Some((_, bound)) = self
+                        .checker
+                        .meter
+                        .each(ctx.matched_exprs)
+                        .find(|(mid, _)| *mid == *id)
+                    {
+                        return Some(bound.clone());
+                    }
+                    self.fail(
+                        expr.span,
+                        "unbound pattern variable inside operation expression".to_owned(),
+                    );
+                    None
+                }
+                _ => {
+                    self.fail(
+                        expr.span,
+                        "this read is not supported inside an `export operation`".to_owned(),
+                    );
+                    None
+                }
+            },
+            ExprKind::Field { of, field } => {
+                let Field::Shape { shape, index } = field else {
+                    self.fail(
+                        expr.span,
+                        "only `shape` field reads are supported inside an `export operation`"
+                            .to_owned(),
+                    );
+                    return None;
+                };
+                let field_name = self
+                    .checker
+                    .shapes
+                    .get(shape.0)
+                    .and_then(|s| s.fields.get(*index))
+                    .map(|f| f.name.text.clone())?;
+                if is_forbidden_operation_key(&field_name) {
+                    self.fail(
+                        expr.span,
+                        format!("field `{field_name}` uses a forbidden key name"),
+                    );
+                    return None;
+                }
+                let base = self.lower_expr(of, &next_ctx)?;
+                match append_path(base, &field_name) {
+                    Some(expr_with_path) => Some(expr_with_path),
+                    None => {
+                        self.fail(
+                            expr.span,
+                            format!(
+                                "cannot read `.{field_name}` directly from a computed expression in an `export operation`; bind the expression to a `let` first"
+                            ),
+                        );
+                        None
+                    }
+                }
+            }
+            ExprKind::Unwrap(inner) | ExprKind::As(inner) => self.lower_expr(inner, &next_ctx),
+            ExprKind::Not(inner) => {
+                let arg = self.lower_expr(inner, &next_ctx)?;
+                Some(OperationExpr::Not(Box::new(arg)))
+            }
+            ExprKind::Negative(inner) => {
+                let right = self.lower_expr(inner, &next_ctx)?;
+                Some(OperationExpr::Binary {
+                    op: OperationBinOp::Sub,
+                    left: Box::new(OperationExpr::Number(0.0)),
+                    right: Box::new(right),
+                })
+            }
+            ExprKind::Given { value, equal } => {
+                let left = self.lower_expr(value, &next_ctx)?;
+                Some(OperationExpr::Binary {
+                    op: if *equal {
+                        OperationBinOp::Eq
+                    } else {
+                        OperationBinOp::Neq
+                    },
+                    left: Box::new(left),
+                    right: Box::new(OperationExpr::Null),
+                })
+            }
+            ExprKind::Binary {
+                operator,
+                left,
+                right,
+            } => {
+                let l = self.lower_expr(left, &next_ctx)?;
+                let r = self.lower_expr(right, &next_ctx)?;
+                match operator {
+                    Operator::Otherwise => Some(OperationExpr::Coalesce(vec![l, r])),
+                    Operator::And => Some(OperationExpr::Logic {
+                        op: OperationLogicOp::And,
+                        args: vec![l, r],
+                    }),
+                    Operator::Or => Some(OperationExpr::Logic {
+                        op: OperationLogicOp::Or,
+                        args: vec![l, r],
+                    }),
+                    Operator::Equal => Some(OperationExpr::Binary {
+                        op: OperationBinOp::Eq,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    }),
+                    Operator::NotEqual => Some(OperationExpr::Binary {
+                        op: OperationBinOp::Neq,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    }),
+                    Operator::Less => Some(OperationExpr::Binary {
+                        op: OperationBinOp::Lt,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    }),
+                    Operator::AtMost => Some(OperationExpr::Binary {
+                        op: OperationBinOp::Lte,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    }),
+                    Operator::Greater => Some(OperationExpr::Binary {
+                        op: OperationBinOp::Gt,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    }),
+                    Operator::AtLeast => Some(OperationExpr::Binary {
+                        op: OperationBinOp::Gte,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    }),
+                    Operator::Add => Some(OperationExpr::Binary {
+                        op: OperationBinOp::Add,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    }),
+                    Operator::Subtract => Some(OperationExpr::Binary {
+                        op: OperationBinOp::Sub,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    }),
+                    Operator::Multiply => Some(OperationExpr::Binary {
+                        op: OperationBinOp::Mul,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    }),
+                    Operator::Divide => Some(OperationExpr::Binary {
+                        op: OperationBinOp::Div,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    }),
+                    Operator::Remainder => {
+                        self.fail(
+                            expr.span,
+                            "`%` remainder is not supported inside an `export operation`"
+                                .to_owned(),
+                        );
+                        None
+                    }
+                }
+            }
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let cond = self.lower_expr(condition, &next_ctx)?;
+                let then_expr = self.lower_expr(then, &next_ctx)?;
+                let else_expr = self.lower_expr(otherwise, &next_ctx)?;
+                Some(OperationExpr::If {
+                    cond: Box::new(cond),
+                    then_expr: Box::new(then_expr),
+                    else_expr: Box::new(else_expr),
+                })
+            }
+            ExprKind::Match { value, cases } => {
+                let subj = self.lower_expr(value, &next_ctx)?;
+                let mut acc: Option<OperationExpr> = None;
+                for case in self.checker.meter.each(cases.iter().rev()) {
+                    let mut extended: Vec<(usize, OperationExpr)> = Vec::new();
+                    for item in self.checker.meter.each(ctx.matched_exprs) {
+                        extended.push(item.clone());
+                    }
+                    if let Some(id) = case.declares {
+                        extended.push((id, subj.clone()));
+                    }
+                    let case_ctx = LowerCtx {
+                        depth: next_ctx.depth,
+                        item_id: ctx.item_id,
+                        fn_subst: ctx.fn_subst,
+                        matched_exprs: &extended,
+                    };
+                    let val_expr = self.lower_expr(&case.value, &case_ctx)?;
+                    acc = match (&case.pattern, acc) {
+                        (out::Pattern::Else, _) => Some(val_expr),
+                        (out::Pattern::None | out::Pattern::NotGiven, Some(other)) => {
+                            Some(OperationExpr::If {
+                                cond: Box::new(OperationExpr::Binary {
+                                    op: OperationBinOp::Eq,
+                                    left: Box::new(subj.clone()),
+                                    right: Box::new(OperationExpr::Null),
+                                }),
+                                then_expr: Box::new(val_expr),
+                                else_expr: Box::new(other),
+                            })
+                        }
+                        (out::Pattern::None | out::Pattern::NotGiven, None) => Some(val_expr),
+                    };
+                }
+                acc
+            }
+            ExprKind::Call(call) => match call {
+                Call::Shape { shape, fields } => {
+                    let field_names: Vec<String> = self
+                        .checker
+                        .shapes
+                        .get(shape.0)
+                        .map(|s| {
+                            self.checker
+                                .meter
+                                .each(&s.fields)
+                                .map(|f| f.name.text.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut pairs = Vec::new();
+                    for (name, val) in self.checker.meter.each(field_names.into_iter().zip(fields)) {
+                        if is_forbidden_operation_key(&name) {
+                            self.fail(
+                                val.span,
+                                format!("shape field `{name}` uses a forbidden key name"),
+                            );
+                            return None;
+                        }
+                        let lowered = self.lower_expr(val, &next_ctx)?;
+                        pairs.push((name, lowered));
+                    }
+                    Some(OperationExpr::Object(pairs))
+                }
+                Call::Function {
+                    function,
+                    arguments,
+                } => {
+                    let Some(fn_info) = self.checker.functions.get(function.0) else {
+                        return None;
+                    };
+                    let param_count = fn_info.signature.parameters.len();
+                    let Some(body) = fn_info.body.clone() else {
+                        return None;
+                    };
+                    let mut arg_values = Vec::new();
+                    for param_idx in self.checker.meter.each(0..param_count) {
+                        let matched_arg = self
+                            .checker
+                            .meter
+                            .each(arguments)
+                            .find(|a| a.to == out::To::Parameter(param_idx));
+                        match matched_arg {
+                            Some(arg) => {
+                                arg_values.push(self.lower_expr(&arg.value, &next_ctx)?);
+                            }
+                            None => arg_values.push(OperationExpr::Null),
+                        }
+                    }
+                    let fn_ctx = LowerCtx {
+                        depth: next_ctx.depth,
+                        item_id: None,
+                        fn_subst: Some(&arg_values),
+                        matched_exprs: &[],
+                    };
+                    self.lower_expr(&body, &fn_ctx)
+                }
+                Call::BuiltinLength(inner) => {
+                    // Lower `length(filter(xs, x => x.field == val))` or
+                    // `length(filter(xs, x => x.bool_field))` directly into `count_where`
+                    // when the predicate matches an item field comparison.
+                    if let ExprKind::Call(Call::BuiltinFilter {
+                        list,
+                        item_id,
+                        body,
+                    }) = &inner.kind
+                        && let Some((field, eq_expr)) = self.try_count_where(body, *item_id, &next_ctx)
+                    {
+                        let items = self.lower_expr(list, &next_ctx)?;
+                        return Some(OperationExpr::CountWhere {
+                            items: Box::new(items),
+                            field,
+                            equals: Box::new(eq_expr),
+                        });
+                    }
+                    let arg = self.lower_expr(inner, &next_ctx)?;
+                    Some(OperationExpr::Len(Box::new(arg)))
+                }
+                Call::BuiltinAbs(inner) => {
+                    let arg = self.lower_expr(inner, &next_ctx)?;
+                    Some(OperationExpr::If {
+                        cond: Box::new(OperationExpr::Binary {
+                            op: OperationBinOp::Lt,
+                            left: Box::new(arg.clone()),
+                            right: Box::new(OperationExpr::Number(0.0)),
+                        }),
+                        then_expr: Box::new(OperationExpr::Binary {
+                            op: OperationBinOp::Sub,
+                            left: Box::new(OperationExpr::Number(0.0)),
+                            right: Box::new(arg.clone()),
+                        }),
+                        else_expr: Box::new(arg),
+                    })
+                }
+                Call::BuiltinFilter {
+                    list,
+                    item_id,
+                    body,
+                } => {
+                    let items = self.lower_expr(list, &next_ctx)?;
+                    let body_ctx = LowerCtx {
+                        depth: next_ctx.depth,
+                        item_id: Some(*item_id),
+                        fn_subst: ctx.fn_subst,
+                        matched_exprs: ctx.matched_exprs,
+                    };
+                    let where_expr = self.lower_expr(body, &body_ctx)?;
+                    Some(OperationExpr::Filter {
+                        items: Box::new(items),
+                        where_expr: Box::new(where_expr),
+                    })
+                }
+                Call::BuiltinMap {
+                    list,
+                    item_id,
+                    body,
+                } => {
+                    let ExprKind::Call(Call::Shape { shape, fields }) = &body.kind else {
+                        self.fail(
+                            body.span,
+                            "`map` inside an `export operation` must construct a `shape` so it lowers to bounded projection"
+                                .to_owned(),
+                        );
+                        return None;
+                    };
+                    let items = self.lower_expr(list, &next_ctx)?;
+                    let field_names: Vec<String> = self
+                        .checker
+                        .shapes
+                        .get(shape.0)
+                        .map(|s| {
+                            self.checker
+                                .meter
+                                .each(&s.fields)
+                                .map(|f| f.name.text.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let body_ctx = LowerCtx {
+                        depth: next_ctx.depth,
+                        item_id: Some(*item_id),
+                        fn_subst: ctx.fn_subst,
+                        matched_exprs: ctx.matched_exprs,
+                    };
+                    let mut pairs = Vec::new();
+                    for (name, val) in self.checker.meter.each(field_names.into_iter().zip(fields)) {
+                        if is_forbidden_operation_key(&name) {
+                            self.fail(
+                                val.span,
+                                format!("shape field `{name}` uses a forbidden key name"),
+                            );
+                            return None;
+                        }
+                        let lowered = self.lower_expr(val, &body_ctx)?;
+                        pairs.push((name, lowered));
+                    }
+                    Some(OperationExpr::Project {
+                        items: Box::new(items),
+                        fields: pairs,
+                    })
+                }
+                Call::BuiltinRound { value, digits } => {
+                    let arg = self.lower_expr(value, &next_ctx)?;
+                    Some(OperationExpr::Round {
+                        arg: Box::new(arg),
+                        digits: *digits,
+                    })
+                }
+                Call::BuiltinSum { list, field } => {
+                    let items = self.lower_expr(list, &next_ctx)?;
+                    Some(OperationExpr::Sum {
+                        items: Box::new(items),
+                        field: field.clone(),
+                    })
+                }
+                Call::BuiltinSortBy { list, field, desc } => {
+                    let items = self.lower_expr(list, &next_ctx)?;
+                    Some(OperationExpr::SortBy {
+                        items: Box::new(items),
+                        field: field.clone(),
+                        dir: Some(if *desc {
+                            OperationSortDir::Desc
+                        } else {
+                            OperationSortDir::Asc
+                        }),
+                    })
+                }
+                _ => {
+                    self.fail(
+                        expr.span,
+                        "this call is not supported inside an `export operation`".to_owned(),
+                    );
+                    None
+                }
+            },
+            ExprKind::Index { .. } | ExprKind::Template(_) | ExprKind::Duration(_) => {
+                self.fail(
+                    expr.span,
+                    "this expression form is not supported inside an `export operation`".to_owned(),
+                );
+                None
+            }
+            ExprKind::Refused => None,
+        }
+    }
+
+    fn try_count_where(
+        &mut self,
+        body: &Expr,
+        item_id: usize,
+        ctx: &LowerCtx<'_>,
+    ) -> Option<(String, OperationExpr)> {
+        if let Some(path) = self.checker.extract_item_field_path(body, item_id) {
+            return Some((path, OperationExpr::Bool(true)));
+        }
+        if let ExprKind::Not(inner) = &body.kind
+            && let Some(path) = self.checker.extract_item_field_path(inner, item_id)
+        {
+            return Some((path, OperationExpr::Bool(false)));
+        }
+        if let ExprKind::Binary {
+            operator: Operator::Equal,
+            left,
+            right,
+        } = &body.kind
+        {
+            if let Some(path) = self.checker.extract_item_field_path(left, item_id)
+                && !expr_reads_matched(right, item_id)
+            {
+                let eq = self.lower_expr(right, ctx)?;
+                return Some((path, eq));
+            }
+            if let Some(path) = self.checker.extract_item_field_path(right, item_id)
+                && !expr_reads_matched(left, item_id)
+            {
+                let eq = self.lower_expr(left, ctx)?;
+                return Some((path, eq));
+            }
+        }
+        None
+    }
+}
+
+struct LowerCtx<'a> {
+    depth: usize,
+    item_id: Option<usize>,
+    fn_subst: Option<&'a [OperationExpr]>,
+    matched_exprs: &'a [(usize, OperationExpr)],
+}
+
+impl<'a> LowerCtx<'a> {
+    const fn root() -> Self {
+        Self {
+            depth: 0,
+            item_id: None,
+            fn_subst: None,
+            matched_exprs: &[],
+        }
+    }
+
+    const fn deeper(&self) -> Self {
+        Self {
+            depth: self.depth.saturating_add(1),
+            item_id: self.item_id,
+            fn_subst: self.fn_subst,
+            matched_exprs: self.matched_exprs,
+        }
+    }
+}
+
+fn is_trivial_ref(expr: &OperationExpr) -> bool {
+    matches!(
+        expr,
+        OperationExpr::Input { .. } | OperationExpr::Var { .. } | OperationExpr::Item { .. }
+    )
+}
+
+fn append_path(base: OperationExpr, field: &str) -> Option<OperationExpr> {
+    let join = |prev: Option<String>| -> Option<String> {
+        let next = match prev {
+            Some(p) => format!("{p}.{field}"),
+            None => field.to_owned(),
+        };
+        is_valid_operation_path(&next).then_some(next)
+    };
+    match base {
+        OperationExpr::Input { path } => Some(OperationExpr::Input { path: Some(join(path)?) }),
+        OperationExpr::Var { name, path } => Some(OperationExpr::Var {
+            name,
+            path: Some(join(path)?),
+        }),
+        OperationExpr::Item { path } => Some(OperationExpr::Item { path: Some(join(path)?) }),
+        _ => None,
+    }
+}
+
+fn sanitize_var_base(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() { // unmetered: one identifier <= MAX_NAME_BYTES
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' {
+            out.push(ch);
+        } else if ch.is_ascii_uppercase() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty()
+        || !out.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        || is_forbidden_operation_key(&out)
+    {
+        format!("op_{out}")
+    } else {
+        out
+    }
+}
+
+fn expr_reads_matched(expr: &Expr, item_id: usize) -> bool {
+    let mut found = false;
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() { // unmetered: bounded AST depth checked by reader
+        if let ExprKind::Read(Read::Matched(id)) = node.kind
+            && id == item_id
+        {
+            found = true;
+            break;
+        }
+        node.each_part(&mut |child| stack.push(child));
+    }
+    found
+}
+
+impl<'a> Checker<'a> {
+    /// Resolves parameter and return types for every declared `operation`
+    /// (called during phase 4 [`Checker::resolve`]).
+    pub(super) fn resolve_operations(&mut self) {
+        let count = self.operations.len();
+        for index in self.meter.each(0..count) {
+            let Some((file, syntax)) = self
+                .operations
+                .get(index)
+                .map(|info| (info.file, info.syntax))
+            else {
+                continue;
+            };
+            let signature = self.signature(
+                file,
+                &syntax.parameters,
+                super::TypeAt::Parameter,
+                super::Untyped::Refused(syntax.span.start),
+            );
+            let returns = self
+                .declared_type(Site::File(file), &syntax.returns, super::TypeAt::Parameter)
+                .unwrap_or_else(poison);
+            if let Some(info) = self.operations.get_mut(index) {
+                info.signature = signature;
+                info.returns = returns;
+            }
+        }
+    }
+
+    /// Phase 6c: validates, type-checks, and lowers every `export operation`
+    /// into [`primer_plan::OperationProgram`] + [`OperationDescriptor`].
+    pub(super) fn check_operations(&mut self) {
+        let count = self.operations.len();
+        if count == 0 {
+            return;
+        }
+        let root_file = self.components.get(self.root).map(|c| c.file).unwrap_or(0);
+        if count > MAX_OPERATIONS_PER_BUNDLE {
+            if let Some(info) = self.operations.get(MAX_OPERATIONS_PER_BUNDLE) {
+                let message = format!(
+                    "program declares {count} operations, exceeding the maximum of {MAX_OPERATIONS_PER_BUNDLE}"
+                );
+                self.refuse(
+                    info.file,
+                    info.syntax.name.span,
+                    ids::OPERATION_DECLARATION,
+                    message,
+                    ids::OPERATION_DECLARATION.remedy(),
+                );
+            }
+        }
+
+        let mut seen_names: HashSet<&'a str> = HashSet::new();
+        for index in self.meter.each(0..count) {
+            let Some((file, exported, syntax)) = self
+                .operations
+                .get(index)
+                .map(|info| (info.file, info.exported, info.syntax))
+            else {
+                continue;
+            };
+            let name = syntax.name.text.as_str();
+            let before = self.refusals.len();
+
+            if !exported {
+                let message = format!(
+                    "operation `{name}` must be exported: write `export operation {name}(…): …` (or use `fn` for an internal pure helper)"
+                );
+                self.refuse(
+                    file,
+                    syntax.name.span,
+                    ids::OPERATION_DECLARATION,
+                    message,
+                    ids::OPERATION_DECLARATION.remedy(),
+                );
+            }
+            if file != root_file {
+                let message = format!(
+                    "`export operation {name}` must be declared in the root file"
+                );
+                self.refuse(
+                    file,
+                    syntax.name.span,
+                    ids::OPERATION_DECLARATION,
+                    message,
+                    ids::OPERATION_DECLARATION.remedy(),
+                );
+            }
+            if !is_valid_operation_name(name) {
+                let message = format!(
+                    "operation name `{name}` must be lowercase snake_case (`^[a-z][a-z0-9_]{{0,63}}$`)"
+                );
+                self.refuse(
+                    file,
+                    syntax.name.span,
+                    ids::OPERATION_DECLARATION,
+                    message,
+                    ids::OPERATION_DECLARATION.remedy(),
+                );
+            }
+            if !seen_names.insert(name) {
+                let message = format!("duplicate exported operation `{name}`");
+                self.refuse(
+                    file,
+                    syntax.name.span,
+                    ids::OPERATION_DECLARATION,
+                    message,
+                    ids::OPERATION_DECLARATION.remedy(),
+                );
+            }
+
+            let (params, returns) = match self.operations.get(index) {
+                Some(info) => (info.signature.parameters.clone(), info.returns.clone()),
+                None => continue,
+            };
+
+            // Validate parameter names and JSON-serializable types.
+            for param in self.meter.each(&params) {
+                if is_forbidden_operation_key(&param.name.text) {
+                    let message = format!(
+                        "operation `{name}` parameter `{}` uses a forbidden property name",
+                        param.name.text
+                    );
+                    self.refuse(
+                        file,
+                        param.name.span,
+                        ids::OPERATION_DECLARATION,
+                        message,
+                        ids::OPERATION_DECLARATION.remedy(),
+                    );
+                }
+                if !is_poison(&param.ty)
+                    && let Some(reason) = self.validate_operation_json_type(&param.ty, 0)
+                {
+                    let message = format!(
+                        "operation `{name}` parameter `{}` is not JSON-serializable: {reason}",
+                        param.name.text
+                    );
+                    self.refuse(
+                        file,
+                        param.span,
+                        ids::OPERATION_DECLARATION,
+                        message,
+                        ids::OPERATION_DECLARATION.remedy(),
+                    );
+                }
+            }
+
+            // Return type must be a JSON-serializable `shape`.
+            if !is_poison(&returns) {
+                match &returns {
+                    Ty::Shape(_) => {
+                        if let Some(reason) = self.validate_operation_json_type(&returns, 0) {
+                            let message = format!(
+                                "operation `{name}` output shape is not JSON-serializable: {reason}"
+                            );
+                            self.refuse(
+                                file,
+                                syntax.returns.span,
+                                ids::OPERATION_DECLARATION,
+                                message,
+                                ids::OPERATION_DECLARATION.remedy(),
+                            );
+                        }
+                    }
+                    other => {
+                        let shown = self.show(other);
+                        let message = format!(
+                            "`export operation {name}` must return a `shape`, not `{shown}`"
+                        );
+                        self.refuse(
+                            file,
+                            syntax.returns.span,
+                            ids::OPERATION_DECLARATION,
+                            message,
+                            ids::OPERATION_DECLARATION.remedy(),
+                        );
+                    }
+                }
+            }
+
+            let description = self.extract_operation_description(syntax);
+            if description.len() > MAX_OPERATION_DESCRIPTION_BYTES {
+                let message = format!(
+                    "operation `{name}` doc description is {} bytes, exceeding the maximum of {MAX_OPERATION_DESCRIPTION_BYTES} bytes",
+                    description.len()
+                );
+                self.refuse(
+                    file,
+                    syntax.name.span,
+                    ids::OPERATION_DECLARATION,
+                    message,
+                    ids::OPERATION_DECLARATION.remedy(),
+                );
+            }
+
+            if self.refusals.len() > before {
+                continue;
+            }
+
+            // Type-check operation body.
+            let mut cx = self.cx(Site::Operation(index));
+            let mut local_names: Vec<String> = Vec::new();
+            for (param_idx, param) in self.meter.each(params.iter().enumerate()) {
+                cx.local_types.push(param.ty.clone());
+                cx.locals.insert(syntax.parameters.get(param_idx).map_or("", |p| p.name.text.as_str()), param_idx);
+                local_names.push(param.name.text.clone());
+            }
+
+            let mut stats = OpCheckStats {
+                mode: OperationMode::Read,
+                extern_calls: Vec::new(),
+                local_names,
+            };
+            let (checked_steps, definitely_returns) =
+                self.check_operation_block(&mut cx, &syntax.steps, &returns, &mut stats);
+
+            if !definitely_returns && self.refusals.len() == before {
+                let shown = self.show(&returns);
+                let message = format!(
+                    "operation `{name}` has a path that does not return `{shown}`"
+                );
+                self.refuse(
+                    file,
+                    syntax.name.span,
+                    ids::OPERATION_BODY,
+                    message,
+                    ids::OPERATION_BODY.remedy(),
+                );
+            }
+
+            if self.refusals.len() > before {
+                continue;
+            }
+
+            // Build input and output JSON Schemas.
+            let input_schema_json = self.params_to_json_schema(&params);
+            let output_schema_json = self.ty_to_json_schema(&returns);
+
+            // Lower checked steps into bounded `OperationProgram`.
+            let mut reserved_vars: HashSet<String> = HashSet::new();
+            for res in self.meter.each(&self.resources) {
+                reserved_vars.insert(res.syntax.name.text.clone());
+            }
+            let param_names: Vec<String> = self
+                .meter
+                .each(&params)
+                .map(|p| p.name.text.clone())
+                .collect();
+            let mut lower = LowerState {
+                checker: self,
+                file,
+                param_names,
+                local_vars: Vec::new(),
+                reserved_vars,
+                next_synth: 0,
+                steps_emitted: 0,
+                host_calls_emitted: 0,
+                failed: false,
+            };
+            let mut local_vars = Vec::new();
+            for raw_name in lower.checker.meter.each(&stats.local_names) {
+                local_vars.push(lower.alloc_var(raw_name));
+            }
+            lower.local_vars = local_vars;
+            let mut lowered_steps = Vec::new();
+            lower.lower_steps(&checked_steps, &mut lowered_steps);
+            let failed = lower.failed;
+            if failed {
+                continue;
+            }
+
+            let entrypoint = format!("ops/{name}");
+            let descriptor = OperationDescriptor {
+                name: name.to_owned(),
+                description,
+                mode: stats.mode,
+                required_capabilities: Vec::new(),
+                input_schema_json,
+                output_schema_json,
+                entrypoint: entrypoint.clone(),
+            };
+            let program = OperationProgram {
+                version: 1,
+                entrypoint,
+                steps: lowered_steps,
+            };
+            if let Some(info) = self.operations.get_mut(index) {
+                info.mode = stats.mode;
+                info.extern_calls = stats.extern_calls;
+                info.descriptor = Some(descriptor);
+                info.program = Some(program);
+            }
+        }
+    }
+
+    /// Operation-only pure built-ins (`round`, `sum`, `sort_by`) admitted inside
+    /// `Site::Operation(_)`.
+    pub(super) fn operation_builtin_call(
+        &mut self,
+        cx: &mut Cx<'a>,
+        span: Span,
+        name: &str,
+        arguments: &'a [syn::Argument],
+    ) -> Expr {
+        match name {
+            words::app::BUILTIN_ROUND => {
+                let (val_arg, digits_arg) = match arguments {
+                    [a] if a.name.is_none() => (&a.value, None),
+                    [a, b]
+                        if a.name.is_none()
+                            && b.name.as_ref().is_none_or(|n| n.text == "digits") =>
+                    {
+                        (&a.value, Some(&b.value))
+                    }
+                    _ => {
+                        let message =
+                            "`round` takes a number and optional `digits` (0..=8): `round(x, 2)` or `round(x, digits=2)`"
+                                .to_owned();
+                        return self.refused_with(
+                            cx,
+                            span,
+                            ids::SYNTAX_EXPECTED,
+                            message,
+                            ids::SYNTAX_EXPECTED.remedy(),
+                        );
+                    }
+                };
+                let value = self.expr(cx, val_arg, Some(super::expected::Want::Hint(&Ty::Number)));
+                if is_poison(&value.ty) {
+                    return super::poisoned(span);
+                }
+                if value.ty != Ty::Number {
+                    let shown = self.show(&value.ty);
+                    let message = format!("`round` takes a `number`, and this is `{shown}`");
+                    return self.refused_with(
+                        cx,
+                        val_arg.span,
+                        ids::TYPE_MISMATCH,
+                        message,
+                        ids::TYPE_MISMATCH.remedy(),
+                    );
+                }
+                let digits = match digits_arg {
+                    None => None,
+                    Some(d_expr) => match &d_expr.kind {
+                        syn::ExprKind::Number(n)
+                            if n.is_finite()
+                                && n.fract() == 0.0
+                                && *n >= 0.0
+                                && *n <= 8.0 =>
+                        {
+                            Some(*n as u8)
+                        }
+                        _ => {
+                            let message =
+                                "`round` `digits` must be a whole number literal from `0` to `8`"
+                                    .to_owned();
+                            return self.refused_with(
+                                cx,
+                                d_expr.span,
+                                ids::OPERATION_BODY,
+                                message,
+                                ids::OPERATION_BODY.remedy(),
+                            );
+                        }
+                    },
+                };
+                Expr {
+                    span,
+                    ty: Ty::Number,
+                    kind: ExprKind::Call(Call::BuiltinRound {
+                        value: Box::new(value),
+                        digits,
+                    }),
+                }
+            }
+            words::app::BUILTIN_SUM => match arguments {
+                [syn::Argument { name: None, value: list_arg, .. }] => {
+                    let list = self.part(cx, list_arg, None);
+                    if is_poison(&list.ty) {
+                        return super::poisoned(span);
+                    }
+                    if !matches!(&list.ty, Ty::List(inner) if inner.as_ref() == &Ty::Number) {
+                        let shown = self.show(&list.ty);
+                        let message = format!(
+                            "`sum(xs)` takes a `number[]` (or pass a field selector `sum(xs, x => x.amount)`), and this is `{shown}`"
+                        );
+                        return self.refused_with(
+                            cx,
+                            list_arg.span,
+                            ids::TYPE_MISMATCH,
+                            message,
+                            ids::TYPE_MISMATCH.remedy(),
+                        );
+                    }
+                    Expr {
+                        span,
+                        ty: Ty::Number,
+                        kind: ExprKind::Call(Call::BuiltinSum {
+                            list: Box::new(list),
+                            field: None,
+                        }),
+                    }
+                }
+                [
+                    syn::Argument { name: None, value: list_arg, .. },
+                    syn::Argument { name: None, value: fn_arg, .. },
+                ] => {
+                    let list = self.part(cx, list_arg, None);
+                    if is_poison(&list.ty) {
+                        return super::poisoned(span);
+                    }
+                    let Ty::List(elem_ty) = &list.ty else {
+                        let shown = self.show(&list.ty);
+                        let message =
+                            format!("`sum` takes a list first, and this is `{shown}`");
+                        return self.refused_with(
+                            cx,
+                            list_arg.span,
+                            ids::TYPE_MISMATCH,
+                            message,
+                            ids::TYPE_MISMATCH.remedy(),
+                        );
+                    };
+                    let Some((field, field_ty)) =
+                        self.check_item_field_selector(cx, list_arg, elem_ty.as_ref(), fn_arg, "sum")
+                    else {
+                        return super::poisoned(span);
+                    };
+                    if field_ty != Ty::Number {
+                        let shown = self.show(&field_ty);
+                        let message = format!(
+                            "`sum` selector field `{field}` must have type `number`, not `{shown}`"
+                        );
+                        return self.refused_with(
+                            cx,
+                            fn_arg.span,
+                            ids::TYPE_MISMATCH,
+                            message,
+                            ids::TYPE_MISMATCH.remedy(),
+                        );
+                    }
+                    Expr {
+                        span,
+                        ty: Ty::Number,
+                        kind: ExprKind::Call(Call::BuiltinSum {
+                            list: Box::new(list),
+                            field: Some(field),
+                        }),
+                    }
+                }
+                _ => {
+                    let message =
+                        "`sum` takes `sum(numbers)` or `sum(items, x => x.field)`".to_owned();
+                    self.refused_with(
+                        cx,
+                        span,
+                        ids::SYNTAX_EXPECTED,
+                        message,
+                        ids::SYNTAX_EXPECTED.remedy(),
+                    )
+                }
+            },
+            words::app::BUILTIN_SORT_BY => {
+                let (list_arg, fn_arg, dir_arg) = match arguments {
+                    [a, b] if a.name.is_none() && b.name.is_none() => (&a.value, &b.value, None),
+                    [a, b, c]
+                        if a.name.is_none()
+                            && b.name.is_none()
+                            && c.name.as_ref().is_none_or(|n| n.text == "dir") =>
+                    {
+                        (&a.value, &b.value, Some(&c.value))
+                    }
+                    _ => {
+                        let message =
+                            "`sort_by` takes a list, field selector `x => x.field`, and optional `\"asc\"` / `\"desc\"`"
+                                .to_owned();
+                        return self.refused_with(
+                            cx,
+                            span,
+                            ids::SYNTAX_EXPECTED,
+                            message,
+                            ids::SYNTAX_EXPECTED.remedy(),
+                        );
+                    }
+                };
+                let list = self.part(cx, list_arg, None);
+                if is_poison(&list.ty) {
+                    return super::poisoned(span);
+                }
+                let Ty::List(elem_ty) = &list.ty else {
+                    let shown = self.show(&list.ty);
+                    let message =
+                        format!("`sort_by` takes a list first, and this is `{shown}`");
+                    return self.refused_with(
+                        cx,
+                        list_arg.span,
+                        ids::TYPE_MISMATCH,
+                        message,
+                        ids::TYPE_MISMATCH.remedy(),
+                    );
+                };
+                let Some((field, field_ty)) =
+                    self.check_item_field_selector(cx, list_arg, elem_ty.as_ref(), fn_arg, "sort_by")
+                else {
+                    return super::poisoned(span);
+                };
+                if !matches!(
+                    bare(&field_ty),
+                    Ty::Text | Ty::Number | Ty::Boolean | Ty::Enum(_)
+                ) {
+                    let shown = self.show(&field_ty);
+                    let message = format!(
+                        "`sort_by` key `{field}` must be a string, number, boolean, or enum, not `{shown}`"
+                    );
+                    return self.refused_with(
+                        cx,
+                        fn_arg.span,
+                        ids::OPERATION_BODY,
+                        message,
+                        ids::OPERATION_BODY.remedy(),
+                    );
+                }
+                let desc = match dir_arg {
+                    None => false,
+                    Some(d_expr) => match &d_expr.kind {
+                        syn::ExprKind::Text(dir) if dir == "asc" => false,
+                        syn::ExprKind::Text(dir) if dir == "desc" => true,
+                        _ => {
+                            let message =
+                                "`sort_by` direction must be `\"asc\"` or `\"desc\"`".to_owned();
+                            return self.refused_with(
+                                cx,
+                                d_expr.span,
+                                ids::OPERATION_BODY,
+                                message,
+                                ids::OPERATION_BODY.remedy(),
+                            );
+                        }
+                    },
+                };
+                let ty = list.ty.clone();
+                Expr {
+                    span,
+                    ty,
+                    kind: ExprKind::Call(Call::BuiltinSortBy {
+                        list: Box::new(list),
+                        field,
+                        desc,
+                    }),
+                }
+            }
+            _ => super::poisoned(span),
+        }
+    }
+
+    fn check_item_field_selector(
+        &mut self,
+        cx: &mut Cx<'a>,
+        list_arg: &'a syn::Expr,
+        elem_ty: &Ty,
+        fn_arg: &'a syn::Expr,
+        builtin_name: &str,
+    ) -> Option<(String, Ty)> {
+        let syn::ExprKind::Lambda {
+            receives,
+            value: body_syn,
+        } = &fn_arg.kind
+        else {
+            let message = format!("`{builtin_name}` takes a field selector lambda `x => x.field`");
+            self.refuse(
+                cx.file(),
+                fn_arg.span,
+                ids::SYNTAX_EXPECTED,
+                message,
+                ids::SYNTAX_EXPECTED.remedy(),
+            );
+            return None;
+        };
+        let item_id = self.matched.len();
+        self.matched.push(None);
+        let matched = super::scope::Matched {
+            subject: list_arg,
+            ty: elem_ty.clone(),
+            id: item_id,
+            refused: false,
+            fact: None,
+        };
+        cx.declare_matched(receives.text.as_str(), matched);
+        let body = self.expr(cx, body_syn, None);
+        cx.leave_matched();
+        if is_poison(&body.ty) {
+            return None;
+        }
+        let Some(path) = self.extract_item_field_path(&body, item_id) else {
+            let message = format!(
+                "`{builtin_name}` selector must be a direct field path on `{}`, such as `{} => {}.id`",
+                receives.text, receives.text, receives.text
+            );
+            self.refuse(
+                cx.file(),
+                body_syn.span,
+                ids::OPERATION_BODY,
+                message,
+                ids::OPERATION_BODY.remedy(),
+            );
+            return None;
+        };
+        Some((path, body.ty))
+    }
+
+    fn extract_item_field_path(&self, expr: &Expr, item_id: usize) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut current = expr;
+        loop {
+            if !self.meter.charge(1) {
+                return None;
+            }
+            match &current.kind {
+                ExprKind::Read(Read::Matched(id)) if *id == item_id => break,
+                ExprKind::Field {
+                    of,
+                    field: Field::Shape { shape, index },
+                } => {
+                    let field_name = self
+                        .shapes
+                        .get(shape.0)
+                        .and_then(|s| s.fields.get(*index))
+                        .map(|f| f.name.text.clone())?;
+                    if is_forbidden_operation_key(&field_name) {
+                        return None;
+                    }
+                    parts.push(field_name);
+                    current = of;
+                }
+                ExprKind::Unwrap(inner) | ExprKind::As(inner) => {
+                    current = inner;
+                }
+                _ => return None,
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        parts.reverse();
+        let mut joined = String::new();
+        for (idx, part) in self.meter.each(parts.iter().enumerate()) {
+            if idx > 0 {
+                joined.push('.');
+            }
+            joined.push_str(part);
+        }
+        is_valid_operation_path(&joined).then_some(joined)
+    }
+
+    fn check_operation_block(
+        &mut self,
+        cx: &mut Cx<'a>,
+        steps: &'a [syn::OperationStep],
+        returns: &Ty,
+        stats: &mut OpCheckStats,
+    ) -> (Vec<CheckedOpStep>, bool) {
+        let mut out_steps = Vec::new();
+        let mut declared: Vec<&'a str> = Vec::new();
+        let mut returned = false;
+
+        for (step_idx, step) in self.meter.each(steps.iter().enumerate()) {
+            let is_last = step_idx.saturating_add(1) == steps.len();
+            if returned {
+                self.refuse(
+                    cx.file(),
+                    op_step_span(step),
+                    ids::OPERATION_BODY,
+                    "unreachable step after returning from operation".to_owned(),
+                    ids::OPERATION_BODY.remedy(),
+                );
+                break;
+            }
+            match step {
+                syn::OperationStep::Let {
+                    span,
+                    name,
+                    is,
+                    value,
+                    ..
+                } => {
+                    self.not_reserved(cx.file(), name, Declares::Value);
+                    if let Some((callee, arguments)) = called(value) {
+                        let found = self.find(cx, callee, Space::Value);
+                        match found {
+                            Found::Item(Item::Extern(ext_idx)) => {
+                                if self.is_count(ext_idx) || self.is_assigned(ext_idx) {
+                                    let message = format!(
+                                        "`{callee}` is not available inside an `export operation`"
+                                    );
+                                    self.refuse(
+                                        cx.file(),
+                                        value.span,
+                                        ids::OPERATION_BODY,
+                                        message,
+                                        ids::OPERATION_BODY.remedy(),
+                                    );
+                                    continue;
+                                }
+                                let is_lib = self
+                                    .externs
+                                    .get(ext_idx)
+                                    .and_then(|e| self.files.get(e.file))
+                                    .is_some_and(|f| f.is_library());
+                                if !is_lib {
+                                    let message = format!(
+                                        "`{callee}` is not an imported library extern; `export operation` calls library `source` and `send` externs"
+                                    );
+                                    self.refuse(
+                                        cx.file(),
+                                        value.span,
+                                        ids::OPERATION_BODY,
+                                        message,
+                                        ids::OPERATION_BODY.remedy(),
+                                    );
+                                    continue;
+                                }
+                                let effect = self
+                                    .externs
+                                    .get(ext_idx)
+                                    .and_then(|e| e.capability.as_ref())
+                                    .and_then(|c| c.effect);
+                                let is_source = self
+                                    .externs
+                                    .get(ext_idx)
+                                    .is_some_and(|e| e.source);
+                                if effect == Some(CapabilityEffect::HostUi) {
+                                    let message = format!(
+                                        "`{callee}` has `effect=host_ui` and cannot be invoked inside an `export operation`"
+                                    );
+                                    self.refuse(
+                                        cx.file(),
+                                        value.span,
+                                        ids::OPERATION_HOST_UI,
+                                        message,
+                                        ids::OPERATION_HOST_UI.remedy(),
+                                    );
+                                    if self.let_name_free(cx, name) {
+                                        let local = cx.local_types.len();
+                                        cx.local_types.push(Ty::Refused);
+                                        cx.locals.insert(name.text.as_str(), local);
+                                        stats.local_names.push(name.text.clone());
+                                        declared.push(name.text.as_str());
+                                    }
+                                    continue;
+                                }
+                                if effect == Some(CapabilityEffect::StageDraft)
+                                    || (!is_source && effect.is_none())
+                                {
+                                    stats.mode = OperationMode::StageDraft;
+                                }
+
+                                let given: Vec<&'a syn::Argument> =
+                                    self.meter.each(arguments.iter()).collect();
+                                let bound =
+                                    self.arguments(cx, *span, Callee::Extern(ext_idx), &given);
+                                if !self.let_name_free(cx, name) {
+                                    continue;
+                                }
+                                let ty = self.operation_extern_return_type(
+                                    cx.file(),
+                                    ext_idx,
+                                    name,
+                                    is.as_ref(),
+                                    value.span,
+                                );
+                                let local = cx.local_types.len();
+                                cx.local_types.push(ty);
+                                cx.locals.insert(name.text.as_str(), local);
+                                stats.local_names.push(name.text.clone());
+                                declared.push(name.text.as_str());
+                                stats
+                                    .extern_calls
+                                    .push((*span, ext_idx, bound.arguments.clone()));
+                                out_steps.push(CheckedOpStep::Call {
+                                    span: *span,
+                                    local,
+                                    ext: ext_idx,
+                                    arguments: bound.arguments,
+                                });
+                                continue;
+                            }
+                            Found::Item(Item::Send(_)) => {
+                                let message = format!(
+                                    "`{callee}` has no answer type and cannot be bound with `let` in an `export operation`"
+                                );
+                                self.refuse(
+                                    cx.file(),
+                                    value.span,
+                                    ids::OPERATION_BODY,
+                                    message,
+                                    ids::OPERATION_BODY.remedy(),
+                                );
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Pure `let` binding.
+                    let annotated = is.as_ref().and_then(|t| {
+                        self.declared_type(Site::File(cx.file()), t, super::TypeAt::Parameter)
+                    });
+                    let hint = annotated.as_ref().map(super::expected::Want::Hint);
+                    let checked_val = self.expr(cx, value, hint);
+                    if !self.let_name_free(cx, name) {
+                        continue;
+                    }
+                    let ty = match annotated {
+                        Some(ref ann_ty) if !is_poison(ann_ty) && !is_poison(&checked_val.ty) => {
+                            if fits(ann_ty, &checked_val.ty) != Fit::Yes {
+                                let message = format!(
+                                    "`{}` is typed as `{}`, and this value is `{}`",
+                                    name.text,
+                                    self.show(ann_ty),
+                                    self.show(&checked_val.ty)
+                                );
+                                self.refuse(
+                                    cx.file(),
+                                    value.span,
+                                    ids::TYPE_MISMATCH,
+                                    message,
+                                    ids::TYPE_MISMATCH.remedy(),
+                                );
+                            }
+                            ann_ty.clone()
+                        }
+                        _ => checked_val.ty.clone(),
+                    };
+                    let local = cx.local_types.len();
+                    cx.local_types.push(ty);
+                    cx.locals.insert(name.text.as_str(), local);
+                    stats.local_names.push(name.text.clone());
+                    declared.push(name.text.as_str());
+                    out_steps.push(CheckedOpStep::Let {
+                        local,
+                        value: checked_val,
+                    });
+                }
+                syn::OperationStep::If {
+                    condition,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    let cond = self.condition(cx, condition, super::expected::Condition::Step);
+                    let (then_steps, then_returns) =
+                        self.check_operation_block(cx, then, returns, stats);
+                    let (else_steps, else_returns) = match otherwise {
+                        Some(other) => {
+                            let (steps, ret) =
+                                self.check_operation_block(cx, &other.steps, returns, stats);
+                            (Some(steps), ret)
+                        }
+                        None => (None, false),
+                    };
+                    if then_returns && else_returns {
+                        returned = true;
+                    }
+                    out_steps.push(CheckedOpStep::If {
+                        condition: cond,
+                        then: then_steps,
+                        otherwise: else_steps,
+                    });
+                }
+                syn::OperationStep::Match {
+                    span,
+                    subject,
+                    cases,
+                    ..
+                } => {
+                    let subj = self.expr(cx, subject, None);
+                    if is_poison(&subj.ty) {
+                        continue;
+                    }
+                    match subj.ty.clone() {
+                        Ty::Optional(inner) => {
+                            let mut none_steps: Option<Vec<CheckedOpStep>> = None;
+                            let mut none_returns = false;
+                            let mut some_steps: Option<Vec<CheckedOpStep>> = None;
+                            let mut some_local: Option<usize> = None;
+                            let mut some_returns = false;
+                            for case in self.meter.each(cases) {
+                                match &case.pattern {
+                                    syn::Pattern::None => {
+                                        if none_steps.is_some() {
+                                            self.refuse(
+                                                cx.file(),
+                                                case.at,
+                                                ids::OPERATION_BODY,
+                                                "duplicate `case none` in operation `match`"
+                                                    .to_owned(),
+                                                ids::OPERATION_BODY.remedy(),
+                                            );
+                                            continue;
+                                        }
+                                        let (c_steps, c_ret) = self.check_operation_block(
+                                            cx,
+                                            &case.steps,
+                                            returns,
+                                            stats,
+                                        );
+                                        none_steps = Some(c_steps);
+                                        none_returns = c_ret;
+                                    }
+                                    syn::Pattern::Some(bind_name) => {
+                                        if some_steps.is_some() {
+                                            self.refuse(
+                                                cx.file(),
+                                                case.at,
+                                                ids::OPERATION_BODY,
+                                                "duplicate `case some(...)` in operation `match`"
+                                                    .to_owned(),
+                                                ids::OPERATION_BODY.remedy(),
+                                            );
+                                            continue;
+                                        }
+                                        self.not_reserved(cx.file(), bind_name, Declares::Value);
+                                        let local = cx.declare_case_slot(
+                                            bind_name.text.as_str(),
+                                            (*inner).clone(),
+                                        );
+                                        stats.local_names.push(bind_name.text.clone());
+                                        let (c_steps, c_ret) = self.check_operation_block(
+                                            cx,
+                                            &case.steps,
+                                            returns,
+                                            stats,
+                                        );
+                                        cx.leave_case_slot();
+                                        some_local = Some(local);
+                                        some_steps = Some(c_steps);
+                                        some_returns = c_ret;
+                                    }
+                                    syn::Pattern::Else => {
+                                        if some_steps.is_none() {
+                                            let (c_steps, c_ret) = self.check_operation_block(
+                                                cx,
+                                                &case.steps,
+                                                returns,
+                                                stats,
+                                            );
+                                            some_steps = Some(c_steps);
+                                            some_returns = c_ret;
+                                        } else if none_steps.is_none() {
+                                            let (c_steps, c_ret) = self.check_operation_block(
+                                                cx,
+                                                &case.steps,
+                                                returns,
+                                                stats,
+                                            );
+                                            none_steps = Some(c_steps);
+                                            none_returns = c_ret;
+                                        } else {
+                                            self.refuse(
+                                                cx.file(),
+                                                case.at,
+                                                ids::OPERATION_BODY,
+                                                "unreachable `case else` in operation `match`"
+                                                    .to_owned(),
+                                                ids::OPERATION_BODY.remedy(),
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        self.refuse(
+                                            cx.file(),
+                                            case.at,
+                                            ids::OPERATION_BODY,
+                                            "matching an `option` takes `case none` and `case some(v)`"
+                                                .to_owned(),
+                                            ids::OPERATION_BODY.remedy(),
+                                        );
+                                    }
+                                }
+                            }
+                            if none_steps.is_none() || some_steps.is_none() {
+                                self.refuse(
+                                    cx.file(),
+                                    *span,
+                                    ids::OPERATION_BODY,
+                                    "`match` on an `option` in an operation must handle both `case none` and `case some(v)`"
+                                        .to_owned(),
+                                    ids::OPERATION_BODY.remedy(),
+                                );
+                            } else {
+                                if none_returns && some_returns {
+                                    returned = true;
+                                }
+                                out_steps.push(CheckedOpStep::MatchOption {
+                                    subject: subj,
+                                    none_steps: none_steps.unwrap_or_default(),
+                                    some_local,
+                                    some_steps: some_steps.unwrap_or_default(),
+                                });
+                            }
+                        }
+                        Ty::Enum(enum_id) => {
+                            let members: Vec<String> = self
+                                .sets
+                                .get(enum_id.set)
+                                .map(|s| self.meter.each(&s.members).cloned().collect())
+                                .unwrap_or_default();
+                            let mut covered: HashSet<String> = HashSet::new();
+                            let mut has_else = false;
+                            let mut checked_cases = Vec::new();
+                            let mut all_return = true;
+                            for case in self.meter.each(cases) {
+                                match &case.pattern {
+                                    syn::Pattern::Text(val) => {
+                                        if !self.meter.each(&members).any(|m| m == val) {
+                                            self.refuse(
+                                                cx.file(),
+                                                case.at,
+                                                ids::OPERATION_BODY,
+                                                format!("`\"{val}\"` is not a member of this enum"),
+                                                ids::OPERATION_BODY.remedy(),
+                                            );
+                                            continue;
+                                        }
+                                        if !covered.insert(val.clone()) {
+                                            self.refuse(
+                                                cx.file(),
+                                                case.at,
+                                                ids::OPERATION_BODY,
+                                                format!("duplicate enum case `\"{val}\"`"),
+                                                ids::OPERATION_BODY.remedy(),
+                                            );
+                                            continue;
+                                        }
+                                        let (c_steps, c_ret) = self.check_operation_block(
+                                            cx,
+                                            &case.steps,
+                                            returns,
+                                            stats,
+                                        );
+                                        all_return = all_return && c_ret;
+                                        checked_cases.push((Some(val.clone()), c_steps));
+                                    }
+                                    syn::Pattern::Else => {
+                                        if has_else {
+                                            self.refuse(
+                                                cx.file(),
+                                                case.at,
+                                                ids::OPERATION_BODY,
+                                                "duplicate `case else` in operation `match`"
+                                                    .to_owned(),
+                                                ids::OPERATION_BODY.remedy(),
+                                            );
+                                            continue;
+                                        }
+                                        has_else = true;
+                                        let (c_steps, c_ret) = self.check_operation_block(
+                                            cx,
+                                            &case.steps,
+                                            returns,
+                                            stats,
+                                        );
+                                        all_return = all_return && c_ret;
+                                        checked_cases.push((None, c_steps));
+                                    }
+                                    _ => {
+                                        self.refuse(
+                                            cx.file(),
+                                            case.at,
+                                            ids::OPERATION_BODY,
+                                            "matching an `enum` takes quoted string cases or `case else`"
+                                                .to_owned(),
+                                            ids::OPERATION_BODY.remedy(),
+                                        );
+                                    }
+                                }
+                            }
+                            if !has_else && covered.len() < members.len() {
+                                self.refuse(
+                                    cx.file(),
+                                    *span,
+                                    ids::OPERATION_BODY,
+                                    "enum `match` in an operation must handle every member or end with `case else`"
+                                        .to_owned(),
+                                    ids::OPERATION_BODY.remedy(),
+                                );
+                            } else {
+                                if all_return && !checked_cases.is_empty() {
+                                    returned = true;
+                                }
+                                out_steps.push(CheckedOpStep::MatchEnum {
+                                    subject: subj,
+                                    cases: checked_cases,
+                                });
+                            }
+                        }
+                        other => {
+                            let shown = self.show(&other);
+                            self.refuse(
+                                cx.file(),
+                                subject.span,
+                                ids::OPERATION_BODY,
+                                format!(
+                                    "`match` in an `export operation` matches an `option` or `enum`, not `{shown}`"
+                                ),
+                                ids::OPERATION_BODY.remedy(),
+                            );
+                        }
+                    }
+                }
+                syn::OperationStep::Expr { span, value, .. } => {
+                    if !is_last {
+                        self.refuse(
+                            cx.file(),
+                            *span,
+                            ids::OPERATION_BODY,
+                            "a value expression in an `export operation` must be the final line of its block; bind intermediate values with `let`"
+                                .to_owned(),
+                            ids::OPERATION_BODY.remedy(),
+                        );
+                        continue;
+                    }
+                    let checked = self.expr(cx, value, Some(super::expected::Want::Hint(returns)));
+                    if !is_poison(returns)
+                        && !is_poison(&checked.ty)
+                        && fits(returns, &checked.ty) != Fit::Yes
+                    {
+                        let message = format!(
+                            "operation returns `{}`, and this expression has type `{}`",
+                            self.show(returns),
+                            self.show(&checked.ty)
+                        );
+                        self.refuse(
+                            cx.file(),
+                            value.span,
+                            ids::TYPE_MISMATCH,
+                            message,
+                            ids::TYPE_MISMATCH.remedy(),
+                        );
+                    }
+                    returned = true;
+                    out_steps.push(CheckedOpStep::Return { value: checked });
+                }
+            }
+        }
+        self.leave(cx, declared);
+        (out_steps, returned)
+    }
+
+    fn operation_extern_return_type(
+        &mut self,
+        file: usize,
+        ext_idx: usize,
+        name: &'a syn::Name,
+        is: Option<&'a syn::Type>,
+        call_span: Span,
+    ) -> Ty {
+        let declared = self.externs.get(ext_idx).and_then(|e| e.answer.clone());
+        match (declared, is) {
+            (Some(ans), None) => ans,
+            (Some(ans), Some(ann)) => {
+                let resolved = self
+                    .declared_type(Site::File(file), ann, super::TypeAt::Parameter)
+                    .unwrap_or_else(poison);
+                if !is_poison(&ans) && !is_poison(&resolved) && fits(&resolved, &ans) != Fit::Yes {
+                    let message = format!(
+                        "`{}` is typed as `{}`, and the called extern returns `{}`",
+                        name.text,
+                        self.show(&resolved),
+                        self.show(&ans)
+                    );
+                    self.refuse(
+                        file,
+                        ann.span,
+                        ids::TYPE_MISMATCH,
+                        message,
+                        ids::TYPE_MISMATCH.remedy(),
+                    );
+                }
+                ans
+            }
+            (None, Some(ann)) => self
+                .declared_type(Site::File(file), ann, super::TypeAt::Parameter)
+                .unwrap_or_else(poison),
+            (None, None) => {
+                self.refuse(
+                    file,
+                    call_span,
+                    ids::OPERATION_BODY,
+                    format!(
+                        "this source declares no answer type; annotate `let {}: <Type> = …`",
+                        name.text
+                    ),
+                    ids::OPERATION_BODY.remedy(),
+                );
+                poison()
+            }
+        }
+    }
+
+    fn extract_operation_description(&self, syntax: &syn::Operation) -> String {
+        let mut out = String::new();
+        for comment in self.meter.each(&syntax.comments) {
+            let trimmed = comment.text.trim();
+            if trimmed.is_empty() || trimmed.starts_with("@capability") {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+        }
+        out
+    }
+
+    fn validate_operation_json_type(&self, ty: &Ty, depth: usize) -> Option<String> {
+        if !self.meter.charge(1) {
+            return None;
+        }
+        if depth > MAX_OPERATION_DEPTH {
+            return Some(format!(
+                "type nesting exceeds maximum depth of {MAX_OPERATION_DEPTH}"
+            ));
+        }
+        match ty {
+            Ty::Text | Ty::Number | Ty::Boolean | Ty::Enum(_) => None,
+            Ty::Optional(inner) => self.validate_operation_json_type(inner, depth.saturating_add(1)),
+            Ty::List(inner) => self.validate_operation_json_type(inner, depth.saturating_add(1)),
+            Ty::Shape(shape_id) => {
+                let Some(shape) = self.shapes.get(shape_id.0) else {
+                    return None;
+                };
+                for field in self.meter.each(&shape.fields) {
+                    if is_forbidden_operation_key(&field.name.text) {
+                        return Some(format!(
+                            "field `{}` uses a forbidden property name",
+                            field.name.text
+                        ));
+                    }
+                    if let Some(reason) =
+                        self.validate_operation_json_type(&field.ty, depth.saturating_add(1))
+                    {
+                        return Some(reason);
+                    }
+                }
+                None
+            }
+            other => Some(format!("`{}` cannot be represented as JSON", self.show(other))),
+        }
+    }
+
+    fn params_to_json_schema(&self, params: &[FieldDecl]) -> String {
+        let mut props: BTreeMap<&str, &Ty> = BTreeMap::new();
+        let mut required: BTreeSet<&str> = BTreeSet::new();
+        for param in self.meter.each(params) {
+            props.insert(param.name.text.as_str(), &param.ty);
+            if !matches!(param.ty, Ty::Optional(_)) {
+                required.insert(param.name.text.as_str());
+            }
+        }
+        let mut out = String::from("{\"additionalProperties\":false,\"properties\":{");
+        for (idx, (name, ty)) in self.meter.each(props.into_iter().enumerate()) {
+            if idx > 0 {
+                out.push(',');
+            }
+            write_json_string(&mut out, name);
+            out.push(':');
+            out.push_str(&self.ty_to_json_schema(ty));
+        }
+        out.push_str("},\"required\":[");
+        for (idx, name) in self.meter.each(required.into_iter().enumerate()) {
+            if idx > 0 {
+                out.push(',');
+            }
+            write_json_string(&mut out, name);
+        }
+        out.push_str("],\"type\":\"object\"}");
+        out
+    }
+
+    fn ty_to_json_schema(&self, ty: &Ty) -> String {
+        if !self.meter.charge(1) {
+            return "{}".to_owned();
+        }
+        match ty {
+            Ty::Text => "{\"type\":\"string\"}".to_owned(),
+            Ty::Number => "{\"type\":\"number\"}".to_owned(),
+            Ty::Boolean => "{\"type\":\"boolean\"}".to_owned(),
+            Ty::Enum(enum_id) => {
+                let mut out = String::from("{\"enum\":[");
+                if let Some(set) = self.sets.get(enum_id.set) {
+                    for (idx, val) in self.meter.each(set.members.iter().enumerate()) {
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        write_json_string(&mut out, val);
+                    }
+                }
+                out.push_str("],\"type\":\"string\"}");
+                out
+            }
+            Ty::List(inner) => {
+                format!("{{\"items\":{},\"type\":\"array\"}}", self.ty_to_json_schema(inner))
+            }
+            Ty::Shape(shape_id) => self.shape_to_json_schema(*shape_id, false),
+            Ty::Optional(inner) => match inner.as_ref() {
+                Ty::Text => "{\"type\":[\"string\",\"null\"]}".to_owned(),
+                Ty::Number => "{\"type\":[\"number\",\"null\"]}".to_owned(),
+                Ty::Boolean => "{\"type\":[\"boolean\",\"null\"]}".to_owned(),
+                Ty::Enum(enum_id) => {
+                    let mut out = String::from("{\"enum\":[");
+                    if let Some(set) = self.sets.get(enum_id.set) {
+                        for (idx, val) in self.meter.each(set.members.iter().enumerate()) {
+                            if idx > 0 {
+                                out.push(',');
+                            }
+                            write_json_string(&mut out, val);
+                        }
+                    }
+                    out.push_str("],\"type\":[\"string\",\"null\"]}");
+                    out
+                }
+                Ty::List(elem) => format!(
+                    "{{\"items\":{},\"nullable\":true,\"type\":[\"array\",\"null\"]}}",
+                    self.ty_to_json_schema(elem)
+                ),
+                Ty::Shape(shape_id) => self.shape_to_json_schema(*shape_id, true),
+                other => self.ty_to_json_schema(&optional(other.clone())),
+            },
+            _ => "{}".to_owned(),
+        }
+    }
+
+    fn shape_to_json_schema(&self, shape_id: ShapeId, nullable: bool) -> String {
+        let Some(shape) = self.shapes.get(shape_id.0) else {
+            return "{\"additionalProperties\":false,\"properties\":{},\"required\":[],\"type\":\"object\"}"
+                .to_owned();
+        };
+        let mut props: BTreeMap<&str, &Ty> = BTreeMap::new();
+        let mut required: BTreeSet<&str> = BTreeSet::new();
+        for field in self.meter.each(&shape.fields) {
+            props.insert(field.name.text.as_str(), &field.ty);
+            if !matches!(field.ty, Ty::Optional(_)) {
+                required.insert(field.name.text.as_str());
+            }
+        }
+        let mut out = String::from("{\"additionalProperties\":false,");
+        if nullable {
+            out.push_str("\"nullable\":true,");
+        }
+        out.push_str("\"properties\":{");
+        for (idx, (name, ty)) in self.meter.each(props.into_iter().enumerate()) {
+            if idx > 0 {
+                out.push(',');
+            }
+            write_json_string(&mut out, name);
+            out.push(':');
+            out.push_str(&self.ty_to_json_schema(ty));
+        }
+        out.push_str("},\"required\":[");
+        for (idx, name) in self.meter.each(required.into_iter().enumerate()) {
+            if idx > 0 {
+                out.push(',');
+            }
+            write_json_string(&mut out, name);
+        }
+        if nullable {
+            out.push_str("],\"type\":[\"object\",\"null\"]}");
+        } else {
+            out.push_str("],\"type\":\"object\"}");
+        }
+        out
+    }
+
+    /// Message when an expression inside an `export operation` attempts to call
+    /// a host extern outside a `let` step.
+    pub(super) fn operation_call_said(
+        &self,
+        at: Span,
+        name: &str,
+        found: Found,
+    ) -> Option<super::near::Said> {
+        match found {
+            Found::Item(Item::Extern(_)) => Some(super::near::Said {
+                at,
+                kind: ids::OPERATION_BODY,
+                message: format!(
+                    "`{name}` is a host extern and must be bound directly in a `{}` step: `{} answer = {name}(…)`",
+                    words::LET,
+                    words::LET
+                ),
+                fix: ids::OPERATION_BODY.remedy(),
+            }),
+            Found::Item(Item::Send(_)) => Some(super::near::Said {
+                at,
+                kind: ids::OPERATION_BODY,
+                message: format!(
+                    "`{name}` has no answer type and cannot be called inside an `export operation`"
+                ),
+                fix: ids::OPERATION_BODY.remedy(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn op_step_span(step: &syn::OperationStep) -> Span {
+    match step {
+        syn::OperationStep::Let { span, .. }
+        | syn::OperationStep::If { span, .. }
+        | syn::OperationStep::Match { span, .. }
+        | syn::OperationStep::Expr { span, .. } => *span,
+    }
+}

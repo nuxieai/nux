@@ -169,6 +169,9 @@ pub struct Checked {
     /// Deterministic, deduplicated, sorted tag names of external-library host
     /// widgets (`tag <name> host="..."`) instantiated in production views.
     pub used_library_widgets: Vec<String>,
+    /// Compiled bounded `export operation` descriptors and step programs
+    /// (`nux.operations.v1`), empty when no operations are declared.
+    pub compiled_operations: primer_plan::CompiledOperations,
     /// The steps of each `send server` that has lines beneath it, in the
     /// order the sends are declared: what the server program is written
     /// from ([`StepsDecl`]).

@@ -1532,3 +1532,78 @@ fn v2_manifest_parses_required_widgets_and_enforces_allowed_widgets_policy() {
         Err(VerifyError::InvalidManifest(_))
     ));
 }
+
+#[test]
+fn v2_manifest_parses_and_verifies_exported_operations_and_skill_md() {
+    let kp = SigningKeyPair::from_seed([0x88; 32]).unwrap();
+    let plan = b"PRMP-ops";
+    let ops_bytes = b"{\"descriptors\":[],\"format\":\"nux.operations.v1\",\"programs\":{}}";
+    let skill_bytes = b"# offer-review\n\n## Exported Operations\n";
+    let plan_sha = sha256_hex(plan);
+    let ops_sha = sha256_hex(ops_bytes);
+    let skill_sha = sha256_hex(skill_bytes);
+    let v2 = format!(
+        "{{\"assets\":[],\"bundleId\":\"com.acme.tool\",\"capabilities\":{{\"clientExterns\":[],\"entryEvents\":[],\"hasModel3d\":false,\"hasNativeShaders\":false,\"hasScripts\":false,\"libraries\":[\"acme/experiments\"],\"requiredCapabilities\":[\"drafts.read\",\"experiments.read\"],\"requiredClientResources\":[]}},\"compiler\":{{\"name\":\"nux\",\"shaderTargets\":[\"all\"],\"version\":\"0.16.0\"}},\"createdAt\":\"2026-12-22T00:00:00Z\",\"expiresAt\":null,\"exportedOperations\":[{{\"description\":\"Summarize splits.\",\"entrypoint\":\"ops/summarize\",\"inputSchema\":{{\"additionalProperties\":false,\"properties\":{{\"id\":{{\"type\":\"string\"}}}},\"required\":[\"id\"],\"type\":\"object\"}},\"mode\":\"read\",\"name\":\"summarize\",\"outputSchema\":{{\"additionalProperties\":false,\"properties\":{{\"found\":{{\"type\":\"boolean\"}}}},\"required\":[\"found\"],\"type\":\"object\"}},\"requiredCapabilities\":[\"drafts.read\",\"experiments.read\"]}}],\"generatedSkillMd\":{{\"contentType\":\"text/markdown; charset=utf-8\",\"key\":\"SKILL.md\",\"sha256\":\"{skill_sha}\",\"sizeBytes\":{}}},\"host\":\"acme/workspace@1\",\"minRuntime\":{{\"engineApi\":4,\"planFormat\":36}},\"mode\":\"standalone\",\"operations\":{{\"contentType\":\"application/json\",\"key\":\"operations.json\",\"sha256\":\"{ops_sha}\",\"sizeBytes\":{}}},\"program\":{{\"contentType\":\"application/octet-stream\",\"key\":\"plan.bin\",\"sha256\":\"{plan_sha}\",\"sizeBytes\":{}}},\"schema\":\"{BUNDLE_MANIFEST_SCHEMA_V2}\",\"version\":1}}",
+        skill_bytes.len(),
+        ops_bytes.len(),
+        plan.len(),
+    );
+    let sig = SignatureEnvelope::sign_manifest(v2.as_bytes(), &kp, Some("k1"), "2026-12-22T00:00:00Z")
+        .unwrap()
+        .to_canonical_json();
+    let keys = [PinnedKey::with_id("k1", kp.public_key())];
+
+    let archive = write_archive(&[
+        ("manifest.json", v2.as_bytes()),
+        ("signature.json", sig.as_bytes()),
+        ("plan.bin", plan),
+        ("operations.json", ops_bytes),
+        ("SKILL.md", skill_bytes),
+    ])
+    .unwrap();
+    let extracted = verify_and_extract_archive_bundle(&archive, &keys, &VerifyPolicy::default())
+        .expect("signed bundle with operations.json and SKILL.md should verify");
+    assert_eq!(extracted.manifest.exported_operations.len(), 1);
+    assert_eq!(extracted.manifest.exported_operations[0].name, "summarize");
+    assert_eq!(extracted.manifest.exported_operations[0].mode, "read");
+    assert_eq!(
+        extracted.manifest.exported_operations[0].required_capabilities,
+        vec!["drafts.read", "experiments.read"]
+    );
+    assert_eq!(extracted.files.get("operations.json").map(Vec::as_slice), Some(ops_bytes.as_slice()));
+    assert_eq!(extracted.files.get("SKILL.md").map(Vec::as_slice), Some(skill_bytes.as_slice()));
+
+    // Tampered `operations.json` inside archive must fail integrity verification.
+    let tampered = write_archive(&[
+        ("manifest.json", v2.as_bytes()),
+        ("signature.json", sig.as_bytes()),
+        ("plan.bin", plan),
+        ("operations.json", b"{\"tampered\":true}"),
+        ("SKILL.md", skill_bytes),
+    ])
+    .unwrap();
+    assert!(matches!(
+        verify_archive_bundle(&tampered, &keys, &VerifyPolicy::default()),
+        Err(VerifyError::FileIntegrityMismatch { .. })
+    ));
+
+    // Operation capability missing from manifest `capabilities.requiredCapabilities` must fail closed.
+    let undeclared_cap = v2.replace(
+        "\"requiredCapabilities\":[\"drafts.read\",\"experiments.read\"]}]",
+        "\"requiredCapabilities\":[\"drafts.read\",\"experiments.stage\"]}]",
+    );
+    assert!(matches!(
+        parse_manifest(undeclared_cap.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+
+    // Declaring `exportedOperations` without a bound `operations` file entry must fail closed.
+    let no_ops_file = v2.replace(
+        &format!("\"operations\":{{\"contentType\":\"application/json\",\"key\":\"operations.json\",\"sha256\":\"{ops_sha}\",\"sizeBytes\":{}}},", ops_bytes.len()),
+        "",
+    );
+    assert!(matches!(
+        parse_manifest(no_ops_file.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+}

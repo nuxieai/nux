@@ -46,6 +46,7 @@ mod load_router;
 mod load_rules;
 mod load_time;
 mod load_view;
+pub mod operations;
 pub mod property;
 pub mod recording;
 pub mod rules;
@@ -78,6 +79,16 @@ pub use ids::{
 pub use instr::{Builtin, Code, EnvField, Instr, RouterOp, TextStyle};
 pub use known::{FactCall, FactRef, FactRow, ResourceRow, Schedule, TaskRow};
 pub use limits::{AdmissionBudget, PlanLimits};
+pub use operations::{
+    CompiledOperations, FORBIDDEN_OPERATION_KEYS, MAX_OPERATION_ALLOCATED_BYTES,
+    MAX_OPERATION_CAPABILITIES, MAX_OPERATION_COLLECTION_ITEMS, MAX_OPERATION_DEPTH,
+    MAX_OPERATION_DESCRIPTION_BYTES, MAX_OPERATION_HOST_CALLS, MAX_OPERATION_INSTRUCTIONS,
+    MAX_OPERATION_NAME_BYTES, MAX_OPERATION_OUTPUT_BYTES, MAX_OPERATION_STEPS,
+    MAX_OPERATION_VALUE_NODES, MAX_OPERATIONS_PER_BUNDLE, OPERATIONS_FORMAT, OperationBinOp,
+    OperationCallKind, OperationDescriptor, OperationExpr, OperationLimits, OperationLogicOp,
+    OperationMode, OperationProgram, OperationSortDir, OperationStep, is_forbidden_operation_key,
+    is_valid_operation_name, is_valid_operation_path,
+};
 pub use load::{LoadError, MACHINE_LEVEL, Malformed, Needs, Plan, Problem, Provides, Read, SlotCarrierKind, Table};
 pub use load_view::{ArmAt, check_animated};
 pub use scene::{

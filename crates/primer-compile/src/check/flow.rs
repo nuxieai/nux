@@ -2384,7 +2384,10 @@ impl<'a> Checker<'a> {
                     out::Call::Valid { of, .. }
                     | out::Call::Problem { of, .. }
                     | out::Call::BuiltinLength(of)
-                    | out::Call::BuiltinAbs(of) => work.push(of),
+                    | out::Call::BuiltinAbs(of)
+                    | out::Call::BuiltinRound { value: of, .. }
+                    | out::Call::BuiltinSum { list: of, .. }
+                    | out::Call::BuiltinSortBy { list: of, .. } => work.push(of),
                     out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                         work.push(list);
                         work.push(body);
@@ -3229,7 +3232,10 @@ impl<'a> Checker<'a> {
                 out::Call::Valid { of, .. }
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
-                | out::Call::BuiltinAbs(of) => self.clock_read(root, of, walk),
+                | out::Call::BuiltinAbs(of)
+                | out::Call::BuiltinRound { value: of, .. }
+                | out::Call::BuiltinSum { list: of, .. }
+                | out::Call::BuiltinSortBy { list: of, .. } => self.clock_read(root, of, walk),
                 out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                     Clock(self.clock_read(root, list, walk).0 || self.clock_read(root, body, walk).0)
                 }
@@ -3449,7 +3455,10 @@ impl<'a> Checker<'a> {
                 | out::Call::Valid { of, .. }
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
-                | out::Call::BuiltinAbs(of) => self.calls_into(root, of, walk, found),
+                | out::Call::BuiltinAbs(of)
+                | out::Call::BuiltinRound { value: of, .. }
+                | out::Call::BuiltinSum { list: of, .. }
+                | out::Call::BuiltinSortBy { list: of, .. } => self.calls_into(root, of, walk, found),
                 out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                     self.calls_into(root, list, walk, found);
                     self.calls_into(root, body, walk, found);

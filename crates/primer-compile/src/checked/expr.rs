@@ -354,7 +354,10 @@ impl Expr {
                 | Call::Valid { of, .. }
                 | Call::Problem { of, .. }
                 | Call::BuiltinLength(of)
-                | Call::BuiltinAbs(of) => visit(of),
+                | Call::BuiltinAbs(of)
+                | Call::BuiltinRound { value: of, .. }
+                | Call::BuiltinSum { list: of, .. }
+                | Call::BuiltinSortBy { list: of, .. } => visit(of),
                 Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
                     visit(list);
                     visit(body);
@@ -463,6 +466,12 @@ pub enum Call {
     BuiltinMap { list: Box<Expr>, item_id: usize, body: Box<Expr> },
     /// `filter(xs, x => pred)` (`profile = "app"`): list filter via `Instr::Filter`.
     BuiltinFilter { list: Box<Expr>, item_id: usize, body: Box<Expr> },
+    /// `round(x[, digits])` (operation-only pure builtin).
+    BuiltinRound { value: Box<Expr>, digits: Option<u8> },
+    /// `sum(xs[, x => x.field])` (operation-only pure builtin).
+    BuiltinSum { list: Box<Expr>, field: Option<String> },
+    /// `sort_by(xs, x => x.field[, dir])` (operation-only pure builtin).
+    BuiltinSortBy { list: Box<Expr>, field: String, desc: bool },
 }
 
 /// `case none => "Ten quiet minutes"`.

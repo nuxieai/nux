@@ -502,3 +502,291 @@ component UnusedPreview
     assert!(module_js.contains("Array.isArray(e) ? e : (e === undefined ? [] : [e])"), "{module_js}");
     assert!(module_js.contains("\"on_load_more\": (e) =>"), "{module_js}");
 }
+
+#[test]
+fn exported_bounded_operations_compile_bundle_verify_and_run_deterministically() {
+    let tmp = TempDir::new("exported-operations");
+    let drafts_dir = tmp.path.join("packages/drafts");
+    let exp_dir = tmp.path.join("packages/experiments");
+    let app_dir = tmp.path.join("tool");
+    let archive_path = tmp.path.join("tool.nux");
+    fs::create_dir_all(&drafts_dir).unwrap();
+    fs::create_dir_all(&exp_dir).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+
+    fs::write(
+        drafts_dir.join("nux.toml"),
+        r#"[lib]
+name = "acme/drafts"
+version = "1.0.0"
+host = "acme/workspace@1"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        drafts_dir.join("main.pr"),
+        r#"shape Scope
+  mode: enum<"live", "draft">
+  draft_head: number
+
+// @capability drafts.read effect=read draft_required=false
+resource client scope: Scope
+
+shape OpenReview
+  ok: boolean
+
+// @capability drafts.review_ui effect=host_ui draft_required=true
+send client openReview(): OpenReview
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        exp_dir.join("nux.toml"),
+        r#"[lib]
+name = "acme/experiments"
+version = "1.0.0"
+host = "acme/workspace@1"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        exp_dir.join("main.pr"),
+        r#"shape Variant
+  id: string
+  name: string
+  percentage: number
+  is_holdout: boolean
+
+shape ExperimentDetail
+  id: string
+  name: string
+  variants: Variant[]
+
+shape StageOutcome
+  ok: boolean
+  new_head: number
+
+// @capability experiments.read effect=read draft_required=false
+source client get(head: number, id: string): option<ExperimentDetail>
+
+// @capability experiments.stage effect=stage_draft draft_required=true
+send client stageWeights(head: number, id: string, pct: number): StageOutcome
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        app_dir.join("nux.toml"),
+        r#"[app]
+name = "offer-review"
+version = "1.0.0"
+host = "acme/workspace@1"
+catalog = "standalone"
+budget = "workspace-tool"
+
+[capabilities]
+required = ["drafts.read", "experiments.read", "experiments.stage"]
+
+[dependencies]
+"acme/drafts" = { path = "../packages/drafts" }
+"acme/experiments" = { path = "../packages/experiments" }
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        app_dir.join("main.pr"),
+        r#"use scope from "acme/drafts"
+use Variant, ExperimentDetail, StageOutcome, get, stageWeights from "acme/experiments"
+
+shape ProjectedVariant
+  id: string
+  percentage: number
+
+shape SplitSummary
+  found: boolean
+  mode: enum<"live", "draft">
+  variant_count: number
+  total_percentage: number
+  allocation_valid: boolean
+  holdout_count: number
+  variants: ProjectedVariant[]
+
+fn is_valid_total(total: number): boolean = total == 100
+
+// Summarize variant allocation splits for an Experiment in the active scope.
+export operation summarize_splits(experiment_id: string): SplitSummary
+  let detail = get(head=scope.draft_head, id=experiment_id)
+  match detail
+    case none
+      SplitSummary(
+        found=false,
+        mode=scope.mode,
+        variant_count=0,
+        total_percentage=0,
+        allocation_valid=false,
+        holdout_count=0,
+        variants=[]
+      )
+    case some(item)
+      let sorted = sort_by(item.variants, v => v.id, "asc")
+      let projected = map(sorted, v => ProjectedVariant(id=v.id, percentage=v.percentage))
+      let total = round(sum(sorted, v => v.percentage), 2)
+      let holdouts = length(filter(sorted, v => v.is_holdout))
+      SplitSummary(
+        found=true,
+        mode=scope.mode,
+        variant_count=length(projected),
+        total_percentage=total,
+        allocation_valid=is_valid_total(total),
+        holdout_count=holdouts,
+        variants=projected
+      )
+
+// Stage an experiment weight update into the active Draft.
+export operation stage_default_weight(experiment_id: string, pct: number): StageOutcome
+  let outcome = stageWeights(head=scope.draft_head, id=experiment_id, pct=pct)
+  outcome
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Screen(mode=scope.mode)
+
+component Screen
+  props
+    mode: enum<"live", "draft">
+  view
+    column
+      text `Mode: ${mode}`
+"#,
+    )
+    .unwrap();
+
+    // 1. Check and build `.nux` archive with `--web-dom` and Ed25519 signing.
+    let (check_code, check_out) = call(&["check", app_dir.to_str().unwrap()]);
+    assert_eq!(check_code, CLEAN, "exported operations check failed:\n{check_out}");
+
+    let kp = nux_bundle_verify::SigningKeyPair::from_seed([0x42; 32]).unwrap();
+    let key_path = tmp.path.join("signing.key");
+    fs::write(&key_path, kp.to_pkcs8_pem()).unwrap();
+
+    let (build_code, build_out) = call(&[
+        "build",
+        app_dir.to_str().unwrap(),
+        archive_path.to_str().unwrap(),
+        "--web-dom",
+        "--archive",
+        "--sign-key",
+        key_path.to_str().unwrap(),
+        "--key-id",
+        "ops-test",
+        "--created-at",
+        "2026-12-22T00:00:00Z",
+        "--signed-at",
+        "2026-12-22T00:00:00Z",
+    ]);
+    assert_eq!(build_code, CLEAN, "exported operations build failed:\n{build_out}");
+
+    // 2. Verify signed `.nux` archive via `nux-bundle-verify`.
+    let archive_bytes = fs::read(&archive_path).unwrap();
+    let pinned = [nux_bundle_verify::PinnedKey::with_id("ops-test", kp.public_key())];
+    let verified = nux_bundle_verify::verify_and_extract_archive_bundle(
+        &archive_bytes,
+        &pinned,
+        &nux_bundle_verify::VerifyPolicy {
+            expected_host: Some("acme/workspace@1".to_owned()),
+            allowed_capabilities: Some(vec![
+                "drafts.read".to_owned(),
+                "experiments.read".to_owned(),
+                "experiments.stage".to_owned(),
+            ]),
+            ..Default::default()
+        },
+    )
+    .expect("archive with operations.json and SKILL.md must verify");
+
+    assert_eq!(verified.manifest.exported_operations.len(), 2);
+    assert_eq!(verified.manifest.exported_operations[0].name, "stage_default_weight");
+    assert_eq!(verified.manifest.exported_operations[0].mode, "stage_draft");
+    assert_eq!(
+        verified.manifest.exported_operations[0].required_capabilities,
+        vec!["drafts.read", "experiments.stage"]
+    );
+    assert_eq!(verified.manifest.exported_operations[1].name, "summarize_splits");
+    assert_eq!(verified.manifest.exported_operations[1].mode, "read");
+    assert_eq!(
+        verified.manifest.exported_operations[1].required_capabilities,
+        vec!["drafts.read", "experiments.read"]
+    );
+    assert!(verified.manifest.operations.is_some());
+    assert!(verified.manifest.generated_skill_md.is_some());
+
+    let ops_json = std::str::from_utf8(verified.files.get("operations.json").unwrap()).unwrap();
+    assert!(ops_json.contains("\"format\":\"nux.operations.v1\""), "{ops_json}");
+    assert!(ops_json.contains("\"ops/summarize_splits\""), "{ops_json}");
+    assert!(ops_json.contains("\"ops/stage_default_weight\""), "{ops_json}");
+    assert!(ops_json.contains("\"op\":\"sort_by\""), "{ops_json}");
+    assert!(ops_json.contains("\"op\":\"project\""), "{ops_json}");
+    assert!(ops_json.contains("\"op\":\"count_where\""), "{ops_json}");
+    assert!(ops_json.contains("\"op\":\"round\""), "{ops_json}");
+    assert!(ops_json.contains("\"op\":\"sum\""), "{ops_json}");
+
+    let skill_md = std::str::from_utf8(verified.files.get("SKILL.md").unwrap()).unwrap();
+    assert!(skill_md.contains("### `summarize_splits` (mode: `read`)"), "{skill_md}");
+    assert!(skill_md.contains("### `stage_default_weight` (mode: `stage_draft`)"), "{skill_md}");
+
+    // 3. Verify `host_ui` extern is statically refused inside `export operation`.
+    let bad_dir = tmp.path.join("bad-tool");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(
+        bad_dir.join("nux.toml"),
+        r#"[app]
+name = "bad-tool"
+version = "1.0.0"
+host = "acme/workspace@1"
+catalog = "standalone"
+
+[capabilities]
+required = ["drafts.review_ui"]
+
+[dependencies]
+"acme/drafts" = { path = "../packages/drafts" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        bad_dir.join("main.pr"),
+        r#"use openReview from "acme/drafts"
+
+shape Out
+  ok: boolean
+
+export operation bad(): Out
+  let opened = openReview()
+  Out(ok=opened.ok)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+"#,
+    )
+    .unwrap();
+    let (bad_code, bad_out) = call(&["check", bad_dir.to_str().unwrap(), "--json"]);
+    assert_ne!(bad_code, CLEAN);
+    assert!(bad_out.contains("operation.host_ui"), "expected operation.host_ui, got:\n{bad_out}");
+}

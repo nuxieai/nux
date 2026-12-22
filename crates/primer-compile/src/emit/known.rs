@@ -827,7 +827,10 @@ impl<'p> Emit<'p> {
                 | Call::BuiltinLength(_)
                 | Call::BuiltinAbs(_)
                 | Call::BuiltinMap { .. }
-                | Call::BuiltinFilter { .. } => out.push_str(words::REST),
+                | Call::BuiltinFilter { .. }
+                | Call::BuiltinRound { .. }
+                | Call::BuiltinSum { .. }
+                | Call::BuiltinSortBy { .. } => out.push_str(words::REST),
             },
             ExprKind::Not(inner) => {
                 out.push_str(words::OPEN);

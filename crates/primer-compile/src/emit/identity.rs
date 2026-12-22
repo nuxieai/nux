@@ -405,6 +405,11 @@ impl<'p> Emit<'p> {
                     self.structure(out, body, component);
                     self.case_names.borrow_mut().pop();
                 }
+                Call::BuiltinRound { value: of, .. }
+                | Call::BuiltinSum { list: of, .. }
+                | Call::BuiltinSortBy { list: of, .. } => {
+                    self.structure(out, of, component);
+                }
                 Call::Valid { shape, of } => {
                     put(out, tag::VALID);
                     id(out, shape.0);

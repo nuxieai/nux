@@ -994,6 +994,11 @@ pub struct Built {
     /// Deterministic, deduplicated, sorted external-library host widget tag names
     /// instantiated in reachable production views (`tag <name> host="..."`).
     pub used_library_widgets: Vec<String>,
+    /// Compiled bounded `export operation` descriptors and step programs
+    /// (`nux.operations.v1`), empty when no operations are declared.
+    pub exported_operations: primer_plan::CompiledOperations,
+    /// Package or experience name from `Folder::header.experience`.
+    pub name: String,
     /// Whether this Experience uses any Phase 1 haptic feature (`haptic`
     /// action statements, `keyframes` `haptic` tracks, `hapticPrepare`, or
     /// `device.supportsHaptics`), requiring PRMP v34 and native/web haptic support.
@@ -1410,6 +1415,8 @@ fn finish_compile(
         web_entry_event,
         required_capabilities: program.required_capabilities.clone(),
         used_library_widgets: program.used_library_widgets.clone(),
+        exported_operations: program.compiled_operations.clone(),
+        name: folder.header.experience.to_owned(),
         has_haptics,
         warnings: host.warnings,
         tests: host.tests,
@@ -1780,4 +1787,158 @@ pub fn test_with_properties_and_runner(built: &Built, files: &[(&str, &str)], la
 /// Whether every test passed.
 pub fn passed(tested: &[Tested]) -> bool {
     tested.iter().all(|test| test.failure.is_none())
+}
+
+#[cfg(test)]
+mod operation_roundtrip_tests {
+    use std::collections::BTreeMap;
+
+    use nux_machine::{OpValue, OperationMachine, OperationOutcome};
+    use primer_plan::OperationLimits;
+
+    use super::*;
+
+    fn op_obj(pairs: Vec<(&str, OpValue)>) -> OpValue {
+        let mut map = BTreeMap::new();
+        for (k, v) in pairs {
+            map.insert(k.to_owned(), v);
+        }
+        OpValue::Object(map)
+    }
+
+    #[test]
+    fn compiles_exported_operation_and_executes_in_nux_machine() {
+        let ext_modules = [
+            (
+                "acme/drafts",
+                r#"shape Scope
+  mode: enum<"live", "draft">
+  draft_head: number
+
+// @capability drafts.read effect=read draft_required=false
+resource client scope: Scope
+"#,
+            ),
+            (
+                "acme/experiments",
+                r#"shape Variant
+  id: string
+  percentage: number
+  is_holdout: boolean
+
+shape ExperimentDetail
+  id: string
+  variants: Variant[]
+
+// @capability experiments.read effect=read draft_required=false
+source client get(head: number, id: string): option<ExperimentDetail>
+"#,
+            ),
+        ];
+        let main_src = r#"use scope from "acme/drafts"
+use Variant, ExperimentDetail, get from "acme/experiments"
+
+shape Summary
+  found: boolean
+  total: number
+  holdouts: number
+  first_id: option<string>
+
+export operation summarize(experiment_id: string): Summary
+  let detail = get(head=scope.draft_head, id=experiment_id)
+  match detail
+    case none
+      Summary(found=false, total=0, holdouts=0, first_id=none)
+    case some(item)
+      let sorted = sort_by(item.variants, v => v.id, "asc")
+      let total = round(sum(sorted, v => v.percentage), 2)
+      let holdouts = length(filter(sorted, v => v.is_holdout))
+      Summary(found=true, total=total, holdouts=holdouts, first_id=some(item.id))
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+"#;
+        let files = [("main.pr", main_src)];
+        let folder = Folder {
+            root: ROOT,
+            header: header("roundtrip-tool"),
+            files: &files,
+            assets: &[],
+            drawings: &[],
+        };
+        let declared = ["drafts.read", "experiments.read"];
+        let compiled = compile_with_options(
+            &folder,
+            CompileOptions {
+                packages: ExternalPackages {
+                    prefixes: &["acme/drafts", "acme/experiments"],
+                    modules: &ext_modules,
+                    ..ExternalPackages::default()
+                },
+                catalog: CatalogSpec::SANDBOXED,
+                budget: AdmissionBudget::WorkspaceTool,
+                declared_capabilities: Some(&declared),
+                ..CompileOptions::default()
+            },
+        );
+        let Built { exported_operations, .. } = match compiled {
+            Compiled::Built(built) => built,
+            Compiled::Refused(refused) => panic!("expected clean compile, got: {}", refused.text(&files)),
+        };
+        assert_eq!(exported_operations.len(), 1);
+        let program = exported_operations.programs.first().expect("program");
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "scope".to_owned(),
+            op_obj(vec![
+                ("mode", OpValue::String("draft".to_owned())),
+                ("draft_head", OpValue::Number(7.0)),
+            ]),
+        );
+        let input = op_obj(vec![("experiment_id", OpValue::String("expt_42".to_owned()))]);
+        let yielded = OperationMachine::start(program, input, vars, OperationLimits::default());
+        let (call, machine) = match yielded {
+            OperationOutcome::YieldCall { call, machine } => (call, machine),
+            other => panic!("expected YieldCall, got {other:?}"),
+        };
+        assert_eq!(call.library, "acme/experiments");
+        assert_eq!(call.name, "get");
+        assert_eq!(
+            call.args,
+            vec![OpValue::Number(7.0), OpValue::String("expt_42".to_owned())]
+        );
+        let host_reply = op_obj(vec![
+            ("id", OpValue::String("expt_42".to_owned())),
+            (
+                "variants",
+                OpValue::Array(vec![
+                    op_obj(vec![
+                        ("id", OpValue::String("v_b".to_owned())),
+                        ("percentage", OpValue::Number(60.0)),
+                        ("is_holdout", OpValue::Bool(false)),
+                    ]),
+                    op_obj(vec![
+                        ("id", OpValue::String("v_a".to_owned())),
+                        ("percentage", OpValue::Number(40.0)),
+                        ("is_holdout", OpValue::Bool(true)),
+                    ]),
+                ]),
+            ),
+        ]);
+        let finished = machine.resume(host_reply);
+        match finished {
+            OperationOutcome::Returned { canonical_json, .. } => {
+                assert_eq!(
+                    canonical_json,
+                    "{\"first_id\":\"expt_42\",\"found\":true,\"holdouts\":1,\"total\":100}"
+                );
+            }
+            other => panic!("expected Returned, got {other:?}"),
+        }
+    }
 }
