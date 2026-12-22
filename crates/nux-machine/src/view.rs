@@ -156,7 +156,9 @@
 //! is reached, and a trip anywhere lands nothing.
 
 use core::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+use primer_plan::compact_map::{CompactSet, EncodedMap, EncodedSet};
 
 use primer_plan::limits::{
     ADMISSION_BYTES_PER_UNIT, MAX_EVENT_SIZE, MAX_PRESENTED, MAX_ROWS, MAX_SCENE_WRITES, MAX_SETTLE_WORK, MAX_STEP_WRITES,
@@ -4190,7 +4192,7 @@ impl StepTask {
 /// under the step's metering budget.
 fn record_live_event_defs(
     state: &ComponentView,
-    used: &mut BTreeSet<u64>,
+    used: &mut CompactSet<u64>,
     budget: &mut Budget,
 ) -> Result<(), Fault> {
     let view_fault = |trip: Trip| Fault::check(Body::View, trip);
@@ -4405,7 +4407,7 @@ impl Bindings<'_> {
         // component out of a still-presented row never allows its source
         // placeholder to reuse the carried component's `def_base` and collide
         // on `#m <base>`.
-        let mut shared_used_defs: BTreeSet<u64> = BTreeSet::new();
+        let mut shared_used_defs: CompactSet<u64> = CompactSet::new();
         if shared_surface {
             for inst in &view.instances {
                 for state in inst.state.iter().chain(inst.nested.iter().map(|n| &n.state)) {
@@ -4695,7 +4697,7 @@ impl Bindings<'_> {
         route: OnStack,
         start_next_id: u64,
         row_asleep: bool,
-        shared_used_defs: Option<&mut BTreeSet<u64>>,
+        shared_used_defs: Option<&mut CompactSet<u64>>,
         shared_page_defs: Option<&PageDefs>,
         budget: &mut Budget,
     ) -> Result<Worked, Fault> {
@@ -4715,7 +4717,7 @@ impl Bindings<'_> {
         given: Given<'_>,
         start_next_id: u64,
         row_asleep: bool,
-        mut shared_used_defs: Option<&mut BTreeSet<u64>>,
+        mut shared_used_defs: Option<&mut CompactSet<u64>>,
         shared_page_defs: Option<&PageDefs>,
         budget: &mut Budget,
     ) -> Result<Worked, Fault> {
@@ -4751,9 +4753,9 @@ impl Bindings<'_> {
             reordered_for_anchors: Vec::new(),
             relocating_carried: None,
             carried_node: None,
-            pending_motion_defs: BTreeMap::new(),
-            used_event_defs: BTreeSet::new(),
-            changed_inputs: BTreeSet::new(),
+            pending_motion_defs: EncodedMap::new(),
+            used_event_defs: CompactSet::new(),
+            changed_inputs: EncodedSet::new(),
             pending_motion_fires: Vec::new(),
             initial_next_id: start_next_id.max(1),
             pending_carry_easings: Vec::new(),
@@ -7462,15 +7464,15 @@ pub(crate) struct Tree {
     pub(crate) carried_node: Option<u32>,
     /// `def_base` selected in [`made::ensure_motion_defs`] for placed motions
     /// with events, picked up in O(log N) by [`made::reconcile_motions`].
-    pub(crate) pending_motion_defs: BTreeMap<(Option<u32>, usize), u64>,
+    pub(crate) pending_motion_defs: EncodedMap<(Option<u32>, usize), u64>,
     /// `def_base` values currently claimed by live motions in this instance,
     /// so event-bearing placed motions reuse idle cached definitions without
     /// colliding with any live sibling or carried copy.
-    pub(crate) used_event_defs: BTreeSet<u64>,
+    pub(crate) used_event_defs: CompactSet<u64>,
     /// `(owner, input_offset)` pairs whose `state.inputs[offset]` changed in
     /// `finish_node`, consumed in O(log N) by [`made::reconcile_motions`] to
     /// emit `Write::MotionInput`.
-    pub(crate) changed_inputs: BTreeSet<(Option<u32>, u32)>,
+    pub(crate) changed_inputs: EncodedSet<(Option<u32>, u32)>,
     /// `(owner, motion_id, part_pos)` triggers fired in `finish_node`,
     /// consumed by [`made::reconcile_motions`] to emit `Write::MotionFire`.
     pub(crate) pending_motion_fires: Vec<(Option<u32>, primer_plan::MotionId, u32)>,
@@ -8956,6 +8958,54 @@ pub fn nested_placement_props(
     environment: &Environment,
     place: Place,
 ) -> Result<Vec<(u32, Value)>, Fault> {
+    nested_placement_props_with(
+        plan,
+        root_component,
+        root_state,
+        nested,
+        &|idx| adopted_rows.get(&idx),
+        target,
+        environment,
+        place,
+    )
+}
+
+/// Companion to [`nested_placement_props`] backed by [`EncodedMap`] so
+/// internal callers do not monomorphize `BTreeMap<u32, RowItem>`.
+#[allow(clippy::too_many_arguments)]
+pub fn nested_placement_props_compact(
+    plan: &Plan,
+    root_component: ComponentId,
+    root_state: &ComponentView,
+    nested: &[Nested],
+    adopted_rows: &EncodedMap<u32, RowItem>,
+    target: u32,
+    environment: &Environment,
+    place: Place,
+) -> Result<Vec<(u32, Value)>, Fault> {
+    nested_placement_props_with(
+        plan,
+        root_component,
+        root_state,
+        nested,
+        &|idx| adopted_rows.get(&idx),
+        target,
+        environment,
+        place,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nested_placement_props_with<'a>(
+    plan: &Plan,
+    root_component: ComponentId,
+    root_state: &ComponentView,
+    nested: &[Nested],
+    adopted_row: &dyn Fn(u32) -> Option<&'a RowItem>,
+    target: u32,
+    environment: &Environment,
+    place: Place,
+) -> Result<Vec<(u32, Value)>, Fault> {
     let t = plan.tables();
     let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let mut budget = Budget::with(MAX_VIEW_STEPS);
@@ -8973,14 +9023,12 @@ pub fn nested_placement_props(
     };
     let params = match filled {
         Filled::Slot { row_holder, .. } => match row_holder.to_opt().and_then(|h| {
-            adopted_rows
-                .get(&h)
-                .or_else(|| nested.get(h as usize).and_then(|n| n.state.item.as_ref()))
+            adopted_row(h).or_else(|| nested.get(h as usize).and_then(|n| n.state.item.as_ref()))
         }) {
             Some(row) => Some(row.params(&mut budget).map_err(view_fault)?),
             None => None,
         },
-        _ => match adopted_rows.get(&target).or(target_entry.state.item.as_ref()) {
+        _ => match adopted_row(target).or(target_entry.state.item.as_ref()) {
             Some(row) => Some(row.params(&mut budget).map_err(view_fault)?),
             None => None,
         },

@@ -7,8 +7,6 @@
 //! Experience never asks a host app for unused App Store / Play Store
 //! entitlements or manifest permissions, without bumping the PRMP wire format.
 
-use std::collections::BTreeSet;
-
 use crate::{AnsweredBy, Place, Plan, Tables};
 
 /// One native host capability referenced by an Experience's `nux/*` externs.
@@ -159,7 +157,7 @@ impl Tables {
     /// Deterministic, deduplicated, sorted list of native capabilities required
     /// by the `nux/*` externs referenced in this plan's tables.
     pub fn required_capabilities(&self) -> Vec<RequiredCapability> {
-        let mut set = BTreeSet::new();
+        let mut caps = Vec::new();
         for ext in &self.externs {
             if ext.place != Place::Client {
                 continue;
@@ -174,10 +172,12 @@ impl Tables {
                 continue;
             };
             if let Some(cap) = RequiredCapability::from_extern(lib, name) {
-                set.insert(cap);
+                caps.push(cap);
             }
         }
-        set.into_iter().collect()
+        caps.sort();
+        caps.dedup();
+        caps
     }
 }
 

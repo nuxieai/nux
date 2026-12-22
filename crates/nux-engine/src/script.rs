@@ -14,7 +14,7 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use nux_kernels::math::mat2d::Mat2D;
@@ -26,6 +26,7 @@ use nux_luau_vm::{Function, HostError, Limits, Table, Value, Vm};
 use nux_render_api::{BlendMode, FillRule, RenderPaintStyle};
 use nux_render_api::{ColorInt, Factory, Mat2D as RenderMat2D, RenderImage, Renderer};
 
+use crate::compact_map::CompactU64Set;
 use crate::haptic::{NestedHapticEvent, ScriptHapticRequest, push_coalesced_script_haptic};
 use crate::id::{NodeIdx, ObjectRef, ScriptId, VideoId};
 use crate::layout::CursorStyle;
@@ -538,7 +539,7 @@ pub struct ScriptTable {
     pending_haptics: HashMap<ScriptId, Vec<ScriptHapticRequest>>,
     stopped_haptic_owners: Vec<u64>,
     pending_nested_haptics: Vec<(ScriptId, Vec<NestedHapticEvent>)>,
-    stopped_nested_scripts: BTreeSet<u32>,
+    stopped_nested_scripts: CompactU64Set,
     pixel_ratio: f32,
     pixel_ratio_cell: Rc<Cell<f32>>,
     pointer_modifiers: u8,
@@ -598,7 +599,7 @@ impl ScriptTable {
             pending_haptics: HashMap::new(),
             stopped_haptic_owners: Vec::new(),
             pending_nested_haptics: Vec::new(),
-            stopped_nested_scripts: BTreeSet::new(),
+            stopped_nested_scripts: CompactU64Set::new(),
             pixel_ratio: 1.0,
             pixel_ratio_cell: Rc::new(Cell::new(1.0)),
             pointer_modifiers: 0,
@@ -1294,7 +1295,7 @@ impl ScriptTable {
             }
             if s.has_nested_haptics || had_pending_nested {
                 s.has_nested_haptics = false;
-                self.stopped_nested_scripts.insert(id.0);
+                self.stopped_nested_scripts.insert(u64::from(id.0));
             }
         }
     }
@@ -1331,8 +1332,8 @@ impl ScriptTable {
     /// must be canceled due to a script lifecycle boundary.
     pub fn take_stopped_nested_scripts(&mut self) -> Vec<ScriptId> {
         std::mem::take(&mut self.stopped_nested_scripts)
-            .into_iter()
-            .map(ScriptId)
+            .iter()
+            .filter_map(|id| u32::try_from(id).ok().map(ScriptId))
             .collect()
     }
 

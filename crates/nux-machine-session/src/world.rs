@@ -34,7 +34,7 @@
 //! A name of the plan's that is none of these is left as the plan starts
 //! it, so the world fits any plan.
 
-use std::collections::BTreeMap;
+use primer_plan::compact_map::CompactMap;
 
 use nux_client_host::device_resource::{self, DEVICE, DeviceSays};
 use nux_machine::{Held, HeldAnswer, Known, KnownFact, KnownItem, Moment, ResourceState, parse_moment_text};
@@ -264,7 +264,7 @@ pub struct World {
     pub(crate) overrides: Vec<KnownItem>,
     /// Host-supplied values for app-declared `resource client` declarations
     /// (excluding runtime-owned `"device"` and `next HH:MM` resources).
-    pub(crate) host_resources: BTreeMap<String, Value>,
+    pub(crate) host_resources: CompactMap<String, Value>,
 }
 
 impl Default for World {
@@ -279,7 +279,7 @@ impl Default for World {
             clock: None,
             held: Held::default(),
             overrides: Vec::new(),
-            host_resources: BTreeMap::new(),
+            host_resources: CompactMap::new(),
         }
     }
 }
@@ -656,7 +656,7 @@ enum JsonValue {
     Number(String),
     String(String),
     Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
+    Object(CompactMap<String, JsonValue>),
 }
 
 struct JsonParser<'a> {
@@ -879,7 +879,7 @@ impl<'a> JsonParser<'a> {
             return None;
         }
         self.skip_ws();
-        let mut entries: BTreeMap<String, JsonValue> = BTreeMap::new();
+        let mut entries: CompactMap<String, JsonValue> = CompactMap::new();
         if self.peek() == Some(b'}') {
             self.pos = self.pos.checked_add(1)?;
             return Some(JsonValue::Object(entries));

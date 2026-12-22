@@ -16,6 +16,7 @@
     )
 )]
 
+mod compact_map;
 pub mod draw_order;
 pub mod filter;
 pub mod flight;

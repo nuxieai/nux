@@ -7,8 +7,7 @@
 //! step and `nux-capi` marshals onto the existing `"nux.haptic"` host command
 //! contract.
 
-use std::collections::{BTreeMap, BTreeSet};
-
+use crate::compact_map::{CompactU64Map, CompactU64Set};
 use crate::id::NodeIdx;
 use crate::tree::TreeTable;
 
@@ -516,11 +515,11 @@ pub struct HapticQueue {
     pending_prepare: bool,
     /// Pending play entries per `owner_id` (ordered by first enqueue within step).
     pending_order: Vec<u64>,
-    pending_plays: BTreeMap<u64, PendingOwnerPlay>,
+    pending_plays: CompactU64Map<PendingOwnerPlay>,
     /// Published `owner_id` -> `(expires_at_sec, last_onset_sec)` on `self.clock_sec`.
-    active_owners: BTreeMap<u64, ActiveOwnerWindow>,
+    active_owners: CompactU64Map<ActiveOwnerWindow>,
     /// Uncapped deduplicated stops for previously published active owners.
-    pending_stops: BTreeSet<u64>,
+    pending_stops: CompactU64Set,
     /// When `true` (used by nested `Input<Component>` sub-scenes whose commands
     /// are forwarded into an enclosing player's `HapticQueue`), forward every
     /// explicit/preemption `Stop` unfiltered so the enclosing player's real-time
@@ -541,9 +540,9 @@ impl HapticQueue {
             clock_sec: 0.0,
             pending_prepare: false,
             pending_order: Vec::new(),
-            pending_plays: BTreeMap::new(),
-            active_owners: BTreeMap::new(),
-            pending_stops: BTreeSet::new(),
+            pending_plays: CompactU64Map::new(),
+            active_owners: CompactU64Map::new(),
+            pending_stops: CompactU64Set::new(),
             forward_all_stops: false,
         }
     }
@@ -965,7 +964,7 @@ impl HapticQueue {
         );
 
         // 1. Uncapped lifecycle & preemption stops always go first.
-        for owner_id in stops {
+        for owner_id in stops.iter() {
             out.push(EngineHapticCommand {
                 offset_ms: 0.0,
                 kind: EngineHapticCommandKind::Stop { owner_id },

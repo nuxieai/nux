@@ -747,8 +747,8 @@ pub(crate) fn start(
     // track the last root per `(holder, seat.after)` so mounting N sibling
     // roots stays O(N) instead of O(N^2 log N).
     let regions_empty = tree.state(owner).is_some_and(|s| s.showing.iter().all(Option::is_none));
-    let mut last_root_by_group: std::collections::BTreeMap<(ObjectId, Option<ObjectId>), (u32, u64)> =
-        std::collections::BTreeMap::new();
+    let mut last_root_by_group: primer_plan::compact_map::EncodedMap<(ObjectId, Option<ObjectId>), (u32, u64)> =
+        primer_plan::compact_map::EncodedMap::new();
     let mut roots = Vec::new();
     for element in elements {
         let Some(ElementAt::Instance { holder, seat }) = t.elements.get(element.index()).map(|row| row.at) else {

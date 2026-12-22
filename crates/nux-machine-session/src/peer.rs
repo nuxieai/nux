@@ -22,9 +22,10 @@
 //!   and steps the single shared `Session`, reflecting mutations across both
 //!   the primary display and every attached peer display.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::mem;
+
+use primer_plan::compact_map::{CompactMap, CompactSet, EncodedKey, SortedVecMap};
 
 use nux_machine::{
     CommandValue, ComponentView, Effect, Event, EventKind, Instance, InstanceView, Moment, Nested, Place, Side, Step, View, Write,
@@ -52,6 +53,18 @@ use crate::session::{Control, Presentation, Reported, Session, Status, native_pa
 /// attached via [`Session::attach_peer_display`] receive non-zero IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DisplayId(pub u64);
+
+impl EncodedKey for DisplayId {
+    type Raw = u64;
+    #[inline]
+    fn to_raw(self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
 
 impl DisplayId {
     /// The session's built-in primary display.
@@ -131,30 +144,30 @@ impl std::error::Error for PeerError {}
 pub(crate) struct PeerDisplay {
     pub(crate) config: PeerDisplayConfig,
     /// Optional per-instance [`Place`] overrides (e.g. sheet frames/safe areas).
-    pub(crate) places: BTreeMap<u64, Place>,
+    pub(crate) places: CompactMap<u64, Place>,
     /// Shadow `View` mirroring the single shared `Session` at this display's `Place`s.
     pub(crate) view: View,
     /// Queued engine operations per presented instance (or page bottom for teardowns).
-    pub(crate) held: BTreeMap<u64, Vec<Operation>>,
+    pub(crate) held: CompactMap<u64, Vec<Operation>>,
     /// Empty-surface causal ordering counters per instance.
     pub(crate) surface_seq: u64,
-    pub(crate) surface_held_seq: BTreeMap<u64, Vec<u64>>,
+    pub(crate) surface_held_seq: CompactMap<u64, Vec<u64>>,
     /// Monotonic high-water command ID per native page bottom on this peer display.
-    pub(crate) surface_next_ids: BTreeMap<u64, u64>,
+    pub(crate) surface_next_ids: CompactMap<u64, u64>,
     /// Last known native page bottom and root component per instance on this peer
     /// (used to emit clean teardown drops when a row is popped or adopted).
-    pub(crate) last_page_bottom: BTreeMap<u64, u64>,
-    pub(crate) last_component: BTreeMap<u64, ComponentId>,
+    pub(crate) last_page_bottom: CompactMap<u64, u64>,
+    pub(crate) last_component: CompactMap<u64, ComponentId>,
     /// Text-field tracking, hover target, and scroll offsets scoped to this display.
     pub(crate) fields: Fields,
-    pub(crate) hovered: BTreeMap<u64, HoveredTarget>,
-    pub(crate) scroll_offsets: BTreeMap<(u64, u64), (f32, f32)>,
+    pub(crate) hovered: CompactMap<u64, HoveredTarget>,
+    pub(crate) scroll_offsets: CompactMap<(u64, u64), (f32, f32)>,
     /// Active paused live motions per instance when primary holds a keyframes scrub.
-    pub(crate) paused_scrub_motions: BTreeMap<u64, Vec<(Vec<Step>, u64)>>,
+    pub(crate) paused_scrub_motions: CompactMap<u64, Vec<(Vec<Step>, u64)>>,
     /// Active resumed scrub motions per instance on this peer display (`UNIV-8393`).
-    pub(crate) resume_motions: BTreeMap<u64, Vec<(Vec<Step>, u64)>>,
+    pub(crate) resume_motions: CompactMap<u64, Vec<(Vec<Step>, u64)>>,
     /// Reusable scrub-resume motion definitions cached per native page bottom (`UNIV-8393`).
-    pub(crate) scrub_defs: BTreeMap<u64, BTreeMap<crate::scrub::ScrubDefKey, u64>>,
+    pub(crate) scrub_defs: CompactMap<u64, SortedVecMap<crate::scrub::ScrubDefKey, u64>>,
 }
 
 impl PeerDisplay {
@@ -164,20 +177,20 @@ impl PeerDisplay {
         view.shared_surface = shared_surface;
         Self {
             config,
-            places: BTreeMap::new(),
+            places: CompactMap::new(),
             view,
-            held: BTreeMap::new(),
+            held: CompactMap::new(),
             surface_seq: 0,
-            surface_held_seq: BTreeMap::new(),
-            surface_next_ids: BTreeMap::new(),
-            last_page_bottom: BTreeMap::new(),
-            last_component: BTreeMap::new(),
+            surface_held_seq: CompactMap::new(),
+            surface_next_ids: CompactMap::new(),
+            last_page_bottom: CompactMap::new(),
+            last_component: CompactMap::new(),
             fields: Fields::new(),
-            hovered: BTreeMap::new(),
-            scroll_offsets: BTreeMap::new(),
-            paused_scrub_motions: BTreeMap::new(),
-            resume_motions: BTreeMap::new(),
-            scrub_defs: BTreeMap::new(),
+            hovered: CompactMap::new(),
+            scroll_offsets: CompactMap::new(),
+            paused_scrub_motions: CompactMap::new(),
+            resume_motions: CompactMap::new(),
+            scrub_defs: CompactMap::new(),
         }
     }
 
@@ -217,9 +230,12 @@ impl PeerDisplay {
             return;
         }
         let count = ops.len();
-        self.held.entry(inst_id).or_default().extend(ops);
-        if is_empty_surface {
-            let seqs = self.surface_held_seq.entry(inst_id).or_default();
+        if let Some(list) = self.held.get_or_default(inst_id) {
+            list.extend(ops);
+        }
+        if is_empty_surface
+            && let Some(seqs) = self.surface_held_seq.get_or_default(inst_id)
+        {
             for _ in 0..count {
                 self.surface_seq = self.surface_seq.saturating_add(1);
                 seqs.push(self.surface_seq);
@@ -331,15 +347,16 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
     let t = plan.tables();
     let is_empty_surface = session.is_empty_surface();
     let primary_view = &session.device.alive.view;
-    let live_ids: BTreeSet<u64> = stack.iter().map(|s| s.instance.0).collect();
+    let live_ids: CompactSet<u64> = stack.iter().map(|s| s.instance.0).collect();
 
     // 1. Emit teardowns for any rows that were popped since the peer's last sync.
     let mut popped_drops: Vec<(u64, Vec<Operation>)> = Vec::new();
     for old_iv in &peer.view.instances {
         let old_id = old_iv.instance.0;
         let old_bottom = peer.last_page_bottom.get(&old_id).copied().unwrap_or(old_id);
-        let next_entry = peer.surface_next_ids.entry(old_bottom).or_insert(1);
-        *next_entry = (*next_entry).max(old_iv.next_id);
+        if let Some(next_entry) = peer.surface_next_ids.get_or_insert(old_bottom, 1) {
+            *next_entry = (*next_entry).max(old_iv.next_id);
+        }
 
         if live_ids.contains(&old_id) {
             continue;
@@ -455,7 +472,7 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
                 peer.fields.surface_written(plan, view_after, comp, *instance, writes);
             }
             let overlay_z = crate::session::overlay_row_z(t, &stack, *instance);
-            let empty_remaps = BTreeMap::new();
+            let empty_remaps = CompactMap::new();
             let (existing_boxes, existing_styles) = if overlay_z.is_some() {
                 crate::session::overlay_root_ids_in_engine_space(plan, &stack, view_after, &empty_remaps, *instance)
             } else {
@@ -501,8 +518,9 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
         if let Some(comp) = stack.iter().find(|s| s.instance == inst).and_then(|s| s.component(t)) {
             peer.last_component.insert(inst.0, comp);
         }
-        let next_entry = peer.surface_next_ids.entry(bottom).or_insert(1);
-        *next_entry = (*next_entry).max(peer_iv.next_id);
+        if let Some(next_entry) = peer.surface_next_ids.get_or_insert(bottom, 1) {
+            *next_entry = (*next_entry).max(peer_iv.next_id);
+        }
     }
     peer.view = result.view;
     Ok(())
@@ -587,7 +605,7 @@ pub(crate) fn sync_all_peers(session: &mut Session) {
     if session.peers.is_empty() {
         return;
     }
-    let ids: Vec<DisplayId> = session.peers.keys().copied().collect();
+    let ids: Vec<DisplayId> = session.peers.keys().collect();
     for id in ids {
         if let Some(mut peer) = session.peers.remove(&id) {
             let _ = sync_one_peer(session, &mut peer);
@@ -603,10 +621,10 @@ pub(crate) fn rebuild_all_peers_after_adopt(session: &mut Session, old_plan: &Pl
     }
     let is_empty_surface = session.is_empty_surface();
     let new_stack = on_stack(session.device.alive.copy.as_ref());
-    let live_ids: BTreeSet<u64> = new_stack.iter().map(|s| s.instance.0).collect();
+    let live_ids: CompactSet<u64> = new_stack.iter().map(|s| s.instance.0).collect();
     let env = session.device.alive.view.environment.clone();
 
-    let ids: Vec<DisplayId> = session.peers.keys().copied().collect();
+    let ids: Vec<DisplayId> = session.peers.keys().collect();
     for id in ids {
         let Some(mut peer) = session.peers.remove(&id) else { continue };
         // Drop old peer trees on pages that remain live, preserving strictly
@@ -616,8 +634,9 @@ pub(crate) fn rebuild_all_peers_after_adopt(session: &mut Session, old_plan: &Pl
             for old_iv in &peer.view.instances {
                 let old_id = old_iv.instance.0;
                 let old_bottom = peer.last_page_bottom.get(&old_id).copied().unwrap_or(old_id);
-                let next_entry = peer.surface_next_ids.entry(old_bottom).or_insert(1);
-                *next_entry = (*next_entry).max(old_iv.next_id);
+                if let Some(next_entry) = peer.surface_next_ids.get_or_insert(old_bottom, 1) {
+                    *next_entry = (*next_entry).max(old_iv.next_id);
+                }
                 if live_ids.contains(&old_bottom)
                     && let Some(&old_comp) = peer.last_component.get(&old_id)
                     && let Ok(ops) = surface_drop_operations(old_plan, old_comp, old_iv)
@@ -688,7 +707,7 @@ pub(crate) fn mirror_seek_keyframes_to_peers(
         return;
     }
 
-    let ids: Vec<DisplayId> = session.peers.keys().copied().collect();
+    let ids: Vec<DisplayId> = session.peers.keys().collect();
     let page_live = page_entries(session.plan.tables(), &stack, Instance(bottom));
     for id in ids {
         let Some(mut peer) = session.peers.remove(&id) else { continue };
@@ -700,7 +719,7 @@ pub(crate) fn mirror_seek_keyframes_to_peers(
                     peer_writes.push(Write::End { at: ep, motion: mid });
                 }
             }
-            let already_paused: BTreeSet<u64> = peer
+            let already_paused: CompactSet<u64> = peer
                 .paused_scrub_motions
                 .get(&presentation.instance)
                 .map(|v| v.iter().map(|(_, m)| *m).collect())
@@ -760,17 +779,17 @@ pub(crate) fn mirror_seek_keyframes_to_peers(
                 && let Ok(ops) = surface_operations(&peer_writes)
             {
                 peer.push_ops(presentation.instance, ops, true);
-                if !newly_paused.is_empty() {
-                    peer.paused_scrub_motions
-                        .entry(presentation.instance)
-                        .or_default()
-                        .extend(newly_paused);
+                if !newly_paused.is_empty()
+                    && let Some(list) = peer.paused_scrub_motions.get_or_default(presentation.instance)
+                {
+                    list.extend(newly_paused);
                 }
                 if !new_resumed.is_empty() {
                     peer.resume_motions.insert(presentation.instance, new_resumed);
                 }
-                if !new_cached_defs.is_empty() {
-                    let cache = peer.scrub_defs.entry(bottom).or_default();
+                if !new_cached_defs.is_empty()
+                    && let Some(cache) = peer.scrub_defs.get_or_default(bottom)
+                {
                     for (k, def_id) in new_cached_defs {
                         cache.insert(k, def_id);
                     }
@@ -798,13 +817,13 @@ pub(crate) fn mirror_release_keyframes_to_peers(session: &mut Session, presentat
         return;
     };
 
-    let ids: Vec<DisplayId> = session.peers.keys().copied().collect();
+    let ids: Vec<DisplayId> = session.peers.keys().collect();
     for id in ids {
         let Some(mut peer) = session.peers.remove(&id) else { continue };
         let resumed_list = peer.resume_motions.remove(&presentation.instance).unwrap_or_default();
         let paused_list = peer.paused_scrub_motions.remove(&presentation.instance).unwrap_or_default();
         if !resumed_list.is_empty() || !paused_list.is_empty() {
-            let paused_ids: BTreeSet<u64> = paused_list.iter().map(|(_, m)| *m).collect();
+            let paused_ids: CompactSet<u64> = paused_list.iter().map(|(_, m)| *m).collect();
             let mut restart_writes = Vec::new();
             for (ep, mid) in resumed_list {
                 restart_writes.push(Write::End { at: ep, motion: mid });
@@ -892,7 +911,7 @@ pub(crate) fn mirror_presentation_frame_to_peers(
     if session.peers.is_empty() || !session.is_empty_surface() {
         return;
     }
-    let ids: Vec<DisplayId> = session.peers.keys().copied().collect();
+    let ids: Vec<DisplayId> = session.peers.keys().collect();
     for id in ids {
         let Some(mut peer) = session.peers.remove(&id) else { continue };
         let mut ops = Vec::new();
@@ -929,7 +948,7 @@ pub(crate) fn mirror_presentation_end_to_peers(
     if session.peers.is_empty() || !session.is_empty_surface() {
         return;
     }
-    let ids: Vec<DisplayId> = session.peers.keys().copied().collect();
+    let ids: Vec<DisplayId> = session.peers.keys().collect();
     for id in ids {
         let Some(mut peer) = session.peers.remove(&id) else { continue };
         let mut ops = Vec::new();

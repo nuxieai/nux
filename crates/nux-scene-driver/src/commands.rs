@@ -396,8 +396,8 @@ pub struct CommandBufferMediaAssets {
 /// [`command_buffer_media_assets`] with a persistent per-page `video_ids` set
 /// so later-round `Video.assetId` updates are never misclassified as images.
 pub fn command_buffer_image_assets(buffer: &[u8]) -> Vec<String> {
-    let mut video_ids = std::collections::BTreeSet::new();
-    command_buffer_media_assets(buffer, &mut video_ids).images
+    let mut video_ids = primer_plan::compact_map::CompactSet::new();
+    command_buffer_media_assets_compact(buffer, &mut video_ids).images
 }
 
 /// Distinct non-empty video asset names referenced by `Command::Set` records
@@ -408,8 +408,8 @@ pub fn command_buffer_image_assets(buffer: &[u8]) -> Vec<String> {
 /// For multi-round command streams on a live page, use
 /// [`command_buffer_media_assets`] with a persistent per-page `video_ids` set.
 pub fn command_buffer_video_assets(buffer: &[u8]) -> Vec<String> {
-    let mut video_ids = std::collections::BTreeSet::new();
-    command_buffer_media_assets(buffer, &mut video_ids).videos
+    let mut video_ids = primer_plan::compact_map::CompactSet::new();
+    command_buffer_media_assets_compact(buffer, &mut video_ids).videos
 }
 
 /// Extracts distinct non-empty image/poster and video asset names from an
@@ -422,9 +422,56 @@ pub fn command_buffer_video_assets(buffer: &[u8]) -> Vec<String> {
 /// with `Image.assetId`) are always classified into `videos`, never `images`.
 /// Malformed or unrecognized buffers return whatever valid records precede the
 /// anomaly without panicking.
+trait VideoIdSet {
+    fn insert_id(&mut self, id: u64);
+    fn remove_id(&mut self, id: u64);
+    fn contains_id(&self, id: u64) -> bool;
+}
+
+impl VideoIdSet for std::collections::BTreeSet<u64> {
+    fn insert_id(&mut self, id: u64) {
+        self.insert(id);
+    }
+    fn remove_id(&mut self, id: u64) {
+        self.remove(&id);
+    }
+    fn contains_id(&self, id: u64) -> bool {
+        self.contains(&id)
+    }
+}
+
+impl VideoIdSet for primer_plan::compact_map::CompactSet<u64> {
+    fn insert_id(&mut self, id: u64) {
+        self.insert(id);
+    }
+    fn remove_id(&mut self, id: u64) {
+        self.remove(&id);
+    }
+    fn contains_id(&self, id: u64) -> bool {
+        self.contains(&id)
+    }
+}
+
 pub fn command_buffer_media_assets(
     buffer: &[u8],
     video_ids: &mut std::collections::BTreeSet<u64>,
+) -> CommandBufferMediaAssets {
+    command_buffer_media_assets_with(buffer, video_ids)
+}
+
+/// Companion to [`command_buffer_media_assets`] backed by [`CompactSet<u64>`]
+/// so internal callers share the `BTreeMap<u64, u32>` index instead of
+/// monomorphizing `BTreeSet<u64>`.
+pub fn command_buffer_media_assets_compact(
+    buffer: &[u8],
+    video_ids: &mut primer_plan::compact_map::CompactSet<u64>,
+) -> CommandBufferMediaAssets {
+    command_buffer_media_assets_with(buffer, video_ids)
+}
+
+fn command_buffer_media_assets_with(
+    buffer: &[u8],
+    video_ids: &mut dyn VideoIdSet,
 ) -> CommandBufferMediaAssets {
     const HEADER_LEN: usize = 24;
     const CREATE_MIN_LEN: usize = 20; // 8 record header + 8 id + 2 kind + 2 pad
@@ -456,8 +503,10 @@ pub fn command_buffer_media_assets(
         return out;
     }
 
-    let mut seen_images = std::collections::BTreeSet::new();
-    let mut seen_videos = std::collections::BTreeSet::new();
+    let mut seen_images: primer_plan::compact_map::CompactSet<&str> =
+        primer_plan::compact_map::CompactSet::new();
+    let mut seen_videos: primer_plan::compact_map::CompactSet<&str> =
+        primer_plan::compact_map::CompactSet::new();
     let mut offset = HEADER_LEN;
     while offset < total {
         let Some(rec_head) = buffer.get(offset..offset.saturating_add(8)) else {
@@ -490,7 +539,7 @@ pub fn command_buffer_media_assets(
                 if let (Some(id), Some(kind)) = (id, kind)
                     && kind == crate::VIDEO_TYPE_KEY
                 {
-                    video_ids.insert(id);
+                    video_ids.insert_id(id);
                 }
             }
         } else if tag == TAG_DROP && len >= DROP_MIN_LEN {
@@ -503,7 +552,7 @@ pub fn command_buffer_media_assets(
                 if ref_tag == Some(REF_ID)
                     && let Some(id) = ref_id
                 {
-                    video_ids.remove(&id);
+                    video_ids.remove_id(id);
                 }
             }
         } else if tag == TAG_SET && len >= SET_PREFIX_LEN {
@@ -514,7 +563,7 @@ pub fn command_buffer_media_assets(
                     .and_then(|s| <[u8; 8]>::try_from(s).ok())
                     .map(u64::from_le_bytes);
                 let is_video_obj =
-                    ref_tag == Some(REF_ID) && ref_id.is_some_and(|id| video_ids.contains(&id));
+                    ref_tag == Some(REF_ID) && ref_id.is_some_and(|id| video_ids.contains_id(id));
                 let prop = rec
                     .get(20..22)
                     .and_then(|s| <[u8; 2]>::try_from(s).ok())
@@ -543,10 +592,10 @@ pub fn command_buffer_media_assets(
                     && let Ok(name) = core::str::from_utf8(name_bytes)
                 {
                     if is_video {
-                        if seen_videos.insert(name.to_owned()) {
+                        if seen_videos.insert(name) {
                             out.videos.push(name.to_owned());
                         }
-                    } else if seen_images.insert(name.to_owned()) {
+                    } else if seen_images.insert(name) {
                         out.images.push(name.to_owned());
                     }
                 }

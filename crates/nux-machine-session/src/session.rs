@@ -55,7 +55,11 @@
 
 use core::fmt::Write as _;
 use core::mem;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+#[cfg(test)]
+use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashSet, VecDeque};
+
+use primer_plan::compact_map::{CompactMap, CompactSet, EncodedMap, SortedVecMap};
 
 use nux_client_host::device_resource::DEVICE;
 use nux_client_host::{BeforeStart, Device, DiskError, LetGo, OnDisk, Track};
@@ -72,11 +76,11 @@ use primer_plan::{
     property::{look as plan_look, words},
 };
 use nux_scene_driver::{
-    DrawnField, Fields, Half, IslandState, LocatedIsland, Operation, Phase, PressReport, PressTarget, Report, ResolvedCarryPair, ResolvedFlightPair, ResolvedSharedPairs, SceneTarget, Segment, SelectDisplayKey, Stacked, SurfaceFlightCopy, SwipeDirection, SwipeReport, SwipeTarget, Uncarried,
-    find_handler, live_control_state, platform_control_at, resolve_surface_shared_pairs, row_key, select_menu_css_id_at, select_menu_for_press, sync_dynamic_select_displays,
+    DrawnField, Fields, Half, IslandState, LocatedIsland, Operation, Phase, PressReport, PressTarget, Report, ResolvedCarryPair, ResolvedFlightPair, ResolvedSharedPairs, SceneTarget, Segment, SelectDisplayCache, Stacked, SurfaceFlightCopy, SwipeDirection, SwipeReport, SwipeTarget, Uncarried,
+    find_handler, live_control_state, platform_control_at, resolve_surface_shared_pairs, row_key, select_menu_css_id_at, select_menu_for_press, sync_dynamic_select_displays_cached,
     surface_begin_flights_operations, surface_carried_path_root, surface_drop_flight_records_operations, surface_drop_operations_excluding_views, surface_end_flights_operations, surface_field_heard,
     surface_opacity_operations, surface_opacity_operations_excluding_views, surface_operations, surface_presentation_progress_operations, surface_press_heard, surface_report_heard, surface_row_operations_with_roots, surface_row_root, surface_row_root_box_and_style_ids,
-    surface_row_root_opacities, surface_script_event_heard, surface_shared_elements, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_transition_drag_operations, surface_video_events_armed, surface_video_heard,
+    surface_row_root_opacities_compact, surface_script_event_heard, surface_shared_elements, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_transition_drag_operations, surface_video_events_armed, surface_video_heard,
     VIDEO_TYPE_KEY, VideoEvent,
 };
 
@@ -507,7 +511,7 @@ pub struct Session {
     /// scoped per `Instance` (`instance.0`) across steps so `Write::SetId(206)`
     /// distinguishes video assets from image assets across rounds without
     /// cross-instance id collisions.
-    created_video_ids: BTreeMap<u64, BTreeSet<u64>>,
+    created_video_ids: CompactMap<u64, CompactSet<u64>>,
     /// Distinct non-empty runtime image asset names referenced by command
     /// `Image.assetId` or `Video.posterAssetId` writes that are not static
     /// `SceneAsset::Picture` entries, in deterministic first-seen order (UNIV-8019).
@@ -520,7 +524,7 @@ pub struct Session {
     runtime_video_set: HashSet<String>,
     /// Last delivered `timeupdate` timestamp (ms) per `(instance, target_kind, id)`,
     /// enforcing [`VIDEO_TIMEUPDATE_MIN_INTERVAL_MS`] throttling (~4 Hz).
-    video_timeupdate_at: BTreeMap<(u64, u8, u64), i64>,
+    video_timeupdate_at: CompactMap<u64, CompactMap<(u64, u64), i64>>,
     /// What each text field shows beside what the machine last wrote.
     pub(crate) fields: Fields,
     /// Each island of what is shown, with its engine path, as [`Fields`]
@@ -535,7 +539,7 @@ pub struct Session {
     open_selects: Vec<OpenSelect>,
     /// Last synced trigger display text for `select` elements holding `for`-generated
     /// `option` children: `(instance, key) -> (last_machine_written, last_shown)`.
-    select_displays: BTreeMap<(u64, SelectDisplayKey), (String, String)>,
+    select_displays: SelectDisplayCache,
     /// How many Journeys this session has started: each start that makes a
     /// record begins the next.
     pub(crate) journey: u64,
@@ -555,17 +559,17 @@ pub struct Session {
     /// its instance, until the page's round after the host says it has
     /// left ([`Leaving`]): drawn over the rows it left above, so none of
     /// them is the top of the page until it is removed.
-    leaving: BTreeMap<u64, Leaving>,
+    leaving: CompactMap<u64, Leaving>,
     /// Rows removed from each native page during its last engine step, by
     /// the page's bottom instance: kept across the step's rounds and until
     /// the page's next step begins (`Session::round` with `first == true`),
     /// so reports in later rounds of the same step and deferred swipes
     /// ([`Delivery::scene_swipe`]) from a row removed in that step are
     /// passed over instead of faulting the session.
-    removed: BTreeMap<u64, BTreeSet<u64>>,
+    removed: CompactMap<u64, CompactSet<u64>>,
     /// The half of its step each row's machine said had ended, by its
     /// instance, since the host last wrote its phase.
-    halves: BTreeMap<u64, Half>,
+    halves: CompactMap<u64, Half>,
     /// Each row presented inside a native page whose phase the host has not
     /// yet written, by its instance. What is held for it (its mount, its
     /// size and place, and every write the machine made for it since) is
@@ -573,12 +577,12 @@ pub struct Session {
     /// releases it ([`Session::write_phase`]), so the page's next round
     /// mounts the row and applies its phase together. It is not drawn, has
     /// no islands and owes no round until then.
-    waiting: BTreeSet<u64>,
+    waiting: CompactSet<u64>,
     /// Empty-surface in-scene rows presented over a page's bottom entry whose
     /// initial command writes have not yet been applied in any round. Cleared
     /// once applied in [`Session::apply_page`]; popped rows still in this set
     /// were never mounted and are forgotten without emitting teardown drops.
-    surface_unmounted: BTreeSet<u64>,
+    surface_unmounted: CompactSet<u64>,
     /// Parentless definition `Create` + `SetId` operations allocated by each
     /// unmounted empty-surface in-scene row (tagged with their original causal
     /// sequence number, highest created def ID, and created def ID set).
@@ -586,14 +590,14 @@ pub struct Session {
     /// later non-waiting/leaving row on the same page that references them or
     /// advances the engine's ID mark past them, and salvaged onto the native
     /// page's bottom row if the row is popped before mounting.
-    surface_unmounted_defs: BTreeMap<u64, Vec<PendingSurfaceDef>>,
+    surface_unmounted_defs: CompactMap<u64, Vec<PendingSurfaceDef>>,
     /// Parentless definition `Create` + `SetId` batches orphaned when an
     /// unmounted in-scene row is popped before mounting, keyed by the native
     /// page's bottom instance. Flushed in original causal order whenever a
     /// later non-waiting/leaving row on that page references them or advances
     /// the engine's monotonic ID mark past them, so popping a later waiting row
     /// never advances the artboard's ID mark past an earlier still-waiting row.
-    surface_orphaned_defs: BTreeMap<u64, Vec<PendingSurfaceDef>>,
+    surface_orphaned_defs: CompactMap<u64, Vec<PendingSurfaceDef>>,
     /// Empty-surface waiting rows whose command batches were already pre-flushed
     /// onto the shared artboard to preserve the engine's strictly ascending ID
     /// mark when a later row/operation on the same page ran first, mapped to the
@@ -603,17 +607,17 @@ pub struct Session {
     /// steps mutate `self.held[row]` (e.g., swapping a conditional root `X -> Y`)
     /// and the row is popped while still waiting, [`Session::leave`] tears down
     /// the actually-emitted `X` instead of uncreated `Y`.
-    surface_pre_flushed: BTreeMap<u64, InstanceView>,
+    surface_pre_flushed: CompactMap<u64, InstanceView>,
     /// Subset of `surface_pre_flushed` waiting rows that were put to sleep by
     /// [`Session::apply_page`] because the machine still considered them awake
     /// (not covered by a higher row). Woken when `write_phase` releases them
     /// (unless covered before then).
-    surface_pre_slept: BTreeSet<u64>,
+    surface_pre_slept: CompactSet<u64>,
     /// Per-row ID-allocation bounds (`Create`, `Play`, `PlayFollow`) and
     /// referenced definition IDs across currently held empty-surface operations
     /// so [`Session::apply_page`] preserves strict monotonic ID ordering and
     /// definition availability across waiting and orphaned rows on the same page.
-    surface_held_refs: BTreeMap<u64, SurfaceHeldMeta>,
+    surface_held_refs: CompactMap<u64, SurfaceHeldMeta>,
     /// Monotonic sequence counter for empty-surface operations held across rows
     /// of a shared artboard so [`Session::apply_page`] replays cross-row
     /// commands (such as forward and back `MoveId` carries) in exact causal
@@ -621,21 +625,21 @@ pub struct Session {
     pub(crate) surface_seq: u64,
     /// Per-instance sequence numbers matching `self.held[instance]` on empty
     /// surfaces.
-    pub(crate) surface_held_seq: BTreeMap<u64, Vec<u64>>,
+    pub(crate) surface_held_seq: CompactMap<u64, Vec<u64>>,
     /// Empty-surface `presentation="move"` rows whose entering forward carry
     /// (`Delivery::row_begun`) actually transferred a living instance into the
     /// row. Only rows in this set may back-carry on exit so popping before
     /// entering `row_begun` never overwrites the lower row with an untouched
     /// placeholder.
-    surface_carried_in: BTreeSet<u64>,
+    surface_carried_in: CompactSet<u64>,
     /// Per-instance `(other_row_id, lower_path, upper_path)` transfers that
     /// actually carried into an entering row, so reverse exit only carries an
     /// instance back to its original lower identity even if dynamic keys change.
-    surface_carried_paths: BTreeMap<u64, Vec<(u64, Vec<nux_machine::Step>, Vec<nux_machine::Step>)>>,
+    surface_carried_paths: CompactMap<u64, Vec<(u64, Vec<nux_machine::Step>, Vec<nux_machine::Step>)>>,
     /// Active timed empty-surface `fade` / `custom` transitions keyed by the
     /// transitioning row's instance id. Driven directly from `Session::now`
     /// in [`Session::apply_page`].
-    surface_fades: BTreeMap<u64, SurfaceFade>,
+    surface_fades: CompactMap<u64, SurfaceFade>,
     /// Active Wake-Beneath Lazy-Commit interactive back/dismiss gesture on an
     /// in-scene `"custom"` or `"fade"` route (spec §5.3). Zero `Record` mutation
     /// occurs until the spring settles to commit (`p = 0.0`).
@@ -650,7 +654,7 @@ pub struct Session {
     /// Rows whose exit transition already settled interactively to `0.0`: when
     /// `leave` sees an instance in this set, it marks `Leaving.left = true` so
     /// no second exit animation replays.
-    already_settled_exits: BTreeSet<u64>,
+    already_settled_exits: CompactSet<u64>,
     /// FIFO queue of external events (`CallArrival`, `Wake`, programmatic
     /// deliveries) held while `interactive_back` or `native_interactive` is
     /// active (`UNIV-5611`), flushed in order once the gesture settles.
@@ -661,7 +665,7 @@ pub struct Session {
     /// Last applied `(mode_bits, travel.to_bits())` emitted via
     /// `PROP_TRANSITION_DRAG_MODE`/`TRAVEL` per live in-scene route instance so
     /// unchanged frames emit zero redundant drag-config ops.
-    last_transition_drag: BTreeMap<u64, (u32, u32)>,
+    last_transition_drag: CompactMap<u64, (u32, u32)>,
     /// Entering `custom` or `fade` instances whose transition just landed in
     /// this round and should deliver `EventKind::PresentationEnd` if their
     /// route defines `presentationend=`.
@@ -670,47 +674,47 @@ pub struct Session {
     /// `LiveFlight` records on empty surfaces, synchronized with
     /// `nux-machine`'s shared `InstanceView::next_id` sequence on each native
     /// page so `IdMark` stays strictly monotonic across push/pop/push cycles.
-    pub(crate) surface_flight_next_ids: BTreeMap<u64, u64>,
+    pub(crate) surface_flight_next_ids: CompactMap<u64, u64>,
     /// `LiveFlight` record IDs kept alive across an interrupted `Phase::Idle`
     /// (keyed by native page bottom instance id) so the immediately following
     /// reverse `BeginFlights` can snapshot `live_end()` with zero snap before
     /// dropping the superseded records.
-    surface_interrupted_flight_records: BTreeMap<u64, Vec<u64>>,
+    surface_interrupted_flight_records: CompactMap<u64, Vec<u64>>,
     /// Live applied per-copy flight controls (`fade`, `root_opacity`, `corners`)
     /// stashed alongside `surface_interrupted_flight_records` (keyed by
     /// `page -> element_id`) so reverse/redirected flights seed smoothly from
     /// the exact interrupted values instead of snapping to resting endpoints.
-    surface_interrupted_flight_states: BTreeMap<u64, BTreeMap<u64, InterruptedSurfaceFlight>>,
+    surface_interrupted_flight_states: CompactMap<u64, CompactMap<u64, InterruptedSurfaceFlight>>,
     /// One-shot empty-surface post-transition operations (restoring rest
     /// opacity, landing flights, and sleeping a covered underlying row on
     /// `Phase::Idle` or interrupted cleanup), keyed by native page bottom
     /// instance id.
-    surface_pending_ops: BTreeMap<u64, Vec<Operation>>,
+    surface_pending_ops: CompactMap<u64, Vec<Operation>>,
     /// Where each row shown inside a native page arrived, by its instance
     /// ([`Arrival`]).
-    arrived: BTreeMap<u64, Arrival>,
+    arrived: CompactMap<u64, Arrival>,
     /// The step each row's last entering or exiting phase write chose, by
     /// its instance, beside whether the row had left: what it plays from
     /// that write until its next one, whatever the environment says
     /// meanwhile ([`Session::write_phase`]).
-    steps: BTreeMap<u64, (bool, Played)>,
+    steps: CompactMap<u64, (bool, Played)>,
     /// The rows whose step the host has said began since their last
     /// entering or exiting phase write ([`Delivery::row_begun`]): the one
     /// place that says whether a step was begun, so a step carries once.
-    begun: BTreeSet<u64>,
+    begun: CompactSet<u64>,
     /// Per-native-page bijection between `nux_machine`'s contiguous view IDs
     /// and the engine's actual live object IDs after [`Session::adopt`].
-    pub(crate) id_remaps: BTreeMap<u64, IdRemap>,
+    pub(crate) id_remaps: CompactMap<u64, IdRemap>,
     /// Active per-presentation keyframes scrub / hold state (Goal 2 Ask A2).
-    pub(crate) keyframes_holds: BTreeMap<u64, crate::scrub::KeyframesHold>,
+    pub(crate) keyframes_holds: CompactMap<u64, crate::scrub::KeyframesHold>,
     /// Bounded cache of scrub-resume definition IDs per native page (UNIV-8388).
-    pub(crate) scrub_defs: BTreeMap<u64, BTreeMap<crate::scrub::ScrubDefKey, u64>>,
+    pub(crate) scrub_defs: CompactMap<u64, SortedVecMap<crate::scrub::ScrubDefKey, u64>>,
     /// Currently hovered target per native page bottom instance (Goal 2 Ask A9).
-    pub(crate) hovered: BTreeMap<u64, crate::input::HoveredTarget>,
+    pub(crate) hovered: CompactMap<u64, crate::input::HoveredTarget>,
     /// Tracked `(offset_x, offset_y)` per `(page_bottom, scroll_constraint_engine_id)` (Goal 2 Ask A9).
-    pub(crate) scroll_offsets: BTreeMap<(u64, u64), (f32, f32)>,
+    pub(crate) scroll_offsets: CompactMap<(u64, u64), (f32, f32)>,
     /// Attached secondary displays (e.g. Duo fold peer) sharing this running session (Goal 2 Ask A3a).
-    pub(crate) peers: BTreeMap<crate::peer::DisplayId, crate::peer::PeerDisplay>,
+    pub(crate) peers: EncodedMap<crate::peer::DisplayId, crate::peer::PeerDisplay>,
     /// Monotonic counter for allocating [`crate::peer::DisplayId`]s (`>= 1`).
     pub(crate) next_peer_display_id: u64,
     /// When `true` ([`Session::open_standalone`]), runs purely locally with
@@ -731,7 +735,7 @@ struct PendingSurfaceDef {
     seq: u64,
     min_def_id: u64,
     max_def_id: u64,
-    def_ids: BTreeSet<u64>,
+    def_ids: CompactSet<u64>,
     op: Operation,
 }
 
@@ -1254,7 +1258,7 @@ struct SurfaceHeldMeta {
     min_alloc: Option<u64>,
     max_alloc: u64,
     has_move: bool,
-    refs: BTreeSet<u64>,
+    refs: CompactSet<u64>,
 }
 
 impl SurfaceHeldMeta {
@@ -1468,7 +1472,7 @@ pub(crate) fn overlay_root_ids_in_engine_space(
     plan: &Plan,
     stack: &[OnStack],
     view: &View,
-    id_remaps: &BTreeMap<u64, IdRemap>,
+    id_remaps: &CompactMap<u64, IdRemap>,
     instance: Instance,
 ) -> (Vec<u64>, Vec<u64>) {
     let t = plan.tables();
@@ -2514,57 +2518,57 @@ impl Session {
             held: Held::new(),
             static_pictures,
             static_videos,
-            created_video_ids: BTreeMap::new(),
+            created_video_ids: CompactMap::new(),
             runtime_images: Vec::new(),
             runtime_image_set: HashSet::new(),
             runtime_videos: Vec::new(),
             runtime_video_set: HashSet::new(),
-            video_timeupdate_at: BTreeMap::new(),
+            video_timeupdate_at: CompactMap::new(),
             fields: Fields::new(),
             islands: Vec::new(),
             drawn_fields: Vec::new(),
             open_selects: Vec::new(),
-            select_displays: BTreeMap::new(),
+            select_displays: SelectDisplayCache::new(),
             journey: 0,
             world: World::new(),
             dropped: String::new(),
             declined: None,
-            leaving: BTreeMap::new(),
-            removed: BTreeMap::new(),
-            halves: BTreeMap::new(),
-            waiting: BTreeSet::new(),
-            surface_unmounted: BTreeSet::new(),
-            surface_unmounted_defs: BTreeMap::new(),
-            surface_orphaned_defs: BTreeMap::new(),
-            surface_pre_flushed: BTreeMap::new(),
-            surface_pre_slept: BTreeSet::new(),
-            surface_held_refs: BTreeMap::new(),
+            leaving: CompactMap::new(),
+            removed: CompactMap::new(),
+            halves: CompactMap::new(),
+            waiting: CompactSet::new(),
+            surface_unmounted: CompactSet::new(),
+            surface_unmounted_defs: CompactMap::new(),
+            surface_orphaned_defs: CompactMap::new(),
+            surface_pre_flushed: CompactMap::new(),
+            surface_pre_slept: CompactSet::new(),
+            surface_held_refs: CompactMap::new(),
             surface_seq: 0,
-            surface_held_seq: BTreeMap::new(),
-            surface_carried_in: BTreeSet::new(),
-            surface_carried_paths: BTreeMap::new(),
-            surface_fades: BTreeMap::new(),
+            surface_held_seq: CompactMap::new(),
+            surface_carried_in: CompactSet::new(),
+            surface_carried_paths: CompactMap::new(),
+            surface_fades: CompactMap::new(),
             interactive_back: None,
             native_interactive: None,
             pending_interactive_commits: Vec::new(),
-            already_settled_exits: BTreeSet::new(),
+            already_settled_exits: CompactSet::new(),
             queued_external: VecDeque::new(),
             bypass_interactive_fence: false,
-            last_transition_drag: BTreeMap::new(),
+            last_transition_drag: CompactMap::new(),
             pending_presentation_ends: Vec::new(),
-            surface_flight_next_ids: BTreeMap::new(),
-            surface_interrupted_flight_records: BTreeMap::new(),
-            surface_interrupted_flight_states: BTreeMap::new(),
-            surface_pending_ops: BTreeMap::new(),
-            arrived: BTreeMap::new(),
-            steps: BTreeMap::new(),
-            begun: BTreeSet::new(),
-            id_remaps: BTreeMap::new(),
-            keyframes_holds: BTreeMap::new(),
-            scrub_defs: BTreeMap::new(),
-            hovered: BTreeMap::new(),
-            scroll_offsets: BTreeMap::new(),
-            peers: BTreeMap::new(),
+            surface_flight_next_ids: CompactMap::new(),
+            surface_interrupted_flight_records: CompactMap::new(),
+            surface_interrupted_flight_states: CompactMap::new(),
+            surface_pending_ops: CompactMap::new(),
+            arrived: CompactMap::new(),
+            steps: CompactMap::new(),
+            begun: CompactSet::new(),
+            id_remaps: CompactMap::new(),
+            keyframes_holds: CompactMap::new(),
+            scrub_defs: CompactMap::new(),
+            hovered: CompactMap::new(),
+            scroll_offsets: CompactMap::new(),
+            peers: EncodedMap::new(),
             next_peer_display_id: 1,
             standalone,
             last_round_refusal: None,
@@ -2728,7 +2732,7 @@ impl Session {
 
     /// Currently attached peer display IDs.
     pub fn peer_displays(&self) -> Vec<crate::peer::DisplayId> {
-        self.peers.keys().copied().collect()
+        self.peers.keys().collect()
     }
 
     /// The viewport configuration for an attached peer display, if attached.
@@ -2819,7 +2823,9 @@ impl Session {
     }
 
     pub(crate) fn record_surface_held_refs(&mut self, instance: u64, writes: &[nux_machine::Write]) {
-        let meta = self.surface_held_refs.entry(instance).or_default();
+        let Some(meta) = self.surface_held_refs.get_or_default(instance) else {
+            return;
+        };
         for write in writes {
             match write {
                 nux_machine::Write::Create { id, .. } => {
@@ -2845,18 +2851,16 @@ impl Session {
     }
 
     pub(crate) fn remap_steps(&mut self, map_component: impl Fn(ComponentId) -> Option<ComponentId>) {
-        for (_, played) in self.steps.values_mut() {
-            match played {
-                Played::Move { beneath, .. } | Played::Carry { beneath, .. } => {
-                    if let Some(new_comp) = map_component(*beneath) {
-                        *beneath = new_comp;
-                    } else {
-                        *played = Played::Cut;
-                    }
+        self.steps.for_each_mut(|_, (_, played)| match played {
+            Played::Move { beneath, .. } | Played::Carry { beneath, .. } => {
+                if let Some(new_comp) = map_component(*beneath) {
+                    *beneath = new_comp;
+                } else {
+                    *played = Played::Cut;
                 }
-                Played::Cut | Played::Fade => {}
             }
-        }
+            Played::Cut | Played::Fade => {}
+        });
     }
 
     pub(crate) fn page_bottom_for(&self, instance: u64) -> u64 {
@@ -2971,11 +2975,14 @@ impl Session {
         let ops = surface_row_operations_with_roots(writes, overlay_z, &existing_boxes, &existing_styles).map_err(|_| ())?;
         self.record_surface_held_refs(inst_id, writes);
         let count = ops.len();
-        self.held.entry(inst_id).or_default().extend(ops);
-        let seqs = self.surface_held_seq.entry(inst_id).or_default();
-        for _ in 0..count {
-            self.surface_seq = self.surface_seq.saturating_add(1);
-            seqs.push(self.surface_seq);
+        if let Some(list) = self.held.get_or_default(inst_id) {
+            list.extend(ops);
+        }
+        if let Some(seqs) = self.surface_held_seq.get_or_default(inst_id) {
+            for _ in 0..count {
+                self.surface_seq = self.surface_seq.saturating_add(1);
+                seqs.push(self.surface_seq);
+            }
         }
         Ok(())
     }
@@ -3002,33 +3009,39 @@ impl Session {
 
     pub(crate) fn record_media_from_writes(&mut self, instance: u64, writes: &[nux_machine::Write]) {
         {
-            let entry = self.created_video_ids.entry(instance).or_default();
-            for write in writes {
-                match write {
-                    nux_machine::Write::Create { id, kind, .. } if *kind == VIDEO_TYPE_KEY => {
-                        entry.insert(*id);
-                    }
-                    nux_machine::Write::Drop { id, .. } => {
-                        if entry.remove(id) {
-                            self.video_timeupdate_at.remove(&(instance, 2, *id));
+            if let Some(entry) = self.created_video_ids.get_or_default(instance) {
+                for write in writes {
+                    match write {
+                        nux_machine::Write::Create { id, kind, .. } if *kind == VIDEO_TYPE_KEY => {
+                            entry.insert(*id);
                         }
+                        nux_machine::Write::Drop { id, .. } => {
+                            if entry.remove(id)
+                                && let Some(inst_map) = self.video_timeupdate_at.get_mut(&instance)
+                            {
+                                inst_map.remove(&(2, *id));
+                                if inst_map.is_empty() {
+                                    self.video_timeupdate_at.remove(&instance);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                if entry.is_empty() {
+                    self.created_video_ids.remove(&instance);
                 }
             }
-            if entry.is_empty() {
-                self.created_video_ids.remove(&instance);
-            }
         }
-        let empty_videos = BTreeSet::new();
+        let empty_videos = CompactSet::new();
         let instance_videos = self.created_video_ids.get(&instance).unwrap_or(&empty_videos);
-        for name in nux_scene_driver::referenced_image_assets_with_videos(writes, instance_videos) {
+        for name in nux_scene_driver::referenced_image_assets_with_videos_compact(writes, instance_videos) {
             if !self.runtime_image_set.contains(name) && !self.static_pictures.contains(name) {
                 self.runtime_image_set.insert(name.to_owned());
                 self.runtime_images.push(name.to_owned());
             }
         }
-        for name in nux_scene_driver::referenced_video_assets(writes, instance_videos) {
+        for name in nux_scene_driver::referenced_video_assets_compact(writes, instance_videos) {
             if !self.runtime_video_set.contains(name) && !self.static_videos.contains(name) {
                 self.runtime_video_set.insert(name.to_owned());
                 self.runtime_videos.push(name.to_owned());
@@ -3337,9 +3350,9 @@ impl Session {
         self.last_round_refusal = None;
         let shared = self.is_empty_surface();
         let env = self.device.alive.view.environment.clone();
-        for peer in self.peers.values_mut() {
+        self.peers.for_each_mut(|_, peer| {
             peer.clear_journey(shared, env.clone());
-        }
+        });
         self.fields = Fields::new();
     }
 
@@ -3668,8 +3681,10 @@ impl Session {
         let carried = carry(&self.plan, surface_order, &mut self.held, before, presented, effects);
         for effect in effects {
                 let Effect::Scene { instance, writes } = effect else { continue };
-                let meta = self.surface_held_refs.entry(instance.0).or_default();
-                let mut def_ids: BTreeSet<u64> = BTreeSet::new();
+                let Some(meta) = self.surface_held_refs.get_or_default(instance.0) else {
+                    continue;
+                };
+                let mut def_ids: CompactSet<u64> = CompactSet::new();
                 let mut min_def_id: Option<u64> = None;
                 let mut max_def_id: u64 = 0;
                 for write in writes {
@@ -3717,15 +3732,16 @@ impl Session {
                             .and_then(|s| s.last().copied())
                             .unwrap_or(self.surface_seq);
                         let min_def_id = min_def_id.unwrap_or(max_def_id);
-                        let entry = self.surface_unmounted_defs.entry(instance.0).or_default();
-                        for op in ops {
-                            entry.push(PendingSurfaceDef {
-                                seq: row_seq,
-                                min_def_id,
-                                max_def_id,
-                                def_ids: def_ids.clone(),
-                                op,
-                            });
+                        if let Some(entry) = self.surface_unmounted_defs.get_or_default(instance.0) {
+                            for op in ops {
+                                entry.push(PendingSurfaceDef {
+                                    seq: row_seq,
+                                    min_def_id,
+                                    max_def_id,
+                                    def_ids: def_ids.clone(),
+                                    op,
+                                });
+                            }
                         }
                     }
                 }
@@ -3757,7 +3773,7 @@ impl Session {
         self.surface_carried_paths.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
         self.surface_fades.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
         self.created_video_ids.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
-        self.video_timeupdate_at.retain(|(instance, _, _), _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
+        self.video_timeupdate_at.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
         self.surface_flight_next_ids.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
         self.surface_interrupted_flight_records.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
         self.surface_interrupted_flight_states.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
@@ -3771,7 +3787,7 @@ impl Session {
         });
         self.scroll_offsets.retain(|(page, _), _| presented.iter().any(|p| p.instance.0 == *page));
         self.open_selects.retain(|entry| presented.iter().any(|p| p.instance.0 == entry.instance));
-        self.select_displays.retain(|(inst, _), _| presented.iter().any(|p| p.instance.0 == *inst));
+        self.select_displays.retain_instances(|inst| presented.iter().any(|p| p.instance.0 == inst));
         self.arrived.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
         self.fields.retain(|instance| presented.iter().any(|p| p.instance == instance) || self.leaving.contains_key(&instance.0));
         match carried {
@@ -3900,17 +3916,22 @@ impl Session {
                     // ONLY the actually-emitted snapshot (never un-flushed
                     // `self.held` edits such as a conditional root swap `X -> Y`)
                     // on the bottom row without requiring `Session::left`.
-                    let bottom_ops = self.held.entry(bottom.0).or_default();
-                    let bottom_seqs = self.surface_held_seq.entry(bottom.0).or_default();
-                    for op in teardown {
-                        self.surface_seq = self.surface_seq.saturating_add(1);
-                        bottom_ops.push(op);
-                        bottom_seqs.push(self.surface_seq);
+                    if let (Some(bottom_ops), Some(bottom_seqs)) = (
+                        self.held.get_or_default(bottom.0),
+                        self.surface_held_seq.get_or_default(bottom.0),
+                    ) {
+                        for op in teardown {
+                            self.surface_seq = self.surface_seq.saturating_add(1);
+                            bottom_ops.push(op);
+                            bottom_seqs.push(self.surface_seq);
+                        }
                     }
                 }
             }
-            if !unmounted_defs.is_empty() {
-                self.surface_orphaned_defs.entry(bottom.0).or_default().extend(unmounted_defs);
+            if !unmounted_defs.is_empty()
+                && let Some(list) = self.surface_orphaned_defs.get_or_default(bottom.0)
+            {
+                list.extend(unmounted_defs);
             }
             return;
         }
@@ -4043,9 +4064,9 @@ impl Session {
         }
         let shared = self.is_empty_surface();
         let env = self.device.alive.view.environment.clone();
-        for peer in self.peers.values_mut() {
+        self.peers.for_each_mut(|_, peer| {
             peer.clear_journey(shared, env.clone());
-        }
+        });
         self.fields = Fields::new();
         self.islands.clear();
         self.drawn_fields.clear();
@@ -5027,7 +5048,9 @@ impl Session {
         if !record_ids.is_empty()
             && let Ok(end_ops) = surface_end_flights_operations(&record_ids)
         {
-            self.surface_pending_ops.entry(back.page).or_default().extend(end_ops);
+            if let Some(list) = self.surface_pending_ops.get_or_default(back.page) {
+                list.extend(end_ops);
+            }
         }
     }
 
@@ -5053,8 +5076,10 @@ impl Session {
         } else {
             None
         };
-        if !ops.is_empty() {
-            self.surface_pending_ops.entry(back.page).or_default().extend(ops);
+        if !ops.is_empty()
+            && let Some(list) = self.surface_pending_ops.get_or_default(back.page)
+        {
+            list.extend(ops);
         }
         crate::peer::mirror_presentation_end_to_peers(
             self,
@@ -5165,11 +5190,13 @@ impl Session {
         };
         let component = one.component;
         let last_view = one.last_view.take();
-        self.removed.entry(bottom).or_default().insert(instance);
+        if let Some(set) = self.removed.get_or_default(bottom) {
+            set.insert(instance);
+        }
         self.halves.remove(&instance);
         self.steps.remove(&instance);
         self.created_video_ids.remove(&instance);
-        self.video_timeupdate_at.retain(|(inst, _, _), _| *inst != instance);
+        self.video_timeupdate_at.remove(&instance);
         self.begun.remove(&instance);
         self.surface_carried_in.remove(&instance);
         self.surface_carried_paths.remove(&instance);
@@ -5189,7 +5216,9 @@ impl Session {
                 );
             if let Ok(teardown) = surface_drop_operations_excluding_views(&self.plan, component, view, surviving) {
                 let translated = self.translate_ops_for_page(bottom, teardown);
-                self.surface_pending_ops.entry(bottom).or_default().extend(translated);
+                if let Some(list) = self.surface_pending_ops.get_or_default(bottom) {
+                    list.extend(translated);
+                }
             }
         }
     }
@@ -5245,7 +5274,9 @@ impl Session {
         if !stashed.is_empty()
             && let Ok(ops) = surface_end_flights_operations(&stashed)
         {
-            self.surface_pending_ops.entry(page).or_default().extend(ops);
+            if let Some(list) = self.surface_pending_ops.get_or_default(page) {
+                list.extend(ops);
+            }
         }
     }
 
@@ -5330,29 +5361,32 @@ impl Session {
         let active_record_ids: Vec<u64> = active_copies.iter().map(|copy| copy.record_id).collect();
         if !active_record_ids.is_empty() {
             if keep_flights {
-                self.surface_interrupted_flight_records.entry(prev.page).or_default().extend(active_record_ids);
+                if let Some(list) = self.surface_interrupted_flight_records.get_or_default(prev.page) {
+                    list.extend(active_record_ids);
+                }
                 let p_clamped = prev.last_eased.clamp(0.0, 1.0);
                 let p_raw = prev.last_eased;
-                let states = self.surface_interrupted_flight_states.entry(prev.page).or_default();
-                for copy in &active_copies {
-                    let live_fade = copy.fade.0 + (copy.fade.1 - copy.fade.0) * p_clamped;
-                    let live_root_opacity = copy.root_opacity.0 + (copy.root_opacity.1 - copy.root_opacity.0) * p_clamped;
-                    let live_corners = copy.corners.map(|[a, b]| {
-                        [
-                            (a[0] + (b[0] - a[0]) * p_raw).max(0.0),
-                            (a[1] + (b[1] - a[1]) * p_raw).max(0.0),
-                            (a[2] + (b[2] - a[2]) * p_raw).max(0.0),
-                            (a[3] + (b[3] - a[3]) * p_raw).max(0.0),
-                        ]
-                    });
-                    states.insert(
-                        copy.element_id,
-                        InterruptedSurfaceFlight {
-                            fade: live_fade,
-                            root_opacity: live_root_opacity,
-                            corners: live_corners,
-                        },
-                    );
+                if let Some(states) = self.surface_interrupted_flight_states.get_or_default(prev.page) {
+                    for copy in &active_copies {
+                        let live_fade = copy.fade.0 + (copy.fade.1 - copy.fade.0) * p_clamped;
+                        let live_root_opacity = copy.root_opacity.0 + (copy.root_opacity.1 - copy.root_opacity.0) * p_clamped;
+                        let live_corners = copy.corners.map(|[a, b]| {
+                            [
+                                (a[0] + (b[0] - a[0]) * p_raw).max(0.0),
+                                (a[1] + (b[1] - a[1]) * p_raw).max(0.0),
+                                (a[2] + (b[2] - a[2]) * p_raw).max(0.0),
+                                (a[3] + (b[3] - a[3]) * p_raw).max(0.0),
+                            ]
+                        });
+                        states.insert(
+                            copy.element_id,
+                            InterruptedSurfaceFlight {
+                                fade: live_fade,
+                                root_opacity: live_root_opacity,
+                                corners: live_corners,
+                            },
+                        );
+                    }
                 }
             } else {
                 self.surface_interrupted_flight_states.remove(&prev.page);
@@ -5388,8 +5422,10 @@ impl Session {
         } else {
             None
         };
-        if !ops.is_empty() {
-            self.surface_pending_ops.entry(prev.page).or_default().extend(ops);
+        if !ops.is_empty()
+            && let Some(list) = self.surface_pending_ops.get_or_default(prev.page)
+        {
+            list.extend(ops);
         }
         crate::peer::mirror_presentation_end_to_peers(
             self,
@@ -5515,10 +5551,11 @@ impl Session {
                 }
             } else {
                 self.surface_carried_in.insert(row.0);
-                let entries = self.surface_carried_paths.entry(row.0).or_default();
-                let entry = (other.0, pair.lower_path.clone(), pair.upper_path.clone());
-                if !entries.contains(&entry) {
-                    entries.push(entry);
+                if let Some(entries) = self.surface_carried_paths.get_or_default(row.0) {
+                    let entry = (other.0, pair.lower_path.clone(), pair.upper_path.clone());
+                    if !entries.contains(&entry) {
+                        entries.push(entry);
+                    }
                 }
             }
             taken_carried.push(pair);
@@ -5534,8 +5571,8 @@ impl Session {
             // `into`) from a pre-flushed waiting source row's snapshot now that
             // `into` owns or replaced them on the artboard.
             if self.surface_pre_flushed.contains_key(&from.0) {
-                let mut moved_bases: BTreeSet<u64> = BTreeSet::new();
-                let mut moved_motions: BTreeSet<u64> = BTreeSet::new();
+                let mut moved_bases: CompactSet<u64> = CompactSet::new();
+                let mut moved_motions: CompactSet<u64> = CompactSet::new();
                 let mut record_moved = |st: &nux_machine::ComponentView| {
                     if let Some(base) = st.made_with {
                         moved_bases.insert(base);
@@ -6015,7 +6052,7 @@ impl Session {
         {
             let mut scheduled: Vec<(u64, Operation)> = Vec::new();
             let mut max_scheduled_alloc: u64 = 0;
-            let mut scheduled_refs: BTreeSet<u64> = BTreeSet::new();
+            let mut scheduled_refs: CompactSet<u64> = CompactSet::new();
             let mut waiting_rows: Vec<(u64, Option<ComponentId>)> = Vec::new();
             let mut pre_flushed_now: Vec<(u64, ComponentId)> = Vec::new();
             let mut wake_now: Vec<(u64, ComponentId)> = Vec::new();
@@ -6094,7 +6131,7 @@ impl Session {
             }
             let any_leaving_teardown = leaving_rows.iter().any(|id| self.leaving.get(id).is_some_and(|one| one.left));
             if !scheduled.is_empty() || any_leaving_teardown || has_first_paint_flight {
-                let mut flushed_waiting: BTreeSet<u64> = BTreeSet::new();
+                let mut flushed_waiting: CompactSet<u64> = CompactSet::new();
                 loop {
                     let mut changed = false;
                     for &(w_row, comp) in &waiting_rows {
@@ -6212,7 +6249,7 @@ impl Session {
                 })
                 .map(|(row_id, _)| *row_id)
                 .collect();
-            let mut row_root_opacities_cache: BTreeMap<u64, BTreeMap<u64, f32>> = BTreeMap::new();
+            let mut row_root_opacities_cache: CompactMap<u64, CompactMap<u64, f32>> = CompactMap::new();
             for row_id in fade_rows {
                 let (first_paint, factor, eased, pres_progress, done, committed, component, half, under, move_info) = {
                     let Some(fade) = self.surface_fades.get_mut(&row_id) else {
@@ -6792,16 +6829,14 @@ impl Session {
                         if need_from
                             && let Some(iv) = from_view
                         {
-                            row_root_opacities_cache
-                                .entry(from_id)
-                                .or_insert_with(|| surface_row_root_opacities(&self.plan, from_comp, iv));
+                            let _ = row_root_opacities_cache
+                                .get_or_insert_with(from_id, || surface_row_root_opacities_compact(&self.plan, from_comp, iv));
                         }
                         if need_to
                             && let Some(iv) = to_view
                         {
-                            row_root_opacities_cache
-                                .entry(to_id)
-                                .or_insert_with(|| surface_row_root_opacities(&self.plan, to_comp, iv));
+                            let _ = row_root_opacities_cache
+                                .get_or_insert_with(to_id, || surface_row_root_opacities_compact(&self.plan, to_comp, iv));
                         }
                         let from_opacities = need_from.then(|| row_root_opacities_cache.get(&from_id)).flatten();
                         let to_opacities = need_to.then(|| row_root_opacities_cache.get(&to_id)).flatten();
@@ -7176,16 +7211,14 @@ impl Session {
                     if need_from
                         && let Some(iv) = self.device.alive.view.of(Instance(top_id))
                     {
-                        row_root_opacities_cache
-                            .entry(top_id)
-                            .or_insert_with(|| surface_row_root_opacities(&self.plan, top_comp, iv));
+                        let _ = row_root_opacities_cache
+                            .get_or_insert_with(top_id, || surface_row_root_opacities_compact(&self.plan, top_comp, iv));
                     }
                     if need_to
                         && let Some(iv) = self.device.alive.view.of(Instance(under_id))
                     {
-                        row_root_opacities_cache
-                            .entry(under_id)
-                            .or_insert_with(|| surface_row_root_opacities(&self.plan, under_comp, iv));
+                        let _ = row_root_opacities_cache
+                            .get_or_insert_with(under_id, || surface_row_root_opacities_compact(&self.plan, under_comp, iv));
                     }
                     let from_opacities = need_from.then(|| row_root_opacities_cache.get(&top_id)).flatten();
                     let to_opacities = need_to.then(|| row_root_opacities_cache.get(&under_id)).flatten();
@@ -7267,11 +7300,13 @@ impl Session {
                 };
                 let component = one.component;
                 let last_view = one.last_view.take();
-                self.removed.entry(bottom).or_default().insert(instance);
+                if let Some(set) = self.removed.get_or_default(bottom) {
+                    set.insert(instance);
+                }
                 self.halves.remove(&instance);
                 self.steps.remove(&instance);
                 self.created_video_ids.remove(&instance);
-                self.video_timeupdate_at.retain(|(inst, _, _), _| *inst != instance);
+                self.video_timeupdate_at.remove(&instance);
                 self.begun.remove(&instance);
                 self.surface_carried_in.remove(&instance);
                 self.surface_carried_paths.remove(&instance);
@@ -7463,7 +7498,7 @@ impl Session {
         else {
             return Ok(());
         };
-        let writes = sync_dynamic_select_displays(&self.plan, &self.device.alive.view, root_comp, Instance(instance), &mut self.select_displays);
+        let writes = sync_dynamic_select_displays_cached(&self.plan, &self.device.alive.view, root_comp, Instance(instance), &mut self.select_displays);
         if writes.is_empty() {
             return Ok(());
         }
@@ -7488,11 +7523,14 @@ impl Session {
         match surface_operations(&back) {
             Ok(operations) => {
                 let count = operations.len();
-                self.held.entry(instance).or_default().extend(operations);
-                let seqs = self.surface_held_seq.entry(instance).or_default();
-                for _ in 0..count {
-                    self.surface_seq = self.surface_seq.saturating_add(1);
-                    seqs.push(self.surface_seq);
+                if let Some(list) = self.held.get_or_default(instance) {
+                    list.extend(operations);
+                }
+                if let Some(seqs) = self.surface_held_seq.get_or_default(instance) {
+                    for _ in 0..count {
+                        self.surface_seq = self.surface_seq.saturating_add(1);
+                        seqs.push(self.surface_seq);
+                    }
                 }
             }
             Err(_) => {
@@ -7773,17 +7811,22 @@ impl Session {
             }
         };
         if matches!(event, VideoEvent::TimeUpdate(_)) {
-            let throttle_key = match video {
-                SceneTarget::Loaded(local_id) => (instance, 1u8, u64::from(local_id)),
-                SceneTarget::Created(created_id) => (instance, 2u8, created_id),
+            let throttle_subkey = match video {
+                SceneTarget::Loaded(local_id) => (1u64, u64::from(local_id)),
+                SceneTarget::Created(created_id) => (2u64, created_id),
             };
-            if let Some(&prev) = self.video_timeupdate_at.get(&throttle_key)
+            if let Some(&prev) = self
+                .video_timeupdate_at
+                .get(&instance)
+                .and_then(|map| map.get(&throttle_subkey))
                 && now.0 >= prev
                 && now.0.saturating_sub(prev) < VIDEO_TIMEUPDATE_MIN_INTERVAL_MS
             {
                 return Ok(Came::Stepped);
             }
-            self.video_timeupdate_at.insert(throttle_key, now.0);
+            if let Some(map) = self.video_timeupdate_at.get_or_default(instance) {
+                map.insert(throttle_subkey, now.0);
+            }
         }
         self.scene_report(kind, None, now)?;
         Ok(Came::Stepped)
@@ -10050,7 +10093,7 @@ impl Session {
         let Some(view) = self.device.alive.view.of(Instance(presentation.instance)) else {
             return Vec::new();
         };
-        let mut counts: BTreeMap<(Option<u32>, RegionId), u32> = BTreeMap::new();
+        let mut counts: EncodedMap<(Option<u32>, RegionId), u32> = EncodedMap::new();
         let mut out = Vec::new();
         for (idx, node) in view.nested.iter().enumerate() {
             let Key::Row(key) = &node.step.key else {
@@ -10062,7 +10105,9 @@ impl Session {
             let Ok(nested_index) = u32::try_from(idx) else {
                 continue;
             };
-            let counter = counts.entry((node.parent, node.step.region)).or_insert(0);
+            let Some(counter) = counts.get_or_insert((node.parent, node.step.region), 0) else {
+                continue;
+            };
             let row_index = *counter;
             *counter = row_index.saturating_add(1);
             out.push(DrawnForRow {
@@ -16753,7 +16798,7 @@ component MultiRootDetail
             surface_row_root(&s.plan, multi_root_comp, multi_iv).is_none(),
             "mounting conditional sibling must produce 2 top-level roots so surface_row_root returns None"
         );
-        let root_map = surface_row_root_opacities(&s.plan, multi_root_comp, multi_iv);
+        let root_map = surface_row_root_opacities_compact(&s.plan, multi_root_comp, multi_iv);
         assert_eq!(root_map.len(), 2, "expected 2 top-level roots in cached opacity map");
         assert!(
             root_map.values().any(|&a| (a - 0.2).abs() < 1e-4) && root_map.values().any(|&a| (a - 1.0).abs() < 1e-4),
@@ -16934,7 +16979,11 @@ component Home
         // Regression test for UNIV-8367 P3 #7: backward clock jump (now < prev)
         // must NOT stall `timeupdate` in `heard_video` (before fix,
         // `now.saturating_sub(prev)` evaluated to 0 < 250ms forever).
-        session.video_timeupdate_at.insert((home.instance, 2, v1_id), 10_000);
+        session
+            .video_timeupdate_at
+            .get_or_default(home.instance)
+            .expect("video timeupdate page map")
+            .insert((2, v1_id), 10_000);
         session
             .delivery()
             .unwrap()

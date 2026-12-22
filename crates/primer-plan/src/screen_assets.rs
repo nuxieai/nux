@@ -2,7 +2,9 @@
 //! global ordinals into [`Plan::assets`]) and entry server-answer dependency
 //! classification.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use crate::compact_map::EncodedMap;
 
 use crate::flow::{ArmRoute, EngineValue, Fill, On, Shows};
 use crate::ids::{
@@ -2275,7 +2277,7 @@ fn analyze_action_clock_taint(
     let mut out = ActionTaintOut::default();
     let mut locals: u64 = 0;
     let mut current: Option<Vec<bool>> = Some(Vec::new());
-    let mut pending: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
+    let mut pending: EncodedMap<usize, Vec<bool>> = EncodedMap::new();
     let mut ctrl_until: usize = 0;
     let mut pc = 0usize;
     while pc < n {
