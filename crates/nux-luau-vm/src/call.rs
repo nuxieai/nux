@@ -50,7 +50,7 @@
 //! data (`gsub`'s output bytes).
 
 use crate::bytecode::Proto;
-use crate::error::{ErrorKind, Throw, VmResult};
+use crate::error::{ErrorKind, Throw, VmErr, VmResult};
 use crate::frames::Pending;
 use crate::heap::Function;
 use crate::host::{CallStatus, HostError, HostErrorKind};
@@ -134,7 +134,7 @@ impl LibCont {
             LibCont::Format(c) => c.resume(vm, args, outcome),
             LibCont::Results { from } => match outcome {
                 Outcome::Ok => Ok(vm.exec.top.saturating_sub(from)),
-                Outcome::Err(throw) => Err(throw),
+                Outcome::Err(throw) => Err(vm.raise_throw(throw)),
             },
             LibCont::Slot { f, at } => f(vm, at, outcome),
         }
@@ -1183,20 +1183,22 @@ impl Core {
 
     /// The Lua error a host error raises: `luaL_error` (prefixed with the
     /// calling Lua position), a raw value, or a propagated Lua error.
-    pub(crate) fn raise_host_error(&mut self, error: HostError) -> Throw {
-        match error.0 {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn raise_host_error(&mut self, error: HostError) -> VmErr {
+        match *error.0 {
             HostErrorKind::Message(message) => self.lib_error(message),
             HostErrorKind::Raw(message, kind) => self.throw_string(&message, kind),
-            HostErrorKind::Throw(throw) => throw,
-            HostErrorKind::Value(value) => Throw {
+            HostErrorKind::Throw(throw) => self.raise_throw(throw),
+            HostErrorKind::Value(value) => self.raise_throw(Throw {
                 value,
                 kind: ErrorKind::Runtime,
-            },
+            }),
             HostErrorKind::Rooted { root, .. } => match self.roots.get(root) {
-                Ok(value) => Throw {
+                Ok(value) => self.raise_throw(Throw {
                     value,
                     kind: ErrorKind::Runtime,
-                },
+                }),
                 Err(e) => self.throw_string(e.message().as_bytes(), ErrorKind::Runtime),
             },
         }
@@ -1496,7 +1498,7 @@ impl Core {
             });
         let Some((index, catch)) = found else {
             if self.current == entry {
-                return Err(throw);
+                return Err(self.raise_throw(throw));
             }
             self.thread_failed(throw)?;
             return Ok(None);
@@ -1533,7 +1535,8 @@ impl Core {
         if throw.kind == ErrorKind::Memory && second.kind == ErrorKind::Memory {
             second
         } else {
-            self.error_in_handler()
+            let err = self.error_in_handler();
+            self.take_throw(err)
         }
     }
 }

@@ -574,7 +574,9 @@ fn has_protected_metatable(vm: &Core, t: TableId) -> bool {
         .is_some_and(|mt| !vm.heap.table(mt).get_str(vm.tm(Tm::Metatable)).is_nil())
 }
 
-fn readonly_error(vm: &mut Core) -> crate::error::Throw {
+#[cold]
+#[inline(never)]
+fn readonly_error(vm: &mut Core) -> crate::error::VmErr {
     vm.runtime_error("attempt to modify a readonly table")
 }
 

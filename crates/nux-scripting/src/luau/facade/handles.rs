@@ -19,13 +19,19 @@ use super::state::Lua;
 use super::value::{self, Value};
 use super::vm;
 
+#[cold]
+#[inline(never)]
+fn clone_boxed_error(error: &Error) -> Error {
+    error.clone()
+}
+
 macro_rules! handle {
     ($(#[$doc:meta])* $name:ident, $raw:ident, $variant:ident) => {
         $(#[$doc])*
         #[derive(Clone)]
         pub struct $name {
             pub(crate) lua: Lua,
-            raw: std::result::Result<vm::$raw, Error>,
+            raw: std::result::Result<vm::$raw, Box<Error>>,
         }
 
         impl $name {
@@ -34,13 +40,15 @@ macro_rules! handle {
             }
 
             #[allow(dead_code)]
+            #[cold]
+            #[inline(never)]
             pub(crate) fn failed(lua: &Lua, error: Error) -> Self {
-                $name { lua: lua.clone(), raw: Err(error) }
+                $name { lua: lua.clone(), raw: Err(Box::new(error)) }
             }
 
             /// The safe-VM handle, or the error that kept it from existing.
             pub(crate) fn raw(&self) -> Result<&vm::$raw> {
-                self.raw.as_ref().map_err(Clone::clone)
+                self.raw.as_ref().map_err(|e| clone_boxed_error(e))
             }
 
             /// The owning [`Lua`].

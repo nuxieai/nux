@@ -53,12 +53,26 @@ pub enum Error {
 }
 
 impl Error {
-    pub fn runtime<S: fmt::Display>(message: S) -> Self {
+    #[cold]
+    #[inline(never)]
+    fn runtime_display(message: &dyn fmt::Display) -> Self {
         Error::RuntimeError(message.to_string())
     }
 
-    pub fn lua_l_runtime<S: fmt::Display>(message: S) -> Self {
+    #[cold]
+    #[inline(never)]
+    fn lua_l_runtime_display(message: &dyn fmt::Display) -> Self {
         Error::LuaLRuntimeError(message.to_string())
+    }
+
+    #[inline]
+    pub fn runtime<S: fmt::Display>(message: S) -> Self {
+        Self::runtime_display(&message)
+    }
+
+    #[inline]
+    pub fn lua_l_runtime<S: fmt::Display>(message: S) -> Self {
+        Self::lua_l_runtime_display(&message)
     }
 
     pub fn downcast_ref<T: StdError + 'static>(&self) -> Option<&T> {
@@ -68,6 +82,8 @@ impl Error {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn external<T: Into<Box<DynStdError>>>(err: T) -> Self {
         let boxed: Box<DynStdError> = err.into();
         match boxed.downcast::<Error>() {
@@ -83,6 +99,8 @@ impl Error {
     /// - any other Lua error is `RuntimeError` with the error value's text
     ///   (a non-string object is classified later, with the VM at hand:
     ///   [`Error::recover_error_object`]).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn from_vm(error: vm::Error) -> Error {
         match error {
             vm::Error::Lua { kind, message } => match kind {
@@ -112,6 +130,8 @@ impl Error {
     /// else as its `Display` text, unpositioned. Out of memory keeps its status,
     /// so a host allocation failure still reaches the caller as one (the old
     /// binding crate cannot see such a failure: its allocations abort instead).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn into_host(self) -> vm::HostError {
         match self {
             Error::LuaLRuntimeError(message) => vm::HostError::new(message),
@@ -142,6 +162,8 @@ impl Error {
     /// [`WrappedError`] userdata error object (the old binding crate's
     /// `raise_structured_error`, which also falls back to text when the
     /// object cannot be made), anything else as [`Error::into_host`].
+    #[cold]
+    #[inline(never)]
     pub(crate) fn raise(self, vm: &mut vm::Vm) -> vm::HostError {
         let Some(wrapped) = self.structured() else {
             return self.into_host();
@@ -159,6 +181,8 @@ impl Error {
     /// VM renders such an object as `(error object is a <type> value)` and
     /// keeps it ([`vm::Vm::take_error_object`]); a string error that only
     /// reads like that rendering has no kept object and stays as raised.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn recover_error_object(self, vm: &mut vm::Vm) -> Error {
         let Error::RuntimeError(message) = &self else {
             return self;
@@ -186,6 +210,8 @@ impl Error {
     /// How an interrupt's error is raised (the old binding crate's
     /// `interrupt::raise_error`): a runtime error bare, anything else as its
     /// `Display` text.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn into_interrupt_error(self) -> vm::HostError {
         match self {
             Error::RuntimeError(message) => vm::HostError::raw(message),
@@ -319,18 +345,24 @@ impl From<std::io::Error> for Error {
 }
 
 impl From<&str> for Error {
+    #[cold]
+    #[inline(never)]
     fn from(msg: &str) -> Self {
         Error::RuntimeError(msg.to_string())
     }
 }
 
 impl From<String> for Error {
+    #[cold]
+    #[inline(never)]
     fn from(msg: String) -> Self {
         Error::RuntimeError(msg)
     }
 }
 
 impl From<vm::Error> for Error {
+    #[cold]
+    #[inline(never)]
     fn from(error: vm::Error) -> Self {
         Error::from_vm(error)
     }

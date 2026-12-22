@@ -203,6 +203,35 @@ pub enum ScriptError {
     Unsupported,
 }
 
+#[cfg(feature = "scripting-luau")]
+#[cold]
+#[inline(never)]
+fn vm_init_err(err: nux_luau_vm::Error) -> ScriptError {
+    ScriptError::VmInit(format!("{err:?}"))
+}
+
+#[cfg(feature = "scripting-luau")]
+#[cold]
+#[inline(never)]
+fn load_failed_err(err: nux_luau_vm::Error) -> ScriptError {
+    ScriptError::LoadFailed(format!("{err:?}"))
+}
+
+#[cfg(feature = "scripting-luau")]
+#[cold]
+#[inline(never)]
+fn map_vm_err_with(
+    step_counter: &Cell<u64>,
+    step_budget: &Cell<u64>,
+    err: nux_luau_vm::Error,
+) -> ScriptError {
+    if step_counter.get() > step_budget.get() {
+        ScriptError::BudgetExceeded
+    } else {
+        ScriptError::Runtime(format!("{err:?}"))
+    }
+}
+
 /// Optional host-supplied script instance (e.g. `nux-scripting::ScriptVm` with
 /// GPU Canvas Ore, Audio, Image, Font, and security-limit support).
 pub trait ExternalScriptInstance {
@@ -2152,8 +2181,7 @@ impl ScriptTable {
         if self.vm.is_some() {
             return Ok(());
         }
-        let mut vm = Vm::with_limits(hardened_luau_limits())
-            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let mut vm = Vm::with_limits(hardened_luau_limits()).map_err(vm_init_err)?;
         let counter = Rc::clone(&self.step_counter);
         let budget = Rc::clone(&self.step_budget);
         vm.set_interrupt(move || {
@@ -2173,19 +2201,19 @@ impl ScriptTable {
         let path_methods = PathMethods {
             move_to: vm
                 .create_fn("Path.moveTo", script_path_move_to)
-                .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?,
+                .map_err(vm_init_err)?,
             line_to: vm
                 .create_fn("Path.lineTo", script_path_line_to)
-                .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?,
+                .map_err(vm_init_err)?,
             cubic_to: vm
                 .create_fn("Path.cubicTo", script_path_cubic_to)
-                .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?,
+                .map_err(vm_init_err)?,
             close: vm
                 .create_fn("Path.close", script_path_close)
-                .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?,
+                .map_err(vm_init_err)?,
             reset: vm
                 .create_fn("Path.reset", script_path_reset)
-                .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?,
+                .map_err(vm_init_err)?,
         };
         vm.set_app_data(ScriptVmHostState {
             draw_cmds: Rc::clone(&self.draw_cmds),
@@ -2218,33 +2246,20 @@ impl ScriptTable {
         ];
 
         // Build shared lightweight renderer canvas table (`drawRect`, `drawCircle`, `drawPath`).
-        let renderer_tbl = vm
-            .create_table()
-            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let renderer_tbl = vm.create_table().map_err(vm_init_err)?;
         vm.register_fns(&renderer_tbl, RENDERER_FNS)
-            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+            .map_err(vm_init_err)?;
 
         // Install standard Rive/Nuxie Luau globals (`late`, `Vector`, `Color`, `Path`, `Paint`).
-        let globals = vm
-            .globals()
-            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let globals = vm.globals().map_err(vm_init_err)?;
 
-        let late_fn = vm
-            .create_fn("late", script_late)
-            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
-        globals
-            .set(&mut vm, "late", late_fn)
-            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let late_fn = vm.create_fn("late", script_late).map_err(vm_init_err)?;
+        globals.set(&mut vm, "late", late_fn).map_err(vm_init_err)?;
 
         for &(global_name, entries) in GLOBAL_TABLES {
-            let tbl = vm
-                .create_table()
-                .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
-            vm.register_named_fns(&tbl, entries)
-                .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
-            globals
-                .set(&mut vm, global_name, tbl)
-                .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+            let tbl = vm.create_table().map_err(vm_init_err)?;
+            vm.register_named_fns(&tbl, entries).map_err(vm_init_err)?;
+            globals.set(&mut vm, global_name, tbl).map_err(vm_init_err)?;
         }
 
         self.renderer_table = Some(renderer_tbl);
@@ -2258,12 +2273,10 @@ impl ScriptTable {
     }
 
     #[cfg(feature = "scripting-luau")]
+    #[cold]
+    #[inline(never)]
     fn map_vm_err(&self, err: nux_luau_vm::Error) -> ScriptError {
-        if self.step_counter.get() > self.step_budget.get() {
-            ScriptError::BudgetExceeded
-        } else {
-            ScriptError::Runtime(format!("{err:?}"))
-        }
+        map_vm_err_with(&self.step_counter, &self.step_budget, err)
     }
 
     /// Instantiate a script's Luau chunk, pre-intern all optional method slots,
@@ -2486,11 +2499,7 @@ impl ScriptTable {
             let builtin_haptics_for_ctx = Rc::clone(&new_builtin_haptics);
             let pixel_ratio_cell = Rc::clone(&self.pixel_ratio_cell);
             let map_err = |err: nux_luau_vm::Error| -> ScriptError {
-                if step_counter.get() > step_budget.get() {
-                    ScriptError::BudgetExceeded
-                } else {
-                    ScriptError::Runtime(format!("{err:?}"))
-                }
+                map_vm_err_with(&step_counter, &step_budget, err)
             };
 
             let methods_res: Result<Option<PreInternedMethods>, ScriptError> = (|| {
@@ -2509,7 +2518,7 @@ impl ScriptTable {
                 .map_err(&map_err)?;
                 let chunk = vm
                     .load(name.as_bytes(), &bytecode)
-                    .map_err(|e| ScriptError::LoadFailed(format!("{e:?}")))?;
+                    .map_err(load_failed_err)?;
                 let top: Value = chunk.call(vm, ()).map_err(&map_err)?;
                 let self_table: Table = match top {
                     Value::Function(gen_fn) => gen_fn

@@ -277,7 +277,7 @@ fn is_on(t: &Tables, on: On, trigger: &Trigger, budget: &mut Budget) -> bool {
                 return false;
             }
             let cost = u32::try_from(expected.len()).unwrap_or(u32::MAX);
-            budget.spend(cost, 0).is_ok() && expected == arrived
+            budget.take_steps(cost) && expected == arrived
         }
         (On::Becomes(fact), Trigger::Fact { fact: arrived, value: true })
         | (On::BecomesNot(fact), Trigger::Fact { fact: arrived, value: false }) => fact == *arrived,

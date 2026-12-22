@@ -89,53 +89,48 @@ fn ore_buffer_write(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
         (this.resource.clone(), this.immutable)
     };
     if immutable {
-        return Err(Error::runtime(
+        return Err(userdata_tags::runtime_host_err(
             "GPUBuffer:write: buffer was created with immutable=true; its contents are fixed at construction",
-        )
-        .into_host());
+        ));
     }
     let dst = userdata_tags::coerce_num_default_ctx(ctx, 3, 0.0)? as u32;
     let src = userdata_tags::coerce_num_default_ctx(ctx, 4, 0.0)? as u32;
     let data_len = data.len(ctx)?;
     let Some(available) = data_len.checked_sub(src as usize) else {
-        return Err(Error::runtime(format!(
+        return Err(userdata_tags::runtime_host_err_display(&format_args!(
             "GPUBuffer:write: srcOffset({src}) exceeds source buffer size({data_len})"
-        ))
-        .into_host());
+        )));
     };
     let length = userdata_tags::coerce_num_default_ctx(ctx, 5, available as f64)? as u32;
     if u64::from(length) > available as u64 {
-        return Err(Error::runtime(
+        return Err(userdata_tags::runtime_host_err(
             "GPUBuffer:write: source range exceeds source buffer size",
-        )
-        .into_host());
+        ));
     }
     let size = resource.size().unwrap_or(0);
     // Both operands are widened u32s, so the sum cannot overflow u64.
     if u64::from(dst).saturating_add(u64::from(length)) > u64::from(size) {
-        return Err(Error::runtime(
+        return Err(userdata_tags::runtime_host_err(
             "GPUBuffer:write: destination range exceeds buffer size",
-        )
-        .into_host());
+        ));
     }
     // A recorder keeps a copy of the written bytes until its frame is reset.
     let copy = charge_gpu_bytes_vm(ctx, u64::from(length)).map_err(Error::into_host)?;
     data.with_bytes(ctx, |bytes| {
         let Some(source) = bytes.get(src as usize..) else {
-            return Err(Error::runtime(format!(
+            return Err(userdata_tags::runtime_host_err_display(&format_args!(
                 "GPUBuffer:write: srcOffset({src}) exceeds source buffer size({})",
                 bytes.len()
-            ))
-            .into_host());
+            )));
         };
-        resource
-            .update(source, length, dst)
-            .map_err(|error| Error::runtime(format!("GPUBuffer:write: {error:?}")).into_host())
+        resource.update(source, length, dst).map_err(|error| {
+            userdata_tags::runtime_host_err_display(&format_args!("GPUBuffer:write: {error:?}"))
+        })
     })??;
     let ore_ctx = context_vm(ctx)?;
     let ore_ctx = ore_ctx
         .try_borrow()
-        .map_err(|_| Error::runtime("GPUBuffer:write: GPU context is busy").into_host())?;
+        .map_err(|_| userdata_tags::runtime_host_err("GPUBuffer:write: GPU context is busy"))?;
     keep_with_recording(&*ore_ctx, &copy);
     Ok(0)
 }

@@ -68,7 +68,7 @@ fn check_scripted_image_arg(
 ) -> std::result::Result<ScriptedImageCell, HostError> {
     let value = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
     let vm::Value::UserData(ud) = value else {
-        return Err(Error::runtime("expected Image userdata").into_host());
+        return Err(userdata_tags::runtime_host_err("expected Image userdata"));
     };
     if let Ok(cell) = ud.cell::<ScriptedImage>(ctx) {
         return Ok(ScriptedImageCell::Image(cell));
@@ -76,7 +76,7 @@ fn check_scripted_image_arg(
     if let Ok(cell) = ud.cell::<GpuCanvasImage>(ctx) {
         return Ok(ScriptedImageCell::GpuCanvas(cell));
     }
-    Err(Error::runtime("expected Image userdata").into_host())
+    Err(userdata_tags::runtime_host_err("expected Image userdata"))
 }
 
 #[inline(never)]
@@ -311,7 +311,7 @@ impl ScriptedRenderer {
         let mut target = self
             .target
             .try_borrow_mut()
-            .map_err(|_| Error::runtime("Renderer is already borrowed").into_host())?;
+            .map_err(|_| userdata_tags::runtime_host_err("Renderer is already borrowed"))?;
         *target = frame.map(RendererTarget::CanvasFrame);
         Ok(())
     }
@@ -706,9 +706,9 @@ fn validate_mesh_draw_counts(args: &mut MeshDrawArgs) -> std::result::Result<(),
         indices.len()
     };
     args.vertex_count = u32::try_from(vertex_count)
-        .map_err(|_| Error::runtime("vertex count exceeds u32").into_host())?;
+        .map_err(|_| userdata_tags::runtime_host_err("vertex count exceeds u32"))?;
     args.index_count = u32::try_from(index_count)
-        .map_err(|_| Error::runtime("index count exceeds u32").into_host())?;
+        .map_err(|_| userdata_tags::runtime_host_err("index count exceeds u32"))?;
     Ok(())
 }
 

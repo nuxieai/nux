@@ -91,10 +91,10 @@ fn error(vm: &mut Core, args: Args) -> VmResult<usize> {
         }
         other => other,
     };
-    Err(crate::error::Throw {
+    Err(vm.raise_throw(crate::error::Throw {
         value,
         kind: ErrorKind::Runtime,
-    })
+    }))
 }
 
 fn gcinfo(vm: &mut Core, _args: Args) -> VmResult<usize> {

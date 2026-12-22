@@ -22,7 +22,7 @@ pub(crate) mod table;
 pub(crate) mod utf8;
 pub(crate) mod vector;
 
-use crate::error::{Throw, VmResult};
+use crate::error::{VmErr, VmResult};
 use crate::heap::{Function, NativeClosure};
 use crate::native::{Args, NativeFn};
 use crate::value::{StrId, TableId, Value};
@@ -66,7 +66,9 @@ impl Core {
     }
 
     /// C++ `luaL_argerror`.
-    pub(crate) fn arg_error(&mut self, n: usize, message: &str) -> Throw {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn arg_error(&mut self, n: usize, message: &str) -> VmErr {
         let text = match self.current_func_name() {
             Some(name) => format!("invalid argument #{n} to '{name}' ({message})"),
             None => format!("invalid argument #{n} ({message})"),
@@ -75,7 +77,9 @@ impl Core {
     }
 
     /// C++ `luaL_typeerror`.
-    pub(crate) fn arg_type_error(&mut self, args: Args, n: usize, expected: &str) -> Throw {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn arg_type_error(&mut self, args: Args, n: usize, expected: &str) -> VmErr {
         let name = self.current_func_name();
         let text = match (self.arg(args, n), name) {
             (Some(v), Some(name)) => {
@@ -164,8 +168,11 @@ impl Core {
         if size > LUAI_MAXCSTACK || used.saturating_add(size) > LUAI_MAXCSTACK {
             return false;
         }
-        self.ensure_stack(self.exec.top.saturating_add(size))
-            .is_ok()
+        if self.ensure_stack(self.exec.top.saturating_add(size)).is_err() {
+            self.clear_pending_throw();
+            return false;
+        }
+        true
     }
 
     /// Pushes results for a builtin and returns their count.

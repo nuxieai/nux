@@ -7,17 +7,15 @@
 
 use std::{error::Error, fmt};
 
-use super::{
-    VERSION_MAX, VERSION_MIN, insn_a, insn_b, insn_c, insn_d, insn_e, insn_op, op, tag,
+use super::verify::{
+    ConstantKind, ConstantsSource, StringTag, VerifyError, mark_instruction_starts,
+    verify_instructions,
 };
+use super::{VERSION_MAX, VERSION_MIN, insn_a, insn_b, insn_c, insn_d, insn_op, op, tag};
 
 /// Upper bound on temporary metadata allocations held by [`validate_bytecode_summary`]
 /// (matching the default 32 MiB script VM memory cap).
 const MAX_VALIDATE_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
-
-const CAPTURE_VAL: u8 = 0;
-const CAPTURE_REF: u8 = 1;
-const CAPTURE_UPVAL: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BytecodeValidationError {
@@ -25,6 +23,8 @@ pub struct BytecodeValidationError {
 }
 
 impl BytecodeValidationError {
+    #[cold]
+    #[inline(never)]
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -64,25 +64,6 @@ pub struct BytecodeModuleSummary {
     pub estimated_load_heap_bytes: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StringTag {
-    Other,
-    Scene3dExclusive,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConstantKind {
-    Nil,
-    Boolean,
-    Number { is_nan: bool },
-    String(StringTag),
-    Import { is_scene3d_root: bool },
-    Table,
-    Closure(u8),
-    Vector { has_nan: bool },
-    Integer,
-}
-
 struct ScratchBudget {
     used: usize,
     limit: usize,
@@ -93,27 +74,27 @@ impl ScratchBudget {
         Self { used: 0, limit }
     }
 
-    fn reserve_vec<T>(
-        &mut self,
-        count: usize,
-        what: &str,
-    ) -> Result<(Vec<T>, usize), BytecodeValidationError> {
-        let bytes = count.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
-            BytecodeValidationError::new(format!("{what} scratch allocation size overflow"))
-        })?;
-        let next = self.used.checked_add(bytes).ok_or_else(|| {
-            BytecodeValidationError::new(format!("{what} exceeds validation scratch memory budget"))
-        })?;
+    fn reserve_vec<T>(&mut self, cursor: &mut Cursor<'_>, count: usize, what: &str) -> Result<(Vec<T>, usize), ()> {
+        let Some(bytes) = count.checked_mul(std::mem::size_of::<T>()) else {
+            cursor.fail_fmt(format!("{what} scratch allocation size overflow"));
+            return Err(());
+        };
+        let Some(next) = self.used.checked_add(bytes) else {
+            cursor.fail_fmt(format!("{what} exceeds validation scratch memory budget"));
+            return Err(());
+        };
         if next > self.limit {
-            return Err(BytecodeValidationError::new(format!(
+            cursor.fail_fmt(format!(
                 "{what} requires {bytes} scratch bytes, exceeding {} byte validation budget",
                 self.limit
-            )));
+            ));
+            return Err(());
         }
         let mut vec = Vec::new();
-        vec.try_reserve_exact(count).map_err(|_| {
-            BytecodeValidationError::new(format!("{what} scratch allocation failed"))
-        })?;
+        if vec.try_reserve_exact(count).is_err() {
+            cursor.fail_fmt(format!("{what} scratch allocation failed"));
+            return Err(());
+        }
         self.used = next;
         Ok((vec, bytes))
     }
@@ -149,21 +130,28 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
     bytecode: &[u8],
     scratch_limit: usize,
 ) -> Result<BytecodeModuleSummary, BytecodeValidationError> {
-    let mut budget = ScratchBudget::new(scratch_limit);
     let mut cursor = Cursor::new(bytecode);
+    validate_summary_inner(&mut cursor, scratch_limit).map_err(|()| cursor.take_error())
+}
+
+fn validate_summary_inner(
+    cursor: &mut Cursor<'_>,
+    scratch_limit: usize,
+) -> Result<BytecodeModuleSummary, ()> {
+    let mut budget = ScratchBudget::new(scratch_limit);
     let version = cursor.read_u8("bytecode version")?;
 
     if version == 0 {
-        return Err(BytecodeValidationError::new(
-            "bytecode version 0 contains compiler diagnostics, not executable bytecode",
-        ));
+        cursor.fail_str("bytecode version 0 contains compiler diagnostics, not executable bytecode");
+        return Err(());
     }
 
     if !(VERSION_MIN..=VERSION_MAX).contains(&version) {
-        return Err(BytecodeValidationError::new(format!(
+        cursor.fail_fmt(format!(
             "bytecode version {version} is outside supported range {VERSION_MIN}..={VERSION_MAX}{}",
             unsupported_version_note(version)
-        )));
+        ));
+        return Err(());
     }
 
     let mut types_version = 0;
@@ -172,15 +160,16 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
         let min_type_version = tag::TYPE_VERSION_MIN;
         let max_type_version = tag::TYPE_VERSION_MAX;
         if !(min_type_version..=max_type_version).contains(&types_version) {
-            return Err(BytecodeValidationError::new(format!(
+            cursor.fail_fmt(format!(
                 "bytecode type version {types_version} is outside supported range {min_type_version}..={max_type_version}"
-            )));
+            ));
+            return Err(());
         }
     }
 
     let string_count = cursor.read_count("string count", 1)?;
     let (mut strings, _strings_bytes) =
-        budget.reserve_vec::<StringTag>(string_count, "string table")?;
+        budget.reserve_vec::<StringTag>(cursor, string_count, "string table")?;
     // Conservative upper bound on VM heap charges in `bytecode::load::load`:
     // main closure (48) + string table reserve (string_count * 16) + per-string
     // heap/intern overhead (40 + len) + proto table reserve.
@@ -211,24 +200,23 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
 
     let proto_count = cursor.read_count("proto count", 1)?;
     if proto_count == 0 {
-        return Err(BytecodeValidationError::new(
-            "proto table is empty; main proto would be out of bounds",
-        ));
+        cursor.fail_str("proto table is empty; main proto would be out of bounds");
+        return Err(());
     }
     estimated_load_heap_bytes =
         estimated_load_heap_bytes.saturating_add(proto_count.saturating_mul(16));
 
     let (mut proto_nups, _proto_nups_bytes) =
-        budget.reserve_vec::<u8>(proto_count, "proto upvalue table")?;
+        budget.reserve_vec::<u8>(cursor, proto_count, "proto upvalue table")?;
     let (mut proto_pure_closure, _proto_pure_bytes) =
-        budget.reserve_vec::<bool>(proto_count, "proto summary table")?;
+        budget.reserve_vec::<bool>(cursor, proto_count, "proto summary table")?;
     let (mut proto_requires_scene3d, _proto_scene3d_bytes) =
-        budget.reserve_vec::<bool>(proto_count, "proto globals table")?;
+        budget.reserve_vec::<bool>(cursor, proto_count, "proto globals table")?;
     let mut references_scene3d_globals = false;
     let mut has_env_dependent_constants = false;
     for proto_index in 0..proto_count {
         let info = validate_proto(
-            &mut cursor,
+            cursor,
             version,
             types_version,
             &strings,
@@ -248,20 +236,21 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
 
     let main_id = cursor.read_count("main proto id", 0)?;
     let Some(&main_nups) = proto_nups.get(main_id) else {
-        return Err(BytecodeValidationError::new(format!(
+        cursor.fail_fmt(format!(
             "main proto id {main_id} out of bounds for {proto_count} protos"
-        )));
+        ));
+        return Err(());
     };
     if main_nups != 0 {
-        return Err(BytecodeValidationError::new(format!(
-            "main proto {main_id} has {main_nups} upvalues"
-        )));
+        cursor.fail_fmt(format!("main proto {main_id} has {main_nups} upvalues"));
+        return Err(());
     }
     if cursor.remaining() != 0 {
-        return Err(BytecodeValidationError::new(format!(
+        cursor.fail_fmt(format!(
             "trailing {} bytes after main proto id",
             cursor.remaining()
-        )));
+        ));
+        return Err(());
     }
 
     Ok(BytecodeModuleSummary {
@@ -285,6 +274,7 @@ struct ValidatedProtoInfo {
     estimated_load_heap_bytes: usize,
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn validate_proto(
     cursor: &mut Cursor<'_>,
@@ -295,7 +285,7 @@ fn validate_proto(
     proto_count: usize,
     proto_index: usize,
     budget: &mut ScratchBudget,
-) -> Result<ValidatedProtoInfo, BytecodeValidationError> {
+) -> Result<ValidatedProtoInfo, ()> {
     let string_count = strings.len();
     let max_stack_size = cursor.read_u8("proto maxstacksize")?;
     let num_params = cursor.read_u8("proto numparams")?;
@@ -303,9 +293,10 @@ fn validate_proto(
     cursor.read_u8("proto is_vararg")?;
 
     if num_params > max_stack_size {
-        return Err(BytecodeValidationError::new(format!(
+        cursor.fail_fmt(format!(
             "proto {proto_index} numparams {num_params} exceeds maxstacksize {max_stack_size}"
-        )));
+        ));
+        return Err(());
     }
 
     if version >= 4 {
@@ -315,25 +306,24 @@ fn validate_proto(
                 let type_size = cursor.read_count("typeinfo size", 1)?;
                 if type_size != 0 {
                     if type_size < 2 {
-                        return Err(BytecodeValidationError::new(
-                            "v1 typeinfo is too short for function header",
-                        ));
+                        cursor.fail_str("v1 typeinfo is too short for function header");
+                        return Err(());
                     }
                     let typeinfo = cursor.peek(type_size, "typeinfo bytes")?;
                     let expected = usize::from(num_params).saturating_add(2);
                     if type_size != expected {
-                        return Err(BytecodeValidationError::new(format!(
+                        cursor.fail_fmt(format!(
                             "v1 typeinfo size {type_size} does not match numparams {num_params}"
-                        )));
+                        ));
+                        return Err(());
                     }
                     let header_matches = matches!(
                         typeinfo,
                         [kind, params, ..] if *kind == tag::TYPE_FUNCTION && *params == num_params
                     );
                     if !header_matches {
-                        return Err(BytecodeValidationError::new(
-                            "v1 typeinfo function header mismatch",
-                        ));
+                        cursor.fail_str("v1 typeinfo function header mismatch");
+                        return Err(());
                     }
                     cursor.skip(type_size, "typeinfo bytes")?;
                 }
@@ -347,14 +337,15 @@ fn validate_proto(
     }
 
     let size_code = cursor.read_count("instruction count", 4)?;
-    let (mut code, code_bytes) = budget.reserve_vec::<u32>(size_code, "proto instructions")?;
+    let (mut code, code_bytes) =
+        budget.reserve_vec::<u32>(cursor, size_code, "proto instructions")?;
     for _ in 0..size_code {
         code.push(cursor.read_u32("instruction")?);
     }
 
     let size_k = cursor.read_count("constant count", 1)?;
     let (mut constants, constants_bytes) =
-        budget.reserve_vec::<ConstantKind>(size_k, "proto constants")?;
+        budget.reserve_vec::<ConstantKind>(cursor, size_k, "proto constants")?;
     let mut has_env_dependent_constants = false;
     // Upper-bound proto fixed cost (128) + code/ic (16/word incl. loader reserves) +
     // constants (32/entry incl. Value reserve) + child slots (24/child).
@@ -380,14 +371,15 @@ fn validate_proto(
     estimated_load_heap_bytes =
         estimated_load_heap_bytes.saturating_add(size_p.saturating_mul(24));
     let (mut child_nups, child_nups_bytes) =
-        budget.reserve_vec::<u8>(size_p, "proto children")?;
+        budget.reserve_vec::<u8>(cursor, size_p, "proto children")?;
     for _ in 0..size_p {
         let fid = cursor.read_count("child proto id", 0)?;
-        validate_prior_proto(fid, proto_count, proto_index, "child proto id")?;
+        validate_prior_proto(cursor, fid, proto_count, proto_index, "child proto id")?;
         child_nups.push(proto_nups.get(fid).copied().unwrap_or(u8::MAX));
     }
 
     let (references_scene3d_globals, stream_env_dependent) = validate_instruction_stream(
+        cursor,
         proto_index,
         max_stack_size,
         num_params,
@@ -418,32 +410,32 @@ fn validate_proto(
     if lineinfo != 0 {
         let line_gap_log2 = cursor.read_u8("linegaplog2")?;
         if line_gap_log2 >= 32 {
-            return Err(BytecodeValidationError::new(format!(
-                "linegaplog2 {line_gap_log2} is too large"
-            )));
+            cursor.fail_fmt(format!("linegaplog2 {line_gap_log2} is too large"));
+            return Err(());
         }
         let intervals = match size_code.checked_sub(1) {
             None => 0,
-            Some(last_pc) => last_pc
-                .checked_shr(u32::from(line_gap_log2))
-                .ok_or_else(|| {
-                    BytecodeValidationError::new(format!(
-                        "linegaplog2 {line_gap_log2} is too large"
-                    ))
-                })?
-                .checked_add(1)
-                .ok_or_else(|| BytecodeValidationError::new("abslineinfo size overflow"))?,
+            Some(last_pc) => {
+                let Some(shifted) = last_pc.checked_shr(u32::from(line_gap_log2)) else {
+                    cursor.fail_fmt(format!("linegaplog2 {line_gap_log2} is too large"));
+                    return Err(());
+                };
+                let Some(n) = shifted.checked_add(1) else {
+                    cursor.fail_str("abslineinfo size overflow");
+                    return Err(());
+                };
+                n
+            }
         };
         estimated_load_heap_bytes = estimated_load_heap_bytes
             .saturating_add(size_code)
             .saturating_add(intervals.saturating_mul(8));
         cursor.skip(size_code, "lineinfo byte deltas")?;
-        cursor.skip(
-            intervals
-                .checked_mul(4)
-                .ok_or_else(|| BytecodeValidationError::new("abslineinfo size overflow"))?,
-            "absolute lineinfo",
-        )?;
+        let Some(abs_bytes) = intervals.checked_mul(4) else {
+            cursor.fail_str("abslineinfo size overflow");
+            return Err(());
+        };
+        cursor.skip(abs_bytes, "absolute lineinfo")?;
     }
 
     let debuginfo = cursor.read_u8("debuginfo flag")?;
@@ -458,9 +450,10 @@ fn validate_proto(
 
         let size_upvalues = cursor.read_count("upvalue name count", 1)?;
         if size_upvalues != usize::from(nups) {
-            return Err(BytecodeValidationError::new(format!(
+            cursor.fail_fmt(format!(
                 "upvalue name count {size_upvalues} does not match nups {nups}"
-            )));
+            ));
+            return Err(());
         }
         for _ in 0..size_upvalues {
             cursor.read_string_id(string_count, "upvalue name", false)?;
@@ -472,9 +465,8 @@ fn validate_proto(
         for _ in 0..feedback_slots {
             let slot_type = cursor.read_u8("feedback slot type")?;
             if slot_type != tag::FEEDBACK_CALL_TARGET {
-                return Err(BytecodeValidationError::new(format!(
-                    "unsupported feedback slot type {slot_type}"
-                )));
+                cursor.fail_fmt(format!("unsupported feedback slot type {slot_type}"));
+                return Err(());
             }
             cursor.read_var_u32("feedback call target pc")?;
         }
@@ -589,7 +581,7 @@ fn validate_constant(
     size_k: usize,
     previous_constants: &[ConstantKind],
     has_import_table_keys: &mut bool,
-) -> Result<(ConstantKind, usize), BytecodeValidationError> {
+) -> Result<(ConstantKind, usize), ()> {
     let string_count = strings.len();
     let constant_tag = cursor.read_u8("constant tag")?;
     match constant_tag {
@@ -631,9 +623,8 @@ fn validate_constant(
             let id = cursor.read_u32("import constant")?;
             let count = (id >> 30) as usize;
             if count == 0 {
-                return Err(BytecodeValidationError::new(
-                    "import constant has zero path segments",
-                ));
+                cursor.fail_str("import constant has zero path segments");
+                return Err(());
             }
             let ids = [
                 ((id >> 20) & 1023) as usize,
@@ -642,9 +633,10 @@ fn validate_constant(
             ];
             for &key in ids.iter().take(count) {
                 if key >= previous_constants.len() {
-                    return Err(BytecodeValidationError::new(format!(
+                    cursor.fail_fmt(format!(
                         "import constant key {key} is not a prior constant"
-                    )));
+                    ));
+                    return Err(());
                 }
             }
             let is_scene3d_root = previous_constants.get(ids[0])
@@ -656,6 +648,7 @@ fn validate_constant(
             for _ in 0..keys {
                 let key = cursor.read_count("table constant key", 0)?;
                 validate_table_template_key(
+                    cursor,
                     key,
                     previous_constants,
                     "table constant key",
@@ -674,6 +667,7 @@ fn validate_constant(
             for _ in 0..keys {
                 let key = cursor.read_count("table-with-constants key", 0)?;
                 validate_table_template_key(
+                    cursor,
                     key,
                     previous_constants,
                     "table-with-constants key",
@@ -682,6 +676,7 @@ fn validate_constant(
                 let constant_idx = cursor.read_i32("table-with-constants value")?;
                 if let Ok(constant_idx) = usize::try_from(constant_idx) {
                     validate_constant_index(
+                        cursor,
                         constant_idx,
                         size_k.min(previous_constants.len()),
                         "table-with-constants value",
@@ -697,44 +692,47 @@ fn validate_constant(
         }
         tag::CONSTANT_CLOSURE => {
             let fid = cursor.read_count("closure proto id", 0)?;
-            validate_prior_proto(fid, proto_count, proto_index, "closure proto id")?;
+            validate_prior_proto(cursor, fid, proto_count, proto_index, "closure proto id")?;
             let nups = proto_nups.get(fid).copied().unwrap_or(u8::MAX);
             let closure_heap = 48usize.saturating_add(usize::from(nups).saturating_mul(16));
             Ok((ConstantKind::Closure(nups), closure_heap))
         }
-        tag::CONSTANT_CLASS_SHAPE => Err(BytecodeValidationError::new(
-            "class shape constants (user-defined classes) are not supported",
-        )),
-        tag::CONSTANT_VECTORD => Err(BytecodeValidationError::new(
-            "double-precision vector constants (bytecode v13) are not supported",
-        )),
+        tag::CONSTANT_CLASS_SHAPE => {
+            cursor.fail_str("class shape constants (user-defined classes) are not supported");
+            Err(())
+        }
+        tag::CONSTANT_VECTORD => {
+            cursor.fail_str("double-precision vector constants (bytecode v13) are not supported");
+            Err(())
+        }
         tag::CONSTANT_INTEGER => {
             cursor.read_u8("integer constant sign")?;
             cursor.read_var_u64("integer constant magnitude")?;
             Ok((ConstantKind::Integer, 0))
         }
-        other => Err(BytecodeValidationError::new(format!(
-            "unknown constant tag {other}"
-        ))),
+        other => {
+            cursor.fail_fmt(format!("unknown constant tag {other}"));
+            Err(())
+        }
     }
 }
 
 fn validate_table_template_key(
+    cursor: &mut Cursor<'_>,
     key: usize,
     previous_constants: &[ConstantKind],
     what: &str,
     has_import_table_keys: &mut bool,
-) -> Result<(), BytecodeValidationError> {
-    validate_constant_index(key, previous_constants.len(), what)?;
+) -> Result<(), ()> {
+    validate_constant_index(cursor, key, previous_constants.len(), what)?;
     match previous_constants.get(key) {
         Some(
             ConstantKind::Nil
             | ConstantKind::Number { is_nan: true }
             | ConstantKind::Vector { has_nan: true },
         ) => {
-            return Err(BytecodeValidationError::new(format!(
-                "{what} {key} is not a valid table key"
-            )));
+            cursor.fail_fmt(format!("{what} {key} is not a valid table key"));
+            return Err(());
         }
         Some(ConstantKind::Import { .. }) => {
             *has_import_table_keys = true;
@@ -789,87 +787,18 @@ fn is_pure_closure_return(
         && insn_b(ret_insn) == 2
 }
 
-struct StreamChecker<'a> {
-    proto_index: usize,
-    max_stack_size: u8,
-    nups: u8,
-    code: &'a [u32],
-    constants: &'a [ConstantKind],
-    pc: usize,
-    has_env_dependent_constants: bool,
-}
-
-impl StreamChecker<'_> {
-    fn fail(&self, what: &str) -> BytecodeValidationError {
-        let opcode = self.code.get(self.pc).map_or(0, |&insn| insn_op(insn));
-        BytecodeValidationError::new(format!(
-            "proto {} pc {} (opcode {opcode}): {what}",
-            self.proto_index, self.pc
-        ))
-    }
-
-    fn reg(&self, r: usize) -> Result<(), BytecodeValidationError> {
-        if r < usize::from(self.max_stack_size) {
-            Ok(())
-        } else {
-            Err(self.fail("register out of range"))
-        }
-    }
-
-    fn regs(&self, first: usize, count: usize) -> Result<(), BytecodeValidationError> {
-        match count.checked_sub(1) {
-            None => Ok(()),
-            Some(last) => self.reg(first.saturating_add(last)),
-        }
-    }
-
-    fn konst(&self, index: i64) -> Result<ConstantKind, BytecodeValidationError> {
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| self.constants.get(i).copied())
-            .ok_or_else(|| self.fail("constant out of range"))
-    }
-
-    fn string_k(&mut self, index: i64) -> Result<StringTag, BytecodeValidationError> {
-        match self.konst(index)? {
-            ConstantKind::String(tag) => Ok(tag),
-            ConstantKind::Import { .. } => {
-                self.has_env_dependent_constants = true;
-                Ok(StringTag::Other)
-            }
-            _ => Err(self.fail("constant is not a string")),
-        }
-    }
-
-    fn number_k(&mut self, index: i64) -> Result<(), BytecodeValidationError> {
-        match self.konst(index)? {
-            ConstantKind::Number { .. } => Ok(()),
-            ConstantKind::Import { .. } => {
-                self.has_env_dependent_constants = true;
-                Ok(())
-            }
-            _ => Err(self.fail("constant is not a number")),
-        }
-    }
-
-    fn upval(&self, index: u8) -> Result<(), BytecodeValidationError> {
-        if index < self.nups {
-            Ok(())
-        } else {
-            Err(self.fail("upvalue out of range"))
-        }
-    }
-
-    fn aux(&self) -> Result<u32, BytecodeValidationError> {
-        self.code
-            .get(self.pc.saturating_add(1))
-            .copied()
-            .ok_or_else(|| self.fail("missing AUX word"))
-    }
+#[cold]
+#[inline(never)]
+fn fail_stream_error(cursor: &mut Cursor<'_>, proto_index: usize, err: VerifyError) {
+    cursor.fail_fmt(format!(
+        "proto {proto_index} pc {} (opcode {}): {}",
+        err.pc, err.opcode, err.what
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
 fn validate_instruction_stream(
+    cursor: &mut Cursor<'_>,
     proto_index: usize,
     max_stack_size: u8,
     num_params: u8,
@@ -878,372 +807,68 @@ fn validate_instruction_stream(
     constants: &[ConstantKind],
     child_nups: &[u8],
     budget: &mut ScratchBudget,
-) -> Result<(bool, bool), BytecodeValidationError> {
+) -> Result<(bool, bool), ()> {
     // Pass 1: instruction starts, matching `verify::verify`, so every jump
     // target can be verified to land on an instruction boundary (not an AUX word).
-    let (mut starts, starts_bytes) = budget.reserve_vec::<bool>(code.len(), "instruction starts")?;
+    let (mut starts, starts_bytes) =
+        budget.reserve_vec::<bool>(cursor, code.len(), "instruction starts")?;
     starts.resize(code.len(), false);
-    let mut scan_pc = 0usize;
-    while let Some(&insn) = code.get(scan_pc) {
-        if let Some(start) = starts.get_mut(scan_pc) {
-            *start = true;
-        }
-        scan_pc = scan_pc.saturating_add(if op::has_aux(insn_op(insn)) { 2 } else { 1 });
-    }
+    mark_instruction_starts(code, &mut starts);
 
-    let result = (|| {
-        let mut c = StreamChecker {
-            proto_index,
-            max_stack_size,
-            nups,
-            code,
-            constants,
-            pc: 0,
-            has_env_dependent_constants: false,
-        };
-        let jump = |c: &StreamChecker<'_>,
-                    from: usize,
-                    offset: i64|
-         -> Result<(), BytecodeValidationError> {
-            let target = i64::try_from(from).ok().and_then(|f| f.checked_add(offset));
-            match target.and_then(|t| usize::try_from(t).ok()) {
-                Some(t) if starts.get(t).copied().unwrap_or(false) => Ok(()),
-                _ => Err(c.fail("jump target is not an instruction")),
-            }
-        };
-
-        let mut references_scene3d_globals = false;
-        let mut captures_left = 0usize;
-        let mut dup_captures = false;
-        while let Some(&insn) = code.get(c.pc) {
-            let o = insn_op(insn);
-            let a = usize::from(insn_a(insn));
-            let b = usize::from(insn_b(insn));
-            let cc = usize::from(insn_c(insn));
-            let d = i64::from(insn_d(insn));
-            let next = c.pc.saturating_add(if op::has_aux(o) { 2 } else { 1 });
-            if op::has_aux(o) {
-                c.aux()?;
-            }
-            if captures_left > 0 && o != op::CAPTURE {
-                return Err(c.fail("closure is missing CAPTURE instructions"));
-            }
-            match o {
-                op::NOP | op::COVERAGE => {}
-                op::LOADNIL | op::LOADN => c.reg(a)?,
-                op::LOADB => {
-                    c.reg(a)?;
-                    jump(&c, next, cc as i64)?;
-                }
-                op::LOADK => {
-                    c.reg(a)?;
-                    c.konst(d)?;
-                }
-                op::LOADKX => {
-                    c.reg(a)?;
-                    c.konst(i64::from(c.aux()?))?;
-                }
-                op::MOVE | op::NOT | op::MINUS | op::LENGTH => {
-                    c.reg(a)?;
-                    c.reg(b)?;
-                }
-                op::GETGLOBAL => {
-                    c.reg(a)?;
-                    if c.string_k(i64::from(c.aux()?))? == StringTag::Scene3dExclusive {
-                        references_scene3d_globals = true;
-                    }
-                }
-                op::SETGLOBAL => {
-                    c.reg(a)?;
-                    c.string_k(i64::from(c.aux()?))?;
-                }
-                op::GETUPVAL | op::SETUPVAL => {
-                    c.reg(a)?;
-                    c.upval(insn_b(insn))?;
-                }
-                op::CLOSEUPVALS => {
-                    if a > usize::from(max_stack_size) {
-                        return Err(c.fail("register out of range"));
-                    }
-                }
-                op::GETIMPORT => {
-                    c.reg(a)?;
-                    c.konst(d)?;
-                    let aux = c.aux()?;
-                    let count = aux >> 30;
-                    if count == 0 || count > 3 {
-                        return Err(c.fail("bad import path length"));
-                    }
-                    for (segment_idx, id) in [(aux >> 20) & 1023, (aux >> 10) & 1023, aux & 1023]
-                        .into_iter()
-                        .take(count as usize)
-                        .enumerate()
-                    {
-                        let tag = c.string_k(i64::from(id))?;
-                        if segment_idx == 0 && tag == StringTag::Scene3dExclusive {
-                            references_scene3d_globals = true;
-                        }
-                    }
-                }
-                op::GETTABLE
-                | op::SETTABLE
-                | op::ADD
-                | op::SUB
-                | op::MUL
-                | op::DIV
-                | op::MOD
-                | op::POW
-                | op::IDIV
-                | op::AND
-                | op::OR => {
-                    c.reg(a)?;
-                    c.reg(b)?;
-                    c.reg(cc)?;
-                }
-                op::GETTABLEKS | op::SETTABLEKS => {
-                    c.reg(a)?;
-                    c.reg(b)?;
-                    c.string_k(i64::from(c.aux()?))?;
-                }
-                op::GETTABLEN | op::SETTABLEN => {
-                    c.reg(a)?;
-                    c.reg(b)?;
-                }
-                op::NEWCLOSURE => {
-                    c.reg(a)?;
-                    let child = usize::try_from(d)
-                        .ok()
-                        .and_then(|i| child_nups.get(i).copied());
-                    let Some(child_upvals) = child else {
-                        return Err(c.fail("child proto out of range"));
-                    };
-                    captures_left = usize::from(child_upvals);
-                    dup_captures = false;
-                }
-                op::DUPCLOSURE => {
-                    c.reg(a)?;
-                    let ConstantKind::Closure(closure_upvals) = c.konst(d)? else {
-                        return Err(c.fail("constant is not a closure"));
-                    };
-                    captures_left = usize::from(closure_upvals);
-                    dup_captures = true;
-                }
-                op::CAPTURE => {
-                    if captures_left == 0 {
-                        return Err(c.fail("CAPTURE outside a closure"));
-                    }
-                    captures_left = captures_left.saturating_sub(1);
-                    match insn_a(insn) {
-                        CAPTURE_REF if dup_captures => {
-                            return Err(c.fail("DUPCLOSURE captures by reference"));
-                        }
-                        CAPTURE_VAL | CAPTURE_REF => c.reg(b)?,
-                        CAPTURE_UPVAL => c.upval(insn_b(insn))?,
-                        _ => return Err(c.fail("unknown capture kind")),
-                    }
-                }
-                op::NAMECALL => {
-                    c.reg(a)?;
-                    c.reg(a.saturating_add(1))?;
-                    c.reg(b)?;
-                    c.string_k(i64::from(c.aux()?))?;
-                    let follows = code.get(next).map(|&i| insn_op(i));
-                    if !matches!(follows, Some(op::CALL) | Some(op::CALLFB)) {
-                        return Err(c.fail("NAMECALL is not followed by a call"));
-                    }
-                }
-                op::CALL | op::CALLFB => {
-                    c.reg(a)?;
-                    if b > 0 {
-                        c.regs(a, b)?;
-                    }
-                    if cc > 0 {
-                        c.regs(a, cc.saturating_sub(1))?;
-                    }
-                }
-                op::RETURN => {
-                    if b > 0 {
-                        c.regs(a, b.saturating_sub(1))?;
-                    } else if a > usize::from(max_stack_size) {
-                        return Err(c.fail("register out of range"));
-                    }
-                }
-                op::JUMP | op::JUMPBACK => jump(&c, next, d)?,
-                op::JUMPX => jump(&c, next, i64::from(insn_e(insn)))?,
-                op::JUMPIF | op::JUMPIFNOT => {
-                    c.reg(a)?;
-                    jump(&c, next, d)?;
-                }
-                op::JUMPIFEQ
-                | op::JUMPIFLE
-                | op::JUMPIFLT
-                | op::JUMPIFNOTEQ
-                | op::JUMPIFNOTLE
-                | op::JUMPIFNOTLT => {
-                    c.reg(a)?;
-                    c.reg(c.aux()? as usize)?;
-                    jump(&c, c.pc.saturating_add(1), d)?;
-                }
-                op::JUMPXEQKNIL | op::JUMPXEQKB => {
-                    c.reg(a)?;
-                    jump(&c, c.pc.saturating_add(1), d)?;
-                }
-                op::JUMPXEQKN => {
-                    c.reg(a)?;
-                    c.number_k(i64::from(c.aux()? & 0x00ff_ffff))?;
-                    jump(&c, c.pc.saturating_add(1), d)?;
-                }
-                op::JUMPXEQKS => {
-                    c.reg(a)?;
-                    c.string_k(i64::from(c.aux()? & 0x00ff_ffff))?;
-                    jump(&c, c.pc.saturating_add(1), d)?;
-                }
-                op::ADDK | op::SUBK | op::MULK | op::DIVK | op::MODK | op::POWK | op::IDIVK => {
-                    c.reg(a)?;
-                    c.reg(b)?;
-                    c.number_k(cc as i64)?;
-                }
-                op::ANDK | op::ORK => {
-                    c.reg(a)?;
-                    c.reg(b)?;
-                    c.konst(cc as i64)?;
-                }
-                op::SUBRK | op::DIVRK => {
-                    c.reg(a)?;
-                    c.number_k(b as i64)?;
-                    c.reg(cc)?;
-                }
-                op::CONCAT => {
-                    c.reg(a)?;
-                    if b > cc {
-                        return Err(c.fail("empty CONCAT range"));
-                    }
-                    c.reg(cc)?;
-                }
-                op::NEWTABLE => c.reg(a)?,
-                op::DUPTABLE => {
-                    c.reg(a)?;
-                    match c.konst(d)? {
-                        ConstantKind::Table => {}
-                        ConstantKind::Import { .. } => {
-                            c.has_env_dependent_constants = true;
-                        }
-                        _ => return Err(c.fail("constant is not a table")),
-                    }
-                }
-                op::SETLIST => {
-                    c.reg(a)?;
-                    c.reg(b)?;
-                    if cc > 0 {
-                        c.regs(b, cc.saturating_sub(1))?;
-                    }
-                }
-                op::FORNPREP
-                | op::FORNLOOP
-                | op::FORGPREP
-                | op::FORGPREP_INEXT
-                | op::FORGPREP_NEXT => {
-                    c.regs(a, 3)?;
-                    jump(&c, next, d)?;
-                }
-                op::FORGLOOP => {
-                    let aux = c.aux()?;
-                    if aux & 0x7fff_ff00 != 0 {
-                        return Err(c.fail("FORGLOOP sets reserved auxiliary bits"));
-                    }
-                    let vars = (aux & 0xff) as usize;
-                    c.regs(a, 3usize.saturating_add(vars))?;
-                    jump(&c, c.pc.saturating_add(1), d)?;
-                }
-                op::FASTCALL => jump(&c, next, cc as i64)?,
-                op::FASTCALL1 => {
-                    c.reg(b)?;
-                    jump(&c, next, cc as i64)?;
-                }
-                op::FASTCALL2 => {
-                    c.reg(b)?;
-                    c.reg(c.aux()? as usize)?;
-                    jump(&c, next, (cc as i64).saturating_sub(1))?;
-                }
-                op::FASTCALL2K => {
-                    c.reg(b)?;
-                    c.konst(i64::from(c.aux()?))?;
-                    jump(&c, next, (cc as i64).saturating_sub(1))?;
-                }
-                op::FASTCALL3 => {
-                    let aux = c.aux()?;
-                    c.reg(b)?;
-                    c.reg((aux & 0xff) as usize)?;
-                    c.reg(((aux >> 8) & 0xff) as usize)?;
-                    jump(&c, next, (cc as i64).saturating_sub(1))?;
-                }
-                op::GETVARARGS => {
-                    if b > 0 {
-                        c.regs(a, b.saturating_sub(1))?;
-                    } else {
-                        c.reg(a)?;
-                    }
-                }
-                op::PREPVARARGS => {
-                    if a != usize::from(num_params) {
-                        return Err(c.fail("PREPVARARGS parameter count differs from the proto"));
-                    }
-                }
-                op::BREAK => {
-                    return Err(c.fail("BREAK needs a debugger, which this VM does not have"));
-                }
-                op::NATIVECALL => return Err(c.fail("NATIVECALL is native code generation only")),
-                op::GETUDATAKS | op::SETUDATAKS | op::NAMECALLUDATA => {
-                    return Err(
-                        c.fail("userdata direct-access opcodes are never emitted by the compiler")
-                    );
-                }
-                op::NEWCLASSMEMBER | op::NEWCLASS | op::CMPPROTO => {
-                    return Err(c.fail("user-defined classes and CMPPROTO are not admitted"));
-                }
-                _ => return Err(c.fail("unknown opcode")),
-            }
-            c.pc = next;
-        }
-        if captures_left > 0 {
-            return Err(c.fail("closure is missing CAPTURE instructions"));
-        }
-        Ok((references_scene3d_globals, c.has_env_dependent_constants))
-    })();
+    let result = verify_instructions(
+        max_stack_size,
+        num_params,
+        nups,
+        code,
+        ConstantsSource::Validated(constants),
+        child_nups,
+        &starts,
+    );
 
     drop(starts);
     budget.release(starts_bytes);
-    result
+
+    match result {
+        Ok(summary) => Ok((
+            summary.references_scene3d_globals,
+            summary.has_env_dependent_constants,
+        )),
+        Err(err) => {
+            fail_stream_error(cursor, proto_index, err);
+            Err(())
+        }
+    }
 }
 
 fn validate_constant_index(
+    cursor: &mut Cursor<'_>,
     index: usize,
     len: usize,
     what: &str,
-) -> Result<(), BytecodeValidationError> {
+) -> Result<(), ()> {
     if index >= len {
-        return Err(BytecodeValidationError::new(format!(
-            "{what} {index} out of bounds for {len} constants"
-        )));
+        cursor.fail_fmt(format!("{what} {index} out of bounds for {len} constants"));
+        return Err(());
     }
     Ok(())
 }
 
 fn validate_prior_proto(
+    cursor: &mut Cursor<'_>,
     fid: usize,
     proto_count: usize,
     current_index: usize,
     what: &str,
-) -> Result<(), BytecodeValidationError> {
+) -> Result<(), ()> {
     if fid >= proto_count {
-        return Err(BytecodeValidationError::new(format!(
-            "{what} {fid} out of bounds for {proto_count} protos"
-        )));
+        cursor.fail_fmt(format!("{what} {fid} out of bounds for {proto_count} protos"));
+        return Err(());
     }
     if fid >= current_index {
-        return Err(BytecodeValidationError::new(format!(
+        cursor.fail_fmt(format!(
             "{what} {fid} is not loaded before proto {current_index}"
-        )));
+        ));
+        return Err(());
     }
     Ok(())
 }
@@ -1251,6 +876,7 @@ fn validate_prior_proto(
 struct Cursor<'a> {
     data: &'a [u8],
     rest: &'a [u8],
+    error: Option<BytecodeValidationError>,
 }
 
 const VAR_U32_SHIFTS: [u32; 5] = [0, 7, 14, 21, 28];
@@ -1258,7 +884,41 @@ const VAR_U64_SHIFTS: [u32; 10] = [0, 7, 14, 21, 28, 35, 42, 49, 56, 63];
 
 impl<'a> Cursor<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, rest: data }
+        Self {
+            data,
+            rest: data,
+            error: None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_str(&mut self, message: &str) {
+        self.error = Some(BytecodeValidationError::new(message));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_fmt(&mut self, message: String) {
+        self.error = Some(BytecodeValidationError::new(message));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_eof(&mut self, len: usize, what: &str) {
+        self.error = Some(BytecodeValidationError::new(format!(
+            "unexpected EOF reading {what}: need {len} bytes at offset {}, only {} remain",
+            self.offset(),
+            self.remaining()
+        )));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_error(&mut self) -> BytecodeValidationError {
+        self.error
+            .take()
+            .unwrap_or_else(|| BytecodeValidationError::new("bytecode validation failed"))
     }
 
     fn offset(&self) -> usize {
@@ -1269,82 +929,82 @@ impl<'a> Cursor<'a> {
         self.rest.len()
     }
 
-    fn read_array<const N: usize>(
-        &mut self,
-        what: &str,
-    ) -> Result<[u8; N], BytecodeValidationError> {
+    fn read_array<const N: usize>(&mut self, what: &str) -> Result<[u8; N], ()> {
         let Some((bytes, rest)) = self.rest.split_first_chunk::<N>() else {
-            return Err(self.eof(N, what));
+            self.fail_eof(N, what);
+            return Err(());
         };
         self.rest = rest;
         Ok(*bytes)
     }
 
-    fn read_u8(&mut self, what: &str) -> Result<u8, BytecodeValidationError> {
+    fn read_u8(&mut self, what: &str) -> Result<u8, ()> {
         let [byte] = self.read_array(what)?;
         Ok(byte)
     }
 
-    fn read_u32(&mut self, what: &str) -> Result<u32, BytecodeValidationError> {
+    fn read_u32(&mut self, what: &str) -> Result<u32, ()> {
         Ok(u32::from_le_bytes(self.read_array(what)?))
     }
 
-    fn read_i32(&mut self, what: &str) -> Result<i32, BytecodeValidationError> {
+    fn read_i32(&mut self, what: &str) -> Result<i32, ()> {
         Ok(i32::from_le_bytes(self.read_array(what)?))
     }
 
-    fn read_var_u32(&mut self, what: &str) -> Result<u32, BytecodeValidationError> {
+    fn read_var_u32(&mut self, what: &str) -> Result<u32, ()> {
         let mut result = 0u32;
         for (byte_index, shift) in VAR_U32_SHIFTS.into_iter().enumerate() {
             let byte = self.read_u8(what)?;
             let payload = u32::from(byte & 0x7f);
             if byte_index == 4 && payload > 0x0f {
-                return Err(BytecodeValidationError::new(format!(
+                self.fail_fmt(format!(
                     "{what} varint overflows u32 at offset {}",
                     self.offset()
-                )));
+                ));
+                return Err(());
             }
             result |= payload.checked_shl(shift).unwrap_or(0);
             if byte & 0x80 == 0 {
                 return Ok(result);
             }
         }
-        Err(BytecodeValidationError::new(format!(
+        self.fail_fmt(format!(
             "{what} varint exceeds 5 bytes at offset {}",
             self.offset()
-        )))
+        ));
+        Err(())
     }
 
-    fn read_var_u64(&mut self, what: &str) -> Result<u64, BytecodeValidationError> {
+    fn read_var_u64(&mut self, what: &str) -> Result<u64, ()> {
         let mut result = 0u64;
         for (byte_index, shift) in VAR_U64_SHIFTS.into_iter().enumerate() {
             let byte = self.read_u8(what)?;
             let payload = u64::from(byte & 0x7f);
             if byte_index == 9 && payload > 0x01 {
-                return Err(BytecodeValidationError::new(format!(
+                self.fail_fmt(format!(
                     "{what} varint overflows u64 at offset {}",
                     self.offset()
-                )));
+                ));
+                return Err(());
             }
             result |= payload.checked_shl(shift).unwrap_or(0);
             if byte & 0x80 == 0 {
                 return Ok(result);
             }
         }
-        Err(BytecodeValidationError::new(format!(
+        self.fail_fmt(format!(
             "{what} varint exceeds 10 bytes at offset {}",
             self.offset()
-        )))
+        ));
+        Err(())
     }
 
-    fn read_count(
-        &mut self,
-        what: &str,
-        min_width: usize,
-    ) -> Result<usize, BytecodeValidationError> {
+    fn read_count(&mut self, what: &str, min_width: usize) -> Result<usize, ()> {
         let count = self.read_var_u32(what)?;
-        let count = usize::try_from(count)
-            .map_err(|_| BytecodeValidationError::new(format!("{what} does not fit in usize")))?;
+        let Ok(count) = usize::try_from(count) else {
+            self.fail_fmt(format!("{what} does not fit in usize"));
+            return Err(());
+        };
         self.ensure_min_remaining(count, min_width, what)?;
         Ok(count)
     }
@@ -1354,63 +1014,64 @@ impl<'a> Cursor<'a> {
         string_count: usize,
         what: &str,
         nonzero: bool,
-    ) -> Result<usize, BytecodeValidationError> {
+    ) -> Result<usize, ()> {
         let string_id = self.read_count(what, 0)?;
         if string_id == 0 {
             if nonzero {
-                return Err(BytecodeValidationError::new(format!(
-                    "{what} cannot be string id 0"
-                )));
+                self.fail_fmt(format!("{what} cannot be string id 0"));
+                return Err(());
             }
             return Ok(0);
         }
         if string_id > string_count {
-            return Err(BytecodeValidationError::new(format!(
+            self.fail_fmt(format!(
                 "{what} string id {string_id} out of bounds for {string_count} strings"
-            )));
+            ));
+            return Err(());
         }
         Ok(string_id)
     }
 
     fn ensure_min_remaining(
-        &self,
+        &mut self,
         count: usize,
         min_width: usize,
         what: &str,
-    ) -> Result<(), BytecodeValidationError> {
-        let min_bytes = count.checked_mul(min_width).ok_or_else(|| {
-            BytecodeValidationError::new(format!("{what} minimum byte count overflow"))
-        })?;
+    ) -> Result<(), ()> {
+        let Some(min_bytes) = count.checked_mul(min_width) else {
+            self.fail_fmt(format!("{what} minimum byte count overflow"));
+            return Err(());
+        };
         if min_bytes > self.remaining() {
-            return Err(BytecodeValidationError::new(format!(
+            self.fail_fmt(format!(
                 "{what} count {count} requires at least {min_bytes} bytes, only {} remain",
                 self.remaining()
-            )));
+            ));
+            return Err(());
         }
         Ok(())
     }
 
-    fn eof(&self, len: usize, what: &str) -> BytecodeValidationError {
-        BytecodeValidationError::new(format!(
-            "unexpected EOF reading {what}: need {len} bytes at offset {}, only {} remain",
-            self.offset(),
-            self.remaining()
-        ))
+    fn peek(&mut self, len: usize, what: &str) -> Result<&'a [u8], ()> {
+        match self.rest.get(..len) {
+            Some(bytes) => Ok(bytes),
+            None => {
+                self.fail_eof(len, what);
+                Err(())
+            }
+        }
     }
 
-    fn peek(&self, len: usize, what: &str) -> Result<&'a [u8], BytecodeValidationError> {
-        self.rest.get(..len).ok_or_else(|| self.eof(len, what))
-    }
-
-    fn take(&mut self, len: usize, what: &str) -> Result<&'a [u8], BytecodeValidationError> {
+    fn take(&mut self, len: usize, what: &str) -> Result<&'a [u8], ()> {
         let Some((bytes, rest)) = self.rest.split_at_checked(len) else {
-            return Err(self.eof(len, what));
+            self.fail_eof(len, what);
+            return Err(());
         };
         self.rest = rest;
         Ok(bytes)
     }
 
-    fn skip(&mut self, len: usize, what: &str) -> Result<(), BytecodeValidationError> {
+    fn skip(&mut self, len: usize, what: &str) -> Result<(), ()> {
         let _ = self.take(len, what)?;
         Ok(())
     }

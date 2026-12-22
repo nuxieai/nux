@@ -15,7 +15,7 @@ use std::rc::Rc;
 use super::HostCtx;
 use super::compat::{Compat, HostCallable, HostFn, Vm};
 use crate::call::{CallMode, Exit, Saved};
-use crate::error::{Error, LoadError, Throw};
+use crate::error::{Error, ErrorKind, LoadError, VmErr};
 use crate::heap::{CollectStats, Function};
 use crate::host::{GcTune, HostError};
 use crate::hosted::LoanFamily;
@@ -257,8 +257,8 @@ impl<L: LoanFamily> Vm<L> {
     /// A VM with the given limits and the libraries opened, whose calls
     /// can lend what `L` names ([`Function::call_lent`](super::Function::call_lent)).
     pub fn lending(limits: Limits) -> Result<Vm<L>, Error> {
-        let core = Core::with_limits_bare(limits).map_err(|t| Error::Lua {
-            kind: t.kind,
+        let core = Core::with_limits_bare(limits).map_err(|_| Error::Lua {
+            kind: ErrorKind::Memory,
             message: b"not enough memory".to_vec(),
         })?;
         let mut vm = Vm::<L>::with_compat(core)?;
@@ -547,8 +547,8 @@ impl<L: LoanFamily> Vm<L> {
     /// The host-facing form of a Lua error: strings and numbers as text,
     /// anything else as C++ `lua_tostring` would fail on it.
     #[inline]
-    pub(crate) fn render_error(&mut self, throw: Throw) -> Error {
-        self.host.state.render_error(&mut self.core, throw)
+    pub(crate) fn render_error(&mut self, err: VmErr) -> Error {
+        self.host.state.render_error(&mut self.core, err)
     }
 
     pub(crate) fn host_result<T>(&mut self, result: crate::error::VmResult<T>) -> Result<T, Error> {

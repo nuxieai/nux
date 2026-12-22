@@ -13,7 +13,7 @@
 //! memory error, a bad key, a read-only table); its value is kept alive
 //! until the host function returns.
 
-use crate::error::Throw;
+use crate::error::{Throw, VmErr};
 use crate::host::{HostError, HostErrorKind};
 use crate::roots::Root;
 use crate::value::Value;
@@ -58,9 +58,18 @@ impl Type {
 impl Core {
     /// `throw` as a host error; its value stays alive until the running
     /// host function returns (`host_errors`).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn host_throw(&mut self, throw: Throw) -> HostError {
         self.host_errors.push(throw.value);
-        HostError(HostErrorKind::Throw(throw))
+        HostError::boxed(HostErrorKind::Throw(throw))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn host_err(&mut self, err: VmErr) -> HostError {
+        let throw = self.take_throw(err);
+        self.host_throw(throw)
     }
 }
 
@@ -95,12 +104,12 @@ impl Stack<'_> {
         self.slot(i).map_or(Value::Nil, |s| self.core.get(s))
     }
 
-    fn fail(&mut self, throw: Throw) -> HostError {
-        self.core.host_throw(throw)
+    fn fail(&mut self, err: VmErr) -> HostError {
+        self.core.host_err(err)
     }
 
     pub(crate) fn push(&mut self, value: Value) -> Result<(), HostError> {
-        self.core.push(value).map_err(|t| self.core.host_throw(t))
+        self.core.push(value).map_err(|e| self.core.host_err(e))
     }
 
     /// Pops the top value.
@@ -278,7 +287,7 @@ impl Stack<'_> {
         let k = self.take()?;
         self.core
             .raw_set(table, k, v)
-            .map_err(|t| self.core.host_throw(t))
+            .map_err(|e| self.core.host_err(e))
     }
 
     /// C++ `lua_setfield` on a table without `__newindex`: pops a value
@@ -292,7 +301,7 @@ impl Stack<'_> {
         let v = self.take()?;
         self.core
             .raw_set(table, key, v)
-            .map_err(|t| self.core.host_throw(t))
+            .map_err(|e| self.core.host_err(e))
     }
 
     /// C++ `lua_rawseti`: pops a value and stores it at integer key `n`.
@@ -301,7 +310,7 @@ impl Stack<'_> {
         let v = self.take()?;
         self.core
             .raw_set(table, Value::Number(n as f64), v)
-            .map_err(|t| self.core.host_throw(t))
+            .map_err(|e| self.core.host_err(e))
     }
 
     /// C++ `lua_setmetatable` for a table: pops a table (or nil) and makes

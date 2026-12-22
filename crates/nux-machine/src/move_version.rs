@@ -231,7 +231,7 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
     };
     let mut load_budget = Budget::for_load();
     let known_size = known.holds(new_t, Some(move_now), &mut load_budget).ok_or_else(Fault::mismatch)?;
-    let mut state = build(
+    let built = build(
         new_t,
         new_plan.name(),
         Some(new_slots),
@@ -242,12 +242,17 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
         Some(env),
         new_stamps,
         &mut load_budget,
-    )?;
+    );
+    let mut state = load_budget.finish(built)?;
     // Stamp any fact derives that are true now and not open.
-    state.rework(new_t, Some(env), true, &mut Budget::new())?;
+    let mut rework_budget = Budget::new();
+    let reworked = state.rework(new_t, Some(env), true, &mut rework_budget);
+    rework_budget.finish(reworked)?;
 
     // 10. Recompute `wake` against `new_plan`
-    let (_, exit_horizon) = exit_holds(new_t, &state, new_entry, Some(env), &mut Budget::new())?;
+    let mut exit_budget = Budget::new();
+    let exited = exit_holds(new_t, &state, new_entry, Some(env), &mut exit_budget);
+    let (_, exit_horizon) = exit_budget.finish(exited)?;
     let later = |m: Option<Moment>| m.filter(|m| *m > move_now);
     let mut wake = earliest(later(state.horizon), later(exit_horizon));
     for deadline in new_owed.deadlines(new_t, Some(new_entry), false) {
@@ -783,7 +788,8 @@ fn adapt_slots(
     // Now build each slot of `new_t`, computing starting values as fallback.
     let mut starts: Vec<(Value, Measure)> = Vec::with_capacity(new_t.slots.len());
     for new_idx in 0..new_t.slots.len() {
-        starts.push(starting_value(new_t, new_idx, budget)?);
+        let res = starting_value(new_t, new_idx, budget);
+        starts.push(budget.finish(res)?);
     }
 
     let mut total_size: u32 = starts.iter().fold(0u32, |acc, (_, m)| acc.saturating_add(m.size));
@@ -866,7 +872,8 @@ fn adapt_slots(
                 .zip(new_t.slots.get(idx))
                 .is_some_and(|((val, _), row)| !new_t.largest_kept(val, row.ty).is_some_and(|largest| largest < next_id));
             if invalid {
-                let start = starting_value(new_t, idx, budget)?;
+                let res = starting_value(new_t, idx, budget);
+                let start = budget.finish(res)?;
                 if let Some(row) = new_t.slots.get(idx)
                     && let Some(name) = new_t.string(row.name)
                 {

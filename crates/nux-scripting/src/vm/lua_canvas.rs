@@ -140,7 +140,9 @@ fn new_backing_vm(
     let charge = charge_gpu_bytes_vm(vm, canvas_bytes(width, height)).map_err(Error::into_host)?;
     let canvas = with_lent_vm_result(vm, || {
         allocate_script_render_canvas(bindings, context, width, height).map_err(|_| {
-            Error::runtime(format!("{caller} failed to create RenderCanvas")).into_host()
+            userdata_tags::runtime_host_err_display(&format_args!(
+                "{caller} failed to create RenderCanvas"
+            ))
         })
     })?;
     let scripted_image = with_lent_vm_result(vm, || {
@@ -258,7 +260,7 @@ fn acquire_backing_busy(
 ) -> std::result::Result<BackingBusyGuard, HostError> {
     let mut this = borrow_tagged_mut(cell, "Canvas")?;
     if this.backing_busy {
-        return Err(Error::runtime("Canvas is in use").into_host());
+        return Err(userdata_tags::runtime_host_err("Canvas is in use"));
     }
     this.backing_busy = true;
     Ok(BackingBusyGuard(Rc::clone(cell)))
@@ -589,8 +591,7 @@ fn canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> 
             };
             let dim = match canvas {
                 Some(canvas) => with_lent_vm_result(ctx, || {
-                    let canvas =
-                        crate::SafeRefCell::safe_borrow(&*canvas).map_err(Error::into_host)?;
+                    let canvas = crate::SafeRefCell::safe_borrow_host(&*canvas)?;
                     Ok(if is_width {
                         canvas.width()
                     } else {
@@ -614,9 +615,9 @@ fn canvas_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
     let existing = {
         let mut this = borrow_tagged_mut(&cell, "Canvas")?;
         if this.frame.is_some() || this.frame_busy {
-            return Err(
-                Error::runtime("Canvas:resize() called during an active frame").into_host(),
-            );
+            return Err(userdata_tags::runtime_host_err(
+                "Canvas:resize() called during an active frame",
+            ));
         }
         if width == 0 || height == 0 {
             this.image = None;
@@ -634,7 +635,7 @@ fn canvas_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
     };
     if let Some(canvas) = existing {
         let same_size = with_lent_vm_result(ctx, || {
-            let canvas = crate::SafeRefCell::safe_borrow(&*canvas).map_err(Error::into_host)?;
+            let canvas = crate::SafeRefCell::safe_borrow_host(&*canvas)?;
             Ok(canvas.width() == width && canvas.height() == height)
         })?;
         if same_size {
@@ -645,9 +646,9 @@ fn canvas_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
     {
         let mut this = borrow_tagged_mut(&cell, "Canvas")?;
         if this.frame.is_some() || this.frame_busy {
-            return Err(
-                Error::runtime("Canvas:resize() called during an active frame").into_host(),
-            );
+            return Err(userdata_tags::runtime_host_err(
+                "Canvas:resize() called during an active frame",
+            ));
         }
         this.pending_width = width;
         this.pending_height = height;
@@ -672,14 +673,16 @@ fn canvas_begin_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
     let bindings = {
         let this = borrow_tagged(&cell, "Canvas")?;
         if this.render_context.is_none() {
-            return Err(Error::runtime("Canvas: renderCtx not initialized").into_host());
+            return Err(userdata_tags::runtime_host_err(
+                "Canvas: renderCtx not initialized",
+            ));
         }
         this.bindings.clone()
     };
     let can_begin = with_lent_vm_result(vm, || {
         Ok(match bindings.ore_context() {
             Some(context) => {
-                let ctx = crate::SafeRefCell::safe_borrow(&*context).map_err(Error::into_host)?;
+                let ctx = crate::SafeRefCell::safe_borrow_host(&*context)?;
                 ctx.isRecording()
                     || (ctx.supportsDirectScriptPasses()
                         && bindings.canvas_content_host().is_some())
@@ -688,9 +691,9 @@ fn canvas_begin_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         })
     })?;
     if !can_begin {
-        return Err(
-            Error::runtime("Canvas:beginFrame() requires the deferred recorder").into_host(),
-        );
+        return Err(userdata_tags::runtime_host_err(
+            "Canvas:beginFrame() requires the deferred recorder",
+        ));
     }
     // Mark the canvas frame busy before releasing the backing guard, reading
     // frame options, or opening the host pass so neither `Factory::ore()` nor a
@@ -699,15 +702,14 @@ fn canvas_begin_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
     let (bindings, canvas, opened_canvas) = {
         let mut this = borrow_tagged_mut(&cell, "Canvas")?;
         if this.frame.is_some() || this.frame_busy {
-            return Err(
-                Error::runtime("Canvas:beginFrame() called during an active frame").into_host(),
-            );
+            return Err(userdata_tags::runtime_host_err(
+                "Canvas:beginFrame() called during an active frame",
+            ));
         }
         let canvas = this.canvas.clone().ok_or_else(|| {
-            Error::runtime(
+            userdata_tags::runtime_host_err(
                 "Canvas:beginFrame() called on a zero-sized canvas; call canvas:resize(w, h) first",
             )
-            .into_host()
         })?;
         this.frame_busy = true;
         let opened_canvas = Rc::clone(&canvas);
@@ -730,8 +732,7 @@ fn canvas_begin_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         ScriptedRenderer::create_canvas_userdata_vm(vm, None, bindings.clone())?;
     let frame = with_lent_vm_result(vm, || {
         let frame = if let Some(host) = bindings.canvas_content_host() {
-            let renderer = crate::SafeRefCell::safe_borrow_mut(&*host)
-                .map_err(Error::into_host)?
+            let renderer = crate::SafeRefCell::safe_borrow_mut_host(&*host)?
                 .begin_canvas_content(Rc::clone(&canvas), clear_color);
             match renderer {
                 Some(renderer) => OpenFrame::drawing(Box::new(DeferredCanvasFrame {
@@ -743,10 +744,9 @@ fn canvas_begin_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
             }
         } else {
             OpenFrame::drawing(
-                crate::SafeRefCell::safe_borrow_mut(&*canvas)
-                    .map_err(Error::into_host)?
+                crate::SafeRefCell::safe_borrow_mut_host(&*canvas)?
                     .begin_frame(clear_color)
-                    .map_err(|error| Error::runtime(error.to_string()).into_host())?,
+                    .map_err(|error| userdata_tags::runtime_host_err_display(&error))?,
             )
         };
         Ok(frame)
@@ -773,7 +773,7 @@ fn canvas_begin_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
             };
             drop(this);
             finish_abandoned_frame(ctx, frame);
-            return Err(Error::runtime(message).into_host());
+            return Err(userdata_tags::runtime_host_err(message));
         }
         Err(err) => {
             finish_abandoned_frame(ctx, frame);
@@ -800,12 +800,12 @@ fn canvas_end_frame(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
     let (bindings, frame, renderer) = {
         let mut this = borrow_tagged_mut(&cell, "Canvas")?;
         if this.backing_busy {
-            return Err(Error::runtime("Canvas is in use").into_host());
+            return Err(userdata_tags::runtime_host_err("Canvas is in use"));
         }
         let Some(frame) = this.frame.take() else {
-            return Err(
-                Error::runtime("Canvas:endFrame() called without beginFrame()").into_host(),
-            );
+            return Err(userdata_tags::runtime_host_err(
+                "Canvas:endFrame() called without beginFrame()",
+            ));
         };
         this.frame_busy = true;
         let renderer = this.renderer.take();

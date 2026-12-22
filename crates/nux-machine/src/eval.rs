@@ -27,6 +27,7 @@ use primer_plan::{
 
 use crate::arith;
 use crate::effect::{HapticPreset, MAX_HAPTICS_PER_STEP};
+use crate::fault::{Body, Fault};
 use crate::router;
 use crate::event::Moment;
 use crate::known::{Known, ResourceKnown, ResourceState};
@@ -264,15 +265,29 @@ pub(crate) fn trip(pc: usize, kind: TripKind) -> Trip {
     }
 }
 
+/// Zero-sized error marker for internal `nux-machine` operations whose
+/// [`Fault`] or [`Trip`] is stored out-of-line on [`Budget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Failed;
+
+/// Compact result type for internal `nux-machine` helpers taking `&mut Budget`.
+pub(crate) type RunResult<T> = Result<T, Failed>;
+
 /// The work one transaction may still do. Shared by every body the
-/// transaction runs.
+/// transaction runs. Also holds out-of-line fault storage so internal
+/// helpers return `RunResult<T>` (0-byte error) instead of copying a
+/// multi-word `Fault` or `Trip` across every `?`.
 pub(crate) struct Budget {
     steps: u32,
+    error: Option<Fault>,
 }
 
 impl Budget {
     pub(crate) fn new() -> Budget {
-        Budget { steps: MAX_STEPS }
+        Budget {
+            steps: MAX_STEPS,
+            error: None,
+        }
     }
 
     /// The budget for loading a saved record: a transaction's, plus room to
@@ -324,12 +339,13 @@ impl Budget {
             .saturating_add(reads);
         Budget {
             steps: MAX_STEPS.saturating_add(checks),
+            error: None,
         }
     }
 
     /// A budget of `steps`, for a part of a larger budget's work.
     pub(crate) fn with(steps: u32) -> Budget {
-        Budget { steps }
+        Budget { steps, error: None }
     }
 
     /// The work it may still do.
@@ -344,7 +360,7 @@ impl Budget {
     }
 
     #[inline]
-    fn take_steps(&mut self, units: u32) -> bool {
+    pub(crate) fn take_steps(&mut self, units: u32) -> bool {
         match self.steps.checked_sub(units) {
             Some(left) => {
                 self.steps = left;
@@ -352,6 +368,11 @@ impl Budget {
             }
             None => false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn take_opt(&mut self, units: u32) -> Option<()> {
+        self.take_steps(units).then_some(())
     }
 
     pub(crate) fn spend(&mut self, units: u32, pc: usize) -> Result<(), Trip> {
@@ -362,6 +383,110 @@ impl Budget {
     /// Work in proportion to a value's size: walking or copying it.
     pub(crate) fn spend_value(&mut self, measure: Measure, pc: usize) -> Result<(), Trip> {
         self.spend(measure.size, pc)
+    }
+
+    #[inline]
+    pub(crate) fn spend_view(&mut self, units: u32) -> RunResult<()> {
+        if self.take_steps(units) {
+            Ok(())
+        } else {
+            Err(self.fail_view(TripKind::StepLimit))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn spend_mismatch(&mut self, units: u32) -> RunResult<()> {
+        if self.take_steps(units) {
+            Ok(())
+        } else {
+            Err(self.fail_mismatch())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn spend_body(&mut self, units: u32, body: Body) -> RunResult<()> {
+        if self.take_steps(units) {
+            Ok(())
+        } else {
+            Err(self.fail_body(body, 0, TripKind::StepLimit))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn spend_body_at(&mut self, units: u32, pc: usize, body: Body) -> RunResult<()> {
+        if self.take_steps(units) {
+            Ok(())
+        } else {
+            Err(self.fail_body(body, pc, TripKind::StepLimit))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_mismatch(&mut self) -> Failed {
+        self.error = Some(Fault::mismatch());
+        Failed
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_check(&mut self, body: Body, trip: Trip) -> Failed {
+        self.error = Some(Fault::check(body, trip));
+        Failed
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_body(&mut self, body: Body, pc: usize, kind: TripKind) -> Failed {
+        self.error = Some(Fault::check(body, trip(pc, kind)));
+        Failed
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_wrong(&mut self, body: Body, code: Code, expected: &'static str, found: &Value) -> Failed {
+        self.fail_body(
+            body,
+            crate::state::end_of(code.len),
+            TripKind::WrongKind {
+                expected,
+                found: found.kind(),
+            },
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_view(&mut self, kind: TripKind) -> Failed {
+        self.error = Some(Fault::check(Body::View, trip(0, kind)));
+        Failed
+    }
+
+    #[inline]
+    pub(crate) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    #[inline]
+    pub(crate) fn need<T>(&mut self, opt: Option<T>) -> RunResult<T> {
+        match opt {
+            Some(v) => Ok(v),
+            None => Err(self.fail_mismatch()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish<T>(&mut self, res: RunResult<T>) -> Result<T, Fault> {
+        match res {
+            Ok(v) => Ok(v),
+            Err(Failed) => Err(self.take_fault()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_fault(&mut self) -> Fault {
+        self.error.take().unwrap_or_else(Fault::mismatch)
     }
 }
 
@@ -652,6 +777,35 @@ pub(crate) fn evaluate_own(
     budget: &mut Budget,
 ) -> Result<Evaluated, Trip> {
     run_body(t, code, reads, None, Some(own), budget)
+}
+
+/// Evaluate `code` over `reads`, recording any [`Trip`] out-of-line on
+/// `budget` under `body`.
+pub(crate) fn evaluate_body(
+    t: &Tables,
+    code: Code,
+    reads: &Reads<'_>,
+    body: Body,
+    budget: &mut Budget,
+) -> RunResult<Evaluated> {
+    match run_body(t, code, reads, None, None, budget) {
+        Ok(out) => Ok(out),
+        Err(tripped) => Err(budget.fail_check(body, tripped)),
+    }
+}
+
+/// Evaluate `code` over `reads` and charge the resulting value's size under
+/// `body`.
+pub(crate) fn evaluate_body_and_spend(
+    t: &Tables,
+    code: Code,
+    reads: &Reads<'_>,
+    body: Body,
+    budget: &mut Budget,
+) -> RunResult<Evaluated> {
+    let out = evaluate_body(t, code, reads, body, budget)?;
+    budget.spend_body_at(out.measure.size, crate::state::end_of(code.len), body)?;
+    Ok(out)
 }
 
 fn run_body(

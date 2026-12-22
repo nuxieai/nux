@@ -48,6 +48,8 @@ impl HostError {
     /// An error whose value is `value` (any Lua value, as `error(v, 0)`).
     /// An object's handle goes with the error, keeping it rooted until
     /// the error is raised.
+    #[cold]
+    #[inline(never)]
     pub fn from_value(value: Value) -> HostError {
         let plain = match &value {
             Value::Nil => RawValue::Nil,
@@ -59,7 +61,7 @@ impl HostError {
             object => match object.handle() {
                 Some(h) => {
                     let root = h.root();
-                    return HostError(HostErrorKind::Rooted {
+                    return HostError::boxed(HostErrorKind::Rooted {
                         root,
                         _guard: Some(Box::new(value)),
                     });
@@ -67,7 +69,7 @@ impl HostError {
                 None => RawValue::Nil,
             },
         };
-        HostError(HostErrorKind::Value(plain))
+        HostError::boxed(HostErrorKind::Value(plain))
     }
 }
 
@@ -77,7 +79,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 
 use crate::call::{CallMode, Catch, Cont, HostCont, LibCont, Outcome, Request, Resume};
-use crate::error::{Error, ErrorKind, Throw, VmResult};
+use crate::error::{Error, ErrorKind, VmErr, VmResult};
 use crate::heap::Function as HeapFunction;
 use crate::host::{CallStatus, HostError, HostErrorKind, HostedCtx};
 use crate::hosted::{Lent, LoanFamily, NoLoan};
@@ -172,12 +174,12 @@ impl<L: LoanFamily> Vm<L> {
     fn protect_err(
         &mut self,
         (depth, top, saved): (usize, usize, crate::call::Saved),
-        throw: Throw,
+        err: VmErr,
     ) -> Error {
         let err = self
             .host
             .state
-            .protect_err_core(&mut self.core, depth, top, saved, throw);
+            .protect_err_core(&mut self.core, depth, top, saved, err);
         self.drain_freed();
         err
     }
@@ -1102,7 +1104,9 @@ fn dispatch_newindex(vm: &mut Resume<'_>, args: Args) -> VmResult<usize> {
 
 /// `attempt to set unknown field 'k' on userdata` with `key` already
 /// rendered: the bytes as they are, up to a NUL (`%s`).
-fn unknown_field(vm: &mut Core, key: RawValue) -> Throw {
+#[cold]
+#[inline(never)]
+fn unknown_field(vm: &mut Core, key: RawValue) -> VmErr {
     let RawValue::String(id) = key else {
         return vm.lib_error("'__tostring' must return a string");
     };
@@ -1125,9 +1129,8 @@ fn unknown_field_after(vm: &mut Resume<'_>, at: usize, _: Outcome) -> VmResult<u
 // ---- HostCtx: the stack and calls -----------------------------------------
 
 impl<L: LoanFamily> HostCtx<'_, L> {
-    pub(crate) fn throw(&mut self, throw: Throw) -> HostError {
-        self.vm.host_errors.push(throw.value);
-        HostError(HostErrorKind::Throw(throw))
+    pub(crate) fn throw(&mut self, err: VmErr) -> HostError {
+        self.vm.host_err(err)
     }
 
     /// The absolute slot of stack index `i` (1-based from the first

@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use crate::budget::Budget;
 use crate::bytecode::Proto;
-use crate::error::{ErrorKind, Throw, VmResult};
+use crate::error::{VmErr, VmResult};
 use crate::native::{HostFnId, NativeFn};
 use crate::table::{Node, Table, TableError};
 use crate::thread::{Exec, Thread};
@@ -1401,11 +1401,9 @@ impl Heap {
 
     /// The `LUA_ERRMEM` error. Its message string is preallocated at VM
     /// creation (C++ keeps it in `memerrmsg`) so raising it never allocates.
-    pub(crate) fn memory_error(&self) -> Throw {
-        Throw {
-            value: Value::String(MEMORY_ERROR_MESSAGE),
-            kind: ErrorKind::Memory,
-        }
+    #[inline(always)]
+    pub(crate) fn memory_error(&self) -> VmErr {
+        VmErr::Memory
     }
 
     /// A new empty table with room for `narray` array and `nhash` hash

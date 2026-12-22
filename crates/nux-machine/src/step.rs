@@ -649,7 +649,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
     // Finding an instance walks the stack; `closed` may walk it again.
     let stack = record.stack();
     let depth = u32::try_from(stack.len()).unwrap_or(u32::MAX);
-    budget.spend(depth.saturating_mul(2), 0).ok()?;
+    budget.take_opt(depth.saturating_mul(2))?;
     let position = |instance: Instance| stack.iter().position(|p| p.instance == instance);
     let client = event.side == Side::Client;
     match &event.kind {
@@ -662,7 +662,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
             // On the server step 2 opens what only her device knows: the
             // resources are walked, and each one's entry sized.
             if !client {
-                budget.spend(u32::try_from(t.resources.len()).unwrap_or(u32::MAX).saturating_add(record.known_size), 0).ok()?;
+                budget.take_opt(u32::try_from(t.resources.len()).unwrap_or(u32::MAX).saturating_add(record.known_size))?;
             }
             Some(Found::Start {
                 entry: *entry,
@@ -722,7 +722,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
             let mutations = record.mutations();
             let reads = record.reads();
             let out: usize = mutations.iter().map(|record| record.out.len()).sum();
-            budget.spend(u32::try_from(out.saturating_add(reads.len())).unwrap_or(u32::MAX), 0).ok()?;
+            budget.take_opt(u32::try_from(out.saturating_add(reads.len())).unwrap_or(u32::MAX))?;
             let sent = mutations.iter().enumerate().find_map(|(m, held)| {
                 let position = held.out.iter().position(|out| out.id == *call)?;
                 let ty = t.mutations.get(m)?.ty;
@@ -760,7 +760,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
                 }
                 (Reply::Failure(failure), _) => {
                     let measure = failure.measure()?;
-                    budget.spend(measure.size, 0).ok()?;
+                    budget.take_opt(measure.size)?;
                     Some(found)
                 }
             }
@@ -788,7 +788,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
             // rows are walked to give them back, and each one's entry to size
             // it.
             let rows = t.facts.len().saturating_add(t.resources.len()).saturating_add(2);
-            budget.spend(u32::try_from(rows).unwrap_or(u32::MAX).saturating_add(record.known_size), 0).ok()?;
+            budget.take_opt(u32::try_from(rows).unwrap_or(u32::MAX).saturating_add(record.known_size))?;
             let (known, size) = record.known.given_back(t, event.side, record.known_size)?;
             let size = known_holds(t, &known, size, event.now, items, budget)?;
             Some(Found::Arrive { size, carried })
@@ -832,7 +832,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
                 return None;
             }
             let (location, work) = crate::address::matched_counted(t, address)?;
-            budget.spend(work, 0).ok()?;
+            budget.take_opt(work)?;
             Some(Found::Navigate {
                 action: row.action,
                 location,
@@ -861,20 +861,17 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
                 return None;
             }
             let slots_len = t.slots.len();
-            budget
-                .spend(
-                    u32::try_from(params.len().saturating_add(persisted_state.len()).saturating_add(slots_len))
-                        .unwrap_or(u32::MAX),
-                    0,
-                )
-                .ok()?;
+            budget.take_opt(
+                u32::try_from(params.len().saturating_add(persisted_state.len()).saturating_add(slots_len))
+                    .unwrap_or(u32::MAX),
+            )?;
             let mut carried: u32 = 0;
             for param in params {
                 if !matches!(param, Value::Text(_)) {
                     return None;
                 }
                 let measure = param.measure()?;
-                budget.spend_value(measure, 0).ok()?;
+                budget.take_opt(measure.size)?;
                 carried = carried.saturating_add(measure.size);
                 if carried > MAX_EVENT_SIZE {
                     return None;
@@ -893,7 +890,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
                     return None;
                 }
                 let measure = value.measure()?;
-                budget.spend_value(measure, 0).ok()?;
+                budget.take_opt(measure.size)?;
                 carried = carried.saturating_add(measure.size);
                 if carried > MAX_EVENT_SIZE {
                     return None;
@@ -918,7 +915,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
                 return None;
             }
             let router_measure = new_router.measure()?;
-            budget.spend_value(router_measure, 0).ok()?;
+            budget.take_opt(router_measure.size)?;
             let old_router = record.state.slot_measures.get(router_slot.index()).map_or(0, |m| m.size);
             slot_size = slot_size.saturating_sub(old_router).saturating_add(router_measure.size);
             if slot_size > MAX_STATE_SIZE {
@@ -939,9 +936,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
             if wait.rollback_slots.len() > t.slots.len() {
                 return None;
             }
-            budget
-                .spend(u32::try_from(wait.rollback_slots.len()).unwrap_or(u32::MAX), 0)
-                .ok()?;
+            budget.take_opt(u32::try_from(wait.rollback_slots.len()).unwrap_or(u32::MAX))?;
             let mut projected_size = record.state.slot_size;
             for entry in &wait.rollback_slots {
                 let idx = entry.slot.index();
@@ -950,8 +945,8 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
                 }
                 let before_m = entry.before.measure()?;
                 let after_m = entry.after.measure()?;
-                budget.spend_value(before_m, 0).ok()?;
-                budget.spend_value(after_m, 0).ok()?;
+                budget.take_opt(before_m.size)?;
+                budget.take_opt(after_m.size)?;
                 if record.state.slots.get(idx) == Some(&entry.after) && entry.before != entry.after {
                     let cur_size = record.state.slot_measures.get(idx).map_or(0, |m| m.size);
                     projected_size = projected_size
@@ -980,7 +975,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
 /// refused. For each answer, in order, whether its values fit, or `None`.
 fn refreshed_holds(t: &Tables, record: &Record, client: bool, answers: &[ReadAnswer], budget: &mut Budget) -> Option<Vec<bool>> {
     let reads = t.reads.len();
-    budget.spend(u32::try_from(answers.len().saturating_add(reads)).unwrap_or(u32::MAX), 0).ok()?;
+    budget.take_opt(u32::try_from(answers.len().saturating_add(reads)).unwrap_or(u32::MAX))?;
     let mut named = vec![false; reads];
     let mut carried: u32 = 0;
     let mut lands = false;
@@ -1013,7 +1008,7 @@ fn refreshed_holds(t: &Tables, record: &Record, client: bool, answers: &[ReadAns
         // Comparing the answer's arguments with the read's walks both.
         let asking = record.state.asking.get(at).and_then(|asking| asking.as_ref());
         let size = asking.map_or(0, |(_, measure)| measure.size);
-        budget.spend(size.saturating_mul(2).saturating_add(1), 0).ok()?;
+        budget.take_opt(size.saturating_mul(2).saturating_add(1))?;
         lands |= matches!(asking, Some((Value::Record(fields), _)) if *fields == answer.arguments);
     }
     lands.then_some(fits)
@@ -1030,12 +1025,12 @@ fn answer_size(answer: &ReadAnswer, budget: &mut Budget) -> Option<u32> {
     let mut size: u32 = 0;
     for value in answer.arguments.iter().chain(parts) {
         let measure = value.measure()?;
-        budget.spend_value(measure, 0).ok()?;
+        budget.take_opt(measure.size)?;
         size = size.saturating_add(measure.size);
     }
     if let Reply::Failure(failure) = &answer.reply {
         let measure = failure.measure()?;
-        budget.spend(measure.size, 0).ok()?;
+        budget.take_opt(measure.size)?;
         size = size.saturating_add(measure.size);
     }
     Some(size)
@@ -1054,7 +1049,7 @@ fn known_holds(t: &Tables, known: &Known, size: u32, now: Moment, items: &[Known
     // clear, then the facts, then the resources.
     let facts = t.facts.len();
     let mut named = vec![false; facts.saturating_add(t.resources.len()).saturating_add(2)];
-    budget.spend(u32::try_from(named.len()).unwrap_or(u32::MAX), 0).ok()?;
+    budget.take_opt(u32::try_from(named.len()).unwrap_or(u32::MAX))?;
     let mut size = size;
     for item in items {
         let (slot, old, new) = match item {
@@ -1103,7 +1098,7 @@ fn known_holds(t: &Tables, known: &Known, size: u32, now: Moment, items: &[Known
             }
         };
         // The old entry is walked to size it, the new one to fit it.
-        budget.spend(old.saturating_add(new), 0).ok()?;
+        budget.take_opt(old.saturating_add(new))?;
         let seen = named.get_mut(slot)?;
         if *seen {
             return None;
@@ -1119,7 +1114,7 @@ fn known_holds(t: &Tables, known: &Known, size: u32, now: Moment, items: &[Known
 /// or when the budget runs out. The one count of an event's size for its
 /// items, which `known_holds` and a join (`begin::join`) both make.
 pub(crate) fn items_carried(items: &[KnownItem], carried: u32, budget: &mut Budget) -> Option<u32> {
-    budget.spend(u32::try_from(items.len()).unwrap_or(u32::MAX), 0).ok()?;
+    budget.take_opt(u32::try_from(items.len()).unwrap_or(u32::MAX))?;
     let mut carried = carried;
     for item in items {
         let size = match item {
@@ -1134,7 +1129,7 @@ pub(crate) fn items_carried(items: &[KnownItem], carried: u32, budget: &mut Budg
         if carried > MAX_EVENT_SIZE {
             return None;
         }
-        budget.spend(size, 0).ok()?;
+        budget.take_opt(size)?;
     }
     Some(carried)
 }
@@ -1206,7 +1201,7 @@ pub(crate) fn given_kept(
     let mut carried = carried;
     let mut size = state.slot_size;
     for value in given {
-        if budget.spend(1, 0).is_err() {
+        if !budget.take_steps(1) {
             break;
         }
         let index = value.slot.index();
@@ -1217,13 +1212,13 @@ pub(crate) fn given_kept(
             continue;
         }
         let Some(measure) = value.value.measure() else {
-            if budget.spend(MAX_VALUE_SIZE.saturating_add(1), 0).is_err() {
+            if !budget.take_steps(MAX_VALUE_SIZE.saturating_add(1)) {
                 budget.drain();
                 break;
             }
             continue;
         };
-        if budget.spend_value(measure, 0).is_err() {
+        if !budget.take_steps(measure.size) {
             budget.drain();
             break;
         }
@@ -1233,13 +1228,13 @@ pub(crate) fn given_kept(
         if event > MAX_EVENT_SIZE || slots > MAX_STATE_SIZE {
             continue;
         }
-        if budget.spend_value(measure, 0).is_err() {
+        if !budget.take_steps(measure.size) {
             break;
         }
         if !t.fits(&value.value, row.ty) {
             continue;
         }
-        if budget.spend(old, 0).is_err() {
+        if !budget.take_steps(old) {
             break;
         }
         carried = event;
@@ -1634,6 +1629,46 @@ impl<'p, 'o> Stepping<'p, 'o> {
         }
     }
 
+    /// Restores `router_slot` to its pre-transaction value (preserving the
+    /// advanced ID watermark) if it fits `MAX_STATE_SIZE`; returns `true` when
+    /// `MAX_STATE_SIZE` was exceeded and the record was faulted.
+    fn restore_held_router(
+        &mut self,
+        router_slot: SlotId,
+        prev_val: &Value,
+        prev_measure: Measure,
+        before_writes: Vec<(SlotId, Value, Measure)>,
+        budget: &mut Budget,
+    ) -> Result<Vec<(SlotId, Value, Measure)>, ()> {
+        let cur_router_size = self
+            .record
+            .state
+            .slot_measures
+            .get(router_slot.index())
+            .map_or(0, |m| m.size);
+        let held_slot_size = self
+            .record
+            .state
+            .slot_size
+            .saturating_sub(cur_router_size)
+            .saturating_add(prev_measure.size);
+        if held_slot_size > MAX_STATE_SIZE {
+            self.restore_before_writes(before_writes);
+            let _ = self.rework(budget);
+            self.end(Ending::Fault(FaultCode::ActionCheck));
+            return Err(());
+        }
+        let restored = self
+            .record
+            .state
+            .slots
+            .get(router_slot.index())
+            .and_then(|curr| router::restore_with_watermark(prev_val, curr))
+            .unwrap_or_else(|| prev_val.clone());
+        self.record.state.set_slot(router_slot, restored, prev_measure);
+        Ok(before_writes)
+    }
+
     /// In a plan with a router, compare its stack as the step began (or as
     /// it was last compared) with the stack now, charged by both lengths: a
     /// budget that runs out is a tripped check. `true` when the record ended.
@@ -1643,7 +1678,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         }
         let after = self.router_entries();
         let work = u32::try_from(self.before.len().saturating_add(after.len())).unwrap_or(u32::MAX);
-        if budget.spend(work, 0).is_err() {
+        if !budget.take_steps(work) {
             self.end(Ending::Fault(FaultCode::ActionCheck));
             return true;
         }
@@ -2047,7 +2082,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         let mut sub = Budget::with(allowed);
         let kept = given_kept(self.t, &self.record.state, given, carried, &mut sub);
         let spent = allowed.saturating_sub(sub.left());
-        let _ = budget.spend(spent, 0);
+        let _ = budget.take_steps(spent);
         let mut laid: Vec<(SlotId, Moment)> = Vec::new();
         for (GivenValue { slot, value, changed }, measure) in kept {
             // `given_kept` charged this comparison.
@@ -2065,7 +2100,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         }
         // `reserve` held `moments_work` back in `budget` whenever any value
         // could be kept, so this always fits; it still never faults.
-        if let Ok(moments) = tasks::given_moments(self.plan, &laid, budget) {
+        if let Some(moments) = tasks::given_moments(self.plan, &laid, budget) {
             self.armed_from = moments;
         }
     }
@@ -2089,7 +2124,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         }
         let from = core::mem::take(&mut self.armed_from);
         let task_count = self.t.tasks.len();
-        if budget.spend(u32::try_from(task_count).unwrap_or(u32::MAX), 0).is_err() {
+        if !budget.take_steps(u32::try_from(task_count).unwrap_or(u32::MAX)) {
             self.end(Ending::Fault(FaultCode::ActionCheck));
             return true;
         }
@@ -2114,8 +2149,8 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 self.note_server_reads();
                 false
             }
-            Err(fault) => {
-                self.end(Ending::Fault(fault.code));
+            Err(_) => {
+                self.end(Ending::Fault(budget.take_fault().code));
                 true
             }
         }
@@ -2324,8 +2359,8 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 self.note_server_reads();
                 false
             }
-            Err(fault) => {
-                self.end(Ending::Fault(fault.code));
+            Err(_) => {
+                self.end(Ending::Fault(budget.take_fault().code));
                 true
             }
         }
@@ -2507,7 +2542,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
             let t = self.t;
             let id = MutationId(u32::try_from(mutation).unwrap_or(u32::MAX));
             let refreshes = t.refreshes_of(id).unwrap_or_default();
-            if budget.spend(u32::try_from(refreshes.len()).unwrap_or(u32::MAX), 0).is_err() {
+            if !budget.take_steps(u32::try_from(refreshes.len()).unwrap_or(u32::MAX)) {
                 self.end(Ending::Fault(FaultCode::ActionCheck));
                 return true;
             }
@@ -2569,7 +2604,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         let asking = self.record.state.asking.get(read).and_then(|asking| asking.as_ref());
         // Comparing the ask's arguments with the read's walks them both.
         let size = asking.map_or(0, |(_, measure)| measure.size);
-        if budget.spend(size.saturating_mul(2).saturating_add(1), 0).is_err() {
+        if !budget.take_steps(size.saturating_mul(2).saturating_add(1)) {
             self.end(Ending::Fault(FaultCode::ActionCheck));
             return true;
         }
@@ -2610,7 +2645,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
             let asking = self.record.state.asking.get(at).and_then(|asking| asking.as_ref());
             // Comparing the answer's arguments with the read's walks both.
             let size = asking.map_or(0, |(_, measure)| measure.size);
-            if budget.spend(size.saturating_mul(2).saturating_add(1), 0).is_err() {
+            if !budget.take_steps(size.saturating_mul(2).saturating_add(1)) {
                 self.end(Ending::Fault(FaultCode::ActionCheck));
                 return true;
             }
@@ -2664,7 +2699,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 continue;
             };
             let size = asking.as_ref().map_or(0, |(_, measure)| measure.size);
-            if budget.spend(size.saturating_mul(4).saturating_add(1), 0).is_err() {
+            if !budget.take_steps(size.saturating_mul(4).saturating_add(1)) {
                 self.end(Ending::Fault(FaultCode::ActionCheck));
                 return true;
             }
@@ -2861,8 +2896,8 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 self.exited(budget);
                 true
             }
-            Err(fault) => {
-                self.end(Ending::Fault(fault.code));
+            Err(_) => {
+                self.end(Ending::Fault(budget.take_fault().code));
                 true
             }
         }
@@ -2899,7 +2934,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         let Committed {
             writes,
             saved_before,
-            before_writes,
+            mut before_writes,
             ready,
             haptics,
             exits,
@@ -2962,35 +2997,16 @@ impl<'p, 'o> Stepping<'p, 'o> {
                     }
                     let route = top.route;
                     let (params, query) = self.top_web_route_location(router_slot, route);
-                    if let Some((_, prev_val, prev_measure)) =
-                        before_writes.iter().find(|(slot, _, _)| *slot == router_slot)
+                    let mut before_writes = before_writes;
+                    if let Some((prev_val, prev_measure)) = before_writes
+                        .iter()
+                        .find(|(slot, _, _)| *slot == router_slot)
+                        .map(|(_, v, m)| (v.clone(), *m))
                     {
-                        let cur_router_size = self
-                            .record
-                            .state
-                            .slot_measures
-                            .get(router_slot.index())
-                            .map_or(0, |m| m.size);
-                        let held_slot_size = self
-                            .record
-                            .state
-                            .slot_size
-                            .saturating_sub(cur_router_size)
-                            .saturating_add(prev_measure.size);
-                        if held_slot_size > MAX_STATE_SIZE {
-                            self.restore_before_writes(before_writes);
-                            let _ = self.rework(budget);
-                            self.end(Ending::Fault(FaultCode::ActionCheck));
+                        let Ok(kept) = self.restore_held_router(router_slot, &prev_val, prev_measure, before_writes, budget) else {
                             return true;
-                        }
-                        let restored = self
-                            .record
-                            .state
-                            .slots
-                            .get(router_slot.index())
-                            .and_then(|curr| router::restore_with_watermark(prev_val, curr))
-                            .unwrap_or_else(|| prev_val.clone());
-                        self.record.state.set_slot(router_slot, restored, *prev_measure);
+                        };
+                        before_writes = kept;
                     }
                     for (slot, old, _) in before_writes {
                         if slot != router_slot {
@@ -3030,38 +3046,18 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 }
             } else if !terminal
                 && self.record.web_wait.is_some()
-                && let Some((_, prev_val, prev_measure)) =
-                    before_writes.iter().find(|(slot, _, _)| *slot == router_slot)
+                && let Some((prev_val, prev_measure)) = before_writes
+                    .iter()
+                    .find(|(slot, _, _)| *slot == router_slot)
+                    .map(|(_, v, m)| (v.clone(), *m))
             {
                 // Keep the held native router intact while a web session is
                 // active so same-step or in-flight tasks cannot silently replace
                 // or pop the held native stack beneath the hosted web overlay.
-                let cur_router_size = self
-                    .record
-                    .state
-                    .slot_measures
-                    .get(router_slot.index())
-                    .map_or(0, |m| m.size);
-                let held_slot_size = self
-                    .record
-                    .state
-                    .slot_size
-                    .saturating_sub(cur_router_size)
-                    .saturating_add(prev_measure.size);
-                if held_slot_size > MAX_STATE_SIZE {
-                    self.restore_before_writes(before_writes);
-                    let _ = self.rework(budget);
-                    self.end(Ending::Fault(FaultCode::ActionCheck));
+                let Ok(kept) = self.restore_held_router(router_slot, &prev_val, prev_measure, before_writes, budget) else {
                     return true;
-                }
-                let restored = self
-                    .record
-                    .state
-                    .slots
-                    .get(router_slot.index())
-                    .and_then(|curr| router::restore_with_watermark(prev_val, curr))
-                    .unwrap_or_else(|| prev_val.clone());
-                self.record.state.set_slot(router_slot, restored, *prev_measure);
+                };
+                before_writes = kept;
                 restored_held_router = true;
             }
         }
@@ -3176,7 +3172,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         for _ in 0..turns {
             // A budget that runs out is a tripped check.
             let cost = u32::try_from(task_count.saturating_add(self.record.owed.len())).unwrap_or(u32::MAX);
-            if budget.spend(cost, 0).is_err() {
+            if !budget.take_steps(cost) {
                 self.end(Ending::Fault(FaultCode::ActionCheck));
                 return true;
             }
@@ -3213,14 +3209,14 @@ impl<'p, 'o> Stepping<'p, 'o> {
             // Every arming here is from `now`: only `arm_given`'s look may
             // arm from a given value's moment.
             let turn = match tasks::pass(t, &reads, now, &fired_tasks, &runs, phone, own, &[], &mut record.tasks, budget) {
-                Err(fault) => Turn::Fault(fault.code),
+                Err(_) => Turn::Fault(budget.take_fault().code),
                 Ok(tasks::Pass::Fires(task, armed, due)) => Turn::Task(task, armed, due),
                 // Step 9.
                 Ok(tasks::Pass::Quiet { again, .. }) => match settles {
                     Some(at) => Turn::Settle(at),
                     None => match tasks::arm_again(t, &reads, now, &again, &mut record.tasks, budget) {
                         Ok(()) => Turn::Done,
-                        Err(fault) => Turn::Fault(fault.code),
+                        Err(_) => Turn::Fault(budget.take_fault().code),
                     },
                 },
             };
@@ -3278,7 +3274,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 self.record.wake = worked.wake;
                 self.effects.push(Effect::WakeAt { at: worked.wake });
             }
-            Err(fault) => self.end(Ending::Fault(fault.code)),
+            Err(_) => self.end(Ending::Fault(budget.take_fault().code)),
         }
     }
 
@@ -3510,7 +3506,7 @@ fn carried(values: &[Value], budget: &mut Budget) -> Option<bool> {
     let mut total: u32 = 0;
     for value in values {
         let Some(measure) = value.measure() else { return Some(false) };
-        budget.spend_value(measure, 0).ok()?;
+        budget.take_opt(measure.size)?;
         total = total.saturating_add(measure.size);
         if total > MAX_EVENT_SIZE {
             return Some(false);

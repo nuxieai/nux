@@ -31,7 +31,7 @@ use super::handle::{
 };
 use super::{DirectFields, DirectGetter, StackInfo, ThreadState};
 use crate::call::Saved;
-use crate::error::{Error, Throw, VmResult};
+use crate::error::{Error, VmErr, VmResult};
 use crate::heap::{Function, NativeClosure};
 use crate::host::{CallStatus, HostError};
 use crate::hosted::{Host, HostEntry, HostedVm, LoanFamily, NoLoan};
@@ -554,8 +554,9 @@ impl CompatCore {
             .map(|idx| self.app_data.swap_remove(idx).1)
     }
 
+    #[cold]
     #[inline(never)]
-    pub(crate) fn render_error(&mut self, core: &mut Core, throw: Throw) -> Error {
+    fn render_throw(&mut self, core: &mut Core, throw: crate::error::Throw) -> Error {
         let message = match throw.value {
             Value::String(id) => {
                 self.error_object = None;
@@ -576,6 +577,14 @@ impl CompatCore {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn render_error(&mut self, core: &mut Core, err: VmErr) -> Error {
+        let throw = core.take_throw(err);
+        self.render_throw(core, throw)
+    }
+
+    #[cold]
     #[inline(never)]
     pub(crate) fn protect_err_core(
         &mut self,
@@ -583,14 +592,15 @@ impl CompatCore {
         depth: usize,
         top: usize,
         saved: Saved,
-        throw: Throw,
+        err: VmErr,
     ) -> Error {
+        let throw = core.take_throw(err);
         core.unwind(depth, top, saved);
         core.exec.top = top;
         if depth == 0 {
             core.request.clear();
         }
-        self.render_error(core, throw)
+        self.render_throw(core, throw)
     }
 
     #[inline(never)]

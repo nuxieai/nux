@@ -176,7 +176,7 @@ fn checked_number_vm(vm: &mut vm::Vm, value: &vm::Value) -> std::result::Result<
         return Ok(if number == 0.0 { 0.0 } else { number });
     }
     vm.coerce_number(value)?
-        .ok_or_else(|| Error::runtime("expected number").into_host())
+        .ok_or_else(|| userdata_tags::runtime_host_err("expected number"))
 }
 
 fn checked_integer_vm(vm: &mut vm::Vm, value: &vm::Value) -> std::result::Result<i32, HostError> {
@@ -211,12 +211,11 @@ fn charged_string_vm(
         }
         vm::Value::String(value) => value,
         other => {
-            return Err(Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "String".to_owned(),
-                message: None,
-            }
-            .into_host());
+            return Err(userdata_tags::conversion_host_error(
+                other.type_name(),
+                "String",
+                None,
+            ));
         }
     };
     let len = vm.objlen(&vm::Value::String(value.clone()))?;
@@ -250,10 +249,10 @@ fn set_value_vm(
         ScriptValue::Bool(_) => match value {
             vm::Value::Boolean(value) => ScriptValue::Bool(value),
             value => {
-                return Err(
-                    Error::runtime(format!("expected boolean, got {}", value.type_name()))
-                        .into_host(),
-                );
+                return Err(userdata_tags::runtime_host_err_display(&format_args!(
+                    "expected boolean, got {}",
+                    value.type_name()
+                )));
             }
         },
         ScriptValue::Color(_) => ScriptValue::Color(super::lua_color::required_unsigned_vm(
@@ -262,11 +261,10 @@ fn set_value_vm(
             "color",
         )?),
         expected => {
-            return Err(Error::runtime(format!(
+            return Err(userdata_tags::runtime_host_err_display(&format_args!(
                 "cannot assign Lua {} to scripted data value {expected:?}",
                 value.type_name()
-            ))
-            .into_host());
+            )));
         }
     };
     charge.attach_vm(vm).map_err(Error::into_host)?;

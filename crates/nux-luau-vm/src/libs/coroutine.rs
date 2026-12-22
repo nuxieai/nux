@@ -7,7 +7,7 @@
 //! coroutines nest as deep as `Limits::max_c_calls` allows, as in C++.
 
 use crate::call::{Outcome, Resume};
-use crate::error::{ErrorKind, Throw, VmResult};
+use crate::error::{ErrorKind, Throw, VmErr, VmResult};
 use crate::native::{Args, NativeFn, plain};
 use crate::thread::{CoStatus, ThreadId, ThreadStatus};
 use crate::value::Value;
@@ -87,7 +87,9 @@ fn aux_resume(
     let status = vm.co_status(co);
     if status != CoStatus::Suspended {
         let message = format!("cannot resume {} coroutine", status.name());
-        return Ok(Err(vm.throw_string(message.as_bytes(), ErrorKind::Runtime)));
+        let err = vm.throw_string(message.as_bytes(), ErrorKind::Runtime);
+        let throw = vm.take_throw(err);
+        return Ok(Err(throw));
     }
     // The arguments move to `co`, so its results land where they were.
     let cont = ResumeCont { at: first, wrap };
@@ -138,16 +140,16 @@ fn wrapped(vm: &mut Resume<'_>, args: Args) -> VmResult<usize> {
 
 /// C++ `auxwrapfinish`: a string (or number) error gets the caller's
 /// position.
-fn wrap_error(vm: &mut Core, throw: Throw) -> Throw {
+fn wrap_error(vm: &mut Core, throw: Throw) -> VmErr {
     let message = match throw.value {
         Value::String(_) | Value::Number(_) => throw.value,
-        _ => return throw,
+        _ => return vm.raise_throw(throw),
     };
     let mut text = vm.where_prefix(1);
     match vm.coerce_to_str(message) {
         Ok(Some(id)) => text.extend_from_slice(vm.heap.str_bytes(id)),
         Ok(None) => {}
-        Err(throw) => return throw,
+        Err(err) => return err,
     }
     vm.throw_string(&text, ErrorKind::Runtime)
 }

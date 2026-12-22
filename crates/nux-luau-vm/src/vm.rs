@@ -32,7 +32,7 @@
 //! `Dispatch` when `interrupt_on` is set.
 
 use crate::call::RequestSlot;
-use crate::error::{ErrorKind, Throw, VmResult};
+use crate::error::{ErrorKind, Throw, VmErr, VmResult};
 use crate::heap::{Heap, MEMORY_ERROR_MESSAGE, MEMORY_ERROR_TEXT, Upval};
 use crate::hosted::Dispatch;
 use crate::limits::Limits;
@@ -393,6 +393,8 @@ pub struct Core {
     /// Lua errors a host function received from `HostCtx` and has not
     /// returned yet; rooted until the host function returns.
     pub(crate) host_errors: Vec<Value>,
+    /// Out-of-line storage for a `VmErr::Thrown` in flight, rooted by `gc_roots`.
+    pub(crate) pending_throw: Option<Throw>,
     /// The collector's root set, kept between steps so a steady cycle
     /// allocates nothing (the audio thread steps the collector every
     /// block). Empty outside a step.
@@ -511,6 +513,7 @@ impl Core {
             namecall: None,
             pinned: Vec::new(),
             host_errors: Vec::new(),
+            pending_throw: None,
             gc_root_scratch: Vec::new(),
             rng_state: {
                 // Upstream seeds from the state's address; a fixed seed
@@ -619,7 +622,7 @@ impl Core {
     /// frame-entry check ([`Core::ensure_frame`]) makes this unreachable.
     #[cold]
     #[inline(never)]
-    pub(crate) fn window_error(&mut self) -> Throw {
+    pub(crate) fn window_error(&mut self) -> VmErr {
         self.runtime_error("internal error: register window")
     }
 
@@ -693,13 +696,45 @@ impl Core {
 
     // ---- errors ------------------------------------------------------
 
-    pub(crate) fn throw_string(&mut self, bytes: &[u8], kind: ErrorKind) -> Throw {
+    /// Stores `throw` out-of-line on `Core` and returns the 1-byte marker.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn raise_throw(&mut self, throw: Throw) -> VmErr {
+        self.pending_throw = Some(throw);
+        VmErr::Thrown
+    }
+
+    /// Materializes a `VmErr` back into its `Throw`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_throw(&mut self, err: VmErr) -> Throw {
+        match err {
+            VmErr::Memory => Throw {
+                value: Value::String(MEMORY_ERROR_MESSAGE),
+                kind: ErrorKind::Memory,
+            },
+            VmErr::Thrown => self.pending_throw.take().unwrap_or(Throw {
+                value: Value::Nil,
+                kind: ErrorKind::Runtime,
+            }),
+        }
+    }
+
+    /// Drops any discarded pending throw (for callers that swallow a `VmErr`).
+    #[inline]
+    pub(crate) fn clear_pending_throw(&mut self) {
+        self.pending_throw = None;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn throw_string(&mut self, bytes: &[u8], kind: ErrorKind) -> VmErr {
         match self.heap.intern(bytes) {
-            Ok(id) => Throw {
+            Ok(id) => self.raise_throw(Throw {
                 value: Value::String(id),
                 kind,
-            },
-            Err(throw) => throw,
+            }),
+            Err(err) => err,
         }
     }
 
@@ -719,6 +754,8 @@ impl Core {
 
     /// The host-facing form of a Lua error: strings and numbers as text,
     /// anything else by its type, as C++ `lua_tostring` would fail on it.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn error_of(&self, throw: Throw) -> crate::error::Error {
         let message = match throw.value {
             Value::String(id) => self.heap.str_bytes(id).to_vec(),
@@ -729,6 +766,13 @@ impl Core {
             kind: throw.kind,
             message,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn error_of_err(&mut self, err: VmErr) -> crate::error::Error {
+        let throw = self.take_throw(err);
+        self.error_of(throw)
     }
 
     /// Releases `root` (`roots.rs`): its value is no longer kept alive
@@ -853,8 +897,14 @@ impl Core {
 
     /// C++ `luaG_runerror`: the running frame's position (or `":: "` when
     /// it is not a Lua frame), then the message cut to the buffer size.
-    pub(crate) fn runtime_error(&mut self, message: impl AsRef<[u8]>) -> Throw {
-        let message = message.as_ref();
+    #[inline]
+    pub(crate) fn runtime_error(&mut self, message: impl AsRef<[u8]>) -> VmErr {
+        self.runtime_error_bytes(message.as_ref())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn runtime_error_bytes(&mut self, message: &[u8]) -> VmErr {
         let message = message
             .get(..message.len().min(BUFFER_SIZE.saturating_sub(1)))
             .unwrap_or(message);
@@ -890,9 +940,16 @@ impl Core {
     }
 
     /// C++ `luaL_error`: the caller's position, then the message.
-    pub(crate) fn lib_error(&mut self, message: impl AsRef<[u8]>) -> Throw {
+    #[inline]
+    pub(crate) fn lib_error(&mut self, message: impl AsRef<[u8]>) -> VmErr {
+        self.lib_error_bytes(message.as_ref())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lib_error_bytes(&mut self, message: &[u8]) -> VmErr {
         let mut text = self.where_prefix(1);
-        text.extend_from_slice(message.as_ref());
+        text.extend_from_slice(message);
         self.throw_string(&text, ErrorKind::Runtime)
     }
 
@@ -915,13 +972,17 @@ impl Core {
     }
 
     /// C++ `luaG_typeerror`.
-    pub(crate) fn type_error(&mut self, value: Value, op: &str) -> Throw {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn type_error(&mut self, value: Value, op: &str) -> VmErr {
         let name = self.obj_type_name(value);
-        self.runtime_error(format!("attempt to {op} a {name} value"))
+        self.runtime_error_bytes(format!("attempt to {op} a {name} value").as_bytes())
     }
 
     /// C++ `luaG_indexerror`.
-    pub(crate) fn index_error(&mut self, object: Value, key: Value) -> Throw {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn index_error(&mut self, object: Value, key: Value) -> VmErr {
         let t1 = self.obj_type_name(object);
         let message = match key {
             Value::String(id) if self.heap.str_bytes(id).len() <= 64 => {
@@ -932,21 +993,25 @@ impl Core {
             }
             _ => format!("attempt to index {t1} with {}", self.obj_type_name(key)),
         };
-        self.runtime_error(message)
+        self.runtime_error_bytes(message.as_bytes())
     }
 
-    pub(crate) fn table_error(&mut self, error: TableError) -> Throw {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn table_error(&mut self, error: TableError) -> VmErr {
         match error {
-            TableError::NilIndex => self.runtime_error("table index is nil"),
-            TableError::NanIndex => self.runtime_error("table index is NaN"),
-            TableError::VectorNanIndex => self.runtime_error("table index contains NaN"),
-            TableError::Overflow => self.runtime_error("table overflow"),
+            TableError::NilIndex => self.runtime_error_bytes(b"table index is nil"),
+            TableError::NanIndex => self.runtime_error_bytes(b"table index is NaN"),
+            TableError::VectorNanIndex => self.runtime_error_bytes(b"table index contains NaN"),
+            TableError::Overflow => self.runtime_error_bytes(b"table overflow"),
             TableError::Memory => self.heap.memory_error(),
         }
     }
 
     /// The `LUA_ERRERR` error.
-    pub(crate) fn error_in_handler(&mut self) -> Throw {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn error_in_handler(&mut self) -> VmErr {
         self.throw_string(b"error in error handling", ErrorKind::ErrorHandler)
     }
 

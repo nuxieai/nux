@@ -172,7 +172,7 @@ use primer_plan::{
 
 use crate::effect::{CommandValue, Effect, ObjectRef, Write};
 use crate::made;
-use crate::eval::{Budget, Env, OwnStores, Reads, Trip, TripKind, evaluate, evaluate_own, trip};
+use crate::eval::{Budget, Env, Failed, OwnStores, Reads, RunResult, TripKind, evaluate, evaluate_body, evaluate_body_and_spend, evaluate_own};
 use crate::event::{Heard, Instance, Key, Moment, Step};
 use crate::fault::{Body, Fault};
 use crate::record::{OnStack, Record, RecordId, Shown};
@@ -813,13 +813,12 @@ impl CarryDefs {
 
     /// Merge `src` into `self` in sorted key order, deduplicating by key and
     /// capping cached animations at [`MAX_CARRY_DEFS`].
-    fn merge_from(&mut self, src: &Self, budget: &mut Budget) -> Result<(), Fault> {
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+    fn merge_from(&mut self, src: &Self, budget: &mut Budget) -> RunResult<()> {
         if src.interpolators.is_empty() && src.animations.is_empty() {
             return Ok(());
         }
         let cost = self.units().saturating_add(src.units());
-        budget.spend(cost, 0).map_err(view_fault)?;
+        budget.spend_view(cost)?;
         if !src.interpolators.is_empty() {
             let mut merged_interps: Vec<(CarryCurveKey, u64)> =
                 Vec::with_capacity(self.interpolators.len().saturating_add(src.interpolators.len()).min(MAX_CARRY_DEFS));
@@ -1073,9 +1072,9 @@ impl RowItem {
     /// The item and its index as the parameters of code that reads them,
     /// with their measures: the item is measured and charged by its size
     /// before it is copied.
-    fn params(&self, budget: &mut Budget) -> Result<([Value; 2], [Measure; 2]), Trip> {
-        let measure = self.item.measure().ok_or_else(|| trip(0, TripKind::ValueLimit))?;
-        budget.spend(measure.size, 0)?;
+    fn params(&self, budget: &mut Budget) -> RunResult<([Value; 2], [Measure; 2])> {
+        let measure = self.item.measure().ok_or_else(|| budget.fail_view(TripKind::ValueLimit))?;
+        budget.spend_view(measure.size)?;
         let index = Value::number(f64::from(self.index)).unwrap_or(Value::None);
         Ok(([self.item.clone(), index], [measure, Measure::LEAF]))
     }
@@ -1309,24 +1308,24 @@ fn written_command(
     kind: primer_plan::property::ValueKind,
     value: &Value,
     budget: &mut Budget,
-) -> Result<Option<CommandValue>, Trip> {
+) -> RunResult<Option<CommandValue>> {
     use primer_plan::property::{ValueKind, Written};
     if let ValueKind::Face(table) = kind {
         let Some(slots) = t.face_slots_of(table) else {
             return Ok(None);
         };
-        budget.spend(u32::try_from(slots.len()).unwrap_or(u32::MAX).saturating_add(1), 0)?;
+        budget.spend_view(u32::try_from(slots.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         let Some(name) = t.face_asset(table, value) else {
             return Ok(None);
         };
-        budget.spend(u32::try_from(name.len()).unwrap_or(u32::MAX), 0)?;
+        budget.spend_view(u32::try_from(name.len()).unwrap_or(u32::MAX))?;
         return Ok(Some(CommandValue::Asset(name.to_owned())));
     }
     if matches!(kind, ValueKind::ImageAsset | ValueKind::VideoAsset) {
         let Value::Text(name) = value else {
             return Ok(None);
         };
-        budget.spend(u32::try_from(name.len()).unwrap_or(u32::MAX), 0)?;
+        budget.spend_view(u32::try_from(name.len()).unwrap_or(u32::MAX))?;
         return Ok(Some(CommandValue::Asset(name.clone())));
     }
     Ok(kind.written(value).map(|written| match written {
@@ -1346,13 +1345,13 @@ pub(crate) fn any_site_overrides(
     position: u32,
     property: u16,
     budget: &mut Budget,
-) -> Result<bool, Trip> {
+) -> RunResult<bool> {
     if arms.is_empty() {
         return Ok(false);
     }
     let step = plan.site_override_steps().max(1);
     for &arm in arms {
-        budget.spend(step, 0)?;
+        budget.spend_view(step)?;
         if plan.site_overrides(arm, root, position, property) {
             return Ok(true);
         }
@@ -1377,12 +1376,12 @@ fn made_sets(
     targets: &[primer_plan::BindingTargetRow],
     value: &Value,
     budget: &mut Budget,
-) -> Result<Vec<Write>, Trip> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
     let each = path_cost.saturating_add(1).saturating_add(value.measure().map_or(u32::MAX, |measure| measure.size));
     let mut writes = Vec::with_capacity(targets.len());
     for target in targets {
-        budget.spend(each, 0)?;
+        budget.spend_view(each)?;
         let Some(value) = written_command(t, target.kind, value, budget)? else {
             return Ok(Vec::new());
         };
@@ -1421,32 +1420,31 @@ fn site_sets(
     targets: &[primer_plan::SiteTargetRow],
     value: &Value,
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let each = path_cost.saturating_add(1).saturating_add(value.measure().map_or(u32::MAX, |measure| measure.size));
     let mut writes = Vec::with_capacity(targets.len());
     for target in targets {
-        budget.spend(each, 0).map_err(view_fault)?;
-        let Some(command_value) = written_command(t, target.kind, value, budget).map_err(view_fault)? else {
+        budget.spend_view(each)?;
+        let Some(command_value) = written_command(t, target.kind, value, budget)? else {
             return Ok(Vec::new());
         };
         if !outer_arms.is_empty()
-            && any_site_overrides(plan, outer_arms, target.root, target.position, target.property, budget).map_err(view_fault)?
+            && any_site_overrides(plan, outer_arms, target.root, target.position, target.property, budget)?
         {
             continue;
         }
-        let arm_row = t.arms.get(target.arm.index()).ok_or_else(Fault::mismatch)?;
-        let region_row = t.regions.get(arm_row.region.index()).ok_or_else(Fault::mismatch)?;
+        let arm_row = t.arms.get(target.arm.index()).ok_or_else(|| budget.fail_mismatch())?;
+        let region_row = t.regions.get(arm_row.region.index()).ok_or_else(|| budget.fail_mismatch())?;
         let children: Vec<u32> = if region_row.kind == RegionKind::For {
             tree.children_of_region(owner, arm_row.region, budget)?
         } else {
-            let arm_pos = target.arm.0.checked_sub(region_row.arms.start).ok_or_else(Fault::mismatch)?;
+            let arm_pos = target.arm.0.checked_sub(region_row.arms.start).ok_or_else(|| budget.fail_mismatch())?;
             tree.child_for(owner, arm_row.region, arm_pos, budget)?.into_iter().collect()
         };
         for (idx, child) in children.into_iter().enumerate() {
             if idx > 0 {
-                budget.spend(each, 0).map_err(view_fault)?;
+                budget.spend_view(each)?;
             }
             let Some(leaf) = tree.resolve_wrapped_child(plan, child, budget)? else {
                 continue;
@@ -1458,13 +1456,13 @@ fn site_sets(
                 continue;
             };
             let Some(&root_el) = plan.instance_roots(child_comp).get(target.root as usize) else {
-                return Err(Fault::mismatch());
+                return Err(budget.fail_mismatch());
             };
             let Some(first) = made::element_id(plan, child_state, root_el) else {
                 continue;
             };
             let Some(id) = first.checked_add(u64::from(target.position)) else {
-                return Err(Fault::mismatch());
+                return Err(budget.fail_mismatch());
             };
             writes.push(Write::SetId {
                 at: path.to_vec(),
@@ -2523,7 +2521,7 @@ pub(crate) fn carry_found(
     let (holder, from_view, presented) = match stack.iter().position(|one| one.instance == from) {
         Some(at) => (Holder::Presented(at), view.instances.get(at).filter(|held| held.instance == from)?, *stack.get(at)?),
         None => {
-            budget.spend(u32::try_from(view.left.len()).unwrap_or(u32::MAX), 0).ok()?;
+            budget.take_opt(u32::try_from(view.left.len()).unwrap_or(u32::MAX))?;
             let k = view.left.iter().position(|one| one.view.instance == from)?;
             let one = view.left.get(k)?;
             (Holder::Left(k), &one.view, one.presented)
@@ -2536,7 +2534,7 @@ pub(crate) fn carry_found(
     let placed = made::placed(t, into_arm).then_some((into, from_arm, into_component));
     // The move resolves slot trees and splits both lists once.
     let lists = held.nested.len().saturating_add(from_view.nested.len());
-    budget.spend(u32::try_from(lists.saturating_mul(2)).unwrap_or(u32::MAX), 0).ok()?;
+    budget.take_opt(u32::try_from(lists.saturating_mul(2)).unwrap_or(u32::MAX))?;
     // Charge up front for snapshotting the carried subtree's take-off binding
     // values and prior carry easing state (and on separate `.riv` per-row
     // artboards, the vacated source handle snapshot).
@@ -2565,10 +2563,10 @@ pub(crate) fn carry_found(
                         .saturating_add(node.state.live_motions.len())
                         .saturating_add(node.state.showing.len());
                 }
-                budget.spend(u32::try_from(node_cost).unwrap_or(u32::MAX), 0).ok()?;
+                budget.take_opt(u32::try_from(node_cost).unwrap_or(u32::MAX))?;
                 for value in node.state.written.iter().flatten() {
                     let size = value.size().unwrap_or(u32::MAX);
-                    budget.spend(size, 0).ok()?;
+                    budget.take_opt(size)?;
                 }
             }
         }
@@ -2595,7 +2593,7 @@ pub(crate) fn carry_found(
     };
     let props = &from_view.nested.get(from_node)?.state.props;
     let size = props.iter().map(|value| value.measure().map_or(u32::MAX, |measure| measure.size)).fold(0u32, u32::saturating_add);
-    budget.spend(size, 0).ok()?;
+    budget.take_opt(size)?;
     let fresh = start_from(t, from_component, props.clone(), &[], Some((&view.environment, &from_view.place)), budget).ok()?;
     Some(Carry { into: (at, into_node), from: (holder, from_node), fresh, placed, timing })
 }
@@ -3005,7 +3003,7 @@ impl Root<'_> {
 /// over the root and checked against the prop's type. An action prop has
 /// none. A row of the router's stack works it out with the entry it shows
 /// as its one parameter.
-fn prop_value(t: &Tables, on: OnStack, position: usize, root: &Root<'_>, budget: &mut Budget) -> Result<Value, Fault> {
+fn prop_value(t: &Tables, on: OnStack, position: usize, root: &Root<'_>, budget: &mut Budget) -> RunResult<Value> {
     let route = match on.shown {
         Shown::Route(route) => route,
         Shown::Entry(route) => return row_value(t, route, on.instance, position, root, budget),
@@ -3014,23 +3012,21 @@ fn prop_value(t: &Tables, on: OnStack, position: usize, root: &Root<'_>, budget:
         t.routes.get(route.index()),
         t.route_props_of(route).and_then(|rows| rows.get(position)),
     ) else {
-        return Err(Fault::mismatch());
+        return Err(budget.fail_mismatch());
     };
     let id = RoutePropId(row.props.start.saturating_add(u32::try_from(position).unwrap_or(u32::MAX)));
-    let fail = |trip: Trip| Fault::check(Body::Prop(id), trip);
+    let fail_body = Body::Prop(id);
     let Fill::Value(code) = fill.fill else {
         return Ok(Value::None);
     };
     let ty = match t.props_of(row.component).and_then(|props| props.get(position)).map(|prop| prop.ty) {
         Some(PropType::Value(ty)) => ty,
-        _ => return Err(Fault::mismatch()),
+        _ => return Err(budget.fail_mismatch()),
     };
-    budget.spend(1, 0).map_err(fail)?;
-    let out = evaluate(t, code, &root.reads(), None, budget).map_err(fail)?;
-    // Type checking it walks it.
-    budget.spend_value(out.measure, end_of(code.len)).map_err(fail)?;
+    budget.spend_body(1, fail_body)?;
+    let out = evaluate_body_and_spend(t, code, &root.reads(), fail_body, budget)?;
     if !t.fits(&out.value, ty) {
-        return Err(fail(trip(end_of(code.len), TripKind::DoesNotFit)));
+        return Err(budget.fail_body(fail_body, end_of(code.len), TripKind::DoesNotFit));
     }
     Ok(out.value)
 }
@@ -3047,23 +3043,23 @@ fn row_value(
     position: usize,
     root: &Root<'_>,
     budget: &mut Budget,
-) -> Result<Value, Fault> {
+) -> RunResult<Value> {
     let (Some(row), Some(fill)) = (
         t.stack_routes.get(route.index()),
         t.stack_props_of(route).and_then(|rows| rows.get(position)),
     ) else {
-        return Err(Fault::mismatch());
+        return Err(budget.fail_mismatch());
     };
     let id = StackPropId(row.props.start.saturating_add(u32::try_from(position).unwrap_or(u32::MAX)));
-    let fail = |trip: Trip| Fault::check(Body::StackProp(id), trip);
+    let fail_body = Body::StackProp(id);
     let Fill::Value(code) = fill.fill else {
         return Ok(Value::None);
     };
     let ty = match t.props_of(row.component).and_then(|props| props.get(position)).map(|prop| prop.ty) {
         Some(PropType::Value(ty)) => ty,
-        _ => return Err(Fault::mismatch()),
+        _ => return Err(budget.fail_mismatch()),
     };
-    budget.spend(1, 0).map_err(fail)?;
+    budget.spend_body(1, fail_body)?;
     let found = root
         .record
         .router
@@ -3078,10 +3074,10 @@ fn row_value(
             Value::List(vec![Value::Text(String::new()); row.params.len as usize]),
             Value::Text(String::new()),
         ]),
-        None => return Err(Fault::mismatch()),
+        None => return Err(budget.fail_mismatch()),
     };
-    let measure = entry.measure().ok_or_else(Fault::mismatch)?;
-    budget.spend_value(measure, 0).map_err(fail)?;
+    let measure = entry.measure().ok_or_else(|| budget.fail_mismatch())?;
+    budget.spend_body_at(measure.size, 0, fail_body)?;
     let params = [entry];
     let measures = [measure];
     let reads = Reads {
@@ -3089,10 +3085,9 @@ fn row_value(
         param_measures: &measures,
         ..root.reads()
     };
-    let out = evaluate(t, code, &reads, None, budget).map_err(fail)?;
-    budget.spend_value(out.measure, end_of(code.len)).map_err(fail)?;
+    let out = evaluate_body_and_spend(t, code, &reads, fail_body, budget)?;
     if !t.fits(&out.value, ty) {
-        return Err(fail(trip(end_of(code.len), TripKind::DoesNotFit)));
+        return Err(budget.fail_body(fail_body, end_of(code.len), TripKind::DoesNotFit));
     }
     Ok(out.value)
 }
@@ -3106,25 +3101,26 @@ struct Above<'a> {
     environment: Option<(&'a Environment, &'a Place)>,
 }
 
-/// The value an arm gives prop `position` of its component, worked out over
-/// the instance above it, as a route's is over the root.
-fn arm_prop_value(t: &Tables, arm: ArmId, position: usize, above: &Above<'_>, budget: &mut Budget) -> Result<Value, Fault> {
-    let (Some(Shows::Component { component, props }), Some(fill)) = (
-        t.arms.get(arm.index()).map(|row| row.shows),
-        t.arm_props_of(arm).and_then(|rows| rows.get(position)),
-    ) else {
-        return Err(Fault::mismatch());
-    };
-    let id = ArmPropId(props.start.saturating_add(u32::try_from(position).unwrap_or(u32::MAX)));
-    let fail = |trip: Trip| Fault::check(Body::ArmProp(id), trip);
-    let ArmPropFill::Value(code) = fill.fill else {
+/// Shared evaluation for arm prop fills and slot prop fills over `above`.
+fn eval_above_prop(
+    t: &Tables,
+    component: ComponentId,
+    props_start: u32,
+    fill: ArmPropFill,
+    position: usize,
+    above: &Above<'_>,
+    budget: &mut Budget,
+) -> RunResult<Value> {
+    let id = ArmPropId(props_start.saturating_add(u32::try_from(position).unwrap_or(u32::MAX)));
+    let fail_body = Body::ArmProp(id);
+    let ArmPropFill::Value(code) = fill else {
         return Ok(Value::None);
     };
     let ty = match t.props_of(component).and_then(|props| props.get(position)).map(|prop| prop.ty) {
         Some(PropType::Value(ty)) => ty,
-        _ => return Err(Fault::mismatch()),
+        _ => return Err(budget.fail_mismatch()),
     };
-    budget.spend(1, 0).map_err(fail)?;
+    budget.spend_body(1, fail_body)?;
     let reads = Reads {
         own: &above.state.slots,
         props: &above.state.props,
@@ -3133,48 +3129,36 @@ fn arm_prop_value(t: &Tables, arm: ArmId, position: usize, above: &Above<'_>, bu
         environment: above.environment,
         ..Reads::NOTHING
     };
-    let out = evaluate(t, code, &reads, None, budget).map_err(fail)?;
-    budget.spend_value(out.measure, end_of(code.len)).map_err(fail)?;
+    let out = evaluate_body_and_spend(t, code, &reads, fail_body, budget)?;
     if !t.fits(&out.value, ty) {
-        return Err(fail(trip(end_of(code.len), TripKind::DoesNotFit)));
+        return Err(budget.fail_body(fail_body, end_of(code.len), TripKind::DoesNotFit));
     }
     Ok(out.value)
+}
+
+/// The value an arm gives prop `position` of its component, worked out over
+/// the instance above it, as a route's is over the root.
+fn arm_prop_value(t: &Tables, arm: ArmId, position: usize, above: &Above<'_>, budget: &mut Budget) -> RunResult<Value> {
+    let (Some(Shows::Component { component, props }), Some(fill)) = (
+        t.arms.get(arm.index()).map(|row| row.shows),
+        t.arm_props_of(arm).and_then(|rows| rows.get(position)),
+    ) else {
+        return Err(budget.fail_mismatch());
+    };
+    eval_above_prop(t, component, props.start, fill.fill, position, above, budget)
 }
 
 /// The value an arm's slot fill gives prop `position` of its slot component,
 /// worked out over the caller instance's state (and, in a `for`, the row's
 /// item and index).
-fn slot_prop_value(t: &Tables, arm: ArmId, position: usize, above: &Above<'_>, budget: &mut Budget) -> Result<Value, Fault> {
+fn slot_prop_value(t: &Tables, arm: ArmId, position: usize, above: &Above<'_>, budget: &mut Budget) -> RunResult<Value> {
     let (Some(slot), Some(fill)) = (
         t.arms.get(arm.index()).and_then(|row| row.slot),
         t.slot_props_of(arm).and_then(|rows| rows.get(position)),
     ) else {
-        return Err(Fault::mismatch());
+        return Err(budget.fail_mismatch());
     };
-    let id = ArmPropId(slot.props.start.saturating_add(u32::try_from(position).unwrap_or(u32::MAX)));
-    let fail = |trip: Trip| Fault::check(Body::ArmProp(id), trip);
-    let ArmPropFill::Value(code) = fill.fill else {
-        return Ok(Value::None);
-    };
-    let ty = match t.props_of(slot.component).and_then(|props| props.get(position)).map(|prop| prop.ty) {
-        Some(PropType::Value(ty)) => ty,
-        _ => return Err(Fault::mismatch()),
-    };
-    budget.spend(1, 0).map_err(fail)?;
-    let reads = Reads {
-        own: &above.state.slots,
-        props: &above.state.props,
-        params: above.item,
-        param_measures: above.measures,
-        environment: above.environment,
-        ..Reads::NOTHING
-    };
-    let out = evaluate(t, code, &reads, None, budget).map_err(fail)?;
-    budget.spend_value(out.measure, end_of(code.len)).map_err(fail)?;
-    if !t.fits(&out.value, ty) {
-        return Err(fail(trip(end_of(code.len), TripKind::DoesNotFit)));
-    }
-    Ok(out.value)
+    eval_above_prop(t, slot.component, slot.props.start, fill.fill, position, above, budget)
 }
 
 /// Pre-validated starting prop and own-slot values for [`component_view`].
@@ -3190,11 +3174,10 @@ impl Given<'_> {
 
 /// One pre-validated starting prop value from [`component_view`], charged by
 /// its size before it is copied.
-fn given_prop_value(values: &[Value], position: usize, budget: &mut Budget) -> Result<Value, Fault> {
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-    let value = values.get(position).ok_or_else(Fault::mismatch)?;
+fn given_prop_value(values: &[Value], position: usize, budget: &mut Budget) -> RunResult<Value> {
+    let value = values.get(position).ok_or_else(|| budget.fail_mismatch())?;
     let size = value.size().unwrap_or(u32::MAX);
-    budget.spend(size.saturating_add(1), 0).map_err(view_fault)?;
+    budget.spend_view(size.saturating_add(1))?;
     Ok(value.clone())
 }
 
@@ -3207,7 +3190,7 @@ enum From<'a, 'r> {
 }
 
 impl From<'_, '_> {
-    fn value(&self, t: &Tables, position: usize, budget: &mut Budget) -> Result<Value, Fault> {
+    fn value(&self, t: &Tables, position: usize, budget: &mut Budget) -> RunResult<Value> {
         match self {
             From::Root(route, root) => prop_value(t, *route, position, root, budget),
             From::Above(arm, above) => arm_prop_value(t, *arm, position, above, budget),
@@ -3227,7 +3210,7 @@ fn start_from(
     given_own: &[Option<Value>],
     environment: Option<(&Environment, &Place)>,
     budget: &mut Budget,
-) -> Result<ComponentView, Fault> {
+) -> RunResult<ComponentView> {
     let (Some(slots), Some(bindings), Some(inputs), Some(regions), Some(row)) = (
         t.component_slots_of(component),
         t.bindings_of(component),
@@ -3235,30 +3218,27 @@ fn start_from(
         t.regions_of(component),
         t.components.get(component.index()),
     ) else {
-        return Err(Fault::mismatch());
+        return Err(budget.fail_mismatch());
     };
     let mut own = Vec::with_capacity(slots.len());
     for (offset, slot) in (0u32..).zip(slots) {
         if let Some(Some(value)) = given_own.get(offset as usize) {
             let size = value.size().unwrap_or(u32::MAX);
-            budget
-                .spend(size.saturating_add(1), 0)
-                .map_err(|trip| Fault::check(Body::View, trip))?;
+            budget.spend_view(size.saturating_add(1))?;
             own.push(value.clone());
             continue;
         }
         let id = OwnSlotId(row.slots.start.saturating_add(offset));
-        let fail = |trip: Trip| Fault::check(Body::OwnStart(id), trip);
-        budget.spend(1, 0).map_err(fail)?;
+        let fail_body = Body::OwnStart(id);
+        budget.spend_body(1, fail_body)?;
         let reads = Reads {
             props: &values,
             environment,
             ..Reads::NOTHING
         };
-        let out = evaluate(t, slot.start, &reads, None, budget).map_err(fail)?;
-        budget.spend_value(out.measure, end_of(slot.start.len)).map_err(fail)?;
+        let out = evaluate_body_and_spend(t, slot.start, &reads, fail_body, budget)?;
         if !t.fits(&out.value, slot.ty) {
-            return Err(fail(trip(end_of(slot.start.len), TripKind::DoesNotFit)));
+            return Err(budget.fail_body(fail_body, end_of(slot.start.len), TripKind::DoesNotFit));
         }
         own.push(out.value);
     }
@@ -3266,9 +3246,7 @@ fn start_from(
     let motions_len = t.motions_of(component).len();
     let slots_work = follows_len.saturating_add(motions_len);
     if slots_work > 0 {
-        budget
-            .spend(u32::try_from(slots_work).unwrap_or(u32::MAX), 0)
-            .map_err(|trip| Fault::check(Body::View, trip))?;
+        budget.spend_view(u32::try_from(slots_work).unwrap_or(u32::MAX))?;
     }
     Ok(ComponentView {
         slots: own,
@@ -3304,8 +3282,18 @@ pub(crate) fn start(
     environment: Option<(&Environment, &Place)>,
     budget: &mut Budget,
 ) -> Result<ComponentView, Fault> {
-    let component = component_of(t, route).ok_or_else(Fault::mismatch)?;
-    let props = t.props_of(component).ok_or_else(Fault::mismatch)?;
+    start_inner(t, route, root, environment, budget).map_err(|Failed| budget.take_fault())
+}
+
+fn start_inner(
+    t: &Tables,
+    route: OnStack,
+    root: &Root<'_>,
+    environment: Option<(&Environment, &Place)>,
+    budget: &mut Budget,
+) -> RunResult<ComponentView> {
+    let component = component_of(t, route).ok_or_else(|| budget.fail_mismatch())?;
+    let props = t.props_of(component).ok_or_else(|| budget.fail_mismatch())?;
     let mut values = Vec::with_capacity(props.len());
     for position in 0..props.len() {
         values.push(prop_value(t, route, position, root, budget)?);
@@ -3547,10 +3535,21 @@ pub(crate) fn reach(
     values: &[Value],
     budget: &mut Budget,
 ) -> Result<Reached, Fault> {
+    reach_inner(plan, held, node, heard, values, budget).map_err(|Failed| budget.take_fault())
+}
+
+fn reach_inner(
+    plan: &Plan,
+    held: &Held<'_>,
+    node: Option<u32>,
+    heard: Heard,
+    values: &[Value],
+    budget: &mut Budget,
+) -> RunResult<Reached> {
     let t = plan.tables();
-    let row = heard_row(t, heard).ok_or_else(Fault::mismatch)?;
-    let value_measures = admit(t, values, row.fields, budget).map_err(|trip| Fault::check(Body::View, trip))?;
-    let (state, ..) = held.at(plan, node).ok_or_else(Fault::mismatch)?;
+    let row = heard_row(t, heard).ok_or_else(|| budget.fail_mismatch())?;
+    let value_measures = admit(t, values, row.fields, budget).map_err(|t| budget.fail_check(Body::View, t))?;
+    let (state, ..) = held.at(plan, node).ok_or_else(|| budget.fail_mismatch())?;
     // Grown as each argument is worked out and charged.
     let mut args = Vec::new();
     {
@@ -3563,14 +3562,13 @@ pub(crate) fn reach(
             ..Reads::NOTHING
         };
         for (code, body) in row.bodies.iter() {
-            let fail = |trip: Trip| Fault::check(body, trip);
-            budget.spend(1, 0).map_err(fail)?;
-            let out = evaluate(t, code, &reads, None, budget).map_err(fail)?;
-            budget.spend_value(out.measure, end_of(code.len)).map_err(fail)?;
+            let fail_body = body;
+            budget.spend_body(1, fail_body)?;
+            let out = evaluate_body_and_spend(t, code, &reads, fail_body, budget)?;
             args.push(out.value);
         }
     }
-    let mut measures = admit(t, &args, row.params, budget).map_err(|trip| Fault::check(Body::View, trip))?;
+    let mut measures = admit(t, &args, row.params, budget).map_err(|t| budget.fail_check(Body::View, t))?;
     let mut does = row.does;
     let mut at = node;
     let mut ran = Vec::new();
@@ -3579,18 +3577,18 @@ pub(crate) fn reach(
     // an instance, and a path is at most `MAX_VIEW_DEPTH` instances under
     // the presented one.
     for _ in 0..(plan.limits().max_view_depth as usize).saturating_add(1).saturating_mul(2) {
-        let (state, component, filled, above) = held.at(plan, at).ok_or_else(Fault::mismatch)?;
+        let (state, component, filled, above) = held.at(plan, at).ok_or_else(|| budget.fail_mismatch())?;
         match does {
             Does::Action(position) => {
-                let row = t.components.get(component.index()).ok_or_else(Fault::mismatch)?;
+                let row = t.components.get(component.index()).ok_or_else(|| budget.fail_mismatch())?;
                 let action = t
                     .component_actions_of(component)
                     .and_then(|actions| actions.get(position as usize))
-                    .ok_or_else(Fault::mismatch)?;
+                    .ok_or_else(|| budget.fail_mismatch())?;
                 let id = primer_plan::ComponentActionId(row.actions.start.saturating_add(u32::from(position)));
-                let fail = |trip: Trip| Fault::check(Body::ComponentAction(id), trip);
-                let slots = t.component_slots_of(component).ok_or_else(Fault::mismatch)?;
-                let mut own = OwnStores::new(slots.len(), budget).map_err(fail)?;
+                let fail_body = Body::ComponentAction(id);
+                let slots = t.component_slots_of(component).ok_or_else(|| budget.fail_mismatch())?;
+                let mut own = OwnStores::new(slots.len(), budget).map_err(|t| budget.fail_check(fail_body, t))?;
                 let reads = Reads {
                     own: &state.slots,
                     props: &state.props,
@@ -3599,15 +3597,15 @@ pub(crate) fn reach(
                     environment: held.environment,
                     ..Reads::NOTHING
                 };
-                evaluate_own(t, action.body, &reads, &mut own, budget).map_err(fail)?;
+                evaluate_own(t, action.body, &reads, &mut own, budget).map_err(|t| budget.fail_check(fail_body, t))?;
                 // Each store must fit its slot before any lands.
                 let end = end_of(action.body.len);
                 let mut stores = Vec::with_capacity(own.stores.len());
                 for (position, value, measure) in own.stores {
-                    budget.spend_value(measure, end).map_err(fail)?;
+                    budget.spend_body_at(measure.size, end, fail_body)?;
                     let fits = slots.get(position as usize).is_some_and(|slot| t.fits(&value, slot.ty));
                     if !fits {
-                        return Err(fail(trip(end, TripKind::DoesNotFit)));
+                        return Err(budget.fail_body(fail_body, end, TripKind::DoesNotFit));
                     }
                     stores.push((position, value));
                 }
@@ -3624,12 +3622,12 @@ pub(crate) fn reach(
                 let shape = match t.props_of(component).and_then(|props| props.get(prop as usize)) {
                     Some(row) => match row.ty {
                         PropType::Action(shape) => shape,
-                        PropType::Value(_) => return Err(fail(trip(end, TripKind::RequestNotAllowed))),
+                        PropType::Value(_) => return Err(budget.fail_body(fail_body, end, TripKind::RequestNotAllowed)),
                     },
-                    None => return Err(fail(trip(end, TripKind::BadIndex { table: "props" }))),
+                    None => return Err(budget.fail_body(fail_body, end, TripKind::BadIndex { table: "props" })),
                 };
-                let fields = t.fields_of(shape).ok_or_else(Fault::mismatch)?;
-                measures = admit(t, &arguments, fields, budget).map_err(fail)?;
+                let fields = t.fields_of(shape).ok_or_else(|| budget.fail_mismatch())?;
+                measures = admit(t, &arguments, fields, budget).map_err(|t| budget.fail_check(fail_body, t))?;
                 args = arguments;
                 does = Does::Prop(prop);
             }
@@ -3639,14 +3637,12 @@ pub(crate) fn reach(
                         Shown::Route(route) => t.action_fill(route, prop),
                         Shown::Entry(route) => t.stack_action_fill(route, prop),
                     };
-                    let (action, leading) = fill.ok_or_else(Fault::mismatch)?;
+                    let (action, leading) = fill.ok_or_else(|| budget.fail_mismatch())?;
                     // Each leading value is charged by its size before it is
                     // copied.
                     let mut all = Vec::with_capacity(leading.len().saturating_add(args.len()));
                     for value in leading {
-                        budget
-                            .spend(value.size().unwrap_or(u32::MAX), 0)
-                            .map_err(|trip| Fault::check(Body::View, trip))?;
+                        budget.spend_view(value.size().unwrap_or(u32::MAX))?;
                         all.push(value.clone());
                     }
                     all.extend(args);
@@ -3655,67 +3651,41 @@ pub(crate) fn reach(
                         root: Some((action, all)),
                     });
                 }
-                Filled::Arm(arm) => {
-                    let (next, handed) = t.arm_action_fill(arm, prop).ok_or_else(Fault::mismatch)?;
-                    let Some(up) = above else {
-                        return Err(Fault::mismatch());
-                    };
-                    let (up_state, up_component, ..) = held.at(plan, up).ok_or_else(Fault::mismatch)?;
-                    // In a `for` the instance calling is a row, and it hands
-                    // its own item and index, as it keeps them; the code
-                    // runs over the instance above it.
-                    let region = t
-                        .arms
-                        .get(arm.index())
-                        .and_then(|row| t.regions.get(row.region.index()))
-                        .ok_or_else(Fault::mismatch)?;
-                    let row = match (region.kind, &state.item) {
-                        (RegionKind::For, Some(row)) => Some(row.params(budget).map_err(|trip| Fault::check(Body::View, trip))?),
-                        (RegionKind::For, None) => return Err(Fault::mismatch()),
-                        _ => None,
-                    };
-                    let (params, param_measures) = match &row {
-                        Some((values, measures)) => (values.as_slice(), measures.as_slice()),
-                        None => (&[] as &[Value], &[] as &[Measure]),
-                    };
-                    // The values handed ahead, worked out over the instance
-                    // above as an arm's value is, then the prop's arguments.
-                    let mut all = Vec::with_capacity((handed.len as usize).saturating_add(args.len()));
-                    let reads = Reads {
-                        own: &up_state.slots,
-                        props: &up_state.props,
-                        params,
-                        param_measures,
-                        environment: held.environment,
-                        ..Reads::NOTHING
-                    };
-                    for id in handed.iter() {
-                        let fail = |trip: Trip| Fault::check(Body::Handed(id), trip);
-                        let code = t.handed.get(id.index()).map(|row| row.body).ok_or_else(Fault::mismatch)?;
-                        budget.spend(1, 0).map_err(fail)?;
-                        let out = evaluate(t, code, &reads, None, budget).map_err(fail)?;
-                        budget.spend_value(out.measure, end_of(code.len)).map_err(fail)?;
-                        all.push(out.value);
-                    }
-                    all.extend(args);
-                    let params = t.does_params(up_component, next).ok_or_else(Fault::mismatch)?;
-                    measures = admit(t, &all, params, budget).map_err(|trip| Fault::check(Body::View, trip))?;
-                    args = all;
-                    does = next;
-                    at = up;
-                }
-                Filled::Slot { arm, caller, row_holder } => {
-                    let (next, handed) = t.slot_action_fill(arm, prop).ok_or_else(Fault::mismatch)?;
-                    let up = caller.to_opt();
-                    let (up_state, up_component, ..) = held.at(plan, up).ok_or_else(Fault::mismatch)?;
-                    let row = match row_holder.to_opt() {
-                        Some(holder_idx) => {
-                            let holder_state = held.nested.get(holder_idx as usize).map(|n| &n.state).ok_or_else(Fault::mismatch)?;
-                            let item = holder_state.item.as_ref().ok_or_else(Fault::mismatch)?;
-                            Some(item.params(budget).map_err(|trip| Fault::check(Body::View, trip))?)
+                Filled::Arm(arm) | Filled::Slot { arm, .. } => {
+                    let (next, handed, up, row) = match filled {
+                        Filled::Arm(arm) => {
+                            let (next, handed) = t.arm_action_fill(arm, prop).ok_or_else(|| budget.fail_mismatch())?;
+                            let Some(up) = above else {
+                                return Err(budget.fail_mismatch());
+                            };
+                            let region = t
+                                .arms
+                                .get(arm.index())
+                                .and_then(|row| t.regions.get(row.region.index()))
+                                .ok_or_else(|| budget.fail_mismatch())?;
+                            let row = match (region.kind, &state.item) {
+                                (RegionKind::For, Some(row)) => Some(row.params(budget)?),
+                                (RegionKind::For, None) => return Err(budget.fail_mismatch()),
+                                _ => None,
+                            };
+                            (next, handed, up, row)
                         }
-                        None => None,
+                        Filled::Slot { caller, row_holder, .. } => {
+                            let (next, handed) = t.slot_action_fill(arm, prop).ok_or_else(|| budget.fail_mismatch())?;
+                            let up = caller.to_opt();
+                            let row = match row_holder.to_opt() {
+                                Some(holder_idx) => {
+                                    let holder_state = held.nested.get(holder_idx as usize).map(|n| &n.state).ok_or_else(|| budget.fail_mismatch())?;
+                                    let item = holder_state.item.as_ref().ok_or_else(|| budget.fail_mismatch())?;
+                                    Some(item.params(budget)?)
+                                }
+                                None => None,
+                            };
+                            (next, handed, up, row)
+                        }
+                        _ => return Err(budget.fail_mismatch()),
                     };
+                    let (up_state, up_component, ..) = held.at(plan, up).ok_or_else(|| budget.fail_mismatch())?;
                     let (params, param_measures) = match &row {
                         Some((values, measures)) => (values.as_slice(), measures.as_slice()),
                         None => (&[] as &[Value], &[] as &[Measure]),
@@ -3730,25 +3700,24 @@ pub(crate) fn reach(
                         ..Reads::NOTHING
                     };
                     for id in handed.iter() {
-                        let fail = |trip: Trip| Fault::check(Body::Handed(id), trip);
-                        let code = t.handed.get(id.index()).map(|row| row.body).ok_or_else(Fault::mismatch)?;
-                        budget.spend(1, 0).map_err(fail)?;
-                        let out = evaluate(t, code, &reads, None, budget).map_err(fail)?;
-                        budget.spend_value(out.measure, end_of(code.len)).map_err(fail)?;
+                        let fail_body = Body::Handed(id);
+                        let code = t.handed.get(id.index()).map(|row| row.body).ok_or_else(|| budget.fail_mismatch())?;
+                        budget.spend_body(1, fail_body)?;
+                        let out = evaluate_body_and_spend(t, code, &reads, fail_body, budget)?;
                         all.push(out.value);
                     }
                     all.extend(args);
-                    let params = t.does_params(up_component, next).ok_or_else(Fault::mismatch)?;
-                    measures = admit(t, &all, params, budget).map_err(|trip| Fault::check(Body::View, trip))?;
+                    let params = t.does_params(up_component, next).ok_or_else(|| budget.fail_mismatch())?;
+                    measures = admit(t, &all, params, budget).map_err(|t| budget.fail_check(Body::View, t))?;
                     args = all;
                     does = next;
                     at = up;
                 }
-                Filled::Given => return Err(Fault::mismatch()),
+                Filled::Given => return Err(budget.fail_mismatch()),
             },
         }
     }
-    Err(Fault::mismatch())
+    Err(budget.fail_mismatch())
 }
 
 /// The instance a path names under a presented one, when it names a live
@@ -3802,13 +3771,13 @@ pub(crate) fn find(
             }
             _ => return None,
         };
-        budget.spend(u32::try_from(view.nested.len()).unwrap_or(u32::MAX), 0).ok()?;
+        budget.take_opt(u32::try_from(view.nested.len()).unwrap_or(u32::MAX))?;
         let mut found = None;
         for (i, node) in view.nested.iter().enumerate() {
             if node.parent != at || node.step.region != step.region {
                 continue;
             }
-            budget.spend(wanted.min(key_size(&node.step.key)).saturating_add(1), 0).ok()?;
+            budget.take_opt(wanted.min(key_size(&node.step.key)).saturating_add(1))?;
             if step_key_order(&node.step.key, &step.key) == Ordering::Equal {
                 found = Some((i, node));
                 break;
@@ -3854,7 +3823,7 @@ pub(crate) fn path_size(plan: &Plan, path: &[Step], budget: &mut Budget) -> Opti
         if size > MAX_EVENT_SIZE {
             return None;
         }
-        budget.spend(measure.size, 0).ok()?;
+        budget.take_opt(measure.size)?;
     }
     Some(size)
 }
@@ -3958,13 +3927,13 @@ impl Changed {
     /// `when` or arguments when something they read did: in the order the
     /// derives' pass works them out, since each reads only what is worked
     /// out before it. Charged one unit per read.
-    fn derives(&mut self, plan: &Plan, budget: &mut Budget) -> Result<(), Trip> {
+    fn derives(&mut self, plan: &Plan, budget: &mut Budget) -> RunResult<()> {
         let rows = &plan.tables().reads;
         let mut next = 0;
         for d in 0..=self.derives.len() {
             while rows.get(next).is_some_and(|row| row.position as usize <= d) {
                 let reads = plan.ask_reads(primer_plan::ReadId(u32::try_from(next).unwrap_or(u32::MAX)));
-                budget.spend(u32::try_from(reads.len()).unwrap_or(u32::MAX).saturating_add(1), 0)?;
+                budget.spend_view(u32::try_from(reads.len()).unwrap_or(u32::MAX).saturating_add(1))?;
                 let changed = reads.iter().any(|read| self.read(*read));
                 if let Some(mark) = self.asked.get_mut(next) {
                     *mark = changed;
@@ -3975,7 +3944,7 @@ impl Changed {
                 break;
             }
             let reads = plan.derive_reads(primer_plan::DeriveId(u32::try_from(d).unwrap_or(u32::MAX)));
-            budget.spend(u32::try_from(reads.len()).unwrap_or(u32::MAX).saturating_add(1), 0)?;
+            budget.spend_view(u32::try_from(reads.len()).unwrap_or(u32::MAX).saturating_add(1))?;
             let changed = reads.iter().any(|read| self.read(*read));
             if let Some(mark) = self.derives.get_mut(d) {
                 *mark = changed;
@@ -4018,10 +3987,8 @@ const _: () = assert!(
 impl Marks {
     /// Whether code of this instance reading `reads` reads something that
     /// changed, charged one unit per read.
-    fn touched(&self, reads: &[Read], budget: &mut Budget, body: Body) -> Result<bool, Fault> {
-        budget
-            .spend(u32::try_from(reads.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(|trip| Fault::check(body, trip))?;
+    fn touched(&self, reads: &[Read], budget: &mut Budget, body: Body) -> RunResult<bool> {
+        budget.spend_body(u32::try_from(reads.len()).unwrap_or(u32::MAX).saturating_add(1), body)?;
         Ok(reads.iter().any(|read| match read {
             Read::Own(position) => self.own.get(*position as usize).copied().unwrap_or(true),
             Read::Prop(position) => self.props.get(*position as usize).copied().unwrap_or(true),
@@ -4194,11 +4161,8 @@ fn record_live_event_defs(
     state: &ComponentView,
     used: &mut CompactSet<u64>,
     budget: &mut Budget,
-) -> Result<(), Fault> {
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-    budget
-        .spend(u32::try_from(state.live_motions.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-        .map_err(view_fault)?;
+) -> RunResult<()> {
+    budget.spend_view(u32::try_from(state.live_motions.len()).unwrap_or(u32::MAX).saturating_add(1))?;
     for lm in state.live_motions.iter().flatten() {
         used.insert(lm.def_base);
     }
@@ -4262,13 +4226,12 @@ fn merge_sorted_by_key<K: Ord + Copy, V: Copy>(
     dst: &mut Vec<(K, V)>,
     src: &[(K, V)],
     budget: &mut Budget,
-) -> Result<(), Fault> {
+) -> RunResult<()> {
     if src.is_empty() {
         return Ok(());
     }
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let cost = u32::try_from(dst.len().saturating_add(src.len())).unwrap_or(u32::MAX).saturating_add(1);
-    budget.spend(cost, 0).map_err(view_fault)?;
+    budget.spend_view(cost)?;
     merge_sorted_by_key_in_place(dst, src);
     Ok(())
 }
@@ -4313,13 +4276,12 @@ fn merge_sorted_pairs<K: Ord + Copy, V: Ord + Copy>(
     dst: &mut Vec<(K, V)>,
     src: &[(K, V)],
     budget: &mut Budget,
-) -> Result<(), Fault> {
+) -> RunResult<()> {
     if src.is_empty() {
         return Ok(());
     }
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let cost = u32::try_from(dst.len().saturating_add(src.len())).unwrap_or(u32::MAX).saturating_add(1);
-    budget.spend(cost, 0).map_err(view_fault)?;
+    budget.spend_view(cost)?;
     merge_sorted_pairs_in_place(dst, src);
     Ok(())
 }
@@ -4333,7 +4295,7 @@ impl PageDefs {
         self.carry_defs = None;
     }
 
-    fn merge_from(&mut self, state: &ComponentView, budget: &mut Budget) -> Result<(), Fault> {
+    fn merge_from(&mut self, state: &ComponentView, budget: &mut Budget) -> RunResult<()> {
         merge_sorted_by_key(&mut self.exit_defs, &state.exit_defs, budget)?;
         merge_sorted_by_key(&mut self.follow_defs, &state.follow_defs, budget)?;
         merge_sorted_by_key(&mut self.shared_defs, &state.shared_defs, budget)?;
@@ -4344,7 +4306,7 @@ impl PageDefs {
         Ok(())
     }
 
-    fn merge_into(&self, state: &mut ComponentView, budget: &mut Budget) -> Result<(), Fault> {
+    fn merge_into(&self, state: &mut ComponentView, budget: &mut Budget) -> RunResult<()> {
         merge_sorted_by_key(&mut state.exit_defs, &self.exit_defs, budget)?;
         merge_sorted_by_key(&mut state.follow_defs, &self.follow_defs, budget)?;
         merge_sorted_by_key(&mut state.shared_defs, &self.shared_defs, budget)?;
@@ -4375,9 +4337,12 @@ impl Bindings<'_> {
     /// changed that alone would work them out. Their writes are one `scene`
     /// effect naming it, after the presented instances'. A later step
     /// finds its place no longer on top and writes nothing more for it.
-    pub(crate) fn work_out(mut self, view: &mut View, budget: &mut Budget) -> Result<Vec<Effect>, Fault> {
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-        self.changed.derives(self.plan, budget).map_err(view_fault)?;
+    pub(crate) fn work_out(self, view: &mut View, budget: &mut Budget) -> Result<Vec<Effect>, Fault> {
+        self.work_out_inner(view, budget).map_err(|Failed| budget.take_fault())
+    }
+
+    fn work_out_inner(mut self, view: &mut View, budget: &mut Budget) -> RunResult<Vec<Effect>> {
+        self.changed.derives(self.plan, budget)?;
         let mut worked: Vec<(ComponentView, Vec<Nested>, u64, bool)> = Vec::with_capacity(view.instances.len());
         let mut batches = Vec::new();
         let mut total: usize = 0;
@@ -4503,15 +4468,13 @@ impl Bindings<'_> {
             }
             if shared_surface {
                 let mut sleeps = if want_asleep != instance.asleep {
-                    let component = component_of(self.plan.tables(), *presented).ok_or_else(Fault::mismatch)?;
+                    let component = component_of(self.plan.tables(), *presented).ok_or_else(|| budget.fail_mismatch())?;
                     made::sleep_roots(self.plan, component, &mut state, &mut nested, want_asleep, self.root.now, budget)?
                 } else if want_asleep && !writes.is_empty() {
                     // Already-covered row: put any newly created/moved top-level
                     // surface roots and any newly started surface follow motions
                     // to sleep in the same batch.
-                    budget
-                        .spend(u32::try_from(writes.len()).unwrap_or(u32::MAX), 0)
-                        .map_err(view_fault)?;
+                    budget.spend_view(u32::try_from(writes.len()).unwrap_or(u32::MAX))?;
                     let mut new_roots = Vec::new();
                     let mut new_motions = Vec::new();
                     for write in &writes {
@@ -4531,7 +4494,7 @@ impl Bindings<'_> {
                     let mut out = Vec::new();
                     if !new_roots.is_empty() {
                         for id in new_roots {
-                            budget.spend(1, 0).map_err(view_fault)?;
+                            budget.spend_view(1)?;
                             out.push(Write::Sleep {
                                 at: Vec::new(),
                                 root: ObjectRef::Id(id),
@@ -4540,7 +4503,7 @@ impl Bindings<'_> {
                             });
                         }
                     } else if let Some((&first_motion, rest_motions)) = new_motions.split_first() {
-                        budget.spend(1, 0).map_err(view_fault)?;
+                        budget.spend_view(1)?;
                         out.push(Write::Sleep {
                             at: Vec::new(),
                             root: ObjectRef::Id(first_motion),
@@ -4555,17 +4518,15 @@ impl Bindings<'_> {
                 if !sleeps.is_empty() {
                     writes.append(&mut sleeps);
                     if writes.len() > MAX_SCENE_WRITES as usize {
-                        return Err(view_fault(trip(0, TripKind::ViewLimit)));
+                        return Err(budget.fail_view(TripKind::ViewLimit));
                     }
-                    budget
-                        .spend(u32::try_from(writes.len()).unwrap_or(u32::MAX).saturating_mul(2), 0)
-                        .map_err(view_fault)?;
+                    budget.spend_view(u32::try_from(writes.len()).unwrap_or(u32::MAX).saturating_mul(2))?;
                     primer_plan::compact_sort::sort_by_key(&mut writes, Write::rank);
                 }
             }
             total = total.saturating_add(writes.len());
             if total > MAX_STEP_WRITES as usize {
-                return Err(view_fault(trip(0, TripKind::ViewLimit)));
+                return Err(budget.fail_view(TripKind::ViewLimit));
             }
             worked.push((state, nested, next_id, want_asleep));
             if !writes.is_empty() {
@@ -4660,7 +4621,7 @@ impl Bindings<'_> {
             }
             total = total.saturating_add(writes.len());
             if total > MAX_STEP_WRITES as usize {
-                return Err(view_fault(trip(0, TripKind::ViewLimit)));
+                return Err(budget.fail_view(TripKind::ViewLimit));
             }
             if !writes.is_empty() {
                 batches.push(Effect::Scene {
@@ -4700,8 +4661,8 @@ impl Bindings<'_> {
         shared_used_defs: Option<&mut CompactSet<u64>>,
         shared_page_defs: Option<&PageDefs>,
         budget: &mut Budget,
-    ) -> Result<Worked, Fault> {
-        let component = component_of(self.plan.tables(), route).ok_or_else(Fault::mismatch)?;
+    ) -> RunResult<Worked> {
+        let component = component_of(self.plan.tables(), route).ok_or_else(|| budget.fail_mismatch())?;
         self.instance_filled(view, component, Filled::Route(route), Given::EMPTY, start_next_id, row_asleep, shared_used_defs, shared_page_defs, budget)
     }
 
@@ -4720,14 +4681,11 @@ impl Bindings<'_> {
         mut shared_used_defs: Option<&mut CompactSet<u64>>,
         shared_page_defs: Option<&PageDefs>,
         budget: &mut Budget,
-    ) -> Result<Worked, Fault> {
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+    ) -> RunResult<Worked> {
         // Each old instance's children, in order: slot 0 for the presented
         // instance, `i + 1` for `nested[i]`.
         let old = &view.nested;
-        budget
-            .spend(u32::try_from(old.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(old.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         let mut kids: Vec<Vec<u32>> = vec![Vec::new(); old.len().saturating_add(1)];
         for (i, node) in old.iter().enumerate() {
             let slot = node.parent.map_or(0, |p| (p as usize).saturating_add(1));
@@ -4788,7 +4746,7 @@ impl Bindings<'_> {
                     let mut writes = made::show(self.plan, &mut out, owner, k, arm, budget)?;
                     out.writes.append(&mut writes);
                     if out.writes.len() > MAX_SCENE_WRITES as usize {
-                        return Err(view_fault(trip(0, TripKind::ViewLimit)));
+                        return Err(budget.fail_view(TripKind::ViewLimit));
                     }
                 }
                 StepTask::ForPlaced {
@@ -4798,8 +4756,8 @@ impl Bindings<'_> {
                     entries,
                     has_moves,
                 } => {
-                    let region_row = self.plan.tables().regions.get(region.index()).ok_or_else(Fault::mismatch)?;
-                    let parent = made::object_ref(self.plan, &out, owner, region_row.object, budget)?.ok_or_else(Fault::mismatch)?;
+                    let region_row = self.plan.tables().regions.get(region.index()).ok_or_else(|| budget.fail_mismatch())?;
+                    let parent = made::object_ref(self.plan, &out, owner, region_row.object, budget)?.ok_or_else(|| budget.fail_mismatch())?;
                     let anchor_before = made::after_for_move(self.plan, &out, owner, made::Seated::Region(k), budget)?;
                     let stable_anchor = made::after_for_create(self.plan, &out, owner, made::Seated::Region(k), budget)?;
                     let row_count = entries.len();
@@ -4823,15 +4781,15 @@ impl Bindings<'_> {
                     }
                 }
                 StepTask::ForRowStart { stay_or_new } => {
-                    let row_node = u32::try_from(out.nested.len()).map_err(|_| view_fault(trip(0, TripKind::ViewLimit)))?;
-                    let cursor = out.placed_for_stack.last_mut().ok_or_else(Fault::mismatch)?;
+                    let row_node = u32::try_from(out.nested.len()).map_err(|_| budget.fail_view(TripKind::ViewLimit))?;
+                    let cursor = out.placed_for_stack.last_mut().ok_or_else(|| budget.fail_mismatch())?;
                     cursor.current_row = Some(row_node);
                     cursor.current_row_moved = !stay_or_new;
                 }
                 StepTask::ForRowDone { stay_or_new } => {
                     let row_node = {
-                        let cursor = out.placed_for_stack.last_mut().ok_or_else(Fault::mismatch)?;
-                        let row_node = cursor.current_row.take().ok_or_else(Fault::mismatch)?;
+                        let cursor = out.placed_for_stack.last_mut().ok_or_else(|| budget.fail_mismatch())?;
+                        let row_node = cursor.current_row.take().ok_or_else(|| budget.fail_mismatch())?;
                         cursor.current_row_moved = false;
                         cursor.rows.push((row_node, stay_or_new));
                         row_node
@@ -4844,7 +4802,7 @@ impl Bindings<'_> {
                     }
                 }
                 StepTask::ForPlacedEnd => {
-                    let cursor = out.placed_for_stack.pop().ok_or_else(Fault::mismatch)?;
+                    let cursor = out.placed_for_stack.pop().ok_or_else(|| budget.fail_mismatch())?;
                     let delegated_to_carried = self
                         .plan
                         .tables()
@@ -4862,7 +4820,7 @@ impl Bindings<'_> {
                             let roots = made::live_top_roots(self.plan, &out, row_node, budget)?;
                             for id in roots {
                                 if !stay_or_new && id < cursor.batch_first_new_id {
-                                    budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                                    budget.spend_view(engine_path_cost.saturating_add(1))?;
                                     out.writes.push(Write::MoveId {
                                         at: engine_path_owned.clone(),
                                         id,
@@ -4874,7 +4832,7 @@ impl Bindings<'_> {
                             }
                         }
                         if out.writes.len() > MAX_SCENE_WRITES as usize {
-                            return Err(view_fault(trip(0, TripKind::ViewLimit)));
+                            return Err(budget.fail_view(TripKind::ViewLimit));
                         }
                     }
                 }
@@ -4906,7 +4864,7 @@ impl Bindings<'_> {
                     )?;
                     out.writes.append(&mut moved);
                     if out.writes.len() > MAX_SCENE_WRITES as usize {
-                        return Err(view_fault(trip(0, TripKind::ViewLimit)));
+                        return Err(budget.fail_view(TripKind::ViewLimit));
                     }
                 }
                 StepTask::Finish {
@@ -4919,7 +4877,7 @@ impl Bindings<'_> {
                 }
             }
         }
-        let nested_count = u32::try_from(out.nested.len()).map_err(|_| Fault::mismatch())?;
+        let nested_count = u32::try_from(out.nested.len()).map_err(|_| budget.fail_mismatch())?;
         // Seed `used_event_defs` with:
         // 1. Every `def_base` live across other rows on a shared surface (swapped
         //    in/out in O(1) so per-row work is O(row motions), and so a source
@@ -4934,7 +4892,7 @@ impl Bindings<'_> {
         if let Some(shared) = shared_used_defs.as_deref_mut() {
             core::mem::swap(&mut out.used_event_defs, shared);
         }
-        let defs_result: Result<(), Fault> = (|| {
+        let defs_result: RunResult<()> = (|| {
             if !is_shared {
                 for state in view.state.iter().chain(view.nested.iter().map(|n| &n.state)) {
                     record_live_event_defs(state, &mut out.used_event_defs, budget)?;
@@ -4994,7 +4952,7 @@ impl Bindings<'_> {
                     // `propertyKey = 0` first and the trailing `SetCreated`
                     // cancels any running CSS transition at take-off.
                     for &st in &silenced_transitions {
-                        budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                        budget.spend_view(engine_path_cost.saturating_add(1))?;
                         out.writes.push(Write::SetId {
                             at: engine_path.clone(),
                             id: st.id,
@@ -5003,7 +4961,7 @@ impl Bindings<'_> {
                         });
                     }
                     for (target_id, prop, start) in cancel_targets {
-                        budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                        budget.spend_view(engine_path_cost.saturating_add(1))?;
                         out.writes.push(Write::SetId {
                             at: engine_path.clone(),
                             id: target_id,
@@ -5024,7 +4982,7 @@ impl Bindings<'_> {
                     // silenced so the next step restores `propertyKey` cleanly
                     // before any non-carry write.
                     for &st in &silenced_transitions {
-                        budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                        budget.spend_view(engine_path_cost.saturating_add(1))?;
                         out.writes.push(Write::SetId {
                             at: engine_path.clone(),
                             id: st.id,
@@ -5033,7 +4991,7 @@ impl Bindings<'_> {
                         });
                     }
                     for track in &tracks {
-                        budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                        budget.spend_view(engine_path_cost.saturating_add(1))?;
                         out.writes.push(Write::SetId {
                             at: engine_path.clone(),
                             id: track.target,
@@ -5089,15 +5047,13 @@ impl Bindings<'_> {
             out.writes.append(&mut follow_writes);
         }
         if out.writes.len() > MAX_SCENE_WRITES as usize {
-            return Err(view_fault(trip(0, TripKind::ViewLimit)));
+            return Err(budget.fail_view(TripKind::ViewLimit));
         }
         let Some(state) = out.root else {
-            return Err(Fault::mismatch());
+            return Err(budget.fail_mismatch());
         };
         let mut writes = out.writes;
-        budget
-            .spend(u32::try_from(writes.len()).unwrap_or(u32::MAX).saturating_mul(2), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(writes.len()).unwrap_or(u32::MAX).saturating_mul(2))?;
         primer_plan::compact_sort::sort_by_key(&mut writes, Write::rank);
         Ok((state, out.nested, writes, out.next_id))
     }
@@ -5118,9 +5074,8 @@ impl Bindings<'_> {
         shared_page_defs: Option<&PageDefs>,
         out: &mut Tree,
         budget: &mut Budget,
-    ) -> Result<Vec<StepTask>, Fault> {
+    ) -> RunResult<Vec<StepTask>> {
         let t = self.plan.tables();
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
         let old_state: Option<&ComponentView> = match task.old {
             None => None,
             Some(None) => view.state.as_ref(),
@@ -5134,23 +5089,23 @@ impl Bindings<'_> {
         let (mode, filled, component, item) = match task.how {
             How::Carry { clear_handles } => {
                 let Some(state) = old_state else {
-                    return Err(Fault::mismatch());
+                    return Err(budget.fail_mismatch());
                 };
                 let Some(step) = task.step else {
-                    return Err(Fault::mismatch());
+                    return Err(budget.fail_mismatch());
                 };
-                let region = t.regions.get(step.region.index()).ok_or_else(Fault::mismatch)?;
+                let region = t.regions.get(step.region.index()).ok_or_else(|| budget.fail_mismatch())?;
                 let (component, slot) = if region.kind == RegionKind::Children {
-                    let ctx = out.slot(task.above.flatten()).ok_or_else(Fault::mismatch)?;
+                    let ctx = out.slot(task.above.flatten()).ok_or_else(|| budget.fail_mismatch())?;
                     (ctx.component, out.slot(ctx.caller.to_opt()))
                 } else {
                     let arm_pos = match step.key {
                         Key::Arm(arm) => arm,
                         Key::Row(_) => 0,
                     };
-                    let arm = t.arm_at(step.region, arm_pos).ok_or_else(Fault::mismatch)?;
-                    let component = arm_component(t, arm).ok_or_else(Fault::mismatch)?;
-                    let next_idx = u32::try_from(out.nested.len()).map_err(|_| view_fault(trip(0, TripKind::ViewLimit)))?;
+                    let arm = t.arm_at(step.region, arm_pos).ok_or_else(|| budget.fail_mismatch())?;
+                    let component = arm_component(t, arm).ok_or_else(|| budget.fail_mismatch())?;
+                    let next_idx = u32::try_from(out.nested.len()).map_err(|_| budget.fail_view(TripKind::ViewLimit))?;
                     let slot = t.arms.get(arm.index()).and_then(|row| row.slot).map(|fill| SlotContext {
                         arm,
                         component: fill.component,
@@ -5216,7 +5171,7 @@ impl Bindings<'_> {
             t.regions_of(component),
             t.component_slots_of(component),
         ) else {
-            return Err(Fault::mismatch());
+            return Err(budget.fail_mismatch());
         };
         // One unit for the instance and one for each row it holds, whatever
         // its code costs.
@@ -5227,7 +5182,7 @@ impl Bindings<'_> {
             .saturating_add(inputs.len())
             .saturating_add(regions.len())
             .saturating_add(1);
-        budget.spend(u32::try_from(rows).unwrap_or(u32::MAX), 0).map_err(view_fault)?;
+        budget.spend_view(u32::try_from(rows).unwrap_or(u32::MAX))?;
         // The path that names it: the one above's, and its step.
         let above_path: &[Step] = match task.above {
             None => &[],
@@ -5240,12 +5195,12 @@ impl Bindings<'_> {
         let mut path_cost: u32 = 0;
         for step in above_path.iter().chain(task.step.as_ref()) {
             let cost = key_size(&step.key).saturating_add(1);
-            budget.spend(cost, 0).map_err(view_fault)?;
+            budget.spend_view(cost)?;
             path_cost = path_cost.saturating_add(cost);
             path.push(step.clone());
         }
         if path.len() > out.max_view_depth as usize {
-            return Err(view_fault(trip(0, TripKind::ViewLimit)));
+            return Err(budget.fail_view(TripKind::ViewLimit));
         }
         // The path of the instance that owns the artboard where this
         // instance's commands run: its parent's for a placed instance (or a
@@ -5253,12 +5208,12 @@ impl Bindings<'_> {
         // artboard.
         let is_placed = matches!(filled, Filled::Arm(arm) if made::placed(t, arm)) || matches!(filled, Filled::Slot { .. });
         let (engine_path, engine_path_cost) = if is_placed {
-            let parent = task.above.ok_or_else(Fault::mismatch)?;
+            let parent = task.above.ok_or_else(|| budget.fail_mismatch())?;
             let (parent_path, parent_cost) = out.engine_path(parent);
-            budget.spend(parent_cost.saturating_add(1), 0).map_err(view_fault)?;
+            budget.spend_view(parent_cost.saturating_add(1))?;
             (parent_path.to_vec(), parent_cost)
         } else {
-            budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+            budget.spend_view(path_cost.saturating_add(1))?;
             (path.clone(), path_cost)
         };
         let everything = mode != Mode::Follow;
@@ -5288,11 +5243,11 @@ impl Bindings<'_> {
             // The item is charged before it is copied.
             let params = match filled {
                 Filled::Slot { row_holder, .. } => match row_holder.to_opt().and_then(|h| out.state(Some(h))).and_then(|s| s.item.as_ref()) {
-                    Some(row) => Some(row.params(budget).map_err(view_fault)?),
+                    Some(row) => Some(row.params(budget)?),
                     None => None,
                 },
                 _ => match &item {
-                    Some(row) => Some(row.params(budget).map_err(view_fault)?),
+                    Some(row) => Some(row.params(budget)?),
                     None => None,
                 },
             };
@@ -5321,7 +5276,7 @@ impl Bindings<'_> {
                         environment: Some((&self.environment, &view.place)),
                     },
                 ),
-                (Filled::Arm(_) | Filled::Slot { .. }, None) => return Err(Fault::mismatch()),
+                (Filled::Arm(_) | Filled::Slot { .. }, None) => return Err(budget.fail_mismatch()),
             };
             #[derive(Clone, Copy)]
             enum SlotAbove<'a> {
@@ -5367,11 +5322,11 @@ impl Bindings<'_> {
                         match slot_above_inherited(position) {
                             Some((SlotAbove::Ref(above_val), _)) if !matches!(above_val, Value::None) => {
                                 let size = above_val.measure().map_or(u32::MAX, |m| m.size);
-                                budget.spend(size.saturating_add(1), 0).map_err(view_fault)?;
+                                budget.spend_view(size.saturating_add(1))?;
                                 values.push(above_val.clone());
                             }
                             Some((SlotAbove::FixedDark(dark), _)) => {
-                                budget.spend(3, 0).map_err(view_fault)?;
+                                budget.spend_view(3)?;
                                 values.push(Value::some(Value::Bool(dark)));
                             }
                             _ => values.push(from.value(t, position, budget)?),
@@ -5425,9 +5380,7 @@ impl Bindings<'_> {
                         let above_dirty = above_inherited.is_some_and(|(_, dirty)| dirty);
                         let touched = match (filled, above_marks) {
                             (Filled::Route(_), _) => {
-                                budget
-                                    .spend(u32::try_from(reads.len()).unwrap_or(u32::MAX), 0)
-                                    .map_err(|trip| Fault::check(body, trip))?;
+                                budget.spend_body(u32::try_from(reads.len()).unwrap_or(u32::MAX), body)?;
                                 reads.iter().any(|read| self.changed.read(*read))
                             }
                             (Filled::Arm(_) | Filled::Slot { .. }, Some(marks)) => marks.touched(reads, budget, body)?,
@@ -5440,11 +5393,11 @@ impl Bindings<'_> {
                         let value = match above_inherited {
                             Some((SlotAbove::Ref(above_val), _)) if !matches!(above_val, Value::None) => {
                                 let size = above_val.measure().map_or(u32::MAX, |m| m.size);
-                                budget.spend(size.saturating_add(1), 0).map_err(view_fault)?;
+                                budget.spend_view(size.saturating_add(1))?;
                                 above_val.clone()
                             }
                             Some((SlotAbove::FixedDark(dark), _)) => {
-                                budget.spend(3, 0).map_err(view_fault)?;
+                                budget.spend_view(3)?;
                                 Value::some(Value::Bool(dark))
                             }
                             _ => from.value(t, position, budget)?,
@@ -5507,7 +5460,7 @@ impl Bindings<'_> {
         // instance is pushed right after the regions loop.
         let owner = match task.step {
             None => None,
-            Some(_) => Some(u32::try_from(out.nested.len()).map_err(|_| view_fault(trip(0, TripKind::ViewLimit)))?),
+            Some(_) => Some(u32::try_from(out.nested.len()).map_err(|_| budget.fail_view(TripKind::ViewLimit))?),
         };
         let my_slot = match filled {
             Filled::Route(_) | Filled::Given => None,
@@ -5526,7 +5479,7 @@ impl Bindings<'_> {
         let above = Some(owner);
         // What each region showed before this step, so an arm shown now and
         // not then is known: what sits beneath it is worked out whole.
-        budget.spend(u32::try_from(state.showing.len()).unwrap_or(u32::MAX), 0).map_err(view_fault)?;
+        budget.spend_view(u32::try_from(state.showing.len()).unwrap_or(u32::MAX))?;
         let before: Vec<Option<u32>> = if new { vec![None; state.showing.len()] } else { state.showing.clone() };
         // Regions, in order. Seated work (inline created arm shows and placed
         // component instances) is collected and sorted by seat order so each
@@ -5541,7 +5494,7 @@ impl Bindings<'_> {
         for (offset, region) in (0u32..).zip(regions) {
             let id = RegionId(comp_row.regions.start.saturating_add(offset));
             let k = offset as usize;
-            let fail = |trip: Trip| Fault::check(Body::Subject(id), trip);
+            let fail_body = Body::Subject(id);
             let mine = |i: &&u32| view.nested.get(**i as usize).is_some_and(|node| node.step.region == id);
             if region.kind == RegionKind::Children {
                 let held = self.plan.region_under(id);
@@ -5554,25 +5507,18 @@ impl Bindings<'_> {
                         || entered(&state.showing, &before, held)
                         || marks.touched(self.plan.subject_reads(id), budget, Body::Subject(id))?;
                     if again {
-                        budget.spend(1, 0).map_err(fail)?;
+                        budget.spend_body(1, fail_body)?;
                         let reads = Reads {
                             own: &state.slots,
                             props: &state.props,
                             environment: Some((&self.environment, &view.place)),
                             ..Reads::NOTHING
                         };
-                        let out_value = evaluate(t, subject_code, &reads, None, budget).map_err(fail)?;
-                        budget.spend_value(out_value.measure, end_of(subject_code.len)).map_err(fail)?;
+                        let out_value = evaluate_body_and_spend(t, subject_code, &reads, fail_body, budget)?;
                         match out_value.value {
                             Value::Bool(b) => b.then_some(0),
                             value => {
-                                return Err(fail(trip(
-                                    end_of(subject_code.len),
-                                    TripKind::WrongKind {
-                                        expected: "boolean",
-                                        found: value.kind(),
-                                    },
-                                )));
+                                return Err(budget.fail_wrong(fail_body, subject_code, "boolean", &value));
                             }
                         }
                     } else {
@@ -5584,9 +5530,7 @@ impl Bindings<'_> {
                 if let Some(slot) = state.showing.get_mut(k) {
                     *slot = now;
                 }
-                budget
-                    .spend(u32::try_from(old_kids.len()).unwrap_or(u32::MAX), 0)
-                    .map_err(view_fault)?;
+                budget.spend_view(u32::try_from(old_kids.len()).unwrap_or(u32::MAX))?;
                 let old_children: Vec<u32> = old_kids.iter().filter(mine).copied().collect();
                 let away_in_dropped = made::inside_hidden(self.plan, component, &state.showing, id);
                 let changed = now != was;
@@ -5633,14 +5577,12 @@ impl Bindings<'_> {
             // its instance is kept and followed, or made with this one.
             // Nothing hides, shows or resets it.
             let Some(subject_code) = region.subject else {
-                let arm = region.arms.nth(0).ok_or_else(Fault::mismatch)?;
-                let child = arm_component(t, arm).ok_or_else(Fault::mismatch)?;
+                let arm = region.arms.nth(0).ok_or_else(|| budget.fail_mismatch())?;
+                let child = arm_component(t, arm).ok_or_else(|| budget.fail_mismatch())?;
                 if let Some(slot) = state.showing.get_mut(k) {
                     *slot = Some(0);
                 }
-                budget
-                    .spend(u32::try_from(old_kids.len()).unwrap_or(u32::MAX), 0)
-                    .map_err(view_fault)?;
+                budget.spend_view(u32::try_from(old_kids.len()).unwrap_or(u32::MAX))?;
                 let kept = old_kids.iter().filter(mine).copied().find(|i| {
                     view.nested.get(*i as usize).is_some_and(|node| node.step.key == Key::Arm(0))
                 });
@@ -5688,24 +5630,22 @@ impl Bindings<'_> {
                 }
             }
             let subject = if again {
-                budget.spend(1, 0).map_err(fail)?;
+                budget.spend_body(1, fail_body)?;
                 let reads = Reads {
                     own: &state.slots,
                     props: &state.props,
                     environment: Some((&self.environment, &view.place)),
                     ..Reads::NOTHING
                 };
-                Some(evaluate(t, subject_code, &reads, None, budget).map_err(fail)?)
+                Some(evaluate_body(t, subject_code, &reads, fail_body, budget)?)
             } else {
                 None
             };
-            budget
-                .spend(u32::try_from(old_kids.len()).unwrap_or(u32::MAX), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(u32::try_from(old_kids.len()).unwrap_or(u32::MAX))?;
             let old_children: Vec<u32> = old_kids.iter().filter(mine).copied().collect();
             if region.kind == RegionKind::For {
-                let arm = region.arms.nth(0).ok_or_else(Fault::mismatch)?;
-                let row_component = arm_component(t, arm).ok_or_else(Fault::mismatch)?;
+                let arm = region.arms.nth(0).ok_or_else(|| budget.fail_mismatch())?;
+                let row_component = arm_component(t, arm).ok_or_else(|| budget.fail_mismatch())?;
                 // Away, it has no rows.
                 let list = if away { Some(Value::List(Vec::new())) } else { subject.map(|out_value| out_value.value) };
                 if made::placed(t, arm) {
@@ -5827,7 +5767,7 @@ impl Bindings<'_> {
                 None if away => None,
                 None => was,
                 Some(out_value) => {
-                    budget.spend_value(out_value.measure, end_of(subject_code.len)).map_err(fail)?;
+                    budget.spend_body_at(out_value.measure.size, end_of(subject_code.len), fail_body)?;
                     match (region.kind, out_value.value) {
                         (RegionKind::If | RegionKind::Hidden, Value::Bool(true)) => Some(0),
                         (RegionKind::If | RegionKind::Hidden, Value::Bool(false)) => (region.arms.len > 1).then_some(1),
@@ -5840,13 +5780,10 @@ impl Bindings<'_> {
                         }
                         (_, value) => {
                             let expected = if region.kind == RegionKind::Match { "number" } else { "boolean" };
-                            return Err(fail(trip(
-                                end_of(subject_code.len),
-                                TripKind::WrongKind {
+                            return Err(budget.fail_body(fail_body, end_of(subject_code.len), TripKind::WrongKind {
                                     expected,
                                     found: value.kind(),
-                                },
-                            )));
+                                },));
                         }
                     }
                 }
@@ -5861,9 +5798,7 @@ impl Bindings<'_> {
                 let writes = u32::from(was.is_some())
                     .saturating_mul(1u32.saturating_add(u32::from(region.reset)))
                     .saturating_add(u32::from(now.is_some()));
-                budget
-                    .spend(writes.saturating_mul(engine_path_cost.max(path_cost).saturating_add(1)), 0)
-                    .map_err(view_fault)?;
+                budget.spend_view(writes.saturating_mul(engine_path_cost.max(path_cost).saturating_add(1)))?;
                 // An inline arm on the created route is dropped by its first
                 // object unless it was made inside content an arm not showing
                 // drops with it; a placed arm's instance ends below. Neither
@@ -5872,7 +5807,7 @@ impl Bindings<'_> {
                     let first = match state.made.get_mut(k).and_then(Option::take) {
                         Some(id) => Some(id),
                         None if state.fresh => None,
-                        None => return Err(Fault::mismatch()),
+                        None => return Err(budget.fail_mismatch()),
                     };
                     if let Some(first) = first
                         && !made::inside_hidden(self.plan, component, &state.showing, id)
@@ -6092,16 +6027,16 @@ impl Bindings<'_> {
                 structure.append(&mut slot_drops);
             }
             if carried.shared_surface {
-                let node_idx = owner.ok_or_else(Fault::mismatch)?;
+                let node_idx = owner.ok_or_else(|| budget.fail_mismatch())?;
                 let parent_node = task.above.flatten();
-                let step_region = out.nested.get(node_idx as usize).ok_or_else(Fault::mismatch)?.step.region;
-                let parent_component = out.component(parent_node).ok_or_else(Fault::mismatch)?;
-                let parent_comp_row = t.components.get(parent_component.index()).ok_or_else(Fault::mismatch)?;
+                let step_region = out.nested.get(node_idx as usize).ok_or_else(|| budget.fail_mismatch())?.step.region;
+                let parent_component = out.component(parent_node).ok_or_else(|| budget.fail_mismatch())?;
+                let parent_comp_row = t.components.get(parent_component.index()).ok_or_else(|| budget.fail_mismatch())?;
                 let k_parent = usize::try_from(
-                    step_region.0.checked_sub(parent_comp_row.regions.start).ok_or_else(Fault::mismatch)?,
+                    step_region.0.checked_sub(parent_comp_row.regions.start).ok_or_else(|| budget.fail_mismatch())?,
                 )
-                .map_err(|_| Fault::mismatch())?;
-                let parent_ref = made::object_ref(self.plan, out, owner, ObjectId(0), budget)?.ok_or_else(Fault::mismatch)?;
+                .map_err(|_| budget.fail_mismatch())?;
+                let parent_ref = made::object_ref(self.plan, out, owner, ObjectId(0), budget)?.ok_or_else(|| budget.fail_mismatch())?;
                 let anchor_before = made::after_for_move(self.plan, out, parent_node, made::Seated::Region(k_parent), budget)?;
                 let stable_anchor = made::after_for_create(self.plan, out, parent_node, made::Seated::Region(k_parent), budget)?;
                 let batch_first_new_id = out.next_id;
@@ -6131,13 +6066,13 @@ impl Bindings<'_> {
         }
         out.writes.append(&mut structure);
         if out.writes.len() > MAX_SCENE_WRITES as usize {
-            return Err(view_fault(trip(0, TripKind::ViewLimit)));
+            return Err(budget.fail_view(TripKind::ViewLimit));
         }
         // Seated tasks in seat order, then carried relocation (if any), then
         // this instance's bindings/inputs/fires, then file-route children.
         let seated_count = u32::try_from(seated_tasks.len()).unwrap_or(u32::MAX);
         let seated_log = u32::BITS.saturating_sub(seated_count.leading_zeros()).saturating_add(1);
-        budget.spend(seated_count.saturating_mul(seated_log), 0).map_err(view_fault)?;
+        budget.spend_view(seated_count.saturating_mul(seated_log))?;
         primer_plan::compact_sort::sort_by_key(&mut seated_tasks, |(order, _)| *order);
         let mut next = Vec::with_capacity(
             seated_tasks
@@ -6174,16 +6109,15 @@ impl Bindings<'_> {
         row_asleep: bool,
         out: &mut Tree,
         budget: &mut Budget,
-    ) -> Result<(), Fault> {
+    ) -> RunResult<()> {
         let t = self.plan.tables();
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-        let component = out.component(owner).ok_or_else(Fault::mismatch)?;
+        let component = out.component(owner).ok_or_else(|| budget.fail_mismatch())?;
         let (Some(comp_row), Some(bindings), Some(inputs)) = (
             t.components.get(component.index()),
             t.bindings_of(component),
             t.inputs_of(component),
         ) else {
-            return Err(Fault::mismatch());
+            return Err(budget.fail_mismatch());
         };
         let placing_arms = out.placed_arm_chain(self.plan, owner, budget)?;
         let outer_site_arms: &[ArmId] = if self.plan.single_use_wrapper(component).is_some() {
@@ -6225,7 +6159,7 @@ impl Bindings<'_> {
             && carried_for_view.is_some_and(|c| c.shared_surface)
         {
             let (engine_path, engine_path_cost) = out.engine_path(owner);
-            budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+            budget.spend_view(engine_path_cost.saturating_add(1))?;
             sets.push(Write::End {
                 at: engine_path.to_vec(),
                 motion: prev.motion,
@@ -6234,17 +6168,17 @@ impl Bindings<'_> {
         let ease_carried = carry_take_off.is_some() && !self.environment.reduce_motion && !row_asleep;
         for (offset, binding) in (0u32..).zip(bindings) {
             let id = primer_plan::BindingId(comp_row.bindings.start.saturating_add(offset));
-            let fail = |trip: Trip| Fault::check(Body::Binding(id), trip);
+            let fail_body = Body::Binding(id);
             if binding.when == When::EveryFrame {
                 continue;
             }
-            let state = out.state(owner).ok_or_else(Fault::mismatch)?;
+            let state = out.state(owner).ok_or_else(|| budget.fail_mismatch())?;
             // A binding with a target in content made this step writes it
             // there whatever it last wrote elsewhere.
             let targets = t.binding_targets_of(id);
             let site_targets = t.site_targets_of(id);
             let target_count = targets.len().saturating_add(site_targets.len());
-            budget.spend(u32::try_from(target_count).unwrap_or(u32::MAX), 0).map_err(view_fault)?;
+            budget.spend_view(u32::try_from(target_count).unwrap_or(u32::MAX))?;
             // Beneath an arm that is not showing (or a site-only binding whose
             // placed arms are none of them showing): skipped, and what was last
             // written forgotten, so it is written again when the arm shows.
@@ -6253,16 +6187,16 @@ impl Bindings<'_> {
                 && !site_targets.is_empty()
                 && site_targets.iter().all(|target| !arm_showing(t, &state.showing, component, target.arm));
             if hidden(&state.showing, self.plan.binding_under(id)) || site_only_hidden {
-                let state_mut = out.state_mut(owner).ok_or_else(Fault::mismatch)?;
-                *state_mut.written.get_mut(offset as usize).ok_or_else(Fault::mismatch)? = None;
+                let state_mut = out.state_mut(owner).ok_or_else(|| budget.fail_mismatch())?;
+                *state_mut.written.get_mut(offset as usize).ok_or_else(|| budget.fail_mismatch())? = None;
                 continue;
             }
             let mut child_arm_remade = false;
             if (!out.shown_top_arms.is_empty() || out.carried_node.is_some()) && !site_targets.is_empty() {
                 'site_remade: for target in site_targets {
-                    budget.spend(1, 0).map_err(view_fault)?;
-                    let arm_row = t.arms.get(target.arm.index()).ok_or_else(Fault::mismatch)?;
-                    let region_row = t.regions.get(arm_row.region.index()).ok_or_else(Fault::mismatch)?;
+                    budget.spend_view(1)?;
+                    let arm_row = t.arms.get(target.arm.index()).ok_or_else(|| budget.fail_mismatch())?;
+                    let region_row = t.regions.get(arm_row.region.index()).ok_or_else(|| budget.fail_mismatch())?;
                     if region_row.kind == RegionKind::For {
                         if let Some(carried_idx) = out.carried_node
                             && let Some(nested) = out.nested.get(carried_idx as usize)
@@ -6272,14 +6206,12 @@ impl Bindings<'_> {
                             child_arm_remade = true;
                             break 'site_remade;
                         }
-                        budget
-                            .spend(u32::try_from(out.shown_top_arms.len()).unwrap_or(u32::MAX), 0)
-                            .map_err(view_fault)?;
+                        budget.spend_view(u32::try_from(out.shown_top_arms.len()).unwrap_or(u32::MAX))?;
                         for &(leaf_child, child_arm) in &out.shown_top_arms {
                             let mut cur = leaf_child;
                             let mut matched_row = false;
                             for _ in 0..=(out.max_view_depth as usize) {
-                                budget.spend(1, 0).map_err(view_fault)?;
+                                budget.spend_view(1)?;
                                 let Some(nested) = out.nested.get(cur as usize) else {
                                     break;
                                 };
@@ -6314,7 +6246,7 @@ impl Bindings<'_> {
                         }
                         continue;
                     }
-                    let arm_pos = target.arm.0.checked_sub(region_row.arms.start).ok_or_else(Fault::mismatch)?;
+                    let arm_pos = target.arm.0.checked_sub(region_row.arms.start).ok_or_else(|| budget.fail_mismatch())?;
                     let Some(child) = out.child_for(owner, arm_row.region, arm_pos, budget)? else {
                         continue;
                     };
@@ -6334,9 +6266,7 @@ impl Bindings<'_> {
                         continue;
                     };
                     if let Some((child_arm, _)) = self.plan.element_place(root_el) {
-                        budget
-                            .spend(u32::try_from(out.shown_top_arms.len()).unwrap_or(u32::MAX), 0)
-                            .map_err(view_fault)?;
+                        budget.spend_view(u32::try_from(out.shown_top_arms.len()).unwrap_or(u32::MAX))?;
                         if out.shown_top_arms.contains(&(leaf, child_arm)) {
                             child_arm_remade = true;
                             break;
@@ -6344,17 +6274,16 @@ impl Bindings<'_> {
                     }
                 }
             }
-            let marks = out.marks(owner).ok_or_else(Fault::mismatch)?;
+            let marks = out.marks(owner).ok_or_else(|| budget.fail_mismatch())?;
             let mut restored_from_site = false;
             if let Some(from_arm) = carried_from_arm {
                 if !targets.is_empty() && !placing_arms.contains(&from_arm) {
                     let step_cost = self.plan.site_override_steps().max(1);
                     for target in targets {
                         if let Some(r) = self.plan.instance_root_index(target.element) {
-                            budget.spend(step_cost, 0).map_err(view_fault)?;
+                            budget.spend_view(step_cost)?;
                             if self.plan.site_overrides(from_arm, r, target.position, target.property)
-                                && !any_site_overrides(self.plan, &placing_arms, r, target.position, target.property, budget)
-                                    .map_err(view_fault)?
+                                && !any_site_overrides(self.plan, &placing_arms, r, target.position, target.property, budget)?
                             {
                                 restored_from_site = true;
                                 break;
@@ -6365,10 +6294,9 @@ impl Bindings<'_> {
                 if !restored_from_site && !site_targets.is_empty() && !outer_site_arms.contains(&from_arm) {
                     let step_cost = self.plan.site_override_steps().max(1);
                     for target in site_targets {
-                        budget.spend(step_cost, 0).map_err(view_fault)?;
+                        budget.spend_view(step_cost)?;
                         if self.plan.site_overrides(from_arm, target.root, target.position, target.property)
-                            && !any_site_overrides(self.plan, outer_site_arms, target.root, target.position, target.property, budget)
-                                .map_err(view_fault)?
+                            && !any_site_overrides(self.plan, outer_site_arms, target.root, target.position, target.property, budget)?
                         {
                             restored_from_site = true;
                             break;
@@ -6390,7 +6318,7 @@ impl Bindings<'_> {
                         .iter()
                         .any(|target| self.plan.element_place(target.element).is_some_and(|(arm, _)| shown_now.contains(&arm)))
                         || site_targets.iter().any(|target| shown_now.contains(&target.arm))));
-            let last = state.written.get(offset as usize).ok_or_else(Fault::mismatch)?.as_ref().filter(|_| !remade);
+            let last = state.written.get(offset as usize).ok_or_else(|| budget.fail_mismatch())?.as_ref().filter(|_| !remade);
             let changed = everything || last.is_none() || marks.touched(self.plan.binding_reads(id), budget, Body::Binding(id))?;
             if !changed {
                 continue;
@@ -6405,7 +6333,7 @@ impl Bindings<'_> {
                     environment: Some((&self.environment, &view.place)),
                     ..Reads::NOTHING
                 };
-                evaluate(t, binding.value, &reads, None, budget).map_err(fail)?
+                evaluate_body(t, binding.value, &reads, fail_body, budget)?
             };
             if let Some(last) = last {
                 compare_charged(last, &out_value.value, budget, Body::Binding(id))?;
@@ -6414,12 +6342,12 @@ impl Bindings<'_> {
                 }
             }
             // Kept in the view and written: two copies.
-            budget.spend_value(out_value.measure, end_of(binding.value.len)).map_err(fail)?;
+            budget.spend_body_at(out_value.measure.size, end_of(binding.value.len), fail_body)?;
             let (path, path_cost) = out.path(owner);
             let (engine_path, engine_path_cost) = out.engine_path(owner);
             let is_made = self.plan.binding_made(id) || !site_targets.is_empty();
             let write_path_cost = if is_made { engine_path_cost } else { path_cost };
-            budget.spend(write_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+            budget.spend_view(write_path_cost.saturating_add(1))?;
             // The file's objects through the scene's addresses, and made
             // objects by their ids: a binding of a made object or of use-site
             // targets writes its targets alone.
@@ -6432,8 +6360,7 @@ impl Bindings<'_> {
                     value: out_value.value.clone(),
                 });
             }
-            let new_made = made_sets(self.plan, state, &placing_arms, (engine_path, engine_path_cost), targets, &out_value.value, budget)
-                .map_err(view_fault)?;
+            let new_made = made_sets(self.plan, state, &placing_arms, (engine_path, engine_path_cost), targets, &out_value.value, budget)?;
             let new_site = if !site_targets.is_empty() {
                 site_sets(
                     self.plan,
@@ -6455,8 +6382,7 @@ impl Bindings<'_> {
                 let prev_easing = carry_take_off.and_then(|take_off| take_off.prev_easing.as_deref());
                 let had_made = !new_made.is_empty();
                 let old_made = if had_made {
-                    made_sets(self.plan, state, &placing_arms, (engine_path, engine_path_cost), targets, old_val, budget)
-                        .map_err(view_fault)?
+                    made_sets(self.plan, state, &placing_arms, (engine_path, engine_path_cost), targets, old_val, budget)?
                 } else {
                     Vec::new()
                 };
@@ -6547,17 +6473,12 @@ impl Bindings<'_> {
             };
             let mut restore_writes: Vec<Write> = Vec::new();
             for &prev_st in &prev.silenced_transitions {
-                budget
-                    .spend(
-                        u32::try_from(silenced_transitions.len()).unwrap_or(u32::MAX).saturating_add(1),
-                        0,
-                    )
-                    .map_err(view_fault)?;
+                budget.spend_view(u32::try_from(silenced_transitions.len()).unwrap_or(u32::MAX).saturating_add(1))?;
                 if silenced_transitions.iter().any(|st| st.id == prev_st.id) {
                     continue;
                 }
                 if let Some(dest_key) = restored_transition_property_key(self.plan, out, owner, &placing_arms, prev_st, budget)? {
-                    budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                    budget.spend_view(engine_path_cost.saturating_add(1))?;
                     restore_writes.push(Write::SetId {
                         at: engine_path.clone(),
                         id: prev_st.id,
@@ -6585,9 +6506,7 @@ impl Bindings<'_> {
             // tracks to their end.
             let tracks_len = u32::try_from(active.tracks.len()).unwrap_or(u32::MAX);
             let sets_len = u32::try_from(sets.len()).unwrap_or(u32::MAX);
-            budget
-                .spend(tracks_len.saturating_mul(sets_len.saturating_add(1)).saturating_add(1), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(tracks_len.saturating_mul(sets_len.saturating_add(1)).saturating_add(1))?;
             let touches_eased = self.environment.reduce_motion
                 || sets.iter().any(|w| {
                     matches!(
@@ -6613,7 +6532,7 @@ impl Bindings<'_> {
                 // before `sets`'s `Operation::SetCreated`.
                 let mut prefix: Vec<Write> = Vec::new();
                 if ended.motion != 0 {
-                    budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                    budget.spend_view(engine_path_cost.saturating_add(1))?;
                     prefix.push(Write::End {
                         at: engine_path.clone(),
                         motion: ended.motion,
@@ -6621,7 +6540,7 @@ impl Bindings<'_> {
                 }
                 for st in ended.silenced_transitions {
                     if let Some(dest_key) = restored_transition_property_key(self.plan, out, owner, &placing_arms, st, budget)? {
-                        budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                        budget.spend_view(engine_path_cost.saturating_add(1))?;
                         prefix.push(Write::SetId {
                             at: engine_path.clone(),
                             id: st.id,
@@ -6640,7 +6559,7 @@ impl Bindings<'_> {
                             matches!(w, Write::SetId { id, property, .. } if *id == track.target && *property == track.property)
                         });
                         if !overwritten {
-                            budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                            budget.spend_view(engine_path_cost.saturating_add(1))?;
                             sets.push(Write::SetId {
                                 at: engine_path.clone(),
                                 id: track.target,
@@ -6670,7 +6589,7 @@ impl Bindings<'_> {
                     let mut prefix: Vec<Write> = Vec::new();
                     for st in silenced {
                         if let Some(dest_key) = restored_transition_property_key(self.plan, out, owner, &placing_arms, st, budget)? {
-                            budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                            budget.spend_view(engine_path_cost.saturating_add(1))?;
                             prefix.push(Write::SetId {
                                 at: engine_path.clone(),
                                 id: st.id,
@@ -6689,14 +6608,14 @@ impl Bindings<'_> {
         {
             let (state, marks, (path, path_cost)) = match owner {
                 None => (
-                    out.root.as_mut().ok_or_else(Fault::mismatch)?,
-                    out.root_marks.as_ref().ok_or_else(Fault::mismatch)?,
+                    out.root.as_mut().ok_or_else(|| budget.fail_mismatch())?,
+                    out.root_marks.as_ref().ok_or_else(|| budget.fail_mismatch())?,
                     (&[] as &[Step], 0u32),
                 ),
                 Some(i) => {
                     let idx = i as usize;
-                    let state = out.nested.get_mut(idx).map(|node| &mut node.state).ok_or_else(Fault::mismatch)?;
-                    let marks = out.marks.get(idx).ok_or_else(Fault::mismatch)?;
+                    let state = out.nested.get_mut(idx).map(|node| &mut node.state).ok_or_else(|| budget.fail_mismatch())?;
+                    let marks = out.marks.get(idx).ok_or_else(|| budget.fail_mismatch())?;
                     let (path, path_cost) = out.paths.get(idx).map_or((&[] as &[Step], 0u32), |(p, c)| (p.as_slice(), *c));
                     (state, marks, (path, path_cost))
                 }
@@ -6704,12 +6623,12 @@ impl Bindings<'_> {
             let mut changed_motion_inputs: Vec<u32> = Vec::new();
             for (offset, input) in (0u32..).zip(inputs) {
                 let id = InputId(comp_row.inputs.start.saturating_add(offset));
-                let fail = |trip: Trip| Fault::check(Body::Input(id), trip);
+                let fail_body = Body::Input(id);
                 if hidden(&state.showing, self.plan.input_under(id)) {
-                    *state.inputs.get_mut(offset as usize).ok_or_else(Fault::mismatch)? = None;
+                    *state.inputs.get_mut(offset as usize).ok_or_else(|| budget.fail_mismatch())? = None;
                     continue;
                 }
-                let last = state.inputs.get(offset as usize).ok_or_else(Fault::mismatch)?;
+                let last = state.inputs.get(offset as usize).ok_or_else(|| budget.fail_mismatch())?;
                 let changed = everything || last.is_none() || marks.touched(self.plan.input_reads(id), budget, Body::Input(id))?;
                 if !changed {
                     continue;
@@ -6721,11 +6640,10 @@ impl Bindings<'_> {
                         environment: Some((&self.environment, &view.place)),
                         ..Reads::NOTHING
                     };
-                    evaluate(t, input.value, &reads, None, budget).map_err(fail)?
+                    evaluate_body_and_spend(t, input.value, &reads, fail_body, budget)?
                 };
-                budget.spend_value(out_value.measure, end_of(input.value.len)).map_err(fail)?;
                 if !t.fits(&out_value.value, input.ty) {
-                    return Err(fail(trip(end_of(input.value.len), TripKind::DoesNotFit)));
+                    return Err(budget.fail_body(fail_body, end_of(input.value.len), TripKind::DoesNotFit));
                 }
                 if let Some(last) = last {
                     compare_charged(last, &out_value.value, budget, Body::Input(id))?;
@@ -6733,11 +6651,11 @@ impl Bindings<'_> {
                         continue;
                     }
                 }
-                budget.spend_value(out_value.measure, end_of(input.value.len)).map_err(fail)?;
+                budget.spend_body_at(out_value.measure.size, end_of(input.value.len), fail_body)?;
                 if self.plan.motion_input(id).is_some() {
                     changed_motion_inputs.push(offset);
                 } else {
-                    budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                    budget.spend_view(path_cost.saturating_add(1))?;
                     sets.push(Write::Input {
                         at: path.to_vec(),
                         object: input.object,
@@ -6768,7 +6686,7 @@ impl Bindings<'_> {
                 let Some(resolved) = made::object_ref(self.plan, out, owner, *object, budget)? else {
                     continue;
                 };
-                budget.spend(engine_path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                budget.spend_view(engine_path_cost.saturating_add(1))?;
                 match resolved {
                     ObjectRef::File(resolved_object) => {
                         sets.push(Write::Fire {
@@ -6792,7 +6710,7 @@ impl Bindings<'_> {
         }
         out.writes.append(&mut sets);
         if out.writes.len() > MAX_SCENE_WRITES as usize {
-            return Err(view_fault(trip(0, TripKind::ViewLimit)));
+            return Err(budget.fail_view(TripKind::ViewLimit));
         }
         Ok(())
     }
@@ -6814,23 +6732,22 @@ impl Bindings<'_> {
         (path, path_cost): (&[Step], u32),
         exit_defs: &[(ExitAnimationId, u64)],
         budget: &mut Budget,
-    ) -> Result<Vec<Write>, Fault> {
+    ) -> RunResult<Vec<Write>> {
         let t = self.plan.tables();
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
         let mut writes = Vec::new();
         let mut stack: Vec<(u32, Vec<Step>, u32, bool, &[(ExitAnimationId, u64)])> = vec![(node, path.to_vec(), path_cost, drop_elements, exit_defs)];
         while let Some((i, mut at, mut cost, drops_own, mut defs)) = stack.pop() {
-            let one = view.nested.get(i as usize).ok_or_else(Fault::mismatch)?;
+            let one = view.nested.get(i as usize).ok_or_else(|| budget.fail_mismatch())?;
             if !outlives(t, &one.step) {
                 continue;
             }
-            let (component, filled, ..) = resolve_nested(t, self.plan.limits().max_view_depth, &view.nested, i).ok_or_else(Fault::mismatch)?;
+            let (component, filled, ..) = resolve_nested(t, self.plan.limits().max_view_depth, &view.nested, i).ok_or_else(|| budget.fail_mismatch())?;
             let is_placed_node = matches!(filled, Filled::Arm(arm_id) if made::placed(t, arm_id))
                 || matches!(filled, Filled::Slot { .. });
             if !is_placed_node {
                 let step_cost = key_size(&one.step.key).saturating_add(1);
                 cost = cost.saturating_add(step_cost);
-                budget.spend(step_cost, 0).map_err(view_fault)?;
+                budget.spend_view(step_cost)?;
                 at.push(one.step.clone());
                 defs = one.state.exit_defs.as_slice();
             }
@@ -6842,7 +6759,7 @@ impl Bindings<'_> {
                 .saturating_add(one.state.made.len())
                 .saturating_add(one.state.follow_motions.len())
                 .saturating_add(one.state.live_motions.len());
-            budget.spend(u32::try_from(walked).unwrap_or(u32::MAX), 0).map_err(view_fault)?;
+            budget.spend_view(u32::try_from(walked).unwrap_or(u32::MAX))?;
             let drops = if drops_own {
                 made::ended(self.plan, component, &one.state, &at, defs, budget)?
             } else {
@@ -6850,14 +6767,10 @@ impl Bindings<'_> {
                 ended.extend(made::end_motions(&one.state, &at));
                 ended
             };
-            budget
-                .spend(u32::try_from(drops.len()).unwrap_or(u32::MAX).saturating_mul(cost.saturating_add(1)), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(u32::try_from(drops.len()).unwrap_or(u32::MAX).saturating_mul(cost.saturating_add(1)))?;
             writes.extend(drops);
             let under = kids.get((i as usize).saturating_add(1)).map_or(&[] as &[u32], Vec::as_slice);
-            budget
-                .spend(u32::try_from(under.len()).unwrap_or(u32::MAX).saturating_mul(cost.saturating_add(1)), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(u32::try_from(under.len()).unwrap_or(u32::MAX).saturating_mul(cost.saturating_add(1)))?;
             for &child in under.iter().rev() {
                 let child_in_dropped = if let Some(child_node) = view.nested.get(child as usize)
                     && let Some(child_region) = t.regions.get(child_node.step.region.index())
@@ -6887,18 +6800,15 @@ impl Bindings<'_> {
         root_node: u32,
         batch_first_new_id: u64,
         budget: &mut Budget,
-    ) -> Result<Vec<u64>, Fault> {
+    ) -> RunResult<Vec<u64>> {
         let t = self.plan.tables();
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-        let owner_state = tree.state(Some(root_node)).ok_or_else(Fault::mismatch)?;
+        let owner_state = tree.state(Some(root_node)).ok_or_else(|| budget.fail_mismatch())?;
         let owner_len = owner_state
             .follow_motions
             .len()
             .saturating_add(owner_state.live_motions.len())
             .saturating_add(usize::from(owner_state.carry_easing.is_some()));
-        budget
-            .spend(u32::try_from(owner_len).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(owner_len).unwrap_or(u32::MAX).saturating_add(1))?;
         let mut motions: Vec<u64> = owner_state
             .follow_motions
             .iter()
@@ -6910,9 +6820,7 @@ impl Bindings<'_> {
             .collect();
         let mut stack: Vec<u32> = Vec::new();
         if let Some(children) = tree.kids.get((root_node as usize).saturating_add(1)) {
-            budget
-                .spend(u32::try_from(children.len()).unwrap_or(u32::MAX), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(u32::try_from(children.len()).unwrap_or(u32::MAX))?;
             stack.extend(children.iter().copied());
         }
         while let Some(i) = stack.pop() {
@@ -6928,9 +6836,7 @@ impl Bindings<'_> {
                 .len()
                 .saturating_add(node.state.live_motions.len())
                 .saturating_add(usize::from(node.state.carry_easing.is_some()));
-            budget
-                .spend(u32::try_from(len).unwrap_or(u32::MAX).saturating_add(1), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(u32::try_from(len).unwrap_or(u32::MAX).saturating_add(1))?;
             for (id, _) in node.state.follow_motions.iter().flatten() {
                 if *id < batch_first_new_id {
                     motions.push(*id);
@@ -6948,9 +6854,7 @@ impl Bindings<'_> {
                 motions.push(ce.motion);
             }
             if let Some(children) = tree.kids.get((i as usize).saturating_add(1)) {
-                budget
-                    .spend(u32::try_from(children.len()).unwrap_or(u32::MAX), 0)
-                    .map_err(view_fault)?;
+                budget.spend_view(u32::try_from(children.len()).unwrap_or(u32::MAX))?;
                 stack.extend(children.iter().copied());
             }
         }
@@ -6972,12 +6876,9 @@ impl Bindings<'_> {
         keep_root_elements: bool,
         (path, path_cost): (&[Step], u32),
         budget: &mut Budget,
-    ) -> Result<Vec<Write>, Fault> {
+    ) -> RunResult<Vec<Write>> {
         let t = self.plan.tables();
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-        budget
-            .spend(u32::try_from(nested.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(nested.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         let mut kids: Vec<Vec<u32>> = vec![Vec::new(); nested.len().saturating_add(1)];
         for (i, node) in nested.iter().enumerate() {
             let slot = node.parent.map_or(0, |p| (p as usize).saturating_add(1));
@@ -6993,7 +6894,7 @@ impl Bindings<'_> {
                 None => root_state,
                 Some(i) => match nested.get(i as usize) {
                     Some(detached) => &detached.state,
-                    None => return Err(Fault::mismatch()),
+                    None => return Err(budget.fail_mismatch()),
                 },
             };
             let keep_this_root = node.is_none() && keep_root_elements;
@@ -7002,9 +6903,9 @@ impl Bindings<'_> {
                 .saturating_add(state.made.len())
                 .saturating_add(state.follow_motions.len())
                 .saturating_add(state.live_motions.len());
-            budget.spend(u32::try_from(walked).unwrap_or(u32::MAX).saturating_add(1), 0).map_err(view_fault)?;
+            budget.spend_view(u32::try_from(walked).unwrap_or(u32::MAX).saturating_add(1))?;
             let drops = match (drop_elements, component) {
-                (true, Some(comp)) if keep_this_root => made::ended_keeping_instance_roots(self.plan, comp, state, &at)?,
+                (true, Some(comp)) if keep_this_root => made::ended_keeping_instance_roots(self.plan, comp, state, &at, budget)?,
                 (true, Some(comp)) => made::ended(self.plan, comp, state, &at, &[], budget)?,
                 _ => {
                     let mut ended = made::end_follows(state, &at);
@@ -7012,20 +6913,13 @@ impl Bindings<'_> {
                     ended
                 }
             };
-            budget
-                .spend(
-                    u32::try_from(drops.len())
+            budget.spend_view(u32::try_from(drops.len())
                         .unwrap_or(u32::MAX)
-                        .saturating_mul(cost.saturating_add(1)),
-                    0,
-                )
-                .map_err(view_fault)?;
+                        .saturating_mul(cost.saturating_add(1)))?;
             writes.extend(drops);
             let slot = node.map_or(0, |i| (i as usize).saturating_add(1));
             let under = kids.get(slot).map_or(&[] as &[u32], Vec::as_slice);
-            budget
-                .spend(u32::try_from(under.len()).unwrap_or(u32::MAX).saturating_mul(cost.saturating_add(1)), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(u32::try_from(under.len()).unwrap_or(u32::MAX).saturating_mul(cost.saturating_add(1)))?;
             for &child in under.iter().rev() {
                 let Some(child_node) = nested.get(child as usize) else { continue };
                 let step = &child_node.step;
@@ -7059,7 +6953,7 @@ impl Bindings<'_> {
                 if !child_placed {
                     let step_cost = key_size(&step.key).saturating_add(1);
                     child_cost = child_cost.saturating_add(step_cost);
-                    budget.spend(step_cost, 0).map_err(view_fault)?;
+                    budget.spend_view(step_cost)?;
                     child_at.push(step.clone());
                 }
                 stack.push((Some(child), child_comp, drop_elements && !child_in_dropped, child_at, child_cost));
@@ -7075,47 +6969,44 @@ impl Bindings<'_> {
     /// new rows in order, each with its item, index, key and its old
     /// instance if it had one.
     #[allow(clippy::too_many_arguments)]
-    fn rows(
+    #[inline(never)]
+    fn for_keys_sorted(
         &self,
         region: &primer_plan::RegionRow,
         id: RegionId,
         mut list: Value,
-        (path, path_cost): (&[Step], u32),
-        view: &InstanceView,
-        old_children: &[u32],
-        structure: &mut Vec<Write>,
         budget: &mut Budget,
-    ) -> Result<Vec<(Value, u32, Value, Option<u32>)>, Fault> {
+    ) -> RunResult<(Vec<Value>, Vec<Value>, Vec<u32>, u32, u32)> {
         let t = self.plan.tables();
-        let subject = |trip: Trip| Fault::check(Body::Subject(id), trip);
-        let key_fail = |trip: Trip| Fault::check(Body::Key(id), trip);
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+        let subject_body = Body::Subject(id);
+        let key_body = Body::Key(id);
         let end = end_of(region.subject.map_or(0, |code| code.len));
         let Value::List(items) = &mut list else {
-            return Err(subject(trip(
+            return Err(budget.fail_body(
+                subject_body,
                 end,
                 TripKind::WrongKind {
                     expected: "list",
                     found: list.kind(),
                 },
-            )));
+            ));
         };
         if items.len() > MAX_ROWS as usize {
-            return Err(subject(trip(end, TripKind::ViewLimit)));
+            return Err(budget.fail_body(subject_body, end, TripKind::ViewLimit));
         }
         let items = core::mem::take(items);
-        let key_code = region.key.ok_or_else(Fault::mismatch)?;
-        let item_ty = region.item.ok_or_else(Fault::mismatch)?;
+        let key_code = region.key.ok_or_else(|| budget.fail_mismatch())?;
+        let item_ty = region.item.ok_or_else(|| budget.fail_mismatch())?;
         let key_end = end_of(key_code.len);
         let mut keys = Vec::with_capacity(items.len());
         for item in &items {
-            let measure = item.measure().ok_or_else(|| subject(trip(end, TripKind::ValueLimit)))?;
+            let measure = item.measure().ok_or_else(|| budget.fail_body(subject_body, end, TripKind::ValueLimit))?;
             // Type checking it walks it.
-            budget.spend_value(measure, end).map_err(subject)?;
+            budget.spend_body_at(measure.size, end, subject_body)?;
             if !t.fits(item, item_ty) {
-                return Err(subject(trip(end, TripKind::DoesNotFit)));
+                return Err(budget.fail_body(subject_body, end, TripKind::DoesNotFit));
             }
-            budget.spend(1, 0).map_err(key_fail)?;
+            budget.spend_body(1, key_body)?;
             let params = core::slice::from_ref(item);
             let measures = [measure];
             let reads = Reads {
@@ -7123,21 +7014,16 @@ impl Bindings<'_> {
                 param_measures: &measures,
                 ..Reads::NOTHING
             };
-            let out = evaluate(t, key_code, &reads, None, budget).map_err(key_fail)?;
-            budget.spend_value(out.measure, key_end).map_err(key_fail)?;
+            let out = evaluate_body_and_spend(t, key_code, &reads, key_body, budget)?;
             if !exact(&out.value) {
-                return Err(key_fail(trip(key_end, TripKind::KeyNotExact)));
+                return Err(budget.fail_body(key_body, key_end, TripKind::KeyNotExact));
             }
             keys.push(out.value);
         }
-        // Sorted, to find two items with one key and each old row's new
-        // place.
         let count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
         let sizes: u32 = keys.iter().map(|key| key.size().unwrap_or(u32::MAX)).fold(0, u32::saturating_add);
         let log = u32::BITS.saturating_sub(count.leading_zeros()).saturating_add(1);
-        budget
-            .spend(count.saturating_mul(log).saturating_add(sizes.saturating_mul(log)), 0)
-            .map_err(key_fail)?;
+        budget.spend_body(count.saturating_mul(log).saturating_add(sizes.saturating_mul(log)), key_body)?;
         let mut sorted: Vec<u32> = (0..count).collect();
         primer_plan::compact_sort::sort_by(&mut sorted, |a, b| match (keys.get(*a as usize), keys.get(*b as usize)) {
             (Some(a), Some(b)) => key_order(a, b),
@@ -7146,14 +7032,29 @@ impl Bindings<'_> {
         // Two rows with one key end the Experience. Admission is the one
         // exception ([`Bindings::admitting`]): it lays the rows out anyway.
         for pair in sorted.windows(2) {
-            if let [a, b] = pair {
-                if let (Some(a), Some(b)) = (keys.get(*a as usize), keys.get(*b as usize)) {
-                    if key_order(a, b) == Ordering::Equal && !self.admitting {
-                        return Err(key_fail(trip(key_end, TripKind::DuplicateKey)));
-                    }
-                }
+            if let [a, b] = pair
+                && let (Some(a), Some(b)) = (keys.get(*a as usize), keys.get(*b as usize))
+                && key_order(a, b) == Ordering::Equal
+                && !self.admitting
+            {
+                return Err(budget.fail_body(key_body, key_end, TripKind::DuplicateKey));
             }
         }
+        Ok((items, keys, sorted, count, log))
+    }
+
+    fn rows(
+        &self,
+        region: &primer_plan::RegionRow,
+        id: RegionId,
+        list: Value,
+        (path, path_cost): (&[Step], u32),
+        view: &InstanceView,
+        old_children: &[u32],
+        structure: &mut Vec<Write>,
+        budget: &mut Budget,
+    ) -> RunResult<Vec<(Value, u32, Value, Option<u32>)>> {
+        let (items, keys, sorted, count, log) = self.for_keys_sorted(region, id, list, budget)?;
         // Each old row's new place, by binary search.
         let mut taken = vec![None; keys.len()];
         let mut staying: Vec<u32> = Vec::with_capacity(old_children.len());
@@ -7161,9 +7062,7 @@ impl Bindings<'_> {
             let Some(Key::Row(old_key)) = view.nested.get(i as usize).map(|node| &node.step.key) else {
                 continue;
             };
-            budget
-                .spend(log.saturating_mul(old_key.size().unwrap_or(u32::MAX).saturating_add(1)), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(log.saturating_mul(old_key.size().unwrap_or(u32::MAX).saturating_add(1)))?;
             let place = sorted
                 .binary_search_by(|probe| keys.get(*probe as usize).map_or(Ordering::Less, |key| key_order(key, old_key)))
                 .ok()
@@ -7177,7 +7076,7 @@ impl Bindings<'_> {
                 }
                 None => {
                     let cost = old_key.size().unwrap_or(u32::MAX).saturating_add(path_cost);
-                    budget.spend(cost, 0).map_err(view_fault)?;
+                    budget.spend_view(cost)?;
                     structure.push(Write::Remove {
                         at: path.to_vec(),
                         region: id,
@@ -7190,10 +7089,8 @@ impl Bindings<'_> {
         let mut current = staying;
         for (place, old) in (0u32..).zip(&taken) {
             if old.is_none() {
-                let key = keys.get(place as usize).ok_or_else(Fault::mismatch)?;
-                budget
-                    .spend(key.size().unwrap_or(u32::MAX).saturating_add(path_cost), 0)
-                    .map_err(view_fault)?;
+                let key = keys.get(place as usize).ok_or_else(|| budget.fail_mismatch())?;
+                budget.spend_view(key.size().unwrap_or(u32::MAX).saturating_add(path_cost))?;
                 let key = key.clone();
                 structure.push(Write::Mount {
                     at: path.to_vec(),
@@ -7208,25 +7105,23 @@ impl Bindings<'_> {
         // rows, the rest stand in their order before the step, so the row at
         // `place` is the first of them not yet placed: one pass over that
         // order, each row skipped once, finds every move.
-        budget.spend(count.saturating_mul(2), 0).map_err(view_fault)?;
+        budget.spend_view(count.saturating_mul(2))?;
         let mut placed = vec![false; current.len()];
         let mut head = 0usize;
         for place in 0..count {
             while current.get(head).is_some_and(|row| placed.get(*row as usize).copied().unwrap_or(true)) {
                 head = head.saturating_add(1);
             }
-            let here = current.get(head).copied().ok_or_else(Fault::mismatch)?;
+            let here = current.get(head).copied().ok_or_else(|| budget.fail_mismatch())?;
             let Some(mark) = placed.get_mut(place as usize) else {
-                return Err(Fault::mismatch());
+                return Err(budget.fail_mismatch());
             };
             *mark = true;
             if here == place {
                 continue;
             }
-            let key = keys.get(place as usize).ok_or_else(Fault::mismatch)?;
-            budget
-                .spend(key.size().unwrap_or(u32::MAX).saturating_add(path_cost), 0)
-                .map_err(view_fault)?;
+            let key = keys.get(place as usize).ok_or_else(|| budget.fail_mismatch())?;
+            budget.spend_view(key.size().unwrap_or(u32::MAX).saturating_add(path_cost))?;
             let key = key.clone();
             structure.push(Write::Move {
                 at: path.to_vec(),
@@ -7256,85 +7151,21 @@ impl Bindings<'_> {
         &self,
         region: &primer_plan::RegionRow,
         id: RegionId,
-        mut list: Value,
+        list: Value,
         view: &InstanceView,
         old_children: &[u32],
         away_in_dropped: bool,
         ended: &mut Vec<(u32, bool)>,
         budget: &mut Budget,
-    ) -> Result<(Vec<(Value, u32, Value, Option<u32>)>, Vec<bool>, bool), Fault> {
-        let t = self.plan.tables();
-        let subject = |trip: Trip| Fault::check(Body::Subject(id), trip);
-        let key_fail = |trip: Trip| Fault::check(Body::Key(id), trip);
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-        let end = end_of(region.subject.map_or(0, |code| code.len));
-        let Value::List(items) = &mut list else {
-            return Err(subject(trip(
-                end,
-                TripKind::WrongKind {
-                    expected: "list",
-                    found: list.kind(),
-                },
-            )));
-        };
-        if items.len() > MAX_ROWS as usize {
-            return Err(subject(trip(end, TripKind::ViewLimit)));
-        }
-        let items = core::mem::take(items);
-        let key_code = region.key.ok_or_else(Fault::mismatch)?;
-        let item_ty = region.item.ok_or_else(Fault::mismatch)?;
-        let key_end = end_of(key_code.len);
-        let mut keys = Vec::with_capacity(items.len());
-        for item in &items {
-            let measure = item.measure().ok_or_else(|| subject(trip(end, TripKind::ValueLimit)))?;
-            budget.spend_value(measure, end).map_err(subject)?;
-            if !t.fits(item, item_ty) {
-                return Err(subject(trip(end, TripKind::DoesNotFit)));
-            }
-            budget.spend(1, 0).map_err(key_fail)?;
-            let params = core::slice::from_ref(item);
-            let measures = [measure];
-            let reads = Reads {
-                params,
-                param_measures: &measures,
-                ..Reads::NOTHING
-            };
-            let out = evaluate(t, key_code, &reads, None, budget).map_err(key_fail)?;
-            budget.spend_value(out.measure, key_end).map_err(key_fail)?;
-            if !exact(&out.value) {
-                return Err(key_fail(trip(key_end, TripKind::KeyNotExact)));
-            }
-            keys.push(out.value);
-        }
-        let count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
-        let sizes: u32 = keys.iter().map(|key| key.size().unwrap_or(u32::MAX)).fold(0, u32::saturating_add);
-        let log = u32::BITS.saturating_sub(count.leading_zeros()).saturating_add(1);
-        budget
-            .spend(count.saturating_mul(log).saturating_add(sizes.saturating_mul(log)), 0)
-            .map_err(key_fail)?;
-        let mut sorted: Vec<u32> = (0..count).collect();
-        primer_plan::compact_sort::sort_by(&mut sorted, |a, b| match (keys.get(*a as usize), keys.get(*b as usize)) {
-            (Some(a), Some(b)) => key_order(a, b),
-            _ => Ordering::Equal,
-        });
-        for pair in sorted.windows(2) {
-            if let [a, b] = pair
-                && let (Some(a), Some(b)) = (keys.get(*a as usize), keys.get(*b as usize))
-                && key_order(a, b) == Ordering::Equal
-                && !self.admitting
-            {
-                return Err(key_fail(trip(key_end, TripKind::DuplicateKey)));
-            }
-        }
+    ) -> RunResult<(Vec<(Value, u32, Value, Option<u32>)>, Vec<bool>, bool)> {
+        let (items, keys, sorted, _count, log) = self.for_keys_sorted(region, id, list, budget)?;
         let mut taken = vec![None; keys.len()];
         let mut staying: Vec<usize> = Vec::with_capacity(old_children.len());
         for &i in old_children {
             let Some(Key::Row(old_key)) = view.nested.get(i as usize).map(|node| &node.step.key) else {
                 continue;
             };
-            budget
-                .spend(log.saturating_mul(old_key.size().unwrap_or(u32::MAX).saturating_add(1)), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(log.saturating_mul(old_key.size().unwrap_or(u32::MAX).saturating_add(1)))?;
             let place = sorted
                 .binary_search_by(|probe| keys.get(*probe as usize).map_or(Ordering::Less, |key| key_order(key, old_key)))
                 .ok()
@@ -7352,7 +7183,7 @@ impl Bindings<'_> {
                 }
             }
         }
-        let (stay, has_moves) = lis_stay(keys.len(), &staying, budget).map_err(view_fault)?;
+        let (stay, has_moves) = lis_stay(keys.len(), &staying, budget)?;
         let rows = items
             .into_iter()
             .zip(keys)
@@ -7368,10 +7199,10 @@ impl Bindings<'_> {
 /// in their old relative order). Returns `(stay, has_moves)` where `stay[p]` is
 /// true for surviving rows kept stationary and `has_moves` is true when at
 /// least one surviving row must move.
-fn lis_stay(new_len: usize, surviving: &[usize], budget: &mut Budget) -> Result<(Vec<bool>, bool), Trip> {
+fn lis_stay(new_len: usize, surviving: &[usize], budget: &mut Budget) -> RunResult<(Vec<bool>, bool)> {
     let n = u32::try_from(surviving.len()).unwrap_or(u32::MAX);
     let log = u32::BITS.saturating_sub(n.leading_zeros()).saturating_add(2);
-    budget.spend(n.saturating_mul(log).saturating_add(1), 0)?;
+    budget.spend_view(n.saturating_mul(log).saturating_add(1))?;
     let mut stay = vec![false; new_len];
     if surviving.is_empty() {
         return Ok((stay, false));
@@ -7512,21 +7343,20 @@ impl Tree {
         engine_path: (Vec<Step>, u32),
         marks: Option<Marks>,
         budget: &mut Budget,
-    ) -> Result<Option<u32>, Fault> {
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+    ) -> RunResult<Option<u32>> {
         // What is kept has been worked out, or is carried under a hidden
         // arm and worked out whole when it shows again.
         state.fresh = false;
-        budget.spend(1, 0).map_err(view_fault)?;
+        budget.spend_view(1)?;
         let Some(step) = step else {
             self.root = Some(state);
             self.root_marks = marks;
             return Ok(None);
         };
         if self.nested.len() >= self.max_instances as usize {
-            return Err(view_fault(trip(0, TripKind::ViewLimit)));
+            return Err(budget.fail_view(TripKind::ViewLimit));
         }
-        let index = u32::try_from(self.nested.len()).map_err(|_| view_fault(trip(0, TripKind::ViewLimit)))?;
+        let index = u32::try_from(self.nested.len()).map_err(|_| budget.fail_view(TripKind::ViewLimit))?;
         self.nested.push(Nested {
             parent: above,
             step,
@@ -7593,16 +7423,15 @@ impl Tree {
 
     /// All placed arms that enclose `node` directly or through a chain of
     /// single-use wrapper components, ordered innermost to outermost.
-    pub(crate) fn placed_arm_chain(&self, plan: &Plan, node: Option<u32>, budget: &mut Budget) -> Result<Vec<ArmId>, Fault> {
+    pub(crate) fn placed_arm_chain(&self, plan: &Plan, node: Option<u32>, budget: &mut Budget) -> RunResult<Vec<ArmId>> {
         let t = plan.tables();
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
         let Some(first_arm) = self.placed_arm(t, node) else {
             return Ok(Vec::new());
         };
         let mut arms = vec![first_arm];
         let mut cur = node;
         for _ in 0..(self.max_view_depth as usize) {
-            budget.spend(1, 0).map_err(view_fault)?;
+            budget.spend_view(1)?;
             let Some((Some(parent), _)) = self.parent_step(cur) else {
                 break;
             };
@@ -7625,10 +7454,9 @@ impl Tree {
     /// wrapped single-root leaf instance (or return `Some(node)` if `node` is
     /// not a single-use wrapper). Returns `None` if an intermediate wrapper's
     /// child instance is not yet present in `self`.
-    pub(crate) fn resolve_wrapped_child(&self, plan: &Plan, mut node: u32, budget: &mut Budget) -> Result<Option<u32>, Fault> {
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+    pub(crate) fn resolve_wrapped_child(&self, plan: &Plan, mut node: u32, budget: &mut Budget) -> RunResult<Option<u32>> {
         for _ in 0..=(self.max_view_depth as usize) {
-            budget.spend(1, 0).map_err(view_fault)?;
+            budget.spend_view(1)?;
             let Some(comp) = self.component(Some(node)) else {
                 return Ok(None);
             };
@@ -7645,13 +7473,12 @@ impl Tree {
 
     /// Whether `node` is `target` or sits inside a chain of single-use
     /// wrapper ancestors whose top (or intermediate) node is `target`.
-    fn in_wrapper_subtree(&self, plan: &Plan, node: Option<u32>, target: u32, budget: &mut Budget) -> Result<bool, Fault> {
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+    fn in_wrapper_subtree(&self, plan: &Plan, node: Option<u32>, target: u32, budget: &mut Budget) -> RunResult<bool> {
         let Some(mut cur) = node else {
             return Ok(false);
         };
         for _ in 0..=(self.max_view_depth as usize) {
-            budget.spend(1, 0).map_err(view_fault)?;
+            budget.spend_view(1)?;
             if cur == target {
                 return Ok(true);
             }
@@ -7671,10 +7498,9 @@ impl Tree {
 
     /// Whether following single-use wrappers downward from `node` visits
     /// `target`.
-    fn wrapper_chain_contains(&self, plan: &Plan, mut node: u32, target: u32, budget: &mut Budget) -> Result<bool, Fault> {
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+    fn wrapper_chain_contains(&self, plan: &Plan, mut node: u32, target: u32, budget: &mut Budget) -> RunResult<bool> {
         for _ in 0..=(self.max_view_depth as usize) {
-            budget.spend(1, 0).map_err(view_fault)?;
+            budget.spend_view(1)?;
             if node == target {
                 return Ok(true);
             }
@@ -7735,13 +7561,10 @@ impl Tree {
         }
     }
 
-    pub(crate) fn child_for(&self, parent: Option<u32>, region: RegionId, arm: u32, budget: &mut Budget) -> Result<Option<u32>, Fault> {
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+    pub(crate) fn child_for(&self, parent: Option<u32>, region: RegionId, arm: u32, budget: &mut Budget) -> RunResult<Option<u32>> {
         let slot = parent.map_or(0, |p| (p as usize).saturating_add(1));
         let list = self.kids.get(slot).map_or(&[] as &[u32], Vec::as_slice);
-        budget
-            .spend(u32::try_from(list.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(list.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         for &i in list {
             if let Some(node) = self.nested.get(i as usize)
                 && node.step.region == region
@@ -7753,13 +7576,10 @@ impl Tree {
         Ok(None)
     }
 
-    pub(crate) fn children_of_region(&self, parent: Option<u32>, region: RegionId, budget: &mut Budget) -> Result<Vec<u32>, Fault> {
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+    pub(crate) fn children_of_region(&self, parent: Option<u32>, region: RegionId, budget: &mut Budget) -> RunResult<Vec<u32>> {
         let slot = parent.map_or(0, |p| (p as usize).saturating_add(1));
         let list = self.kids.get(slot).map_or(&[] as &[u32], Vec::as_slice);
-        budget
-            .spend(u32::try_from(list.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(list.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         let mut out = Vec::new();
         for &i in list {
             if let Some(node) = self.nested.get(i as usize)
@@ -7777,13 +7597,10 @@ impl Tree {
         region: RegionId,
         stop_at: u32,
         budget: &mut Budget,
-    ) -> Result<Vec<u32>, Fault> {
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+    ) -> RunResult<Vec<u32>> {
         let slot = parent.map_or(0, |p| (p as usize).saturating_add(1));
         let list = self.kids.get(slot).map_or(&[] as &[u32], Vec::as_slice);
-        budget
-            .spend(u32::try_from(list.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(list.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         let mut out = Vec::new();
         for &i in list {
             if i == stop_at {
@@ -7812,14 +7629,11 @@ impl Tree {
         parent: Option<u32>,
         region: RegionId,
         budget: &mut Budget,
-    ) -> Result<Option<Option<ObjectRef>>, Fault> {
-        let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+    ) -> RunResult<Option<Option<ObjectRef>>> {
         if self.reordered_for_anchors.is_empty() {
             return Ok(None);
         }
-        budget
-            .spend(u32::try_from(self.reordered_for_anchors.len()).unwrap_or(u32::MAX), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(self.reordered_for_anchors.len()).unwrap_or(u32::MAX))?;
         Ok(self
             .reordered_for_anchors
             .iter()
@@ -7916,14 +7730,13 @@ pub(crate) struct RelocatingCarried {
 
 /// Measure worked-out trees as a view, charged: past `MAX_VIEW_SIZE` is a
 /// fault.
-fn measured<'a>(trees: impl IntoIterator<Item = (&'a ComponentView, &'a [Nested])>, budget: &mut Budget) -> Result<(), Fault> {
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+fn measured<'a>(trees: impl IntoIterator<Item = (&'a ComponentView, &'a [Nested])>, budget: &mut Budget) -> RunResult<()> {
     let mut size: u32 = 0;
-    let mut add = |measure: Measure, budget: &mut Budget| -> Result<(), Fault> {
+    let mut add = |measure: Measure, budget: &mut Budget| -> RunResult<()> {
         size = size.saturating_add(measure.size);
-        budget.spend_value(measure, 0).map_err(view_fault)?;
+        budget.spend_view(measure.size)?;
         if size > MAX_VIEW_SIZE {
-            return Err(view_fault(trip(0, TripKind::StateLimit)));
+            return Err(budget.fail_view(TripKind::StateLimit));
         }
         Ok(())
     };
@@ -7996,15 +7809,13 @@ fn measured<'a>(trees: impl IntoIterator<Item = (&'a ComponentView, &'a [Nested]
 
 impl ComponentView {
     /// A copy, charged by the size of what it holds.
-    fn clone_charged(&self, budget: &mut Budget) -> Result<ComponentView, Fault> {
+    fn clone_charged(&self, budget: &mut Budget) -> RunResult<ComponentView> {
         // One unit for it and one per entry, written or not, as settling
         // charges it, then each value by its size.
         let entries = [self.slots.len(), self.props.len(), self.written.len(), self.inputs.len()]
             .into_iter()
             .fold(1usize, usize::saturating_add);
-        budget
-            .spend(u32::try_from(entries).unwrap_or(u32::MAX), 0)
-            .map_err(|trip| Fault::check(Body::View, trip))?;
+        budget.spend_view(u32::try_from(entries).unwrap_or(u32::MAX))?;
         let values = self
             .slots
             .iter()
@@ -8013,20 +7824,18 @@ impl ComponentView {
             .chain(self.inputs.iter().flatten());
         for value in values {
             let size = value.size().unwrap_or(u32::MAX);
-            budget.spend(size, 0).map_err(|trip| Fault::check(Body::View, trip))?;
+            budget.spend_view(size)?;
         }
         if let Some(row) = &self.item {
             let size = row.item.size().unwrap_or(u32::MAX).saturating_add(1);
-            budget.spend(size, 0).map_err(|trip| Fault::check(Body::View, trip))?;
+            budget.spend_view(size)?;
         }
         let live_motion_targets: usize = self
             .live_motions
             .iter()
             .flatten()
             .fold(0usize, |acc, lm| acc.saturating_add(lm.targets.len()));
-        budget
-            .spend(
-                u32::try_from(
+        budget.spend_view(u32::try_from(
                     self.showing
                         .len()
                         .saturating_add(self.exit_defs.len())
@@ -8039,10 +7848,7 @@ impl ComponentView {
                         .saturating_add(self.carry_easing.as_ref().map_or(0usize, |ce| ce.units() as usize))
                         .saturating_add(self.carry_defs.as_ref().map_or(0usize, |cd| cd.units() as usize)),
                 )
-                .unwrap_or(u32::MAX),
-                0,
-            )
-            .map_err(|trip| Fault::check(Body::View, trip))?;
+                .unwrap_or(u32::MAX))?;
         Ok(self.clone())
     }
 }
@@ -8070,13 +7876,10 @@ fn collect_carry_easing_sets(
     sets: &mut Vec<Write>,
     carry_tracks: &mut Vec<CarryTrack>,
     budget: &mut Budget,
-) -> Result<(), Fault> {
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+) -> RunResult<()> {
     let old_len = u32::try_from(old_sets.len()).unwrap_or(u32::MAX);
     let new_len = u32::try_from(new_sets.len()).unwrap_or(u32::MAX);
-    budget
-        .spend(new_len.saturating_mul(old_len.saturating_add(1)).saturating_add(1), 0)
-        .map_err(view_fault)?;
+    budget.spend_view(new_len.saturating_mul(old_len.saturating_add(1)).saturating_add(1))?;
     let prev_active = prev_easing.filter(|prev| {
         let elapsed = prev.effective_elapsed_ms(now);
         elapsed < i64::from(prev.timing.duration_ms)
@@ -8184,14 +7987,11 @@ fn collect_silenced_transitions_for_element(
     out_silenced: &mut Vec<SilencedTransition>,
     needs_cancel: &mut bool,
     budget: &mut Budget,
-) -> Result<(), Fault> {
+) -> RunResult<()> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-    let row = t.elements.get(element.index()).ok_or_else(Fault::mismatch)?;
-    let objs = t.element_objects_of(element).ok_or_else(Fault::mismatch)?;
-    budget
-        .spend(u32::try_from(objs.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-        .map_err(view_fault)?;
+    let row = t.elements.get(element.index()).ok_or_else(|| budget.fail_mismatch())?;
+    let objs = t.element_objects_of(element).ok_or_else(|| budget.fail_mismatch())?;
+    budget.spend_view(u32::try_from(objs.len()).unwrap_or(u32::MAX).saturating_add(1))?;
     let root_idx = plan.instance_root_index(element);
     let prop_u32 = u32::from(property);
     for (pos, obj) in (0u32..).zip(objs) {
@@ -8199,10 +7999,8 @@ fn collect_silenced_transitions_for_element(
             continue;
         }
         let row_number = row.objects.start.saturating_add(pos);
-        let constants = t.constants_of(row_number).ok_or_else(Fault::mismatch)?;
-        budget
-            .spend(u32::try_from(constants.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        let constants = t.constants_of(row_number).ok_or_else(|| budget.fail_mismatch())?;
+        budget.spend_view(u32::try_from(constants.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         let base_key = constants
             .iter()
             .find_map(|c| match (c.property, &c.value) {
@@ -8210,13 +8008,11 @@ fn collect_silenced_transitions_for_element(
                 _ => None,
             })
             .unwrap_or(0);
-        let site_key_for = |arms: &[ArmId], budget: &mut Budget| -> Result<Option<u32>, Fault> {
+        let site_key_for = |arms: &[ArmId], budget: &mut Budget| -> RunResult<Option<u32>> {
             let Some(r) = root_idx else { return Ok(None) };
             for &arm in arms.iter().rev() {
-                let site = t.site_constants_of(arm).ok_or_else(Fault::mismatch)?;
-                budget
-                    .spend(u32::try_from(site.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-                    .map_err(view_fault)?;
+                let site = t.site_constants_of(arm).ok_or_else(|| budget.fail_mismatch())?;
+                budget.spend_view(u32::try_from(site.len()).unwrap_or(u32::MAX).saturating_add(1))?;
                 for sc in site {
                     if sc.root == r && sc.position == pos && sc.property == made::PROPERTY_TRANSITION_PROPERTY_KEY
                         && let EngineValue::Unsigned(k) = sc.value
@@ -8233,10 +8029,8 @@ fn collect_silenced_transitions_for_element(
             None => base_key,
         };
         if dest_key == prop_u32 {
-            let pt_id = first_id.checked_add(u64::from(pos)).ok_or_else(Fault::mismatch)?;
-            budget
-                .spend(u32::try_from(out_silenced.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-                .map_err(view_fault)?;
+            let pt_id = first_id.checked_add(u64::from(pos)).ok_or_else(|| budget.fail_mismatch())?;
+            budget.spend_view(u32::try_from(out_silenced.len()).unwrap_or(u32::MAX).saturating_add(1))?;
             if !out_silenced.iter().any(|st| st.id == pt_id) {
                 out_silenced.push(SilencedTransition {
                     id: pt_id,
@@ -8279,15 +8073,12 @@ fn collect_silenced_transitions_for_made(
     out_silenced: &mut Vec<SilencedTransition>,
     cancel_targets: &mut Vec<(u64, u16, CarryValue)>,
     budget: &mut Budget,
-) -> Result<(), Fault> {
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+) -> RunResult<()> {
     for track in carry_tracks {
         if track.binding != binding_offset || track.target >= initial_next_id {
             continue;
         }
-        budget
-            .spend(u32::try_from(targets.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(targets.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         let mut needs_cancel = false;
         for target in targets {
             if target.property != track.property {
@@ -8335,27 +8126,24 @@ fn collect_silenced_transitions_for_site(
     out_silenced: &mut Vec<SilencedTransition>,
     cancel_targets: &mut Vec<(u64, u16, CarryValue)>,
     budget: &mut Budget,
-) -> Result<(), Fault> {
+) -> RunResult<()> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     for track in carry_tracks {
         if track.binding != binding_offset || track.target >= initial_next_id {
             continue;
         }
-        budget
-            .spend(u32::try_from(site_targets.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(site_targets.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         let mut needs_cancel = false;
         for target in site_targets {
             if target.property != track.property {
                 continue;
             }
-            let arm_row = t.arms.get(target.arm.index()).ok_or_else(Fault::mismatch)?;
-            let region_row = t.regions.get(arm_row.region.index()).ok_or_else(Fault::mismatch)?;
+            let arm_row = t.arms.get(target.arm.index()).ok_or_else(|| budget.fail_mismatch())?;
+            let region_row = t.regions.get(arm_row.region.index()).ok_or_else(|| budget.fail_mismatch())?;
             let children: Vec<u32> = if region_row.kind == RegionKind::For {
                 tree.children_of_region(owner, arm_row.region, budget)?
             } else {
-                let arm_pos = target.arm.0.checked_sub(region_row.arms.start).ok_or_else(Fault::mismatch)?;
+                let arm_pos = target.arm.0.checked_sub(region_row.arms.start).ok_or_else(|| budget.fail_mismatch())?;
                 tree.child_for(owner, arm_row.region, arm_pos, budget)?.into_iter().collect()
             };
             for child in children {
@@ -8412,12 +8200,11 @@ fn restored_transition_property_key(
     placing_arms: &[ArmId],
     st: SilencedTransition,
     budget: &mut Budget,
-) -> Result<Option<u32>, Fault> {
+) -> RunResult<Option<u32>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let owned_child_arms: Vec<ArmId>;
     let dest_arms: &[ArmId] = if !st.on_child {
-        budget.spend(1, 0).map_err(view_fault)?;
+        budget.spend_view(1)?;
         let Some(state) = tree.state(owner) else {
             return Ok(None);
         };
@@ -8426,9 +8213,7 @@ fn restored_transition_property_key(
         }
         placing_arms
     } else {
-        budget
-            .spend(u32::try_from(tree.nested.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(tree.nested.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         let mut found_leaf: Option<u32> = None;
         for (idx, node) in tree.nested.iter().enumerate() {
             if node.parent != owner {
@@ -8452,12 +8237,10 @@ fn restored_transition_property_key(
         owned_child_arms = tree.placed_arm_chain(plan, Some(leaf), budget)?;
         &owned_child_arms
     };
-    let row = t.elements.get(st.element.index()).ok_or_else(Fault::mismatch)?;
+    let row = t.elements.get(st.element.index()).ok_or_else(|| budget.fail_mismatch())?;
     let row_number = row.objects.start.saturating_add(st.position);
-    let constants = t.constants_of(row_number).ok_or_else(Fault::mismatch)?;
-    budget
-        .spend(u32::try_from(constants.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-        .map_err(view_fault)?;
+    let constants = t.constants_of(row_number).ok_or_else(|| budget.fail_mismatch())?;
+    budget.spend_view(u32::try_from(constants.len()).unwrap_or(u32::MAX).saturating_add(1))?;
     let base_key = constants
         .iter()
         .find_map(|c| match (c.property, &c.value) {
@@ -8468,10 +8251,8 @@ fn restored_transition_property_key(
     let mut dest_key = base_key;
     if let Some(r) = plan.instance_root_index(st.element) {
         'arms: for &arm in dest_arms.iter().rev() {
-            let site = t.site_constants_of(arm).ok_or_else(Fault::mismatch)?;
-            budget
-                .spend(u32::try_from(site.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-                .map_err(view_fault)?;
+            let site = t.site_constants_of(arm).ok_or_else(|| budget.fail_mismatch())?;
+            budget.spend_view(u32::try_from(site.len()).unwrap_or(u32::MAX).saturating_add(1))?;
             for sc in site {
                 if sc.root == r
                     && sc.position == st.position
@@ -8488,9 +8269,9 @@ fn restored_transition_property_key(
 }
 
 /// Comparing two values walks both.
-fn compare_charged(a: &Value, b: &Value, budget: &mut Budget, body: Body) -> Result<(), Fault> {
+fn compare_charged(a: &Value, b: &Value, budget: &mut Budget, body: Body) -> RunResult<()> {
     let size = a.size().unwrap_or(u32::MAX).saturating_add(b.size().unwrap_or(u32::MAX));
-    budget.spend(size, 0).map_err(|trip| Fault::check(body, trip))
+    budget.spend_body(size, body)
 }
 
 /// Presenting one instance of `route` over `record` (a new one), as step 11
@@ -8502,6 +8283,10 @@ fn compare_charged(a: &Value, b: &Value, budget: &mut Budget, body: Body) -> Res
 /// `admitting` is true for admission, where a repeated key is not a
 /// refusal ([`Bindings::admitting`]); false presents it as a step would.
 pub(crate) fn presenting_work(plan: &Plan, record: &Record, shown: Shown, admitting: bool, budget: &mut Budget) -> Result<(), Fault> {
+    presenting_work_inner(plan, record, shown, admitting, budget).map_err(|Failed| budget.take_fault())
+}
+
+fn presenting_work_inner(plan: &Plan, record: &Record, shown: Shown, admitting: bool, budget: &mut Budget) -> RunResult<()> {
     let route = OnStack {
         shown,
         instance: Instance(0),
@@ -8569,7 +8354,7 @@ pub fn initial_view(
         asleep: false,
     };
     let mut budget = Budget::with(MAX_VIEW_STEPS);
-    let (state, nested, writes, _) = bindings.instance(&view, route, 1, false, None, None, &mut budget)?;
+    let (state, nested, writes, _) = bindings.instance(&view, route, 1, false, None, None, &mut budget).map_err(|Failed| budget.take_fault())?;
     Ok((state, nested, writes))
 }
 
@@ -8609,8 +8394,7 @@ fn record_empty_value_work(len: usize) {
 /// `MAX_VALUE_DEPTH`, `MAX_VALUE_SIZE`, and `budget`, charging each container's
 /// children before queuing one lazy cursor frame so the work list never grows
 /// past `MAX_VALUE_DEPTH`.
-fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> Result<Value, Fault> {
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> RunResult<Value> {
     let entry = t.entry_type();
     let location = t.location_type();
     enum Frame<'a> {
@@ -8631,12 +8415,12 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> Result<Value, Fau
         },
     }
     let mut size: u32 = 0;
-    let charge = |parts: u32, size: &mut u32, budget: &mut Budget| -> Result<(), Fault> {
+    let charge = |parts: u32, size: &mut u32, budget: &mut Budget| -> RunResult<()> {
         *size = size.saturating_add(parts);
         if *size > MAX_VALUE_SIZE {
-            return Err(view_fault(trip(0, TripKind::ValueLimit)));
+            return Err(budget.fail_view(TripKind::ValueLimit));
         }
-        budget.spend(parts, 0).map_err(view_fault)?;
+        budget.spend_view(parts)?;
         Ok(())
     };
     // Every `Build` frame has its own 1 unit charged before it is queued.
@@ -8656,7 +8440,7 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> Result<Value, Fau
                     work.push(Frame::Shape { fields, next, depth });
                     work.push(Frame::Build { ty: field.ty, depth });
                 } else {
-                    let start = values.len().checked_sub(fields.len()).ok_or_else(Fault::mismatch)?;
+                    let start = values.len().checked_sub(fields.len()).ok_or_else(|| budget.fail_mismatch())?;
                     let items = values.split_off(start);
                     values.push(Value::Record(items));
                 }
@@ -8667,16 +8451,16 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> Result<Value, Fau
                     work.push(Frame::Map { value, count, done, depth });
                     work.push(Frame::Build { ty: value, depth });
                 } else {
-                    let start = values.len().checked_sub(count).ok_or_else(Fault::mismatch)?;
+                    let start = values.len().checked_sub(count).ok_or_else(|| budget.fail_mismatch())?;
                     let items = values.split_off(start);
                     values.push(Value::Record(items));
                 }
             }
             Frame::Build { ty, depth } => {
                 if depth > MAX_VALUE_DEPTH {
-                    return Err(view_fault(trip(0, TripKind::ValueLimit)));
+                    return Err(budget.fail_view(TripKind::ValueLimit));
                 }
-                let kind = t.type_kind(ty).ok_or_else(Fault::mismatch)?;
+                let kind = t.type_kind(ty).ok_or_else(|| budget.fail_mismatch())?;
                 match kind {
                     TypeKind::Number => values.push(Value::Number(Number::ZERO)),
                     TypeKind::Boolean => values.push(Value::Bool(false)),
@@ -8691,7 +8475,7 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> Result<Value, Fau
                             .next()
                             .and_then(|id| t.enum_values.get(id.index()))
                             .and_then(|row| t.string(row.name))
-                            .ok_or_else(Fault::mismatch)?;
+                            .ok_or_else(|| budget.fail_mismatch())?;
                         let extra = u32::try_from(first.len()).unwrap_or(u32::MAX);
                         if extra > 0 {
                             charge(extra, &mut size, budget)?;
@@ -8699,11 +8483,11 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> Result<Value, Fau
                         values.push(Value::Text(first.to_owned()));
                     }
                     TypeKind::Shape { .. } if entry == Some(ty) => {
-                        let row = t.stack_routes.first().ok_or_else(Fault::mismatch)?;
-                        let params_len = usize::try_from(row.params.len).map_err(|_| Fault::mismatch())?;
+                        let row = t.stack_routes.first().ok_or_else(|| budget.fail_mismatch())?;
+                        let params_len = usize::try_from(row.params.len).map_err(|_| budget.fail_mismatch())?;
                         let needed_depth = if params_len > 0 { depth.saturating_add(2) } else { depth.saturating_add(1) };
                         if needed_depth > MAX_VALUE_DEPTH {
-                            return Err(view_fault(trip(0, TripKind::ValueLimit)));
+                            return Err(budget.fail_view(TripKind::ValueLimit));
                         }
                         let extra = 4u32.saturating_add(row.params.len);
                         charge(extra, &mut size, budget)?;
@@ -8715,11 +8499,11 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> Result<Value, Fau
                         ]));
                     }
                     TypeKind::Shape { .. } if location == Some(ty) => {
-                        let row = t.stack_routes.first().ok_or_else(Fault::mismatch)?;
-                        let params_len = usize::try_from(row.params.len).map_err(|_| Fault::mismatch())?;
+                        let row = t.stack_routes.first().ok_or_else(|| budget.fail_mismatch())?;
+                        let params_len = usize::try_from(row.params.len).map_err(|_| budget.fail_mismatch())?;
                         let needed_depth = if params_len > 0 { depth.saturating_add(2) } else { depth.saturating_add(1) };
                         if needed_depth > MAX_VALUE_DEPTH {
-                            return Err(view_fault(trip(0, TripKind::ValueLimit)));
+                            return Err(budget.fail_view(TripKind::ValueLimit));
                         }
                         let extra = 3u32.saturating_add(row.params.len);
                         charge(extra, &mut size, budget)?;
@@ -8730,13 +8514,13 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> Result<Value, Fau
                         ]));
                     }
                     TypeKind::Shape { .. } => {
-                        let fields = t.fields_of(ty).ok_or_else(Fault::mismatch)?;
+                        let fields = t.fields_of(ty).ok_or_else(|| budget.fail_mismatch())?;
                         if fields.is_empty() {
                             values.push(Value::Record(Vec::new()));
                         } else {
                             let next_depth = depth.saturating_add(1);
                             if next_depth > MAX_VALUE_DEPTH {
-                                return Err(view_fault(trip(0, TripKind::ValueLimit)));
+                                return Err(budget.fail_view(TripKind::ValueLimit));
                             }
                             let count = u32::try_from(fields.len()).unwrap_or(u32::MAX);
                             charge(count, &mut size, budget)?;
@@ -8749,15 +8533,15 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> Result<Value, Fau
                     }
                     TypeKind::Map { key, value } => {
                         let Some(TypeKind::Enum { values: keys }) = t.type_kind(*key) else {
-                            return Err(Fault::mismatch());
+                            return Err(budget.fail_mismatch());
                         };
-                        let count = usize::try_from(keys.len).map_err(|_| Fault::mismatch())?;
+                        let count = usize::try_from(keys.len).map_err(|_| budget.fail_mismatch())?;
                         if count == 0 {
                             values.push(Value::Record(Vec::new()));
                         } else {
                             let next_depth = depth.saturating_add(1);
                             if next_depth > MAX_VALUE_DEPTH {
-                                return Err(view_fault(trip(0, TripKind::ValueLimit)));
+                                return Err(budget.fail_view(TripKind::ValueLimit));
                             }
                             charge(keys.len, &mut size, budget)?;
                             work.push(Frame::Map {
@@ -8772,37 +8556,36 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> Result<Value, Fau
             }
         }
     }
-    let value = values.pop().ok_or_else(Fault::mismatch)?;
+    let value = values.pop().ok_or_else(|| budget.fail_mismatch())?;
     if !values.is_empty() {
-        return Err(Fault::mismatch());
+        return Err(budget.fail_mismatch());
     }
     Ok(value)
 }
 
 /// Validate caller-supplied prop values for [`component_view`] and fill any
 /// omitted prop with its empty or zero value (`none` for an action prop).
-fn resolve_given_props(t: &Tables, prop_rows: &[PropRow], props: &[(u32, Value)], budget: &mut Budget) -> Result<Vec<Value>, Fault> {
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+fn resolve_given_props(t: &Tables, prop_rows: &[PropRow], props: &[(u32, Value)], budget: &mut Budget) -> RunResult<Vec<Value>> {
     let count = u32::try_from(props.len().saturating_add(prop_rows.len()).saturating_add(1)).unwrap_or(u32::MAX);
-    budget.spend(count, 0).map_err(view_fault)?;
+    budget.spend_view(count)?;
     let mut slots: Vec<Option<Value>> = vec![None; prop_rows.len()];
     for (position, value) in props {
         let Some(index) = usize::try_from(*position).ok() else {
-            return Err(view_fault(trip(0, TripKind::BadIndex { table: "props" })));
+            return Err(budget.fail_view(TripKind::BadIndex { table: "props" }));
         };
         let Some(prop_row) = prop_rows.get(index) else {
-            return Err(view_fault(trip(0, TripKind::BadIndex { table: "props" })));
+            return Err(budget.fail_view(TripKind::BadIndex { table: "props" }));
         };
-        let measure = value.measure().ok_or_else(|| view_fault(trip(0, TripKind::ValueLimit)))?;
-        budget.spend_value(measure, 0).map_err(view_fault)?;
+        let measure = value.measure().ok_or_else(|| budget.fail_view(TripKind::ValueLimit))?;
+        budget.spend_view(measure.size)?;
         let fits = match prop_row.ty {
             PropType::Value(ty) => t.fits(value, ty),
             PropType::Action(_) => *value == Value::None,
         };
         if !fits {
-            return Err(view_fault(trip(0, TripKind::DoesNotFit)));
+            return Err(budget.fail_view(TripKind::DoesNotFit));
         }
-        let slot = slots.get_mut(index).ok_or_else(Fault::mismatch)?;
+        let slot = slots.get_mut(index).ok_or_else(|| budget.fail_mismatch())?;
         *slot = Some(value.clone());
     }
     let mut resolved = Vec::with_capacity(prop_rows.len());
@@ -8813,7 +8596,7 @@ fn resolve_given_props(t: &Tables, prop_rows: &[PropRow], props: &[(u32, Value)]
                 PropType::Value(ty) => {
                     let value = empty_value(t, ty, budget)?;
                     if !t.fits(&value, ty) {
-                        return Err(view_fault(trip(0, TripKind::DoesNotFit)));
+                        return Err(budget.fail_view(TripKind::DoesNotFit));
                     }
                     value
                 }
@@ -8833,24 +8616,23 @@ fn resolve_given_own(
     slot_rows: &[OwnSlotRow],
     own: &[(u32, Value)],
     budget: &mut Budget,
-) -> Result<Vec<Option<Value>>, Fault> {
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+) -> RunResult<Vec<Option<Value>>> {
     let count = u32::try_from(own.len().saturating_add(slot_rows.len()).saturating_add(1)).unwrap_or(u32::MAX);
-    budget.spend(count, 0).map_err(view_fault)?;
+    budget.spend_view(count)?;
     let mut slots: Vec<Option<Value>> = vec![None; slot_rows.len()];
     for (position, value) in own {
         let Some(index) = usize::try_from(*position).ok() else {
-            return Err(view_fault(trip(0, TripKind::BadIndex { table: "component_slots" })));
+            return Err(budget.fail_view(TripKind::BadIndex { table: "component_slots" }));
         };
         let Some(slot_row) = slot_rows.get(index) else {
-            return Err(view_fault(trip(0, TripKind::BadIndex { table: "component_slots" })));
+            return Err(budget.fail_view(TripKind::BadIndex { table: "component_slots" }));
         };
-        let measure = value.measure().ok_or_else(|| view_fault(trip(0, TripKind::ValueLimit)))?;
-        budget.spend_value(measure, 0).map_err(view_fault)?;
+        let measure = value.measure().ok_or_else(|| budget.fail_view(TripKind::ValueLimit))?;
+        budget.spend_view(measure.size)?;
         if !t.fits(value, slot_row.ty) {
-            return Err(view_fault(trip(0, TripKind::DoesNotFit)));
+            return Err(budget.fail_view(TripKind::DoesNotFit));
         }
-        let slot = slots.get_mut(index).ok_or_else(Fault::mismatch)?;
+        let slot = slots.get_mut(index).ok_or_else(|| budget.fail_mismatch())?;
         *slot = Some(value.clone());
     }
     Ok(slots)
@@ -8879,8 +8661,8 @@ pub fn component_view(
     let prop_rows = t.props_of(component).ok_or_else(Fault::mismatch)?;
     let slot_rows = t.component_slots_of(component).ok_or_else(Fault::mismatch)?;
     let mut budget = Budget::with(MAX_VIEW_STEPS);
-    let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget)?;
-    let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget)?;
+    let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget).map_err(|Failed| budget.take_fault())?;
+    let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget).map_err(|Failed| budget.take_fault())?;
     let record = Record::new(plan, RecordId(0))?;
     let bindings = Bindings {
         plan,
@@ -8907,8 +8689,8 @@ pub fn component_view(
         props: &resolved_props,
         own: &resolved_own,
     };
-    let (state, nested, writes, _) = bindings.instance_filled(&view, component, Filled::Given, given, 1, false, None, None, &mut budget)?;
-    measured([(&state, nested.as_slice())], &mut budget)?;
+    let (state, nested, writes, _) = bindings.instance_filled(&view, component, Filled::Given, given, 1, false, None, None, &mut budget).map_err(|Failed| budget.take_fault())?;
+    measured([(&state, nested.as_slice())], &mut budget).map_err(|Failed| budget.take_fault())?;
     Ok((state, nested, writes))
 }
 
@@ -8930,9 +8712,9 @@ pub fn component_initial_slots_and_props(
     let prop_rows = t.props_of(component).ok_or_else(Fault::mismatch)?;
     let slot_rows = t.component_slots_of(component).ok_or_else(Fault::mismatch)?;
     let mut budget = Budget::with(MAX_VIEW_STEPS);
-    let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget)?;
-    let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget)?;
-    let cv = start_from(t, component, resolved_props, &resolved_own, Some((&environment, &place)), &mut budget)?;
+    let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget).map_err(|Failed| budget.take_fault())?;
+    let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget).map_err(|Failed| budget.take_fault())?;
+    let cv = start_from(t, component, resolved_props, &resolved_own, Some((&environment, &place)), &mut budget).map_err(|Failed| budget.take_fault())?;
     Ok((cv.slots, cv.props))
 }
 
@@ -9006,30 +8788,45 @@ fn nested_placement_props_with<'a>(
     environment: &Environment,
     place: Place,
 ) -> Result<Vec<(u32, Value)>, Fault> {
-    let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let mut budget = Budget::with(MAX_VIEW_STEPS);
+    nested_placement_props_inner(plan, root_component, root_state, nested, adopted_row, target, environment, place, &mut budget)
+        .map_err(|Failed| budget.take_fault())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nested_placement_props_inner<'a>(
+    plan: &Plan,
+    root_component: ComponentId,
+    root_state: &ComponentView,
+    nested: &[Nested],
+    adopted_row: &dyn Fn(u32) -> Option<&'a RowItem>,
+    target: u32,
+    environment: &Environment,
+    place: Place,
+    budget: &mut Budget,
+) -> RunResult<Vec<(u32, Value)>> {
+    let t = plan.tables();
     let (component, filled, _, above) =
-        resolve_nested(t, plan.limits().max_view_depth, nested, target).ok_or_else(Fault::mismatch)?;
-    let props = t.props_of(component).ok_or_else(Fault::mismatch)?;
-    let target_entry = nested.get(target as usize).ok_or_else(Fault::mismatch)?;
+        resolve_nested(t, plan.limits().max_view_depth, nested, target).ok_or_else(|| budget.fail_mismatch())?;
+    let props = t.props_of(component).ok_or_else(|| budget.fail_mismatch())?;
+    let target_entry = nested.get(target as usize).ok_or_else(|| budget.fail_mismatch())?;
     let above_node = match filled {
         Filled::Slot { caller, .. } => caller.to_opt(),
         _ => above,
     };
     let above_state = match above_node {
         None => root_state,
-        Some(i) => &nested.get(i as usize).ok_or_else(Fault::mismatch)?.state,
+        Some(i) => &nested.get(i as usize).ok_or_else(|| budget.fail_mismatch())?.state,
     };
     let params = match filled {
         Filled::Slot { row_holder, .. } => match row_holder.to_opt().and_then(|h| {
             adopted_row(h).or_else(|| nested.get(h as usize).and_then(|n| n.state.item.as_ref()))
         }) {
-            Some(row) => Some(row.params(&mut budget).map_err(view_fault)?),
+            Some(row) => Some(row.params(budget)?),
             None => None,
         },
         _ => match adopted_row(target).or(target_entry.state.item.as_ref()) {
-            Some(row) => Some(row.params(&mut budget).map_err(view_fault)?),
+            Some(row) => Some(row.params(budget)?),
             None => None,
         },
     };
@@ -9056,7 +8853,7 @@ fn nested_placement_props_with<'a>(
                 environment: Some((environment, &place)),
             },
         ),
-        Filled::Route(_) | Filled::Given => return Err(Fault::mismatch()),
+        Filled::Route(_) | Filled::Given => return Err(budget.fail_mismatch()),
     };
 
     // For `Children` slot fills, resolve any carrier-inherited props from the
@@ -9115,9 +8912,9 @@ fn nested_placement_props_with<'a>(
         }
         let val = match inherited {
             Some(v) => v,
-            None => from.value(t, position, &mut budget)?,
+            None => from.value(t, position, budget)?,
         };
-        let pos_u32 = u32::try_from(position).map_err(|_| Fault::mismatch())?;
+        let pos_u32 = u32::try_from(position).map_err(|_| budget.fail_mismatch())?;
         out.push((pos_u32, val));
     }
     Ok(out)
@@ -9277,8 +9074,8 @@ pub fn follow_component_view(
     let prop_rows = t.props_of(component).ok_or_else(Fault::mismatch)?;
     let slot_rows = t.component_slots_of(component).ok_or_else(Fault::mismatch)?;
     let mut budget = Budget::with(MAX_VIEW_STEPS);
-    let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget)?;
-    let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget)?;
+    let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget).map_err(|Failed| budget.take_fault())?;
+    let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget).map_err(|Failed| budget.take_fault())?;
     let next_id = next_id.max(1);
     let mut work = Work { done: 0 };
     let (_, settled_nested) = settle_tree(plan, component, &state, nested, None, MAX_VIEW_SIZE, next_id, &mut work)
@@ -9310,8 +9107,8 @@ pub fn follow_component_view(
         own: &resolved_own,
     };
     let (new_state, new_nested, writes, final_next_id) =
-        bindings.instance_filled(&view, component, Filled::Given, given, next_id, false, None, None, &mut budget)?;
-    measured([(&new_state, new_nested.as_slice())], &mut budget)?;
+        bindings.instance_filled(&view, component, Filled::Given, given, next_id, false, None, None, &mut budget).map_err(|Failed| budget.take_fault())?;
+    measured([(&new_state, new_nested.as_slice())], &mut budget).map_err(|Failed| budget.take_fault())?;
     Ok((new_state, new_nested, writes, final_next_id))
 }
 

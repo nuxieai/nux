@@ -48,7 +48,7 @@ use primer_plan::{
 
 use crate::effect::Id;
 use crate::effect::HapticPreset;
-use crate::eval::{Budget, Env, Held, HeldStores, Request, Room, Trip, TripKind, evaluate, trip};
+use crate::eval::{Budget, Env, Failed, Held, HeldStores, Request, Room, RunResult, Trip, TripKind, evaluate, trip};
 use crate::event::{Moment, Side};
 use crate::record::RecordId;
 use crate::fault::{Body, Fault};
@@ -269,11 +269,10 @@ pub(crate) fn admit_reply(t: &Tables, parts: &[Value], answer: TypeId, budget: &
 
 /// The action's arguments and their measures, checked against its
 /// parameters.
-fn arguments(t: &Tables, action: ActionId, args: Args, budget: &mut Budget) -> Result<(Vec<Value>, Vec<Measure>), Fault> {
-    let check = |trip: Trip| Fault::check(Body::Action(action), trip);
+fn arguments(t: &Tables, action: ActionId, args: Args, budget: &mut Budget) -> RunResult<(Vec<Value>, Vec<Measure>)> {
     let params = t.params(action).unwrap_or_default();
     let Args::Values(args) = args;
-    let measures = admit(t, &args, params, budget).map_err(check)?;
+    let measures = admit(t, &args, params, budget).map_err(|t| budget.fail_check(Body::Action(action), t))?;
     Ok((args, measures))
 }
 
@@ -287,31 +286,23 @@ pub(crate) fn exit_holds(
     entry: EntryId,
     env: Option<Env<'_>>,
     budget: &mut Budget,
-) -> Result<(bool, Option<Moment>), Fault> {
+) -> RunResult<(bool, Option<Moment>)> {
     let (Some(row), Some(exits)) = (t.entries.get(entry.index()), t.exits_of(entry)) else {
-        return Err(Fault::mismatch());
+        return Err(budget.fail_mismatch());
     };
     let reads = state.reads(env, &[], &[]);
     let reads = &reads;
     let mut horizon = None;
     for (offset, exit) in (0u32..).zip(exits) {
         let id = ExitId(row.exits.start.saturating_add(offset));
-        let fail = |trip: Trip| Fault::check(Body::Exit(id), trip);
-        budget.spend(1, 0).map_err(fail)?;
-        let out = evaluate(t, exit.condition, reads, None, budget).map_err(fail)?;
+        let body = Body::Exit(id);
+        budget.spend_body(1, body)?;
+        let out = crate::eval::evaluate_body(t, exit.condition, reads, body, budget)?;
         horizon = earliest(horizon, out.horizon);
         match out.value {
             Value::Bool(true) => return Ok((true, horizon)),
             Value::Bool(false) => {}
-            other => {
-                return Err(fail(trip(
-                    end_of(exit.condition.len),
-                    TripKind::WrongKind {
-                        expected: "boolean",
-                        found: other.kind(),
-                    },
-                )));
-            }
+            other => return Err(budget.fail_wrong(body, exit.condition, "boolean", &other)),
         }
     }
     Ok((false, horizon))
@@ -542,6 +533,16 @@ pub(crate) fn transact(
     transaction: Transaction,
     budget: &mut Budget,
 ) -> Result<Committed, Fault> {
+    transact_inner(t, name, state, transaction, budget).map_err(|Failed| budget.take_fault())
+}
+
+fn transact_inner(
+    t: &Tables,
+    name: PlanName,
+    state: &mut State,
+    transaction: Transaction,
+    budget: &mut Budget,
+) -> RunResult<Committed> {
     if state.plan != name
         || state.slots.len() != t.slots.len()
         || state.derives.len() != t.derives.len()
@@ -553,7 +554,7 @@ pub(crate) fn transact(
         || state.mutations.len() != t.mutations.len()
         || state.reads.len() != t.reads.len()
     {
-        return Err(Fault::mismatch());
+        return Err(budget.fail_mismatch());
     }
     let Transaction {
         action,
@@ -567,96 +568,60 @@ pub(crate) fn transact(
         saved: saved_in_step,
     } = transaction;
     let body = Body::Action(action);
-    let check = |trip: Trip| Fault::check(body, trip);
     let Some(row) = t.actions.get(action.index()) else {
-        return Err(check(trip(0, TripKind::BadIndex { table: "actions" })));
+        return Err(budget.fail_body(body, 0, TripKind::BadIndex { table: "actions" }));
     };
 
     let (args, param_measures) = arguments(t, action, args, budget)?;
-    // The door: in a plan with a router, every entry an argument brings in
-    // from outside the record (a value a client's view hands its action, a
-    // field a host gives) has an id the router has given out, below its
-    // next id. Each argument is walked once more, charged by its size.
     let router = t.router.and_then(|router| state.slots.get(router.slot.index()));
     let params = t.params(action).unwrap_or_default();
-    if !crate::router::given_out(t, router, &args, &param_measures, params, budget).map_err(check)? {
-        return Err(check(trip(0, TripKind::BadArguments)));
+    if !crate::router::given_out(t, router, &args, &param_measures, params, budget)
+        .map_err(|t| budget.fail_check(body, t))?
+    {
+        return Err(budget.fail_body(body, 0, TripKind::BadArguments));
     }
 
-    let mut held = HeldStores::new(t, action, depth, room, budget).map_err(check)?;
+    let mut held = HeldStores::new(t, action, depth, room, budget).map_err(|t| budget.fail_check(body, t))?;
     {
         let reads = state.reads(env, &args, &param_measures);
-        evaluate(t, row.body, &reads, Some(&mut held), budget).map_err(check)?;
+        evaluate(t, row.body, &reads, Some(&mut held), budget).map_err(|t| budget.fail_check(body, t))?;
     }
 
-    // The commit. Each store was checked as it was made: to a declared
-    // write, once. Here each value must fit its slot's type; only then does
-    // anything land. The work is charged: the type check and the copy for
-    // the outcome are each the size of the value.
     let mut writes = Vec::with_capacity(held.stores.len());
     for Held { at, slot, value, measure } in &mut held.stores {
         let at = *at as usize;
-        budget.spend_value(*measure, at).map_err(check)?;
+        budget.spend_body_at(measure.size, at, body)?;
         let fits = t.slots.get(slot.index()).is_some_and(|row| t.fits(value, row.ty));
         if !fits || slot.index() >= state.slots.len() {
-            return Err(check(trip(at, TripKind::DoesNotFit)));
+            return Err(budget.fail_body(body, at, TripKind::DoesNotFit));
         }
-        // On a client, step 13 compares each saved slot written in the step
-        // against the value it held before the first write (the old value is
-        // moved out of `previous` with no copy, and the new value's copy is
-        // already paid for by the store). Charge that one comparison here,
-        // at the slot's first committed write in the step, so `save` never
-        // fails, untouched saved slots cost nothing, and a slot written
-        // many times in a step pays for its old value once.
         let first = saved_in_step.is_none_or(|saved| !saved.contains_key(slot));
         if first && side == Side::Client && t.slots.get(slot.index()).is_some_and(|row| row.saved) {
             let old_size = state.slot_measures.get(slot.index()).map_or(0, |held| held.size);
-            budget.spend(old_size.saturating_add(1), at).map_err(check)?;
+            budget.spend_body_at(old_size.saturating_add(1), at, body)?;
         }
-        // The router's stack: settled against the stack the record holds,
-        // so an id is never used for a second visit (only numbers change,
-        // so its measure stays); then no deeper than a `go` may present;
-        // then a stack the record may hold, as the loader checks it (a
-        // value handed back from a client's view may hold an entry no step
-        // makes, which fits the router's shape); and on the server never
-        // with an entry it did not have, as a `go` trips there (`prepare`).
-        // `back` alone leaves it with none new.
         if t.router.is_some_and(|router| router.slot == *slot) {
             let Some(current) = state.slots.get(slot.index()) else {
-                return Err(check(trip(at, TripKind::DoesNotFit)));
+                return Err(budget.fail_body(body, at, TripKind::DoesNotFit));
             };
             let work = crate::router::count(current).saturating_add(crate::router::count(value));
-            budget.spend(u32::try_from(work).unwrap_or(u32::MAX), at).map_err(check)?;
-            *value = crate::router::settle(current, core::mem::replace(value, Value::None)).map_err(|kind| check(trip(at, kind)))?;
+            budget.spend_body_at(u32::try_from(work).unwrap_or(u32::MAX), at, body)?;
+            *value = crate::router::settle(current, core::mem::replace(value, Value::None))
+                .map_err(|kind| budget.fail_body(body, at, kind))?;
             if crate::router::count(value) > MAX_PRESENTED as usize {
-                return Err(check(trip(at, TripKind::PresentedLimit)));
+                return Err(budget.fail_body(body, at, TripKind::PresentedLimit));
             }
-            budget.spend(measure.size, at).map_err(check)?;
+            budget.spend_body_at(measure.size, at, body)?;
             if !crate::router::holds(value) {
-                return Err(check(trip(at, TripKind::DoesNotFit)));
+                return Err(budget.fail_body(body, at, TripKind::DoesNotFit));
             }
             let grew = state.slots.get(slot.index()).is_some_and(|before| crate::router::grew(before, value));
             if side == Side::Server && grew {
-                return Err(check(trip(at, TripKind::NeedsClient)));
+                return Err(budget.fail_body(body, at, TripKind::NeedsClient));
             }
         }
         writes.push((*slot, value.clone()));
     }
-    // The record as it will be is whole. Every router value a store keeps
-    // in a slot other than the router's is a stack. Every entry such a
-    // store keeps outside a router value has an id below the router's next
-    // id as this commit leaves it (the settled stack's, when the router is
-    // stored). One at or past it, an entry of a `push` no action stored,
-    // moves the router's next id past the largest such id, so no later
-    // entry on the stack takes it, and the router's slot is written with
-    // it though the action does not store it. Two such entries may hold
-    // the same id: an id is one entry's only on the stack. The machine may write the next id where the body may not
-    // store the router (on the server, or in an action the plan does not
-    // mark as needing a client): that rule is about showing a page, and the
-    // counter shows nothing. A slot not stored kept what an earlier commit
-    // checked, and the next id never goes down. Each such store is walked
-    // once more, charged by its size. Its ids fit the entries' type, below
-    // `MAX_ENTRY_ID`, so the next id never passes `MAX_ENTRY_ID`.
     if let Some(router) = t.router.map(|router| router.slot) {
         let stored = writes.iter().position(|(slot, _)| *slot == router);
         let next = stored
@@ -669,7 +634,7 @@ pub(crate) fn transact(
         for Held { at, slot, value, measure } in &held.stores {
             if kept.binary_search(slot).is_ok() {
                 let at = *at as usize;
-                budget.spend(measure.size, at).map_err(check)?;
+                budget.spend_body_at(measure.size, at, body)?;
                 let ty = t.slots.get(slot.index()).map(|row| row.ty);
                 match (ty.and_then(|ty| t.largest_kept(value, ty)), given) {
                     (Some(largest), Some(next)) => {
@@ -678,7 +643,7 @@ pub(crate) fn transact(
                             raised_at = at;
                         }
                     }
-                    _ => return Err(check(trip(at, TripKind::DoesNotFit))),
+                    _ => return Err(budget.fail_body(body, at, TripKind::DoesNotFit)),
                 }
             }
         }
@@ -697,11 +662,11 @@ pub(crate) fn transact(
                         let (Some(current), Some(measure)) =
                             (state.slots.get(router.index()), state.slot_measures.get(router.index()))
                         else {
-                            return Err(check(trip(raised_at, TripKind::DoesNotFit)));
+                            return Err(budget.fail_body(body, raised_at, TripKind::DoesNotFit));
                         };
                         let mut value = current.clone();
                         crate::router::move_next(&mut value, given);
-                        budget.spend(measure.size, raised_at).map_err(check)?;
+                        budget.spend_body_at(measure.size, raised_at, body)?;
                         writes.push((router, value.clone()));
                         held.stores.push(Held {
                             at: u32::try_from(raised_at).unwrap_or(u32::MAX),
@@ -714,23 +679,19 @@ pub(crate) fn transact(
             }
         }
     }
-    // Every request resolved, its application charged, and the record's
-    // limits checked, before anything lands.
     let end = end_of(row.body.len);
     let requests = core::mem::take(&mut held.requests);
     let haptics = core::mem::take(&mut held.haptics);
     let carried = core::mem::take(&mut held.carried);
     if side == Side::Server && !haptics.is_empty() {
-        return Err(check(trip(end, TripKind::NeedsClient)));
+        return Err(budget.fail_body(body, end, TripKind::NeedsClient));
     }
     let answer = entry
         .and_then(|entry| t.entries.get(entry.index()))
         .and_then(|row| row.answers)
         .and_then(|answers| answers.answer);
-    let ready = prepare(t, requests, &carried, depth, room, end, side, answer, budget).map_err(check)?;
-    // What the mutations hold once the requests apply, read by the derives
-    // and the exit check below and put back before this returns, on every
-    // path.
+    let ready = prepare(t, requests, &carried, depth, room, end, side, answer, budget)
+        .map_err(|t| budget.fail_check(body, t))?;
     let mut undo = Vec::new();
     let mut read_undo = Vec::new();
     if let Err(tripped) = what_if(
@@ -744,10 +705,8 @@ pub(crate) fn transact(
     ) {
         restore(&mut state.mutations, undo);
         restore_reads(&mut state.reads, read_undo);
-        return Err(check(tripped));
+        return Err(budget.fail_check(body, tripped));
     }
-    // Land in place, keeping each old value so a trip after this puts it
-    // back: nothing is copied but what changed.
     let mut previous: Vec<(usize, Value, Measure)> = Vec::with_capacity(held.stores.len());
     let mut slot_size = state.slot_size;
     for Held { slot, value, measure, .. } in held.stores {
@@ -760,14 +719,10 @@ pub(crate) fn transact(
         }
     }
     let result = if slot_size > MAX_STATE_SIZE {
-        Err(check(trip(end_of(row.body.len), TripKind::StateLimit)))
+        Err(budget.fail_body(body, end_of(row.body.len), TripKind::StateLimit))
     } else {
-        // Every recompute in a step stamps the derives marked as facts.
         recompute(t, state, Total(slot_size), env, env.is_some(), budget)
     };
-    // Step 6's exit check, decided here too, over the new values, so a
-    // condition that trips lands nothing. An action that asked for `exit`
-    // ends the record whatever its conditions say.
     let asked_exit = ready.iter().any(|request| matches!(request, Ready::Exit));
     let result = result.and_then(|derived| {
         let old = state.swap_derived(derived);
@@ -784,8 +739,6 @@ pub(crate) fn transact(
     restore_reads(&mut state.reads, read_undo);
     match result {
         Ok((holds, _)) => {
-            // The commit point. The stores have landed and the derives are
-            // fresh; every request is ready. Nothing after this can fail.
             state.slot_size = slot_size;
             let (saved_before, before_writes) = if side == Side::Client && t.has_web_surface() {
                 let mut saved_before = Vec::new();
@@ -821,7 +774,7 @@ pub(crate) fn transact(
                 exits: asked_exit || holds,
             })
         }
-        Err(fault) => {
+        Err(failed) => {
             for (index, old, old_measure) in previous.into_iter().rev() {
                 if let (Some(target), Some(target_measure)) =
                     (state.slots.get_mut(index), state.slot_measures.get_mut(index))
@@ -830,7 +783,7 @@ pub(crate) fn transact(
                     *target_measure = old_measure;
                 }
             }
-            Err(fault)
+            Err(failed)
         }
     }
 }

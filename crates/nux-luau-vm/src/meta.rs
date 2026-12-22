@@ -377,7 +377,9 @@ impl Core {
 
     // ---- comparison --------------------------------------------------
 
-    fn order_error(&mut self, a: Value, b: Value, op: &str) -> crate::error::Throw {
+    #[cold]
+    #[inline(never)]
+    fn order_error(&mut self, a: Value, b: Value, op: &str) -> crate::error::VmErr {
         let t1 = self.obj_type_name(a);
         let t2 = self.obj_type_name(b);
         self.runtime_error(format!("attempt to compare {t1} {op} {t2}"))

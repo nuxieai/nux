@@ -358,9 +358,7 @@ fn checked_string(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Optio
 }
 #[inline(never)]
 fn clear_context_last_error(context: &OreContextHandle) -> std::result::Result<(), HostError> {
-    crate::SafeRefCell::safe_borrow(&**context)
-        .map_err(Error::into_host)?
-        .clearLastError();
+    crate::SafeRefCell::safe_borrow_host(&**context)?.clearLastError();
     Ok(())
 }
 #[inline(never)]
@@ -368,11 +366,9 @@ fn check_context_last_error(
     context: &OreContextHandle,
     caller: &str,
 ) -> std::result::Result<(), HostError> {
-    let error = crate::SafeRefCell::safe_borrow(&**context)
-        .map_err(Error::into_host)?
-        .lastError();
+    let error = crate::SafeRefCell::safe_borrow_host(&**context)?.lastError();
     if !error.is_empty() {
-        return Err(Error::runtime(format!("{caller}: {error}")).into_host());
+        return Err(userdata_tags::runtime_host_err(&format!("{caller}: {error}")));
     }
     Ok(())
 }

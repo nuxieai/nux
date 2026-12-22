@@ -13,7 +13,7 @@ use crate::roots::Root;
 use crate::value::Value;
 
 /// An error a host function raises.
-pub struct HostError(pub(crate) HostErrorKind);
+pub struct HostError(pub(crate) Box<HostErrorKind>);
 
 pub(crate) enum HostErrorKind {
     /// Raised like `luaL_error`: prefixed with the calling Lua position.
@@ -36,37 +36,59 @@ pub(crate) enum HostErrorKind {
 }
 
 impl HostError {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn boxed(kind: HostErrorKind) -> HostError {
+        HostError(Box::new(kind))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_message_string(message: String) -> HostError {
+        HostError(Box::new(HostErrorKind::Message(message)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_raw_vec(message: Vec<u8>, kind: ErrorKind) -> HostError {
+        HostError(Box::new(HostErrorKind::Raw(message, kind)))
+    }
+
     /// An error prefixed with the calling script position (`luaL_error`).
+    #[inline]
     pub fn new(message: impl Into<String>) -> HostError {
-        HostError(HostErrorKind::Message(message.into()))
+        Self::from_message_string(message.into())
     }
 
     /// An error whose value is exactly `message`.
+    #[inline]
     pub fn raw(message: impl Into<String>) -> HostError {
-        HostError(HostErrorKind::Raw(
-            message.into().into_bytes(),
-            ErrorKind::Runtime,
-        ))
+        Self::from_raw_vec(message.into().into_bytes(), ErrorKind::Runtime)
     }
 
     /// An error whose value is exactly these bytes.
+    #[inline]
     pub fn raw_bytes(message: impl Into<Vec<u8>>) -> HostError {
-        HostError(HostErrorKind::Raw(message.into(), ErrorKind::Runtime))
+        Self::from_raw_vec(message.into(), ErrorKind::Runtime)
     }
 
     /// The out-of-memory error (`LUA_ERRMEM`, "not enough memory").
+    #[cold]
+    #[inline(never)]
     pub fn memory() -> HostError {
-        HostError(HostErrorKind::Raw(
+        HostError(Box::new(HostErrorKind::Raw(
             b"not enough memory".to_vec(),
             ErrorKind::Memory,
-        ))
+        )))
     }
 
     /// An error whose value is the one `root` keeps (any Lua value, as
     /// `error(v, 0)`). The root stays the host's: a host keeps an error
-    /// value rooted so raising it allocates nothing.
+    /// value rooted so raising it allocates nothing on the Lua heap.
+    #[cold]
+    #[inline(never)]
     pub fn from_root(root: Root) -> HostError {
-        HostError(HostErrorKind::Rooted { root, _guard: None })
+        HostError(Box::new(HostErrorKind::Rooted { root, _guard: None }))
     }
 }
 
@@ -75,20 +97,19 @@ impl HostError {
 /// unprefixed. `Error` carries only the rendered text, so a non-string
 /// error object arrives as its rendering.
 impl From<Error> for HostError {
+    #[cold]
+    #[inline(never)]
     fn from(error: Error) -> HostError {
         match error {
-            Error::Lua { kind, message } => HostError(HostErrorKind::Raw(message, kind)),
-            other => HostError(HostErrorKind::Raw(
-                other.message().into_bytes(),
-                ErrorKind::Runtime,
-            )),
+            Error::Lua { kind, message } => Self::from_raw_vec(message, kind),
+            other => Self::from_raw_vec(other.message().into_bytes(), ErrorKind::Runtime),
         }
     }
 }
 
 impl std::fmt::Debug for HostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.0 {
+        match &*self.0 {
             HostErrorKind::Message(m) => write!(f, "HostError({m:?})"),
             HostErrorKind::Raw(m, kind) => {
                 write!(
@@ -106,7 +127,7 @@ impl std::fmt::Debug for HostError {
 
 impl std::fmt::Display for HostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.0 {
+        match &*self.0 {
             HostErrorKind::Message(m) => f.write_str(m),
             HostErrorKind::Raw(m, _) => f.write_str(&String::from_utf8_lossy(m)),
             HostErrorKind::Throw(_) => f.write_str("<lua error>"),

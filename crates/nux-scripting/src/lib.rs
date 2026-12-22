@@ -60,27 +60,64 @@ pub use vm::{
 #[cfg(feature = "luau-host")]
 pub use crate::luau::{Lua, Value};
 
+#[cfg(feature = "luau-host")]
+#[cold]
+#[inline(never)]
+fn reentrant_borrow_err() -> crate::luau::Error {
+    crate::luau::Error::runtime("re-entrant borrow of host scripting state")
+}
+
+#[cfg(feature = "luau-host")]
+#[cold]
+#[inline(never)]
+fn reentrant_borrow_mut_err() -> crate::luau::Error {
+    crate::luau::Error::runtime("re-entrant mutable borrow of host scripting state")
+}
+
+#[cfg(feature = "luau-host")]
+#[cold]
+#[inline(never)]
+fn reentrant_borrow_host_err() -> crate::luau::vm::HostError {
+    crate::luau::vm::HostError::raw("runtime error: re-entrant borrow of host scripting state")
+}
+
+#[cfg(feature = "luau-host")]
+#[cold]
+#[inline(never)]
+fn reentrant_borrow_mut_host_err() -> crate::luau::vm::HostError {
+    crate::luau::vm::HostError::raw("runtime error: re-entrant mutable borrow of host scripting state")
+}
+
 /// Non-panicking `RefCell` borrow helpers for host bindings so re-entrant
 /// callbacks raise an ordinary Lua error instead of aborting.
 #[cfg(feature = "luau-host")]
 pub(crate) trait SafeRefCell<T: ?Sized> {
     fn safe_borrow(&self) -> crate::luau::Result<std::cell::Ref<'_, T>>;
     fn safe_borrow_mut(&self) -> crate::luau::Result<std::cell::RefMut<'_, T>>;
+    fn safe_borrow_host(&self) -> std::result::Result<std::cell::Ref<'_, T>, crate::luau::vm::HostError>;
+    fn safe_borrow_mut_host(&self) -> std::result::Result<std::cell::RefMut<'_, T>, crate::luau::vm::HostError>;
 }
 
 #[cfg(feature = "luau-host")]
 impl<T: ?Sized> SafeRefCell<T> for std::cell::RefCell<T> {
     #[inline]
     fn safe_borrow(&self) -> crate::luau::Result<std::cell::Ref<'_, T>> {
-        self.try_borrow()
-            .map_err(|_| crate::luau::Error::runtime("re-entrant borrow of host scripting state"))
+        self.try_borrow().map_err(|_| reentrant_borrow_err())
     }
 
     #[inline]
     fn safe_borrow_mut(&self) -> crate::luau::Result<std::cell::RefMut<'_, T>> {
-        self.try_borrow_mut().map_err(|_| {
-            crate::luau::Error::runtime("re-entrant mutable borrow of host scripting state")
-        })
+        self.try_borrow_mut().map_err(|_| reentrant_borrow_mut_err())
+    }
+
+    #[inline]
+    fn safe_borrow_host(&self) -> std::result::Result<std::cell::Ref<'_, T>, crate::luau::vm::HostError> {
+        self.try_borrow().map_err(|_| reentrant_borrow_host_err())
+    }
+
+    #[inline]
+    fn safe_borrow_mut_host(&self) -> std::result::Result<std::cell::RefMut<'_, T>, crate::luau::vm::HostError> {
+        self.try_borrow_mut().map_err(|_| reentrant_borrow_mut_host_err())
     }
 }
 
@@ -94,5 +131,15 @@ impl<T: ?Sized> SafeRefCell<T> for std::rc::Rc<std::cell::RefCell<T>> {
     #[inline]
     fn safe_borrow_mut(&self) -> crate::luau::Result<std::cell::RefMut<'_, T>> {
         (**self).safe_borrow_mut()
+    }
+
+    #[inline]
+    fn safe_borrow_host(&self) -> std::result::Result<std::cell::Ref<'_, T>, crate::luau::vm::HostError> {
+        (**self).safe_borrow_host()
+    }
+
+    #[inline]
+    fn safe_borrow_mut_host(&self) -> std::result::Result<std::cell::RefMut<'_, T>, crate::luau::vm::HostError> {
+        (**self).safe_borrow_mut_host()
     }
 }

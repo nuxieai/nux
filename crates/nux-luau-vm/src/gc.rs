@@ -271,6 +271,9 @@ impl Core {
         roots.push(Value::String(self.str_false));
         roots.extend(self.pinned.iter().copied());
         roots.extend(self.host_errors.iter().copied());
+        if let Some(thrown) = self.pending_throw {
+            roots.push(thrown.value);
+        }
         if let Some(name) = self.namecall {
             roots.push(Value::String(name));
         }
