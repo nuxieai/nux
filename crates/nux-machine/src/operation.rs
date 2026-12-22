@@ -689,30 +689,52 @@ impl<'p> OperationMachine<'p> {
                 let l = self.eval_expr(left, current_item, next_depth)?;
                 let r = self.eval_expr(right, current_item, next_depth)?;
                 match op {
-                    OperationBinOp::Eq => Ok(OpValue::Bool(op_values_equal(&l, &r))),
-                    OperationBinOp::Neq => Ok(OpValue::Bool(!op_values_equal(&l, &r))),
+                    OperationBinOp::Eq => {
+                        self.charge_allocation(5, 1)?;
+                        Ok(OpValue::Bool(op_values_equal(&l, &r)))
+                    }
+                    OperationBinOp::Neq => {
+                        self.charge_allocation(5, 1)?;
+                        Ok(OpValue::Bool(!op_values_equal(&l, &r)))
+                    }
                     OperationBinOp::Gt => {
-                        Ok(OpValue::Bool(l.as_finite_number("gt.left")? > r.as_finite_number("gt.right")?))
+                        let out = l.as_finite_number("gt.left")? > r.as_finite_number("gt.right")?;
+                        self.charge_allocation(5, 1)?;
+                        Ok(OpValue::Bool(out))
                     }
                     OperationBinOp::Gte => {
-                        Ok(OpValue::Bool(l.as_finite_number("gte.left")? >= r.as_finite_number("gte.right")?))
+                        let out =
+                            l.as_finite_number("gte.left")? >= r.as_finite_number("gte.right")?;
+                        self.charge_allocation(5, 1)?;
+                        Ok(OpValue::Bool(out))
                     }
                     OperationBinOp::Lt => {
-                        Ok(OpValue::Bool(l.as_finite_number("lt.left")? < r.as_finite_number("lt.right")?))
+                        let out = l.as_finite_number("lt.left")? < r.as_finite_number("lt.right")?;
+                        self.charge_allocation(5, 1)?;
+                        Ok(OpValue::Bool(out))
                     }
                     OperationBinOp::Lte => {
-                        Ok(OpValue::Bool(l.as_finite_number("lte.left")? <= r.as_finite_number("lte.right")?))
+                        let out =
+                            l.as_finite_number("lte.left")? <= r.as_finite_number("lte.right")?;
+                        self.charge_allocation(5, 1)?;
+                        Ok(OpValue::Bool(out))
                     }
                     OperationBinOp::Add => {
-                        let res = l.as_finite_number("add.left")? + r.as_finite_number("add.right")?;
+                        let res =
+                            l.as_finite_number("add.left")? + r.as_finite_number("add.right")?;
+                        self.charge_allocation(8, 1)?;
                         finite_result(res, "add")
                     }
                     OperationBinOp::Sub => {
-                        let res = l.as_finite_number("sub.left")? - r.as_finite_number("sub.right")?;
+                        let res =
+                            l.as_finite_number("sub.left")? - r.as_finite_number("sub.right")?;
+                        self.charge_allocation(8, 1)?;
                         finite_result(res, "sub")
                     }
                     OperationBinOp::Mul => {
-                        let res = l.as_finite_number("mul.left")? * r.as_finite_number("mul.right")?;
+                        let res =
+                            l.as_finite_number("mul.left")? * r.as_finite_number("mul.right")?;
+                        self.charge_allocation(8, 1)?;
                         finite_result(res, "mul")
                     }
                     OperationBinOp::Div => {
@@ -721,6 +743,7 @@ impl<'p> OperationMachine<'p> {
                         if rhs == 0.0 {
                             return Err(OperationFault::DivisionByZero);
                         }
+                        self.charge_allocation(8, 1)?;
                         finite_result(lhs / rhs, "div")
                     }
                 }
@@ -729,22 +752,27 @@ impl<'p> OperationMachine<'p> {
                 OperationLogicOp::And => {
                     for arg in args {
                         if !self.eval_expr(arg, current_item, next_depth)?.is_truthy() {
+                            self.charge_allocation(5, 1)?;
                             return Ok(OpValue::Bool(false));
                         }
                     }
+                    self.charge_allocation(5, 1)?;
                     Ok(OpValue::Bool(true))
                 }
                 OperationLogicOp::Or => {
                     for arg in args {
                         if self.eval_expr(arg, current_item, next_depth)?.is_truthy() {
+                            self.charge_allocation(5, 1)?;
                             return Ok(OpValue::Bool(true));
                         }
                     }
+                    self.charge_allocation(5, 1)?;
                     Ok(OpValue::Bool(false))
                 }
             },
             OperationExpr::Not(arg) => {
                 let v = self.eval_expr(arg, current_item, next_depth)?;
+                self.charge_allocation(5, 1)?;
                 Ok(OpValue::Bool(!v.is_truthy()))
             }
             OperationExpr::Round { arg, digits } => {
@@ -765,10 +793,12 @@ impl<'p> OperationMachine<'p> {
                 // Match JavaScript `Math.round` (round half toward +infinity).
                 let rounded = (scaled + 0.5).floor() / factor;
                 let normalized = if rounded == 0.0 { 0.0 } else { rounded };
+                self.charge_allocation(8, 1)?;
                 finite_result(normalized, "round")
             }
             OperationExpr::Len(arg) => {
                 let val = self.eval_expr(arg, current_item, next_depth)?;
+                self.charge_allocation(8, 1)?;
                 match val {
                     OpValue::Array(items) => Ok(OpValue::Number(items.len() as f64)),
                     OpValue::String(s) => Ok(OpValue::Number(s.chars().count() as f64)),
@@ -1375,6 +1405,37 @@ mod tests {
         assert!(matches!(
             OperationMachine::start(&empty_cw, obj(vec![]), BTreeMap::new(), OperationLimits::default()),
             OperationOutcome::Returned { value: OpValue::Number(n), .. } if n == 0.0
+        ));
+
+        // Computed scalar results (`add`) must be charged against value-node and byte budgets.
+        let add_prog = OperationProgram {
+            version: 1,
+            entrypoint: "ops/add".to_owned(),
+            steps: vec![
+                OperationStep::Let {
+                    bind: "result".to_owned(),
+                    value: OperationExpr::Binary {
+                        op: OperationBinOp::Add,
+                        left: Box::new(OperationExpr::Number(1.0)),
+                        right: Box::new(OperationExpr::Number(2.0)),
+                    },
+                },
+                OperationStep::Return {
+                    value: OperationExpr::Object(vec![]),
+                },
+            ],
+        };
+        let tight_nodes = OperationLimits {
+            max_value_nodes: 4,
+            max_allocated_bytes: 20,
+            ..OperationLimits::default()
+        };
+        assert!(matches!(
+            OperationMachine::start(&add_prog, obj(vec![]), BTreeMap::new(), tight_nodes),
+            OperationOutcome::Fault(
+                OperationFault::AllocationLimitExceeded { .. }
+                    | OperationFault::ValueNodeLimitExceeded { .. }
+            )
         ));
     }
 }

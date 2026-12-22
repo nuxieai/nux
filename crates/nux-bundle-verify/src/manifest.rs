@@ -1476,7 +1476,7 @@ fn validate_operation_program_value(
         &mut step_count,
         &mut host_calls,
         &mut expr_nodes,
-        0,
+        1,
     )
 }
 

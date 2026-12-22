@@ -81,13 +81,14 @@ pub use known::{FactCall, FactRef, FactRow, ResourceRow, Schedule, TaskRow};
 pub use limits::{AdmissionBudget, PlanLimits};
 pub use operations::{
     CompiledOperations, FORBIDDEN_OPERATION_KEYS, MAX_OPERATION_ALLOCATED_BYTES,
-    MAX_OPERATION_CAPABILITIES, MAX_OPERATION_COLLECTION_ITEMS, MAX_OPERATION_DEPTH,
-    MAX_OPERATION_DESCRIPTION_BYTES, MAX_OPERATION_HOST_CALLS, MAX_OPERATION_INSTRUCTIONS,
-    MAX_OPERATION_NAME_BYTES, MAX_OPERATION_OUTPUT_BYTES, MAX_OPERATION_SCHEMA_BYTES,
-    MAX_OPERATION_STEPS,
-    MAX_OPERATION_VALUE_NODES, MAX_OPERATIONS_PER_BUNDLE, OPERATIONS_FORMAT, OperationBinOp,
-    OperationCallKind, OperationDescriptor, OperationExpr, OperationLimits, OperationLogicOp,
-    OperationMode, OperationProgram, OperationSortDir, OperationStep, is_forbidden_operation_key,
+    MAX_OPERATION_ARRAY_LITERAL_ITEMS, MAX_OPERATION_CAPABILITIES, MAX_OPERATION_COLLECTION_ITEMS,
+    MAX_OPERATION_DEPTH, MAX_OPERATION_DESCRIPTION_BYTES, MAX_OPERATION_HOST_CALLS,
+    MAX_OPERATION_INSTRUCTIONS, MAX_OPERATION_IR_BYTES, MAX_OPERATION_NAME_BYTES,
+    MAX_OPERATION_OUTPUT_BYTES, MAX_OPERATION_SCHEMA_BYTES, MAX_OPERATION_SCHEMA_ENUM_VALUES,
+    MAX_OPERATION_SCHEMA_NODES, MAX_OPERATION_STEPS, MAX_OPERATION_VALUE_NODES,
+    MAX_OPERATIONS_PER_BUNDLE, OPERATIONS_FORMAT, OperationBinOp, OperationCallKind,
+    OperationDescriptor, OperationExpr, OperationLimits, OperationLogicOp, OperationMode,
+    OperationProgram, OperationSortDir, OperationStep, is_forbidden_operation_key,
     is_valid_operation_name, is_valid_operation_path,
 };
 pub use load::{LoadError, MACHINE_LEVEL, Malformed, Needs, Plan, Problem, Provides, Read, SlotCarrierKind, Table};

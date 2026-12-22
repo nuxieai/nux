@@ -27,6 +27,18 @@ pub const MAX_OPERATION_DESCRIPTION_BYTES: usize = 1024;
 /// Maximum serialized JSON byte size for a single operation input or output schema (`64 KiB`).
 pub const MAX_OPERATION_SCHEMA_BYTES: usize = 65_536;
 
+/// Maximum JSON Schema object nodes allowed in a single operation input or output schema.
+pub const MAX_OPERATION_SCHEMA_NODES: usize = 2_048;
+
+/// Maximum values allowed in a single JSON Schema `enum` array (including `null` for optionals).
+pub const MAX_OPERATION_SCHEMA_ENUM_VALUES: usize = 256;
+
+/// Maximum cumulative IR byte budget admitted for one compiled operation program (`256 KiB`).
+pub const MAX_OPERATION_IR_BYTES: usize = 262_144;
+
+/// Maximum number of items in an array literal expression (`{"op":"array","items":[...]}`).
+pub const MAX_OPERATION_ARRAY_LITERAL_ITEMS: usize = 128;
+
 /// Maximum number of distinct required capabilities on a single exported operation.
 pub const MAX_OPERATION_CAPABILITIES: usize = 64;
 
@@ -57,7 +69,18 @@ pub const MAX_OPERATION_COLLECTION_ITEMS: usize = 512;
 
 /// Forbidden JavaScript / JSON prototype-pollution keys rejected everywhere in
 /// operation paths, object keys, and schemas.
-pub const FORBIDDEN_OPERATION_KEYS: [&str; 3] = ["__proto__", "constructor", "prototype"];
+pub const FORBIDDEN_OPERATION_KEYS: [&str; 10] = [
+    "__proto__",
+    "prototype",
+    "constructor",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "toString",
+    "valueOf",
+    "hasOwnProperty",
+];
 
 /// Returns `true` if `key` is a forbidden prototype-pollution property name.
 pub fn is_forbidden_operation_key(key: &str) -> bool {
@@ -79,13 +102,35 @@ pub fn is_valid_operation_name(name: &str) -> bool {
 }
 
 /// Validates a dotted property path used in [`OperationExpr`] (`a.b.c`),
-/// rejecting empty segments and [`FORBIDDEN_OPERATION_KEYS`].
+/// rejecting empty segments, segments > 64 bytes, > 16 segments, and
+/// [`FORBIDDEN_OPERATION_KEYS`].
 pub fn is_valid_operation_path(path: &str) -> bool {
     if path.is_empty() || path.len() > 256 {
         return false;
     }
-    path.split('.')
-        .all(|seg| !seg.is_empty() && seg.len() <= 128 && !is_forbidden_operation_key(seg))
+    let mut segments = 0usize;
+    for seg in path.split('.') {
+        segments = segments.saturating_add(1);
+        if segments > 16
+            || seg.is_empty()
+            || seg.len() > MAX_OPERATION_NAME_BYTES
+            || is_forbidden_operation_key(seg)
+        {
+            return false;
+        }
+        let bytes = seg.as_bytes();
+        let all_digits = bytes.iter().all(u8::is_ascii_digit);
+        let valid_ident = bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if !all_digits && !valid_ident {
+            return false;
+        }
+    }
+    true
 }
 
 /// Deterministic execution bounds enforced by [`nux_machine::operation`].
