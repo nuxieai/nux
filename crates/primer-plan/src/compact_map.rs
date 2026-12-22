@@ -44,7 +44,8 @@ use crate::ids::{
 // KeyIndex: non-V-generic BTreeMap<K, u32> core
 // ============================================================================
 
-struct KeyIndex<K>(BTreeMap<K, u32>);
+#[doc(hidden)]
+pub struct KeyIndex<K>(BTreeMap<K, u32>);
 
 impl<K> KeyIndex<K> {
     #[inline]
@@ -1288,8 +1289,604 @@ impl<'a, K> IntoIterator for &'a CompactSet<K> {
 }
 
 // ============================================================================
-// EncodedKey / EncodedMap / EncodedSet: share u64 and (u64, u64) KeyIndex
+// EncodedKey / EncodedMap / EncodedSet: share ONE BTreeMap<u64, u32> index
+// (1-level for `u64`, 2-level for `(u64, u64)`)
 // ============================================================================
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u64 {}
+    impl Sealed for (u64, u64) {}
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum ReserveSlot {
+    Existing(u32),
+    Inserted(u32),
+    Full,
+}
+
+#[doc(hidden)]
+pub trait RawKeyIndex<R: Copy + Ord>: Sized + 'static {
+    type Iter<'a>: DoubleEndedIterator<Item = (R, u32)> + ExactSizeIterator + FusedIterator + 'a
+    where
+        Self: 'a;
+    type IntoIter: DoubleEndedIterator<Item = (R, u32)> + ExactSizeIterator + FusedIterator;
+
+    fn new_empty() -> Self;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool;
+    fn clear(&mut self);
+    fn get(&self, key: R) -> Option<u32>;
+    fn reserve_slot(&mut self, key: R, candidate_slot: u32) -> ReserveSlot;
+    fn remove_entry(&mut self, key: R) -> Option<(R, u32)>;
+    fn retain_dyn(&mut self, keep: &mut dyn FnMut(R, u32) -> bool);
+    fn first_key_value(&self) -> Option<(R, u32)>;
+    fn last_key_value(&self) -> Option<(R, u32)>;
+    fn pop_first(&mut self) -> Option<(R, u32)>;
+    fn pop_last(&mut self) -> Option<(R, u32)>;
+    fn iter(&self) -> Self::Iter<'_>;
+    fn into_iter_raw(self) -> Self::IntoIter;
+    fn clone_index(&self) -> Self;
+}
+
+#[doc(hidden)]
+pub struct U64RawIter<'a>(btree_map::Iter<'a, u64, u32>);
+
+impl Iterator for U64RawIter<'_> {
+    type Item = (u64, u32);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        next_index(&mut self.0).map(|(&k, slot)| (k, slot))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for U64RawIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        next_back_index(&mut self.0).map(|(&k, slot)| (k, slot))
+    }
+}
+
+impl ExactSizeIterator for U64RawIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl FusedIterator for U64RawIter<'_> {}
+
+#[doc(hidden)]
+pub struct U64RawIntoIter(btree_map::IntoIter<u64, u32>);
+
+impl Iterator for U64RawIntoIter {
+    type Item = (u64, u32);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        next_owned_index(&mut self.0)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for U64RawIntoIter {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        next_back_owned_index(&mut self.0)
+    }
+}
+
+impl ExactSizeIterator for U64RawIntoIter {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl FusedIterator for U64RawIntoIter {}
+
+impl RawKeyIndex<u64> for KeyIndex<u64> {
+    type Iter<'a> = U64RawIter<'a>;
+    type IntoIter = U64RawIntoIter;
+
+    #[inline]
+    fn new_empty() -> Self {
+        Self::new()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        KeyIndex::len(self)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        KeyIndex::is_empty(self)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        KeyIndex::clear(self);
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<u32> {
+        KeyIndex::get(self, &key)
+    }
+
+    #[inline]
+    fn reserve_slot(&mut self, key: u64, candidate_slot: u32) -> ReserveSlot {
+        match KeyIndex::reserve_slot(self, key, candidate_slot) {
+            Ok(existing) => ReserveSlot::Existing(existing),
+            Err(inserted) => ReserveSlot::Inserted(inserted),
+        }
+    }
+
+    #[inline]
+    fn remove_entry(&mut self, key: u64) -> Option<(u64, u32)> {
+        KeyIndex::remove_entry(self, &key)
+    }
+
+    #[inline]
+    fn retain_dyn(&mut self, keep: &mut dyn FnMut(u64, u32) -> bool) {
+        KeyIndex::retain_dyn(self, &mut |&k, slot| keep(k, slot));
+    }
+
+    #[inline]
+    fn first_key_value(&self) -> Option<(u64, u32)> {
+        KeyIndex::first_key_value(self).map(|(&k, slot)| (k, slot))
+    }
+
+    #[inline]
+    fn last_key_value(&self) -> Option<(u64, u32)> {
+        KeyIndex::last_key_value(self).map(|(&k, slot)| (k, slot))
+    }
+
+    #[inline]
+    fn pop_first(&mut self) -> Option<(u64, u32)> {
+        KeyIndex::pop_first(self)
+    }
+
+    #[inline]
+    fn pop_last(&mut self) -> Option<(u64, u32)> {
+        KeyIndex::pop_last(self)
+    }
+
+    #[inline]
+    fn iter(&self) -> Self::Iter<'_> {
+        U64RawIter(KeyIndex::iter(self))
+    }
+
+    #[inline]
+    fn into_iter_raw(self) -> Self::IntoIter {
+        U64RawIntoIter(KeyIndex::into_iter(self))
+    }
+
+    #[inline]
+    fn clone_index(&self) -> Self {
+        Clone::clone(self)
+    }
+}
+
+/// Two-level ordered `(u64, u64) -> u32` index backed solely by `KeyIndex<u64>`
+/// (`BTreeMap<u64, u32>`), eliminating the `BTreeMap<(u64, u64), u32>`
+/// monomorphization while preserving exact lexicographical `Ord` semantics and
+/// O(log N) operations.
+///
+/// Invariant: every bucket referenced by `outer` is `Some` and non-empty.
+#[doc(hidden)]
+pub struct PairU64KeyIndex {
+    outer: KeyIndex<u64>,
+    buckets: Vec<Option<KeyIndex<u64>>>,
+    free_buckets: Vec<u32>,
+    len: usize,
+}
+
+#[doc(hidden)]
+pub struct PairU64RawIter<'a> {
+    outer: btree_map::Iter<'a, u64, u32>,
+    buckets: &'a [Option<KeyIndex<u64>>],
+    front: Option<(u64, btree_map::Iter<'a, u64, u32>)>,
+    back: Option<(u64, btree_map::Iter<'a, u64, u32>)>,
+    remaining: usize,
+}
+
+impl Iterator for PairU64RawIter<'_> {
+    type Item = ((u64, u64), u32);
+
+    #[inline(never)]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((hi, iter)) = self.front.as_mut() {
+                if let Some((&lo, slot)) = next_index(iter) {
+                    self.remaining = self.remaining.saturating_sub(1);
+                    return Some(((*hi, lo), slot));
+                }
+                self.front = None;
+            }
+            if let Some((&hi, bi)) = next_index(&mut self.outer) {
+                if let Some(inner) = usize::try_from(bi)
+                    .ok()
+                    .and_then(|idx| self.buckets.get(idx))
+                    .and_then(Option::as_ref)
+                {
+                    self.front = Some((hi, inner.iter()));
+                }
+                continue;
+            }
+            if let Some((hi, iter)) = self.back.as_mut() {
+                if let Some((&lo, slot)) = next_index(iter) {
+                    self.remaining = self.remaining.saturating_sub(1);
+                    return Some(((*hi, lo), slot));
+                }
+                self.back = None;
+            }
+            return None;
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl DoubleEndedIterator for PairU64RawIter<'_> {
+    #[inline(never)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((hi, iter)) = self.back.as_mut() {
+                if let Some((&lo, slot)) = next_back_index(iter) {
+                    self.remaining = self.remaining.saturating_sub(1);
+                    return Some(((*hi, lo), slot));
+                }
+                self.back = None;
+            }
+            if let Some((&hi, bi)) = next_back_index(&mut self.outer) {
+                if let Some(inner) = usize::try_from(bi)
+                    .ok()
+                    .and_then(|idx| self.buckets.get(idx))
+                    .and_then(Option::as_ref)
+                {
+                    self.back = Some((hi, inner.iter()));
+                }
+                continue;
+            }
+            if let Some((hi, iter)) = self.front.as_mut() {
+                if let Some((&lo, slot)) = next_back_index(iter) {
+                    self.remaining = self.remaining.saturating_sub(1);
+                    return Some(((*hi, lo), slot));
+                }
+                self.front = None;
+            }
+            return None;
+        }
+    }
+}
+
+impl ExactSizeIterator for PairU64RawIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl FusedIterator for PairU64RawIter<'_> {}
+
+#[doc(hidden)]
+pub struct PairU64RawIntoIter {
+    outer: btree_map::IntoIter<u64, u32>,
+    buckets: Vec<Option<KeyIndex<u64>>>,
+    front: Option<(u64, btree_map::IntoIter<u64, u32>)>,
+    back: Option<(u64, btree_map::IntoIter<u64, u32>)>,
+    remaining: usize,
+}
+
+impl Iterator for PairU64RawIntoIter {
+    type Item = ((u64, u64), u32);
+
+    #[inline(never)]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((hi, iter)) = self.front.as_mut() {
+                if let Some((lo, slot)) = next_owned_index(iter) {
+                    self.remaining = self.remaining.saturating_sub(1);
+                    return Some(((*hi, lo), slot));
+                }
+                self.front = None;
+            }
+            if let Some((hi, bi)) = next_owned_index(&mut self.outer) {
+                if let Some(inner) = usize::try_from(bi)
+                    .ok()
+                    .and_then(|idx| self.buckets.get_mut(idx))
+                    .and_then(Option::take)
+                {
+                    self.front = Some((hi, inner.into_iter()));
+                }
+                continue;
+            }
+            if let Some((hi, iter)) = self.back.as_mut() {
+                if let Some((lo, slot)) = next_owned_index(iter) {
+                    self.remaining = self.remaining.saturating_sub(1);
+                    return Some(((*hi, lo), slot));
+                }
+                self.back = None;
+            }
+            return None;
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl DoubleEndedIterator for PairU64RawIntoIter {
+    #[inline(never)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((hi, iter)) = self.back.as_mut() {
+                if let Some((lo, slot)) = next_back_owned_index(iter) {
+                    self.remaining = self.remaining.saturating_sub(1);
+                    return Some(((*hi, lo), slot));
+                }
+                self.back = None;
+            }
+            if let Some((hi, bi)) = next_back_owned_index(&mut self.outer) {
+                if let Some(inner) = usize::try_from(bi)
+                    .ok()
+                    .and_then(|idx| self.buckets.get_mut(idx))
+                    .and_then(Option::take)
+                {
+                    self.back = Some((hi, inner.into_iter()));
+                }
+                continue;
+            }
+            if let Some((hi, iter)) = self.front.as_mut() {
+                if let Some((lo, slot)) = next_back_owned_index(iter) {
+                    self.remaining = self.remaining.saturating_sub(1);
+                    return Some(((*hi, lo), slot));
+                }
+                self.front = None;
+            }
+            return None;
+        }
+    }
+}
+
+impl ExactSizeIterator for PairU64RawIntoIter {
+    #[inline]
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl FusedIterator for PairU64RawIntoIter {}
+
+impl RawKeyIndex<(u64, u64)> for PairU64KeyIndex {
+    type Iter<'a> = PairU64RawIter<'a>;
+    type IntoIter = PairU64RawIntoIter;
+
+    #[inline]
+    fn new_empty() -> Self {
+        Self {
+            outer: KeyIndex::new(),
+            buckets: Vec::new(),
+            free_buckets: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(never)]
+    fn clear(&mut self) {
+        self.outer.clear();
+        self.buckets.clear();
+        self.free_buckets.clear();
+        self.len = 0;
+    }
+
+    #[inline(never)]
+    fn get(&self, key: (u64, u64)) -> Option<u32> {
+        let bi = self.outer.get(&key.0)?;
+        let idx = usize::try_from(bi).ok()?;
+        self.buckets.get(idx)?.as_ref()?.get(&key.1)
+    }
+
+    #[inline(never)]
+    fn reserve_slot(&mut self, key: (u64, u64), candidate_slot: u32) -> ReserveSlot {
+        if let Some(bi) = self.outer.get(&key.0) {
+            let Some(inner) = usize::try_from(bi)
+                .ok()
+                .and_then(|idx| self.buckets.get_mut(idx))
+                .and_then(Option::as_mut)
+            else {
+                return ReserveSlot::Full;
+            };
+            return match inner.reserve_slot(key.1, candidate_slot) {
+                Ok(existing) => ReserveSlot::Existing(existing),
+                Err(inserted) => {
+                    self.len = self.len.saturating_add(1);
+                    ReserveSlot::Inserted(inserted)
+                }
+            };
+        }
+        let Some(bi) = peek_next_slot_idx(&self.free_buckets, self.buckets.len()) else {
+            return ReserveSlot::Full;
+        };
+        let mut inner = KeyIndex::new();
+        let _ = inner.reserve_slot(key.1, candidate_slot);
+        let _ = self.outer.reserve_slot(key.0, bi);
+        let _ = commit_slot_parts(&mut self.buckets, &mut self.free_buckets, bi, inner);
+        self.len = self.len.saturating_add(1);
+        ReserveSlot::Inserted(candidate_slot)
+    }
+
+    #[inline(never)]
+    fn remove_entry(&mut self, key: (u64, u64)) -> Option<((u64, u64), u32)> {
+        let bi = self.outer.get(&key.0)?;
+        let idx = usize::try_from(bi).ok()?;
+        let inner = self.buckets.get_mut(idx)?.as_mut()?;
+        let (_, slot) = inner.remove_entry(&key.1)?;
+        self.len = self.len.saturating_sub(1);
+        if inner.is_empty() {
+            let _ = self.outer.remove_entry(&key.0);
+            if let Some(cell) = self.buckets.get_mut(idx) {
+                *cell = None;
+            }
+            push_free(&mut self.free_buckets, bi);
+        }
+        Some((key, slot))
+    }
+
+    #[inline(never)]
+    fn retain_dyn(&mut self, keep: &mut dyn FnMut((u64, u64), u32) -> bool) {
+        let buckets = &mut self.buckets;
+        let free_buckets = &mut self.free_buckets;
+        let mut removed = 0usize;
+        self.outer.retain_dyn(&mut |&hi, bi| {
+            let Some(idx) = usize::try_from(bi).ok() else {
+                return false;
+            };
+            let Some(cell) = buckets.get_mut(idx) else {
+                return false;
+            };
+            let Some(inner) = cell.as_mut() else {
+                return false;
+            };
+            let before = inner.len();
+            inner.retain_dyn(&mut |&lo, slot| keep((hi, lo), slot));
+            removed = removed.saturating_add(before.saturating_sub(inner.len()));
+            if inner.is_empty() {
+                *cell = None;
+                push_free(free_buckets, bi);
+                false
+            } else {
+                true
+            }
+        });
+        self.len = self.len.saturating_sub(removed);
+    }
+
+    #[inline(never)]
+    fn first_key_value(&self) -> Option<((u64, u64), u32)> {
+        let (&hi, bi) = self.outer.first_key_value()?;
+        let idx = usize::try_from(bi).ok()?;
+        let (&lo, slot) = self.buckets.get(idx)?.as_ref()?.first_key_value()?;
+        Some(((hi, lo), slot))
+    }
+
+    #[inline(never)]
+    fn last_key_value(&self) -> Option<((u64, u64), u32)> {
+        let (&hi, bi) = self.outer.last_key_value()?;
+        let idx = usize::try_from(bi).ok()?;
+        let (&lo, slot) = self.buckets.get(idx)?.as_ref()?.last_key_value()?;
+        Some(((hi, lo), slot))
+    }
+
+    #[inline(never)]
+    fn pop_first(&mut self) -> Option<((u64, u64), u32)> {
+        let (&hi, bi) = self.outer.first_key_value()?;
+        let idx = usize::try_from(bi).ok()?;
+        let inner = self.buckets.get_mut(idx)?.as_mut()?;
+        let (lo, slot) = inner.pop_first()?;
+        self.len = self.len.saturating_sub(1);
+        if inner.is_empty() {
+            let _ = self.outer.pop_first();
+            if let Some(cell) = self.buckets.get_mut(idx) {
+                *cell = None;
+            }
+            push_free(&mut self.free_buckets, bi);
+        }
+        Some(((hi, lo), slot))
+    }
+
+    #[inline(never)]
+    fn pop_last(&mut self) -> Option<((u64, u64), u32)> {
+        let (&hi, bi) = self.outer.last_key_value()?;
+        let idx = usize::try_from(bi).ok()?;
+        let inner = self.buckets.get_mut(idx)?.as_mut()?;
+        let (lo, slot) = inner.pop_last()?;
+        self.len = self.len.saturating_sub(1);
+        if inner.is_empty() {
+            let _ = self.outer.pop_last();
+            if let Some(cell) = self.buckets.get_mut(idx) {
+                *cell = None;
+            }
+            push_free(&mut self.free_buckets, bi);
+        }
+        Some(((hi, lo), slot))
+    }
+
+    #[inline]
+    fn iter(&self) -> Self::Iter<'_> {
+        PairU64RawIter {
+            outer: self.outer.iter(),
+            buckets: &self.buckets,
+            front: None,
+            back: None,
+            remaining: self.len,
+        }
+    }
+
+    #[inline]
+    fn into_iter_raw(self) -> Self::IntoIter {
+        PairU64RawIntoIter {
+            outer: self.outer.into_iter(),
+            buckets: self.buckets,
+            front: None,
+            back: None,
+            remaining: self.len,
+        }
+    }
+
+    #[inline(never)]
+    fn clone_index(&self) -> Self {
+        Self {
+            outer: self.outer.clone(),
+            buckets: self.buckets.clone(),
+            free_buckets: self.free_buckets.clone(),
+            len: self.len,
+        }
+    }
+}
+
+/// Sealed canonical raw key supported by [`EncodedKey`]: `u64` or `(u64, u64)`.
+#[doc(hidden)]
+pub trait EncodedRawKey: Copy + Ord + sealed::Sealed {
+    #[doc(hidden)]
+    type Index: RawKeyIndex<Self>;
+}
+
+impl EncodedRawKey for u64 {
+    type Index = KeyIndex<u64>;
+}
+
+impl EncodedRawKey for (u64, u64) {
+    type Index = PairU64KeyIndex;
+}
 
 /// Order-preserving bijection between a `Copy + Ord` key and a canonical raw
 /// key (`u64` or `(u64, u64)`).
@@ -1297,7 +1894,7 @@ impl<'a, K> IntoIterator for &'a CompactSet<K> {
 /// Implementors MUST preserve `Ord`:
 /// `a.cmp(&b) == a.to_raw().cmp(&b.to_raw())` and `Self::from_raw(k.to_raw()) == k`.
 pub trait EncodedKey: Copy + Ord {
-    type Raw: Copy + Ord;
+    type Raw: EncodedRawKey;
     fn to_raw(self) -> Self::Raw;
     fn from_raw(raw: Self::Raw) -> Self;
 }
@@ -1581,6 +2178,18 @@ impl EncodedKey for (Option<u32>, ElementId, u32) {
     }
 }
 
+impl EncodedKey for (u64, u64) {
+    type Raw = (u64, u64);
+    #[inline]
+    fn to_raw(self) -> (u64, u64) {
+        self
+    }
+    #[inline]
+    fn from_raw(raw: (u64, u64)) -> Self {
+        raw
+    }
+}
+
 impl EncodedKey for (u64, u16) {
     type Raw = (u64, u64);
     #[inline]
@@ -1593,9 +2202,104 @@ impl EncodedKey for (u64, u16) {
     }
 }
 
-/// Ordered map over an [`EncodedKey`] backed by [`CompactMap<K::Raw, V>`].
+struct EncodedMapInner<R: EncodedRawKey, V> {
+    index: R::Index,
+    slots: Vec<Option<V>>,
+    free: Vec<u32>,
+}
+
+impl<R: EncodedRawKey, V> EncodedMapInner<R, V> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            index: R::Index::new_empty(),
+            slots: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn slot_ref(&self, slot: u32) -> Option<&V> {
+        let idx = usize::try_from(slot).ok()?;
+        self.slots.get(idx)?.as_ref()
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, slot: u32) -> Option<&mut V> {
+        let idx = usize::try_from(slot).ok()?;
+        self.slots.get_mut(idx)?.as_mut()
+    }
+
+    #[inline]
+    fn release_slot(&mut self, slot: u32) -> Option<V> {
+        let idx = usize::try_from(slot).ok()?;
+        let value = self.slots.get_mut(idx)?.take()?;
+        push_free(&mut self.free, slot);
+        Some(value)
+    }
+}
+
+struct EncodedRawIter<'a, R: EncodedRawKey, V> {
+    index: Option<<R::Index as RawKeyIndex<R>>::Iter<'a>>,
+    slots: &'a [Option<V>],
+}
+
+impl<'a, R: EncodedRawKey, V> Iterator for EncodedRawIter<'a, R, V> {
+    type Item = (R, &'a V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let iter = self.index.as_mut()?;
+        for (raw, slot) in iter.by_ref() {
+            if let Some(v) = usize::try_from(slot)
+                .ok()
+                .and_then(|idx| self.slots.get(idx))
+                .and_then(Option::as_ref)
+            {
+                return Some((raw, v));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.index
+            .as_ref()
+            .map_or((0, Some(0)), Iterator::size_hint)
+    }
+}
+
+impl<'a, R: EncodedRawKey, V> DoubleEndedIterator for EncodedRawIter<'a, R, V> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let iter = self.index.as_mut()?;
+        while let Some((raw, slot)) = iter.next_back() {
+            if let Some(v) = usize::try_from(slot)
+                .ok()
+                .and_then(|idx| self.slots.get(idx))
+                .and_then(Option::as_ref)
+            {
+                return Some((raw, v));
+            }
+        }
+        None
+    }
+}
+
+impl<R: EncodedRawKey, V> ExactSizeIterator for EncodedRawIter<'_, R, V> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.as_ref().map_or(0, ExactSizeIterator::len)
+    }
+}
+
+impl<R: EncodedRawKey, V> FusedIterator for EncodedRawIter<'_, R, V> {}
+
+/// Ordered map over an [`EncodedKey`] backed by a shared `BTreeMap<u64, u32>`
+/// index (1-level for `u64`, 2-level for `(u64, u64)`).
 pub struct EncodedMap<K: EncodedKey, V> {
-    inner: CompactMap<K::Raw, V>,
+    inner: Option<Box<EncodedMapInner<K::Raw, V>>>,
     _key: PhantomData<K>,
 }
 
@@ -1603,61 +2307,105 @@ impl<K: EncodedKey, V> EncodedMap<K, V> {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            inner: CompactMap::new(),
+            inner: None,
             _key: PhantomData,
         }
     }
 
+    #[inline(never)]
+    fn alloc_inner(&mut self) -> &mut EncodedMapInner<K::Raw, V> {
+        self.inner
+            .get_or_insert_with(|| Box::new(EncodedMapInner::new()))
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.as_deref().map_or(0, |inner| inner.index.len())
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.inner
+            .as_deref()
+            .is_none_or(|inner| inner.index.is_empty())
     }
 
-    #[inline]
     pub fn clear(&mut self) {
-        self.inner.clear();
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.index.clear();
+            inner.slots.clear();
+            inner.free.clear();
+        }
     }
 
     #[inline]
     pub fn get(&self, key: &K) -> Option<&V> {
-        let raw = key.to_raw();
-        self.inner.get(&raw)
+        let inner = self.inner.as_deref()?;
+        let slot = inner.index.get(key.to_raw())?;
+        inner.slot_ref(slot)
     }
 
     #[inline]
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let raw = key.to_raw();
-        self.inner.get_mut(&raw)
+        let inner = self.inner.as_deref_mut()?;
+        let slot = inner.index.get(key.to_raw())?;
+        inner.slot_mut(slot)
     }
 
     #[inline]
     pub fn contains_key(&self, key: &K) -> bool {
-        let raw = key.to_raw();
-        self.inner.contains_key(&raw)
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| inner.index.get(key.to_raw()).is_some())
     }
 
-    #[inline]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        self.inner.insert(key.to_raw(), value)
+        let raw = key.to_raw();
+        let inner = self.alloc_inner();
+        if let Some(candidate) = peek_next_slot_idx(&inner.free, inner.slots.len()) {
+            match inner.index.reserve_slot(raw, candidate) {
+                ReserveSlot::Existing(existing) => {
+                    let idx = usize::try_from(existing).ok()?;
+                    inner.slots.get_mut(idx)?.replace(value)
+                }
+                ReserveSlot::Inserted(slot) => {
+                    let _ = commit_slot_parts(&mut inner.slots, &mut inner.free, slot, value);
+                    None
+                }
+                ReserveSlot::Full => None,
+            }
+        } else if let Some(existing) = inner.index.get(raw) {
+            let idx = usize::try_from(existing).ok()?;
+            inner.slots.get_mut(idx)?.replace(value)
+        } else {
+            None
+        }
     }
 
-    #[inline]
     pub fn get_or_insert_with<F: FnOnce() -> V>(
         &mut self,
         key: K,
         make_default: F,
     ) -> Option<&mut V> {
-        self.inner.get_or_insert_with(key.to_raw(), make_default)
+        let raw = key.to_raw();
+        if let Some(existing) = self.inner.as_deref().and_then(|i| i.index.get(raw)) {
+            return self.inner.as_deref_mut()?.slot_mut(existing);
+        }
+        let inner = self.alloc_inner();
+        let slot = peek_next_slot_idx(&inner.free, inner.slots.len())?;
+        let value = make_default();
+        match inner.index.reserve_slot(raw, slot) {
+            ReserveSlot::Existing(existing) => inner.slot_mut(existing),
+            ReserveSlot::Inserted(s) => {
+                commit_slot_parts(&mut inner.slots, &mut inner.free, s, value)
+            }
+            ReserveSlot::Full => None,
+        }
     }
 
     #[inline]
     pub fn get_or_insert(&mut self, key: K, default: V) -> Option<&mut V> {
-        self.inner.get_or_insert(key.to_raw(), default)
+        self.get_or_insert_with(key, || default)
     }
 
     #[inline]
@@ -1665,21 +2413,19 @@ impl<K: EncodedKey, V> EncodedMap<K, V> {
     where
         V: Default,
     {
-        self.inner.get_or_default(key.to_raw())
+        self.get_or_insert_with(key, V::default)
     }
 
-    #[inline]
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        let raw = key.to_raw();
-        self.inner.remove(&raw)
+        let inner = self.inner.as_deref_mut()?;
+        let (_, slot) = inner.index.remove_entry(key.to_raw())?;
+        inner.release_slot(slot)
     }
 
-    #[inline]
     pub fn remove_entry(&mut self, key: &K) -> Option<(K, V)> {
-        let raw = key.to_raw();
-        self.inner
-            .remove_entry(&raw)
-            .map(|(r, v)| (K::from_raw(r), v))
+        let inner = self.inner.as_deref_mut()?;
+        let (r, slot) = inner.index.remove_entry(key.to_raw())?;
+        Some((K::from_raw(r), inner.release_slot(slot)?))
     }
 
     #[inline]
@@ -1687,73 +2433,146 @@ impl<K: EncodedKey, V> EncodedMap<K, V> {
     where
         F: FnMut(K, &mut V) -> bool,
     {
-        self.inner.retain(|raw, v| f(K::from_raw(*raw), v));
+        self.retain_impl(&mut f);
     }
 
-    #[inline]
+    #[inline(never)]
+    fn retain_impl(&mut self, f: &mut dyn FnMut(K, &mut V) -> bool) {
+        let Some(inner) = self.inner.as_deref_mut() else {
+            return;
+        };
+        let slots = &mut inner.slots;
+        let free = &mut inner.free;
+        inner.index.retain_dyn(&mut |raw, slot| {
+            let Some(idx) = usize::try_from(slot).ok() else {
+                return false;
+            };
+            let Some(cell) = slots.get_mut(idx) else {
+                return false;
+            };
+            let Some(value) = cell.as_mut() else {
+                return false;
+            };
+            if f(K::from_raw(raw), value) {
+                true
+            } else {
+                *cell = None;
+                push_free(free, slot);
+                false
+            }
+        });
+    }
+
     pub fn for_each_mut<F>(&mut self, mut f: F)
     where
         F: FnMut(K, &mut V),
     {
-        self.inner.for_each_mut(|raw, v| f(K::from_raw(*raw), v));
+        let Some(inner) = self.inner.as_deref_mut() else {
+            return;
+        };
+        let slots = &mut inner.slots;
+        for (raw, slot) in inner.index.iter() {
+            if let Some(v) = usize::try_from(slot)
+                .ok()
+                .and_then(|idx| slots.get_mut(idx))
+                .and_then(Option::as_mut)
+            {
+                f(K::from_raw(raw), v);
+            }
+        }
     }
 
-    #[inline]
     pub fn try_for_each_mut<E, F>(&mut self, mut f: F) -> Result<(), E>
     where
         F: FnMut(K, &mut V) -> Result<(), E>,
     {
-        self.inner
-            .try_for_each_mut(|raw, v| f(K::from_raw(*raw), v))
+        let Some(inner) = self.inner.as_deref_mut() else {
+            return Ok(());
+        };
+        let slots = &mut inner.slots;
+        for (raw, slot) in inner.index.iter() {
+            if let Some(v) = usize::try_from(slot)
+                .ok()
+                .and_then(|idx| slots.get_mut(idx))
+                .and_then(Option::as_mut)
+            {
+                f(K::from_raw(raw), v)?;
+            }
+        }
+        Ok(())
     }
 
     #[inline]
     pub fn first_key_value(&self) -> Option<(K, &V)> {
-        self.inner
-            .first_key_value()
-            .map(|(r, v)| (K::from_raw(*r), v))
+        let inner = self.inner.as_deref()?;
+        let (r, slot) = inner.index.first_key_value()?;
+        Some((K::from_raw(r), inner.slot_ref(slot)?))
     }
 
     #[inline]
     pub fn last_key_value(&self) -> Option<(K, &V)> {
-        self.inner
-            .last_key_value()
-            .map(|(r, v)| (K::from_raw(*r), v))
+        let inner = self.inner.as_deref()?;
+        let (r, slot) = inner.index.last_key_value()?;
+        Some((K::from_raw(r), inner.slot_ref(slot)?))
     }
 
-    #[inline]
     pub fn pop_first(&mut self) -> Option<(K, V)> {
-        self.inner.pop_first().map(|(r, v)| (K::from_raw(r), v))
+        let inner = self.inner.as_deref_mut()?;
+        let (r, slot) = inner.index.pop_first()?;
+        Some((K::from_raw(r), inner.release_slot(slot)?))
     }
 
-    #[inline]
     pub fn pop_last(&mut self) -> Option<(K, V)> {
-        self.inner.pop_last().map(|(r, v)| (K::from_raw(r), v))
+        let inner = self.inner.as_deref_mut()?;
+        let (r, slot) = inner.index.pop_last()?;
+        Some((K::from_raw(r), inner.release_slot(slot)?))
+    }
+
+    fn raw_iter(&self) -> EncodedRawIter<'_, K::Raw, V> {
+        match self.inner.as_deref() {
+            Some(inner) => EncodedRawIter {
+                index: Some(inner.index.iter()),
+                slots: &inner.slots,
+            },
+            None => EncodedRawIter {
+                index: None,
+                slots: &[],
+            },
+        }
     }
 
     #[inline]
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (K, &V)> + ExactSizeIterator + '_ {
-        self.inner.iter().map(|(r, v)| (K::from_raw(*r), v))
+        self.raw_iter().map(|(r, v)| (K::from_raw(r), v))
     }
 
     #[inline]
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = K> + ExactSizeIterator + '_ {
-        self.inner.keys().map(|r| K::from_raw(*r))
+        self.raw_iter().map(|(r, _)| K::from_raw(r))
     }
 
     #[inline]
-    pub fn values(&self) -> Values<'_, K::Raw, V> {
-        self.inner.values()
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> + ExactSizeIterator + '_ {
+        self.raw_iter().map(|(_, v)| v)
     }
 
     #[inline]
-    pub fn into_values(self) -> IntoValues<K::Raw, V> {
-        self.inner.into_values()
+    pub fn into_values(self) -> impl DoubleEndedIterator<Item = V> + ExactSizeIterator {
+        self.into_iter().map(|(_, v)| v)
     }
 
-    #[inline]
     pub fn append(&mut self, other: &mut Self) {
-        self.inner.append(&mut other.inner);
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            std::mem::swap(self, other);
+            return;
+        }
+        let taken = std::mem::take(other);
+        for (k, v) in taken {
+            self.insert(k, v);
+        }
     }
 }
 
@@ -1766,9 +2585,16 @@ impl<K: EncodedKey, V> Default for EncodedMap<K, V> {
 
 impl<K: EncodedKey, V: Clone> Clone for EncodedMap<K, V> {
     fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            _key: PhantomData,
+        match self.inner.as_deref() {
+            Some(inner) if !inner.index.is_empty() => Self {
+                inner: Some(Box::new(EncodedMapInner {
+                    index: inner.index.clone_index(),
+                    slots: inner.slots.clone(),
+                    free: inner.free.clone(),
+                })),
+                _key: PhantomData,
+            },
+            _ => Self::new(),
         }
     }
 }
@@ -1781,7 +2607,7 @@ impl<K: EncodedKey + fmt::Debug, V: fmt::Debug> fmt::Debug for EncodedMap<K, V> 
 
 impl<K: EncodedKey, V: PartialEq> PartialEq for EncodedMap<K, V> {
     fn eq(&self, other: &Self) -> bool {
-        self.inner == other.inner
+        self.len() == other.len() && self.raw_iter().eq(other.raw_iter())
     }
 }
 
@@ -1789,13 +2615,13 @@ impl<K: EncodedKey, V: Eq> Eq for EncodedMap<K, V> {}
 
 impl<K: EncodedKey, V: PartialOrd> PartialOrd for EncodedMap<K, V> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        self.inner.partial_cmp(&other.inner)
+        self.raw_iter().partial_cmp(other.raw_iter())
     }
 }
 
 impl<K: EncodedKey, V: Ord> Ord for EncodedMap<K, V> {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.inner.cmp(&other.inner)
+        self.raw_iter().cmp(other.raw_iter())
     }
 }
 
@@ -1826,7 +2652,8 @@ impl<K: EncodedKey, V> Extend<(K, V)> for EncodedMap<K, V> {
 }
 
 pub struct EncodedIntoIter<K: EncodedKey, V> {
-    inner: IntoIter<K::Raw, V>,
+    index: Option<<<K::Raw as EncodedRawKey>::Index as RawKeyIndex<K::Raw>>::IntoIter>,
+    slots: Vec<Option<V>>,
     _key: PhantomData<K>,
 }
 
@@ -1835,26 +2662,48 @@ impl<K: EncodedKey, V> Iterator for EncodedIntoIter<K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(r, v)| (K::from_raw(r), v))
+        let iter = self.index.as_mut()?;
+        for (r, slot) in iter.by_ref() {
+            if let Some(v) = usize::try_from(slot)
+                .ok()
+                .and_then(|idx| self.slots.get_mut(idx))
+                .and_then(Option::take)
+            {
+                return Some((K::from_raw(r), v));
+            }
+        }
+        None
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        self.index
+            .as_ref()
+            .map_or((0, Some(0)), Iterator::size_hint)
     }
 }
 
 impl<K: EncodedKey, V> DoubleEndedIterator for EncodedIntoIter<K, V> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(r, v)| (K::from_raw(r), v))
+        let iter = self.index.as_mut()?;
+        while let Some((r, slot)) = iter.next_back() {
+            if let Some(v) = usize::try_from(slot)
+                .ok()
+                .and_then(|idx| self.slots.get_mut(idx))
+                .and_then(Option::take)
+            {
+                return Some((K::from_raw(r), v));
+            }
+        }
+        None
     }
 }
 
 impl<K: EncodedKey, V> ExactSizeIterator for EncodedIntoIter<K, V> {
     #[inline]
     fn len(&self) -> usize {
-        self.inner.len()
+        self.index.as_ref().map_or(0, ExactSizeIterator::len)
     }
 }
 
@@ -1866,16 +2715,64 @@ impl<K: EncodedKey, V> IntoIterator for EncodedMap<K, V> {
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        EncodedIntoIter {
-            inner: self.inner.into_iter(),
-            _key: PhantomData,
+        match self.inner {
+            Some(inner) => {
+                let inner = *inner;
+                EncodedIntoIter {
+                    index: Some(inner.index.into_iter_raw()),
+                    slots: inner.slots,
+                    _key: PhantomData,
+                }
+            }
+            None => EncodedIntoIter {
+                index: None,
+                slots: Vec::new(),
+                _key: PhantomData,
+            },
         }
     }
 }
 
-/// Ordered set over an [`EncodedKey`] backed by [`CompactSet<K::Raw>`].
+struct EncodedSetRawIter<'a, R: EncodedRawKey> {
+    index: Option<<R::Index as RawKeyIndex<R>>::Iter<'a>>,
+}
+
+impl<R: EncodedRawKey> Iterator for EncodedSetRawIter<'_, R> {
+    type Item = R;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.index.as_mut()?.next().map(|(r, _)| r)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.index
+            .as_ref()
+            .map_or((0, Some(0)), Iterator::size_hint)
+    }
+}
+
+impl<R: EncodedRawKey> DoubleEndedIterator for EncodedSetRawIter<'_, R> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.index.as_mut()?.next_back().map(|(r, _)| r)
+    }
+}
+
+impl<R: EncodedRawKey> ExactSizeIterator for EncodedSetRawIter<'_, R> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.as_ref().map_or(0, ExactSizeIterator::len)
+    }
+}
+
+impl<R: EncodedRawKey> FusedIterator for EncodedSetRawIter<'_, R> {}
+
+/// Ordered set over an [`EncodedKey`] backed by the same shared
+/// `BTreeMap<u64, u32>` index as [`EncodedMap`].
 pub struct EncodedSet<K: EncodedKey> {
-    inner: CompactSet<K::Raw>,
+    inner: Option<Box<<K::Raw as EncodedRawKey>::Index>>,
     _key: PhantomData<K>,
 }
 
@@ -1883,41 +2780,54 @@ impl<K: EncodedKey> EncodedSet<K> {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            inner: CompactSet::new(),
+            inner: None,
             _key: PhantomData,
         }
     }
 
+    #[inline(never)]
+    fn alloc_inner(&mut self) -> &mut <K::Raw as EncodedRawKey>::Index {
+        self.inner
+            .get_or_insert_with(|| Box::new(<K::Raw as EncodedRawKey>::Index::new_empty()))
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.as_deref().map_or(0, RawKeyIndex::len)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.inner.as_deref().is_none_or(RawKeyIndex::is_empty)
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        self.inner.clear();
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.clear();
+        }
     }
 
     #[inline]
     pub fn contains(&self, key: &K) -> bool {
-        let raw = key.to_raw();
-        self.inner.contains(&raw)
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| inner.get(key.to_raw()).is_some())
     }
 
     #[inline]
     pub fn insert(&mut self, key: K) -> bool {
-        self.inner.insert(key.to_raw())
+        matches!(
+            self.alloc_inner().reserve_slot(key.to_raw(), 0),
+            ReserveSlot::Inserted(_)
+        )
     }
 
     #[inline]
     pub fn remove(&mut self, key: &K) -> bool {
-        let raw = key.to_raw();
-        self.inner.remove(&raw)
+        self.inner
+            .as_deref_mut()
+            .is_some_and(|inner| inner.remove_entry(key.to_raw()).is_some())
     }
 
     #[inline]
@@ -1925,32 +2835,52 @@ impl<K: EncodedKey> EncodedSet<K> {
     where
         F: FnMut(K) -> bool,
     {
-        self.inner.retain(|raw| f(K::from_raw(*raw)));
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.retain_dyn(&mut |raw, _| f(K::from_raw(raw)));
+        }
     }
 
     #[inline]
     pub fn first(&self) -> Option<K> {
-        self.inner.first().map(|r| K::from_raw(*r))
+        self.inner
+            .as_deref()?
+            .first_key_value()
+            .map(|(r, _)| K::from_raw(r))
     }
 
     #[inline]
     pub fn last(&self) -> Option<K> {
-        self.inner.last().map(|r| K::from_raw(*r))
+        self.inner
+            .as_deref()?
+            .last_key_value()
+            .map(|(r, _)| K::from_raw(r))
     }
 
     #[inline]
     pub fn pop_first(&mut self) -> Option<K> {
-        self.inner.pop_first().map(K::from_raw)
+        self.inner
+            .as_deref_mut()?
+            .pop_first()
+            .map(|(r, _)| K::from_raw(r))
     }
 
     #[inline]
     pub fn pop_last(&mut self) -> Option<K> {
-        self.inner.pop_last().map(K::from_raw)
+        self.inner
+            .as_deref_mut()?
+            .pop_last()
+            .map(|(r, _)| K::from_raw(r))
+    }
+
+    fn raw_iter(&self) -> EncodedSetRawIter<'_, K::Raw> {
+        EncodedSetRawIter {
+            index: self.inner.as_deref().map(RawKeyIndex::iter),
+        }
     }
 
     #[inline]
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = K> + ExactSizeIterator + '_ {
-        self.inner.iter().map(|r| K::from_raw(*r))
+        self.raw_iter().map(K::from_raw)
     }
 }
 
@@ -1963,9 +2893,12 @@ impl<K: EncodedKey> Default for EncodedSet<K> {
 
 impl<K: EncodedKey> Clone for EncodedSet<K> {
     fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            _key: PhantomData,
+        match self.inner.as_deref() {
+            Some(inner) if !inner.is_empty() => Self {
+                inner: Some(Box::new(inner.clone_index())),
+                _key: PhantomData,
+            },
+            _ => Self::new(),
         }
     }
 }
@@ -1978,7 +2911,7 @@ impl<K: EncodedKey + fmt::Debug> fmt::Debug for EncodedSet<K> {
 
 impl<K: EncodedKey> PartialEq for EncodedSet<K> {
     fn eq(&self, other: &Self) -> bool {
-        self.inner == other.inner
+        self.len() == other.len() && self.raw_iter().eq(other.raw_iter())
     }
 }
 
@@ -1992,7 +2925,7 @@ impl<K: EncodedKey> PartialOrd for EncodedSet<K> {
 
 impl<K: EncodedKey> Ord for EncodedSet<K> {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.inner.cmp(&other.inner)
+        self.raw_iter().cmp(other.raw_iter())
     }
 }
 
@@ -2022,7 +2955,7 @@ impl<K: EncodedKey> Extend<K> for EncodedSet<K> {
 }
 
 pub struct EncodedSetIntoIter<K: EncodedKey> {
-    inner: btree_map::IntoKeys<K::Raw, u32>,
+    inner: Option<<<K::Raw as EncodedRawKey>::Index as RawKeyIndex<K::Raw>>::IntoIter>,
     _key: PhantomData<K>,
 }
 
@@ -2031,26 +2964,31 @@ impl<K: EncodedKey> Iterator for EncodedSetIntoIter<K> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(K::from_raw)
+        self.inner.as_mut()?.next().map(|(r, _)| K::from_raw(r))
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        self.inner
+            .as_ref()
+            .map_or((0, Some(0)), Iterator::size_hint)
     }
 }
 
 impl<K: EncodedKey> DoubleEndedIterator for EncodedSetIntoIter<K> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(K::from_raw)
+        self.inner
+            .as_mut()?
+            .next_back()
+            .map(|(r, _)| K::from_raw(r))
     }
 }
 
 impl<K: EncodedKey> ExactSizeIterator for EncodedSetIntoIter<K> {
     #[inline]
     fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.as_ref().map_or(0, ExactSizeIterator::len)
     }
 }
 
@@ -2063,7 +3001,7 @@ impl<K: EncodedKey> IntoIterator for EncodedSet<K> {
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         EncodedSetIntoIter {
-            inner: self.inner.into_iter(),
+            inner: self.inner.map(|inner| (*inner).into_iter_raw()),
             _key: PhantomData,
         }
     }
@@ -2727,6 +3665,122 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<EncodedMap<ElementId, Vec<u64>>>(),
             std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<EncodedMap<(Option<u32>, u32), String>>(),
+            std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<EncodedSet<(Option<u32>, u32)>>(),
+            std::mem::size_of::<usize>()
+        );
+    }
+
+    #[test]
+    fn encoded_pair_map_and_set_match_btree_semantics() {
+        let mut map: EncodedMap<(Option<u32>, u32), String> = EncodedMap::new();
+        let mut ref_map: BTreeMap<(Option<u32>, u32), String> = BTreeMap::new();
+
+        let keys = [
+            (Some(2), 10),
+            (None, 5),
+            (Some(0), 1),
+            (Some(2), 3),
+            (None, 0),
+            (Some(2), 10), // overwrite
+            (Some(1), 7),
+            (Some(1), 2),
+            (Some(1), 9),
+        ];
+        for (i, k) in keys.iter().copied().enumerate() {
+            assert_eq!(
+                map.insert(k, format!("v{i}")),
+                ref_map.insert(k, format!("v{i}"))
+            );
+        }
+        assert_eq!(map.len(), ref_map.len());
+        assert_eq!(
+            map.first_key_value().map(|(k, v)| (k, v.clone())),
+            ref_map.first_key_value().map(|(&k, v)| (k, v.clone()))
+        );
+        assert_eq!(
+            map.last_key_value().map(|(k, v)| (k, v.clone())),
+            ref_map.last_key_value().map(|(&k, v)| (k, v.clone()))
+        );
+        assert_eq!(
+            map.iter().map(|(k, v)| (k, v.clone())).collect::<Vec<_>>(),
+            ref_map
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            map.iter()
+                .rev()
+                .map(|(k, v)| (k, v.clone()))
+                .collect::<Vec<_>>(),
+            ref_map
+                .iter()
+                .rev()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect::<Vec<_>>()
+        );
+
+        // Interleaved double-ended iteration on both single-bucket and multi-bucket maps.
+        let mut single: EncodedMap<(Option<u32>, u32), u32> = EncodedMap::new();
+        for lo in [1, 2, 3, 4, 5] {
+            single.insert((Some(7), lo), lo * 10);
+        }
+        let mut it = single.iter();
+        assert_eq!(it.len(), 5);
+        assert_eq!(it.next(), Some(((Some(7), 1), &10)));
+        assert_eq!(it.next_back(), Some(((Some(7), 5), &50)));
+        assert_eq!(it.len(), 3);
+        assert_eq!(it.next(), Some(((Some(7), 2), &20)));
+        assert_eq!(it.next_back(), Some(((Some(7), 4), &40)));
+        assert_eq!(it.next(), Some(((Some(7), 3), &30)));
+        assert_eq!(it.next_back(), None);
+        assert_eq!(it.next(), None);
+
+        let mut into_it = single.clone().into_iter();
+        assert_eq!(into_it.next_back(), Some(((Some(7), 5), 50)));
+        assert_eq!(into_it.next(), Some(((Some(7), 1), 10)));
+        assert_eq!(into_it.len(), 3);
+        assert_eq!(
+            into_it.collect::<Vec<_>>(),
+            vec![((Some(7), 2), 20), ((Some(7), 3), 30), ((Some(7), 4), 40)]
+        );
+
+        // Removal emptying an outer bucket and recycling it on reinsert.
+        assert_eq!(map.remove(&(Some(0), 1)), ref_map.remove(&(Some(0), 1)));
+        assert_eq!(map.remove(&(Some(0), 1)), None);
+        assert_eq!(map.pop_first(), ref_map.pop_first());
+        assert_eq!(map.pop_last(), ref_map.pop_last());
+        map.retain(|k, _| k.1 % 2 == 1);
+        ref_map.retain(|k, _| k.1 % 2 == 1);
+        assert_eq!(map.len(), ref_map.len());
+        assert_eq!(
+            map.get_or_insert_with((Some(0), 42), || "fresh".to_owned())
+                .cloned(),
+            Some("fresh".to_owned())
+        );
+        ref_map.insert((Some(0), 42), "fresh".to_owned());
+        assert_eq!(
+            map.clone().into_iter().collect::<Vec<_>>(),
+            ref_map.clone().into_iter().collect::<Vec<_>>()
+        );
+
+        // EncodedSet over (u64, u64)
+        let mut set: EncodedSet<(Option<u32>, u32)> = ref_map.keys().copied().collect();
+        assert_eq!(set.len(), ref_map.len());
+        assert_eq!(set.first(), ref_map.keys().next().copied());
+        assert_eq!(set.last(), ref_map.keys().next_back().copied());
+        assert!(!set.insert((Some(0), 42)));
+        assert!(set.insert((Some(9), 9)));
+        assert!(set.remove(&(Some(9), 9)));
+        assert_eq!(
+            set.into_iter().collect::<Vec<_>>(),
+            ref_map.keys().copied().collect::<Vec<_>>()
         );
     }
 }

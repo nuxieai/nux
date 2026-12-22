@@ -323,10 +323,10 @@ fn ore_texture_view(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                     _ => desc.dimension,
                 };
             }
-            desc.baseMipLevel = number(&table, loan, "baseMipLevel", 0.0)? as u32;
-            desc.mipCount = number(&table, loan, "mipCount", 0.0)? as u32;
-            desc.baseLayer = number(&table, loan, "baseLayer", 0.0)? as u32;
-            desc.layerCount = number(&table, loan, "layerCount", 0.0)? as u32;
+            desc.baseMipLevel = field_u32(&table, loan, "baseMipLevel", 0.0)?;
+            desc.mipCount = field_u32(&table, loan, "mipCount", 0.0)?;
+            desc.baseLayer = field_u32(&table, loan, "baseLayer", 0.0)?;
+            desc.layerCount = field_u32(&table, loan, "layerCount", 0.0)?;
             if let Some(value) = string(&table, loan, "aspect")? {
                 desc.aspect = match value.as_str() {
                     "depth-only" => TextureAspect::depthOnly,
@@ -368,7 +368,7 @@ fn ore_texture_upload(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
     with_lent_lua_result(vm, |lua| {
         let loan = &mut loan;
         let table = Table::wrap(lua, table_raw);
-        let data: LuaBuffer = table.get_with(reborrow_loan(loan), "data")?;
+        let data: LuaBuffer = table.get_field_with(reborrow_loan(loan), "data")?;
         // Descriptors with a metatable can mutate `data` from `__index`
         // callbacks when reading subsequent fields; snapshot upfront only
         // when a metatable is present, keeping plain descriptors zero-copy.
@@ -378,16 +378,16 @@ fn ore_texture_upload(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         } else {
             None
         };
-        let width = number(&table, loan, "width", 0.0)? as u32;
-        let height = number(&table, loan, "height", 0.0)? as u32;
-        let depth = number(&table, loan, "depth", 1.0)? as u32;
-        let x = number(&table, loan, "x", 0.0)? as u32;
-        let y = number(&table, loan, "y", 0.0)? as u32;
-        let z = number(&table, loan, "z", 0.0)? as u32;
-        let mip_level = number(&table, loan, "mipLevel", 0.0)? as u32;
-        let layer = number(&table, loan, "layer", 0.0)? as u32;
-        let bytes_per_row = number(&table, loan, "bytesPerRow", 0.0)? as u32;
-        let rows_per_image = number(&table, loan, "rowsPerImage", 0.0)? as u32;
+        let width = field_u32(&table, loan, "width", 0.0)?;
+        let height = field_u32(&table, loan, "height", 0.0)?;
+        let depth = field_u32(&table, loan, "depth", 1.0)?;
+        let x = field_u32(&table, loan, "x", 0.0)?;
+        let y = field_u32(&table, loan, "y", 0.0)?;
+        let z = field_u32(&table, loan, "z", 0.0)?;
+        let mip_level = field_u32(&table, loan, "mipLevel", 0.0)?;
+        let layer = field_u32(&table, loan, "layer", 0.0)?;
+        let bytes_per_row = field_u32(&table, loan, "bytesPerRow", 0.0)?;
+        let rows_per_image = field_u32(&table, loan, "rowsPerImage", 0.0)?;
         let upload_bytes = |bytes: &[u8]| {
             let desc = TextureDataDesc {
                 data: Some(bytes),
@@ -460,7 +460,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 "GPUBuffer.new: 'size' must be a positive integer number of bytes",
             ));
         }
-        let usage = match table.get_with::<Value>(reborrow_loan(loan), "usage")? {
+        let usage = match table.get_field_value_with(reborrow_loan(loan), "usage")? {
             Value::String(value) => buffer_usage(&value.to_str()?)?,
             Value::Table(values) => {
                 if values.raw_len() != 1 {
@@ -477,7 +477,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             }
         };
         let immutable = boolean(&table, loan, "immutable", false)?;
-        let data = table.get_with::<Option<LuaBuffer>>(reborrow_loan(loan), "data")?;
+        let data = table.get_field_with::<Option<LuaBuffer>>(reborrow_loan(loan), "data")?;
         if data
             .as_ref()
             .is_some_and(|data| data.len() != size as usize)
@@ -517,37 +517,20 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             .try_borrow_mut()
             .map_err(|_| Error::runtime("GPUBuffer.new: GPU context is busy"))?;
         ctx.clearLastError();
+        let mut make_buf = |bytes: Option<&[u8]>| {
+            let desc = BufferDesc {
+                usage,
+                size: size as u32,
+                data: bytes,
+                immutable,
+                label: label.as_deref(),
+            };
+            ctx.makeBuffer(&desc)
+        };
         let value = match (&pre_bytes, &data) {
-            (Some(bytes), _) => {
-                let desc = BufferDesc {
-                    usage,
-                    size: size as u32,
-                    data: Some(bytes),
-                    immutable,
-                    label: label.as_deref(),
-                };
-                ctx.makeBuffer(&desc)
-            }
-            (None, Some(data)) => data.with_bytes(|bytes| {
-                let desc = BufferDesc {
-                    usage,
-                    size: size as u32,
-                    data: Some(bytes),
-                    immutable,
-                    label: label.as_deref(),
-                };
-                ctx.makeBuffer(&desc)
-            })?,
-            (None, None) => {
-                let desc = BufferDesc {
-                    usage,
-                    size: size as u32,
-                    data: None,
-                    immutable,
-                    label: label.as_deref(),
-                };
-                ctx.makeBuffer(&desc)
-            }
+            (Some(bytes), _) => make_buf(Some(bytes)),
+            (None, Some(data)) => data.with_bytes(|bytes| make_buf(Some(bytes)))?,
+            (None, None) => make_buf(None),
         };
         let resource = resource_result(&*ctx, value, "GPUBuffer.new", "buffer")?;
         keep_with_recording(&*ctx, &charge);
@@ -570,17 +553,15 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
     constructor(lua, "GPUTexture", |lua, loan, table| {
         let context = context(lua)?;
         let mut desc = TextureDesc {
-            width: number(&table, loan, "width", 0.0)? as u32,
-            height: number(&table, loan, "height", 0.0)? as u32,
+            width: field_u32(&table, loan, "width", 0.0)?,
+            height: field_u32(&table, loan, "height", 0.0)?,
             ..TextureDesc::default()
         };
         if desc.width == 0 || desc.height == 0 {
             return Err(Error::runtime("GPUTexture requires width and height"));
         }
         check_gpu_size("GPUTexture.new", desc.width, desc.height, 1)?;
-        if let Some(value) = string(&table, loan, "format")? {
-            desc.format = texture_format(&value)?;
-        }
+        apply_opt_enum(&mut desc.format, &table, loan, "format", texture_format)?;
         {
             let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
             check_guard(|error| {
@@ -591,17 +572,15 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 )
             })?;
         }
-        if let Some(value) = string(&table, loan, "type")? {
-            desc.r#type = texture_type(&value)?;
-        }
+        apply_opt_enum(&mut desc.r#type, &table, loan, "type", texture_type)?;
         desc.renderTarget = boolean(&table, loan, "renderTarget", false)?;
-        desc.sampleCount = number(&table, loan, "sampleCount", 1.0)? as u32;
+        desc.sampleCount = field_u32(&table, loan, "sampleCount", 1.0)?;
         check_sample_count(
             &*crate::SafeRefCell::safe_borrow(&*context)?,
             desc.sampleCount,
         )?;
-        desc.numMipmaps = number(&table, loan, "mipmaps", 1.0)? as u32;
-        desc.depthOrArrayLayers = number(&table, loan, "layers", 1.0)? as u32;
+        desc.numMipmaps = field_u32(&table, loan, "mipmaps", 1.0)?;
+        desc.depthOrArrayLayers = field_u32(&table, loan, "layers", 1.0)?;
         check_gpu_size(
             "GPUTexture.new",
             desc.width,
@@ -657,30 +636,16 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let context = context(lua)?;
         let mut desc = SamplerDesc::default();
         if let Value::Table(table) = table {
-            if let Some(value) = string(&table, loan, "min")? {
-                desc.minFilter = filter(&value)?;
-            }
-            if let Some(value) = string(&table, loan, "mag")? {
-                desc.magFilter = filter(&value)?;
-            }
-            if let Some(value) = string(&table, loan, "mipmap")? {
-                desc.mipmapFilter = filter(&value)?;
-            }
-            if let Some(value) = string(&table, loan, "wrapU")? {
-                desc.wrapU = wrap_mode(&value)?;
-            }
-            if let Some(value) = string(&table, loan, "wrapV")? {
-                desc.wrapV = wrap_mode(&value)?;
-            }
-            if let Some(value) = string(&table, loan, "wrapW")? {
-                desc.wrapW = wrap_mode(&value)?;
-            }
-            if let Some(value) = string(&table, loan, "compare")? {
-                desc.compare = compare(&value)?;
-            }
-            desc.minLod = number(&table, loan, "minLod", 0.0)? as f32;
-            desc.maxLod = number(&table, loan, "maxLod", 32.0)? as f32;
-            desc.maxAnisotropy = number(&table, loan, "maxAnisotropy", 1.0)? as u32;
+            apply_opt_enum(&mut desc.minFilter, &table, loan, "min", filter)?;
+            apply_opt_enum(&mut desc.magFilter, &table, loan, "mag", filter)?;
+            apply_opt_enum(&mut desc.mipmapFilter, &table, loan, "mipmap", filter)?;
+            apply_opt_enum(&mut desc.wrapU, &table, loan, "wrapU", wrap_mode)?;
+            apply_opt_enum(&mut desc.wrapV, &table, loan, "wrapV", wrap_mode)?;
+            apply_opt_enum(&mut desc.wrapW, &table, loan, "wrapW", wrap_mode)?;
+            apply_opt_enum(&mut desc.compare, &table, loan, "compare", compare)?;
+            desc.minLod = field_f32(&table, loan, "minLod", 0.0)?;
+            desc.maxLod = field_f32(&table, loan, "maxLod", 32.0)?;
+            desc.maxAnisotropy = field_u32(&table, loan, "maxAnisotropy", 1.0)?;
             let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
             check_guard(|error| {
                 nux_ore_metal::script_guards::validateSamplerDesc(Some(&*ctx), &desc, Some(error))

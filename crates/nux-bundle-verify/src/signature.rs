@@ -4,14 +4,13 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use serde_json::Value as JsonValue;
 
 use crate::VerifyError;
 use crate::crypto::{
     PinnedKey, PublicKey, SIGNATURE_BYTES, SigningKeyPair, build_signing_input,
     decode_signature_base64_strict, is_lowercase_sha256_hex, sha256_hex, verify_ed25519_strict,
 };
-use crate::json_strict::validate_strict_json;
+use crate::json_strict::{JsonValue, json_escape_string, parse_strict_json};
 use crate::manifest::MAX_MANIFEST_BYTES;
 
 /// Schema version for detached Nux bundle signature envelopes (`signature.json`).
@@ -136,14 +135,8 @@ impl SignatureEnvelope {
                 actual: bytes.len() as u64,
             });
         }
-        validate_strict_json(bytes, false)
-            .map_err(VerifyError::InvalidSignatureEnvelope)?;
-        let text = std::str::from_utf8(bytes).map_err(|error| {
-            VerifyError::InvalidSignatureEnvelope(format!("malformed JSON: {error}"))
-        })?;
-        let root: JsonValue = serde_json::from_str(text).map_err(|error| {
-            VerifyError::InvalidSignatureEnvelope(format!("malformed JSON: {error}"))
-        })?;
+        let root =
+            parse_strict_json(bytes, false).map_err(VerifyError::InvalidSignatureEnvelope)?;
         let obj = root.as_object().ok_or_else(|| {
             VerifyError::InvalidSignatureEnvelope("root must be a JSON object".to_owned())
         })?;
@@ -389,15 +382,12 @@ pub fn is_nux_signature_envelope_bytes(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > MAX_SIGNATURE_BYTES {
         return false;
     }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let Ok(JsonValue::Object(obj)) = serde_json::from_str::<JsonValue>(text) else {
+    let Ok(JsonValue::Object(obj)) = parse_strict_json(bytes, false) else {
         return false;
     };
     obj.get("schema").and_then(JsonValue::as_str) == Some(SIGNATURE_SCHEMA)
 }
 
 pub(crate) fn json_escape(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
+    json_escape_string(text)
 }

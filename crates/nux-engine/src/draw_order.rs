@@ -1492,7 +1492,7 @@ fn effective_layer_and_pred_trap(
     node: NodeIdx,
     stop_anc: NodeIdx,
     departed_rank: usize,
-    snapshot_rank_of: &std::collections::HashMap<NodeIdx, usize>,
+    snapshot_rank_of: &nux_render_api::compact_hash_map::CompactU64HashMap<NodeIdx, usize>,
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
@@ -1519,7 +1519,10 @@ fn effective_layer_and_pred_trap(
 fn effective_layer_walk(
     node: NodeIdx,
     stop_anc: NodeIdx,
-    pred_trap_check: Option<(usize, &std::collections::HashMap<NodeIdx, usize>)>,
+    pred_trap_check: Option<(
+        usize,
+        &nux_render_api::compact_hash_map::CompactU64HashMap<NodeIdx, usize>,
+    )>,
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
@@ -2752,7 +2755,8 @@ impl DrawOrder {
         let mut paint_keys = Vec::with_capacity(slots.len());
         let mut parents = Vec::with_capacity(slots.len());
         let mut isolations = Vec::with_capacity(slots.len());
-        let mut rank_of = std::collections::HashMap::with_capacity(slots.len());
+        let mut rank_of =
+            nux_render_api::compact_hash_map::CompactU64HashMap::with_capacity(slots.len());
         for id in slots.into_iter().flatten() {
             let idx = order.len();
             rank_of.insert(id.idx, idx);

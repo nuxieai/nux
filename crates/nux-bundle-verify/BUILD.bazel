@@ -28,7 +28,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default", "sign"],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "getrandom", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "getrandom", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -42,7 +42,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default", "sign"],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "getrandom", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify"],
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "getrandom", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -56,7 +56,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default", "sign"],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "getrandom", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "getrandom", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -79,7 +79,7 @@ rust_test(
     name = "nux-bundle-verify__unit_test",
     crate = ":nux-bundle-verify__test",
     crate_features = ["default", "sign"],
-    deps = [],
+    deps = crate_deps(["serde_json"], package_name = "bazel/cargo/nux-bundle-verify"),
     data = _compile_data,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nux-bundle-verify"),
 )
@@ -123,7 +123,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -137,7 +137,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__host"],
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -151,7 +151,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -165,7 +165,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__editor"],
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -179,7 +179,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -193,7 +193,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__publisher"],
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -207,7 +207,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -221,7 +221,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__webgpu"],
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -235,7 +235,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -249,7 +249,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__webgl2"],
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -263,7 +263,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -277,7 +277,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__apple"],
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -291,7 +291,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -305,7 +305,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "serde_json", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__android"],
+    deps = crate_deps(["base64", "crc32fast", "ed25519-dalek", "flate2", "sha2"], package_name = "bazel/cargo/nux-bundle-verify") + [":nux-bundle-verify__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-bundle-verify"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-bundle-verify"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )

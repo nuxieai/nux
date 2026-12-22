@@ -39,8 +39,6 @@ raw-shader-fixtures = []
 [dependencies]
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 nux-image-codec = { path = "../nux-image-codec", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
 
 [build-dependencies]
 flate2 = "1"

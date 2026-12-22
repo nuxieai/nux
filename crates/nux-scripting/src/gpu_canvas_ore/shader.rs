@@ -120,13 +120,13 @@ pub(super) fn resolve_stage_entry(
     key: &str,
     stage: ShaderStage,
 ) -> Result<Option<(Shader, ShaderEntry)>> {
-    let value = table.get_with::<Value>(reborrow_loan(loan), key)?;
+    let value = table.get_field_value_with(reborrow_loan(loan), key)?;
     if matches!(value, Value::Nil) {
         return Ok(None);
     }
     let (module, requested) = match value {
         Value::Table(desc) => (
-            desc.get_with::<Value>(reborrow_loan(loan), "module")?,
+            desc.get_field_value_with(reborrow_loan(loan), "module")?,
             string(&desc, loan, "entryPoint")?,
         ),
         value => (value, None),
@@ -208,13 +208,13 @@ pub(super) fn dynamic_ubo_bindings(desc: &Table, loan: &mut Loan<'_>) -> Result<
 pub(super) fn install(lua: &Lua) -> Result<()> {
     constructor(lua, "GPUBindGroupLayout", |lua, loan, desc| {
         let context = context(lua)?;
-        let group = number(&desc, loan, "groupIndex", 0.0)? as u32;
+        let group = field_u32(&desc, loan, "groupIndex", 0.0)?;
         if group >= kMaxBindGroups {
             return Err(Error::runtime(format!(
                 "GPUBindGroupLayout.new: groupIndex must be in [0, {kMaxBindGroups})"
             )));
         }
-        let shader = match desc.get_with::<Value>(reborrow_loan(loan), "shader")? {
+        let shader = match desc.get_field_value_with(reborrow_loan(loan), "shader")? {
             Value::UserData(value) if value.is::<Shader>() => {
                 Some(value.borrow::<Shader>()?.clone())
             }
@@ -225,7 +225,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             Error::runtime("GPUBindGroupLayout.new: 'shader' must be a Shader with a loaded module")
         })?;
         let dynamic = dynamic_ubo_bindings(&desc, loan)?;
-        let fragment = match desc.get_with::<Value>(reborrow_loan(loan), "fragment")? {
+        let fragment = match desc.get_field_value_with(reborrow_loan(loan), "fragment")? {
             Value::Nil => None,
             Value::UserData(value) if value.is::<Shader>() => {
                 Some(value.borrow::<Shader>()?.clone())

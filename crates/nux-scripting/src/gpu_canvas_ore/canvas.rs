@@ -386,7 +386,9 @@ pub(super) fn begin_pass(
             let Value::Table(entry) = entries.raw_get::<Value>(index)? else {
                 break;
             };
-            let view = match entry.get_with::<Option<AnyUserData>>(reborrow_loan(loan), "view")? {
+            let view = match entry
+                .get_field_with::<Option<AnyUserData>>(reborrow_loan(loan), "view")?
+            {
                 Some(value) => Some(value.borrow::<TextureView>()?.clone()),
                 None => match target_view {
                     Some((resource, charge)) => Some(TextureView {
@@ -410,7 +412,7 @@ pub(super) fn begin_pass(
                 record_sample(view.sample_count()?, &format!("color[{index}]"))?;
             }
             let resolve = entry
-                .get_with::<Option<AnyUserData>>(reborrow_loan(loan), "resolveTarget")?
+                .get_field_with::<Option<AnyUserData>>(reborrow_loan(loan), "resolveTarget")?
                 .map(|value| value.borrow::<TextureView>().map(|view| view.clone()))
                 .transpose()?;
             if let Some(resolve) = &resolve {
@@ -456,7 +458,7 @@ pub(super) fn begin_pass(
     let mut depth_desc = DepthStencilAttachment::default();
     let mut depth = None;
     if let Some(entry) = optional_table(table, loan, "depthStencil")? {
-        let value: Value = entry.get_with(reborrow_loan(loan), "view")?;
+        let value = entry.get_field_value_with(reborrow_loan(loan), "view")?;
         if matches!(value, Value::Nil) {
             return Err(Error::runtime(
                 "beginRenderPass: depthStencil.view is required — pass GPUTexture:view()",
@@ -468,7 +470,7 @@ pub(super) fn begin_pass(
         depth_desc.depthLoadOp = load_op(checked_string(&entry, loan, "depthLoadOp")?);
         depth_desc.depthStoreOp=store_op(&checked_string(&entry, loan, "depthStoreOp")?.ok_or_else(||Error::runtime("beginRenderPass: depthStencil.depthStoreOp is required — use 'discard' for transient/MSAA depth or 'store' if you need to read it later"))?);
         depth_desc.depthClearValue =
-            match entry.get_with::<Value>(reborrow_loan(loan), "depthClearValue")? {
+            match entry.get_field_value_with(reborrow_loan(loan), "depthClearValue")? {
                 Value::Nil => 1.0,
                 value => number_value(lua, value, 0.0)? as f32,
             };

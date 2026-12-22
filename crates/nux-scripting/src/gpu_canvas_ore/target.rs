@@ -57,47 +57,16 @@ fn ore_target_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
     let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"sampleCount".len())? else {
         return push_cached_method(ctx, ORE_TARGET_METHODS_KEY, key);
     };
-    match key_bytes.as_slice() {
-        b"width" => {
-            let n = match view_vm(ctx)? {
-                Some(v) => viewed_texture(&v).map_err(Error::into_host)?.width().unwrap_or(0),
-                None => 0,
-            };
-            ctx.push(f64::from(n))?;
-            Ok(1)
-        }
-        b"height" => {
-            let n = match view_vm(ctx)? {
-                Some(v) => viewed_texture(&v).map_err(Error::into_host)?.height().unwrap_or(0),
-                None => 0,
-            };
-            ctx.push(f64::from(n))?;
-            Ok(1)
-        }
-        b"format" => {
-            let fmt = match view_vm(ctx)? {
-                Some(v) => viewed_texture(&v)
-                    .map_err(Error::into_host)?
-                    .format()
-                    .unwrap_or(TextureFormat::rgba8unorm),
-                None => TextureFormat::rgba8unorm,
-            };
-            let s = ctx.create_string(format_string(fmt).as_bytes())?;
-            ctx.push(s)?;
-            Ok(1)
-        }
-        b"sampleCount" => {
-            let n = match view_vm(ctx)? {
-                Some(v) => viewed_texture(&v)
-                    .map_err(Error::into_host)?
-                    .sampleCount()
-                    .unwrap_or(1),
-                None => 1,
-            };
-            ctx.push(f64::from(n))?;
-            Ok(1)
-        }
-        b"view" => match view_vm(ctx)? {
+    let key_slice = key_bytes.as_slice();
+    if !matches!(
+        key_slice,
+        b"width" | b"height" | b"format" | b"sampleCount" | b"view"
+    ) {
+        return push_cached_method(ctx, ORE_TARGET_METHODS_KEY, key);
+    }
+    let view = view_vm(ctx)?;
+    if key_slice == b"view" {
+        match view {
             Some(resource) => {
                 super::ensure_ore_tags(ctx)?;
                 let ud = userdata_tags::create_tagged_userdata(
@@ -111,15 +80,28 @@ fn ore_target_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                     userdata_tags::ORE_TEXTURE_VIEW,
                 )?;
                 ctx.push(ud)?;
-                Ok(1)
             }
-            None => {
-                ctx.push(vm::Value::Nil)?;
-                Ok(1)
-            }
-        },
-        _ => push_cached_method(ctx, ORE_TARGET_METHODS_KEY, key),
+            None => ctx.push(vm::Value::Nil)?,
+        }
+        return Ok(1);
     }
+    let tex = view
+        .as_ref()
+        .map(|v| viewed_texture(v).map_err(Error::into_host))
+        .transpose()?;
+    match key_slice {
+        b"width" => ctx.push(f64::from(tex.and_then(|t| t.width()).unwrap_or(0)))?,
+        b"height" => ctx.push(f64::from(tex.and_then(|t| t.height()).unwrap_or(0)))?,
+        b"sampleCount" => ctx.push(f64::from(tex.and_then(|t| t.sampleCount()).unwrap_or(1)))?,
+        _ => {
+            let fmt = tex
+                .and_then(|t| t.format())
+                .unwrap_or(TextureFormat::rgba8unorm);
+            let s = ctx.create_string(format_string(fmt).as_bytes())?;
+            ctx.push(s)?;
+        }
+    }
+    Ok(1)
 }
 
 fn ore_target_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

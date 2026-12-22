@@ -295,7 +295,7 @@ pub struct DepartedRowSnapshot {
     /// Pre-move CSS isolation class captured for each node in `order` (same index).
     pub isolations: Vec<SnapIsolation>,
     /// Map from `NodeIdx` to its index in `order` for `O(1)` rank lookup.
-    pub rank_of: HashMap<NodeIdx, usize>,
+    pub rank_of: nux_render_api::compact_hash_map::CompactU64HashMap<NodeIdx, usize>,
 }
 
 /// Pre-move CSS paint slot captured right before a cross-row `CommandRecord::Move`

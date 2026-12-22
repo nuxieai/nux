@@ -41,6 +41,18 @@ impl NodeIdx {
     }
 }
 
+impl nux_render_api::compact_hash_map::CompactU64Key for NodeIdx {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        u64::from(self.0)
+    }
+
+    #[inline]
+    fn from_u64(raw: u64) -> Self {
+        Self(raw as u32)
+    }
+}
+
 /// Generational internal handle to a node in [`crate::TreeTable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId {
@@ -426,6 +438,18 @@ impl VideoId {
     #[inline]
     pub const fn as_usize(self) -> usize {
         self.0 as usize
+    }
+}
+
+impl nux_render_api::compact_hash_map::CompactU64Key for VideoId {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        u64::from(self.0)
+    }
+
+    #[inline]
+    fn from_u64(raw: u64) -> Self {
+        Self(raw as u32)
     }
 }
 

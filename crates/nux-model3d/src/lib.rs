@@ -20,6 +20,7 @@ mod budget;
 mod container;
 mod draw_list;
 mod error;
+mod json;
 pub mod math;
 mod model;
 pub mod orbit;
@@ -198,10 +199,10 @@ pub fn extract_encoded_images(bytes: &[u8]) -> Result<Vec<Image>, ReadError> {
 
 fn extract_encoded_images_within(bytes: &[u8], budget: &Budget) -> Result<Vec<Image>, ReadError> {
     let container = container::open(bytes)?;
-    let head: schema::Head = parse(container.json, budget)?;
+    let head = json::parse_bytes(container.json, Some(budget), schema::Head::parse)?;
     model::check_asset(head.asset.as_ref())?;
     budget.charge(Some(container.json.len()))?;
-    let document: schema::Document = parse(container.json, budget)?;
+    let document = json::parse_bytes(container.json, Some(budget), schema::Document::parse)?;
     model::check_required_extensions(&document)?;
     let buffers = container::buffers(&document, container.bin, budget)?;
     let accessors = accessor::Accessors::new(&document, &buffers, budget);
@@ -211,10 +212,10 @@ fn extract_encoded_images_within(bytes: &[u8], budget: &Budget) -> Result<Vec<Im
 
 fn read_within(bytes: &[u8], budget: &Budget) -> Result<Model, ReadError> {
     let container = container::open(bytes)?;
-    let head: schema::Head = parse(container.json, budget)?;
+    let head = json::parse_bytes(container.json, Some(budget), schema::Head::parse)?;
     model::check_asset(head.asset.as_ref())?;
     budget.charge(Some(container.json.len()))?;
-    let document: schema::Document = parse(container.json, budget)?;
+    let document = json::parse_bytes(container.json, Some(budget), schema::Document::parse)?;
     model::check_required_extensions(&document)?;
     let buffers = container::buffers(&document, container.bin, budget)?;
     let accessors = accessor::Accessors::new(&document, &buffers, budget);
@@ -235,19 +236,6 @@ fn read_within(bytes: &[u8], budget: &Budget) -> Result<Model, ReadError> {
     };
     (model.draws, model.bounds) = draw_list::flatten(&model, budget)?;
     Ok(model)
-}
-
-fn parse<T: serde::de::DeserializeOwned>(json: &[u8], budget: &Budget) -> Result<T, ReadError> {
-    let text = std::str::from_utf8(json)
-        .map_err(|_| ReadError::damaged("its description is not valid JSON"))?;
-    budget
-        .parsing(|| serde_json::from_str(text))?
-        .map_err(|error| match error.classify() {
-            serde_json::error::Category::Data => {
-                ReadError::damaged("its description does not follow glTF 2.0")
-            }
-            _ => ReadError::damaged("its description is not valid JSON"),
-        })
 }
 
 #[cfg(test)]

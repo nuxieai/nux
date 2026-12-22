@@ -175,15 +175,34 @@ impl Table {
     }
 
     #[inline(never)]
-    fn get_field_value(&self, field: &str) -> Result<Value> {
+    pub(crate) fn get_field_value_with(
+        &self,
+        loan: super::Loan<'_>,
+        field: &str,
+    ) -> Result<Value> {
         self.with(|vm, t| {
-            let v: vm::Value = t.get_field(vm, field).map_err(Error::from_vm)?;
+            let v: vm::Value = match loan {
+                Some(loan) => t.get_field_lent(vm, loan, field),
+                None => t.get_field(vm, field),
+            }
+            .map_err(Error::from_vm)?;
             self.lift(vm, v)
         })
     }
 
+    #[inline(never)]
     pub fn get_field<V: FromLua>(&self, field: &str) -> Result<V> {
-        let value = self.get_field_value(field)?;
+        let value = self.get_field_value_with(None, field)?;
+        V::from_lua(value, &self.lua)
+    }
+
+    #[inline(never)]
+    pub(crate) fn get_field_with<V: FromLua>(
+        &self,
+        loan: super::Loan<'_>,
+        field: &str,
+    ) -> Result<V> {
+        let value = self.get_field_value_with(loan, field)?;
         V::from_lua(value, &self.lua)
     }
 

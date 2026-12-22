@@ -847,18 +847,24 @@ impl Drop for PlanEntered {
     }
 }
 
-fn reading_plan(plan: *const NuxMachinePlan, body: impl FnOnce(&OpenedPlan) -> u32) -> u32 {
+#[inline(never)]
+fn enter_plan(plan: *const NuxMachinePlan) -> Result<PlanEntered, u32> {
     if plan.is_null() {
-        return NUX_MACHINE_NULL_ARGUMENT;
+        return Err(NUX_MACHINE_NULL_ARGUMENT);
     }
     let address = plan as usize;
-    let _entered = {
-        let mut list = plans();
-        let Some(readers) = list.get_mut(&address) else {
-            return NUX_MACHINE_NOT_A_PLAN;
-        };
-        *readers = readers.saturating_add(1);
-        PlanEntered { address }
+    let mut list = plans();
+    let Some(readers) = list.get_mut(&address) else {
+        return Err(NUX_MACHINE_NOT_A_PLAN);
+    };
+    *readers = readers.saturating_add(1);
+    Ok(PlanEntered { address })
+}
+
+fn reading_plan(plan: *const NuxMachinePlan, body: impl FnOnce(&OpenedPlan) -> u32) -> u32 {
+    let _entered = match enter_plan(plan) {
+        Ok(entered) => entered,
+        Err(status) => return status,
     };
     // SAFETY: `address` is present in `PLANS` with an active reader count > 0,
     // so `nux_machine_plan_free` returns `NUX_MACHINE_BUSY` until `_entered` drops.

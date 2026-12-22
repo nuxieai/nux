@@ -703,9 +703,7 @@ fn gpu_texture_view_method(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
                     "GPUTexture view",
                 )?;
                 (
-                    descriptor
-                        .get::<Option<String>>("dimension")?
-                        .unwrap_or_else(|| default_dimension.into()),
+                    opt_str_field(&descriptor, "dimension", default_dimension)?,
                     opt_u32_field(&descriptor, "baseMipLevel", 0)?,
                     opt_u32_field(&descriptor, "mipCount", 0)?,
                     opt_u32_field(&descriptor, "baseLayer", 0)?,
@@ -781,7 +779,7 @@ fn gpu_texture_upload(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
             ],
             "GPUTexture upload",
         )?;
-        let data: LuaBuffer = descriptor.get("data")?;
+        let data: LuaBuffer = descriptor.get_field("data")?;
         // A descriptor with a metatable can run `__index` callbacks while
         // reading the remaining fields and mutate `data` in place; snapshot
         // the bytes upfront in that case while keeping plain descriptors
@@ -1122,48 +1120,34 @@ fn gpu_canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
     let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"height".len())? else {
         return push_cached_method(ctx, GPU_CANVAS_METHODS_KEY, key);
     };
-    match key_bytes.as_slice() {
-        b"image" => {
-            let state = Rc::clone(&borrow_tagged(&cell, "GPUCanvas")?.state);
-            let has_image = crate::SafeRefCell::safe_borrow(&*state)
-                .map_err(Error::into_host)?
-                .image
-                .is_some();
-            if !has_image {
-                ctx.push(vm::Value::Nil)?;
-                return Ok(1);
-            }
+    let key_slice = key_bytes.as_slice();
+    if key_slice == b"format" {
+        let s = ctx.create_string(b"rgba8unorm")?;
+        ctx.push(s)?;
+        return Ok(1);
+    }
+    if !matches!(key_slice, b"image" | b"width" | b"height") {
+        return push_cached_method(ctx, GPU_CANVAS_METHODS_KEY, key);
+    }
+    let state_rc = Rc::clone(&borrow_tagged(&cell, "GPUCanvas")?.state);
+    let (width, height, has_image) = {
+        let state = crate::SafeRefCell::safe_borrow(&*state_rc).map_err(Error::into_host)?;
+        (state.width, state.height, state.image.is_some())
+    };
+    match key_slice {
+        b"width" => ctx.push(f64::from(width))?,
+        b"height" => ctx.push(f64::from(height))?,
+        _ if !has_image => ctx.push(vm::Value::Nil)?,
+        _ => {
             let ud = userdata_tags::create_tagged_userdata(
                 ctx,
-                GpuCanvasImage { state },
+                GpuCanvasImage { state: state_rc },
                 userdata_tags::GPU_CANVAS_IMAGE,
             )?;
             ctx.push(ud)?;
-            Ok(1)
         }
-        b"width" => {
-            let state = Rc::clone(&borrow_tagged(&cell, "GPUCanvas")?.state);
-            let width = crate::SafeRefCell::safe_borrow(&*state)
-                .map_err(Error::into_host)?
-                .width;
-            ctx.push(f64::from(width))?;
-            Ok(1)
-        }
-        b"height" => {
-            let state = Rc::clone(&borrow_tagged(&cell, "GPUCanvas")?.state);
-            let height = crate::SafeRefCell::safe_borrow(&*state)
-                .map_err(Error::into_host)?
-                .height;
-            ctx.push(f64::from(height))?;
-            Ok(1)
-        }
-        b"format" => {
-            let s = ctx.create_string(b"rgba8unorm")?;
-            ctx.push(s)?;
-            Ok(1)
-        }
-        _ => push_cached_method(ctx, GPU_CANVAS_METHODS_KEY, key),
     }
+    Ok(1)
 }
 
 fn gpu_canvas_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -1246,7 +1230,7 @@ fn gpu_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<us
         let mut sample_count = None;
         let mut color_attachments = Vec::new();
         let mut attachment_charges = Vec::new();
-        if let Some(colors) = descriptor.get::<Option<Table>>("color")? {
+        if let Some(colors) = descriptor.get_field::<Option<Table>>("color")? {
             if colors.raw_len() > 4 {
                 return Err(Error::runtime(
                     "GPU render pass supports at most four color attachments",
@@ -1259,7 +1243,7 @@ fn gpu_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<us
                     &["view", "resolveTarget", "loadOp", "storeOp", "clearColor"],
                     "GPU color attachment",
                 )?;
-                let view = match color.get::<Option<AnyUserData>>("view")? {
+                let view = match color.get_field::<Option<AnyUserData>>("view")? {
                     Some(view) => view.borrow::<GpuTextureView>()?.clone(),
                     None => GpuTextureView {
                         texture: None,
@@ -1274,7 +1258,7 @@ fn gpu_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<us
                 validate_attachment_canvas(&view, &state_rc)?;
                 record_attachment_sample_count(&mut sample_count, view.sample_count())?;
                 let resolve_target = color
-                    .get::<Option<AnyUserData>>("resolveTarget")?
+                    .get_field::<Option<AnyUserData>>("resolveTarget")?
                     .map(|target| {
                         let target = target.borrow::<GpuTextureView>()?;
                         validate_attachment_canvas(&target, &state_rc)?;
@@ -1298,7 +1282,8 @@ fn gpu_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<us
                     .transpose()?;
                 let load_op = optional_enum(&color, "loadOp", "clear", &["clear", "load"])?;
                 let store_op = optional_enum(&color, "storeOp", "", &["store", "discard"])?;
-                let clear_color = decode_clear_color(color.get::<Option<Table>>("clearColor")?)?;
+                let clear_color =
+                    decode_clear_color(color.get_field::<Option<Table>>("clearColor")?)?;
                 color_attachments.push(GpuCanvasColorAttachment {
                     view: view.to_attachment_view_charged(lua, &mut attachment_charges)?,
                     resolve_target,
@@ -1309,14 +1294,14 @@ fn gpu_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<us
             }
         }
         let depth_stencil_attachment = descriptor
-            .get::<Option<Table>>("depthStencil")?
+            .get_field::<Option<Table>>("depthStencil")?
             .map(|depth| {
                 reject_unknown_fields(
                     &depth,
                     &["view", "depthLoadOp", "depthStoreOp", "depthClearValue"],
                     "GPU depth/stencil attachment",
                 )?;
-                let view: AnyUserData = depth.get("view")?;
+                let view: AnyUserData = depth.get_field("view")?;
                 let view = view.borrow::<GpuTextureView>()?;
                 validate_attachment_canvas(&view, &state_rc)?;
                 if !view.format().starts_with("depth") {
@@ -1331,7 +1316,7 @@ fn gpu_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<us
                     optional_enum(&depth, "depthLoadOp", "clear", &["clear", "load"])?;
                 let depth_store_op =
                     optional_enum(&depth, "depthStoreOp", "", &["store", "discard"])?;
-                let depth_clear_value = depth.get::<Option<f32>>("depthClearValue")?.unwrap_or(1.0);
+                let depth_clear_value = opt_f32_field(&depth, "depthClearValue", 1.0)?;
                 Ok(GpuCanvasDepthStencilAttachment {
                     view: attachment_view,
                     depth_load_op,
@@ -2334,6 +2319,55 @@ fn gpu_render_pass_set_vertex_buffer(
     Ok(0)
 }
 
+#[inline(never)]
+fn validate_draw_counts(
+    count: u32,
+    instance_count: u32,
+    first: u32,
+    first_instance: u32,
+    indexed: bool,
+) -> std::result::Result<(), HostError> {
+    let range_end = first.checked_add(count).ok_or_else(|| {
+        HostError::new(if indexed {
+            "GPU indexed draw range overflow"
+        } else {
+            "GPU draw vertex range overflow"
+        })
+    })?;
+    let instance_end = first_instance.checked_add(instance_count).ok_or_else(|| {
+        HostError::new(if indexed {
+            "GPU indexed instance range overflow"
+        } else {
+            "GPU draw instance range overflow"
+        })
+    })?;
+    let invocation_count = u64::from(count)
+        .checked_mul(u64::from(instance_count))
+        .ok_or_else(|| {
+            HostError::new(if indexed {
+                "GPU indexed invocation count overflow"
+            } else {
+                "GPU draw invocation count overflow"
+            })
+        })?;
+    if count == 0 || instance_count == 0 {
+        return Err(HostError::new(if indexed {
+            "GPU indexed draw counts must be positive"
+        } else {
+            "GPU render pass vertex and instance counts must be positive"
+        }));
+    }
+    if invocation_count > MAX_GPU_CANVAS_DRAW_INVOCATIONS
+        || u64::from(range_end) > MAX_GPU_CANVAS_DRAW_INVOCATIONS
+        || u64::from(instance_end) > MAX_GPU_CANVAS_DRAW_INVOCATIONS
+    {
+        return Err(HostError::new(format!(
+            "GPU render pass draw ranges may cover at most {MAX_GPU_CANVAS_DRAW_INVOCATIONS} invocations"
+        )));
+    }
+    Ok(())
+}
+
 fn gpu_render_pass_draw(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_gpu_render_pass(ctx)?;
     let vertex_count = get_arg::<u32>(ctx, 2)?;
@@ -2347,28 +2381,7 @@ fn gpu_render_pass_draw(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Hos
             "GPU render pass must set a pipeline before draw",
         ));
     }
-    let vertex_end = first_vertex
-        .checked_add(vertex_count)
-        .ok_or_else(|| HostError::new("GPU draw vertex range overflow"))?;
-    let instance_end = first_instance
-        .checked_add(instance_count)
-        .ok_or_else(|| HostError::new("GPU draw instance range overflow"))?;
-    let invocation_count = u64::from(vertex_count)
-        .checked_mul(u64::from(instance_count))
-        .ok_or_else(|| HostError::new("GPU draw invocation count overflow"))?;
-    if vertex_count == 0 || instance_count == 0 {
-        return Err(HostError::new(
-            "GPU render pass vertex and instance counts must be positive",
-        ));
-    }
-    if invocation_count > MAX_GPU_CANVAS_DRAW_INVOCATIONS
-        || u64::from(vertex_end) > MAX_GPU_CANVAS_DRAW_INVOCATIONS
-        || u64::from(instance_end) > MAX_GPU_CANVAS_DRAW_INVOCATIONS
-    {
-        return Err(HostError::new(format!(
-            "GPU render pass draw ranges may cover at most {MAX_GPU_CANVAS_DRAW_INVOCATIONS} invocations"
-        )));
-    }
+    validate_draw_counts(vertex_count, instance_count, first_vertex, first_instance, false)?;
     let pass_state = this.pass_state.clone();
     this.draws.push((
         GpuDrawCall::NonIndexed {
@@ -2401,26 +2414,7 @@ fn gpu_render_pass_draw_indexed(ctx: &mut HostCtx<'_>) -> std::result::Result<us
             "GPU render pass must set an index buffer before drawIndexed",
         ));
     }
-    let index_end = first_index
-        .checked_add(index_count)
-        .ok_or_else(|| HostError::new("GPU indexed draw range overflow"))?;
-    let instance_end = first_instance
-        .checked_add(instance_count)
-        .ok_or_else(|| HostError::new("GPU indexed instance range overflow"))?;
-    let invocation_count = u64::from(index_count)
-        .checked_mul(u64::from(instance_count))
-        .ok_or_else(|| HostError::new("GPU indexed invocation count overflow"))?;
-    if index_count == 0 || instance_count == 0 {
-        return Err(HostError::new("GPU indexed draw counts must be positive"));
-    }
-    if invocation_count > MAX_GPU_CANVAS_DRAW_INVOCATIONS
-        || u64::from(index_end) > MAX_GPU_CANVAS_DRAW_INVOCATIONS
-        || u64::from(instance_end) > MAX_GPU_CANVAS_DRAW_INVOCATIONS
-    {
-        return Err(HostError::new(format!(
-            "GPU render pass draw ranges may cover at most {MAX_GPU_CANVAS_DRAW_INVOCATIONS} invocations"
-        )));
-    }
+    validate_draw_counts(index_count, instance_count, first_index, first_instance, true)?;
     let pass_state = this.pass_state.clone();
     this.draws.push((
         GpuDrawCall::Indexed {
@@ -3223,9 +3217,9 @@ fn decode_pipeline_stage(
                 &["module", "entryPoint"],
                 "GPU pipeline stage descriptor",
             )?;
-            let module: AnyUserData = descriptor.get("module")?;
+            let module: AnyUserData = descriptor.get_field("module")?;
             let shader = module.borrow::<GpuShader>()?.clone();
-            let requested: Option<String> = descriptor.get("entryPoint")?;
+            let requested: Option<String> = descriptor.get_field("entryPoint")?;
             (shader, requested)
         }
         _ => {
@@ -3282,7 +3276,7 @@ fn create_gpu_buffer(lua: &crate::luau::Lua, descriptor: Table) -> Result<AnyUse
         &["size", "usage", "data", "immutable", "label"],
         "GPUBuffer",
     )?;
-    let size: usize = descriptor.get("size")?;
+    let size: usize = descriptor.get_field("size")?;
     let usage_name = decode_buffer_usage(&descriptor)?;
     let usage = match usage_name.as_str() {
         "uniform" => GpuBufferUsage::Uniform,
@@ -3303,10 +3297,8 @@ fn create_gpu_buffer(lua: &crate::luau::Lua, descriptor: Table) -> Result<AnyUse
             "GPUBuffer {usage:?} size must be between 1 and {max_size} bytes"
         )));
     }
-    let immutable = descriptor
-        .get::<Option<bool>>("immutable")?
-        .unwrap_or(false);
-    let source: Option<LuaBuffer> = descriptor.get("data")?;
+    let immutable = opt_bool_field(&descriptor, "immutable", false)?;
+    let source: Option<LuaBuffer> = descriptor.get_field("data")?;
     if immutable && source.is_none() {
         return Err(Error::runtime(
             "GPUBuffer immutable=true requires initial data",
@@ -3395,8 +3387,8 @@ fn install_gpu_canvas_globals_with_budget(
             ],
             "GPUTexture",
         )?;
-        let width: u32 = descriptor.get("width")?;
-        let height: u32 = descriptor.get("height")?;
+        let width: u32 = descriptor.get_field("width")?;
+        let height: u32 = descriptor.get_field("height")?;
         if width == 0
             || height == 0
             || width > MAX_GPU_CANVAS_DIMENSION
@@ -3406,21 +3398,15 @@ fn install_gpu_canvas_globals_with_budget(
                 "GPUTexture dimensions must be between 1 and {MAX_GPU_CANVAS_DIMENSION}"
             )));
         }
-        let format = descriptor
-            .get::<Option<String>>("format")?
-            .unwrap_or_else(|| "rgba8unorm".into());
+        let format = opt_str_field(&descriptor, "format", "rgba8unorm")?;
         validate_texture_format(&format)?;
-        let texture_type = descriptor
-            .get::<Option<String>>("type")?
-            .unwrap_or_else(|| "2d".into());
+        let texture_type = opt_str_field(&descriptor, "type", "2d")?;
         if !matches!(texture_type.as_str(), "2d" | "cube" | "3d" | "2d-array") {
             return Err(Error::runtime(format!(
                 "invalid GPUTexture type '{texture_type}'"
             )));
         }
-        let render_target = descriptor
-            .get::<Option<bool>>("renderTarget")?
-            .unwrap_or(false);
+        let render_target = opt_bool_field(&descriptor, "renderTarget", false)?;
         let sample_count = opt_u32_field(&descriptor, "sampleCount", 1)?;
         if sample_count == 0 || !sample_count.is_power_of_two() || sample_count > 16 {
             return Err(Error::runtime(
@@ -3491,17 +3477,19 @@ fn install_gpu_canvas_globals_with_budget(
         let address_mode_u = optional_enum(&descriptor, "wrapU", "clamp-to-edge", wraps)?;
         let address_mode_v = optional_enum(&descriptor, "wrapV", "clamp-to-edge", wraps)?;
         let address_mode_w = optional_enum(&descriptor, "wrapW", "clamp-to-edge", wraps)?;
-        let compare = descriptor.get::<Option<String>>("compare")?;
+        let compare = descriptor.get_field::<Option<String>>("compare")?;
         if let Some(compare) = compare.as_deref() {
             validate_compare(compare)?;
         }
-        let lod_min_clamp = descriptor.get::<Option<f32>>("minLod")?.unwrap_or(0.0);
-        let lod_max_clamp = descriptor.get::<Option<f32>>("maxLod")?.unwrap_or(32.0);
+        let lod_min_clamp = opt_f32_field(&descriptor, "minLod", 0.0)?;
+        let lod_max_clamp = opt_f32_field(&descriptor, "maxLod", 32.0)?;
         if !lod_min_clamp.is_finite() || !lod_max_clamp.is_finite() || lod_min_clamp > lod_max_clamp
         {
             return Err(Error::runtime("GPUSampler minLod must not exceed maxLod"));
         }
-        let max_anisotropy = descriptor.get::<Option<u16>>("maxAnisotropy")?.unwrap_or(1);
+        let max_anisotropy = descriptor
+            .get_field::<Option<u16>>("maxAnisotropy")?
+            .unwrap_or(1);
         if !(1..=16).contains(&max_anisotropy) || !max_anisotropy.is_power_of_two() {
             return Err(Error::runtime(
                 "GPUSampler maxAnisotropy must be a power of two in [1, 16]",
@@ -3547,11 +3535,11 @@ fn install_gpu_canvas_globals_with_budget(
             "GPUPipeline",
         )?;
         let (vertex, vertex_entry) = decode_pipeline_stage(
-            descriptor.get("vertex")?,
+            descriptor.get_field("vertex")?,
             GpuCanvasShaderStage::Vertex,
             "vertex",
         )?;
-        let targets = descriptor.get::<Option<Table>>("colorTargets")?;
+        let targets = descriptor.get_field::<Option<Table>>("colorTargets")?;
         let mut decoded_targets = Vec::new();
         if let Some(targets) = targets {
             if targets.raw_len() > 4 {
@@ -3569,7 +3557,7 @@ fn install_gpu_canvas_globals_with_budget(
                 decoded_targets.push(decode_color_target(&target)?);
             }
         }
-        let fragment_value: Value = descriptor.get("fragment")?;
+        let fragment_value: Value = descriptor.get_field("fragment")?;
         let (fragment, fragment_entry) = if matches!(fragment_value, Value::Nil) {
             if decoded_targets.is_empty() {
                 (None, None)
@@ -3588,7 +3576,7 @@ fn install_gpu_canvas_globals_with_budget(
             (Some(fragment), Some(fragment_entry))
         };
         let state = decode_pipeline_state(&descriptor, decoded_targets)?;
-        let explicit_layouts: Option<Table> = descriptor.get("bindGroupLayouts")?;
+        let explicit_layouts: Option<Table> = descriptor.get_field("bindGroupLayouts")?;
         let explicit_bind_group_layouts = explicit_layouts.is_some();
         let mut bind_group_layouts = Vec::new();
         if let Some(layouts) = explicit_layouts {
@@ -3622,16 +3610,16 @@ fn install_gpu_canvas_globals_with_budget(
             &["groupIndex", "shader", "dynamicUBOs"],
             "GPUBindGroupLayout",
         )?;
-        let shader: AnyUserData = descriptor.get("shader")?;
+        let shader: AnyUserData = descriptor.get_field("shader")?;
         let _shader = shader.borrow::<GpuShader>()?;
-        let group: u32 = descriptor.get("groupIndex")?;
+        let group: u32 = descriptor.get_field("groupIndex")?;
         if group >= MAX_GPU_CANVAS_BIND_GROUPS {
             return Err(Error::runtime(format!(
                 "GPUBindGroupLayout groupIndex must be less than {MAX_GPU_CANVAS_BIND_GROUPS}"
             )));
         }
         let mut dynamic_uniform_bindings = Vec::new();
-        if let Some(dynamic) = descriptor.get::<Option<Table>>("dynamicUBOs")? {
+        if let Some(dynamic) = descriptor.get_field::<Option<Table>>("dynamicUBOs")? {
             for binding in dynamic.sequence_values::<u32>() {
                 let binding = binding?;
                 if !dynamic_uniform_bindings.contains(&binding) {
@@ -3655,9 +3643,9 @@ fn install_gpu_canvas_globals_with_budget(
             &["layout", "ubos", "textures", "samplers"],
             "GPUBindGroup",
         )?;
-        let layout: AnyUserData = descriptor.get("layout")?;
+        let layout: AnyUserData = descriptor.get_field("layout")?;
         let layout = layout.borrow::<GpuBindGroupLayout>()?;
-        let ubos = descriptor.get::<Option<Table>>("ubos")?;
+        let ubos = descriptor.get_field::<Option<Table>>("ubos")?;
         let mut uniforms = Vec::new();
         let mut bindings_mask: u32 = 0;
         for entry in ubos
@@ -3675,20 +3663,8 @@ fn install_gpu_canvas_globals_with_budget(
                 &["slot", "buffer", "offset", "size"],
                 "GPUBindGroup UBO",
             )?;
-            let binding: u32 = entry.get("slot")?;
-            if binding > MAX_GPU_CANVAS_BINDING_INDEX {
-                return Err(Error::runtime(format!(
-                    "GPUBindGroup binding must be at most {MAX_GPU_CANVAS_BINDING_INDEX}"
-                )));
-            }
-            let bit = 1u32 << binding;
-            if bindings_mask & bit != 0 {
-                return Err(Error::runtime(format!(
-                    "GPUBindGroup binding {binding} is duplicated"
-                )));
-            }
-            bindings_mask |= bit;
-            let buffer: AnyUserData = entry.get("buffer")?;
+            let binding = claim_bind_slot(&entry, &mut bindings_mask, None)?;
+            let buffer: AnyUserData = entry.get_field("buffer")?;
             let buffer = buffer.borrow::<GpuBuffer>()?.clone();
             if buffer.usage != GpuBufferUsage::Uniform {
                 return Err(Error::runtime(
@@ -3696,9 +3672,9 @@ fn install_gpu_canvas_globals_with_budget(
                 ));
             }
             let buffer_len = crate::SafeRefCell::safe_borrow(&*buffer.bytes)?.len();
-            let offset = entry.get::<Option<usize>>("offset")?.unwrap_or(0);
+            let offset = entry.get_field::<Option<usize>>("offset")?.unwrap_or(0);
             let size = entry
-                .get::<Option<usize>>("size")?
+                .get_field::<Option<usize>>("size")?
                 .unwrap_or_else(|| buffer_len.saturating_sub(offset));
             if size == 0 || offset.checked_add(size).is_none_or(|end| end > buffer_len) {
                 return Err(Error::runtime(format!(
@@ -3713,7 +3689,7 @@ fn install_gpu_canvas_globals_with_budget(
             });
         }
         let mut textures = Vec::new();
-        if let Some(entries) = descriptor.get::<Option<Table>>("textures")? {
+        if let Some(entries) = descriptor.get_field::<Option<Table>>("textures")? {
             for entry in entries.sequence_values::<Table>() {
                 if textures.len() >= 8 {
                     return Err(Error::runtime(
@@ -3722,18 +3698,12 @@ fn install_gpu_canvas_globals_with_budget(
                 }
                 let entry = entry?;
                 reject_unknown_fields(&entry, &["slot", "view"], "GPUBindGroup texture")?;
-                let binding: u32 = entry.get("slot")?;
-                if binding > MAX_GPU_CANVAS_BINDING_INDEX {
-                    return Err(Error::runtime("GPUBindGroup texture slot must be 0-7"));
-                }
-                let bit = 1u32 << binding;
-                if bindings_mask & bit != 0 {
-                    return Err(Error::runtime(format!(
-                        "GPUBindGroup binding {binding} is duplicated"
-                    )));
-                }
-                bindings_mask |= bit;
-                let view: AnyUserData = entry.get("view")?;
+                let binding = claim_bind_slot(
+                    &entry,
+                    &mut bindings_mask,
+                    Some("GPUBindGroup texture slot must be 0-7"),
+                )?;
+                let view: AnyUserData = entry.get_field("view")?;
                 textures.push(GpuTextureBinding {
                     binding,
                     view: view.borrow::<GpuTextureView>()?.clone(),
@@ -3741,7 +3711,7 @@ fn install_gpu_canvas_globals_with_budget(
             }
         }
         let mut samplers = Vec::new();
-        if let Some(entries) = descriptor.get::<Option<Table>>("samplers")? {
+        if let Some(entries) = descriptor.get_field::<Option<Table>>("samplers")? {
             for entry in entries.sequence_values::<Table>() {
                 if samplers.len() >= 8 {
                     return Err(Error::runtime(
@@ -3750,18 +3720,12 @@ fn install_gpu_canvas_globals_with_budget(
                 }
                 let entry = entry?;
                 reject_unknown_fields(&entry, &["slot", "sampler"], "GPUBindGroup sampler")?;
-                let binding: u32 = entry.get("slot")?;
-                if binding > MAX_GPU_CANVAS_BINDING_INDEX {
-                    return Err(Error::runtime("GPUBindGroup sampler slot must be 0-7"));
-                }
-                let bit = 1u32 << binding;
-                if bindings_mask & bit != 0 {
-                    return Err(Error::runtime(format!(
-                        "GPUBindGroup binding {binding} is duplicated"
-                    )));
-                }
-                bindings_mask |= bit;
-                let sampler: AnyUserData = entry.get("sampler")?;
+                let binding = claim_bind_slot(
+                    &entry,
+                    &mut bindings_mask,
+                    Some("GPUBindGroup sampler slot must be 0-7"),
+                )?;
+                let sampler: AnyUserData = entry.get_field("sampler")?;
                 samplers.push(GpuSamplerResourceBinding {
                     binding,
                     sampler: sampler.borrow::<GpuSampler>()?.clone(),
@@ -3781,6 +3745,31 @@ fn install_gpu_canvas_globals_with_budget(
         )
     })?;
     Ok(())
+}
+
+#[inline(never)]
+fn claim_bind_slot(
+    entry: &Table,
+    bindings_mask: &mut u32,
+    range_msg: Option<&str>,
+) -> Result<u32> {
+    let binding: u32 = entry.get_field("slot")?;
+    if binding > MAX_GPU_CANVAS_BINDING_INDEX {
+        return Err(match range_msg {
+            Some(msg) => Error::runtime(msg),
+            None => Error::runtime(format!(
+                "GPUBindGroup binding must be at most {MAX_GPU_CANVAS_BINDING_INDEX}"
+            )),
+        });
+    }
+    let bit = 1u32 << binding;
+    if *bindings_mask & bit != 0 {
+        return Err(Error::runtime(format!(
+            "GPUBindGroup binding {binding} is duplicated"
+        )));
+    }
+    *bindings_mask |= bit;
+    Ok(binding)
 }
 
 #[inline(never)]
@@ -3808,7 +3797,7 @@ fn install_constructor(
 }
 
 fn decode_buffer_usage(descriptor: &Table) -> Result<String> {
-    match descriptor.get::<Value>("usage")? {
+    match descriptor.get_field::<Value>("usage")? {
         Value::String(value) => Ok(value.to_str()?.to_owned()),
         Value::Table(values) if values.raw_len() == 1 => values.get(1),
         Value::Table(_) => Err(Error::runtime(
@@ -3820,34 +3809,9 @@ fn decode_buffer_usage(descriptor: &Table) -> Result<String> {
     }
 }
 
+#[inline(never)]
 fn validate_texture_format(format: &str) -> Result<()> {
-    if matches!(
-        format,
-        "r8unorm"
-            | "rg8unorm"
-            | "rgba8unorm"
-            | "bgra8unorm"
-            | "rgba16float"
-            | "rg16float"
-            | "r16float"
-            | "rgba32float"
-            | "rg32float"
-            | "r32float"
-            | "rgb10a2unorm"
-            | "rg11b10ufloat"
-            | "depth16unorm"
-            | "depth24plus-stencil8"
-            | "depth32float"
-            | "depth32float-stencil8"
-            | "bc1-rgba-unorm"
-            | "bc3-rgba-unorm"
-            | "bc7-rgba-unorm"
-            | "etc2-rgb8unorm"
-            | "etc2-rgba8unorm"
-            | "astc-4x4-unorm"
-            | "astc-6x6-unorm"
-            | "astc-8x8-unorm"
-    ) {
+    if matches!(format, "rg32float" | "r32float") || ore::texture_format_for_host(format).is_ok() {
         Ok(())
     } else {
         Err(Error::runtime(format!(
@@ -3856,15 +3820,14 @@ fn validate_texture_format(format: &str) -> Result<()> {
     }
 }
 
+#[inline(never)]
 fn optional_enum(
     descriptor: &Table,
     field: &str,
     default: &str,
     allowed: &[&str],
 ) -> Result<String> {
-    let value = descriptor
-        .get::<Option<String>>(field)?
-        .unwrap_or_else(|| default.into());
+    let value = opt_str_field(descriptor, field, default)?;
     if allowed.contains(&value.as_str()) {
         Ok(value)
     } else {
@@ -3872,18 +3835,9 @@ fn optional_enum(
     }
 }
 
+#[inline(never)]
 fn validate_compare(value: &str) -> Result<()> {
-    if matches!(
-        value,
-        "never"
-            | "less"
-            | "equal"
-            | "less-equal"
-            | "greater"
-            | "not-equal"
-            | "greater-equal"
-            | "always"
-    ) {
+    if ore::compare_for_host(value).is_ok() {
         Ok(())
     } else {
         Err(Error::runtime(format!(
@@ -3893,13 +3847,9 @@ fn validate_compare(value: &str) -> Result<()> {
 }
 
 fn decode_color_target(target: &Table) -> Result<GpuCanvasColorTarget> {
-    let format = target
-        .get::<Option<String>>("format")?
-        .unwrap_or_else(|| "rgba8unorm".into());
+    let format = opt_str_field(target, "format", "rgba8unorm")?;
     validate_texture_format(&format)?;
-    let write_mask = target
-        .get::<Option<String>>("writeMask")?
-        .unwrap_or_else(|| "rgba".into());
+    let write_mask = opt_str_field(target, "writeMask", "rgba")?;
     if !matches!(write_mask.as_str(), "" | "none" | "all" | "rgba")
         && write_mask
             .chars()
@@ -3910,7 +3860,7 @@ fn decode_color_target(target: &Table) -> Result<GpuCanvasColorTarget> {
         )));
     }
     let blend = target
-        .get::<Option<Table>>("blend")?
+        .get_field::<Option<Table>>("blend")?
         .map(|blend| decode_blend_state(&blend))
         .transpose()?;
     Ok(GpuCanvasColorTarget {
@@ -3925,7 +3875,7 @@ fn decode_pipeline_state(
     color_targets: Vec<GpuCanvasColorTarget>,
 ) -> Result<GpuCanvasPipelineState> {
     let depth_stencil = descriptor
-        .get::<Option<Table>>("depthStencil")?
+        .get_field::<Option<Table>>("depthStencil")?
         .map(|depth| decode_depth_stencil(descriptor, &depth))
         .transpose()?;
     let cull_mode = optional_enum(descriptor, "cullMode", "none", &["none", "front", "back"])?;
@@ -4008,9 +3958,7 @@ fn decode_depth_stencil(
         ],
         "GPU depthStencil",
     )?;
-    let format = descriptor
-        .get::<Option<String>>("format")?
-        .unwrap_or_else(|| "depth32float".into());
+    let format = opt_str_field(descriptor, "format", "depth32float")?;
     if !matches!(
         format.as_str(),
         "depth16unorm" | "depth24plus-stencil8" | "depth32float" | "depth32float-stencil8"
@@ -4019,23 +3967,17 @@ fn decode_depth_stencil(
             "invalid depth/stencil format '{format}'"
         )));
     }
-    let depth_compare = descriptor
-        .get::<Option<String>>("compare")?
-        .unwrap_or_else(|| "always".into());
+    let depth_compare = opt_str_field(descriptor, "compare", "always")?;
     validate_compare(&depth_compare)?;
     Ok(GpuCanvasDepthStencilState {
         format,
         depth_compare,
-        depth_write_enabled: descriptor.get::<Option<bool>>("write")?.unwrap_or(false),
-        depth_bias: descriptor.get::<Option<i32>>("depthBias")?.unwrap_or(0),
-        depth_bias_slope_scale: descriptor
-            .get::<Option<f32>>("depthBiasSlopeScale")?
-            .unwrap_or(0.0),
-        depth_bias_clamp: descriptor
-            .get::<Option<f32>>("depthBiasClamp")?
-            .unwrap_or(0.0),
-        stencil_front: decode_stencil_face(pipeline.get::<Option<Table>>("stencilFront")?)?,
-        stencil_back: decode_stencil_face(pipeline.get::<Option<Table>>("stencilBack")?)?,
+        depth_write_enabled: opt_bool_field(descriptor, "write", false)?,
+        depth_bias: descriptor.get_field::<Option<i32>>("depthBias")?.unwrap_or(0),
+        depth_bias_slope_scale: opt_f32_field(descriptor, "depthBiasSlopeScale", 0.0)?,
+        depth_bias_clamp: opt_f32_field(descriptor, "depthBiasClamp", 0.0)?,
+        stencil_front: decode_stencil_face(pipeline.get_field::<Option<Table>>("stencilFront")?)?,
+        stencil_back: decode_stencil_face(pipeline.get_field::<Option<Table>>("stencilBack")?)?,
         stencil_read_mask: opt_u32_field(pipeline, "stencilReadMask", 0xff)?,
         stencil_write_mask: opt_u32_field(pipeline, "stencilWriteMask", 0xff)?,
     })
@@ -4055,9 +3997,7 @@ fn decode_stencil_face(descriptor: Option<Table>) -> Result<GpuCanvasStencilFace
         &["compare", "failOp", "depthFailOp", "passOp"],
         "GPU stencil face",
     )?;
-    let compare = descriptor
-        .get::<Option<String>>("compare")?
-        .unwrap_or_else(|| "always".into());
+    let compare = opt_str_field(&descriptor, "compare", "always")?;
     validate_compare(&compare)?;
     let operations = &[
         "keep",
@@ -4079,7 +4019,24 @@ fn decode_stencil_face(descriptor: Option<Table>) -> Result<GpuCanvasStencilFace
 
 #[inline(never)]
 fn opt_u32_field(table: &Table, key: &str, default: u32) -> Result<u32> {
-    Ok(table.get::<Option<u32>>(key)?.unwrap_or(default))
+    Ok(table.get_field::<Option<u32>>(key)?.unwrap_or(default))
+}
+
+#[inline(never)]
+fn opt_f32_field(table: &Table, key: &str, default: f32) -> Result<f32> {
+    Ok(table.get_field::<Option<f32>>(key)?.unwrap_or(default))
+}
+
+#[inline(never)]
+fn opt_bool_field(table: &Table, key: &str, default: bool) -> Result<bool> {
+    Ok(table.get_field::<Option<bool>>(key)?.unwrap_or(default))
+}
+
+#[inline(never)]
+fn opt_str_field(table: &Table, key: &str, default: &str) -> Result<String> {
+    Ok(table
+        .get_field::<Option<String>>(key)?
+        .unwrap_or_else(|| default.to_owned()))
 }
 
 #[inline(never)]
@@ -4096,7 +4053,7 @@ fn reject_unknown_fields(table: &Table, allowed: &[&str], label: &str) -> Result
 }
 
 fn decode_vertex_layouts(descriptor: &Table) -> Result<Vec<GpuCanvasVertexLayout>> {
-    let layouts: Table = descriptor.get("vertexLayout")?;
+    let layouts: Table = descriptor.get_field("vertexLayout")?;
     let mut decoded = Vec::new();
     let mut shader_locations_mask: u32 = 0;
     let mut attribute_count: usize = 0;
@@ -4112,13 +4069,13 @@ fn decode_vertex_layouts(descriptor: &Table) -> Result<Vec<GpuCanvasVertexLayout
             &["stride", "stepMode", "attributes"],
             "GPU vertex layout",
         )?;
-        let stride: u64 = layout.get("stride")?;
+        let stride: u64 = layout.get_field("stride")?;
         if stride == 0 || stride > 2_048 {
             return Err(Error::runtime(
                 "GPU vertex layout stride must be between 1 and 2048 bytes",
             ));
         }
-        let source_attributes: Table = layout.get("attributes")?;
+        let source_attributes: Table = layout.get_field("attributes")?;
         let mut attributes = Vec::new();
         for attribute in source_attributes.sequence_values::<Table>() {
             attribute_count = attribute_count
@@ -4135,7 +4092,7 @@ fn decode_vertex_layouts(descriptor: &Table) -> Result<Vec<GpuCanvasVertexLayout
                 &["format", "slot", "offset"],
                 "GPU vertex attribute",
             )?;
-            let format: String = attribute.get("format")?;
+            let format: String = attribute.get_field("format")?;
             let format_size = match format.as_str() {
                 "float32" => 4,
                 "float32x2" => 8,
@@ -4149,7 +4106,7 @@ fn decode_vertex_layouts(descriptor: &Table) -> Result<Vec<GpuCanvasVertexLayout
                     )));
                 }
             };
-            let shader_location: u32 = attribute.get("slot")?;
+            let shader_location: u32 = attribute.get_field("slot")?;
             if shader_location >= MAX_GPU_CANVAS_VERTEX_ATTRIBUTES as u32 {
                 return Err(Error::runtime(format!(
                     "GPU vertex attribute slot must be less than {MAX_GPU_CANVAS_VERTEX_ATTRIBUTES}"
@@ -4162,7 +4119,7 @@ fn decode_vertex_layouts(descriptor: &Table) -> Result<Vec<GpuCanvasVertexLayout
                 )));
             }
             shader_locations_mask |= loc_bit;
-            let offset: u64 = attribute.get("offset")?;
+            let offset: u64 = attribute.get_field("offset")?;
             if offset
                 .checked_add(format_size)
                 .is_none_or(|end| end > stride)

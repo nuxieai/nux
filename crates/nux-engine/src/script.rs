@@ -14,7 +14,6 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use nux_kernels::math::mat2d::Mat2D;
@@ -378,7 +377,7 @@ pub struct ScriptEntry {
     size_cell: Rc<Cell<(f32, f32)>>,
     #[cfg(feature = "scripting-luau")]
     builtin_haptics: Rc<RefCell<Vec<ScriptHapticRequest>>>,
-    pub inputs: HashMap<String, ScriptInputValue>,
+    pub inputs: nux_render_api::compact_hash_map::CompactStringHashMap<ScriptInputValue>,
     video_inputs: CompactStringHashMap<Rc<RefCell<ScriptVideoBridge>>>,
     #[cfg(feature = "scripting-luau")]
     methods: Option<PreInternedMethods>,
@@ -408,7 +407,7 @@ impl ScriptEntry {
             size_cell: Rc::new(Cell::new((0.0, 0.0))),
             #[cfg(feature = "scripting-luau")]
             builtin_haptics: Rc::new(RefCell::new(Vec::new())),
-            inputs: HashMap::new(),
+            inputs: nux_render_api::compact_hash_map::CompactStringHashMap::new(),
             video_inputs: CompactStringHashMap::new(),
             #[cfg(feature = "scripting-luau")]
             methods: None,

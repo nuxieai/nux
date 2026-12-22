@@ -25,7 +25,7 @@
 use std::fmt;
 use std::mem;
 
-use primer_plan::compact_map::{CompactMap, CompactSet, EncodedKey, SortedVecMap};
+use primer_plan::compact_map::{CompactMap, CompactSet, EncodedKey, EncodedMap, SortedVecMap};
 
 use nux_machine::{
     CommandValue, ComponentView, Effect, Event, EventKind, Instance, InstanceView, Moment, Nested, Place, Side, Step, View, Write,
@@ -161,7 +161,7 @@ pub(crate) struct PeerDisplay {
     /// Text-field tracking, hover target, and scroll offsets scoped to this display.
     pub(crate) fields: Fields,
     pub(crate) hovered: CompactMap<u64, HoveredTarget>,
-    pub(crate) scroll_offsets: CompactMap<(u64, u64), (f32, f32)>,
+    pub(crate) scroll_offsets: EncodedMap<(u64, u64), (f32, f32)>,
     /// Active paused live motions per instance when primary holds a keyframes scrub.
     pub(crate) paused_scrub_motions: CompactMap<u64, Vec<(Vec<Step>, u64)>>,
     /// Active resumed scrub motions per instance on this peer display (`UNIV-8393`).
@@ -187,7 +187,7 @@ impl PeerDisplay {
             last_component: CompactMap::new(),
             fields: Fields::new(),
             hovered: CompactMap::new(),
-            scroll_offsets: CompactMap::new(),
+            scroll_offsets: EncodedMap::new(),
             paused_scrub_motions: CompactMap::new(),
             resume_motions: CompactMap::new(),
             scrub_defs: CompactMap::new(),
@@ -381,7 +381,7 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
     peer.places.retain(|id, _| live_ids.contains(id));
     peer.hovered
         .retain(|page, h| live_ids.contains(page) && live_ids.contains(&h.instance));
-    peer.scroll_offsets.retain(|(page, _), _| live_ids.contains(page));
+    peer.scroll_offsets.retain(|(page, _), _| live_ids.contains(&page));
     peer.paused_scrub_motions.retain(|id, _| live_ids.contains(id));
     peer.resume_motions.retain(|id, _| live_ids.contains(id));
     peer.scrub_defs.retain(|page, _| live_ids.contains(page));

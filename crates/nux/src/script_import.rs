@@ -925,6 +925,67 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
     }
 }
 
+/// Two-level ordered `(u64, u64) -> u32` index backed solely by `BTreeMap<u64, u32>`,
+/// avoiding a separate `BTreeMap<(u64, u64), u32>` monomorphization while preserving
+/// exact lexicographical `(scope_id, owner_id)` order and O(log N) operations.
+#[derive(Default)]
+struct PairU64Index {
+    outer: BTreeMap<u64, u32>,
+    inners: Vec<BTreeMap<u64, u32>>,
+    len: usize,
+}
+
+impl PairU64Index {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn clear(&mut self) {
+        self.outer.clear();
+        self.inners.clear();
+        self.len = 0;
+    }
+
+    fn get(&self, key: (u64, u64)) -> Option<u32> {
+        let &bi = self.outer.get(&key.0)?;
+        self.inners.get(bi as usize)?.get(&key.1).copied()
+    }
+
+    fn insert(&mut self, key: (u64, u64), val: u32) {
+        if let Some(&bi) = self.outer.get(&key.0)
+            && let Some(inner) = self.inners.get_mut(bi as usize)
+        {
+            if inner.insert(key.1, val).is_none() {
+                self.len = self.len.saturating_add(1);
+            }
+            return;
+        }
+        if let Ok(bi) = u32::try_from(self.inners.len()) {
+            let mut inner = BTreeMap::new();
+            inner.insert(key.1, val);
+            self.inners.push(inner);
+            self.outer.insert(key.0, bi);
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
+    fn into_ordered_entries(mut self) -> Vec<((u64, u64), u32)> {
+        let mut out = Vec::with_capacity(self.len);
+        for (hi, bi) in self.outer {
+            if let Some(inner) = self.inners.get_mut(bi as usize) {
+                for (lo, val) in std::mem::take(inner) {
+                    out.push(((hi, lo), val));
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Bounded O(1)-per-owner coalescing sink for nested `Input<Component>`
 /// sub-scene haptic commands and scope teardown drops.
 ///
@@ -937,8 +998,8 @@ struct NestedArtboardHaptics {
     next_seq: u64,
     pending_prepare: Option<u64>,
     dropped_scopes: BTreeMap<u64, u32>,
-    stopped_owners: BTreeMap<(u64, u64), u32>,
-    pending_play_index: BTreeMap<(u64, u64), u32>,
+    stopped_owners: PairU64Index,
+    pending_play_index: PairU64Index,
     pending_play_slots: Vec<Option<(u64, nux_engine::EngineHapticCommand)>>,
     pending_play_free: Vec<u32>,
 }
@@ -950,8 +1011,8 @@ impl NestedArtboardHaptics {
             next_seq: 0,
             pending_prepare: None,
             dropped_scopes: BTreeMap::new(),
-            stopped_owners: BTreeMap::new(),
-            pending_play_index: BTreeMap::new(),
+            stopped_owners: PairU64Index::new(),
+            pending_play_index: PairU64Index::new(),
             pending_play_slots: Vec::new(),
             pending_play_free: Vec::new(),
         }
@@ -971,10 +1032,9 @@ impl NestedArtboardHaptics {
             nux_engine::EngineHapticCommandKind::Stop { owner_id } => {
                 let key = (scope_id, *owner_id);
                 self.stopped_owners.insert(key, 0);
-                // Tombstone the slot instead of removing from the BTreeMap so
-                // `(u64, u64)` does not monomorphize B-tree rebalancing/remove
-                // machinery; `drain_events` clears the map every frame.
-                if let Some(&slot) = self.pending_play_index.get(&key)
+                // Tombstone the slot instead of removing from the index so
+                // `drain_events` clears everything in one pass every frame.
+                if let Some(slot) = self.pending_play_index.get(key)
                     && let Ok(idx) = usize::try_from(slot)
                     && let Some(cell) = self.pending_play_slots.get_mut(idx)
                 {
@@ -984,7 +1044,7 @@ impl NestedArtboardHaptics {
             nux_engine::EngineHapticCommandKind::Preset { owner_id, .. }
             | nux_engine::EngineHapticCommandKind::Pulses { owner_id, .. } => {
                 let key = (scope_id, *owner_id);
-                if let Some(&slot) = self.pending_play_index.get(&key)
+                if let Some(slot) = self.pending_play_index.get(key)
                     && let Ok(idx) = usize::try_from(slot)
                     && let Some(cell) = self.pending_play_slots.get_mut(idx)
                 {
@@ -1060,7 +1120,7 @@ impl NestedArtboardHaptics {
                 },
             });
         }
-        for (scope_id, owner_id) in stopped_owners.into_keys() {
+        for ((scope_id, owner_id), _) in stopped_owners.into_ordered_entries() {
             if dropped_scopes.contains_key(&scope_id) {
                 continue;
             }
@@ -1073,6 +1133,7 @@ impl NestedArtboardHaptics {
             });
         }
         let mut plays: Vec<(u64, u64, nux_engine::EngineHapticCommand)> = pending_play_index
+            .into_ordered_entries()
             .into_iter()
             .filter_map(|((scope_id, _), slot)| {
                 if dropped_scopes.contains_key(&scope_id) {

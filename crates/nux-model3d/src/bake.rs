@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use crate::error::ReadError;
 use crate::math::{self, Matrix};
@@ -675,7 +676,13 @@ fn try_bake_model_with_validated_images(
 
     let mut meshes: Vec<BakedMesh> = Vec::new();
     type MeshCacheKey = (usize, usize, Option<usize>, Option<Vec<u32>>);
-    let mut mesh_cache: HashMap<MeshCacheKey, usize> = HashMap::new();
+    let mut mesh_cache_index: HashMap<u64, u32> = HashMap::new();
+    let mut mesh_cache_buckets: Vec<Vec<(MeshCacheKey, usize)>> = Vec::new();
+    let hash_mesh_key = |k: &MeshCacheKey| -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut h);
+        h.finish()
+    };
     if model.draws.len() > MAX_BAKED_DRAWS {
         return Err(ReadError::TooLarge);
     }
@@ -705,7 +712,12 @@ fn try_bake_model_with_validated_images(
                 .collect::<Vec<u32>>()
         });
         let key = (draw.mesh, draw.primitive, draw.skin, weights_key);
-        let mesh_index = if let Some(&existing) = mesh_cache.get(&key) {
+        let key_hash = hash_mesh_key(&key);
+        let existing_mesh = mesh_cache_index
+            .get(&key_hash)
+            .and_then(|&bi| mesh_cache_buckets.get(bi as usize))
+            .and_then(|bucket| bucket.iter().find(|(k, _)| *k == key).map(|(_, idx)| *idx));
+        let mesh_index = if let Some(existing) = existing_mesh {
             existing
         } else {
             let skinning = draw
@@ -733,7 +745,14 @@ fn try_bake_model_with_validated_images(
                 indices,
                 local_center,
             });
-            mesh_cache.insert(key, idx);
+            if let Some(&bi) = mesh_cache_index.get(&key_hash)
+                && let Some(bucket) = mesh_cache_buckets.get_mut(bi as usize)
+            {
+                bucket.push((key, idx));
+            } else if let Ok(bi) = u32::try_from(mesh_cache_buckets.len()) {
+                mesh_cache_buckets.push(vec![(key, idx)]);
+                mesh_cache_index.insert(key_hash, bi);
+            }
             idx
         };
 

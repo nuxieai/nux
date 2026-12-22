@@ -503,9 +503,9 @@ fn command_buffer_media_assets_with(
         return out;
     }
 
-    let mut seen_images: primer_plan::compact_map::CompactSet<&str> =
+    let mut seen_images: primer_plan::compact_map::CompactSet<String> =
         primer_plan::compact_map::CompactSet::new();
-    let mut seen_videos: primer_plan::compact_map::CompactSet<&str> =
+    let mut seen_videos: primer_plan::compact_map::CompactSet<String> =
         primer_plan::compact_map::CompactSet::new();
     let mut offset = HEADER_LEN;
     while offset < total {
@@ -592,11 +592,15 @@ fn command_buffer_media_assets_with(
                     && let Ok(name) = core::str::from_utf8(name_bytes)
                 {
                     if is_video {
-                        if seen_videos.insert(name) {
-                            out.videos.push(name.to_owned());
+                        if !seen_videos.contains(name) {
+                            let owned = name.to_owned();
+                            seen_videos.insert(owned.clone());
+                            out.videos.push(owned);
                         }
-                    } else if seen_images.insert(name) {
-                        out.images.push(name.to_owned());
+                    } else if !seen_images.contains(name) {
+                        let owned = name.to_owned();
+                        seen_images.insert(owned.clone());
+                        out.images.push(owned);
                     }
                 }
             }

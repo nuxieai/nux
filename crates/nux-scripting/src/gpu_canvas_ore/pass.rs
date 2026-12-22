@@ -144,9 +144,7 @@ fn ore_pass_set_pipeline(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
         .into_host());
     }
     let context = context_vm(ctx)?;
-    crate::SafeRefCell::safe_borrow(&*context)
-        .map_err(Error::into_host)?
-        .clearLastError();
+    clear_context_last_error(&context)?;
     if let Some(pass) = this.pass() {
         pass.setPipeline(Some(&pipeline.resource));
     }
@@ -155,12 +153,7 @@ fn ore_pass_set_pipeline(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
     {
         groups.flush(pass);
     }
-    let error = crate::SafeRefCell::safe_borrow(&*context)
-        .map_err(Error::into_host)?
-        .lastError();
-    if !error.is_empty() {
-        return Err(Error::runtime(format!("setPipeline: {error}")).into_host());
-    }
+    check_context_last_error(&context, "setPipeline")?;
     this.draw_bindings.setPipeline(Some(&pipeline.resource));
     this.pipeline_set = true;
     Ok(0)
@@ -285,9 +278,7 @@ fn ore_pass_set_bind_group(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
         return Ok(0);
     }
     if let Some(context) = context.as_ref() {
-        crate::SafeRefCell::safe_borrow(&**context)
-            .map_err(Error::into_host)?
-            .clearLastError();
+        clear_context_last_error(context)?;
     }
     if let Some(pass) = this.pass() {
         pass.setBindGroup(
@@ -302,12 +293,7 @@ fn ore_pass_set_bind_group(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
         );
     }
     if let Some(context) = context.as_ref() {
-        let error = crate::SafeRefCell::safe_borrow(&**context)
-            .map_err(Error::into_host)?
-            .lastError();
-        if !error.is_empty() {
-            return Err(Error::runtime(format!("setBindGroup: {error}")).into_host());
-        }
+        check_context_last_error(context, "setBindGroup")?;
     }
     this.draw_bindings.setBindGroup(group, Some(&bg.resource));
     this.hold_group(&bg);
