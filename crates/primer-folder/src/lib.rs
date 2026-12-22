@@ -991,6 +991,9 @@ pub struct Built {
     /// folder (covering built-in `nux/*` capabilities and external `@capability`
     /// metadata).
     pub required_capabilities: Vec<String>,
+    /// Deterministic, deduplicated, sorted external-library host widget tag names
+    /// instantiated in reachable production views (`tag <name> host="..."`).
+    pub used_library_widgets: Vec<String>,
     /// Whether this Experience uses any Phase 1 haptic feature (`haptic`
     /// action statements, `keyframes` `haptic` tracks, `hapticPrepare`, or
     /// `device.supportsHaptics`), requiring PRMP v34 and native/web haptic support.
@@ -1406,6 +1409,7 @@ fn finish_compile(
         entry_events,
         web_entry_event,
         required_capabilities: program.required_capabilities.clone(),
+        used_library_widgets: program.used_library_widgets.clone(),
         has_haptics,
         warnings: host.warnings,
         tests: host.tests,

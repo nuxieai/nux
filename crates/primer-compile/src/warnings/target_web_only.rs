@@ -240,7 +240,7 @@ fn inspect_element(program: &Checked, component_file: usize, element: &ElementDe
         }
         for ev in meter.each(&app.events) {
             if matches!(
-                ev.event,
+                ev.event.as_str(),
                 words::app::PLAN_EVENT_CONTEXTMENU
                     | words::app::PLAN_EVENT_DBLCLICK
                     | words::app::PLAN_EVENT_KEYDOWN

@@ -348,18 +348,19 @@ pub struct ElementDecl {
 /// One desktop or host-module event handler on an element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppEventDecl {
-    /// Source span of the event attribute (`key=on_key`, `dblclick=open`, etc.).
+    /// Source span of the event attribute (`key=on_key`, `dblclick=open`, `on_select=pick`, etc.).
     pub span: Span,
     /// Authored attribute name (`"hover"`, `"contextmenu"`, `"dblclick"`,
-    /// `"key"`, `"keyup"`, or host module event name).
-    pub attr_name: &'static str,
+    /// `"key"`, `"keyup"`, host module event name, or declared widget event name).
+    pub attr_name: String,
     /// Plan `HandlerRow` event name (`"hover"`, `"contextmenu"`, `"dblclick"`,
-    /// `"keydown"`, `"keyup"`, or host module event name).
-    pub event: &'static str,
+    /// `"keydown"`, `"keyup"`, host module event name, or declared widget event name).
+    pub event: String,
     /// Action or action prop invoked when the event fires.
     pub press: Press,
-    /// Whether the handler passes a single trailing runtime payload parameter.
-    pub has_payload: bool,
+    /// Number of trailing runtime payload parameters (`0`, `1`, or `N` tuple
+    /// elements unpacked from an array event payload).
+    pub payload_count: usize,
 }
 
 /// One static or reactive `data-*` attribute or host-module custom prop.
@@ -381,8 +382,12 @@ pub struct AppDataAttr {
 /// Extended interaction, popover/invoker, and host-module metadata on an [`ElementDecl`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppElementDecl {
-    /// Registered `[modules]` tag name when this element is a host module leaf.
+    /// Registered `[modules]` tag name or imported library widget tag name when
+    /// this element is a host module / library widget leaf.
     pub host_module_tag: Option<String>,
+    /// `true` when `host_module_tag` originates from an external library
+    /// `tag <name> host="..."` widget declaration rather than `[modules]`.
+    pub host_module_is_widget: bool,
     /// `hatch="<name>"` escape hatch identifier.
     pub hatch: Option<String>,
     /// `popover="auto" | "manual"`.

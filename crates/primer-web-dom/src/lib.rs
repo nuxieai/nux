@@ -71,6 +71,11 @@ pub struct CompileOptions {
     /// `PRMP` plan to Web DOM. Defaults to `false` (fail closed for untrusted
     /// customer Experiences and sandboxed Workspace Tools).
     pub allow_host_features: bool,
+    /// When `true`, authorizes external-library host widget tags
+    /// (`tag <name> host="..."` marked with `HOST_MODULE_KIND_LIBRARY_WIDGET`)
+    /// and their typed props when lowering a `PRMP` plan to Web DOM,
+    /// independently of [`Self::allow_host_features`]. Defaults to `false`.
+    pub allow_library_widgets: bool,
 }
 
 /// Errors produced when decoding or compiling a `PRMP` plan to web DOM output.
@@ -566,17 +571,77 @@ fn validate_supported_dom_subset(
     options: &CompileOptions,
 ) -> Result<(), WebDomError> {
     if !options.allow_host_features {
-        for obj in &tables.element_objects {
-            if obj.kind == keys::TYPE_HOST_MODULE {
-                return Err(WebDomError::Unsupported(
-                    "custom host module tags require CompileOptions::allow_host_features".to_owned(),
-                ));
+        // Identify element indices that are library widgets (`HOST_MODULE_KIND_LIBRARY_WIDGET`),
+        // which are admitted when `options.allow_library_widgets` is `true` while
+        // `hatch=`, `data-*`, and `[modules]` custom tags remain strictly blocked.
+        let mut library_widget_elements: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        if options.allow_library_widgets {
+            for (el_idx, el) in tables.elements.iter().enumerate() {
+                let start = el.objects.start as usize;
+                let end = start.saturating_add(el.objects.len as usize);
+                if let Some(objs) = tables.element_objects.get(start..end) {
+                    let is_library_widget = objs.iter().any(|obj| {
+                        if obj.kind != keys::TYPE_HOST_MODULE {
+                            return false;
+                        }
+                        let c_start = obj.constants.start as usize;
+                        let c_end = c_start.saturating_add(obj.constants.len as usize);
+                        tables.constants.get(c_start..c_end).is_some_and(|consts| {
+                            consts.iter().any(|c| {
+                                c.property == keys::PROP_HOST_MODULE_KIND
+                                    && c.value
+                                        == primer_plan::EngineValue::Unsigned(
+                                            keys::HOST_MODULE_KIND_LIBRARY_WIDGET,
+                                        )
+                            })
+                        })
+                    });
+                    if is_library_widget {
+                        library_widget_elements.insert(el_idx);
+                    }
+                }
             }
-            if obj.kind == keys::TYPE_DATA_ATTR {
-                return Err(WebDomError::Unsupported(
-                    "data-* and host module attributes require CompileOptions::allow_host_features"
-                        .to_owned(),
-                ));
+        }
+        for (el_idx, el) in tables.elements.iter().enumerate() {
+            let start = el.objects.start as usize;
+            let end = start.saturating_add(el.objects.len as usize);
+            let Some(objs) = tables.element_objects.get(start..end) else {
+                continue;
+            };
+            let is_admitted_widget =
+                options.allow_library_widgets && library_widget_elements.contains(&el_idx);
+            for obj in objs {
+                if obj.kind == keys::TYPE_HOST_MODULE && !is_admitted_widget {
+                    return Err(WebDomError::Unsupported(
+                        "custom host module tags require CompileOptions::allow_host_features"
+                            .to_owned(),
+                    ));
+                }
+                if obj.kind == keys::TYPE_DATA_ATTR {
+                    let c_start = obj.constants.start as usize;
+                    let c_end = c_start.saturating_add(obj.constants.len as usize);
+                    let attr_name = tables
+                        .constants
+                        .get(c_start..c_end)
+                        .and_then(|consts| {
+                            consts.iter().find_map(|c| {
+                                if c.property == keys::PROP_DATA_ATTR_NAME {
+                                    if let primer_plan::EngineValue::Text(s_id) = c.value {
+                                        return tables.string(s_id);
+                                    }
+                                }
+                                None
+                            })
+                        })
+                        .unwrap_or("");
+                    if !is_admitted_widget || attr_name.starts_with("data-") {
+                        return Err(WebDomError::Unsupported(
+                            "data-* and host module attributes require CompileOptions::allow_host_features"
+                                .to_owned(),
+                        ));
+                    }
+                }
             }
         }
         for constant in &tables.constants {
@@ -642,7 +707,11 @@ fn validate_supported_dom_subset(
         ));
     }
 
-    validate_supported_view_handlers(tables, options.allow_host_features)?;
+    validate_supported_view_handlers(
+        tables,
+        options.allow_host_features,
+        options.allow_library_widgets,
+    )?;
 
     Ok(())
 }

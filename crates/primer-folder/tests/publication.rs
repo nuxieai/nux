@@ -1547,6 +1547,7 @@ fn bundle_manifest_v2_publishes_external_metadata_and_template_capabilities() {
         name: "acme/workspace@1",
         standalone: true,
         allow_host_features: false,
+        allow_library_widgets: true,
         require_declared_capabilities: true,
         shipped: ShippedAdmission::Allowlist {
             libraries: &[],

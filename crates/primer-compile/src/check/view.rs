@@ -1855,6 +1855,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         let mut host_module_tag: Option<String> = None;
+        let mut library_widget_declared: Option<usize> = None;
         // unmetered: a fixed list of words
         let tag: &'static str = if let Some(known) = words::TAGS.iter().copied().find(|known| *known == written) {
             known
@@ -1876,6 +1877,39 @@ impl<'a> Checker<'a> {
             } else if self.is_shader_paint_tag(declared) {
                 self.check_shader_paint(component, file, element, named);
                 return None;
+            } else if self.is_library_widget_tag(declared) {
+                if !self.catalog.allows_library_widgets() {
+                    let lib_path = self
+                        .tags
+                        .get(declared)
+                        .and_then(|info| self.files.get(info.file))
+                        .map_or("", |f| f.path);
+                    let message = format!(
+                        "`{written}` from `{lib_path}` is a library host widget, which is not admitted under catalog `{}`",
+                        self.catalog.as_str()
+                    );
+                    self.refuse(
+                        file,
+                        element.tag.span,
+                        ids::CATALOG_LIBRARY_DISALLOWED,
+                        message,
+                        ids::CATALOG_LIBRARY_DISALLOWED.remedy(),
+                    );
+                    return None;
+                }
+                let canonical_name = self
+                    .tags
+                    .get(declared)
+                    .map(|info| info.syntax.name.text.clone())
+                    .unwrap_or_else(|| written.to_owned());
+                if !self.in_non_production
+                    && let Some(info) = self.components.get_mut(component)
+                {
+                    info.library_widget_uses.push((declared, element.tag.span));
+                }
+                host_module_tag = Some(canonical_name);
+                library_widget_declared = Some(declared);
+                "box"
             } else {
                 // A tag a library brings in: it goes with the element it
                 // names, and is no node of the view ([`Self::view_tag`]).
@@ -2213,8 +2247,47 @@ impl<'a> Checker<'a> {
                     ChangeKind::Text
                 };
                 change = self.changed(component, &attribute.value, change_kind);
+            } else if let Some(widget_idx) = library_widget_declared
+                && let Some(widget_event_params) = {
+                    let count = self.tags.get(widget_idx).map_or(0, |info| info.widget_events.len());
+                    let mut found = None;
+                    for ev_i in self.meter.each(0..count) {
+                        if let Some(ev) = self.tags.get(widget_idx).and_then(|info| info.widget_events.get(ev_i))
+                            && ev.name == name
+                        {
+                            found = Some(ev.params.clone());
+                            break;
+                        }
+                    }
+                    found
+                }
+            {
+                if let Some(ev) = self.app_event_many(
+                    component,
+                    attribute.span,
+                    name,
+                    name,
+                    &widget_event_params,
+                    &attribute.value,
+                ) {
+                    app_events.push(ev);
+                }
+            } else if let Some(widget_idx) = library_widget_declared
+                && let Some(prop_ty) = self.tags.get(widget_idx).and_then(|info| {
+                    info.widget_props_by_name
+                        .get(name)
+                        .and_then(|&prop_idx| info.widget_props.get(prop_idx))
+                        .map(|field| field.ty.clone())
+                })
+            {
+                if let Some(attr) =
+                    self.library_widget_prop_attr(component, file, attribute, &prop_ty)
+                {
+                    app_data_attrs.push(attr);
+                }
             } else if self.allow_host_modules
                 && is_host_module
+                && library_widget_declared.is_none()
                 && let Some(&ev_name) = words::app::HOST_MODULE_EVENTS.iter().find(|known| **known == name) // unmetered: five words
             {
                 if let Some(ev) = self.app_event(component, attribute.span, ev_name, ev_name, Some(Ty::Text), &attribute.value) {
@@ -2624,7 +2697,7 @@ impl<'a> Checker<'a> {
                 if let Some(loaded) = scene3d_loaded.as_ref().filter(|loaded| loaded.cached.analysis.contract_known) {
                     self.scene3d_unknown_input(file, tag, loaded, &attribute.name);
                 }
-            } else if self.allow_host_modules && is_host_module {
+            } else if self.allow_host_modules && is_host_module && library_widget_declared.is_none() {
                 if let Some(attr) = self.app_data_attr(component, file, attribute) {
                     app_data_attrs.push(attr);
                 }
@@ -2907,6 +2980,31 @@ impl<'a> Checker<'a> {
             let (at, word) = node_word(first);
             let message = format!("this `{tag}` holds `{word}` beneath it, and a `{tag}` holds nothing");
             self.refuse(file, at, ids::CONTROL_CHILDREN, message, ids::CONTROL_CHILDREN.remedy());
+        }
+        if let Some(widget_idx) = library_widget_declared {
+            let prop_count = self.tags.get(widget_idx).map_or(0, |info| info.widget_props.len());
+            let mut missing_props: Vec<String> = Vec::new();
+            for prop_i in self.meter.each(0..prop_count) {
+                if let Some(field) = self.tags.get(widget_idx).and_then(|info| info.widget_props.get(prop_i))
+                    && !matches!(field.ty, Ty::Optional(_))
+                    && !given.contains_key(field.name.text.as_str())
+                {
+                    missing_props.push(field.name.text.clone());
+                }
+            }
+            for prop_name in self.meter.each(missing_props) {
+                let display_tag = element.tag.text.as_str();
+                let message = format!(
+                    "this `{display_tag}` is missing required attribute `{prop_name}=`"
+                );
+                self.refuse(
+                    file,
+                    element.tag.span,
+                    ids::TAG_MISSING,
+                    message,
+                    ids::TAG_MISSING.remedy(),
+                );
+            }
         }
         if let Some(first) = element.children.first().filter(|_| is_host_module) {
             let (at, word) = node_word(first);
@@ -3309,6 +3407,7 @@ impl<'a> Checker<'a> {
         let is_host_module = host_module_tag.is_some();
         let app_decl = out::AppElementDecl {
             host_module_tag,
+            host_module_is_widget: library_widget_declared.is_some(),
             hatch: app_hatch,
             popover,
             popover_span,
@@ -8274,9 +8373,75 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// App-profile (`profile = "app"`) helper for desktop and host-module event
-    /// attributes that invoke an action with either 0 runtime payload args or
-    /// 1 trailing typed payload arg (`payload_ty`).
+    /// Checks a declared prop on an external-library host widget against its
+    /// declared Primer type (`expected_ty`), preserving full type inference
+    /// (for `none`, empty lists `[]`, enums, and compound shapes) and encoding
+    /// compound values via `DATA_ATTR_KIND_VALUE`.
+    fn library_widget_prop_attr(
+        &mut self,
+        component: usize,
+        file: usize,
+        attribute: &'a syn::Attribute,
+        expected_ty: &Ty,
+    ) -> Option<out::AppDataAttr> {
+        use primer_plan::property::{ValueKind, app_keys};
+        let mut cx = self.cx(Site::Component(component));
+        let expr = self.expr(&mut cx, &attribute.value, Some(Want::Hint(expected_ty)));
+        if is_poison(&expr.ty) || is_poison(expected_ty) {
+            return None;
+        }
+        if expr.ty != *expected_ty {
+            let message = format!(
+                "`{}=` takes a `{}`, and this is `{}`",
+                attribute.name.text,
+                self.show(expected_ty),
+                self.show(&expr.ty)
+            );
+            self.refuse(
+                file,
+                attribute.value.span,
+                ids::TYPE_MISMATCH,
+                message,
+                ids::TYPE_MISMATCH.remedy(),
+            );
+            return None;
+        }
+        let (kind, kind_tag, expr, force_bound) = match &expr.ty {
+            Ty::Text => (ValueKind::Text, app_keys::DATA_ATTR_KIND_STRING, expr, false),
+            Ty::Number => (ValueKind::Text, app_keys::DATA_ATTR_KIND_NUMBER, expr, false),
+            Ty::Boolean => (ValueKind::Bool, app_keys::DATA_ATTR_KIND_BOOL, expr, false),
+            Ty::Enum(_) => (
+                ValueKind::Text,
+                app_keys::DATA_ATTR_KIND_STRING,
+                out::Expr {
+                    span: expr.span,
+                    ty: Ty::Text,
+                    kind: out::ExprKind::As(Box::new(expr)),
+                },
+                false,
+            ),
+            _ => (ValueKind::Text, app_keys::DATA_ATTR_KIND_VALUE, expr, true),
+        };
+        let value = if force_bound || self.not_written_out(&expr).is_some() {
+            Shown::Bound(expr)
+        } else {
+            Shown::Fixed(expr)
+        };
+        let binding_key = format!("$app:{}", attribute.name.text);
+        self.meter.charge(binding_key.len());
+        Some(out::AppDataAttr {
+            span: attribute.span,
+            name: attribute.name.clone(),
+            binding_key,
+            kind,
+            kind_tag,
+            value,
+        })
+    }
+
+    /// App-profile helper for desktop and host-module event attributes that
+    /// invoke an action with either 0 runtime payload args or 1 trailing typed
+    /// payload arg (`payload_ty`).
     fn app_event(
         &mut self,
         component: usize,
@@ -8286,79 +8451,102 @@ impl<'a> Checker<'a> {
         payload_ty: Option<Ty>,
         value: &'a syn::Expr,
     ) -> Option<out::AppEventDecl> {
+        let single = payload_ty.map(|ty| [ty]);
+        let payload_tys: &[Ty] = single.as_ref().map_or(&[], |arr| arr.as_slice());
+        self.app_event_many(component, attr_span, attr_name, plan_event, payload_tys, value)
+    }
+
+    /// Generalized host-module / library-widget event helper supporting 0, 1,
+    /// or `N` trailing typed runtime payload parameters.
+    fn app_event_many(
+        &mut self,
+        component: usize,
+        attr_span: Span,
+        attr_name: &str,
+        plan_event: &str,
+        payload_tys: &[Ty],
+        value: &'a syn::Expr,
+    ) -> Option<out::AppEventDecl> {
         let mut cx = self.later(Site::Component(component));
         let file = self.site_file(Site::Component(component));
         let span = value.span;
         let (name, arguments) = called(value).unwrap_or(("", &[]));
+        let payload_len = payload_tys.len();
         match self.runnable(&cx, value, true, true, super::flow::Offer::Press(component))? {
             Runnable::Request(_) => None,
             Runnable::Action(action) => {
                 let count = self.receive_count(Some(component), action);
-                let wants_payload = payload_ty.as_ref().is_some_and(|want| {
-                    arguments.len().saturating_add(1) == count
-                        && count > 0
-                        && {
-                            let last = self.receive(Some(component), action, count.saturating_sub(1));
-                            last == *want || is_poison(&last)
+                let takes_trailing = payload_len > 0
+                    && arguments.len().saturating_add(payload_len) == count;
+                if takes_trailing {
+                    for offset in self.meter.each(0..payload_len) {
+                        let Some(want) = payload_tys.get(offset) else { continue };
+                        let actual = self.receive(
+                            Some(component),
+                            action,
+                            arguments.len().saturating_add(offset),
+                        );
+                        if actual != *want && !is_poison(&actual) && !is_poison(want) {
+                            let message = format!(
+                                "`{attr_name}=` passes a `{}` at payload position {}, and `{name}` takes a `{}` there",
+                                self.show(want),
+                                offset.saturating_add(1),
+                                self.show(&actual)
+                            );
+                            self.refuse(file, span, ids::EVENT_ACTION, message, ids::EVENT_ACTION.remedy());
+                            return None;
                         }
-                });
-                if !wants_payload
-                    && let Some(want) = payload_ty.as_ref()
-                    && arguments.len().saturating_add(1) == count
-                    && count > 0
-                {
-                    let last = self.receive(Some(component), action, count.saturating_sub(1));
-                    let message = format!(
-                        "`{attr_name}=` passes a `{}` (or nothing), and `{name}` takes a `{}` last",
-                        self.show(want),
-                        self.show(&last)
-                    );
-                    self.refuse(file, span, ids::EVENT_ACTION, message, ids::EVENT_ACTION.remedy());
-                    return None;
+                    }
                 }
-                let expected_count = if wants_payload { count.saturating_sub(1) } else { count };
+                let payload_count = if takes_trailing { payload_len } else { 0 };
+                let expected_count = count.saturating_sub(payload_count);
                 let arguments = self.in_order(&mut cx, span, name, arguments, expected_count, move |checker: &Self, index| {
                     (checker.receive(Some(component), action, index), checker.receives_why(Some(component), action, index))
                 });
                 Some(out::AppEventDecl {
                     span: attr_span,
-                    attr_name,
-                    event: plan_event,
+                    attr_name: attr_name.to_owned(),
+                    event: plan_event.to_owned(),
                     press: Press::Action { span, action, arguments },
-                    has_payload: wants_payload,
+                    payload_count,
                 })
             }
             Runnable::Prop(prop) => {
                 let takes = self.prop_takes(&cx, name, span, prop)?;
                 let count = takes.len();
-                let wants_payload = payload_ty.as_ref().is_some_and(|want| {
-                    arguments.len().saturating_add(1) == count
-                        && takes.last().is_some_and(|last| last == want || is_poison(last))
-                });
-                if !wants_payload
-                    && let Some(want) = payload_ty.as_ref()
-                    && arguments.len().saturating_add(1) == count
-                    && let Some(last) = takes.last()
-                {
-                    let message = format!(
-                        "`{attr_name}=` passes a `{}` (or nothing), and `{name}` takes a `{}` last",
-                        self.show(want),
-                        self.show(last)
-                    );
-                    self.refuse(file, span, ids::EVENT_ACTION, message, ids::EVENT_ACTION.remedy());
-                    return None;
+                let takes_trailing = payload_len > 0
+                    && arguments.len().saturating_add(payload_len) == count;
+                if takes_trailing {
+                    for offset in self.meter.each(0..payload_len) {
+                        let Some(want) = payload_tys.get(offset) else { continue };
+                        if let Some(actual) = takes.get(arguments.len().saturating_add(offset))
+                            && actual != want
+                            && !is_poison(actual)
+                            && !is_poison(want)
+                        {
+                            let message = format!(
+                                "`{attr_name}=` passes a `{}` at payload position {}, and `{name}` takes a `{}` there",
+                                self.show(want),
+                                offset.saturating_add(1),
+                                self.show(actual)
+                            );
+                            self.refuse(file, span, ids::EVENT_ACTION, message, ids::EVENT_ACTION.remedy());
+                            return None;
+                        }
+                    }
                 }
-                let expected_count = if wants_payload { count.saturating_sub(1) } else { count };
+                let payload_count = if takes_trailing { payload_len } else { 0 };
+                let expected_count = count.saturating_sub(payload_count);
                 let expected = self.action_prop_why(Some(component), prop);
                 let arguments = self.in_order(&mut cx, span, name, arguments, expected_count, move |_: &Self, index| {
                     (takes.get(index).cloned().unwrap_or_else(poison), expected)
                 });
                 Some(out::AppEventDecl {
                     span: attr_span,
-                    attr_name,
-                    event: plan_event,
+                    attr_name: attr_name.to_owned(),
+                    event: plan_event.to_owned(),
                     press: Press::Prop { span, prop, arguments },
-                    has_payload: wants_payload,
+                    payload_count,
                 })
             }
         }

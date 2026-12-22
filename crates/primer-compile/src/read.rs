@@ -26,7 +26,7 @@ use crate::refusals::{
 use crate::syntax::{
     Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element,
     Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Node, Nodes, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
-     Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
+     Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, TagEvent, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
     StepCase, ThenAt, Typed, Unit, Use, UseName, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
 };
 use crate::take_clock::SwipeDirection;
@@ -1623,7 +1623,7 @@ macro_rules! owns_beneath {
         })*
     };
 }
-owns_beneath!(Field, Vec<Attribute>, Schedule, Heard, TestStep, ThemeToken, FontFace, Answer, Name, BlendEntry);
+owns_beneath!(Field, TagEvent, Vec<Attribute>, Schedule, Heard, TestStep, ThemeToken, FontFace, Answer, Name, BlendEntry);
 
 /// The line beneath `on`: the action, and how often it may start an
 /// Experience ([`heard_line`]).
@@ -2221,7 +2221,34 @@ impl Reader<'_> {
         let word = cursor.since(at);
         let name = cursor.name("the tag's name")?;
         let attributes = cursor.attributes()?;
-        Ok(Tag { span: line.block(), word, name, attributes, fields: self.fields(&line.children, true), comments: noted(line) })
+        let mut field_lines = Vec::new();
+        let mut events = Vec::new();
+        for child in &line.children {
+            if !written_as_field(child) && first_word(child).as_deref() == Some(words::EVENT) {
+                let read = (|| -> Read<TagEvent> {
+                    let mut c = start(child)?;
+                    c.expect_word(words::EVENT)?;
+                    let ev_name = c.name("the event's name")?;
+                    let parameters = c.parameters((&child.text, child.start))?;
+                    c.finish()?;
+                    childless(child, "a tag event")?;
+                    Ok(TagEvent {
+                        span: child.own(),
+                        name: ev_name,
+                        parameters,
+                        comments: noted(child),
+                    })
+                })();
+                match self.item(child, read) {
+                    Ok(ev) => events.push(ev),
+                    Err(_) => self.lost.push(broken_first(child, true)),
+                }
+            } else {
+                field_lines.push(child.clone());
+            }
+        }
+        let fields = self.fields(&field_lines, true);
+        Ok(Tag { span: line.block(), word, name, attributes, fields, events, comments: noted(line) })
     }
 
     /// A frame of a `keyframes` block: its head, `from`, `to`, a percent

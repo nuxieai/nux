@@ -7311,13 +7311,17 @@ impl<'p> Emit<'p> {
                 writing.set(layout, app_keys::PROP_COMMAND_NAME, V::String(command.clone()));
             }
             if let Some(tag_name) = &app.host_module_tag {
-                writing.push(
-                    app_keys::TYPE_HOST_MODULE,
-                    vec![
-                        property(parent_id, V::Uint(at)),
-                        property(app_keys::PROP_HOST_MODULE_TAG, V::String(tag_name.clone())),
-                    ],
-                );
+                let mut props = vec![
+                    property(parent_id, V::Uint(at)),
+                    property(app_keys::PROP_HOST_MODULE_TAG, V::String(tag_name.clone())),
+                ];
+                if app.host_module_is_widget {
+                    props.push(property(
+                        app_keys::PROP_HOST_MODULE_KIND,
+                        V::Uint(app_keys::HOST_MODULE_KIND_LIBRARY_WIDGET),
+                    ));
+                }
+                writing.push(app_keys::TYPE_HOST_MODULE, props);
             }
             for attr in self.m().each(&app.data_attrs) {
                 let mut props = vec![

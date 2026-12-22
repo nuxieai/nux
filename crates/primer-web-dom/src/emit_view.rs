@@ -51,6 +51,7 @@ pub(crate) fn is_explicit_scroll_element(tables: &Tables, objects: &[ElementObje
 pub(crate) fn validate_supported_view_handlers(
     tables: &Tables,
     allow_host_features: bool,
+    allow_library_widgets: bool,
 ) -> Result<(), WebDomError> {
     let empty_modals = BTreeSet::new();
     for (idx, comp) in tables.components.iter().enumerate() {
@@ -157,7 +158,19 @@ pub(crate) fn validate_supported_view_handlers(
             if detect_canvas_island_object(objects).is_some() {
                 continue;
             }
-            let supported = if allow_host_features && detect_host_module_tag(tables, objects).is_some() {
+            let is_library_widget = objects.iter().any(|obj| {
+                obj.kind == keys::TYPE_HOST_MODULE
+                    && object_constants(tables, obj).iter().any(|c| {
+                        c.property == keys::PROP_HOST_MODULE_KIND
+                            && c.value
+                                == primer_plan::EngineValue::Unsigned(
+                                    keys::HOST_MODULE_KIND_LIBRARY_WIDGET,
+                                )
+                    })
+            });
+            let supported = if (allow_library_widgets || allow_host_features) && is_library_widget {
+                true
+            } else if allow_host_features && detect_host_module_tag(tables, objects).is_some() {
                 is_host_module_event(ev_name)
                     || is_app_desktop_event(ev_name)
                     || ev_name == primer_plan::TAP_EVENT
@@ -3425,6 +3438,10 @@ fn collect_data_attrs<'a>(
                         format!("() => (Boolean({expr}) ? \"true\" : \"false\")"),
                         format!("() => Boolean({expr})"),
                     ),
+                    keys::DATA_ATTR_KIND_VALUE => (
+                        "\"\"".to_owned(),
+                        format!("() => ({expr})"),
+                    ),
                     _ => (
                         format!("() => String({expr})"),
                         format!("() => String({expr})"),
@@ -3841,7 +3858,23 @@ fn emit_host_module_element(
     }
 
     let mut mod_handlers: Vec<String> = Vec::new();
-    for ev_name in ["selection", "change", "ready", "fault", "message"] {
+    let mut emitted_mod_events: std::collections::HashSet<&str> =
+        std::collections::HashSet::new();
+    for &h_id in handlers {
+        let Some(ev_name) = tables
+            .handlers
+            .get(h_id.index())
+            .and_then(|row| tables.string(row.event))
+        else {
+            continue;
+        };
+        if matches!(
+            ev_name,
+            primer_plan::TAP_EVENT | "hover" | "contextmenu" | "dblclick" | "keydown" | "keyup"
+        ) || !emitted_mod_events.insert(ev_name)
+        {
+            continue;
+        }
         if let Some(cb) = emit_handler_callback(
             tables,
             handlers,
