@@ -2077,86 +2077,20 @@ fn preview_literal_depth(program: &Checked, written: &syn::Expr, checked: &Expr,
     }
 }
 
-/// The top-level name declared by `decl`, if any (used to detect shadowing of
-/// built-in shapes such as `Failure`).
-fn declaration_name(decl: &syn::Declaration) -> Option<&str> {
-    match decl {
-        syn::Declaration::Shape(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Component(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Function(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Resource(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Send(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Derive(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Event(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Style(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Keyframes(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Tag(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Theme(_) | syn::Declaration::Font(_) | syn::Declaration::Haptic(_) => None,
-    }
-}
-
 /// Every shape emitted into the plan, with its plan type id, declared name,
-/// declaring file, field names, and the folder files where it is in scope by
-/// name. Pre-indexes per-file imports and top-level declarations once so each
-/// emitted shape populates `in_files` without rescanning `program.files`.
-fn map_shapes(program: &Checked, read: &[syn::Parsed], shape_types: &[Option<primer_plan::TypeId>]) -> Vec<MapShape> {
-    let mut user_files: Vec<u32> = Vec::new();
-    let mut importers: HashMap<(&str, &str), Vec<u32>> = HashMap::new();
-    let mut declared_in: HashMap<&str, HashSet<u32>> = HashMap::new();
-
-    for (file_index, file_info) in program.files.iter().enumerate() {
-        if file_info.is_library() {
-            continue;
-        }
-        let fi = u32::try_from(file_index).unwrap_or(u32::MAX);
-        user_files.push(fi);
-        if let Some(parsed) = read.get(file_index) {
-            for used in &parsed.file.uses {
-                let from = used.from.text.as_str();
-                for item in &used.names {
-                    let list = importers.entry((from, item.name.text.as_str())).or_default();
-                    if list.last().copied() != Some(fi) {
-                        list.push(fi);
-                    }
-                }
-            }
-            for decl in &parsed.file.declarations {
-                if let Some(name) = declaration_name(decl) {
-                    declared_in.entry(name).or_default().insert(fi);
-                }
-            }
-        }
-    }
-
+/// declaring file, field names, and the folder files where it is in scope
+/// according to the checker's resolved file scopes (including aliases,
+/// re-exports, relative imports, and built-in shadowing).
+fn map_shapes(program: &Checked, _read: &[syn::Parsed], shape_types: &[Option<primer_plan::TypeId>]) -> Vec<MapShape> {
     let mut out = Vec::new();
     for (shape_index, decl) in program.shapes.iter().enumerate() {
         let Some(Some(plan_ty)) = shape_types.get(shape_index) else { continue };
-        let decl_file = decl.file.0;
-        let decl_file_u32 = u32::try_from(decl_file).unwrap_or(u32::MAX);
-        let decl_info = program.files.get(decl_file);
-        let decl_path = decl_info.map_or("", |f| f.path.as_str());
-        let decl_shipped = decl_info.is_none_or(|f| f.is_library());
-        let built_in = decl_path == "nux/built_in";
-        let in_files = if built_in {
-            let explicit = importers.get(&(decl_path, decl.name.text.as_str()));
-            let shadowed = declared_in.get(decl.name.text.as_str());
-            user_files
-                .iter()
-                .copied()
-                .filter(|fi| {
-                    explicit.is_some_and(|list| list.binary_search(fi).is_ok())
-                        || !shadowed.is_some_and(|set| set.contains(fi))
-                })
-                .collect()
-        } else {
-            let mut files = importers.get(&(decl_path, decl.name.text.as_str())).cloned().unwrap_or_default();
-            if !decl_shipped
-                && let Err(pos) = files.binary_search(&decl_file_u32)
-            {
-                files.insert(pos, decl_file_u32);
-            }
-            files
-        };
+        let decl_file_u32 = u32::try_from(decl.file.0).unwrap_or(u32::MAX);
+        let in_files: Vec<u32> = decl
+            .in_files
+            .iter()
+            .map(|f| u32::try_from(f.0).unwrap_or(u32::MAX))
+            .collect();
         out.push(MapShape {
             ty: plan_ty.0,
             name: decl.name.text.clone(),

@@ -165,7 +165,7 @@ impl<'a> Checker<'a> {
     /// A `theme`: its tokens are named in every file. An Experience has
     /// one; a second is refused (`syntax.twice`), and so is a token named
     /// twice.
-    pub(super) fn declare_theme(&mut self, file: usize, theme: &'a syn::Theme) {
+    pub(super) fn declare_theme(&mut self, file: usize, theme: &'a syn::Theme, exported: bool, package_visible: bool) {
         if let Some((first_file, first)) = self.theme {
             let message = format!("an Experience has one `{}`, and this is a second", words::THEME);
             let also = vec![Seen { file: first_file, at: first, note: format!("the first `{}` is here", words::THEME) }];
@@ -173,6 +173,8 @@ impl<'a> Checker<'a> {
             return;
         }
         self.theme = Some((file, theme.word));
+        self.theme_exported = exported;
+        self.theme_package_visible = package_visible;
         for token in self.meter.each(&theme.tokens) {
             if let Some(&first) = self.token_names.get(token.name.text.as_str()) {
                 let at = self.tokens.get(first).map(|info| info.syntax.name.span);
@@ -1322,7 +1324,7 @@ impl<'a> Checker<'a> {
             }
             (_, syn::ExprKind::Text(text)) => return self.look_text(file, property, takes, text, TextAt::Written { quoted: value.span }),
             (_, syn::ExprKind::None) => {
-                if self.word_value(takes, words::NONE).is_some() {
+                if self.word_value(file, takes, words::NONE).is_some() {
                     self.look_unquoted(file, property, takes, value.span, Some(value));
                 } else {
                     self.look_takes(file, property, takes, NotMember::Bare(words::NONE), value.span, None);
@@ -1522,7 +1524,7 @@ impl<'a> Checker<'a> {
             return Some((color.clone(), color.clone()));
         }
         if let syn::ExprKind::Name(word) = &value.kind
-            && let Some(token) = self.token_names.get(word.as_str()).and_then(|&token| self.tokens.get(token))
+            && let Some((_, token)) = self.visible_token(file, word.as_str())
         {
             self.meter.charge(word.len());
             let token = token.syntax;
@@ -1752,7 +1754,7 @@ impl<'a> Checker<'a> {
                 None
             }
             Literal::Word(word) => {
-                let shown = self.word_value(takes, word);
+                let shown = self.word_value(file, takes, word);
                 if shown.is_none() {
                     self.wrong_word(file, property, takes, NotMember::Quoted(word), at);
                 }
@@ -1807,12 +1809,12 @@ impl<'a> Checker<'a> {
 
     /// A word a property takes: one of its words, or a token of the theme
     /// where a color goes. A weight takes no word: it is its number.
-    pub(super) fn word_value(&self, takes: Takes, word: &str) -> Option<Shown> {
+    pub(super) fn word_value(&self, file: usize, takes: Takes, word: &str) -> Option<Shown> {
         self.meter.charge(word.len());
         match takes {
             Takes::Keyword(known) if known.contains(&word) => Some(Shown::Keyword(word.to_string())), // unmetered: a fixed list of words
             Takes::BorderStyles if words::BORDER_STYLES.contains(&word) => Some(Shown::Keyword(word.to_string())), // unmetered: a fixed list of words
-            Takes::Color | Takes::BorderColors => self.token_names.get(word).map(|&token| Shown::Token(TokenId(token))),
+            Takes::Color | Takes::BorderColors => self.visible_token(file, word).map(|(token, _)| Shown::Token(TokenId(token))),
             // A text style's name, which `font` gives as the style's size
             // and weight ([`Checker::text_style`]).
             Takes::TextStyle => TextStyle::named(word).map(|_| Shown::Keyword(word.to_string())),
@@ -2176,7 +2178,8 @@ impl<'a> Checker<'a> {
     /// (`name.unknown`). A word the property takes is that word, whatever
     /// another file declares.
     fn meant_a_name(&mut self, component: usize, takes: Takes, word: &str) -> bool {
-        if takes == Takes::Family || self.word_value(takes, word).is_some() {
+        let file = self.site_file(Site::Component(component));
+        if takes == Takes::Family || self.word_value(file, takes, word).is_some() {
             return false;
         }
         if matches!(takes, Takes::Color | Takes::BorderColors) && (self.tops_lost || self.broken_tops.contains(word)) {
@@ -2214,7 +2217,7 @@ impl<'a> Checker<'a> {
             }
             return;
         }
-        if self.word_value(takes, word).is_some() {
+        if self.word_value(file, takes, word).is_some() {
             self.look_unquoted(file, property, takes, at, None);
             return;
         }
@@ -2265,7 +2268,7 @@ impl<'a> Checker<'a> {
         match takes {
             Takes::Family => self.unknown_font(file, property, word, at),
             Takes::TextStyle if self.font_names.contains_key(word) => self.style_not_family(file, property, written, at),
-            Takes::Color | Takes::BorderColors if self.tokens.is_empty() => self.look_takes(file, property, takes, written, at, None),
+            Takes::Color | Takes::BorderColors if !self.theme_visible_in(file) || self.tokens.is_empty() => self.look_takes(file, property, takes, written, at, None),
             Takes::Keyword(_) | Takes::BorderStyles | Takes::Color | Takes::BorderColors | Takes::TextStyle | Takes::TextSize => {
                 self.look_not_member(file, property, takes, written, at)
             }
@@ -2388,7 +2391,13 @@ impl<'a> Checker<'a> {
         let known: Vec<&'a str> = match takes {
             Takes::Keyword(known) => known.to_vec(), // unmetered: a fixed list of a property's words
             Takes::BorderStyles => words::BORDER_STYLES.to_vec(), // unmetered: a fixed list of four words
-            Takes::Color | Takes::BorderColors => self.meter.each(&self.tokens).map(|info| info.syntax.name.text.as_str()).collect(),
+            Takes::Color | Takes::BorderColors => {
+                if self.theme_visible_in(file) {
+                    self.meter.each(&self.tokens).map(|info| info.syntax.name.text.as_str()).collect()
+                } else {
+                    Vec::new()
+                }
+            }
             _ => words::TEXT_STYLES.to_vec(), // unmetered: the fixed list of the phone's text styles
         };
         let quoted: Vec<String> = self.meter.each(&known).map(|known| words::quoted(known).unwrap_or_default()).collect();

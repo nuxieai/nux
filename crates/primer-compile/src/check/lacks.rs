@@ -71,13 +71,24 @@ use crate::words;
 /// [`Class`], each in the order of the files' paths.
 type Runs<T> = [Vec<T>; CLASSES.len()];
 
+/// One publicly exported item available from `provider_file` under `name`
+/// (either declared directly there or re-exported via `export use`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExportEntry<'a> {
+    pub(super) provider_file: usize,
+    pub(super) name: &'a str,
+    pub(super) item: Item,
+}
+
 /// The indexes a read a file lacks is answered from, built once
 /// ([`Checker::index_tops`], [`Checker::index_shipped`]), and the refusal
 /// each file holds for each word it lacks.
 #[derive(Default)]
 pub(super) struct Tops<'a> {
-    /// Each name declared at the top of a file read, and its declarations.
-    by_name: HashMap<&'a str, Runs<Item>>,
+    /// Each publicly exported name across files read, and its providers in path order.
+    by_name: HashMap<&'a str, Runs<ExportEntry<'a>>>,
+    /// For each file read, its publicly exported `(name, item)` pairs in deterministic order.
+    by_file: Vec<Vec<(&'a str, Item)>>,
     /// The files read, in the order of their paths, the built-in file
     /// left out: what a name spelled near a word is looked for in
     /// ([`Checker::near_not_brought`]).
@@ -118,18 +129,18 @@ struct Pending {
 
 /// One declaration a read may mean.
 #[derive(Debug, Clone, Copy)]
-enum Candidate {
-    /// A declaration of the word itself, in a file read.
-    Named(Item),
+enum Candidate<'a> {
+    /// A publicly exported item (direct or re-exported) in a file read.
+    Named(ExportEntry<'a>),
     /// A declaration of the word itself, in a library no `use` reaches.
     Shipped(usize),
 }
 
-/// What a read a file lacks may mean, borrowed from the indexes.
-struct Meant<'s> {
-    /// The declarations of the word in the files read, for each class the
+/// What a read a file lacks may mean, filtered to providers accessible from the requesting file.
+struct Meant<'a, 's> {
+    /// The accessible exports of the word in the files read, for each class the
     /// place takes.
-    runs: [&'s [Item]; CLASSES.len()],
+    runs: [Vec<ExportEntry<'a>>; CLASSES.len()],
     /// The declarations of the word in the libraries no `use` reaches, for
     /// each class the place takes.
     shipped: [&'s [usize]; CLASSES.len()],
@@ -137,17 +148,17 @@ struct Meant<'s> {
 }
 
 impl<'a> Checker<'a> {
-    /// Builds the indexes of the files read, once, after every file's names
-    /// are declared: a sort of the files by path, then one walk over each
-    /// file's declarations.
-    pub(super) fn index_tops(&mut self) {
+    /// Builds the indexes of the files read from their resolved public exports
+    /// (including `export use` re-exports and aliases), once, in path order.
+    pub(super) fn index_tops(&mut self, mut exports: Vec<HashMap<&'a str, super::Exported>>) {
         let count = self.files.len();
         let mut by_path: Vec<usize> = self.meter.each(0..count).collect();
         // The sort, charged a unit a file beside the walk above.
         self.meter.charge(count);
         let path = |file: usize| self.files.get(file).map_or("", |info| info.path);
         by_path.sort_by(|&one, &other| path(one).cmp(path(other))); // unmetered: charged above
-        let mut by_name: HashMap<&'a str, Runs<Item>> = HashMap::new();
+        let mut by_name: HashMap<&'a str, Runs<ExportEntry<'a>>> = HashMap::new();
+        let mut by_file: Vec<Vec<(&'a str, Item)>> = self.meter.each(0..count).map(|_| Vec::new()).collect();
         let mut order = Vec::new();
         for &file in self.meter.each(&by_path) {
             let Some(info) = self.files.get(file) else { continue };
@@ -160,33 +171,35 @@ impl<'a> Checker<'a> {
             {
                 continue;
             }
-            if info.external && (info.private_module || !self.catalog.admits_external_library(info.path)) {
+            if info.external && !self.catalog.admits_external_library(info.path) {
                 continue;
             }
-            let explicit_exports = info.syntax.has_explicit_exports();
             order.push(file);
-            for (decl_idx, declaration) in self.meter.each(info.syntax.declarations.iter().enumerate()) {
-                if explicit_exports && !info.syntax.is_declaration_exported(decl_idx) {
-                    continue;
-                }
-                let Some(name) = near::declared_name(declaration) else { continue };
-                let name = name.text.as_str();
+            let Some(file_exports) = exports.get_mut(file).map(std::mem::take) else { continue };
+            self.meter.charge(file_exports.len());
+            let sorted_exports = file_exports.into_sorted_by(|a, b| a.0.cmp(b.0));
+            let mut entries: Vec<(&'a str, Item)> = Vec::new();
+            for (name, exported) in self.meter.each(sorted_exports) {
+                let super::Exported::Item(item) = exported else { continue };
                 if info.shipped && !self.catalog.admits_shipped_item(info.path, name) {
                     continue;
                 }
-                // A name declared twice in a file is its first declaration.
-                let Some(&item) = info.declared.get(name) else { continue };
                 let Some(class) = self.class(item) else { continue };
+                entries.push((name, item));
+                let entry = ExportEntry { provider_file: file, name, item };
                 let runs = by_name.entry(name).or_default();
-                if let Some(run) = runs.get_mut(class as usize) {
-                    if run.last() != Some(&item) {
-                        run.push(item);
-                    }
+                if let Some(run) = runs.get_mut(class as usize)
+                    && run.last() != Some(&entry)
+                {
+                    run.push(entry);
                 }
+            }
+            if let Some(slot) = by_file.get_mut(file) {
+                *slot = entries;
             }
         }
         let pending = self.meter.each(0..count).map(|_| HashMap::new()).collect();
-        self.tops = Tops { by_name, order, shipped: None, pending };
+        self.tops = Tops { by_name, by_file, order, shipped: None, pending };
     }
 
     /// Builds the index of the libraries the compiler ships that no `use`
@@ -346,18 +359,29 @@ impl<'a> Checker<'a> {
     }
 
     /// The candidates for `word`, read at `cx` by a place that takes what
-    /// `reads` says, borrowed from the indexes: `None` when there are none.
-    /// A lookup for the name in each index.
-    fn meant<'s>(&'s self, cx: &Cx<'a>, word: &str, reads: Reads) -> Option<Meant<'s>> {
+    /// `reads` says, filtered to providers the file at `cx` can legally import:
+    /// `None` when there are none.
+    fn meant<'s>(&'s self, cx: &Cx<'a>, word: &str, reads: Reads) -> Option<Meant<'a, 's>> {
         let takes = |class: Class| self.place_takes(cx, reads, class);
+        let importer_file = cx.names();
         self.meter.charge(word.len());
-        let mut meant = Meant { runs: [&[]; CLASSES.len()], shipped: [&[]; CLASSES.len()], count: 0 };
+        let mut meant = Meant {
+            runs: std::array::from_fn(|_| Vec::new()),
+            shipped: [&[]; CLASSES.len()],
+            count: 0,
+        };
         let shipped = self.tops.shipped.as_ref();
         if let Some(all) = self.tops.by_name.get(word) {
             for ((slot, run), &class) in meant.runs.iter_mut().zip(all.iter()).zip(CLASSES.iter()) { // unmetered: the classes, a fixed list
                 if takes(class) {
-                    *slot = run.as_slice();
-                    meant.count = meant.count.saturating_add(run.len());
+                    let accessible: Vec<ExportEntry<'a>> = self
+                        .meter
+                        .each(run.iter())
+                        .copied()
+                        .filter(|entry| self.file_can_import(importer_file, entry.provider_file))
+                        .collect();
+                    meant.count = meant.count.saturating_add(accessible.len());
+                    *slot = accessible;
                 }
             }
         }
@@ -389,13 +413,13 @@ impl<'a> Checker<'a> {
     /// The first [`MAX_LISTED`] candidates of `meant`, in the order of the
     /// files' paths: its lists merged, each already in that order, the
     /// first such list on a tie.
-    fn first_candidates(&self, meant: &Meant<'_>) -> Vec<Candidate> {
+    fn first_candidates(&self, meant: &Meant<'a, '_>) -> Vec<Candidate<'a>> {
         // Every list, as a way to read its `index`th candidate.
         let lists = CLASSES.len().saturating_mul(2);
-        let at = |list: usize, index: usize| -> Option<Candidate> {
+        let at = |list: usize, index: usize| -> Option<Candidate<'a>> {
             let classes = CLASSES.len();
             if list < classes {
-                meant.runs.get(list)?.get(index).map(|&item| Candidate::Named(item))
+                meant.runs.get(list)?.get(index).map(|&entry| Candidate::Named(entry))
             } else {
                 meant.shipped.get(list - classes)?.get(index).map(|&declared| Candidate::Shipped(declared))
             }
@@ -403,7 +427,7 @@ impl<'a> Checker<'a> {
         let mut next = vec![0usize; lists]; // unmetered: a slot for each list, a fixed count
         let mut out = Vec::new();
         while out.len() < MAX_LISTED && self.meter.charge(1) {
-            let mut best: Option<(&str, usize, Candidate)> = None;
+            let mut best: Option<(&str, usize, Candidate<'a>)> = None;
             for (list, &index) in next.iter().enumerate() { // unmetered: the lists, a fixed count, one unit a step
                 let Some(candidate) = at(list, index) else { continue };
                 let path = self.path_of(candidate);
@@ -420,13 +444,12 @@ impl<'a> Checker<'a> {
         out
     }
 
-    /// The path of the file or library a candidate is declared in.
-    fn path_of(&self, candidate: Candidate) -> &str {
-        let file = match candidate {
-            Candidate::Named(item) => self.declared_at(item).map(|(file, _)| file),
-            Candidate::Shipped(declared) => return self.shipped_at(declared).map_or("", |(path, _, _)| path),
-        };
-        file.and_then(|file| self.files.get(file)).map_or("", |info| info.path)
+    /// The path of the file or library a candidate is exported from.
+    fn path_of(&self, candidate: Candidate<'a>) -> &str {
+        match candidate {
+            Candidate::Named(entry) => self.files.get(entry.provider_file).map_or("", |info| info.path),
+            Candidate::Shipped(declared) => self.shipped_at(declared).map_or("", |(path, _, _)| path),
+        }
     }
 
     /// The library a declaration of a library no `use` reaches is in, its
@@ -437,31 +460,30 @@ impl<'a> Checker<'a> {
         Some((*shipped.paths.get(declaration.library)?, declaration.name.as_str(), declaration.class))
     }
 
-    /// The name a `use` of a candidate brings in, and where it is declared
-    /// when that is a file read.
-    fn brought(&self, candidate: Candidate) -> Option<(&str, Option<(usize, &'a syn::Name)>)> {
+    /// The name a `use` of a candidate brings in, and where its underlying
+    /// declaration lives when that is a file read.
+    fn brought(&self, candidate: Candidate<'a>) -> Option<(&str, Option<(usize, &'a syn::Name)>)> {
         match candidate {
-            Candidate::Named(item) => self.declared_at(item).map(|(file, name)| (name.text.as_str(), Some((file, name)))),
+            Candidate::Named(entry) => Some((entry.name, self.declared_at(entry.item))),
             Candidate::Shipped(declared) => self.shipped_at(declared).map(|(_, name, _)| (name, None)),
         }
     }
 
-    /// Whether a candidate is declared in a library (shipped or external).
-    fn from_library(&self, candidate: Candidate) -> bool {
-        let file = match candidate {
-            Candidate::Named(item) => self.declared_at(item).map(|(file, _)| file),
-            Candidate::Shipped(_) => return true,
-        };
-        file.and_then(|file| self.files.get(file)).is_some_and(|info| info.is_library())
+    /// Whether a candidate is exported from a library (shipped or external).
+    fn from_library(&self, candidate: Candidate<'a>) -> bool {
+        match candidate {
+            Candidate::Named(entry) => self.files.get(entry.provider_file).is_some_and(|info| info.is_library()),
+            Candidate::Shipped(_) => true,
+        }
     }
 
     /// What a candidate is, for a message: "a component declared in
     /// `done.pr`", "a function from `"nuxie/time"`"
     /// ([`near::declared_where`]).
-    fn described(&self, candidate: Candidate) -> String {
+    fn described(&self, candidate: Candidate<'a>) -> String {
         let at = near::declared_where(self.path_of(candidate), self.from_library(candidate));
         match candidate {
-            Candidate::Named(item) => format!("{} {at}", self.class(item).map_or("what was refused", denotes_class)),
+            Candidate::Named(entry) => format!("{} {at}", self.class(entry.item).map_or("what was refused", denotes_class)),
             Candidate::Shipped(declared) => format!("{} {at}", self.shipped_at(declared).map_or("what was refused", |(_, _, class)| denotes_class(class))),
         }
     }
@@ -480,7 +502,7 @@ impl<'a> Checker<'a> {
     /// [`MAX_LISTED`] and a count of the rest, each declared in a file read
     /// among its other places; and with one candidate, the line that
     /// brings it in.
-    fn lacking(&self, cx: &Cx<'a>, word: &str, at: Span, meant: &Meant<'_>) -> Raised {
+    fn lacking(&self, cx: &Cx<'a>, word: &str, at: Span, meant: &Meant<'a, '_>) -> Raised {
         let listed = self.first_candidates(meant);
         let mut described: Vec<String> = self.meter.each(listed.iter()).map(|&candidate| self.described(candidate)).collect();
         let also = self
@@ -530,7 +552,7 @@ impl<'a> Checker<'a> {
     /// has none. None where the line would not bring it in: the name it
     /// brings in names something in the file already ([`Self::names_here`]),
     /// or the path holds what quoted text cannot ([`words::quoted`]).
-    fn use_edit(&self, cx: &Cx<'a>, candidate: Candidate) -> Option<Edit> {
+    fn use_edit(&self, cx: &Cx<'a>, candidate: Candidate<'a>) -> Option<Edit> {
         // A line of a test file: the line goes in another file than the
         // refusal's, and a test file takes none.
         if cx.written_elsewhere() {
@@ -555,7 +577,7 @@ impl<'a> Checker<'a> {
     /// the file already ([`Self::names_here`]), or the path holds what
     /// quoted text cannot ([`words::quoted`]). The one writing of it, for
     /// an edit and for a fix that says it.
-    fn use_line(&self, cx: &Cx<'a>, candidate: Candidate) -> Option<String> {
+    fn use_line(&self, cx: &Cx<'a>, candidate: Candidate<'a>) -> Option<String> {
         let (name, _) = self.brought(candidate)?;
         if self.names_here(cx, name) {
             return None;
@@ -616,31 +638,23 @@ impl<'a> Checker<'a> {
         // steps).
         let free = |name: &str| !self.names_here(cx, name) && !self.refused_may_declare(cx, name);
         let mut found = Nearest::default();
-        let mut keep = |candidate: Candidate, name, key| {
+        let mut keep = |candidate: Candidate<'a>, name, key| {
             if free(name) && self.use_line(cx, candidate).is_some() {
                 found.see(key, candidate, name);
             }
         };
-        // The files read, each in the order its declarations are written.
+        let importer_file = cx.names();
+        // The files read, each in the order its public exports are sorted.
         for (rank, &file) in self.meter.each(self.tops.order.iter().enumerate()) {
+            if !self.file_can_import(importer_file, file) {
+                continue;
+            }
             let Some(info) = self.files.get(file) else { continue };
-            let explicit_exports = info.syntax.has_explicit_exports();
-            for (decl_idx, declaration) in self.meter.each(info.syntax.declarations.iter().enumerate()) {
-                if explicit_exports && !info.syntax.is_declaration_exported(decl_idx) {
-                    continue;
-                }
-                let Some(name) = near::declared_name(declaration) else { continue };
-                // A name declared twice in a file is its first declaration.
-                let Some(&item) = info.declared.get(name.text.as_str()) else { continue };
-                if self.declared_at(item).is_none_or(|(_, first)| first.span != name.span) {
-                    continue;
-                }
-                let name = name.text.as_str();
-                if info.shipped && !self.catalog.admits_shipped_item(info.path, name) {
-                    continue;
-                }
+            let Some(entries) = self.tops.by_file.get(file) else { continue };
+            for &(name, item) in self.meter.each(entries.iter()) {
                 if near_word(name) && self.class(item).is_some_and(takes) {
-                    keep(Candidate::Named(item), name, (info.path, rank));
+                    let entry = ExportEntry { provider_file: file, name, item };
+                    keep(Candidate::Named(entry), name, (info.path, rank));
                 }
             }
         }
@@ -658,7 +672,7 @@ impl<'a> Checker<'a> {
         let Nearest { first, second, count } = found;
         let (_, first, name) = first?;
         let file = cx.file();
-        let also = |candidate: Candidate| {
+        let also = |candidate: Candidate<'a>| {
             self.brought(candidate).and_then(|(_, place)| place).map(|(file, declared)| Seen { file, at: declared.span, note: format!("`{}` is declared here", declared.text) })
         };
         let Some((_, second, other)) = second else {
@@ -691,14 +705,14 @@ impl<'a> Checker<'a> {
 /// the path they are declared in (then the order the files are walked
 /// in), each with the name it is written with, and how many in all.
 #[derive(Default)]
-struct Nearest<'k> {
-    first: Option<((&'k str, usize), Candidate, &'k str)>,
-    second: Option<((&'k str, usize), Candidate, &'k str)>,
+struct Nearest<'a, 'k> {
+    first: Option<((&'k str, usize), Candidate<'a>, &'k str)>,
+    second: Option<((&'k str, usize), Candidate<'a>, &'k str)>,
     count: usize,
 }
 
-impl<'k> Nearest<'k> {
-    fn see(&mut self, key: (&'k str, usize), candidate: Candidate, name: &'k str) {
+impl<'a, 'k> Nearest<'a, 'k> {
+    fn see(&mut self, key: (&'k str, usize), candidate: Candidate<'a>, name: &'k str) {
         self.count = self.count.saturating_add(1);
         let seen = Some((key, candidate, name));
         match (&self.first, &self.second) {

@@ -84,7 +84,7 @@ fn component_names(files: &[(String, String)]) -> BTreeSet<String> {
             }
         }
         for used in &read.file.uses {
-            names.extend(used.names.iter().map(|name| name.text.clone()));
+            names.extend(used.names.iter().map(|name| name.local().text.clone()));
         }
     }
     names

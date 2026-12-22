@@ -118,6 +118,12 @@ pub enum PackageGraphError {
     },
     /// `[exports]` referenced a `.pr` file missing from the package, or a file path was invalid.
     InvalidPackageFile { package: String, message: String },
+    /// Two packages expose the same public module specifier (for example `acme` + `ui.pr` vs `acme/ui` + `main.pr`).
+    DuplicatePublicSpecifier {
+        specifier: String,
+        first_package: String,
+        second_package: String,
+    },
     /// Hard graph count, depth, or file limit exceeded.
     LimitExceeded(String),
 }
@@ -183,6 +189,14 @@ impl fmt::Display for PackageGraphError {
             Self::InvalidPackageFile { package, message } => {
                 write!(f, "invalid package `{package}`: {message}")
             }
+            Self::DuplicatePublicSpecifier {
+                specifier,
+                first_package,
+                second_package,
+            } => write!(
+                f,
+                "ambiguous public module specifier `{specifier}` exported by both `{first_package}` and `{second_package}`"
+            ),
             Self::LimitExceeded(message) => write!(f, "package graph limit exceeded: {message}"),
         }
     }
@@ -351,6 +365,8 @@ pub fn resolve_package_graph(
     }
 
     let mut resolved: BTreeMap<String, ResolvedNode> = BTreeMap::new();
+    let mut visited_locations: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_packages: BTreeSet<String> = BTreeSet::new();
     let mut visiting: Vec<String> = Vec::new();
     let mut direct_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -366,6 +382,8 @@ pub fn resolve_package_graph(
             0,
             resolver,
             &mut visiting,
+            &mut seen_packages,
+            &mut visited_locations,
             &mut resolved,
             &mut direct_deps,
         )?;
@@ -374,9 +392,27 @@ pub fn resolve_package_graph(
     let mut packages = Vec::with_capacity(resolved.len());
     let mut prefixes = Vec::with_capacity(resolved.len());
     let mut modules = Vec::new();
+    let mut public_owners: BTreeMap<String, String> = BTreeMap::new();
     for (name, node) in resolved {
         prefixes.push(name);
         packages.push(node.locked);
+        for module in &node.modules {
+            if !module.public {
+                continue;
+            }
+            for spec in std::iter::once(module.specifier.as_str())
+                .chain(module.aliases.iter().map(String::as_str))
+            {
+                if let Some(first_pkg) = public_owners.get(spec) {
+                    return Err(PackageGraphError::DuplicatePublicSpecifier {
+                        specifier: spec.to_owned(),
+                        first_package: first_pkg.clone(),
+                        second_package: module.package.clone(),
+                    });
+                }
+                public_owners.insert(spec.to_owned(), module.package.clone());
+            }
+        }
         modules.extend(node.modules);
     }
     let direct_dependencies = direct_deps.into_iter().collect();
@@ -398,6 +434,8 @@ fn visit_dependency(
     depth: usize,
     resolver: &mut dyn PackageResolver,
     visiting: &mut Vec<String>,
+    seen_packages: &mut BTreeSet<String>,
+    visited_locations: &mut BTreeSet<(String, String)>,
     resolved: &mut BTreeMap<String, ResolvedNode>,
     direct_deps: &mut BTreeMap<String, Vec<String>>,
 ) -> Result<(), PackageGraphError> {
@@ -507,7 +545,7 @@ fn visit_dependency(
     }
 
     // Diamond deduplication / conflict detection.
-    if let Some(existing) = resolved.get(pkg_name) {
+    let already_resolved = if let Some(existing) = resolved.get(pkg_name) {
         if existing.locked.version != actual_version || existing.locked.sha256 != sha256 {
             return Err(PackageGraphError::DiamondConflict {
                 package: pkg_name.to_owned(),
@@ -517,22 +555,46 @@ fn visit_dependency(
                 second_sha256: sha256,
             });
         }
-        return Ok(());
-    }
+        // Only short-circuit when the exact same canonical location was already
+        // resolved; distinct locations with identical package bytes may still
+        // resolve relative child dependencies to conflicting targets.
+        if visited_locations.contains(&(pkg_name.to_owned(), snapshot.canonical_id.clone())) {
+            return Ok(());
+        }
+        true
+    } else {
+        false
+    };
 
-    if resolved.len() >= MAX_RESOLVED_PACKAGES {
-        return Err(PackageGraphError::LimitExceeded(format!(
-            "resolved package graph exceeds maximum of {MAX_RESOLVED_PACKAGES} packages"
-        )));
+    if !already_resolved {
+        if !seen_packages.contains(pkg_name) && seen_packages.len() >= MAX_RESOLVED_PACKAGES {
+            return Err(PackageGraphError::LimitExceeded(format!(
+                "resolved package graph exceeds maximum of {MAX_RESOLVED_PACKAGES} packages"
+            )));
+        }
+        seen_packages.insert(pkg_name.to_owned());
     }
+    visited_locations.insert((pkg_name.to_owned(), snapshot.canonical_id.clone()));
 
     // Build public/private module table from `[exports]` (or implicit exports when omitted).
-    let modules = build_package_modules(pkg_name, cfg.root.as_deref(), &cfg.exports, &normalized_files)?;
+    let modules = if already_resolved {
+        Vec::new()
+    } else {
+        build_package_modules(
+            pkg_name,
+            cfg.root.as_deref(),
+            cfg.exports.as_ref(),
+            &normalized_files,
+        )?
+    };
 
-    // Resolve transitive dependencies recursively.
+    // Resolve transitive dependencies recursively (including for distinct-location
+    // copies so relative dependency conflicts are caught).
     visiting.push(pkg_name.to_owned());
     let dep_names: Vec<String> = cfg.dependencies.keys().cloned().collect();
-    direct_deps.insert(pkg_name.to_owned(), dep_names.clone());
+    if !already_resolved {
+        direct_deps.insert(pkg_name.to_owned(), dep_names.clone());
+    }
     for (child_name, child_spec) in &cfg.dependencies {
         visit_dependency(
             &snapshot.canonical_id,
@@ -542,38 +604,42 @@ fn visit_dependency(
             depth.saturating_add(1),
             resolver,
             visiting,
+            seen_packages,
+            visited_locations,
             resolved,
             direct_deps,
         )?;
     }
     visiting.pop();
 
-    resolved.insert(
-        pkg_name.to_owned(),
-        ResolvedNode {
-            locked: LockedPackage {
-                name: pkg_name.to_owned(),
-                version: actual_version,
-                host: cfg.host,
-                sha256,
-                dependencies: dep_names,
+    if !already_resolved {
+        resolved.insert(
+            pkg_name.to_owned(),
+            ResolvedNode {
+                locked: LockedPackage {
+                    name: pkg_name.to_owned(),
+                    version: actual_version,
+                    host: cfg.host,
+                    sha256,
+                    dependencies: dep_names,
+                },
+                modules,
             },
-            modules,
-        },
-    );
+        );
+    }
     Ok(())
 }
 
 fn build_package_modules(
     pkg_name: &str,
     root_override: Option<&str>,
-    exports: &BTreeMap<String, String>,
+    exports: Option<&BTreeMap<String, String>>,
     files: &BTreeMap<String, String>,
 ) -> Result<Vec<OwnedExternalModule>, PackageGraphError> {
     let mut public_specs_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut seen_public_specs: BTreeSet<String> = BTreeSet::new();
 
-    if !exports.is_empty() {
+    if let Some(exports) = exports {
         for (subpath, rel_pr) in exports {
             if !files.contains_key(rel_pr) {
                 return Err(PackageGraphError::InvalidPackageFile {
@@ -838,6 +904,111 @@ mod tests {
         assert!(matches!(
             resolve_package_graph("<root>", None, &ddeps, &mut dia),
             Err(PackageGraphError::DiamondConflict { .. })
+        ));
+
+        // 4. Identical copies of `c` at distinct canonical locations whose relative `d = "../d"`
+        //    diverge (`1.0.0` vs `2.0.0`) must still be detected as a DiamondConflict.
+        struct ScopedLocationResolver;
+        impl PackageResolver for ScopedLocationResolver {
+            fn resolve(
+                &mut self,
+                requester_id: &str,
+                pkg_name: &str,
+                spec: &DependencySpec,
+            ) -> Result<PackageSnapshot, String> {
+                match (requester_id, pkg_name, spec.path.as_deref()) {
+                    ("<root>", "a", Some("./a")) => Ok(PackageSnapshot {
+                        canonical_id: "loc/a".to_owned(),
+                        manifest_toml: "[lib]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nc = \"./c\"\n".to_owned(),
+                        files: vec![("main.pr".to_owned(), "export fn fa(): number = 1\n".to_owned())],
+                    }),
+                    ("<root>", "b", Some("./b")) => Ok(PackageSnapshot {
+                        canonical_id: "loc/b".to_owned(),
+                        manifest_toml: "[lib]\nname = \"b\"\nversion = \"1.0.0\"\n[dependencies]\nc = \"./c\"\n".to_owned(),
+                        files: vec![("main.pr".to_owned(), "export fn fb(): number = 2\n".to_owned())],
+                    }),
+                    ("loc/a", "c", Some("./c")) => Ok(PackageSnapshot {
+                        canonical_id: "loc/a/c".to_owned(),
+                        manifest_toml: "[lib]\nname = \"c\"\nversion = \"1.0.0\"\n[dependencies]\nd = \"../d\"\n".to_owned(),
+                        files: vec![("main.pr".to_owned(), "export fn fc(): number = 3\n".to_owned())],
+                    }),
+                    ("loc/b", "c", Some("./c")) => Ok(PackageSnapshot {
+                        canonical_id: "loc/b/c".to_owned(),
+                        manifest_toml: "[lib]\nname = \"c\"\nversion = \"1.0.0\"\n[dependencies]\nd = \"../d\"\n".to_owned(),
+                        files: vec![("main.pr".to_owned(), "export fn fc(): number = 3\n".to_owned())],
+                    }),
+                    ("loc/a/c", "d", Some("../d")) => Ok(PackageSnapshot {
+                        canonical_id: "loc/a/d".to_owned(),
+                        manifest_toml: "[lib]\nname = \"d\"\nversion = \"1.0.0\"\n".to_owned(),
+                        files: vec![("main.pr".to_owned(), "export fn fd(): number = 1\n".to_owned())],
+                    }),
+                    ("loc/b/c", "d", Some("../d")) => Ok(PackageSnapshot {
+                        canonical_id: "loc/b/d".to_owned(),
+                        manifest_toml: "[lib]\nname = \"d\"\nversion = \"2.0.0\"\n".to_owned(),
+                        files: vec![("main.pr".to_owned(), "export fn fd(): number = 2\n".to_owned())],
+                    }),
+                    _ => Err(format!("unexpected resolve ({requester_id}, {pkg_name})")),
+                }
+            }
+        }
+        let mut loc_deps = BTreeMap::new();
+        loc_deps.insert("a".to_owned(), DependencySpec { path: Some("./a".to_owned()), version: None, sha256: None });
+        loc_deps.insert("b".to_owned(), DependencySpec { path: Some("./b".to_owned()), version: None, sha256: None });
+        assert!(matches!(
+            resolve_package_graph("<root>", None, &loc_deps, &mut ScopedLocationResolver),
+            Err(PackageGraphError::DiamondConflict { package, .. }) if package == "d"
+        ));
+
+        // 5. Ambiguous public module specifier across packages (`acme` + `ui.pr` vs `acme/ui` + `main.pr`).
+        let mut ambig = MemoryResolver::new();
+        ambig.insert(
+            "acme",
+            "[lib]\nname = \"acme\"\nversion = \"1.0.0\"\n",
+            &[("ui.pr", "export fn from_acme(): number = 1\n")],
+        );
+        ambig.insert(
+            "acme/ui",
+            "[lib]\nname = \"acme/ui\"\nversion = \"1.0.0\"\n",
+            &[("main.pr", "export fn from_scoped(): number = 2\n")],
+        );
+        let mut adeps = BTreeMap::new();
+        adeps.insert("acme".to_owned(), DependencySpec { path: None, version: None, sha256: None });
+        adeps.insert("acme/ui".to_owned(), DependencySpec { path: None, version: None, sha256: None });
+        assert!(matches!(
+            resolve_package_graph("<root>", None, &adeps, &mut ambig),
+            Err(PackageGraphError::DuplicatePublicSpecifier { specifier, .. }) if specifier == "acme/ui"
+        ));
+
+        // 6. Explicitly empty `[exports]` exports zero public modules (does not fall back to implicit exports).
+        let mut empty_exp = MemoryResolver::new();
+        empty_exp.insert(
+            "privatekit",
+            "[lib]\nname = \"privatekit\"\nversion = \"1.0.0\"\n[exports]\n",
+            &[("main.pr", "export fn hidden(): number = 1\n")],
+        );
+        let mut edeps = BTreeMap::new();
+        edeps.insert("privatekit".to_owned(), DependencySpec { path: None, version: None, sha256: None });
+        let resolved_empty = resolve_package_graph("<root>", None, &edeps, &mut empty_exp).expect("empty exports resolves");
+        assert!(resolved_empty.modules.iter().all(|m| !m.public));
+
+        // 7. In-progress packages on the recursion stack count toward `MAX_RESOLVED_PACKAGES` (128).
+        let mut fanout = MemoryResolver::new();
+        let mut parent_toml = String::from("[lib]\nname = \"parent\"\nversion = \"1.0.0\"\n[dependencies]\n");
+        for i in 0..MAX_RESOLVED_PACKAGES {
+            let leaf = format!("leaf_{i}");
+            parent_toml.push_str(&format!("\"{leaf}\" = \"1.0.0\"\n"));
+            fanout.insert(
+                &leaf,
+                &format!("[lib]\nname = \"{leaf}\"\nversion = \"1.0.0\"\n"),
+                &[("main.pr", "export fn f(): number = 1\n")],
+            );
+        }
+        fanout.insert("parent", &parent_toml, &[("main.pr", "export fn p(): number = 0\n")]);
+        let mut fdeps = BTreeMap::new();
+        fdeps.insert("parent".to_owned(), DependencySpec { path: None, version: None, sha256: None });
+        assert!(matches!(
+            resolve_package_graph("<root>", None, &fdeps, &mut fanout),
+            Err(PackageGraphError::LimitExceeded(_))
         ));
     }
 }

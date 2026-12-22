@@ -1430,4 +1430,48 @@ fn v2_manifest_parses_host_and_package_lock_and_enforces_expected_host_policy() 
         parse_manifest(reserved_pkg.as_bytes()),
         Err(VerifyError::InvalidManifest(_))
     ));
+
+    // Locked package host mismatch against bundle host (or host-bound package in hostless bundle) fails closed.
+    let mismatched_pkg_host = v2.replace(
+        "\"packageLock\":[{\"dependencies\":[],\"host\":\"nuxie/workspace@1\"",
+        "\"packageLock\":[{\"dependencies\":[],\"host\":\"nuxie/workspace@2\"",
+    );
+    assert!(matches!(
+        parse_manifest(mismatched_pkg_host.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+    let hostless_bundle_with_host_pkg = v2.replace("\"host\":\"nuxie/workspace@1\",\"minRuntime\"", "\"minRuntime\"");
+    assert!(matches!(
+        parse_manifest(hostless_bundle_with_host_pkg.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+
+    // Non-strict SemVer version strings in `packageLock` fail closed.
+    for bad_ver in ["latest", "^1.0.0", "01.2.3", "1.0"] {
+        let bad = v2.replace("\"version\":\"1.0.0\"", &format!("\"version\":\"{bad_ver}\""));
+        assert!(
+            matches!(parse_manifest(bad.as_bytes()), Err(VerifyError::InvalidManifest(_))),
+            "expected bad SemVer `{bad_ver}` in packageLock to be rejected"
+        );
+    }
+
+    // Incomplete or cyclic `packageLock` dependency graphs fail closed.
+    let missing_dep = v2.replace("\"dependencies\":[]", "\"dependencies\":[\"acme/missing\"]");
+    assert!(matches!(
+        parse_manifest(missing_dep.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+    let self_dep = v2.replace("\"dependencies\":[]", "\"dependencies\":[\"workspace/drafts\"]");
+    assert!(matches!(
+        parse_manifest(self_dep.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+    let cycle_lock = v2.replace(
+        &format!("\"packageLock\":[{{\"dependencies\":[],\"host\":\"nuxie/workspace@1\",\"name\":\"workspace/drafts\",\"sha256\":\"{pkg_sha}\",\"version\":\"1.0.0\"}}]"),
+        &format!("\"packageLock\":[{{\"dependencies\":[\"workspace/tools\"],\"host\":\"nuxie/workspace@1\",\"name\":\"workspace/drafts\",\"sha256\":\"{pkg_sha}\",\"version\":\"1.0.0\"}},{{\"dependencies\":[\"workspace/drafts\"],\"host\":\"nuxie/workspace@1\",\"name\":\"workspace/tools\",\"sha256\":\"{pkg_sha}\",\"version\":\"1.0.0\"}}]"),
+    );
+    assert!(matches!(
+        parse_manifest(cycle_lock.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
 }

@@ -43,7 +43,7 @@ fn names(file: &File) -> Vec<&str> {
 fn uses(file: &File) -> Vec<(Vec<&str>, &str)> {
     file.uses
         .iter()
-        .map(|declared| (declared.names.iter().map(|name| name.text.as_str()).collect(), declared.from.text.as_str()))
+        .map(|declared| (declared.names.iter().map(|name| name.name.text.as_str()).collect(), declared.from.text.as_str()))
         .collect()
 }
 

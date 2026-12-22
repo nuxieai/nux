@@ -1437,3 +1437,256 @@ component App
         "expected private module refusal, got: {err_mod:#?}"
     );
 }
+
+#[test]
+fn private_globals_stay_private_tag_aliases_reexport_lacks_and_map_shapes_work() {
+    // 1. Unexported theme / keyframes / haptic in a file with explicit `export` stay private
+    //    even when another exported declaration is imported from that file.
+    let pkg_priv = "\
+theme
+  secret_ink = #112233
+
+keyframes secret_fade
+  0% opacity=0
+  100% opacity=1
+
+export fn open_fn(): number = 1
+";
+    let main_leaks = "\
+use open_fn from \"privkit\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  derive x = open_fn()
+  on opened
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action done
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=done)
+
+component Home
+  props
+    close: action
+  view
+    column background-color=\"secret_ink\" animation=\"secret_fade 200ms\"
+      button press=close
+        text \"Done\"
+";
+    let err_priv = check_with_options(
+        &[("main.pr", main_leaks)],
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["privkit"],
+                package_modules: &[primer_compile::ExternalModule {
+                    specifier: "privkit",
+                    aliases: &[],
+                    package: "privkit",
+                    internal_path: "main",
+                    public: true,
+                    text: pkg_priv,
+                }],
+                ..Default::default()
+            },
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("unexported theme and keyframes must not leak across files");
+    assert!(
+        err_priv.refusals.iter().any(|r| r.id == "animation.unknown"),
+        "expected animation.unknown for unexported keyframes, got: {err_priv:#?}"
+    );
+    assert!(
+        err_priv.refusals.iter().any(|r| r.id == "style.value" || r.id == "enum.not_member"),
+        "expected color refusal for unexported theme token, got: {err_priv:#?}"
+    );
+
+    // 2. Shipped tag alias preserves canonical tag identity for `inside=` containment.
+    let tag_alias_main = "\
+use text-motion as fx, text-range from \"nux/text\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action done
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=done)
+
+component Home
+  props
+    close: action
+  view
+    column
+      text \"Hello world\" id=\"headline\"
+      fx target=\"headline\"
+        text-range unit=\"word\"
+      button press=close
+        text \"Done\"
+";
+    check_with_options(
+        &[("main.pr", tag_alias_main)],
+        CheckOptions {
+            catalog: CatalogSpec::STANDALONE,
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("aliased shipped tag must preserve inside= identity:\n{}", r.text(&[("main.pr", tag_alias_main)])));
+
+    // 3. `use.missing` suggests accessible re-export from direct dep `b`, NOT transitive dep `c`.
+    let pkg_c = "export fn double(n: number): number = n * 2\n";
+    let pkg_b = "export use double from \"c\"\nexport fn marker(): number = 1\n";
+    let main_missing = "\
+use marker from \"b\"
+
+component App
+  derive x = marker() + double(2)
+";
+    let mods = [
+        primer_compile::ExternalModule {
+            specifier: "b",
+            aliases: &[],
+            package: "b",
+            internal_path: "main",
+            public: true,
+            text: pkg_b,
+        },
+        primer_compile::ExternalModule {
+            specifier: "c",
+            aliases: &[],
+            package: "c",
+            internal_path: "main",
+            public: true,
+            text: pkg_c,
+        },
+    ];
+    let root_direct: &[&str] = &["b"];
+    let b_direct: &[&str] = &["c"];
+    let err_missing = check_with_options(
+        &[("main.pr", main_missing)],
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["b", "c"],
+                package_modules: &mods,
+                direct_dependencies: &[("", root_direct), ("b", b_direct)],
+                ..Default::default()
+            },
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("missing double must raise use.missing");
+    let use_missing = err_missing
+        .refusals
+        .iter()
+        .find(|r| r.id == "use.missing")
+        .unwrap_or_else(|| panic!("expected use.missing, got: {err_missing:#?}"));
+    let edit_text = use_missing
+        .write
+        .as_ref()
+        .map(|e| e.text.as_str())
+        .unwrap_or("");
+    assert!(
+        edit_text.contains("use double from \"b\""),
+        "expected edit suggesting direct dep `b`, got: {use_missing:#?}"
+    );
+    assert!(
+        !edit_text.contains("\"c\""),
+        "must not suggest non-direct transitive dep `c`, got: {use_missing:#?}"
+    );
+
+    // 4. Re-exported shape visibility in `Checked::shapes[..].in_files` and `map_shapes`.
+    let types_pr = "export shape Choice\n  label: string\n";
+    let api_pr = "export use Choice from \"./types\"\n";
+    let app_pr = "\
+use Choice as Pick from \"./api\"
+
+component App
+  state picked: Pick = Pick(label=\"ok\")
+";
+    let checked_reexport = check_with_options(
+        &[("main.pr", app_pr), ("api.pr", api_pr), ("types.pr", types_pr)],
+        CheckOptions::default(),
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("re-exported shape must check clean:\n{}", r.text(&[("main.pr", app_pr), ("api.pr", api_pr), ("types.pr", types_pr)])));
+    let choice_shape = checked_reexport
+        .shapes
+        .iter()
+        .find(|s| s.name.text == "Choice")
+        .expect("Choice shape present");
+    let main_fid = checked_reexport
+        .files
+        .iter()
+        .position(|f| f.path == "main")
+        .expect("main file");
+    assert!(
+        choice_shape.in_files.contains(&primer_compile::checked::FileId(main_fid)),
+        "expected main.pr in Choice.in_files, got: {:?}",
+        choice_shape.in_files
+    );
+
+    // 5. Ambiguous public specifier across packages (`acme` + `ui.pr` vs `acme/ui` + `main.pr`) is refused.
+    let ambig_mods = [
+        primer_compile::ExternalModule {
+            specifier: "acme/ui",
+            aliases: &[],
+            package: "acme",
+            internal_path: "ui",
+            public: true,
+            text: "export fn a(): number = 1\n",
+        },
+        primer_compile::ExternalModule {
+            specifier: "acme/ui",
+            aliases: &[],
+            package: "acme/ui",
+            internal_path: "main",
+            public: true,
+            text: "export fn b(): number = 2\n",
+        },
+    ];
+    let ambig_main = "use a from \"acme/ui\"\ncomponent App\n  derive x = a()\n";
+    let err_ambig = check_with_options(
+        &[("main.pr", ambig_main)],
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["acme", "acme/ui"],
+                package_modules: &ambig_mods,
+                ..Default::default()
+            },
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("ambiguous public specifier must be refused");
+    assert!(
+        err_ambig
+            .refusals
+            .iter()
+            .any(|r| r.id == "use.not_found" && r.message.contains("ambiguous")),
+        "expected ambiguity refusal, got: {err_ambig:#?}"
+    );
+}
