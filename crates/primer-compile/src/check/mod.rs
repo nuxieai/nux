@@ -1021,6 +1021,9 @@ fn empty_starter_checked(
                 body: drawing.body.to_owned(),
             })
             .collect(),
+        probe_styles: Vec::new(),
+        file_styles: Vec::new(),
+        theme_visible_files: Vec::new(),
         bytes,
     }
 }
@@ -7128,24 +7131,56 @@ impl<'a> Checker<'a> {
     /// The checked program, which read `bytes` bytes of files.
     fn assemble(self, bytes: usize) -> Checked {
         let meter = self.meter;
+        let probe_styles: Vec<out::ProbeStyle> = meter
+            .each(self.styles.iter())
+            .map(|info| {
+                let text = self.files.get(info.file).map_or("", |f| f.text);
+                let body = crate::byte_range(text, info.syntax.span)
+                    .and_then(|(start, end)| text.get(start..end))
+                    .and_then(|slice| slice.find('\n').map(|nl| slice[nl..].to_owned()))
+                    .unwrap_or_default();
+                meter.charge(body.len());
+                out::ProbeStyle { body, base: info.base }
+            })
+            .collect();
+        let theme_visible_files: Vec<FileId> = meter
+            .each(0..self.files.len())
+            .filter(|&fi| {
+                self.files.get(fi).is_some_and(|info| !info.is_library())
+                    && self.theme_visible_in(fi)
+            })
+            .map(FileId)
+            .collect();
         let mut files = Vec::new();
         let mut shape_in_files: Vec<Vec<FileId>> = meter.each(0..self.shapes.len()).map(|_| Vec::new()).collect();
+        let mut file_styles: Vec<Vec<(String, usize)>> = Vec::new();
         for (file_index, info) in meter.each(self.files.into_iter().enumerate()) {
             let is_lib = info.is_library();
             files.push(out::SourceFile { path: info.path.to_string(), shipped: info.shipped, external: info.external, handed: info.handed });
             if is_lib {
+                file_styles.push(Vec::new());
                 continue;
             }
             let fid = FileId(file_index);
+            let mut styles_here: Vec<(String, usize)> = Vec::new();
             meter.charge(info.scope.len());
-            for (_, item) in meter.each(info.scope.into_sorted_by(|a, b| a.0.cmp(b.0))) {
-                if let Item::Shape(shape_idx) = item
-                    && let Some(slot) = shape_in_files.get_mut(shape_idx)
-                    && slot.last() != Some(&fid)
-                {
-                    slot.push(fid);
+            for (local_name, item) in meter.each(info.scope.into_sorted_by(|a, b| a.0.cmp(b.0))) {
+                match item {
+                    Item::Shape(shape_idx) => {
+                        if let Some(slot) = shape_in_files.get_mut(shape_idx)
+                            && slot.last() != Some(&fid)
+                        {
+                            slot.push(fid);
+                        }
+                    }
+                    Item::Style(style_idx) => {
+                        meter.charge(local_name.len());
+                        styles_here.push((local_name.to_owned(), style_idx));
+                    }
+                    _ => {}
                 }
             }
+            file_styles.push(styles_here);
         }
         let enums = meter.each(self.enums).map(|info| out::EnumDecl { values: info.members, set: info.set }).collect();
         let sets = meter.each(self.sets).map(|info| out::EnumSet { values: info.members, positions: info.values }).collect();
@@ -7289,6 +7324,9 @@ impl<'a> Checker<'a> {
                     body: drawing.body.to_owned(),
                 })
                 .collect(),
+            probe_styles,
+            file_styles,
+            theme_visible_files,
             bytes,
         }
     }

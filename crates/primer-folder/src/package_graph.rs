@@ -415,6 +415,39 @@ pub fn resolve_package_graph(
         }
         modules.extend(node.modules);
     }
+    // Validate maximum dependency path length across the full completed DAG
+    // (including paths that reused previously visited canonical locations).
+    fn max_descendant_depth(
+        pkg: &str,
+        direct_deps: &BTreeMap<String, Vec<String>>,
+        memo: &mut BTreeMap<String, usize>,
+    ) -> usize {
+        if let Some(&cached) = memo.get(pkg) {
+            return cached;
+        }
+        let depth = direct_deps
+            .get(pkg)
+            .map(|children| {
+                children
+                    .iter()
+                    .map(|child| 1usize.saturating_add(max_descendant_depth(child, direct_deps, memo)))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        memo.insert(pkg.to_owned(), depth);
+        depth
+    }
+    let mut depth_memo: BTreeMap<String, usize> = BTreeMap::new();
+    for root_pkg in root_dependencies.keys() {
+        let longest = max_descendant_depth(root_pkg, &direct_deps, &mut depth_memo);
+        if longest >= MAX_DEPENDENCY_DEPTH {
+            return Err(PackageGraphError::LimitExceeded(format!(
+                "dependency nesting exceeds maximum depth of {MAX_DEPENDENCY_DEPTH}"
+            )));
+        }
+    }
+
     let direct_dependencies = direct_deps.into_iter().collect();
 
     Ok(ResolvedPackageGraph {
@@ -1008,6 +1041,36 @@ mod tests {
         fdeps.insert("parent".to_owned(), DependencySpec { path: None, version: None, sha256: None });
         assert!(matches!(
             resolve_package_graph("<root>", None, &fdeps, &mut fanout),
+            Err(PackageGraphError::LimitExceeded(_))
+        ));
+
+        // 8. Dependency depth limit holds even when a deep tail (`a -> b`) was already
+        //    visited earlier at depth 0 as a separate root dependency (`c1 -> ... -> c31 -> a -> b`).
+        let mut deep = MemoryResolver::new();
+        deep.insert("b", "[lib]\nname = \"b\"\nversion = \"1.0.0\"\n", &[("main.pr", "export fn fb(): number = 0\n")]);
+        deep.insert(
+            "a",
+            "[lib]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nb = \"1.0.0\"\n",
+            &[("main.pr", "export fn fa(): number = 1\n")],
+        );
+        for i in 1..MAX_DEPENDENCY_DEPTH {
+            let name = format!("c{i}");
+            let next = if i + 1 == MAX_DEPENDENCY_DEPTH {
+                "a".to_owned()
+            } else {
+                format!("c{}", i + 1)
+            };
+            deep.insert(
+                &name,
+                &format!("[lib]\nname = \"{name}\"\nversion = \"1.0.0\"\n[dependencies]\n\"{next}\" = \"1.0.0\"\n"),
+                &[("main.pr", "export fn fc(): number = 1\n")],
+            );
+        }
+        let mut deep_deps = BTreeMap::new();
+        deep_deps.insert("a".to_owned(), DependencySpec { path: None, version: None, sha256: None });
+        deep_deps.insert("c1".to_owned(), DependencySpec { path: None, version: None, sha256: None });
+        assert!(matches!(
+            resolve_package_graph("<root>", None, &deep_deps, &mut deep),
             Err(PackageGraphError::LimitExceeded(_))
         ));
     }

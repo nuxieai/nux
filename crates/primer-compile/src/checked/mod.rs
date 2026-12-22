@@ -111,6 +111,15 @@ pub struct ComponentId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TokenId(pub usize);
 
+/// Style source body + resolved base index captured for incremental lowering probes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeStyle {
+    /// Source lines after the `style <name>[ from <base>]` header line (including leading `\n`).
+    pub(crate) body: String,
+    /// Resolved base style index in `Checked::probe_styles`, if any.
+    pub(crate) base: Option<usize>,
+}
+
 /// The whole program.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checked {
@@ -212,6 +221,14 @@ pub struct Checked {
     /// Build icon drawings handed into `check_in`, preserved for incremental
     /// editor lowering (`Lowering::new_element`).
     pub(crate) drawings: Vec<OwnedDrawing>,
+    /// All checked styles (local and external package), indexed by `StyleId`,
+    /// preserved for incremental editor lowering probes.
+    pub(crate) probe_styles: Vec<ProbeStyle>,
+    /// For each file index in `files`, sorted `(local_name, style_id)` style
+    /// bindings visible in that file's resolved checker scope.
+    pub(crate) file_styles: Vec<Vec<(String, usize)>>,
+    /// Non-library files where `tokens` (from the program's `theme`) are visible.
+    pub(crate) theme_visible_files: Vec<FileId>,
     /// How many bytes the check read: the path and the text of every file
     /// handed in and of every library their `use`s name. The checker's
     /// work budget is worked out from it, and so is the emitter's.

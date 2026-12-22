@@ -1690,3 +1690,150 @@ component App
         "expected ambiguity refusal, got: {err_ambig:#?}"
     );
 }
+
+#[test]
+fn aliased_graphics_tag_and_incremental_lowering_for_packages_bases_and_private_themes() {
+    use primer_compile::emit_for_host;
+    use primer_compile::lowering::Lowering;
+    use primer_compile::map::ElementKey;
+
+    // 1. Aliased graphics tag (`use canvas as aurora from "nux/graphics"`) preserves canonical
+    //    `canvas` identity in `ElementDecl.tag` and keeps accessibility labels in the plan.
+    let luau = "type Inputs = {}\nreturn function(): Node<Inputs>\n  return {}\nend\n";
+    let graphics_main = "\
+use canvas as aurora from \"nux/graphics\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action done
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=done)
+
+component Home
+  props
+    close: action
+  view
+    column
+      aurora \"bg.luau\" width=120 height=80 label=\"Aurora backdrop\"
+      button press=close
+        text \"Done\"
+";
+    let checked_gfx = check_with_options(
+        &[("main.pr", graphics_main), ("bg.luau", luau)],
+        CheckOptions {
+            catalog: CatalogSpec::STANDALONE,
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("aliased canvas must check clean:\n{}", r.text(&[("main.pr", graphics_main)])));
+    let home = checked_gfx.components.iter().find(|c| c.name.text == "Home").expect("Home");
+    let found_canvas = home.view.iter().any(|node| match node {
+        primer_compile::checked::ViewNode::Element(col) => col.children.iter().any(|ch| matches!(
+            ch,
+            primer_compile::checked::ViewNode::Element(el) if el.tag.text == "canvas"
+        )),
+        _ => false,
+    });
+    assert!(found_canvas, "expected canonical `canvas` tag on checked element");
+
+    // 2. Incremental lowering resolves external package styles (`use Card as Base from "kit"`
+    //    where `Card` inherits from private `Base`) without `style.unknown` or `style.from_itself`,
+    //    and enforces private theme visibility in `Lowering::with_look`.
+    let kit_pr = "\
+theme
+  secret_ink = #112233
+
+style Base
+  padding = 12
+
+export style Card from Base
+  border-radius = 8
+";
+    let app_pr = "\
+use Card as Base from \"kit\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action done
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=done)
+
+component Home
+  props
+    close: action
+  view
+    column class=Base padding=20
+      button press=close
+        text \"Done\"
+";
+    let files = [("main.pr", app_pr)];
+    let checked = check_with_options(
+        &files,
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["kit"],
+                package_modules: &[primer_compile::ExternalModule {
+                    specifier: "kit",
+                    aliases: &[],
+                    package: "kit",
+                    internal_path: "main",
+                    public: true,
+                    text: kit_pr,
+                }],
+                ..Default::default()
+            },
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("aliased package style must check clean:\n{}", r.text(&files)));
+    let for_host = emit_for_host(&checked, &files, &HEADER).expect("emit_for_host");
+    let lowering = Lowering::of(&for_host);
+    let home_comp_id = for_host
+        .plan
+        .tables()
+        .components
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| {
+            (for_host.plan.tables().string(c.name) == Some("Home"))
+                .then_some(primer_plan::ComponentId(i as u32))
+        })
+        .expect("Home component id");
+    let col_key = ElementKey { component: home_comp_id, element: 0 };
+
+    // Removing inline `padding=20` falls back to `Base` (alias for `kit`'s `Card from Base`)
+    // without colliding with `kit`'s private `Base`.
+    lowering
+        .without_look(col_key, "padding")
+        .expect("without_look with aliased external style + colliding base must succeed");
+
+    // Authoring `color="secret_ink"` must fail because `kit`'s `theme` is not exported.
+    assert!(
+        lowering.with_look(col_key, "color", "\"secret_ink\"").is_err(),
+        "with_look must refuse unexported private theme token from package"
+    );
+}

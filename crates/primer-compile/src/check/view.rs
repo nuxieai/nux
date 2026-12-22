@@ -3215,6 +3215,7 @@ impl<'a> Checker<'a> {
             Some((cmd, _, span)) => (Some(cmd), Some(span)),
             None => (None, None),
         };
+        let is_host_module = host_module_tag.is_some();
         let app_decl = out::AppElementDecl {
             host_module_tag,
             hatch: app_hatch,
@@ -3232,7 +3233,14 @@ impl<'a> Checker<'a> {
         let app = (!app_decl.is_empty()).then(|| Box::new(app_decl));
         let decl = Box::new(ElementDecl {
             span: element.span,
-            tag: element.tag.clone(),
+            tag: syn::Name {
+                text: if is_host_module {
+                    element.tag.text.clone()
+                } else {
+                    tag.to_owned()
+                },
+                span: element.tag.span,
+            },
             id,
             shared_element,
             content,

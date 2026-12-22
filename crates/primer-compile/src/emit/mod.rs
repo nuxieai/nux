@@ -4545,6 +4545,9 @@ fn covered(program: &Checked) {
         goal: _,         // emitted to the plan's goal slot (`Builder::goal`)
         assets: _,       // preserved for incremental editor lowering (`Lowering::new_element`)
         drawings: _,     // preserved for incremental editor lowering (`Lowering::new_element`)
+        probe_styles: _, // preserved for incremental editor lowering (`Lowering::probe_preamble`)
+        file_styles: _,  // preserved for incremental editor lowering (`Lowering::probe_preamble`)
+        theme_visible_files: _, // preserved for incremental editor lowering (`Lowering::probe_preamble`)
         targets: _,      // deployment targets used by target-compatibility warnings (`warnings::target_web_only`)
         required_capabilities: _, // statically derived capability IDs carried to `primer-folder` & bundle manifests
     } = program;
