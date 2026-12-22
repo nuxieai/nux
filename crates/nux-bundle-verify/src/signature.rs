@@ -413,4 +413,28 @@ mod tests {
         assert!(!is_nux_signature_envelope_bytes(br#"["nux.signature.v1"]"#));
         assert!(!is_nux_signature_envelope_bytes(br#"{"schema":"nux.signature.v1""#));
     }
+
+    #[test]
+    fn ownership_check_matches_serde_json_recursion_depth_boundary() {
+        let make_payload = |extra_arrays: usize| {
+            let mut s = String::from(r#"{"schema":"nux.signature.v1","extra":"#);
+            for _ in 0..extra_arrays {
+                s.push('[');
+            }
+            for _ in 0..extra_arrays {
+                s.push(']');
+            }
+            s.push('}');
+            s
+        };
+        // Root object (1) + 126 nested arrays = 127 containers (accepted by serde_json).
+        let depth_127 = make_payload(126);
+        assert!(serde_json::from_str::<serde_json::Value>(&depth_127).is_ok());
+        assert!(is_nux_signature_envelope_bytes(depth_127.as_bytes()));
+
+        // Root object (1) + 127 nested arrays = 128 containers (rejected by serde_json).
+        let depth_128 = make_payload(127);
+        assert!(serde_json::from_str::<serde_json::Value>(&depth_128).is_err());
+        assert!(!is_nux_signature_envelope_bytes(depth_128.as_bytes()));
+    }
 }
