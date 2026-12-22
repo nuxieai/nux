@@ -940,7 +940,7 @@ pub(crate) fn make_model3d_sampler(
 
 fn sort_pass_draw_indices(draws: &[Model3dPassDraw<'_>]) -> Vec<usize> {
     let mut ordered: Vec<usize> = (0..draws.len()).collect();
-    ordered.sort_by(|&a, &b| {
+    crate::compact_sort::sort_by(&mut ordered, |&a, &b| {
         let da = &draws[a];
         let db = &draws[b];
         match da.alpha_blend.cmp(&db.alpha_blend) {

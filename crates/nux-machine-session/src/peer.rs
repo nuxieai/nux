@@ -999,7 +999,7 @@ fn drain_peer_page_ops(
                 scheduled.push((seq, op));
             }
         }
-        scheduled.sort_by_key(|(seq, _)| *seq);
+        primer_plan::compact_sort::sort_by_key(&mut scheduled, |(seq, _)| *seq);
         for (_, op) in scheduled {
             if !apply(&op) {
                 session.fail_engine();

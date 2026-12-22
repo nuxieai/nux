@@ -71,7 +71,8 @@ fn context_env_enabled(name: &str) -> bool {
 
 #[derive(Default)]
 pub(crate) struct GpuProfileState {
-    pub(crate) totals: HashMap<String, f64>,
+    pub(crate) totalIndex: HashMap<String, u32>,
+    pub(crate) totals: Vec<(String, f64)>,
     pub(crate) frames: u32,
 }
 
@@ -529,10 +530,16 @@ pub trait ContextApi {
 // site (the subclass `Make` factory returns std::unique_ptr<Subclass>,
 // which converts implicitly to std::unique_ptr<Context> for cross-backend
 // use). Code that only needs the cross-backend API takes Context*.
+#[derive(Default)]
+struct InternedLayouts {
+    index: HashMap<u64, u32>,
+    values: Vec<AnyResourceHandle>,
+}
+
 pub struct Context {
     // Strong layout references shared by projections of this same context.
     // Drop these before the resource manager/state and recording buffers.
-    internedLayouts: Rc<RefCell<HashMap<u64, AnyResourceHandle>>>,
+    internedLayouts: Rc<RefCell<InternedLayouts>>,
     pub(crate) state: Arc<ContextState>,
     pub(crate) openRenderPasses: Rc<OpenRenderPassRegistry>,
     ownsOpenRenderPasses: bool,
@@ -575,11 +582,22 @@ impl Context {
     // public:
 
     pub fn findInternedBindGroupLayout(&self, layoutId: u64) -> Option<AnyResourceHandle> {
-        self.internedLayouts.borrow().get(&layoutId).cloned()
+        let map = self.internedLayouts.borrow();
+        let &slot = map.index.get(&layoutId)?;
+        map.values.get(slot as usize).cloned()
     }
 
     pub fn internBindGroupLayout(&self, layoutId: u64, layout: AnyResourceHandle) {
-        self.internedLayouts.borrow_mut().insert(layoutId, layout);
+        let mut map = self.internedLayouts.borrow_mut();
+        if let Some(&slot) = map.index.get(&layoutId) {
+            if let Some(existing) = map.values.get_mut(slot as usize) {
+                *existing = layout;
+                return;
+            }
+        }
+        let slot = map.values.len() as u32;
+        map.values.push(layout);
+        map.index.insert(layoutId, slot);
     }
 
     // Context::drop detaches every still-open pass before releasing state.
@@ -747,7 +765,7 @@ impl Context {
         domainFinalReleases: ResourceFinalReleaseDrain,
     ) -> Self {
         Self {
-            internedLayouts: Rc::new(RefCell::new(HashMap::new())),
+            internedLayouts: Rc::new(RefCell::new(InternedLayouts::default())),
             state: ContextState::newWithFinalReleaseDrain(features, manager, domainFinalReleases),
             openRenderPasses: Rc::new(OpenRenderPassRegistry::default()),
             ownsOpenRenderPasses: true,

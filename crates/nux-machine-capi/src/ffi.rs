@@ -839,6 +839,7 @@ struct PlanEntered {
 }
 
 impl Drop for PlanEntered {
+    #[inline(never)]
     fn drop(&mut self) {
         if let Some(readers) = plans().get_mut(&self.address) {
             *readers = readers.saturating_sub(1);
@@ -868,6 +869,7 @@ fn reading_plan(plan: *const NuxMachinePlan, body: impl FnOnce(&OpenedPlan) -> u
 /// The next session's number.
 static NEXT_NUMBER: Mutex<u64> = Mutex::new(1);
 
+#[inline(never)]
 fn sessions() -> std::sync::MutexGuard<'static, EncodedMap<usize, Live>> {
     SESSIONS.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -887,6 +889,7 @@ struct Entered {
 }
 
 impl Drop for Entered {
+    #[inline(never)]
     fn drop(&mut self) {
         if let Some(live) = sessions().get_mut(&self.address) {
             live.active = false;
@@ -901,6 +904,7 @@ impl Drop for Entered {
 /// by address and number, and checking it in the same lock that marks the
 /// session taken means no free and no new session at the same address can
 /// come between the check and the call.
+#[inline(never)]
 fn take(list: &mut EncodedMap<usize, Live>, address: usize, number: Option<u64>) -> Result<Entered, u32> {
     let live = list.get_mut(&address).ok_or(NUX_MACHINE_NOT_A_SESSION)?;
     if number.is_some_and(|number| number != live.number) {
@@ -917,6 +921,7 @@ fn take(list: &mut EncodedMap<usize, Live>, address: usize, number: Option<u64>)
 }
 
 /// Enter the session at `session` for one call.
+#[inline(never)]
 fn enter(session: *const NuxMachineSession) -> Result<Entered, u32> {
     if session.is_null() {
         return Err(NUX_MACHINE_NULL_ARGUMENT);

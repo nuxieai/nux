@@ -157,6 +157,10 @@ impl RendererBindings {
         Ok(())
     }
 
+    pub(crate) fn for_vm(vm: &crate::luau::vm::Vm) -> Option<Self> {
+        crate::luau::facade_app_data::<Self>(vm)
+    }
+
     pub(crate) fn for_lua(lua: &Lua) -> Option<Self> {
         lua.app_data_ref::<Self>()
             .map(|bindings| bindings.clone())

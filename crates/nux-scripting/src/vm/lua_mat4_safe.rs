@@ -107,6 +107,7 @@ fn register_direct_fields(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error>
     )
 }
 
+#[inline(never)]
 fn push_mat4(ctx: &mut HostCtx<'_>, values: [f32; 16]) -> std::result::Result<(), HostError> {
     let ud = ctx.create_userdata_tagged(ScriptedMat4 { values }, MAT4_USERDATA_TAG)?;
     ctx.push(ud)
@@ -114,6 +115,7 @@ fn push_mat4(ctx: &mut HostCtx<'_>, values: [f32; 16]) -> std::result::Result<()
 
 /// Argument `n` as a `Mat4` (C++ `lua_touserdatatagged`, else
 /// `luaL_typeerror(n, "Mat4")`).
+#[inline(never)]
 fn check_mat4(
     ctx: &mut HostCtx<'_>,
     n: usize,
@@ -125,6 +127,7 @@ fn check_mat4(
 }
 
 /// Argument `n`'s matrix values.
+#[inline(never)]
 fn mat4_at(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<[f32; 16], HostError> {
     let cell = check_mat4(ctx, n)?;
     let values = cell
@@ -134,6 +137,7 @@ fn mat4_at(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<[f32; 16], Ho
     Ok(values)
 }
 
+#[inline(never)]
 fn write_mat4(
     cell: &Rc<RefCell<ScriptedMat4>>,
     values: [f32; 16],
@@ -144,11 +148,13 @@ fn write_mat4(
     Ok(())
 }
 
+#[inline(never)]
 fn number(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<f32, HostError> {
     Ok(ctx.check_number(n)? as f32)
 }
 
 /// C++ `lua_isnumber`: a number, or a string that converts to one.
+#[inline(never)]
 fn is_number(ctx: &mut HostCtx<'_>, n: usize) -> std::result::Result<bool, HostError> {
     let value = ctx.value(isize::try_from(n).unwrap_or(isize::MAX))?;
     Ok(ctx.coerce_number(&value)?.is_some())
@@ -197,43 +203,46 @@ fn mat4_from_scale(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErro
     Ok(1)
 }
 
-fn mat4_from_rotation_x(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+#[inline(never)]
+fn mat4_from_rotation(ctx: &mut HostCtx<'_>, axis: u8) -> std::result::Result<usize, HostError> {
     let radians = number(ctx, 1)?;
     let cosine = radians.cos();
     let sine = radians.sin();
     let mut values = IDENTITY;
-    values[5] = cosine;
-    values[6] = sine;
-    values[9] = -sine;
-    values[10] = cosine;
+    match axis {
+        0 => {
+            values[5] = cosine;
+            values[6] = sine;
+            values[9] = -sine;
+            values[10] = cosine;
+        }
+        1 => {
+            values[0] = cosine;
+            values[2] = -sine;
+            values[8] = sine;
+            values[10] = cosine;
+        }
+        _ => {
+            values[0] = cosine;
+            values[1] = sine;
+            values[4] = -sine;
+            values[5] = cosine;
+        }
+    }
     push_mat4(ctx, values)?;
     Ok(1)
+}
+
+fn mat4_from_rotation_x(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    mat4_from_rotation(ctx, 0)
 }
 
 fn mat4_from_rotation_y(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let radians = number(ctx, 1)?;
-    let cosine = radians.cos();
-    let sine = radians.sin();
-    let mut values = IDENTITY;
-    values[0] = cosine;
-    values[2] = -sine;
-    values[8] = sine;
-    values[10] = cosine;
-    push_mat4(ctx, values)?;
-    Ok(1)
+    mat4_from_rotation(ctx, 1)
 }
 
 fn mat4_from_rotation_z(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let radians = number(ctx, 1)?;
-    let cosine = radians.cos();
-    let sine = radians.sin();
-    let mut values = IDENTITY;
-    values[0] = cosine;
-    values[1] = sine;
-    values[4] = -sine;
-    values[5] = cosine;
-    push_mat4(ctx, values)?;
-    Ok(1)
+    mat4_from_rotation(ctx, 2)
 }
 
 fn mat4_perspective(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -332,6 +341,7 @@ fn mat4_ortho(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
 
 /// `Mat4.multiply(out, a, b)` and `multiplyAffine`: writes `out`, returns
 /// it. `out` may be `a` or `b`; both are read before the write.
+#[inline(never)]
 fn static_product(
     ctx: &mut HostCtx<'_>,
     product: fn([f32; 16], [f32; 16]) -> [f32; 16],
@@ -354,6 +364,7 @@ fn mat4_static_multiply_affine(ctx: &mut HostCtx<'_>) -> std::result::Result<usi
 
 /// `Mat4.invert(out, m)` and `invertAffine`: writes `out` and returns
 /// `true`, or returns `false` for a singular matrix.
+#[inline(never)]
 fn static_inverse(
     ctx: &mut HostCtx<'_>,
     inverse: fn([f32; 16]) -> Option<[f32; 16]>,
@@ -424,22 +435,25 @@ fn mat4_eq(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     Ok(1)
 }
 
-fn mat4_invert(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+#[inline(never)]
+fn mat4_invert_with(
+    ctx: &mut HostCtx<'_>,
+    inverse: fn([f32; 16]) -> Option<[f32; 16]>,
+) -> std::result::Result<usize, HostError> {
     let matrix = mat4_at(ctx, 1)?;
-    match invert(matrix) {
+    match inverse(matrix) {
         Some(values) => push_mat4(ctx, values)?,
         None => ctx.push(vm::Value::Nil)?,
     }
     Ok(1)
 }
 
+fn mat4_invert(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    mat4_invert_with(ctx, invert)
+}
+
 fn mat4_invert_affine(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let matrix = mat4_at(ctx, 1)?;
-    match invert_affine(matrix) {
-        Some(values) => push_mat4(ctx, values)?,
-        None => ctx.push(vm::Value::Nil)?,
-    }
-    Ok(1)
+    mat4_invert_with(ctx, invert_affine)
 }
 
 fn mat4_transpose(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

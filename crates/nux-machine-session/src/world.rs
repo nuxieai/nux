@@ -1181,7 +1181,7 @@ pub(crate) fn decode_persisted_state_json(t: &Tables, json: &str) -> Option<Vec<
         }
         out.push((slot, value));
     }
-    out.sort_by_key(|(slot, _)| slot.0);
+    primer_plan::compact_sort::sort_by_key(&mut out, |(slot, _)| slot.0);
     Some(out)
 }
 

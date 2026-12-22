@@ -58,15 +58,15 @@ pub unsafe extern "C" fn nux_video_allocate_decoders(
             Ok(input) => input,
             Err(status) => return status,
         };
-        let mut ids = std::collections::BTreeSet::new();
+        let mut id_indices = Vec::with_capacity(count);
         let mut decoded = Vec::with_capacity(count);
-        for request in input {
+        for (idx, request) in input.iter().enumerate() {
             if request.struct_size as usize != size_of::<NuxVideoDecoderRequest>()
                 || request.flags & !15 != 0
-                || !ids.insert(request.id)
             {
                 return NuxStatus::InvalidArgument;
             }
+            id_indices.push((request.id, idx));
             decoded.push(DecoderRequest {
                 id: request.id,
                 priority: request.priority,
@@ -77,7 +77,13 @@ pub unsafe extern "C" fn nux_video_allocate_decoders(
                 pixels_per_second: request.pixels_per_second,
             });
         }
-        let choices: std::collections::BTreeMap<_, _> = allocate(
+        nux::render_api::compact_sort::sort_unstable_by_key(&mut id_indices, |&(id, _)| id);
+        if id_indices.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
+            return NuxStatus::InvalidArgument;
+        }
+        // Compute every result before touching caller memory (input may alias output).
+        let mut output = vec![2u32; count];
+        for (id, allocation) in allocate(
             &decoded,
             DecoderBudget {
                 max_players: budget.max_players as usize,
@@ -86,25 +92,19 @@ pub unsafe extern "C" fn nux_video_allocate_decoders(
                 managed_pixels_per_second: budget.managed_pixels_per_second,
                 software_pixels_per_second: budget.software_pixels_per_second,
             },
-        )
-        .into_iter()
-        .collect();
-        // Compute every result before touching caller memory (input may alias output).
-        let output: Vec<_> = decoded
-            .iter()
-            .map(|request| {
-                match choices
-                    .get(&request.id)
-                    .copied()
-                    .unwrap_or(Allocation::Poster)
-                {
+        ) {
+            if let Ok(pos) = id_indices.binary_search_by_key(&id, |&(key, _)| key)
+                && let Some(&(_, orig_idx)) = id_indices.get(pos)
+                && let Some(slot) = output.get_mut(orig_idx)
+            {
+                *slot = match allocation {
                     Allocation::Hardware => 0,
                     Allocation::Software => 1,
                     Allocation::Poster => 2,
                     Allocation::PlatformManaged => 3,
-                }
-            })
-            .collect();
+                };
+            }
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(output.as_ptr(), out_allocations, count);
         }

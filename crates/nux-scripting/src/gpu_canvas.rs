@@ -9,7 +9,7 @@
 pub(crate) mod ore;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use nux_render_api::compact_hash_map::{CompactStringHashMap, CompactStringHashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1360,9 +1360,9 @@ fn gpu_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<us
                 attachment_charges,
                 sample_count: sample_count.unwrap_or(1),
                 pipeline: None,
-                bind_groups: BTreeMap::new(),
-                dynamic_offsets: BTreeMap::new(),
-                vertex_buffers: BTreeMap::new(),
+                bind_groups: SlotMap::new(),
+                dynamic_offsets: SlotMap::new(),
+                vertex_buffers: SlotMap::new(),
                 index_buffer: None,
                 draws: Vec::new(),
                 pass_state: GpuCanvasPassState::default(),
@@ -1710,8 +1710,8 @@ pub struct GpuCanvasSnapshotImage {
 
 #[derive(Default)]
 struct SnapshotImages {
-    by_name: BTreeMap<String, (u32, u32, GpuImageView)>,
-    missed: RefCell<BTreeSet<String>>,
+    by_name: CompactStringHashMap<(u32, u32, GpuImageView)>,
+    missed: RefCell<CompactStringHashSet>,
 }
 
 /// `context:image(name)` in a direct-host program: `width`, `height`, and
@@ -2032,6 +2032,49 @@ enum GpuDrawCall {
     },
 }
 
+/// Small sorted `(u32, V)` slot map replacing `BTreeMap<u32, V>` on
+/// `GpuRenderPass` (at most 4 bind groups / 8 vertex buffers), preserving
+/// ascending slot iteration order without monomorphizing `BTreeMap`.
+struct SlotMap<V>(Vec<(u32, V)>);
+
+impl<V> SlotMap<V> {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn contains_key(&self, key: &u32) -> bool {
+        self.0.binary_search_by_key(key, |&(k, _)| k).is_ok()
+    }
+
+    fn get(&self, key: &u32) -> Option<&V> {
+        let idx = self.0.binary_search_by_key(key, |&(k, _)| k).ok()?;
+        self.0.get(idx).map(|(_, v)| v)
+    }
+
+    fn insert(&mut self, key: u32, value: V) {
+        match self.0.binary_search_by_key(&key, |&(k, _)| k) {
+            Ok(idx) => {
+                if let Some(slot) = self.0.get_mut(idx) {
+                    slot.1 = value;
+                }
+            }
+            Err(idx) => self.0.insert(idx, (key, value)),
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.iter().map(|(_, v)| v)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u32, &V)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+}
+
 struct GpuRenderPass {
     label: Option<String>,
     state: Rc<RefCell<GpuCanvasState>>,
@@ -2040,9 +2083,9 @@ struct GpuRenderPass {
     attachment_charges: Vec<ore::GpuCharge>,
     sample_count: u32,
     pipeline: Option<GpuPipeline>,
-    bind_groups: BTreeMap<u32, GpuBindGroup>,
-    dynamic_offsets: BTreeMap<u32, Vec<u32>>,
-    vertex_buffers: BTreeMap<u32, GpuBuffer>,
+    bind_groups: SlotMap<GpuBindGroup>,
+    dynamic_offsets: SlotMap<Vec<u32>>,
+    vertex_buffers: SlotMap<GpuBuffer>,
     index_buffer: Option<(GpuBuffer, String)>,
     draws: Vec<(GpuDrawCall, GpuCanvasPassState)>,
     pass_state: GpuCanvasPassState,
@@ -3006,11 +3049,14 @@ impl GpuCanvasBytecodeProgram {
 
     /// Names the script asked `context:image` for that were not supplied.
     pub fn missing_images(&self) -> Vec<String> {
-        self.images
+        let mut names: Vec<String> = self
+            .images
             .missed
             .try_borrow()
             .map(|missed| missed.iter().cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        nux_render_api::compact_sort::sort_unstable(&mut names);
+        names
     }
 
     /// Advance the retained script by an exact fixed-step delta. A missing
@@ -3192,118 +3238,147 @@ fn decode_pipeline_stage(
     Ok((shader, selection))
 }
 
+#[derive(Clone)]
+struct GpuCanvasResourceBudgetSlot(Rc<RefCell<GpuCanvasResourceBudget>>);
+
+fn gpu_buffer_create_fn(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let size = get_arg::<usize>(ctx, 1)?;
+    if size == 0 || size > MAX_CPU_BUFFER_BYTES {
+        return Err(HostError::new(format!(
+            "buffer.create size must be between 1 and {MAX_CPU_BUFFER_BYTES} bytes"
+        )));
+    }
+    let Some(budget) = crate::luau::facade_app_data::<GpuCanvasResourceBudgetSlot>(ctx) else {
+        return Err(HostError::new("buffer.create: buffer budget unavailable"));
+    };
+    crate::SafeRefCell::safe_borrow_mut(&*budget.0)
+        .and_then(|mut b| b.reserve(size))
+        .map_err(Error::into_host)?;
+    let buf = ctx.create_buffer(size)?;
+    ctx.push(buf)?;
+    Ok(1)
+}
+
+fn gpu_buffer_writef32_fn(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let target = get_arg::<vm::Buffer>(ctx, 1)?;
+    let offset = get_arg::<usize>(ctx, 2)?;
+    let value = get_arg::<f64>(ctx, 3)?;
+    let len = target.len(ctx)?;
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| HostError::new("buffer.writef32 byte range overflow"))?;
+    if offset % 4 != 0 || end > len {
+        return Err(HostError::new(format!(
+            "buffer.writef32 offset {offset} is outside {len} bytes"
+        )));
+    }
+    target.write_bytes(ctx, offset, &(value as f32).to_le_bytes())?;
+    Ok(0)
+}
+
+fn create_gpu_buffer(lua: &crate::luau::Lua, descriptor: Table) -> Result<AnyUserData> {
+    reject_unknown_fields(
+        &descriptor,
+        &["size", "usage", "data", "immutable", "label"],
+        "GPUBuffer",
+    )?;
+    let size: usize = descriptor.get("size")?;
+    let usage_name = decode_buffer_usage(&descriptor)?;
+    let usage = match usage_name.as_str() {
+        "uniform" => GpuBufferUsage::Uniform,
+        "vertex" => GpuBufferUsage::Vertex,
+        "index" => GpuBufferUsage::Index,
+        usage => {
+            return Err(Error::runtime(format!(
+                "unsupported GPUBuffer usage '{usage}'"
+            )));
+        }
+    };
+    let max_size = match usage {
+        GpuBufferUsage::Uniform => MAX_UNIFORM_BUFFER_BYTES,
+        GpuBufferUsage::Vertex | GpuBufferUsage::Index => MAX_VERTEX_BUFFER_BYTES,
+    };
+    if size == 0 || size > max_size {
+        return Err(Error::runtime(format!(
+            "GPUBuffer {usage:?} size must be between 1 and {max_size} bytes"
+        )));
+    }
+    let immutable = descriptor
+        .get::<Option<bool>>("immutable")?
+        .unwrap_or(false);
+    let source: Option<LuaBuffer> = descriptor.get("data")?;
+    if immutable && source.is_none() {
+        return Err(Error::runtime(
+            "GPUBuffer immutable=true requires initial data",
+        ));
+    }
+    if let Some(source) = &source
+        && source.len() != size
+    {
+        return Err(Error::runtime(format!(
+            "GPUBuffer size {size} does not match {} source bytes",
+            source.len()
+        )));
+    }
+    let charge = ore::charge_gpu_bytes(lua, size as u64)?;
+    let gpu_buffer_budget = lua
+        .app_data_ref::<GpuCanvasResourceBudgetSlot>()
+        .map(|slot| Rc::clone(&slot.0))
+        .ok_or_else(|| Error::runtime("GPUBuffer: buffer budget unavailable"))?;
+    gpu_buffer_budget
+        .try_borrow_mut()
+        .map_err(|_| Error::runtime("GPUBuffer: buffer budget is busy"))?
+        .reserve(size)?;
+    // Validate both the descriptor and aggregate budget before copying
+    // Luau-owned bytes into the retained host buffer.
+    let source = source.map_or_else(|| vec![0; size], |source| source.to_vec());
+    create_gpu_userdata(
+        lua,
+        GpuBuffer {
+            usage,
+            immutable,
+            bytes: Rc::new(RefCell::new(source)),
+            _charge: charge,
+        },
+        userdata_tags::GPU_BUFFER,
+    )
+}
+
 fn install_gpu_canvas_globals_with_budget(
     vm: &ScriptVm,
     resource_budget: Rc<RefCell<GpuCanvasResourceBudget>>,
 ) -> Result<()> {
     let lua = vm.lua();
-    let standard_buffer: Option<Table> = lua.globals().get("buffer")?;
-    let buffer = lua.create_table();
-    if let Some(standard_buffer) = standard_buffer {
-        for pair in standard_buffer.pairs::<Value, Value>() {
-            let (key, value) = pair?;
-            buffer.raw_set(key, value)?;
+    lua.set_app_data(GpuCanvasResourceBudgetSlot(Rc::clone(&resource_budget)));
+    lua.with_vm(|vm| {
+        let globals = vm.globals()?;
+        let standard_buffer = match globals.get::<_, vm::Value>(vm, "buffer")? {
+            vm::Value::Table(table) => Some(table),
+            _ => None,
+        };
+        let buffer = vm.create_table()?;
+        if let Some(standard_buffer) = standard_buffer {
+            for (key, value) in standard_buffer.pairs::<vm::Value, vm::Value>(vm)? {
+                buffer.raw_set(vm, key, value)?;
+            }
         }
-    }
-    let cpu_buffer_budget = Rc::clone(&resource_budget);
-    buffer.set(
-        "create",
-        lua.create_function(move |lua, size: usize| {
-            if size == 0 || size > MAX_CPU_BUFFER_BYTES {
-                return Err(Error::runtime(format!(
-                    "buffer.create size must be between 1 and {MAX_CPU_BUFFER_BYTES} bytes"
-                )));
-            }
-            crate::SafeRefCell::safe_borrow_mut(&*cpu_buffer_budget)?.reserve(size)?;
-            lua.create_buffer_with_capacity(size)
-        })?,
-    )?;
-    buffer.set(
-        "writef32",
-        lua.create_function(|_, (target, offset, value): (LuaBuffer, usize, f64)| {
-            let end = offset
-                .checked_add(4)
-                .ok_or_else(|| Error::runtime("buffer.writef32 byte range overflow"))?;
-            if offset % 4 != 0 || end > target.len() {
-                return Err(Error::runtime(format!(
-                    "buffer.writef32 offset {offset} is outside {} bytes",
-                    target.len()
-                )));
-            }
-            target.write_bytes(offset, &(value as f32).to_le_bytes());
-            Ok(())
-        })?,
-    )?;
-    lua.globals().set("buffer", buffer)?;
+        let create_fn = userdata_tags::create_guarded_host_function(
+            vm,
+            "buffer.create",
+            gpu_buffer_create_fn,
+        )?;
+        let writef32_fn = userdata_tags::create_guarded_host_function(
+            vm,
+            "buffer.writef32",
+            gpu_buffer_writef32_fn,
+        )?;
+        buffer.raw_set(vm, "create", create_fn)?;
+        buffer.raw_set(vm, "writef32", writef32_fn)?;
+        globals.raw_set(vm, "buffer", buffer)?;
+        Ok(())
+    })?;
 
-    let gpu_buffer_budget = Rc::clone(&resource_budget);
-    install_constructor_table(
-        lua,
-        "GPUBuffer",
-        lua.create_function(move |lua, descriptor: Table| {
-            reject_unknown_fields(
-                &descriptor,
-                &["size", "usage", "data", "immutable", "label"],
-                "GPUBuffer",
-            )?;
-            let size: usize = descriptor.get("size")?;
-            let usage_name = decode_buffer_usage(&descriptor)?;
-            let usage = match usage_name.as_str() {
-                "uniform" => GpuBufferUsage::Uniform,
-                "vertex" => GpuBufferUsage::Vertex,
-                "index" => GpuBufferUsage::Index,
-                usage => {
-                    return Err(Error::runtime(format!(
-                        "unsupported GPUBuffer usage '{usage}'"
-                    )));
-                }
-            };
-            let max_size = match usage {
-                GpuBufferUsage::Uniform => MAX_UNIFORM_BUFFER_BYTES,
-                GpuBufferUsage::Vertex | GpuBufferUsage::Index => MAX_VERTEX_BUFFER_BYTES,
-            };
-            if size == 0 || size > max_size {
-                return Err(Error::runtime(format!(
-                    "GPUBuffer {usage:?} size must be between 1 and {max_size} bytes"
-                )));
-            }
-            let immutable = descriptor
-                .get::<Option<bool>>("immutable")?
-                .unwrap_or(false);
-            let source: Option<LuaBuffer> = descriptor.get("data")?;
-            if immutable && source.is_none() {
-                return Err(Error::runtime(
-                    "GPUBuffer immutable=true requires initial data",
-                ));
-            }
-            if let Some(source) = &source
-                && source.len() != size
-            {
-                return Err(Error::runtime(format!(
-                    "GPUBuffer size {size} does not match {} source bytes",
-                    source.len()
-                )));
-            }
-            let charge = ore::charge_gpu_bytes(lua, size as u64)?;
-            gpu_buffer_budget
-                .try_borrow_mut()
-                .map_err(|_| Error::runtime("GPUBuffer: buffer budget is busy"))?
-                .reserve(size)?;
-            // Validate both the descriptor and aggregate budget before copying
-            // Luau-owned bytes into the retained host buffer.
-            let source = source.map_or_else(|| vec![0; size], |source| source.to_vec());
-            create_gpu_userdata(
-                lua,
-                GpuBuffer {
-                    usage,
-                    immutable,
-                    bytes: Rc::new(RefCell::new(source)),
-                    _charge: charge,
-                },
-                userdata_tags::GPU_BUFFER,
-            )
-        })?,
-    )?;
+    install_constructor(lua, "GPUBuffer", create_gpu_buffer)?;
     install_constructor(lua, "GPUTexture", |lua, descriptor| {
         reject_unknown_fields(
             &descriptor,
@@ -3563,7 +3638,7 @@ fn install_gpu_canvas_globals_with_budget(
                     dynamic_uniform_bindings.push(binding);
                 }
             }
-            dynamic_uniform_bindings.sort_unstable();
+            nux_render_api::compact_sort::sort_unstable(&mut dynamic_uniform_bindings);
         }
         create_gpu_userdata(
             lua,
@@ -3584,7 +3659,7 @@ fn install_gpu_canvas_globals_with_budget(
         let layout = layout.borrow::<GpuBindGroupLayout>()?;
         let ubos = descriptor.get::<Option<Table>>("ubos")?;
         let mut uniforms = Vec::new();
-        let mut bindings = BTreeSet::new();
+        let mut bindings_mask: u32 = 0;
         for entry in ubos
             .into_iter()
             .flat_map(|table| table.sequence_values::<Table>())
@@ -3606,11 +3681,13 @@ fn install_gpu_canvas_globals_with_budget(
                     "GPUBindGroup binding must be at most {MAX_GPU_CANVAS_BINDING_INDEX}"
                 )));
             }
-            if !bindings.insert(binding) {
+            let bit = 1u32 << binding;
+            if bindings_mask & bit != 0 {
                 return Err(Error::runtime(format!(
                     "GPUBindGroup binding {binding} is duplicated"
                 )));
             }
+            bindings_mask |= bit;
             let buffer: AnyUserData = entry.get("buffer")?;
             let buffer = buffer.borrow::<GpuBuffer>()?.clone();
             if buffer.usage != GpuBufferUsage::Uniform {
@@ -3649,11 +3726,13 @@ fn install_gpu_canvas_globals_with_budget(
                 if binding > MAX_GPU_CANVAS_BINDING_INDEX {
                     return Err(Error::runtime("GPUBindGroup texture slot must be 0-7"));
                 }
-                if !bindings.insert(binding) {
+                let bit = 1u32 << binding;
+                if bindings_mask & bit != 0 {
                     return Err(Error::runtime(format!(
                         "GPUBindGroup binding {binding} is duplicated"
                     )));
                 }
+                bindings_mask |= bit;
                 let view: AnyUserData = entry.get("view")?;
                 textures.push(GpuTextureBinding {
                     binding,
@@ -3675,11 +3754,13 @@ fn install_gpu_canvas_globals_with_budget(
                 if binding > MAX_GPU_CANVAS_BINDING_INDEX {
                     return Err(Error::runtime("GPUBindGroup sampler slot must be 0-7"));
                 }
-                if !bindings.insert(binding) {
+                let bit = 1u32 << binding;
+                if bindings_mask & bit != 0 {
                     return Err(Error::runtime(format!(
                         "GPUBindGroup binding {binding} is duplicated"
                     )));
                 }
+                bindings_mask |= bit;
                 let sampler: AnyUserData = entry.get("sampler")?;
                 samplers.push(GpuSamplerResourceBinding {
                     binding,
@@ -4017,7 +4098,7 @@ fn reject_unknown_fields(table: &Table, allowed: &[&str], label: &str) -> Result
 fn decode_vertex_layouts(descriptor: &Table) -> Result<Vec<GpuCanvasVertexLayout>> {
     let layouts: Table = descriptor.get("vertexLayout")?;
     let mut decoded = Vec::new();
-    let mut shader_locations = BTreeSet::new();
+    let mut shader_locations_mask: u32 = 0;
     let mut attribute_count: usize = 0;
     for layout in layouts.sequence_values::<Table>() {
         if decoded.len() >= MAX_GPU_CANVAS_VERTEX_BUFFERS {
@@ -4074,11 +4155,13 @@ fn decode_vertex_layouts(descriptor: &Table) -> Result<Vec<GpuCanvasVertexLayout
                     "GPU vertex attribute slot must be less than {MAX_GPU_CANVAS_VERTEX_ATTRIBUTES}"
                 )));
             }
-            if !shader_locations.insert(shader_location) {
+            let loc_bit = 1u32 << shader_location;
+            if shader_locations_mask & loc_bit != 0 {
                 return Err(Error::runtime(format!(
                     "GPU vertex attribute slot {shader_location} is duplicated"
                 )));
             }
+            shader_locations_mask |= loc_bit;
             let offset: u64 = attribute.get("offset")?;
             if offset
                 .checked_add(format_size)
@@ -4860,7 +4943,7 @@ mod tests {
     #[test]
     fn context_image_accepts_native_luau_integer_name() {
         let lua = crate::luau::Lua::new();
-        let mut by_name = std::collections::BTreeMap::new();
+        let mut by_name = super::CompactStringHashMap::new();
         by_name.insert(
             "42".to_owned(),
             (4, 4, super::GpuImageView::from_rgba(4, 4, 16, vec![0; 64])),
@@ -4879,7 +4962,7 @@ mod tests {
                 renderer_bindings: None,
                 snapshot_images: Some(Rc::new(super::SnapshotImages {
                     by_name,
-                    missed: RefCell::new(std::collections::BTreeSet::new()),
+                    missed: RefCell::new(super::CompactStringHashSet::new()),
                 })),
             },
             super::userdata_tags::GPU_CANVAS_CONTEXT_BINDINGS,

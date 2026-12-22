@@ -15,7 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod aabb;
 pub mod authored_ore_shader;
-pub(crate) mod compact_hash_map;
+#[doc(hidden)]
+pub mod compact_hash_map;
+#[doc(hidden)]
+pub mod compact_sort;
 mod factory;
 pub mod filter_runner;
 pub mod layer_mask_mode;

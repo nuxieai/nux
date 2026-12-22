@@ -212,20 +212,43 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for List<T> {
 }
 
 /// A JSON object by key, counted entry by entry.
+///
+/// Backed by the concrete `BTreeMap<String, u32>` key index + dense `Vec<V>`
+/// value storage so `Map<usize>` and `Map<Box<RawValue>>` share one B-tree
+/// monomorphization instead of duplicating `BTreeMap<String, V>` per value type.
 #[derive(Debug)]
-pub(super) struct Map<V>(BTreeMap<String, V>);
+pub(super) struct Map<V> {
+    index: BTreeMap<String, u32>,
+    values: Vec<V>,
+}
 
 impl<V> Default for Map<V> {
     fn default() -> Self {
-        Self(BTreeMap::new())
+        Self {
+            index: BTreeMap::new(),
+            values: Vec::new(),
+        }
     }
 }
 
-impl<V> Deref for Map<V> {
-    type Target = BTreeMap<String, V>;
+impl<V> Map<V> {
+    pub(super) fn contains_key(&self, key: &str) -> bool {
+        self.index.contains_key(key)
+    }
 
-    fn deref(&self) -> &BTreeMap<String, V> {
-        &self.0
+    pub(super) fn get(&self, key: &str) -> Option<&V> {
+        let &slot = self.index.get(key)?;
+        self.values.get(slot as usize)
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.index.keys()
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &V> {
+        self.index
+            .values()
+            .filter_map(|&slot| self.values.get(slot as usize))
     }
 }
 
@@ -241,13 +264,25 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for Map<V> {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Map<V>, A::Error> {
-                let mut map = BTreeMap::new();
+                let mut index = BTreeMap::new();
+                let mut values = Vec::new();
                 while let Some((key, value)) = entries.next_entry::<String, V>()? {
-                    // A map's nodes are at least half full.
-                    charge_parse(Some(2 * size_of::<(String, V)>() + PER_VALUE))?;
-                    map.insert(key, value);
+                    // Charge both the BTreeMap<String, u32> index (nodes at least half
+                    // full) and the dense Vec<V> value slot (up to 2x amortized capacity).
+                    charge_parse(Some(
+                        2 * (size_of::<(String, u32)>() + size_of::<V>()) + PER_VALUE,
+                    ))?;
+                    if let Some(&slot) = index.get(&key) {
+                        if let Some(existing) = values.get_mut(slot as usize) {
+                            *existing = value;
+                        }
+                    } else {
+                        let slot = u32::try_from(values.len()).map_err(serde::de::Error::custom)?;
+                        values.push(value);
+                        index.insert(key, slot);
+                    }
                 }
-                Ok(Map(map))
+                Ok(Map { index, values })
             }
         }
 

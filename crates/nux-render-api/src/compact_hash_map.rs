@@ -8,7 +8,7 @@
 use std::collections::{HashMap, hash_map};
 use std::marker::PhantomData;
 
-pub(crate) trait CompactU64Key: Copy {
+pub trait CompactU64Key: Copy {
     fn to_u64(self) -> u64;
     fn from_u64(raw: u64) -> Self;
 }
@@ -454,7 +454,7 @@ impl<V> CompactU64RawHashMap<V> {
 }
 
 #[derive(Debug)]
-pub(crate) struct CompactU64HashMap<K, V> {
+pub struct CompactU64HashMap<K, V> {
     raw: CompactU64RawHashMap<V>,
     _key: PhantomData<K>,
 }
@@ -479,7 +479,7 @@ impl<K, V: Clone> Clone for CompactU64HashMap<K, V> {
 #[allow(dead_code)]
 impl<K, V> CompactU64HashMap<K, V> {
     #[inline]
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             raw: CompactU64RawHashMap::new(),
             _key: PhantomData,
@@ -490,54 +490,54 @@ impl<K, V> CompactU64HashMap<K, V> {
 #[allow(dead_code)]
 impl<K: CompactU64Key, V> CompactU64HashMap<K, V> {
     #[inline]
-    pub(crate) fn with_capacity(cap: usize) -> Self {
+    pub fn with_capacity(cap: usize) -> Self {
         let mut map = Self::new();
         map.reserve(cap);
         map
     }
 
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.raw.len()
     }
 
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.raw.is_empty()
     }
 
     #[inline]
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.raw.clear();
     }
 
     #[inline]
-    pub(crate) fn reserve(&mut self, additional: usize) {
+    pub fn reserve(&mut self, additional: usize) {
         self.raw.reserve(additional);
     }
 
     #[inline]
-    pub(crate) fn contains_key(&self, key: &K) -> bool {
+    pub fn contains_key(&self, key: &K) -> bool {
         self.raw.contains_key(key.to_u64())
     }
 
     #[inline]
-    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+    pub fn get(&self, key: &K) -> Option<&V> {
         self.raw.get(key.to_u64())
     }
 
     #[inline]
-    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         self.raw.get_mut(key.to_u64())
     }
 
     #[inline]
-    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.raw.insert(key.to_u64(), value)
     }
 
     #[inline]
-    pub(crate) fn get_or_insert_with<F: FnOnce() -> V>(
+    pub fn get_or_insert_with<F: FnOnce() -> V>(
         &mut self,
         key: K,
         make: F,
@@ -546,12 +546,12 @@ impl<K: CompactU64Key, V> CompactU64HashMap<K, V> {
     }
 
     #[inline]
-    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+    pub fn remove(&mut self, key: &K) -> Option<V> {
         self.raw.remove(key.to_u64())
     }
 
     #[inline]
-    pub(crate) fn retain<F>(&mut self, mut f: F)
+    pub fn retain<F>(&mut self, mut f: F)
     where
         F: FnMut(K, &mut V) -> bool,
     {
@@ -559,23 +559,23 @@ impl<K: CompactU64Key, V> CompactU64HashMap<K, V> {
     }
 
     #[inline]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (K, &V)> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = (K, &V)> + '_ {
         self.raw.iter().map(|(raw_k, v)| (K::from_u64(raw_k), v))
     }
 
     #[inline]
-    pub(crate) fn keys(&self) -> impl Iterator<Item = K> + '_ {
+    pub fn keys(&self) -> impl Iterator<Item = K> + '_ {
         self.raw.keys().map(K::from_u64)
     }
 
     #[inline]
-    pub(crate) fn values(&self) -> impl Iterator<Item = &V> + '_ {
+    pub fn values(&self) -> impl Iterator<Item = &V> + '_ {
         self.raw.values()
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct CompactU64HashSet<K> {
+pub struct CompactU64HashSet<K> {
     inner: Option<Box<U64HashIndex>>,
     _key: PhantomData<K>,
 }
@@ -602,7 +602,7 @@ impl<K> Clone for CompactU64HashSet<K> {
 #[allow(dead_code)]
 impl<K> CompactU64HashSet<K> {
     #[inline]
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             inner: None,
             _key: PhantomData,
@@ -619,25 +619,35 @@ impl<K: CompactU64Key> CompactU64HashSet<K> {
     }
 
     #[inline]
-    pub(crate) fn clear(&mut self) {
+    pub fn len(&self) -> usize {
+        self.inner.as_deref().map_or(0, U64HashIndex::len)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
         if let Some(inner) = self.inner.as_deref_mut() {
             inner.clear();
         }
     }
 
     #[inline]
-    pub(crate) fn contains(&self, key: &K) -> bool {
+    pub fn contains(&self, key: &K) -> bool {
         self.inner
             .as_deref()
             .is_some_and(|inner| inner.get(key.to_u64()).is_some())
     }
 
     #[inline]
-    pub(crate) fn insert(&mut self, key: K) -> bool {
+    pub fn insert(&mut self, key: K) -> bool {
         self.alloc_inner().reserve_slot(key.to_u64(), 0).is_err()
     }
 
-    pub(crate) fn retain<F>(&mut self, mut f: F)
+    pub fn retain<F>(&mut self, mut f: F)
     where
         F: FnMut(K) -> bool,
     {
@@ -655,6 +665,11 @@ impl StringHashIndex {
     #[inline]
     fn new() -> Self {
         Self(HashMap::new())
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
     }
 
     #[inline]
@@ -766,7 +781,7 @@ impl<V> CompactStringHashMapInner<V> {
 }
 
 #[derive(Debug)]
-pub(crate) struct CompactStringHashMap<V> {
+pub struct CompactStringHashMap<V> {
     inner: Option<Box<CompactStringHashMapInner<V>>>,
 }
 
@@ -795,7 +810,7 @@ impl<V: Clone> Clone for CompactStringHashMap<V> {
 #[allow(dead_code)]
 impl<V> CompactStringHashMap<V> {
     #[inline]
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self { inner: None }
     }
 
@@ -806,13 +821,13 @@ impl<V> CompactStringHashMap<V> {
     }
 
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.inner
             .as_deref()
             .is_none_or(|inner| inner.index.is_empty())
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         if let Some(inner) = self.inner.as_deref_mut() {
             inner.index.clear();
             inner.slots.clear();
@@ -821,20 +836,20 @@ impl<V> CompactStringHashMap<V> {
     }
 
     #[inline]
-    pub(crate) fn get(&self, key: &str) -> Option<&V> {
+    pub fn get(&self, key: &str) -> Option<&V> {
         let inner = self.inner.as_deref()?;
         let idx = inner.index.get_slot(key)?;
         inner.slots.get(idx)?.as_ref()
     }
 
     #[inline]
-    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut V> {
         let inner = self.inner.as_deref_mut()?;
         let idx = inner.index.get_slot(key)?;
         inner.slots.get_mut(idx)?.as_mut()
     }
 
-    pub(crate) fn insert(&mut self, key: String, value: V) -> Option<V> {
+    pub fn insert(&mut self, key: String, value: V) -> Option<V> {
         let inner = self.alloc_inner();
         match inner
             .index
@@ -850,13 +865,13 @@ impl<V> CompactStringHashMap<V> {
         }
     }
 
-    pub(crate) fn remove(&mut self, key: &str) -> Option<V> {
+    pub fn remove(&mut self, key: &str) -> Option<V> {
         let inner = self.inner.as_deref_mut()?;
         let idx = inner.index.release_slot(&mut inner.free, key)?;
         inner.slots.get_mut(idx)?.take()
     }
 
-    pub(crate) fn retain<F>(&mut self, mut f: F)
+    pub fn retain<F>(&mut self, mut f: F)
     where
         F: FnMut(&str, &mut V) -> bool,
     {
@@ -887,13 +902,13 @@ impl<V> CompactStringHashMap<V> {
     }
 
     #[inline]
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> + '_ {
+    pub fn keys(&self) -> impl Iterator<Item = &String> + '_ {
         StringKeysIter(self.inner.as_deref().map(|inner| inner.index.keys()))
     }
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct CompactStringHashSet {
+pub struct CompactStringHashSet {
     inner: Option<Box<StringHashIndex>>,
 }
 
@@ -911,7 +926,7 @@ impl Clone for CompactStringHashSet {
 #[allow(dead_code)]
 impl CompactStringHashSet {
     #[inline]
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self { inner: None }
     }
 
@@ -922,32 +937,42 @@ impl CompactStringHashSet {
     }
 
     #[inline]
-    pub(crate) fn clear(&mut self) {
+    pub fn len(&self) -> usize {
+        self.inner.as_deref().map_or(0, StringHashIndex::len)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
         if let Some(inner) = self.inner.as_deref_mut() {
             inner.clear();
         }
     }
 
     #[inline]
-    pub(crate) fn contains(&self, key: &str) -> bool {
+    pub fn contains(&self, key: &str) -> bool {
         self.inner
             .as_deref()
             .is_some_and(|inner| inner.get(key).is_some())
     }
 
     #[inline]
-    pub(crate) fn insert(&mut self, key: String) -> bool {
+    pub fn insert(&mut self, key: String) -> bool {
         self.alloc_inner().reserve_slot(key, 0).is_err()
     }
 
     #[inline]
-    pub(crate) fn remove(&mut self, key: &str) -> bool {
+    pub fn remove(&mut self, key: &str) -> bool {
         self.inner
             .as_deref_mut()
             .is_some_and(|inner| inner.remove(key).is_some())
     }
 
-    pub(crate) fn retain<F>(&mut self, mut f: F)
+    pub fn retain<F>(&mut self, mut f: F)
     where
         F: FnMut(&str) -> bool,
     {
@@ -955,6 +980,11 @@ impl CompactStringHashSet {
             return;
         };
         inner.retain_dyn(&mut |key, _| f(key));
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &String> + '_ {
+        StringKeysIter(self.inner.as_deref().map(StringHashIndex::keys))
     }
 }
 
@@ -968,19 +998,19 @@ struct SliceSlotBucket {
 /// monomorphization in GPU upload runners. Stores the first `(len, slot)` inline
 /// so distinct buffer pointers incur zero extra heap allocations.
 #[derive(Default)]
-pub(crate) struct SliceSlotInterner<'a> {
+pub struct SliceSlotInterner<'a> {
     unique: Vec<&'a [u8]>,
     by_ptr: CompactU64HashMap<u64, SliceSlotBucket>,
 }
 
 #[allow(dead_code)]
 impl<'a> SliceSlotInterner<'a> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     #[inline(never)]
-    pub(crate) fn intern(&mut self, bytes: &'a [u8]) -> usize {
+    pub fn intern(&mut self, bytes: &'a [u8]) -> usize {
         let ptr = bytes.as_ptr() as usize as u64;
         let len = bytes.len();
         if let Some(bucket) = self.by_ptr.get_mut(&ptr) {
@@ -1010,7 +1040,7 @@ impl<'a> SliceSlotInterner<'a> {
         }
     }
 
-    pub(crate) fn into_unique(self) -> Vec<&'a [u8]> {
+    pub fn into_unique(self) -> Vec<&'a [u8]> {
         self.unique
     }
 }

@@ -76,11 +76,10 @@ fn register_entries(
     let mut run = || -> Result<()> {
         vm.install_rive_globals()?;
         let dependencies = vm.lua.create_table();
-        let lookup: BTreeMap<_, _> = scripts
-            .iter()
-            .enumerate()
-            .map(|(index, script)| (script.name, index))
-            .collect();
+        let mut lookup = nux_render_api::compact_hash_map::CompactStringHashMap::new();
+        for (index, script) in scripts.iter().enumerate() {
+            lookup.insert(script.name.to_owned(), index);
+        }
         for script in scripts {
             let values = vm.lua.create_table();
             for dependency in script.missing_dependencies {
@@ -97,7 +96,7 @@ fn register_entries(
         };
         vm.lua
             .set_named_registry_value(DEPENDENCIES, dependencies.clone())?;
-        let mut pending = BTreeSet::new();
+        let mut pending = vec![false; scripts.len()];
         let mut unblocked_in_batch = vec![false; scripts.len()];
         let require_verified = vm.requires_verified_bytecode()?;
         for index in 0..scripts.len() {
@@ -129,7 +128,11 @@ fn register_entries(
         }
         // Exactly one dependency-ordered retry pass. Ordinary script failures
         // do not acquire retries merely because another module made progress.
-        let roots: Vec<_> = pending.iter().copied().collect();
+        let roots: Vec<_> = pending
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &is_pending)| is_pending.then_some(i))
+            .collect();
         let order = dependency_order(&roots, |index| {
             let Some(script) = scripts.get(index) else {
                 return Ok(Vec::new());
@@ -355,7 +358,7 @@ fn attempt(
     index: usize,
     results: &mut [ScriptAssetRegistrationResult],
     dependencies: &Table,
-    pending: &mut BTreeSet<usize>,
+    pending: &mut [bool],
     unblocked_in_batch: &mut [bool],
 ) -> Result<()> {
     let Some(script) = scripts.get(index) else {
@@ -395,8 +398,10 @@ fn attempt(
     })();
     for (candidate, script) in scripts.iter().enumerate() {
         let deps: Table = dependencies.raw_get(script.name)?;
-        if deps.pairs::<String, bool>().next().is_some() {
-            pending.insert(candidate);
+        if deps.pairs::<String, bool>().next().is_some()
+            && let Some(flag) = pending.get_mut(candidate)
+        {
+            *flag = true;
         }
     }
     match registered {
@@ -419,7 +424,9 @@ fn attempt(
                     }
                 }
             }
-            pending.remove(&index);
+            if let Some(flag) = pending.get_mut(index) {
+                *flag = false;
+            }
         }
         Err(error) => {
             let script_error = vm.script_error(error);
@@ -480,6 +487,7 @@ fn uncaught_blocking_dependency(error_message: &str, deps: &Table) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     /// The recursive `sort` this module had before lane E2a, on a plain
     /// graph: the oracle for the order of every input it accepted.

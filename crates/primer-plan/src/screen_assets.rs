@@ -2,7 +2,7 @@
 //! global ordinals into [`Plan::assets`]) and entry server-answer dependency
 //! classification.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 #[inline]
 fn code_key(code: Code) -> u64 {
@@ -584,8 +584,8 @@ impl Plan {
     ) -> bool {
         let t = self.tables();
         let mut worklist = vec![root_code];
-        let mut visited_codes: BTreeSet<u64> = BTreeSet::new();
-        visited_codes.insert(code_key(root_code));
+        let mut visited_codes: BTreeMap<u64, u32> = BTreeMap::new();
+        visited_codes.insert(code_key(root_code), 0);
         let mut visited_derives = vec![false; t.derives.len()];
         let mut visited_reads = vec![false; t.reads.len()];
         if let Some(read) = skip_read
@@ -632,7 +632,7 @@ impl Plan {
                             let Some(derive_row) = t.derives.get(derive.index()) else {
                                 return true;
                             };
-                            if visited_codes.insert(code_key(derive_row.body)) {
+                            if visited_codes.insert(code_key(derive_row.body), 0).is_none() {
                                 worklist.push(derive_row.body);
                             }
                         }
@@ -654,11 +654,11 @@ impl Plan {
                                 return true;
                             };
                             if let Some(other_when) = other_row.when
-                                && visited_codes.insert(code_key(other_when))
+                                && visited_codes.insert(code_key(other_when), 0).is_none()
                             {
                                 worklist.push(other_when);
                             }
-                            if visited_codes.insert(code_key(other_row.arguments)) {
+                            if visited_codes.insert(code_key(other_row.arguments), 0).is_none() {
                                 worklist.push(other_row.arguments);
                             }
                         }
@@ -681,8 +681,8 @@ impl Plan {
     ) -> (bool, bool) {
         let t = self.tables();
         let mut worklist = vec![root_code];
-        let mut visited_codes: BTreeSet<u64> = BTreeSet::new();
-        visited_codes.insert(code_key(root_code));
+        let mut visited_codes: BTreeMap<u64, u32> = BTreeMap::new();
+        visited_codes.insert(code_key(root_code), 0);
         let mut visited_derives = vec![false; t.derives.len()];
         let mut visited_reads = vec![false; t.reads.len()];
         let mut has_non_read = false;
@@ -707,7 +707,7 @@ impl Plan {
                                 malformed = true;
                                 continue;
                             };
-                            if visited_codes.insert(code_key(derive_row.body)) {
+                            if visited_codes.insert(code_key(derive_row.body), 0).is_none() {
                                 worklist.push(derive_row.body);
                             }
                         }
@@ -735,12 +735,12 @@ impl Plan {
                                 continue;
                             };
                             if let Some(other_when) = other_row.when
-                                && visited_codes.insert(code_key(other_when))
+                                && visited_codes.insert(code_key(other_when), 0).is_none()
                             {
                                 worklist.push(other_when);
                             }
                             if other_row.when.is_none()
-                                && visited_codes.insert(code_key(other_row.arguments))
+                                && visited_codes.insert(code_key(other_row.arguments), 0).is_none()
                             {
                                 worklist.push(other_row.arguments);
                             }
@@ -788,11 +788,11 @@ impl Plan {
         // any pending server read. Check server-read presence before seeding
         // derives/mutations so `stop_early` exits in O(R).
         let mut worklist: Vec<Code> = Vec::new();
-        let mut visited_codes: BTreeSet<u64> = BTreeSet::new();
+        let mut visited_codes: BTreeMap<u64, u32> = BTreeMap::new();
         let mut visited_reads = vec![false; t.reads.len()];
 
-        let push_code = |code: Code, worklist: &mut Vec<Code>, visited_codes: &mut BTreeSet<u64>| {
-            if visited_codes.insert(code_key(code)) {
+        let push_code = |code: Code, worklist: &mut Vec<Code>, visited_codes: &mut BTreeMap<u64, u32>| {
+            if visited_codes.insert(code_key(code), 0).is_none() {
                 worklist.push(code);
             }
         };
@@ -870,7 +870,7 @@ impl Plan {
 
         let enqueue_action = |action: ActionId,
                               worklist: &mut Vec<Code>,
-                              visited_codes: &mut BTreeSet<u64>,
+                              visited_codes: &mut BTreeMap<u64, u32>,
                               visited_actions: &mut [bool]|
          -> bool {
             let Some(slot) = visited_actions.get_mut(action.index()) else {
@@ -890,7 +890,7 @@ impl Plan {
         let enqueue_stack_route = |route_id: StackRouteId,
                                    visited_stack_routes: &mut [bool],
                                    worklist: &mut Vec<Code>,
-                                   visited_codes: &mut BTreeSet<u64>,
+                                   visited_codes: &mut BTreeMap<u64, u32>,
                                    visited_actions: &mut [bool]|
          -> bool {
             let mut cur = Some(route_id);

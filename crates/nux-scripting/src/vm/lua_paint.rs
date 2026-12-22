@@ -342,6 +342,66 @@ pub(super) struct ScriptedPaint {
     gradient_transform: Mat2D,
 }
 
+enum ParsedPaintField {
+    Update(PaintUpdate),
+    Gradient(Option<ScriptedGradient>),
+}
+
+#[inline(never)]
+fn parse_paint_field_update(
+    ctx: &mut HostCtx<'_>,
+    field: PaintField,
+    value: &vm::Value,
+    is_setter: bool,
+) -> std::result::Result<Option<ParsedPaintField>, HostError> {
+    let update = match field {
+        PaintField::Style => PaintUpdate::Style(parse_style_vm(ctx, value)?),
+        PaintField::Join => PaintUpdate::Join(parse_join_vm(ctx, value)?),
+        PaintField::Cap => PaintUpdate::Cap(parse_cap_vm(ctx, value)?),
+        PaintField::Thickness | PaintField::Feather => {
+            let (name, report_name) = match field {
+                PaintField::Thickness => ("thickness", "paint.thickness"),
+                _ => ("feather", "paint.feather"),
+            };
+            let number = if is_setter {
+                check_f32_setter_vm(ctx, value)?
+            } else {
+                number_value_vm(value, name)?
+            };
+            if !number.is_finite() {
+                report_non_finite_vm(ctx, report_name, "was ignored", &format!("{number}"))?;
+                return Ok(None);
+            }
+            match field {
+                PaintField::Thickness => PaintUpdate::Thickness(number),
+                _ => PaintUpdate::Feather(number),
+            }
+        }
+        PaintField::BlendMode => PaintUpdate::BlendMode(parse_blend_mode_vm(ctx, value)?),
+        PaintField::Gradient => {
+            return Ok(Some(ParsedPaintField::Gradient(extract_gradient_vm(
+                ctx, value,
+            )?)));
+        }
+        PaintField::GradientTransform => {
+            let transform = extract_mat2d_vm(ctx, value)?;
+            if let Some(values) = non_finite_matrix(&transform) {
+                report_non_finite_vm(
+                    ctx,
+                    "paint.gradientTransform",
+                    "was ignored",
+                    &format!("the matrix {values}"),
+                )?;
+                return Ok(None);
+            }
+            PaintUpdate::GradientTransform(transform)
+        }
+        PaintField::Color => PaintUpdate::Color(color_value_vm(value)?),
+        PaintField::Copy => return Ok(None),
+    };
+    Ok(Some(ParsedPaintField::Update(update)))
+}
+
 impl ScriptedPaint {
     fn from_render_paint(render_paint: Box<dyn RenderPaintTrait>) -> Self {
         Self {
@@ -392,6 +452,7 @@ impl ScriptedPaint {
         Self::from_render_paint_and_snapshot(factory.make_render_paint(), snapshot)
     }
 
+    #[inline(never)]
     fn apply_definition_vm(
         &mut self,
         ctx: &mut HostCtx<'_>,
@@ -402,9 +463,23 @@ impl ScriptedPaint {
             match key {
                 vm::Value::String(s) => {
                     let bytes = s.as_bytes(ctx)?;
-                    let key_str = String::from_utf8(bytes)
-                        .map_err(|_| HostError::raw("error converting Lua string to UTF-8"))?;
-                    self.apply_value_vm(ctx, &key_str, &value)?;
+                    if std::str::from_utf8(&bytes).is_err() {
+                        return Err(HostError::raw("error converting Lua string to UTF-8"));
+                    }
+                    let Some(field) = match_paint_field(&bytes)
+                        .filter(|field| !matches!(field, PaintField::Copy))
+                    else {
+                        continue;
+                    };
+                    match parse_paint_field_update(ctx, field, &value, false)? {
+                        Some(ParsedPaintField::Update(update)) => {
+                            apply_paint_update_direct(ctx, self, update)?;
+                        }
+                        Some(ParsedPaintField::Gradient(gradient)) => {
+                            apply_paint_gradient(ctx, &self.render_paint, &self.gradient, gradient)?;
+                        }
+                        None => {}
+                    }
                 }
                 // Match facade `String::from_lua`: numbers coerce to strings and
                 // do not match any Paint field name, so ignore them cleanly.
@@ -418,66 +493,6 @@ impl ScriptedPaint {
             }
         }
         Ok(())
-    }
-
-    fn apply_value_vm(
-        &mut self,
-        ctx: &mut HostCtx<'_>,
-        key: &str,
-        value: &vm::Value,
-    ) -> std::result::Result<(), HostError> {
-        let update = match key {
-            "style" => PaintUpdate::Style(parse_style_vm(ctx, value)?),
-            "join" => PaintUpdate::Join(parse_join_vm(ctx, value)?),
-            "cap" => PaintUpdate::Cap(parse_cap_vm(ctx, value)?),
-            "thickness" => {
-                let thickness = number_value_vm(value, "thickness")?;
-                if !thickness.is_finite() {
-                    report_non_finite_vm(
-                        ctx,
-                        "paint.thickness",
-                        "was ignored",
-                        &format!("{thickness}"),
-                    )?;
-                    return Ok(());
-                }
-                PaintUpdate::Thickness(thickness)
-            }
-            "blendMode" => PaintUpdate::BlendMode(parse_blend_mode_vm(ctx, value)?),
-            "feather" => {
-                let feather = number_value_vm(value, "feather")?;
-                if !feather.is_finite() {
-                    report_non_finite_vm(
-                        ctx,
-                        "paint.feather",
-                        "was ignored",
-                        &format!("{feather}"),
-                    )?;
-                    return Ok(());
-                }
-                PaintUpdate::Feather(feather)
-            }
-            "gradient" => {
-                let gradient = extract_gradient_vm(ctx, value)?;
-                return apply_paint_gradient(ctx, &self.render_paint, &self.gradient, gradient);
-            }
-            "gradientTransform" => {
-                let transform = extract_mat2d_vm(ctx, value)?;
-                if let Some(values) = non_finite_matrix(&transform) {
-                    report_non_finite_vm(
-                        ctx,
-                        "paint.gradientTransform",
-                        "was ignored",
-                        &format!("the matrix {values}"),
-                    )?;
-                    return Ok(());
-                }
-                PaintUpdate::GradientTransform(transform)
-            }
-            "color" => PaintUpdate::Color(color_value_vm(value)?),
-            _ => return Ok(()),
-        };
-        apply_paint_update_direct(ctx, self, update)
     }
 
     fn set_style(&mut self, style: RenderPaintStyle) {
@@ -804,60 +819,18 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 ))
             })
     })?;
-    let update = match field? {
-        PaintField::Style => PaintUpdate::Style(parse_style_vm(ctx, &value)?),
-        PaintField::Join => PaintUpdate::Join(parse_join_vm(ctx, &value)?),
-        PaintField::Cap => PaintUpdate::Cap(parse_cap_vm(ctx, &value)?),
-        PaintField::Thickness => {
-            let thickness = check_f32_setter_vm(ctx, &value)?;
-            if !thickness.is_finite() {
-                report_non_finite_vm(
-                    ctx,
-                    "paint.thickness",
-                    "was ignored",
-                    &format!("{thickness}"),
-                )?;
-                return Ok(0);
-            }
-            PaintUpdate::Thickness(thickness)
-        }
-        PaintField::BlendMode => PaintUpdate::BlendMode(parse_blend_mode_vm(ctx, &value)?),
-        PaintField::Feather => {
-            let feather = check_f32_setter_vm(ctx, &value)?;
-            if !feather.is_finite() {
-                report_non_finite_vm(ctx, "paint.feather", "was ignored", &format!("{feather}"))?;
-                return Ok(0);
-            }
-            PaintUpdate::Feather(feather)
-        }
-        PaintField::Color => PaintUpdate::Color(color_value_vm(&value)?),
-        PaintField::Gradient => {
-            let gradient = extract_gradient_vm(ctx, &value)?;
+    let field = field?;
+    match parse_paint_field_update(ctx, field, &value, true)? {
+        Some(ParsedPaintField::Update(update)) => update_paint_field(ctx, &cell, update)?,
+        Some(ParsedPaintField::Gradient(gradient)) => {
             let (render_paint, gradient_slot) = {
                 let this = cell.try_borrow().map_err(|_| paint_in_use_err())?;
                 (Rc::clone(&this.render_paint), Rc::clone(&this.gradient))
             };
             apply_paint_gradient(ctx, &render_paint, &gradient_slot, gradient)?;
-            return Ok(0);
         }
-        PaintField::GradientTransform => {
-            let transform = extract_mat2d_vm(ctx, &value)?;
-            if let Some(values) = non_finite_matrix(&transform) {
-                report_non_finite_vm(
-                    ctx,
-                    "paint.gradientTransform",
-                    "was ignored",
-                    &format!("the matrix {values}"),
-                )?;
-                return Ok(0);
-            }
-            PaintUpdate::GradientTransform(transform)
-        }
-        PaintField::Copy => {
-            return Err(HostError::new("unknown field 'copy'"));
-        }
-    };
-    update_paint_field(ctx, &cell, update)?;
+        None => {}
+    }
     Ok(0)
 }
 

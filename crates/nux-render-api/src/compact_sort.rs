@@ -1,8 +1,9 @@
-//! Compact type-erased sorting helpers for `nux-engine`.
+//! Compact type-erased sorting helpers shared across runtime crates.
 //!
 //! Avoids monomorphizing `core::slice::sort` (`driftsort` / `ipnsort` /
-//! `smallsort` — ~3.5–7 KiB per `(T, Closure)`) across dozens of internal sort
-//! call sites in draw-order, hit-testing, scene3d, haptics, and animation.
+//! `smallsort` — ~3.5–7 KiB per `(T, Closure)`) across internal sort call
+//! sites in draw-order, hit-testing, scene3d, haptics, text, video admission,
+//! and animation.
 //!
 //! Small slices (`len <= 16`) use an in-place, zero-allocation insertion sort;
 //! larger slices guarantee worst-case `O(n log n)` comparisons via bottom-up
@@ -68,7 +69,7 @@ fn heapsort_dyn(len: usize, op: &mut dyn FnMut(usize, usize, bool) -> Ordering) 
     if is_sorted_dyn(len, op) {
         return;
     }
-    for start in (0..(len / 2)).rev() {
+    for start in (0..(len >> 1)).rev() {
         sift_down(start, len, op);
     }
     for end in (1..len).rev() {
@@ -163,10 +164,13 @@ fn sort_stable_dyn(len: usize, op: &mut dyn FnMut(usize, usize, bool) -> Orderin
     apply_perm_dyn(&mut perm, op);
 }
 
-#[allow(dead_code)]
-pub(crate) fn sort_unstable_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
+fn sort_with<T>(
+    slice: &mut [T],
+    mut cmp: impl FnMut(&T, &T) -> Ordering,
+    algo: fn(usize, &mut dyn FnMut(usize, usize, bool) -> Ordering),
+) {
     let len = slice.len();
-    heapsort_dyn(len, &mut |a, b, do_swap| {
+    algo(len, &mut |a, b, do_swap| {
         if do_swap {
             slice.swap(a, b);
             Ordering::Equal
@@ -179,27 +183,27 @@ pub(crate) fn sort_unstable_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -
     });
 }
 
-#[allow(dead_code)]
-pub(crate) fn sort_unstable_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
+pub fn sort_unstable_by<T>(slice: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
+    sort_with(slice, cmp, heapsort_dyn);
+}
+
+pub fn sort_unstable<T: Ord>(slice: &mut [T]) {
+    sort_unstable_by(slice, Ord::cmp);
+}
+
+pub fn sort_unstable_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
     sort_unstable_by(slice, |a, b| key(a).cmp(&key(b)));
 }
 
-pub(crate) fn sort_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
-    let len = slice.len();
-    sort_stable_dyn(len, &mut |a, b, do_swap| {
-        if do_swap {
-            slice.swap(a, b);
-            Ordering::Equal
-        } else {
-            match (slice.get(a), slice.get(b)) {
-                (Some(x), Some(y)) => cmp(x, y),
-                _ => Ordering::Equal,
-            }
-        }
-    });
+pub fn sort_by<T>(slice: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
+    sort_with(slice, cmp, sort_stable_dyn);
 }
 
-pub(crate) fn sort_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
+pub fn sort<T: Ord>(slice: &mut [T]) {
+    sort_by(slice, Ord::cmp);
+}
+
+pub fn sort_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
     sort_by(slice, |a, b| key(a).cmp(&key(b)));
 }
 

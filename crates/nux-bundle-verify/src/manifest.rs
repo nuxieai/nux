@@ -245,13 +245,16 @@ fn parse_manifest_inner(
 }
 
 fn record_manifest_key<'a>(
-    seen_keys: &mut HashMap<&'a str, (&'a str, u64)>,
+    seen_keys: &mut HashMap<String, u32>,
+    seen_meta: &mut Vec<(&'a str, u64)>,
     total: &mut u64,
     key: &'a str,
     sha256: &'a str,
     size_bytes: u64,
 ) -> Result<(), VerifyError> {
-    if let Some(&(prev_sha, prev_size)) = seen_keys.get(key) {
+    if let Some(&slot) = seen_keys.get(key)
+        && let Some(&(prev_sha, prev_size)) = seen_meta.get(slot as usize)
+    {
         if prev_sha != sha256 || prev_size != size_bytes {
             return Err(VerifyError::InvalidManifest(format!(
                 "conflicting manifest declarations for storage key `{key}`"
@@ -259,7 +262,9 @@ fn record_manifest_key<'a>(
         }
         return Ok(());
     }
-    seen_keys.insert(key, (sha256, size_bytes));
+    let slot = seen_meta.len() as u32;
+    seen_meta.push((sha256, size_bytes));
+    seen_keys.insert(key.to_owned(), slot);
     *total = total.saturating_add(size_bytes);
     Ok(())
 }
@@ -268,22 +273,32 @@ fn enforce_total_size_limit(
     manifest: &ParsedManifest,
     size_policy: ManifestSizePolicy,
 ) -> Result<(), VerifyError> {
-    let mut seen_keys: HashMap<&str, (&str, u64)> = HashMap::new();
+    let mut seen_keys: HashMap<String, u32> = HashMap::new();
+    let mut seen_meta: Vec<(&str, u64)> = Vec::new();
     let mut total: u64 = 0;
 
     record_manifest_key(
         &mut seen_keys,
+        &mut seen_meta,
         &mut total,
         &manifest.program.key,
         &manifest.program.sha256,
         manifest.program.size_bytes,
     )?;
     for asset in &manifest.assets {
-        record_manifest_key(&mut seen_keys, &mut total, &asset.key, &asset.sha256, asset.size_bytes)?;
+        record_manifest_key(
+            &mut seen_keys,
+            &mut seen_meta,
+            &mut total,
+            &asset.key,
+            &asset.sha256,
+            asset.size_bytes,
+        )?;
     }
     for web_file in &manifest.web_dom_files {
         record_manifest_key(
             &mut seen_keys,
+            &mut seen_meta,
             &mut total,
             &web_file.key,
             &web_file.sha256,

@@ -579,6 +579,22 @@ impl<L: LoanFamily> Vm<L> {
         self.host.state.is_tag_in_use(&self.core, tag)
     }
 
+    #[inline(never)]
+    fn register_direct_fields_dyn<'a>(
+        &mut self,
+        tag: u8,
+        len: usize,
+        make: &mut dyn FnMut() -> Option<(&'a str, DirectGetter)>,
+    ) -> Result<(), Error> {
+        let mut getters: Vec<(Vec<u8>, DirectGetter)> = Vec::with_capacity(len);
+        while let Some((key, read)) = make() {
+            CompatCore::insert_direct_getter(&mut getters, key, read);
+        }
+        self.host
+            .state
+            .install_direct_fields(&mut self.core, tag, getters)
+    }
+
     /// C++ `lua_registeruserdatadirectfieldget` for every field: `GETTABLEKS`
     /// on a userdata with `tag` holding a `T` reads `key` through the
     /// getter without calling `__index` (seam rows R29, 3.4). Replaces the
@@ -588,18 +604,16 @@ impl<L: LoanFamily> Vm<L> {
         tag: u8,
         fields: &[DirectField<T>],
     ) -> Result<(), Error> {
-        let mut getters: Vec<(Vec<u8>, DirectGetter)> = Vec::with_capacity(fields.len());
-        for &(key, getter) in fields {
+        let mut iter = fields.iter().copied();
+        self.register_direct_fields_dyn(tag, fields.len(), &mut || {
+            let (key, getter) = iter.next()?;
             let read: DirectGetter = Rc::new(move |payload: &dyn Any| {
                 let cell = payload.downcast_ref::<RefCell<T>>()?;
                 let value = cell.try_borrow().ok()?;
                 Some(getter(&value))
             });
-            CompatCore::insert_direct_getter(&mut getters, key, read);
-        }
-        self.host
-            .state
-            .install_direct_fields(&mut self.core, tag, getters)
+            Some((key, read))
+        })
     }
 
     /// Builds `spec`'s metatable, makes it `T`'s (every later

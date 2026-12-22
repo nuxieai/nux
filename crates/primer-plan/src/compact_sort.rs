@@ -169,23 +169,27 @@ fn sort_with<T>(
     });
 }
 
-pub(crate) fn sort_unstable_by<T>(slice: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
+pub fn sort_unstable_by<T>(slice: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
     sort_with(slice, cmp, heapsort_dyn);
 }
 
-pub(crate) fn sort_unstable<T: Ord>(slice: &mut [T]) {
+pub fn sort_unstable<T: Ord>(slice: &mut [T]) {
     sort_unstable_by(slice, Ord::cmp);
 }
 
-pub(crate) fn sort_unstable_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
+pub fn sort_unstable_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
     sort_unstable_by(slice, |a, b| key(a).cmp(&key(b)));
 }
 
-pub(crate) fn sort_by<T>(slice: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
+pub fn sort_by<T>(slice: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
     sort_with(slice, cmp, stable_sort_dyn);
 }
 
-pub(crate) fn sort_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
+pub fn sort<T: Ord>(slice: &mut [T]) {
+    sort_by(slice, Ord::cmp);
+}
+
+pub fn sort_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
     sort_by(slice, |a, b| key(a).cmp(&key(b)));
 }
 

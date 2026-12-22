@@ -280,7 +280,7 @@ fn collect_places(
     let count = u32::try_from(places.len()).unwrap_or(u32::MAX);
     let log = u32::BITS.saturating_sub(count.leading_zeros()).saturating_add(1);
     budget.spend(count.saturating_mul(log), 0).map_err(view_fault)?;
-    places.sort_by_key(|(order, _)| *order);
+    primer_plan::compact_sort::sort_by_key(&mut places, |(order, _)| *order);
     Ok(places)
 }
 
@@ -1276,7 +1276,7 @@ pub(crate) fn emit_carry_easing_def(
         let b_len = u32::try_from(bucket.len()).unwrap_or(u32::MAX);
         let b_log = u32::BITS.saturating_sub(b_len.leading_zeros()).saturating_add(1);
         budget.spend(b_len.saturating_mul(b_log).saturating_add(1), 0).map_err(view_fault)?;
-        bucket.sort_by_key(|track| track.property);
+        primer_plan::compact_sort::sort_by_key(bucket, |track| track.property);
         let slot_u32 = u32::try_from(slot_idx).map_err(|_| Fault::mismatch())?;
         for track in bucket.iter() {
             key_tracks.push(CarryTrackKey::from_track(slot_u32, track));

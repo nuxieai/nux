@@ -19,7 +19,7 @@ use crate::compact_map::{CompactFastU64HashMap, CompactFastU64HashSet};
 use crate::filter::FilterTable;
 use crate::flight::{DepartedRowSnapshot, FlightTable, PaintLayerKey, SnapIsolation};
 use crate::id::{
-    BoxId, FastMap, FilterId, ImageId, Model3dId, NodeId, NodeIdx, PaintId, Scene3dId, ScriptId,
+    BoxId, FilterId, ImageId, Model3dId, NodeId, NodeIdx, PaintId, Scene3dId, ScriptId,
     ShaderId, ShapeId, StackingCtxId, TextId, TextInputId, TextStyleId, VideoId,
 };
 use crate::input::InputTable;
@@ -255,10 +255,10 @@ impl LiftedFlightPlan {
         let mut local_rank_cache: NodeMap<NodeMap<usize>> = NodeMap::new();
         let mut row_isolation_cache: NodeMap<(bool, bool, bool, bool)> = NodeMap::new();
         let mut iso_cache: NodeMap<NodeIsolation> = NodeMap::new();
-        let mut suffix_prefix_cache: FastMap<
-            (usize, NodeIdx, bool),
-            (Vec<SuffixMinEntry>, Vec<Option<usize>>),
-        > = FastMap::default();
+        type SuffixPrefixPair = (Vec<SuffixMinEntry>, Vec<Option<usize>>);
+        let mut suffix_prefix_cache: NodeMap<
+            CompactFastU64HashMap<usize, [Option<SuffixPrefixPair>; 2]>,
+        > = NodeMap::new();
 
         let mut case_a: Vec<(PendingEntry, NodeIdx)> = Vec::new();
         let mut case_b: Vec<(PendingEntry, NodeIdx)> = Vec::new();
@@ -541,68 +541,74 @@ impl LiftedFlightPlan {
                 // live predecessor rank per snapshot prefix once per `(snapshot, ur, node_escaped_ur)`
                 // so multi-transfer batches stay O(N + K) in the common unmutated path.
                 let scope_root = if node_escaped_ur { NodeIdx::ROOT } else { ur };
-                let suffix_key = (
-                    std::rc::Rc::as_ptr(&slot.snapshot) as usize,
-                    ur,
-                    node_escaped_ur,
-                );
-                let (suffix_min, prefix_max) =
-                    suffix_prefix_cache.entry(suffix_key).or_insert_with(|| {
-                        let order = &slot.snapshot.order;
-                        let len = order.len();
-                        let mut smin: Vec<SuffixMinEntry> = vec![None; len];
-                        let mut running: SuffixMinEntry = None;
-                        let mut idx = len;
-                        while idx > 0 {
-                            idx = idx.saturating_sub(1);
-                            if let Some(&cand_id) = order.get(idx)
-                                && tree.is_alive(cand_id)
+                let snap_ptr = std::rc::Rc::as_ptr(&slot.snapshot) as usize;
+                let escape_slot = usize::from(node_escaped_ur);
+                let compute_suffix_prefix = || {
+                    let order = &slot.snapshot.order;
+                    let len = order.len();
+                    let mut smin: Vec<SuffixMinEntry> = vec![None; len];
+                    let mut running: SuffixMinEntry = None;
+                    let mut idx = len;
+                    while idx > 0 {
+                        idx = idx.saturating_sub(1);
+                        if let Some(&cand_id) = order.get(idx)
+                            && tree.is_alive(cand_id)
+                        {
+                            let cand = cand_id.idx;
+                            if cand != NodeIdx::ROOT
+                                && !(cand == ur && ur_clips)
+                                && (if scope_root == NodeIdx::ROOT {
+                                    !is_in_vacated_subtree(cand)
+                                } else {
+                                    is_ancestor_or_eq(tree, scope_root, cand)
+                                })
+                                && !has_asleep_or_collapsed_chain(tree, cand)
+                                && let Some(&cur_rank) = ranks.get(&cand)
+                                && running.is_none_or(|(best_rank, _)| cur_rank < best_rank)
                             {
-                                let cand = cand_id.idx;
-                                if cand != NodeIdx::ROOT
-                                    && !(cand == ur && ur_clips)
-                                    && (if scope_root == NodeIdx::ROOT {
-                                        !is_in_vacated_subtree(cand)
-                                    } else {
-                                        is_ancestor_or_eq(tree, scope_root, cand)
-                                    })
-                                    && !has_asleep_or_collapsed_chain(tree, cand)
-                                    && let Some(&cur_rank) = ranks.get(&cand)
-                                    && running.is_none_or(|(best_rank, _)| cur_rank < best_rank)
-                                {
-                                    running = Some((cur_rank, cand));
-                                }
-                            }
-                            if let Some(cell) = smin.get_mut(idx) {
-                                *cell = running;
+                                running = Some((cur_rank, cand));
                             }
                         }
-                        let mut pmax: Vec<Option<usize>> = vec![None; len.saturating_add(1)];
-                        let mut run_max: Option<usize> = None;
-                        for (p_idx, &pred_id) in order.iter().enumerate() {
-                            if let Some(cell) = pmax.get_mut(p_idx) {
-                                *cell = run_max;
-                            }
-                            if tree.is_alive(pred_id) {
-                                let pred = pred_id.idx;
-                                if pred != NodeIdx::ROOT
-                                    && (if scope_root == NodeIdx::ROOT {
-                                        !is_in_vacated_subtree(pred)
-                                    } else {
-                                        is_ancestor_or_eq(tree, scope_root, pred)
-                                    })
-                                    && !has_asleep_or_collapsed_chain(tree, pred)
-                                    && let Some(&cur_rank) = ranks.get(&pred)
-                                {
-                                    run_max = Some(run_max.map_or(cur_rank, |m| m.max(cur_rank)));
-                                }
-                            }
+                        if let Some(cell) = smin.get_mut(idx) {
+                            *cell = running;
                         }
-                        if let Some(cell) = pmax.get_mut(len) {
+                    }
+                    let mut pmax: Vec<Option<usize>> = vec![None; len.saturating_add(1)];
+                    let mut run_max: Option<usize> = None;
+                    for (p_idx, &pred_id) in order.iter().enumerate() {
+                        if let Some(cell) = pmax.get_mut(p_idx) {
                             *cell = run_max;
                         }
-                        (smin, pmax)
-                    });
+                        if tree.is_alive(pred_id) {
+                            let pred = pred_id.idx;
+                            if pred != NodeIdx::ROOT
+                                && (if scope_root == NodeIdx::ROOT {
+                                    !is_in_vacated_subtree(pred)
+                                } else {
+                                    is_ancestor_or_eq(tree, scope_root, pred)
+                                })
+                                && !has_asleep_or_collapsed_chain(tree, pred)
+                                && let Some(&cur_rank) = ranks.get(&pred)
+                            {
+                                run_max = Some(run_max.map_or(cur_rank, |m| m.max(cur_rank)));
+                            }
+                        }
+                    }
+                    if let Some(cell) = pmax.get_mut(len) {
+                        *cell = run_max;
+                    }
+                    (smin, pmax)
+                };
+                let mut fallback_suffix_prefix: Option<SuffixPrefixPair> = None;
+                let (suffix_min, prefix_max) = if let Some(by_snap) =
+                    suffix_prefix_cache.get_or_default(ur)
+                    && let Some(pair_slots) = by_snap.get_or_default(snap_ptr)
+                    && let Some(cell) = pair_slots.get_mut(escape_slot)
+                {
+                    cell.get_or_insert_with(compute_suffix_prefix)
+                } else {
+                    fallback_suffix_prefix.get_or_insert_with(compute_suffix_prefix)
+                };
 
                 // Lazily computed maximum live rank of any unraised surviving predecessor
                 // (only populated when an equal-layer candidate's live rank falls at or

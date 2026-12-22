@@ -30,7 +30,7 @@ impl NSlicerHelpers {
             });
         }
         stops.push(1.0);
-        stops.sort_by(|a, b| a.total_cmp(b));
+        nux_render_api::compact_sort::sort_by(&mut stops, f32::total_cmp);
         stops
     }
     pub fn px_stops(axes: &[Option<&dyn Axis>], size: f32) -> Vec<f32> {
@@ -43,7 +43,7 @@ impl NSlicerHelpers {
             });
         }
         stops.push(size);
-        stops.sort_by(|a, b| a.total_cmp(b));
+        nux_render_api::compact_sort::sort_by(&mut stops, f32::total_cmp);
         stops
     }
     pub fn analyze_uv_stops(uvs: &[f32], size: f32, scale: f32) -> ScaleInfo {

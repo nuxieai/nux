@@ -54,7 +54,7 @@
 //! opening would, so whatever encodes opens.
 
 use core::fmt;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 use nux_conversation::bytes::{self as conversation, BytesError};
 use nux_conversation::{CallArrival, ItemNumber, Said};
@@ -280,11 +280,10 @@ fn read_said<T>(r: &mut Reader<'_>, read: impl FnOnce(&[u8]) -> Result<T, BytesE
 }
 
 fn check_unique_calls(call_arrivals: &[CallArrival]) -> Result<(), DiskError> {
-    let mut seen: BTreeSet<CallId> = BTreeSet::new();
-    for arrival in call_arrivals {
-        if !seen.insert(arrival.call) {
-            return Err(DiskError::DuplicateCall);
-        }
+    let mut seen: Vec<CallId> = call_arrivals.iter().map(|arrival| arrival.call).collect();
+    primer_plan::compact_sort::sort(&mut seen);
+    if seen.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(DiskError::DuplicateCall);
     }
     Ok(())
 }

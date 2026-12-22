@@ -1,7 +1,88 @@
 //! Flattens the default scene into one draw per primitive and measures the
 //! model at rest: the box around every drawn vertex, each placed by its
 //! node or, when skinned, by its joints.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+/// Compact cache map backed by a shared `HashMap<u64, u32>` index, dense inline
+/// `entries` storage (zero per-entry `Vec` allocation), and a separate overflow
+/// list for rare 64-bit hash collisions.
+struct BucketMap<K, V> {
+    index: HashMap<u64, u32>,
+    entries: Vec<(K, V)>,
+    collisions: Vec<(u64, K, V)>,
+}
+
+impl<K: Eq + Hash, V> BucketMap<K, V> {
+    fn new() -> Self {
+        Self {
+            index: HashMap::new(),
+            entries: Vec::new(),
+            collisions: Vec::new(),
+        }
+    }
+
+    /// Upper-bound byte charge for one new entry covering both the dense
+    /// `entries` Vec (up to 2x amortized capacity) and the shared
+    /// `HashMap<u64, u32>` index table (up to 2x capacity + control byte).
+    const fn entry_budget_bytes() -> usize {
+        2 * size_of::<(K, V)>() + 2 * (size_of::<(u64, u32)>() + 1)
+    }
+
+    fn hash_key(key: &K) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.collisions.is_empty()
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        let h = Self::hash_key(key);
+        let &slot = self.index.get(&h)?;
+        if let Some((k, v)) = self.entries.get(slot as usize)
+            && k == key
+        {
+            return Some(v);
+        }
+        self.collisions
+            .iter()
+            .find(|(ch, k, _)| *ch == h && k == key)
+            .map(|(_, _, v)| v)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        let h = Self::hash_key(&key);
+        if let Some(&slot) = self.index.get(&h) {
+            if let Some((k, existing)) = self.entries.get_mut(slot as usize)
+                && *k == key
+            {
+                *existing = value;
+                return;
+            }
+            if let Some((_, _, existing)) = self
+                .collisions
+                .iter_mut()
+                .find(|(ch, k, _)| *ch == h && *k == key)
+            {
+                *existing = value;
+            } else {
+                self.collisions.push((h, key, value));
+            }
+            return;
+        }
+        let slot = self.entries.len() as u32;
+        self.entries.push((key, value));
+        self.index.insert(h, slot);
+    }
+}
 
 use super::budget::Budget;
 use super::error::ReadError;
@@ -54,9 +135,9 @@ pub(super) fn flatten(model: &Model, budget: &Budget) -> Result<(Vec<Draw>, Boun
         budget,
         placed: 0,
         seen: Vec::new(),
-        rigid: BTreeSet::new(),
-        referenced: BTreeMap::new(),
-        skinned: BTreeMap::new(),
+        rigid: BucketMap::new(),
+        referenced: BucketMap::new(),
+        skinned: BucketMap::new(),
     };
     // Why the first mesh the scene places leaves a primitive out, which is
     // the reason to give when nothing draws.
@@ -138,12 +219,12 @@ struct Measure<'a> {
     /// indices; always all-`false` between calls to `ensure_referenced`.
     seen: Vec<bool>,
     /// The vertices each node has placed, by node, position array, and index set.
-    rigid: BTreeSet<(usize, usize, usize, usize)>,
+    rigid: BucketMap<(usize, usize, usize, usize), ()>,
     /// Deduplicated referenced vertex indices per `(positions_ptr, indices_ptr, indices_len)`
     /// so repeated node instances transform each referenced vertex once.
-    referenced: BTreeMap<(usize, usize, usize), Vec<u32>>,
+    referenced: BucketMap<(usize, usize, usize), Vec<u32>>,
     /// What each skinned primitive measured, by mesh, primitive and skin.
-    skinned: BTreeMap<(usize, usize, usize), (Bounds, bool)>,
+    skinned: BucketMap<(usize, usize, usize), (Bounds, bool)>,
 }
 
 impl Measure<'_> {
@@ -166,7 +247,7 @@ impl Measure<'_> {
         // Bypass deduplication when position morphs are active because two
         // primitives on the same node can share base positions/indices while
         // carrying distinct morph target deltas.
-        if has_morph || !self.rigid.contains(&key) {
+        if has_morph || !self.rigid.contains_key(&key) {
             let ref_key = self.ensure_referenced(primitive)?;
             let unique_len = self.referenced.get(&ref_key).map_or(0, Vec::len);
             let per_vertex_work = 1usize
@@ -177,9 +258,10 @@ impl Measure<'_> {
                 .ok_or(ReadError::TooLarge)?;
             self.charge_steps(steps)?;
             if !has_morph {
-                self.budget
-                    .charge(Some(2 * size_of::<(usize, usize, usize, usize)>()))?;
-                self.rigid.insert(key);
+                self.budget.charge(Some(
+                    BucketMap::<(usize, usize, usize, usize), ()>::entry_budget_bytes(),
+                ))?;
+                self.rigid.insert(key, ());
             }
             if let Some(unique) = self.referenced.get(&ref_key) {
                 for &index in unique {
@@ -233,7 +315,8 @@ impl Measure<'_> {
                     unique_count += 1;
                 }
             }
-            let map_entry_bytes = 2 * size_of::<((usize, usize, usize), Vec<u32>)>();
+            let map_entry_bytes =
+                BucketMap::<(usize, usize, usize), Vec<u32>>::entry_budget_bytes();
             let unique_bytes = unique_count
                 .checked_mul(size_of::<u32>())
                 .and_then(|bytes| bytes.checked_add(map_entry_bytes));
@@ -287,7 +370,7 @@ impl Measure<'_> {
         self.charge_steps(steps)?;
         if !has_morph {
             self.budget.charge(Some(
-                2 * size_of::<((usize, usize, usize), (Bounds, bool))>(),
+                BucketMap::<(usize, usize, usize), (Bounds, bool)>::entry_budget_bytes(),
             ))?;
         }
         let unique = self
@@ -506,9 +589,9 @@ mod tests {
             budget,
             placed: 0,
             seen: Vec::new(),
-            rigid: BTreeSet::new(),
-            referenced: BTreeMap::new(),
-            skinned: BTreeMap::new(),
+            rigid: BucketMap::new(),
+            referenced: BucketMap::new(),
+            skinned: BucketMap::new(),
         }
     }
 
@@ -521,7 +604,8 @@ mod tests {
             false,
         );
         let seen_bytes = position_count * size_of::<bool>();
-        let map_entry_bytes = 2 * size_of::<((usize, usize, usize), Vec<u32>)>();
+        let map_entry_bytes =
+            BucketMap::<(usize, usize, usize), Vec<u32>>::entry_budget_bytes();
         let unique_bytes = 3 * size_of::<u32>() + map_entry_bytes;
         let total_bytes = seen_bytes + unique_bytes;
 
@@ -557,7 +641,7 @@ mod tests {
         assert_eq!(exact.remaining(), 0);
         assert_eq!(measure.placed, primitive.indices.len() * 2);
         assert!(measure.seen.iter().all(|&flag| !flag));
-        let unique = &measure.referenced[&key];
+        let unique = measure.referenced.get(&key).expect("referenced key");
         assert_eq!(unique.as_slice(), &[500, 10, 1024]);
         assert_eq!(unique.capacity(), 3);
         assert_eq!(measure.ensure_referenced(&primitive), Ok(key));
@@ -575,8 +659,12 @@ mod tests {
             .ensure_referenced(&smaller)
             .expect("second reuses seen scratch without charging seen again");
         assert_eq!(reuse_budget.remaining(), 0);
-        assert_eq!(measure.referenced[&small_key].as_slice(), &[3, 7]);
-        assert_eq!(measure.referenced[&small_key].capacity(), 2);
+        let small_unique = measure
+            .referenced
+            .get(&small_key)
+            .expect("small referenced key");
+        assert_eq!(small_unique.as_slice(), &[3, 7]);
+        assert_eq!(small_unique.capacity(), 2);
         assert!(measure.seen.iter().all(|&flag| !flag));
 
         // Growing a nonempty `seen` scratch buffer charges the full replacement block before allocating.
@@ -606,7 +694,14 @@ mod tests {
         assert_eq!(measure.seen.len(), position_count);
         assert_eq!(measure.seen.capacity(), position_count);
         assert!(measure.seen.iter().all(|&flag| !flag));
-        assert_eq!(measure.referenced[&grown_key].as_slice(), &[500, 10, 1024]);
+        assert_eq!(
+            measure
+                .referenced
+                .get(&grown_key)
+                .expect("grown referenced key")
+                .as_slice(),
+            &[500, 10, 1024]
+        );
     }
 
     #[test]

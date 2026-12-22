@@ -30,7 +30,7 @@ use nux_schema::{
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt,
     ops::{BitOr, BitOrAssign},
 };
@@ -1249,7 +1249,7 @@ impl RuntimeFile {
     ) -> Option<RuntimeDataType> {
         self.validate_data_converter(data_converter)?;
 
-        self.cpp_data_converter_output_type(data_converter, &mut BTreeSet::new())
+        self.cpp_data_converter_output_type(data_converter, &mut Vec::new())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4346,11 +4346,12 @@ impl RuntimeFile {
     fn cpp_data_converter_output_type(
         &self,
         data_converter: &RuntimeObject,
-        visiting: &mut BTreeSet<u32>,
+        visiting: &mut Vec<u32>,
     ) -> Option<RuntimeDataType> {
-        if !visiting.insert(data_converter.id) {
+        if visiting.contains(&data_converter.id) {
             return None;
         }
+        visiting.push(data_converter.id);
 
         let output_type = if data_converter.type_name == "DataConverterGroup" {
             let Some(data_converter_index) = self
@@ -4358,7 +4359,7 @@ impl RuntimeFile {
                 .into_iter()
                 .position(|candidate| candidate.id == data_converter.id)
             else {
-                visiting.remove(&data_converter.id);
+                let _ = visiting.pop();
                 return None;
             };
 
@@ -4369,10 +4370,14 @@ impl RuntimeFile {
                 .rev()
             {
                 let Some(converter) = item.converter else {
-                    visiting.remove(&data_converter.id);
+                    let _ = visiting.pop();
                     return None;
                 };
-                let child_output_type = self.cpp_data_converter_output_type(converter, visiting)?;
+                let Some(child_output_type) = self.cpp_data_converter_output_type(converter, visiting)
+                else {
+                    let _ = visiting.pop();
+                    return None;
+                };
                 if child_output_type != RuntimeDataType::Input {
                     output_type = child_output_type;
                     break;
@@ -4380,10 +4385,14 @@ impl RuntimeFile {
             }
             output_type
         } else {
-            cpp_data_converter_direct_output_type(data_converter)?
+            let Some(direct) = cpp_data_converter_direct_output_type(data_converter) else {
+                let _ = visiting.pop();
+                return None;
+            };
+            direct
         };
 
-        visiting.remove(&data_converter.id);
+        let _ = visiting.pop();
         Some(output_type)
     }
 }
@@ -5877,7 +5886,8 @@ fn fixture_record_to_runtime_object(
     }
 
     let object_id = u32::try_from(id).context("fixture object id does not fit in u32")?;
-    let mut seen_property_keys = BTreeSet::new();
+    #[cfg(any(test, feature = "test-support"))]
+    let mut seen_property_keys = std::collections::BTreeSet::new();
     let mut properties = Vec::with_capacity(record.properties.len());
     let mut authored_properties = record.properties;
     authored_properties.sort_by_key(|property| property.key);
@@ -7682,7 +7692,7 @@ fn validate_cpp_paint_effects(
     slots: &[Option<usize>],
     objects: &[Option<RuntimeObject>],
 ) -> Result<()> {
-    let mut paint_mutators = BTreeSet::new();
+    let mut paint_mutators = vec![false; slots.len()];
 
     for slot in slots {
         let Some(file_index) = *slot else {
@@ -7736,7 +7746,10 @@ fn validate_cpp_paint_effects(
                     object.type_name
                 );
             }
-            if !paint_mutators.insert(parent_local_index) {
+            let Some(seen) = paint_mutators.get_mut(parent_local_index) else {
+                continue;
+            };
+            if *seen {
                 bail!(
                     "shape paint mutator object {} ({}) is a duplicate mutator for shape paint local slot {}",
                     object.id,
@@ -7744,6 +7757,7 @@ fn validate_cpp_paint_effects(
                     parent_local_index
                 );
             }
+            *seen = true;
         }
     }
 
@@ -8156,7 +8170,7 @@ fn cpp_shape_paint_effects<'a>(
     shape_paint_local_id: usize,
     index: &RuntimeArtboardIndex<'a>,
 ) -> Vec<RuntimeStrokeEffect<'a>> {
-    let mut group_stack = BTreeSet::new();
+    let mut group_stack: Vec<usize> = Vec::new();
     index
         .children(shape_paint_local_id)
         .filter_map(|(local_id, object)| {
@@ -8173,14 +8187,21 @@ fn cpp_stroke_effect<'a>(
     local_id: usize,
     object: &'a RuntimeObject,
     index: &RuntimeArtboardIndex<'a>,
-    group_stack: &mut BTreeSet<usize>,
+    group_stack: &mut Vec<usize>,
 ) -> RuntimeStrokeEffect<'a> {
     let target = cpp_target_effect_group_effect(object, index);
     let group_effects = target
-        .filter(|(group_local, _)| group_stack.insert(*group_local))
+        .filter(|(group_local, _)| {
+            if group_stack.contains(group_local) {
+                false
+            } else {
+                group_stack.push(*group_local);
+                true
+            }
+        })
         .map(|(group_local, _)| {
             let effects = cpp_group_effects(group_local, index, group_stack);
-            group_stack.remove(&group_local);
+            let _ = group_stack.pop();
             effects
         })
         .unwrap_or_default();
@@ -8197,7 +8218,7 @@ fn cpp_stroke_effect<'a>(
 fn cpp_group_effects<'a>(
     group_local_id: usize,
     index: &RuntimeArtboardIndex<'a>,
-    group_stack: &mut BTreeSet<usize>,
+    group_stack: &mut Vec<usize>,
 ) -> Vec<RuntimeStrokeEffect<'a>> {
     index
         .children(group_local_id)
@@ -8825,7 +8846,7 @@ fn read_runtime_object(
         .filter(|definition| !definition.abstract_);
 
     let mut properties = Vec::new();
-    let mut property_slots = BTreeMap::new();
+    let mut property_slots: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
     let mut skipped_properties = Vec::new();
 
     loop {
@@ -8930,13 +8951,14 @@ fn read_runtime_object(
 
 fn upsert_decoded_runtime_property(
     properties: &mut Vec<RuntimeProperty>,
-    property_slots: &mut BTreeMap<u16, usize>,
+    property_slots: &mut std::collections::HashMap<u64, u32>,
     property: RuntimeProperty,
 ) {
-    if let Some(index) = property_slots.get(&property.key).copied() {
-        properties[index] = property;
+    let key = u64::from(property.key);
+    if let Some(&index) = property_slots.get(&key) {
+        properties[index as usize] = property;
     } else {
-        property_slots.insert(property.key, properties.len());
+        property_slots.insert(key, properties.len() as u32);
         properties.push(property);
     }
 }
@@ -10290,7 +10312,7 @@ mod hierarchy_lookup_tests {
                     .chain(property.alternates.iter().map(|key| key.int))
             })
             .chain([0, u16::MAX])
-            .collect::<BTreeSet<_>>();
+            .collect::<std::collections::BTreeSet<_>>();
         for definition in nux_schema::generated::DEFINITIONS {
             for &key in &keys {
                 let fast = property_by_primary_key_in_hierarchy(definition, key);

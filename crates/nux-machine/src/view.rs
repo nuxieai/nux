@@ -2216,7 +2216,7 @@ fn settle_tree(
     let log = u32::BITS.saturating_sub(count.leading_zeros()).saturating_add(1);
     work.spend(count.saturating_add(keys).saturating_mul(log))?;
     let mut order: Vec<&Nested> = nested.iter().collect();
-    order.sort_by(|a, b| {
+    primer_plan::compact_sort::sort_by(&mut order, |a, b| {
         a.parent
             .cmp(&b.parent)
             .then(a.step.region.cmp(&b.step.region))
@@ -4560,7 +4560,7 @@ impl Bindings<'_> {
                     budget
                         .spend(u32::try_from(writes.len()).unwrap_or(u32::MAX).saturating_mul(2), 0)
                         .map_err(view_fault)?;
-                    writes.sort_by_key(Write::rank);
+                    primer_plan::compact_sort::sort_by_key(&mut writes, Write::rank);
                 }
             }
             total = total.saturating_add(writes.len());
@@ -5098,7 +5098,7 @@ impl Bindings<'_> {
         budget
             .spend(u32::try_from(writes.len()).unwrap_or(u32::MAX).saturating_mul(2), 0)
             .map_err(view_fault)?;
-        writes.sort_by_key(Write::rank);
+        primer_plan::compact_sort::sort_by_key(&mut writes, Write::rank);
         Ok((state, out.nested, writes, out.next_id))
     }
 
@@ -6138,7 +6138,7 @@ impl Bindings<'_> {
         let seated_count = u32::try_from(seated_tasks.len()).unwrap_or(u32::MAX);
         let seated_log = u32::BITS.saturating_sub(seated_count.leading_zeros()).saturating_add(1);
         budget.spend(seated_count.saturating_mul(seated_log), 0).map_err(view_fault)?;
-        seated_tasks.sort_by_key(|(order, _)| *order);
+        primer_plan::compact_sort::sort_by_key(&mut seated_tasks, |(order, _)| *order);
         let mut next = Vec::with_capacity(
             seated_tasks
                 .len()
@@ -7139,7 +7139,7 @@ impl Bindings<'_> {
             .spend(count.saturating_mul(log).saturating_add(sizes.saturating_mul(log)), 0)
             .map_err(key_fail)?;
         let mut sorted: Vec<u32> = (0..count).collect();
-        sorted.sort_by(|a, b| match (keys.get(*a as usize), keys.get(*b as usize)) {
+        primer_plan::compact_sort::sort_by(&mut sorted, |a, b| match (keys.get(*a as usize), keys.get(*b as usize)) {
             (Some(a), Some(b)) => key_order(a, b),
             _ => Ordering::Equal,
         });
@@ -7313,7 +7313,7 @@ impl Bindings<'_> {
             .spend(count.saturating_mul(log).saturating_add(sizes.saturating_mul(log)), 0)
             .map_err(key_fail)?;
         let mut sorted: Vec<u32> = (0..count).collect();
-        sorted.sort_by(|a, b| match (keys.get(*a as usize), keys.get(*b as usize)) {
+        primer_plan::compact_sort::sort_by(&mut sorted, |a, b| match (keys.get(*a as usize), keys.get(*b as usize)) {
             (Some(a), Some(b)) => key_order(a, b),
             _ => Ordering::Equal,
         });
@@ -9228,7 +9228,7 @@ pub fn for_region_rows(
         }
         rows.push((key_out.value, RowItem { item, index }));
     }
-    rows.sort_by(|(a, _), (b, _)| key_order(a, b));
+    primer_plan::compact_sort::sort_by(&mut rows, |(a, _), (b, _)| key_order(a, b));
     for pair in rows.windows(2) {
         if let [(a, _), (b, _)] = pair
             && key_order(a, b) == Ordering::Equal

@@ -3107,7 +3107,7 @@ fn compile_scene3d_shadow_pipelines(
 ///    for accurate painter's blending.
 pub fn sort_scene3d_draw_indices(draws: &[Scene3dPassDraw<'_>]) -> Vec<usize> {
     let mut ordered: Vec<usize> = (0..draws.len()).collect();
-    ordered.sort_by(|&a, &b| {
+    crate::compact_sort::sort_by(&mut ordered, |&a, &b| {
         let da = &draws[a];
         let db = &draws[b];
         let ta = da.blend_mode.is_transparent();

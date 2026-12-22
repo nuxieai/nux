@@ -10,7 +10,8 @@
 //! memory and uploaded once.
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use super::budget::Budget;
@@ -169,6 +170,73 @@ impl Layout {
     }
 }
 
+#[derive(Default)]
+struct DecodedCache {
+    index: HashMap<u64, u32>,
+    buckets: Vec<Vec<((usize, TypeId), Box<dyn Any>)>>,
+}
+
+impl DecodedCache {
+    fn hash_key(key: &(usize, TypeId)) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish()
+    }
+
+    fn get(&self, key: &(usize, TypeId)) -> Option<&dyn Any> {
+        let h = Self::hash_key(key);
+        let &slot = self.index.get(&h)?;
+        self.buckets
+            .get(slot as usize)?
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| &**v)
+    }
+
+    fn insert(&mut self, key: (usize, TypeId), value: Box<dyn Any>) {
+        let h = Self::hash_key(&key);
+        if let Some(&slot) = self.index.get(&h)
+            && let Some(bucket) = self.buckets.get_mut(slot as usize)
+        {
+            if let Some((_, existing)) = bucket.iter_mut().find(|(k, _)| *k == key) {
+                *existing = value;
+            } else {
+                bucket.push((key, value));
+            }
+            return;
+        }
+        let slot = self.buckets.len() as u32;
+        self.buckets.push(vec![(key, value)]);
+        self.index.insert(h, slot);
+    }
+}
+
+#[derive(Default)]
+struct SequenceCache {
+    index: HashMap<u64, u32>,
+    values: Vec<Arc<[u32]>>,
+}
+
+impl SequenceCache {
+    fn get(&self, count: usize) -> Option<&Arc<[u32]>> {
+        let &slot = self.index.get(&(count as u64))?;
+        self.values.get(slot as usize)
+    }
+
+    fn insert(&mut self, count: usize, value: Arc<[u32]>) {
+        let key = count as u64;
+        if let Some(&slot) = self.index.get(&key)
+            && let Some(existing) = self.values.get_mut(slot as usize)
+        {
+            *existing = value;
+            return;
+        }
+        let slot = self.values.len() as u32;
+        self.values.push(value);
+        self.index.insert(key, slot);
+    }
+}
+
 /// Reads accessors from one document's resolved buffers, counting what it
 /// decodes against the read's budget.
 pub(super) struct Accessors<'d, 'a> {
@@ -176,9 +244,9 @@ pub(super) struct Accessors<'d, 'a> {
     buffers: &'d [BufferData<'a>],
     budget: &'d Budget,
     /// Every array decoded so far, by accessor and element type.
-    decoded: RefCell<BTreeMap<(usize, TypeId), Box<dyn Any>>>,
+    decoded: RefCell<DecodedCache>,
     /// `0..n` for each vertex count a primitive without indices has.
-    sequences: RefCell<BTreeMap<usize, Arc<[u32]>>>,
+    sequences: RefCell<SequenceCache>,
 }
 
 impl<'d, 'a> Accessors<'d, 'a> {
@@ -187,8 +255,8 @@ impl<'d, 'a> Accessors<'d, 'a> {
             document,
             buffers,
             budget,
-            decoded: RefCell::new(BTreeMap::new()),
-            sequences: RefCell::new(BTreeMap::new()),
+            decoded: RefCell::new(DecodedCache::default()),
+            sequences: RefCell::new(SequenceCache::default()),
         }
     }
 
@@ -348,7 +416,7 @@ impl<'d, 'a> Accessors<'d, 'a> {
 
     /// `0..count`: the indices of a primitive that has none.
     pub fn sequence(&self, count: usize) -> Result<Arc<[u32]>, ReadError> {
-        if let Some(sequence) = self.sequences.borrow().get(&count) {
+        if let Some(sequence) = self.sequences.borrow().get(count) {
             return Ok(Arc::clone(sequence));
         }
         let end = u32::try_from(count).map_err(|_| ReadError::TooLarge)?;

@@ -3,7 +3,7 @@
 //! and non-canonical `version` number tokens (`^[1-9][0-9]*$` in
 //! `1..=2^53 - 1`) before downstream `serde_json` deserialization.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// Maximum JSON container nesting depth accepted by `nux-bundle-verify`.
 pub const MAX_JSON_DEPTH: usize = 64;
@@ -29,7 +29,7 @@ enum ArrState {
 
 enum Frame {
     Object {
-        keys: HashSet<String>,
+        keys: HashMap<String, u32>,
         state: ObjState,
         is_root: bool,
         pending_key: Option<String>,
@@ -89,7 +89,7 @@ pub fn validate_strict_json(
                         complete_value_in_parent(&mut stack);
                     } else {
                         let key = parse_json_string(bytes, &mut pos)?;
-                        if !keys.insert(key.clone()) {
+                        if keys.insert(key.clone(), 0).is_some() {
                             return Err(format!("duplicate JSON object key `{key}`"));
                         }
                         *pending_key = Some(key);
@@ -98,7 +98,7 @@ pub fn validate_strict_json(
                 }
                 ObjState::ExpectKey => {
                     let key = parse_json_string(bytes, &mut pos)?;
-                    if !keys.insert(key.clone()) {
+                    if keys.insert(key.clone(), 0).is_some() {
                         return Err(format!("duplicate JSON object key `{key}`"));
                     }
                     *pending_key = Some(key);
@@ -200,7 +200,7 @@ fn consume_value(
             }
             *pos = pos.saturating_add(1);
             stack.push(Frame::Object {
-                keys: HashSet::new(),
+                keys: HashMap::new(),
                 state: ObjState::StartOrEnd,
                 is_root,
                 pending_key: None,
