@@ -441,12 +441,12 @@ pub fn placeholders(program: &Checked) -> Vec<String> {
     for ShapeDecl { file: _, span: _, name, label: _, fields, holds_entry: _, depth: _ } in shapes {
         walk.fields(&format!("shape {}", name.text), fields);
     }
-    for ResourceDecl { file: _, span: _, name, ty, from: _ } in resources {
+    for ResourceDecl { file: _, span: _, name, ty, from: _, capability: _ } in resources {
         if !resource_type(ty) {
             walk.found.push(format!("resource {}: the type {ty:?}", name.text));
         }
     }
-    for ExternDecl { file: _, span: _, name, parameters, place: _, answer, source, handed: _ } in externs {
+    for ExternDecl { file: _, span: _, name, parameters, place: _, answer, source, handed: _, capability: _ } in externs {
         let at = format!("{} {}", if *source { "source" } else { "send" }, name.text);
         walk.parameters(&at, parameters);
         // A send answers a shape; a source any type a state holds, or
@@ -460,7 +460,7 @@ pub fn placeholders(program: &Checked) -> Vec<String> {
             walk.found.push(format!("{at}: an answer of the type {answer:?}"));
         }
     }
-    for SendDecl { file: _, span: _, name, parameters, place: _, handed: _ } in sends {
+    for SendDecl { file: _, span: _, name, parameters, place: _, handed: _, capability: _ } in sends {
         let at = format!("send {}", name.text);
         walk.parameters(&at, parameters);
     }

@@ -1133,6 +1133,9 @@ impl<'a> Checker<'a> {
                     let Some(ty) = info.and_then(|info| info.ty.clone()) else {
                         return super::poisoned(span);
                     };
+                    if !self.in_non_production {
+                        self.resource_reads.push((cx.file(), span, cx.component(), resource));
+                    }
                     read(ty, Read::Resource(out::ResourceId(resource)))
                 }
                 // What a read refuses by what it is ([`Self::read_role`]).

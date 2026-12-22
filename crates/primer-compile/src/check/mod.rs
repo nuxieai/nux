@@ -92,6 +92,7 @@
 //! bytes read.
 
 mod animator;
+mod capabilities;
 mod expected;
 mod expr;
 mod flow;
@@ -198,9 +199,9 @@ pub struct CheckOptions<'a> {
     pub drawings: &'a [crate::Drawing<'a>],
     pub media: &'a [crate::ResolvedMedia<'a>],
     pub external: crate::ExternalPackages<'a>,
-    /// Closed library catalog selecting cloud vs standalone mode and which
-    /// shipped libraries and host capabilities are admissible.
-    pub catalog: crate::LibraryCatalog,
+    /// Closed data-driven catalog specification governing standalone mode,
+    /// library admission, capability enforcement, and trusted host escape hatches.
+    pub catalog: crate::CatalogSpec<'a>,
     /// Structural admission budget (`Mobile`, `Desktop`, `WorkspaceTool`).
     pub budget: primer_plan::AdmissionBudget,
     /// Trusted host-only escape hatches (`hatch=`, `data-*`, and `[modules]`
@@ -209,6 +210,10 @@ pub struct CheckOptions<'a> {
     /// Declared deployment targets from `nux.toml` `[experience].targets`
     /// (e.g. `["ios:apple_app_store"]`). Empty when omitted/unspecified.
     pub targets: &'a [&'a str],
+    /// Explicitly declared capability allowlist from `[capabilities].required`
+    /// in `nux.toml`. When `Some`, or when `catalog.require_declared_capabilities`
+    /// is `true`, every derived capability must appear in this list.
+    pub declared_capabilities: Option<&'a [&'a str]>,
     /// Whether to run post-refusal autofix edit verification trials (`edits_tried` /
     /// `edits_hold`). Defaults to `true`. Preview and map-only checks set `false` to
     /// avoid up to `1 + N` extra full-program checks on refused sources.
@@ -227,10 +232,11 @@ impl Default for CheckOptions<'_> {
             drawings: &[],
             media: &[],
             external: crate::ExternalPackages::default(),
-            catalog: crate::LibraryCatalog::CustomerCloud,
+            catalog: crate::CatalogSpec::HOSTED,
             budget: primer_plan::AdmissionBudget::Mobile,
             host_features: crate::HostFeatures::default(),
             targets: &[],
+            declared_capabilities: None,
             verify_edits: true,
             preview_empty_root: false,
         }
@@ -241,12 +247,13 @@ impl Default for CheckOptions<'_> {
 /// duplicating parameter lists.
 #[derive(Debug, Clone, Copy)]
 struct CheckMode<'a> {
-    catalog: crate::LibraryCatalog,
+    catalog: crate::CatalogSpec<'a>,
     budget: primer_plan::AdmissionBudget,
     allow_hatches: bool,
     allow_host_modules: bool,
     host_modules: &'a [&'a str],
     targets: &'a [&'a str],
+    declared_capabilities: Option<&'a [&'a str]>,
     verify_edits: bool,
     preview_empty_root: bool,
 }
@@ -254,12 +261,13 @@ struct CheckMode<'a> {
 impl Default for CheckMode<'_> {
     fn default() -> Self {
         Self {
-            catalog: crate::LibraryCatalog::CustomerCloud,
+            catalog: crate::CatalogSpec::HOSTED,
             budget: primer_plan::AdmissionBudget::Mobile,
             allow_hatches: false,
             allow_host_modules: false,
             host_modules: &[],
             targets: &[],
+            declared_capabilities: None,
             verify_edits: true,
             preview_empty_root: false,
         }
@@ -283,6 +291,7 @@ pub fn check_with_work_options(files: &[(&str, &str)], options: CheckOptions<'_>
         allow_host_modules,
         host_modules: if allow_host_modules { options.host_features.host_modules } else { &[] },
         targets: options.targets,
+        declared_capabilities: options.declared_capabilities,
         verify_edits: options.verify_edits,
         preview_empty_root: options.preview_empty_root,
     };
@@ -730,6 +739,9 @@ fn check_once(
         checker.resolve();
     }
     if !meter.out() {
+        checker.check_capability_annotations();
+    }
+    if !meter.out() {
         checker.bodies();
     }
     if !meter.out() {
@@ -756,6 +768,7 @@ fn check_once(
     if !meter.out() {
         checker.views();
     }
+    checker.in_non_production = true;
     if !meter.out() {
         checker.previews();
     }
@@ -768,8 +781,12 @@ fn check_once(
     if !meter.out() {
         checker.call_tests();
     }
+    checker.in_non_production = false;
     if !meter.out() {
         checker.raise_lacking();
+    }
+    if !meter.out() && refusals.is_empty() && checker.refusals.is_empty() {
+        checker.check_capabilities(&paths);
     }
     // A shape's rules that nothing reads are said only of a program
     // nothing else is refused in: a refusal may have left a read unread.
@@ -975,6 +992,7 @@ fn empty_starter_checked(
         needs_server: false,
         budget,
         targets: targets.iter().map(|t| (*t).to_owned()).collect(), // unmetered: small configured target list
+        required_capabilities: Vec::new(),
         steps: Vec::new(),
         call_tests: Vec::new(),
         keyframes: Vec::new(),
@@ -1582,6 +1600,8 @@ struct ResourceInfo<'a> {
     side: Side,
     /// `None` when its type was refused.
     ty: Option<Ty>,
+    /// Optional parsed `@capability` annotation on a library resource.
+    capability: Option<crate::CapabilityAnnotation>,
 }
 
 /// The parameters of a function or a send.
@@ -1629,6 +1649,8 @@ struct ExternInfo<'a> {
     source: bool,
     /// The shapes its calls hand its parameters with no type.
     handed: out::Handed,
+    /// Optional parsed `@capability` annotation on a library extern.
+    capability: Option<crate::CapabilityAnnotation>,
 }
 
 /// An `event`, which the root hears on an `on` line.
@@ -1649,6 +1671,8 @@ struct SendInfo<'a> {
     place: Side,
     /// The shapes its calls hand its parameters with no type.
     handed: out::Handed,
+    /// Optional parsed `@capability` annotation on a library send.
+    capability: Option<crate::CapabilityAnnotation>,
 }
 
 struct FunctionInfo<'a> {
@@ -2122,8 +2146,19 @@ pub(crate) struct Checker<'a> {
     edits_off: bool,
     root: usize,
     needs_server: bool,
+    /// Active closed package catalog specification (`CheckOptions::catalog`).
+    pub(super) catalog: crate::CatalogSpec<'a>,
     /// Whether the standalone compile-time gate (`catalog.is_standalone()`) is active.
     pub(super) standalone: bool,
+    /// Optional declared capability allowlist from `nux.toml` `[capabilities].required`.
+    pub(super) declared_capabilities: Option<&'a [&'a str]>,
+    /// True while checking non-production sections (`previews`, `people`, `tests`, `call_tests`).
+    pub(super) in_non_production: bool,
+    /// Recorded production reads of top-level `resource` declarations:
+    /// `(use_file, use_span, enclosing_component, resource_index)`.
+    pub(super) resource_reads: Vec<(usize, Span, Option<usize>, usize)>,
+    /// Derived deduplicated sorted capability IDs computed by [`Self::check_capabilities`].
+    pub(super) required_capabilities: Vec<String>,
     /// Structural admission budget for this check (`CheckOptions::budget`).
     pub(super) budget: primer_plan::AdmissionBudget,
     /// Declared deployment targets from `CheckOptions::targets`.
@@ -2617,7 +2652,12 @@ impl<'a> Checker<'a> {
             edits_off: false,
             root: 0,
             needs_server: false,
+            catalog: mode.catalog,
             standalone: mode.catalog.is_standalone(),
+            declared_capabilities: mode.declared_capabilities,
+            in_non_production: false,
+            resource_reads: Vec::new(),
+            required_capabilities: Vec::new(),
             budget: mode.budget,
             targets: meter.each(mode.targets).map(|t| (*t).to_owned()).collect(),
             allow_hatches: mode.allow_hatches,
@@ -2867,7 +2907,7 @@ impl<'a> Checker<'a> {
                                 self.transient_handed_in(file, resource);
                                 self.persist_not_state(file, &resource.persist, ids::PERSIST_RESOURCE, &resource.name.text);
                                 let id = self.resources.len();
-                                self.resources.push(ResourceInfo { file, syntax: resource, side, ty: None });
+                                self.resources.push(ResourceInfo { file, syntax: resource, side, ty: None, capability: None });
                                 (&resource.name, Item::Resource(id))
                             }
                         }
@@ -2896,11 +2936,11 @@ impl<'a> Checker<'a> {
                             if send.answer.is_some() || send.source {
                                 let id = self.externs.len();
                                 let answer = send.answer.is_some().then(poison);
-                                self.externs.push(ExternInfo { file, syntax: send, signature: Signature::empty(), place, answer, source: send.source, handed: out::Handed::default() });
+                                self.externs.push(ExternInfo { file, syntax: send, signature: Signature::empty(), place, answer, source: send.source, handed: out::Handed::default(), capability: None });
                                 (&send.name, Item::Extern(id))
                             } else {
                                 let id = self.sends.len();
-                                self.sends.push(SendInfo { file, syntax: send, signature: Signature::empty(), place, handed: out::Handed::default() });
+                                self.sends.push(SendInfo { file, syntax: send, signature: Signature::empty(), place, handed: out::Handed::default(), capability: None });
                                 (&send.name, Item::Send(id))
                             }
                         }
@@ -3728,19 +3768,44 @@ impl<'a> Checker<'a> {
                 let lost = from.and_then(|from| self.files.get(from)).is_some_and(|info| info.lost);
                 let given = from.filter(|_| !unread).and_then(|from| exports.get(from));
                 brings_broken |= unread;
+                let from_meta = from
+                    .and_then(|to| self.files.get(to))
+                    .map(|info| (info.shipped, info.external, info.path));
+                let mut library_disallowed = false;
+                let mut library_catalog_refused = false;
                 if given.is_some()
-                    && self.standalone
                     && !in_shipped
                     && !in_test_file
-                    && from.and_then(|to| self.files.get(to)).is_some_and(|info| {
-                        info.shipped && info.path.starts_with(crate::library::NUXIE_NAMESPACE_PREFIX)
-                    })
+                    && let Some((from_shipped, from_external, from_path)) = from_meta
                 {
-                    let message = format!(
-                        "`{}` is a Nuxie Cloud platform library and cannot be imported in standalone mode",
-                        used.from.text
-                    );
-                    self.refuse(file, used.from.span, ids::STANDALONE_PLATFORM_LIBRARY, message, ids::STANDALONE_PLATFORM_LIBRARY.remedy());
+                    if from_shipped && !self.catalog.admits_shipped_library(from_path) {
+                        library_catalog_refused = true;
+                        if self.standalone
+                            && from_path.starts_with(crate::library::NUXIE_NAMESPACE_PREFIX)
+                            && self.catalog.name == "standalone"
+                        {
+                            let message = format!(
+                                "`{}` is a Nuxie Cloud platform library and cannot be imported in standalone mode",
+                                used.from.text
+                            );
+                            self.refuse(file, used.from.span, ids::STANDALONE_PLATFORM_LIBRARY, message, ids::STANDALONE_PLATFORM_LIBRARY.remedy());
+                        } else {
+                            let message = format!(
+                                "`{}` is not available in the `{}` catalog",
+                                used.from.text, self.catalog.name
+                            );
+                            self.refuse(file, used.from.span, ids::CATALOG_LIBRARY_DISALLOWED, message, ids::CATALOG_LIBRARY_DISALLOWED.remedy());
+                            library_disallowed = true;
+                        }
+                    } else if from_external && !self.catalog.admits_external_library(from_path) {
+                        library_catalog_refused = true;
+                        let message = format!(
+                            "`{}` is not available in the `{}` catalog",
+                            used.from.text, self.catalog.name
+                        );
+                        self.refuse(file, used.from.span, ids::CATALOG_LIBRARY_DISALLOWED, message, ids::CATALOG_LIBRARY_DISALLOWED.remedy());
+                        library_disallowed = true;
+                    }
                 }
                 if given.is_none() && !unread && !of_test_file {
                     if blocked_local {
@@ -3760,6 +3825,14 @@ impl<'a> Checker<'a> {
                     }
                 }
                 for name in self.meter.each(&used.names) {
+                    if library_disallowed {
+                        brings_broken = true;
+                        let item = Item::Broken;
+                        let declares = Declares::of(item);
+                        self.not_reserved(file, name, declares);
+                        scope.entry(name.text.as_str()).or_insert(item);
+                        continue;
+                    }
                     // External UI-kit libraries may hold theme-only, keyframes-only,
                     // or haptic-only modules. When the module does not already export
                     // a scoped declaration under `name`, allow explicit `use theme from "<lib>"`
@@ -3787,8 +3860,23 @@ impl<'a> Checker<'a> {
                         None => Item::Broken,
                         Some(given) => match given.get(name.text.as_str()) {
                             Some(item) => {
-                                brings_broken |= *item == Item::Broken;
-                                *item
+                                if !library_catalog_refused
+                                    && !in_shipped
+                                    && !in_test_file
+                                    && let Some((true, _, from_path)) = from_meta
+                                    && !self.catalog.admits_shipped_item(from_path, &name.text)
+                                {
+                                    let message = format!(
+                                        "`{}` from `{}` is not available in the `{}` catalog",
+                                        name.text, used.from.text, self.catalog.name
+                                    );
+                                    self.refuse(file, name.span, ids::CATALOG_LIBRARY_DISALLOWED, message, ids::CATALOG_LIBRARY_DISALLOWED.remedy());
+                                    brings_broken = true;
+                                    Item::Broken
+                                } else {
+                                    brings_broken |= *item == Item::Broken;
+                                    *item
+                                }
                             }
                             None if lost => {
                                 brings_broken = true;
@@ -6406,6 +6494,7 @@ impl<'a> Checker<'a> {
                 name: info.syntax.name.clone(),
                 ty: info.ty.unwrap_or_else(poison),
                 from: info.side,
+                capability: info.capability,
             })
             .collect();
         let externs = meter
@@ -6419,6 +6508,7 @@ impl<'a> Checker<'a> {
                 answer: info.answer,
                 source: info.source,
                 handed: info.handed,
+                capability: info.capability,
             })
             .collect();
         let sends = meter
@@ -6430,6 +6520,7 @@ impl<'a> Checker<'a> {
                 parameters: info.signature.parameters,
                 place: info.place,
                 handed: info.handed,
+                capability: info.capability,
             })
             .collect();
         let functions = meter
@@ -6489,6 +6580,7 @@ impl<'a> Checker<'a> {
             needs_server: self.needs_server,
             budget: self.budget,
             targets: self.targets,
+            required_capabilities: self.required_capabilities,
             steps: self.bodies.into_iter().filter_map(|body| body.checked.map(std::rc::Rc::unwrap_or_clone)).collect(), // unmetered: one for each send with steps, each charged as it was checked
             call_tests: self.call_tests,
             keyframes: self.keyframes.into_iter().filter_map(|info| info.checked).collect(), // unmetered: one for each block, each charged as it was checked

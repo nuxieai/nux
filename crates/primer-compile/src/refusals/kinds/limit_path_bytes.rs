@@ -19,7 +19,7 @@ component App
 " }, File { path: LONG_PATH, text: "\
 shape Level
   low: number
-" }], root: "main", at: Mark { file: LONG_PATH, text: "", nth: 0 }, stage: Stage::Checking, padding: 0, assets: &[], drawings: &[], libraries: &[], standalone: false },
+" }], root: "main", at: Mark { file: LONG_PATH, text: "", nth: 0 }, stage: Stage::Checking, padding: 0, assets: &[], drawings: &[], libraries: &[], standalone: false, catalog: None, declared_capabilities: None },
     right: &[File { path: "main.pr", text: "\
 component App
 " }, File { path: "levels.pr", text: "\

@@ -188,6 +188,8 @@ pub struct ResourceDecl {
     pub ty: Ty,
     /// The side whose host hands it in.
     pub from: Side,
+    /// Optional `@capability` metadata declared on this library resource.
+    pub capability: Option<crate::CapabilityAnnotation>,
 }
 
 /// `send client|server name(parameters): Answer`: a send with an answer
@@ -208,6 +210,8 @@ pub struct ExternDecl {
     pub source: bool,
     /// The shapes its parameters with no type are handed ([`Handed`]).
     pub handed: Handed,
+    /// Optional `@capability` metadata declared on this library extern.
+    pub capability: Option<crate::CapabilityAnnotation>,
 }
 
 /// `send client|server name(parameters)`: a send with no answer type.
@@ -221,6 +225,8 @@ pub struct SendDecl {
     pub place: Side,
     /// The shapes its parameters with no type are handed ([`Handed`]).
     pub handed: Handed,
+    /// Optional `@capability` metadata declared on this library send.
+    pub capability: Option<crate::CapabilityAnnotation>,
 }
 
 /// The shapes the calls of one `source` or `send` hand each of its

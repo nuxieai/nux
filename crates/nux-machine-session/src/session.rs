@@ -19741,7 +19741,7 @@ component Home
 
     #[test]
     fn open_standalone_for_budget_admits_deep_desktop_plan_while_mobile_refuses() {
-        use primer_compile::{CheckOptions, Header, LibraryCatalog, check_with_options, emit};
+        use primer_compile::{CatalogSpec, CheckOptions, Header, check_with_options, emit};
         use primer_plan::{AdmissionBudget, encode_plan};
 
         let mut src = String::from(
@@ -19754,7 +19754,7 @@ component Home
         let checked = check_with_options(
             &[("main.pr", &src)],
             CheckOptions {
-                catalog: LibraryCatalog::EditorPanel,
+                catalog: CatalogSpec::STANDALONE,
                 budget: AdmissionBudget::Desktop,
                 ..CheckOptions::default()
             },

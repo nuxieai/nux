@@ -46,7 +46,7 @@ fn handed(files: &[File]) -> Vec<(&'static str, &'static str)> {
 /// A wrong program's files as the compiler takes them: the file its mark
 /// names followed by its padding of spaces.
 fn padded(example: &Example) -> Vec<(&'static str, String)> {
-    let Example { files, root: _, at, stage: _, padding, assets: _, drawings: _, libraries: _, standalone: _ } = example;
+    let Example { files, root: _, at, stage: _, padding, assets: _, drawings: _, libraries: _, standalone: _, catalog: _, declared_capabilities: _ } = example;
     let mut padded_once = false;
     files
         .iter()
@@ -137,14 +137,14 @@ fn edit_answered(
     assets: &[Asset<'_>],
     drawings: &[Drawing<'_>],
     libraries: &[File],
-    standalone: bool,
+    catalog: primer_compile::CatalogSpec<'static>,
+    declared_capabilities: Option<&'static [&'static str]>,
     root: &str,
     right: &[File],
 ) -> Option<String> {
     let (prefixes, modules) = external_parts(libraries);
     let external = ExternalPackages { prefixes: &prefixes, modules: &modules };
-    let catalog = if standalone { primer_compile::LibraryCatalog::StandaloneClient } else { primer_compile::LibraryCatalog::CustomerCloud };
-    let options = CheckOptions { assets, drawings, media: &[], external, catalog, ..CheckOptions::default() };
+    let options = CheckOptions { assets, drawings, media: &[], external, catalog, declared_capabilities, ..CheckOptions::default() };
     let (edited, answer) = support::run_edit(handed, refusal, |files| compile_with_tests_options(files, options, root, &HEADER))?;
     let right: Vec<(String, String)> = right.iter().map(|File { path, text }| (path.to_string(), text.to_string())).collect();
     if edited != right {
@@ -155,7 +155,7 @@ fn edit_answered(
 
 /// What is wrong with one wrong program's answer, if anything.
 fn wrong_answered(id: &str, example: &Example, right: &[File]) -> Option<String> {
-    let Example { files, root, at, stage, padding: _, assets, drawings, libraries, standalone } = example;
+    let Example { files, root, at, stage, padding: _, assets, drawings, libraries, standalone, catalog, declared_capabilities } = example;
     let expected = match marked(files, libraries, at) {
         Ok(span) => span,
         Err(problem) => return Some(problem),
@@ -164,8 +164,8 @@ fn wrong_answered(id: &str, example: &Example, right: &[File]) -> Option<String>
     let handed: Vec<(&str, &str)> = owned.iter().map(|(path, text)| (*path, text.as_str())).collect();
     let (prefixes, modules) = external_parts(libraries);
     let external = ExternalPackages { prefixes: &prefixes, modules: &modules };
-    let catalog = if *standalone { primer_compile::LibraryCatalog::StandaloneClient } else { primer_compile::LibraryCatalog::CustomerCloud };
-    let options = CheckOptions { assets, drawings, media: &[], external, catalog, ..CheckOptions::default() };
+    let catalog = catalog.unwrap_or_else(|| if *standalone { primer_compile::CatalogSpec::STANDALONE } else { primer_compile::CatalogSpec::HOSTED });
+    let options = CheckOptions { assets, drawings, media: &[], external, catalog, declared_capabilities: *declared_capabilities, ..CheckOptions::default() };
     let refused = match compile_with_tests_options(&handed, options, root, &HEADER) {
         Ok(_) => return Some("its wrong program compiles".to_string()),
         Err(refused) => refused,
@@ -177,7 +177,7 @@ fn wrong_answered(id: &str, example: &Example, right: &[File]) -> Option<String>
         _ => false,
     };
     if exact && refused.faults.is_empty() && refused.more == 0 && refused.stage == *stage {
-        return edit_answered(&refused.refusals[0], &handed, assets, drawings, libraries, *standalone, root, right);
+        return edit_answered(&refused.refusals[0], &handed, assets, drawings, libraries, catalog, *declared_capabilities, root, right);
     }
     Some(format!(
         "expected {id} at {} {} covering {:?}, stage {stage:?}; answered:\n    {}",
@@ -211,7 +211,7 @@ fn each_kind_is_earned_by_its_own_row() {
         if rule.trim().is_empty() || fix.trim().is_empty() {
             fail("its rule or its fix is empty".to_string());
         }
-        let Example { files, root, at: _, stage: _, padding: _, assets, drawings, libraries, standalone } = wrong;
+        let Example { files, root, at: _, stage: _, padding: _, assets, drawings, libraries, standalone, catalog, declared_capabilities } = wrong;
         if files.is_empty() || right.is_empty() || files.iter().chain(right.iter()).chain(libraries.iter()).any(|File { path, text }| path.is_empty() || text.trim().is_empty()) {
             fail("a program with no files, or a file with no path or no text".to_string());
         }
@@ -223,8 +223,8 @@ fn each_kind_is_earned_by_its_own_row() {
         }
         let (prefixes, modules) = external_parts(libraries);
         let external = ExternalPackages { prefixes: &prefixes, modules: &modules };
-        let catalog = if *standalone { primer_compile::LibraryCatalog::StandaloneClient } else { primer_compile::LibraryCatalog::CustomerCloud };
-        let options = CheckOptions { assets, drawings, media: &[], external, catalog, ..CheckOptions::default() };
+        let catalog = catalog.unwrap_or_else(|| if *standalone { primer_compile::CatalogSpec::STANDALONE } else { primer_compile::CatalogSpec::HOSTED });
+        let options = CheckOptions { assets, drawings, media: &[], external, catalog, declared_capabilities: *declared_capabilities, ..CheckOptions::default() };
         match compile_with_tests_options(&handed(right), options, root, &HEADER) {
             Ok(_) => {}
             Err(refused) => fail(format!("its right program is refused:\n    {}", answered(right, libraries, &refused))),

@@ -15,7 +15,7 @@ pub const ROOT_MISSING: Kind = Kind {
     fix: "Hand in the root file, or name the root by its path.",
     wrong: Example { files: &[File { path: "app.pr", text: "\
 component App
-" }], root: "main", at: Mark { file: "app", text: "", nth: 0 }, stage: Stage::Checking, padding: 0, assets: &[], drawings: &[], libraries: &[], standalone: false },
+" }], root: "main", at: Mark { file: "app", text: "", nth: 0 }, stage: Stage::Checking, padding: 0, assets: &[], drawings: &[], libraries: &[], standalone: false, catalog: None, declared_capabilities: None },
     right: main!("\
 component App
 "),

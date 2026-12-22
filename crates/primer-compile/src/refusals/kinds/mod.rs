@@ -69,6 +69,10 @@ mod canvas_script_kind;
 mod canvas_shader_path;
 mod canvas_source;
 mod canvas_unknown_input;
+mod capability_dynamic_argument;
+mod capability_invalid_annotation;
+mod capability_undeclared;
+mod catalog_library_disallowed;
 mod checked_not_radio;
 mod choice_colon_spaces;
 mod class_not_style;
@@ -603,6 +607,10 @@ pub mod public {
     pub use super::canvas_shader_path::CANVAS_SHADER_PATH;
     pub use super::canvas_source::CANVAS_SOURCE;
     pub use super::canvas_unknown_input::CANVAS_UNKNOWN_INPUT;
+    pub use super::capability_dynamic_argument::CAPABILITY_DYNAMIC_ARGUMENT;
+    pub use super::capability_invalid_annotation::CAPABILITY_INVALID_ANNOTATION;
+    pub use super::capability_undeclared::CAPABILITY_UNDECLARED;
+    pub use super::catalog_library_disallowed::CATALOG_LIBRARY_DISALLOWED;
     pub use super::checked_not_radio::CHECKED_NOT_RADIO;
     pub use super::choice_colon_spaces::CHOICE_COLON_SPACES;
     pub use super::class_not_style::CLASS_NOT_STYLE;
@@ -1138,6 +1146,10 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (None, canvas_shader_path::CANVAS_SHADER_PATH),
     (None, canvas_source::CANVAS_SOURCE),
     (None, canvas_unknown_input::CANVAS_UNKNOWN_INPUT),
+    (Some(capability_dynamic_argument::ORDER), capability_dynamic_argument::CAPABILITY_DYNAMIC_ARGUMENT),
+    (Some(capability_invalid_annotation::ORDER), capability_invalid_annotation::CAPABILITY_INVALID_ANNOTATION),
+    (Some(capability_undeclared::ORDER), capability_undeclared::CAPABILITY_UNDECLARED),
+    (Some(catalog_library_disallowed::ORDER), catalog_library_disallowed::CATALOG_LIBRARY_DISALLOWED),
     (Some(checked_not_radio::ORDER), checked_not_radio::CHECKED_NOT_RADIO),
     (Some(choice_colon_spaces::ORDER), choice_colon_spaces::CHOICE_COLON_SPACES),
     (Some(class_not_style::ORDER), class_not_style::CLASS_NOT_STYLE),
@@ -1758,6 +1770,10 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/canvas_shader_path.rs", canvas_shader_path::CANVAS_SHADER_PATH),
     ("src/refusals/kinds/canvas_source.rs", canvas_source::CANVAS_SOURCE),
     ("src/refusals/kinds/canvas_unknown_input.rs", canvas_unknown_input::CANVAS_UNKNOWN_INPUT),
+    ("src/refusals/kinds/capability_dynamic_argument.rs", capability_dynamic_argument::CAPABILITY_DYNAMIC_ARGUMENT),
+    ("src/refusals/kinds/capability_invalid_annotation.rs", capability_invalid_annotation::CAPABILITY_INVALID_ANNOTATION),
+    ("src/refusals/kinds/capability_undeclared.rs", capability_undeclared::CAPABILITY_UNDECLARED),
+    ("src/refusals/kinds/catalog_library_disallowed.rs", catalog_library_disallowed::CATALOG_LIBRARY_DISALLOWED),
     ("src/refusals/kinds/checked_not_radio.rs", checked_not_radio::CHECKED_NOT_RADIO),
     ("src/refusals/kinds/choice_colon_spaces.rs", choice_colon_spaces::CHOICE_COLON_SPACES),
     ("src/refusals/kinds/class_not_style.rs", class_not_style::CLASS_NOT_STYLE),
@@ -2699,6 +2715,10 @@ const _: () = {
     let _: &[&str] = camera_target_device::WRITTEN;
     let _: &[&str] = canvas_input_value::WRITTEN;
     let _: &[&str] = canvas_unknown_input::WRITTEN;
+    let _: u32 = capability_dynamic_argument::ORDER;
+    let _: u32 = capability_invalid_annotation::ORDER;
+    let _: u32 = capability_undeclared::ORDER;
+    let _: u32 = catalog_library_disallowed::ORDER;
     let _: u32 = checked_not_radio::ORDER;
     let _: u32 = choice_colon_spaces::ORDER;
     let _: bool = choice_colon_spaces::READER;

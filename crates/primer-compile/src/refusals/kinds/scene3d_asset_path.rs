@@ -21,6 +21,8 @@ pub const SCENE3D_ASSET_PATH: Kind = Kind {
         drawings: &[],
         libraries: &[],
         standalone: false,
+        catalog: None,
+        declared_capabilities: None,
     },
     right: MAIN_LITERAL_ASSET,
 };

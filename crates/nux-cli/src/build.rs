@@ -37,7 +37,7 @@ use primer_compile::refusals::Refused;
 use primer_compile::{Asset, ExternalPackages, ResolvedMedia, json_string};
 use primer_folder::{
     AdmissionBudget, BundleManifestOptions, CompileOptions, Compiled, DrawnKind, Folder,
-    HostFeatures, LibraryCatalog, MEDIA_ASSET_PREFIX, Publication, ROOT, Role, RstbTargetProfile,
+    CatalogSpec, HostFeatures, MEDIA_ASSET_PREFIX, Publication, ROOT, Role, RstbTargetProfile,
     Stored, WebDomFile, media_asset_hash,
 };
 
@@ -370,8 +370,8 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
             }
         },
         None => match asked.platform {
-            Some(TargetPlatform::Standalone) => LibraryCatalog::StandaloneClient,
-            Some(TargetPlatform::Nuxie) | None => LibraryCatalog::CustomerCloud,
+            Some(TargetPlatform::Standalone) => CatalogSpec::STANDALONE,
+            Some(TargetPlatform::Nuxie) | None => CatalogSpec::HOSTED,
         },
     };
     let budget = project_config
@@ -428,20 +428,23 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         OutputFormat::Delivery
     };
     if output_format == OutputFormat::Bundle
-        && project_config.as_ref().and_then(|c| c.catalog) == Some(LibraryCatalog::CustomerCloud)
+        && project_config
+            .as_ref()
+            .and_then(|c| c.catalog)
+            .is_some_and(|c| !c.is_standalone())
     {
         return said::say(
             out,
             asked.json,
             &[Said::about_line(
                 &said::BAD_VALUE,
-                "`--format bundle` cannot be combined with `[experience].catalog = \"customer-cloud\"` in `nux.toml`".to_owned(),
+                "`--format bundle` cannot be combined with `[experience].catalog = \"hosted\"` in `nux.toml`".to_owned(),
             )],
         );
     }
     let effective_catalog = match output_format {
-        OutputFormat::Bundle if !catalog.is_standalone() => LibraryCatalog::StandaloneClient,
-        OutputFormat::Delivery => LibraryCatalog::CustomerCloud,
+        OutputFormat::Bundle if !catalog.is_standalone() => CatalogSpec::STANDALONE,
+        OutputFormat::Delivery => CatalogSpec::HOSTED,
         _ => catalog,
     };
 
@@ -514,6 +517,10 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         .and_then(|c| c.targets.as_deref())
         .map(|targets| targets.iter().map(String::as_str).collect())
         .unwrap_or_default();
+    let declared_caps_storage: Option<Vec<&str>> = project_config
+        .as_ref()
+        .and_then(|c| c.required_capabilities.as_deref())
+        .map(|caps| caps.iter().map(String::as_str).collect());
     let host_features = HostFeatures {
         allow_hatches,
         allow_host_modules: !host_modules.is_empty(),
@@ -529,6 +536,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
             budget,
             host_features,
             targets: &target_refs,
+            declared_capabilities: declared_caps_storage.as_deref(),
         },
     ) {
         Compiled::Built(built) => built,

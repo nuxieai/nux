@@ -141,8 +141,8 @@ pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &d
             Err(msg) => return said::say(out, asked.json, &[Said::about_line(&said::BAD_VALUE, msg)]),
         },
         None => match asked.platform {
-            Some(TargetPlatform::Standalone) => primer_folder::LibraryCatalog::StandaloneClient,
-            Some(TargetPlatform::Nuxie) | None => primer_folder::LibraryCatalog::CustomerCloud,
+            Some(TargetPlatform::Standalone) => primer_folder::CatalogSpec::STANDALONE,
+            Some(TargetPlatform::Nuxie) | None => primer_folder::CatalogSpec::HOSTED,
         },
     };
     let budget = config
@@ -165,6 +165,9 @@ pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &d
         .as_ref()
         .and_then(|c| c.targets.clone())
         .unwrap_or_default();
+    let declared_capabilities: Option<Vec<String>> = config
+        .as_ref()
+        .and_then(|c| c.required_capabilities.clone());
     let root_name = asked
         .root
         .or_else(|| config.and_then(|c| c.root))
@@ -184,6 +187,7 @@ pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &d
         allow_hatches,
         &host_modules,
         &targets,
+        declared_capabilities.as_deref(),
         false,
         None,
         false,
