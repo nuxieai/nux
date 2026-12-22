@@ -846,18 +846,30 @@ impl Machine<'_, '_> {
     }
 
     #[inline(never)]
-    fn push_some_measured(&mut self, value: Value, pc: usize) -> EvalResult<()> {
+    fn measure_and_spend(&mut self, value: &Value, pc: usize) -> EvalResult<Measure> {
         let Some(measure) = value.measure() else {
             return self.fail(pc, TripKind::ValueLimit);
         };
         self.spend(measure.size, pc)?;
+        Ok(measure)
+    }
+
+    #[inline(never)]
+    fn push_some_measured(&mut self, value: Value, pc: usize) -> EvalResult<()> {
+        let measure = self.measure_and_spend(&value, pc)?;
         self.push(Value::some(value), Measure::holding([measure]), pc)
+    }
+
+    #[inline(never)]
+    fn push_some_cloned(&mut self, value: &Value, pc: usize) -> EvalResult<()> {
+        let measure = self.measure_and_spend(value, pc)?;
+        self.push(Value::some(value.clone()), Measure::holding([measure]), pc)
     }
 
     #[inline(never)]
     fn push_opt_cloned(&mut self, value: Option<&Value>, pc: usize) -> EvalResult<()> {
         match value {
-            Some(v) => self.push_some_measured(v.clone(), pc),
+            Some(v) => self.push_some_cloned(v, pc),
             None => self.push_leaf(Value::None, pc),
         }
     }
@@ -1625,7 +1637,7 @@ impl Machine<'_, '_> {
                 };
                 self.saw(entry);
                 match &entry.state {
-                    ResourceState::Ready(value) => self.push_some_measured(value.clone(), pc)?,
+                    ResourceState::Ready(value) => self.push_some_cloned(value, pc)?,
                     ResourceState::Loading | ResourceState::Failed | ResourceState::Open => self.push_leaf(Value::None, pc)?,
                 }
             }
