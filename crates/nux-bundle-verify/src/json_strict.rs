@@ -179,7 +179,8 @@ pub fn parse_strict_json(
 
 /// Leniently parses UTF-8 JSON bytes into a [`JsonValue`] for schema/ownership
 /// detection (matching `serde_json::from_str::<Value>`: duplicate keys overwrite
-/// with last-value-wins and recursion depth is capped at 128).
+/// with last-value-wins and at most 127 nested containers are accepted because
+/// `serde_json` decrements its 128-depth budget before checking for zero).
 pub(crate) fn parse_lenient_json(bytes: &[u8]) -> Result<JsonValue, String> {
     parse_json_inner(
         bytes,
@@ -187,7 +188,7 @@ pub(crate) fn parse_lenient_json(bytes: &[u8]) -> Result<JsonValue, String> {
             check_top_level_version: false,
             build_dom: true,
             allow_duplicate_keys: true,
-            max_depth: 128,
+            max_depth: 127,
         },
     )
 }
