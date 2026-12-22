@@ -22,7 +22,7 @@ use nux_kernels::math::aabb::Aabb;
 use nux_kernels::text::text_engine::FontRef;
 use nux_render_api::{Factory, RenderImage, Renderer};
 
-use crate::compact_map::CompactStringHashMap;
+use crate::compact_map::{CompactStringHashMap, CompactU64HashSet};
 use crate::draw_order::{DrawOp, InterleavedDrawOp};
 use crate::haptic::EngineHapticCommand;
 use crate::id::{NodeIdx, ObjectRef};
@@ -490,7 +490,7 @@ impl EngineAssetStore {
             return;
         }
         let update_scene3d_entries = scene.scene3d.has_active_worlds();
-        let mut changed_ids = std::collections::HashSet::new();
+        let mut changed_ids = CompactU64HashSet::new();
         for (slot, m) in self.models3d.iter().enumerate() {
             if let Some(baked) = m.baked_or_bake() {
                 // Only bind `m.name` when this slot is still the authoritative owner

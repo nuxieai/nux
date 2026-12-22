@@ -2178,7 +2178,7 @@ impl<K: Ord, V> SortedVecMap<K, V> {
         if entries.len() <= 1 {
             return Self { entries };
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::compact_sort::sort_by(&mut entries, |a, b| a.0.cmp(&b.0));
         let has_dups = entries
             .windows(2)
             .any(|w| matches!(w, [a, b] if a.0 == b.0));
@@ -2459,7 +2459,7 @@ impl<K> SortedVecSet<K> {
 
 impl<K: Ord> SortedVecSet<K> {
     pub fn from_unsorted_vec(mut entries: Vec<K>) -> Self {
-        entries.sort();
+        crate::compact_sort::sort_unstable(&mut entries);
         entries.dedup();
         Self { entries }
     }

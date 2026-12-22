@@ -7,10 +7,9 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::compact_hash_map::CompactU64HashMap;
+use crate::compact_hash_map::{CompactU64HashMap, SliceSlotInterner};
 
 use nux_ore_metal::bind_group_layout::{bindingMapForStages, makeBindGroupLayoutFromBindingMap};
 use nux_ore_metal::context::{ContextApi, ShaderTarget};
@@ -959,26 +958,19 @@ fn dedup_dynamic_vertex_slots<'a>(
     draws: &[Model3dPassDraw<'a>],
     ordered_indices: &[usize],
 ) -> (Vec<&'a [u8]>, Vec<Option<usize>>) {
-    let mut unique_streams: Vec<&'a [u8]> = Vec::new();
-    let mut key_to_slot: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut interner = SliceSlotInterner::new();
     let mut draw_slots: Vec<Option<usize>> = Vec::with_capacity(ordered_indices.len());
     for &draw_idx in ordered_indices {
         let slot = if let Some(dyn_bytes) = draws[draw_idx].dynamic_vertex_bytes
             && !dyn_bytes.is_empty()
         {
-            let key = (dyn_bytes.as_ptr() as usize, dyn_bytes.len());
-            let vb_slot = *key_to_slot.entry(key).or_insert_with(|| {
-                let next = unique_streams.len();
-                unique_streams.push(dyn_bytes);
-                next
-            });
-            Some(vb_slot)
+            Some(interner.intern(dyn_bytes))
         } else {
             None
         };
         draw_slots.push(slot);
     }
-    (unique_streams, draw_slots)
+    (interner.into_unique(), draw_slots)
 }
 
 fn mip_level_count(width: u32, height: u32) -> u32 {

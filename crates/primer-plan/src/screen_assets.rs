@@ -2,7 +2,12 @@
 //! global ordinals into [`Plan::assets`]) and entry server-answer dependency
 //! classification.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
+
+#[inline]
+fn code_key(code: Code) -> u64 {
+    u64::from(code.start).wrapping_shl(32) | u64::from(code.len)
+}
 
 use crate::compact_map::EncodedMap;
 
@@ -137,12 +142,15 @@ impl Plan {
             return (0..assets.len()).collect();
         }
 
-        // Index global asset ordinals by name once; buckets are consumed via `.remove()`
-        // so duplicate asset names are marked in O(A) total even under N repeated refs.
-        let mut ordinals_by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(assets.len());
-        for (ordinal, asset) in assets.iter().enumerate() {
-            ordinals_by_name.entry(asset_name(asset)).or_default().push(ordinal);
-        }
+        // Index global asset ordinals by name once via a sorted flat slice;
+        // skipping already-marked runs preserves O(A) total marking work even
+        // under N repeated refs without monomorphizing HashMap<&str, Vec<usize>>.
+        let mut ordinals_by_name: Vec<(&str, usize)> = assets
+            .iter()
+            .enumerate()
+            .map(|(ordinal, asset)| (asset_name(asset), ordinal))
+            .collect();
+        crate::compact_sort::sort_unstable_by_key(&mut ordinals_by_name, |&(name, _)| name);
 
         // Pre-bucket follows and motions by component once: O(F + M).
         let mut follows_by_comp: Vec<Vec<usize>> = vec![Vec::new(); t.components.len()];
@@ -187,10 +195,17 @@ impl Plan {
 
         let mut needed = vec![false; assets.len()];
         let mut visited_strs = vec![false; t.strings.len()];
-        let mut mark_by_name = |name: &str, needed: &mut [bool]| {
-            if let Some(ordinals) = ordinals_by_name.remove(name) {
-                for ordinal in ordinals {
+        let mark_by_name = |name: &str, needed: &mut [bool]| {
+            let start = ordinals_by_name.partition_point(|&(k, _)| k < name);
+            if let Some(tail) = ordinals_by_name.get(start..) {
+                for &(k, ordinal) in tail {
+                    if k != name {
+                        break;
+                    }
                     if let Some(flag) = needed.get_mut(ordinal) {
+                        if *flag {
+                            break;
+                        }
                         *flag = true;
                     }
                 }
@@ -569,8 +584,8 @@ impl Plan {
     ) -> bool {
         let t = self.tables();
         let mut worklist = vec![root_code];
-        let mut visited_codes: HashSet<(u32, u32)> = HashSet::new();
-        visited_codes.insert((root_code.start, root_code.len));
+        let mut visited_codes: BTreeSet<u64> = BTreeSet::new();
+        visited_codes.insert(code_key(root_code));
         let mut visited_derives = vec![false; t.derives.len()];
         let mut visited_reads = vec![false; t.reads.len()];
         if let Some(read) = skip_read
@@ -617,7 +632,7 @@ impl Plan {
                             let Some(derive_row) = t.derives.get(derive.index()) else {
                                 return true;
                             };
-                            if visited_codes.insert((derive_row.body.start, derive_row.body.len)) {
+                            if visited_codes.insert(code_key(derive_row.body)) {
                                 worklist.push(derive_row.body);
                             }
                         }
@@ -639,11 +654,11 @@ impl Plan {
                                 return true;
                             };
                             if let Some(other_when) = other_row.when
-                                && visited_codes.insert((other_when.start, other_when.len))
+                                && visited_codes.insert(code_key(other_when))
                             {
                                 worklist.push(other_when);
                             }
-                            if visited_codes.insert((other_row.arguments.start, other_row.arguments.len)) {
+                            if visited_codes.insert(code_key(other_row.arguments)) {
                                 worklist.push(other_row.arguments);
                             }
                         }
@@ -666,8 +681,8 @@ impl Plan {
     ) -> (bool, bool) {
         let t = self.tables();
         let mut worklist = vec![root_code];
-        let mut visited_codes: HashSet<(u32, u32)> = HashSet::new();
-        visited_codes.insert((root_code.start, root_code.len));
+        let mut visited_codes: BTreeSet<u64> = BTreeSet::new();
+        visited_codes.insert(code_key(root_code));
         let mut visited_derives = vec![false; t.derives.len()];
         let mut visited_reads = vec![false; t.reads.len()];
         let mut has_non_read = false;
@@ -692,7 +707,7 @@ impl Plan {
                                 malformed = true;
                                 continue;
                             };
-                            if visited_codes.insert((derive_row.body.start, derive_row.body.len)) {
+                            if visited_codes.insert(code_key(derive_row.body)) {
                                 worklist.push(derive_row.body);
                             }
                         }
@@ -720,12 +735,12 @@ impl Plan {
                                 continue;
                             };
                             if let Some(other_when) = other_row.when
-                                && visited_codes.insert((other_when.start, other_when.len))
+                                && visited_codes.insert(code_key(other_when))
                             {
                                 worklist.push(other_when);
                             }
                             if other_row.when.is_none()
-                                && visited_codes.insert((other_row.arguments.start, other_row.arguments.len))
+                                && visited_codes.insert(code_key(other_row.arguments))
                             {
                                 worklist.push(other_row.arguments);
                             }
@@ -773,11 +788,11 @@ impl Plan {
         // any pending server read. Check server-read presence before seeding
         // derives/mutations so `stop_early` exits in O(R).
         let mut worklist: Vec<Code> = Vec::new();
-        let mut visited_codes: HashSet<(u32, u32)> = HashSet::new();
+        let mut visited_codes: BTreeSet<u64> = BTreeSet::new();
         let mut visited_reads = vec![false; t.reads.len()];
 
-        let push_code = |code: Code, worklist: &mut Vec<Code>, visited_codes: &mut HashSet<(u32, u32)>| {
-            if visited_codes.insert((code.start, code.len)) {
+        let push_code = |code: Code, worklist: &mut Vec<Code>, visited_codes: &mut BTreeSet<u64>| {
+            if visited_codes.insert(code_key(code)) {
                 worklist.push(code);
             }
         };
@@ -855,7 +870,7 @@ impl Plan {
 
         let enqueue_action = |action: ActionId,
                               worklist: &mut Vec<Code>,
-                              visited_codes: &mut HashSet<(u32, u32)>,
+                              visited_codes: &mut BTreeSet<u64>,
                               visited_actions: &mut [bool]|
          -> bool {
             let Some(slot) = visited_actions.get_mut(action.index()) else {
@@ -875,7 +890,7 @@ impl Plan {
         let enqueue_stack_route = |route_id: StackRouteId,
                                    visited_stack_routes: &mut [bool],
                                    worklist: &mut Vec<Code>,
-                                   visited_codes: &mut HashSet<(u32, u32)>,
+                                   visited_codes: &mut BTreeSet<u64>,
                                    visited_actions: &mut [bool]|
          -> bool {
             let mut cur = Some(route_id);

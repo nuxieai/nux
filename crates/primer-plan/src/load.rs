@@ -1154,6 +1154,8 @@ fn row_number(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn malformed(table: Table, row: usize, field: &'static str, problem: Problem) -> Malformed {
     Malformed {
         table,
@@ -1162,6 +1164,21 @@ pub(crate) fn malformed(table: Table, row: usize, field: &'static str, problem: 
         at: None,
         problem,
     }
+}
+
+#[inline]
+pub(crate) fn need(ok: bool, table: Table, row: usize, field: &'static str) -> Result<(), Malformed> {
+    if ok {
+        Ok(())
+    } else {
+        Err(malformed(table, row, field, Problem::OutOfRange))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn out_of_budget(table: Table, row: usize) -> Malformed {
+    malformed(table, row, "work", Problem::TooMuchWork)
 }
 
 /// The loader's work meter. Created once the plan's size is admitted, with
@@ -1182,6 +1199,7 @@ impl Meter {
     }
 
     /// Take `units` of work, or `false` once the budget is spent.
+    #[inline(never)]
     pub(crate) fn take(&mut self, units: usize) -> bool {
         let units = u64::try_from(units).unwrap_or(u64::MAX);
         match self.left.checked_sub(units) {
@@ -1202,11 +1220,12 @@ impl Meter {
         self.left
     }
 
+    #[inline]
     pub(crate) fn charge(&mut self, units: usize, table: Table, row: usize) -> Result<(), Malformed> {
         if self.take(units) {
             Ok(())
         } else {
-            Err(malformed(table, row, "work", Problem::TooMuchWork))
+            Err(out_of_budget(table, row))
         }
     }
 }
@@ -1358,6 +1377,7 @@ impl Size {
 
     /// Add `units` for `count` rows of `table` that start at row `first`;
     /// past `self.max` names the row where the total passed it.
+    #[inline(never)]
     fn add(&mut self, table: Table, first: usize, count: usize, units: u32) -> Result<(), Malformed> {
         let room = self.max.saturating_sub(self.total);
         if units > room {
@@ -1368,8 +1388,28 @@ impl Size {
         Ok(())
     }
 
+    #[inline(never)]
     fn rows(&mut self, table: Table, count: usize) -> Result<(), Malformed> {
         self.add(table, 0, count, u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    #[inline(never)]
+    fn text_measure(&mut self, table: Table, row: usize, field: &'static str, len: usize) -> Result<(), Malformed> {
+        let m = Measure::text(len);
+        if !m.admitted() {
+            return Err(malformed(table, row, field, Problem::TooLarge));
+        }
+        self.add(table, row, 1, m.size)
+    }
+
+    #[inline(never)]
+    fn constant_bytes(&mut self, table: Table, constants: &[crate::flow::ConstantRow]) -> Result<(), Malformed> {
+        for (row, constant) in constants.iter().enumerate() {
+            if let EngineValue::Bytes(bytes) = &constant.value {
+                self.text_measure(table, row, "value", bytes.len())?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1380,90 +1420,88 @@ impl Size {
 /// total passes `limits.max_plan_size`, so it never does more than that much work.
 /// This is the one pass before the meter, and it is bounded by the cap it
 /// checks: every row it visits adds at least one unit.
+#[inline(never)]
 fn check_size(t: &Tables, limits: PlanLimits) -> Result<u32, Malformed> {
     let mut size = Size::new(limits.max_plan_size);
-    size.rows(Table::Header, 1)?;
-    size.rows(Table::Types, t.types.len())?;
-    size.rows(Table::Fields, t.fields.len())?;
-    size.rows(Table::Rules, t.rules.len())?;
-    size.rows(Table::EnumValues, t.enum_values.len())?;
-    size.rows(Table::Features, t.features.len())?;
-    size.rows(Table::Slots, t.slots.len())?;
-    size.rows(Table::Derives, t.derives.len())?;
-    size.rows(Table::Actions, t.actions.len())?;
-    size.rows(Table::Writes, t.writes.len())?;
-    size.rows(Table::Components, t.components.len())?;
-    size.rows(Table::Props, t.props.len())?;
-    size.rows(Table::ComponentSlots, t.component_slots.len())?;
-    size.rows(Table::ComponentActions, t.component_actions.len())?;
-    size.rows(Table::Bindings, t.bindings.len())?;
-    size.rows(Table::Regions, t.regions.len())?;
-    size.rows(Table::Arms, t.arms.len())?;
-    size.rows(Table::ObjectArms, t.object_arms.len())?;
-    size.rows(Table::Elements, t.elements.len())?;
-    size.rows(Table::ElementObjects, t.element_objects.len())?;
-    size.rows(Table::Constants, t.constants.len())?;
-    size.rows(Table::BindingTargets, t.binding_targets.len())?;
-    size.rows(Table::SiteConstants, t.site_constants.len())?;
-    size.rows(Table::SiteTargets, t.site_targets.len())?;
-    size.rows(Table::ExitAnimations, t.exit_animations.len())?;
-    size.rows(Table::ExitObjects, t.exit_objects.len())?;
-    size.rows(Table::ExitConstants, t.exit_constants.len())?;
-    size.rows(Table::ExitTargets, t.exit_targets.len())?;
-    size.rows(Table::Faces, t.faces.len())?;
-    size.rows(Table::FaceSlots, t.face_slots.len())?;
-    size.rows(Table::Follows, t.follows.len())?;
-    size.rows(Table::FollowParts, t.follow_parts.len())?;
-    size.rows(Table::FollowConstants, t.follow_constants.len())?;
-    size.rows(Table::FollowTargets, t.follow_targets.len())?;
-    size.rows(Table::Motions, t.motions.len())?;
-    size.rows(Table::MotionParts, t.motion_parts.len())?;
-    size.rows(Table::MotionConstants, t.motion_constants.len())?;
-    size.rows(Table::MotionTargets, t.motion_targets.len())?;
-    size.rows(Table::MotionInputs, t.motion_inputs.len())?;
-    size.rows(Table::MotionTriggers, t.motion_triggers.len())?;
-    size.rows(Table::ArmProps, t.arm_props.len())?;
-    size.rows(Table::Handed, t.handed.len())?;
-    size.rows(Table::Inputs, t.inputs.len())?;
-    size.rows(Table::EngineEvents, t.engine_events.len())?;
-    size.rows(Table::EventArguments, t.event_arguments.len())?;
-    size.rows(Table::Routes, t.routes.len())?;
-    size.rows(Table::RouteProps, t.route_props.len())?;
-    size.rows(Table::Router, usize::from(t.router.is_some()))?;
-    size.rows(Table::StackRoutes, t.stack_routes.len())?;
-    size.rows(Table::PathParams, t.path_params.len())?;
-    size.rows(Table::Detents, t.detents.len())?;
-    size.rows(Table::StackProps, t.stack_props.len())?;
-    size.rows(Table::SwipeControls, t.swipe_controls.len())?;
-    size.rows(Table::SwipeSides, t.swipe_sides.len())?;
-    size.rows(Table::Islands, t.islands.len())?;
-    size.rows(Table::Handlers, t.handlers.len())?;
-    size.rows(Table::Arguments, t.arguments.len())?;
-    size.rows(Table::Entries, t.entries.len())?;
-    size.rows(Table::Exits, t.exits.len())?;
-    size.rows(Table::EntryWaitReads, t.entry_wait_reads.len())?;
-    size.rows(Table::Goal, usize::from(t.goal.is_some()))?;
-    size.rows(Table::Externs, t.externs.len())?;
-    size.rows(Table::Mutations, t.mutations.len())?;
-    size.rows(Table::Refreshes, t.refreshes.len())?;
-    size.rows(Table::Reads, t.reads.len())?;
-    size.rows(Table::Prepared, t.prepared.len())?;
-    size.rows(Table::Resources, t.resources.len())?;
-    size.rows(Table::Facts, t.facts.len())?;
-    size.rows(Table::Tasks, t.tasks.len())?;
-    size.rows(Table::Hearings, t.hearings.len())?;
+    let counts_before_hearings = [
+        (Table::Header, 1),
+        (Table::Types, t.types.len()),
+        (Table::Fields, t.fields.len()),
+        (Table::Rules, t.rules.len()),
+        (Table::EnumValues, t.enum_values.len()),
+        (Table::Features, t.features.len()),
+        (Table::Slots, t.slots.len()),
+        (Table::Derives, t.derives.len()),
+        (Table::Actions, t.actions.len()),
+        (Table::Writes, t.writes.len()),
+        (Table::Components, t.components.len()),
+        (Table::Props, t.props.len()),
+        (Table::ComponentSlots, t.component_slots.len()),
+        (Table::ComponentActions, t.component_actions.len()),
+        (Table::Bindings, t.bindings.len()),
+        (Table::Regions, t.regions.len()),
+        (Table::Arms, t.arms.len()),
+        (Table::ObjectArms, t.object_arms.len()),
+        (Table::Elements, t.elements.len()),
+        (Table::ElementObjects, t.element_objects.len()),
+        (Table::Constants, t.constants.len()),
+        (Table::BindingTargets, t.binding_targets.len()),
+        (Table::SiteConstants, t.site_constants.len()),
+        (Table::SiteTargets, t.site_targets.len()),
+        (Table::ExitAnimations, t.exit_animations.len()),
+        (Table::ExitObjects, t.exit_objects.len()),
+        (Table::ExitConstants, t.exit_constants.len()),
+        (Table::ExitTargets, t.exit_targets.len()),
+        (Table::Faces, t.faces.len()),
+        (Table::FaceSlots, t.face_slots.len()),
+        (Table::Follows, t.follows.len()),
+        (Table::FollowParts, t.follow_parts.len()),
+        (Table::FollowConstants, t.follow_constants.len()),
+        (Table::FollowTargets, t.follow_targets.len()),
+        (Table::Motions, t.motions.len()),
+        (Table::MotionParts, t.motion_parts.len()),
+        (Table::MotionConstants, t.motion_constants.len()),
+        (Table::MotionTargets, t.motion_targets.len()),
+        (Table::MotionInputs, t.motion_inputs.len()),
+        (Table::MotionTriggers, t.motion_triggers.len()),
+        (Table::ArmProps, t.arm_props.len()),
+        (Table::Handed, t.handed.len()),
+        (Table::Inputs, t.inputs.len()),
+        (Table::EngineEvents, t.engine_events.len()),
+        (Table::EventArguments, t.event_arguments.len()),
+        (Table::Routes, t.routes.len()),
+        (Table::RouteProps, t.route_props.len()),
+        (Table::Router, usize::from(t.router.is_some())),
+        (Table::StackRoutes, t.stack_routes.len()),
+        (Table::PathParams, t.path_params.len()),
+        (Table::Detents, t.detents.len()),
+        (Table::StackProps, t.stack_props.len()),
+        (Table::SwipeControls, t.swipe_controls.len()),
+        (Table::SwipeSides, t.swipe_sides.len()),
+        (Table::Islands, t.islands.len()),
+        (Table::Handlers, t.handlers.len()),
+        (Table::Arguments, t.arguments.len()),
+        (Table::Entries, t.entries.len()),
+        (Table::Exits, t.exits.len()),
+        (Table::EntryWaitReads, t.entry_wait_reads.len()),
+        (Table::Goal, usize::from(t.goal.is_some())),
+        (Table::Externs, t.externs.len()),
+        (Table::Mutations, t.mutations.len()),
+        (Table::Refreshes, t.refreshes.len()),
+        (Table::Reads, t.reads.len()),
+        (Table::Prepared, t.prepared.len()),
+        (Table::Resources, t.resources.len()),
+        (Table::Facts, t.facts.len()),
+        (Table::Tasks, t.tasks.len()),
+        (Table::Hearings, t.hearings.len()),
+    ];
+    for (table, count) in counts_before_hearings {
+        size.rows(table, count)?;
+    }
     for (row, hearing) in t.hearings.iter().enumerate() {
-        let m = Measure::text(hearing.event.len());
-        if !m.admitted() {
-            return Err(malformed(Table::Hearings, row, "event", Problem::TooLarge));
-        }
-        size.add(Table::Hearings, row, 1, m.size)?;
+        size.text_measure(Table::Hearings, row, "event", hearing.event.len())?;
         for value in &hearing.values {
-            let m = Measure::text(value.len());
-            if !m.admitted() {
-                return Err(malformed(Table::Hearings, row, "values", Problem::TooLarge));
-            }
-            size.add(Table::Hearings, row, 1, m.size)?;
+            size.text_measure(Table::Hearings, row, "values", value.len())?;
         }
     }
     size.rows(Table::Assets, t.assets.len())?;
@@ -1479,69 +1517,29 @@ fn check_size(t: &Tables, limits: PlanLimits) -> Result<u32, Malformed> {
             | crate::scene::SceneAsset::Audio { path } => Some(path.as_str()),
         };
         if let Some(path) = path {
-            let m = Measure::text(path.len());
-            if !m.admitted() {
-                return Err(malformed(Table::Assets, row, "path", Problem::TooLarge));
-            }
-            size.add(Table::Assets, row, 1, m.size)?;
+            size.text_measure(Table::Assets, row, "path", path.len())?;
         }
     }
-    size.rows(Table::Transitions, t.transitions.len())?;
-    size.rows(Table::SharedElements, t.shared_elements.len())?;
-    size.rows(Table::Code, t.code.len())?;
+    for (table, count) in [
+        (Table::Transitions, t.transitions.len()),
+        (Table::SharedElements, t.shared_elements.len()),
+        (Table::Code, t.code.len()),
+    ] {
+        size.rows(table, count)?;
+    }
     for (row, text) in t.strings.iter().enumerate() {
-        let measure = Measure::text(text.len());
-        if !measure.admitted() {
-            return Err(malformed(Table::Strings, row, "text", Problem::TooLarge));
-        }
-        size.add(Table::Strings, row, 1, measure.size)?;
+        size.text_measure(Table::Strings, row, "text", text.len())?;
     }
     // A constant's bytes count as a text's.
-    for (row, constant) in t.constants.iter().enumerate() {
-        if let EngineValue::Bytes(bytes) = &constant.value {
-            let measure = Measure::text(bytes.len());
-            if !measure.admitted() {
-                return Err(malformed(Table::Constants, row, "value", Problem::TooLarge));
-            }
-            size.add(Table::Constants, row, 1, measure.size)?;
-        }
-    }
+    size.constant_bytes(Table::Constants, &t.constants)?;
     for (row, constant) in t.site_constants.iter().enumerate() {
         if let EngineValue::Bytes(bytes) = &constant.value {
-            let measure = Measure::text(bytes.len());
-            if !measure.admitted() {
-                return Err(malformed(Table::SiteConstants, row, "value", Problem::TooLarge));
-            }
-            size.add(Table::SiteConstants, row, 1, measure.size)?;
+            size.text_measure(Table::SiteConstants, row, "value", bytes.len())?;
         }
     }
-    for (row, constant) in t.exit_constants.iter().enumerate() {
-        if let EngineValue::Bytes(bytes) = &constant.value {
-            let measure = Measure::text(bytes.len());
-            if !measure.admitted() {
-                return Err(malformed(Table::ExitConstants, row, "value", Problem::TooLarge));
-            }
-            size.add(Table::ExitConstants, row, 1, measure.size)?;
-        }
-    }
-    for (row, constant) in t.follow_constants.iter().enumerate() {
-        if let EngineValue::Bytes(bytes) = &constant.value {
-            let measure = Measure::text(bytes.len());
-            if !measure.admitted() {
-                return Err(malformed(Table::FollowConstants, row, "value", Problem::TooLarge));
-            }
-            size.add(Table::FollowConstants, row, 1, measure.size)?;
-        }
-    }
-    for (row, constant) in t.motion_constants.iter().enumerate() {
-        if let EngineValue::Bytes(bytes) = &constant.value {
-            let measure = Measure::text(bytes.len());
-            if !measure.admitted() {
-                return Err(malformed(Table::MotionConstants, row, "value", Problem::TooLarge));
-            }
-            size.add(Table::MotionConstants, row, 1, measure.size)?;
-        }
-    }
+    size.constant_bytes(Table::ExitConstants, &t.exit_constants)?;
+    size.constant_bytes(Table::FollowConstants, &t.follow_constants)?;
+    size.constant_bytes(Table::MotionConstants, &t.motion_constants)?;
     for (row, value) in t.data.iter().enumerate() {
         let Some(measure) = value.measure() else {
             return Err(malformed(Table::Data, row, "value", Problem::TooLarge));
@@ -1713,13 +1711,6 @@ fn check_tables(draft: &mut Tables, meter: &mut Meter, limits: PlanLimits) -> Re
     let t: &Tables = draft;
     let strings = t.strings.len();
     let types = t.types.len();
-    let need = |ok: bool, table: Table, row: usize, field: &'static str| {
-        if ok {
-            Ok(())
-        } else {
-            Err(malformed(table, row, field, Problem::OutOfRange))
-        }
-    };
 
     need(t.header.app.index() < strings, Table::Header, 0, "app")?;
     need(t.header.experience.index() < strings, Table::Header, 0, "experience")?;
@@ -2261,7 +2252,7 @@ fn check_bodies(t: &Tables, bodies: &[Reference], made: &Made, placed: &[bool], 
     // Stable, so the first reference to a body is the first in row order.
     // The sort was charged with the list.
     let mut references: Vec<&Reference> = bodies.iter().collect();
-    references.sort_by_key(|r| (r.code.start, r.code.len, r.code.locals));
+    crate::compact_sort::sort_by_key(&mut references, |r| (r.code.start, r.code.len, r.code.locals));
     let holds = router_holds(t, meter)?;
     meter.charge(
         t.routes
@@ -2381,9 +2372,7 @@ fn check_bodies(t: &Tables, bodies: &[Reference], made: &Made, placed: &[bool], 
             } else {
                 let held = kept.len().saturating_add(summary.read_set.len());
                 meter.charge(held.saturating_mul(2), reference.table, reference.row)?;
-                kept.extend_from_slice(&summary.read_set);
-                kept.sort_unstable();
-                kept.dedup();
+                merge_sorted_reads(kept, &summary.read_set);
             }
         }
     }
@@ -2392,7 +2381,7 @@ fn check_bodies(t: &Tables, bodies: &[Reference], made: &Made, placed: &[bool], 
     let pairs = marks.sent_into.len();
     let halvings = usize::BITS.saturating_sub(pairs.leading_zeros()) as usize;
     meter.charge(pairs.saturating_mul(halvings.saturating_add(1)), Table::Code, 0)?;
-    marks.sent_into.sort_unstable();
+    crate::compact_sort::sort_unstable(&mut marks.sent_into);
     marks.sent_into.dedup();
     meter.charge(t.reads.len().saturating_add(t.derives.len()).saturating_add(t.tasks.len()), Table::Tasks, 0)?;
     let mut given_moments_work = u32::try_from(
@@ -2416,6 +2405,42 @@ fn check_bodies(t: &Tables, bodies: &[Reference], made: &Made, placed: &[bool], 
         check_answers(t, &steps, meter)?;
     }
     Ok(marks)
+}
+
+/// Merges two already-sorted, deduplicated [`Read`] lists in strictly linear
+/// time (`O(kept.len() + extra.len())`) so merged read-set work stays within
+/// the loader's linear `2 * held` meter charge.
+#[inline(never)]
+fn merge_sorted_reads(kept: &mut Vec<Read>, extra: &[Read]) {
+    if extra.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(kept.len().saturating_add(extra.len()));
+    let (mut i, mut j) = (0usize, 0usize);
+    while let (Some(&a), Some(&b)) = (kept.get(i), extra.get(j)) {
+        match a.cmp(&b) {
+            core::cmp::Ordering::Less => {
+                out.push(a);
+                i = i.saturating_add(1);
+            }
+            core::cmp::Ordering::Greater => {
+                out.push(b);
+                j = j.saturating_add(1);
+            }
+            core::cmp::Ordering::Equal => {
+                out.push(a);
+                i = i.saturating_add(1);
+                j = j.saturating_add(1);
+            }
+        }
+    }
+    if let Some(rest) = kept.get(i..) {
+        out.extend_from_slice(rest);
+    }
+    if let Some(rest) = extra.get(j..) {
+        out.extend_from_slice(rest);
+    }
+    *kept = out;
 }
 
 /// In a server program, no action an entry with no answer type reaches
@@ -2514,7 +2539,7 @@ fn check_code(
     if !checker.meter.take(sort_work(summary.stores.len())) {
         return Err(reference.fail(None, Problem::TooMuchWork));
     }
-    summary.stores.sort_unstable();
+    crate::compact_sort::sort_unstable(&mut summary.stores);
     summary.stores.dedup_by_key(|(slot, _)| *slot);
     // Each instruction adds at most two reads, so this is linear in the body.
     let reads = summary.reads.len();
@@ -2522,7 +2547,7 @@ fn check_code(
         return Err(reference.fail(None, Problem::TooMuchWork));
     }
     let mut read_set: Vec<Read> = summary.reads.iter().map(|(read, _)| *read).collect();
-    read_set.sort_unstable();
+    crate::compact_sort::sort_unstable(&mut read_set);
     read_set.dedup();
     summary.read_set = read_set;
     Ok(summary)

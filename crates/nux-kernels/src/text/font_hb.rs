@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU8, Ordering},
@@ -301,14 +301,17 @@ fn suppress_legacy_kern(font: &OutlineFont<'_>) -> bool {
 }
 
 fn shaping_features(
-    feature_values: &HashMap<u32, u32>,
+    feature_values: &[(u32, u32)],
     suppress_legacy_kern: bool,
 ) -> Vec<ShapingFeature> {
     let kern_tag = Tag::from_u32(KERN_TAG);
-    let mut features: Vec<_> = feature_values
-        .iter()
-        .map(|(&tag, &value)| ShapingFeature::new(Tag::from_u32(tag), value, ..))
-        .collect();
+    let mut features =
+        Vec::with_capacity(feature_values.len().saturating_add(usize::from(suppress_legacy_kern)));
+    features.extend(
+        feature_values
+            .iter()
+            .map(|&(tag, value)| ShapingFeature::new(Tag::from_u32(tag), value, ..)),
+    );
     if suppress_legacy_kern {
         if let Some(kern) = features.iter_mut().find(|feature| feature.tag == kern_tag) {
             kern.value = 0;
@@ -317,6 +320,104 @@ fn shaping_features(
         }
     }
     features
+}
+
+fn get_u32_pair<V: Copy>(pairs: &[(u32, V)], key: u32) -> Option<V> {
+    pairs
+        .binary_search_by_key(&key, |&(k, _)| k)
+        .ok()
+        .map(|idx| pairs[idx].1)
+}
+
+/// Merges existing `(tag, bits)` pairs with `updates` in `O((n + m) log(n + m))`
+/// time using last-value-wins semantics and the shared `BTreeMap<u64, u32>`
+/// index, returning an exact-capacity sorted `Vec`.
+#[inline(never)]
+fn merge_u32_pairs(
+    base: &mut dyn Iterator<Item = (u32, u32)>,
+    updates: &mut dyn Iterator<Item = (u32, u32)>,
+) -> Vec<(u32, u32)> {
+    let mut merged: BTreeMap<u64, u32> = BTreeMap::new();
+    for (k, v) in base {
+        merged.insert(u64::from(k), v);
+    }
+    for (k, v) in updates {
+        merged.insert(u64::from(k), v);
+    }
+    let mut out = Vec::with_capacity(merged.len());
+    for (k, v) in merged {
+        out.push((k as u32, v));
+    }
+    out
+}
+
+/// Compact map keyed by `u64` backed by a concrete `BTreeMap<u64, u32>` index
+/// so every font cache shares one ordered index table across crates under LTO.
+struct SmallU64Map<V> {
+    index: BTreeMap<u64, u32>,
+    slots: Vec<Option<V>>,
+    free: Vec<u32>,
+}
+
+impl<V> Default for SmallU64Map<V> {
+    fn default() -> Self {
+        Self {
+            index: BTreeMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+}
+
+impl<V> SmallU64Map<V> {
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn clear(&mut self) {
+        self.index.clear();
+        self.slots.clear();
+        self.free.clear();
+    }
+
+    fn get(&self, key: u64) -> Option<&V> {
+        let &slot = self.index.get(&key)?;
+        self.slots.get(slot as usize)?.as_ref()
+    }
+
+    fn get_mut(&mut self, key: u64) -> Option<&mut V> {
+        let &slot = self.index.get(&key)?;
+        self.slots.get_mut(slot as usize)?.as_mut()
+    }
+
+    fn insert(&mut self, key: u64, value: V) {
+        if let Some(&slot) = self.index.get(&key) {
+            if let Some(cell) = self.slots.get_mut(slot as usize) {
+                *cell = Some(value);
+            }
+            return;
+        }
+        let slot = if let Some(reused) = self.free.pop() {
+            if let Some(cell) = self.slots.get_mut(reused as usize) {
+                *cell = Some(value);
+            }
+            reused
+        } else {
+            let next = self.slots.len() as u32;
+            self.slots.push(Some(value));
+            next
+        };
+        self.index.insert(key, slot);
+    }
+
+    fn remove(&mut self, key: u64) {
+        if let Some(slot) = self.index.remove(&key) {
+            if let Some(cell) = self.slots.get_mut(slot as usize) {
+                *cell = None;
+            }
+            self.free.push(slot);
+        }
+    }
 }
 
 /// Host outline recovery for an otherwise ordinary decoded font.
@@ -345,32 +446,43 @@ const HOST_PICTURE_CACHE_CAPACITY: usize = 4096;
 /// lookup allocates only on a miss; the queue shares the map's key storage.
 #[derive(Default)]
 struct HostPictureCache {
-    answers: HashMap<GlyphId, HashMap<Arc<[Unichar]>, PictureAnswer>>,
+    answers: SmallU64Map<Vec<(Arc<[Unichar]>, PictureAnswer)>>,
     order: VecDeque<(GlyphId, Arc<[Unichar]>)>,
 }
 impl HostPictureCache {
     fn answer(&mut self, glyph: GlyphId, cluster: &[Unichar]) -> PictureAnswer {
-        if let Some(answer) = self
-            .answers
-            .get(&glyph)
-            .and_then(|answers| answers.get(cluster))
+        let key = u64::from(glyph);
+        if let Some(bucket) = self.answers.get(key)
+            && let Some((_, answer)) = bucket.iter().find(|(k, _)| k.as_ref() == cluster)
         {
             return answer.clone();
         }
         if self.order.len() == HOST_PICTURE_CACHE_CAPACITY {
             let (old_glyph, old_cluster) = self.order.pop_front().unwrap();
-            let answers = self.answers.get_mut(&old_glyph).unwrap();
-            answers.remove(old_cluster.as_ref());
-            if answers.is_empty() {
-                self.answers.remove(&old_glyph);
+            let old_key = u64::from(old_glyph);
+            let remove_bucket = if let Some(bucket) = self.answers.get_mut(old_key) {
+                if let Some(pos) = bucket
+                    .iter()
+                    .position(|(k, _)| k.as_ref() == old_cluster.as_ref())
+                {
+                    bucket.swap_remove(pos);
+                }
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if remove_bucket {
+                self.answers.remove(old_key);
             }
         }
         let cluster: Arc<[Unichar]> = cluster.into();
         let answer = Arc::new(OnceLock::new());
-        self.answers
-            .entry(glyph)
-            .or_default()
-            .insert(cluster.clone(), answer.clone());
+        if let Some(bucket) = self.answers.get_mut(key) {
+            bucket.push((cluster.clone(), answer.clone()));
+        } else {
+            self.answers
+                .insert(key, vec![(cluster.clone(), answer.clone())]);
+        }
         self.order.push_back((glyph, cluster));
         answer
     }
@@ -394,10 +506,10 @@ pub struct HbFont {
     face: Arc<HbFace>,
     shaper_instance: ShaperInstance,
     features: Vec<ShapingFeature>,
-    feature_values: HashMap<u32, u32>,
-    axis_values: HashMap<u32, f32>,
-    color_layer_cache: Mutex<HashMap<GlyphId, Vec<ColorGlyphLayer>>>,
-    glyph_path_cache: Mutex<HashMap<GlyphId, Arc<RawPath>>>,
+    feature_values: Vec<(u32, u32)>,
+    axis_values: Vec<(u32, f32)>,
+    color_layer_cache: Mutex<SmallU64Map<Vec<ColorGlyphLayer>>>,
+    glyph_path_cache: Mutex<SmallU64Map<Arc<RawPath>>>,
     /// What the host that made this font keeps alive with it (a script's
     /// charge for the bytes it decoded); dropped with the font. A variant
     /// `with_options` makes keeps its source's, as it keeps its bytes.
@@ -446,26 +558,9 @@ impl FileProbe {
         Some(Arc::new(HbFont::with_stored_options(
             bytes,
             self.face_index,
-            HashMap::new(),
-            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
         )))
-    }
-}
-
-/// The control bytes a hash table keeps past its buckets (one SIMD group).
-const TABLE_GROUP_BYTES: usize = 16;
-
-/// The buckets the standard hash table allocates to hold `capacity` entries
-/// (at most 7/8 full, a power of two; 4 or 8 when small).
-fn table_buckets(capacity: usize) -> usize {
-    match capacity {
-        0..4 => 4,
-        4..8 => 8,
-        _ => capacity
-            .saturating_mul(8)
-            .div_ceil(7)
-            .checked_next_power_of_two()
-            .unwrap_or(usize::MAX),
     }
 }
 
@@ -497,8 +592,8 @@ impl HbFont {
         Some(Arc::new(Self::with_stored_options(
             FontBytes::Adopted(bytes),
             0,
-            HashMap::new(),
-            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
         )))
     }
     pub fn decode(bytes: &[u8]) -> Option<FontRef> {
@@ -517,8 +612,8 @@ impl HbFont {
         let mut font = Self::with_stored_options(
             FontBytes::Owned(Arc::from(bytes)),
             0,
-            HashMap::new(),
-            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
         );
         font.host_owner = Some(owner);
         Some(Arc::new(font))
@@ -526,14 +621,25 @@ impl HbFont {
 
     /// The font `with_options` makes, before it is shared.
     fn variant(&self, coords: &[Coord], features: &[Feature]) -> Self {
-        let mut axes = self.axis_values.clone();
-        for coord in coords {
-            axes.insert(coord.axis, coord.value);
-        }
-        let mut values = self.feature_values.clone();
-        for feature in features {
-            values.insert(feature.tag, feature.value);
-        }
+        let axes: Vec<(u32, f32)> = if coords.is_empty() {
+            self.axis_values.clone()
+        } else {
+            let mut base = self.axis_values.iter().map(|&(k, v)| (k, v.to_bits()));
+            let mut updates = coords.iter().map(|c| (c.axis, c.value.to_bits()));
+            let merged = merge_u32_pairs(&mut base, &mut updates);
+            let mut out = Vec::with_capacity(merged.len());
+            for (k, bits) in merged {
+                out.push((k, f32::from_bits(bits)));
+            }
+            out
+        };
+        let values = if features.is_empty() {
+            self.feature_values.clone()
+        } else {
+            let mut base = self.feature_values.iter().copied();
+            let mut updates = features.iter().map(|f| (f.tag, f.value));
+            merge_u32_pairs(&mut base, &mut updates)
+        };
         let mut font = Self::with_face_options(
             self.bytes.clone(),
             self.face_index,
@@ -575,22 +681,12 @@ impl HbFont {
     /// shaping features. The bytes, the face and the shaping instance's
     /// per-axis coordinates (bounded by the face's axis count) are not
     /// counted; caches the variant fills as it is used are not counted.
-    ///
-    /// A hash table of `n` entries holds at most `table_buckets(n)` buckets
-    /// of one control byte and one entry each, plus one group of control
-    /// bytes; a clone keeps its source's buckets, and growth at most doubles
-    /// them, which `2 × n` covers.
     pub fn variant_bytes_bound(&self, coords: usize, features: usize) -> usize {
-        fn table_bytes<K, V>(entries: usize) -> usize {
-            table_buckets(entries.saturating_mul(2))
-                .saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
-                .saturating_add(TABLE_GROUP_BYTES)
-        }
         let axes = self.axis_values.len().saturating_add(coords);
         let feature_entries = self.feature_values.len().saturating_add(features);
         std::mem::size_of::<Self>()
-            .saturating_add(table_bytes::<u32, f32>(axes))
-            .saturating_add(table_bytes::<u32, u32>(feature_entries))
+            .saturating_add(axes.saturating_mul(std::mem::size_of::<(u32, f32)>()))
+            .saturating_add(feature_entries.saturating_mul(std::mem::size_of::<(u32, u32)>()))
             // One shaping feature per feature value, plus the legacy-kern
             // suppression: collected with room for one more (and at least
             // four), so the push never grows it.
@@ -606,17 +702,17 @@ impl HbFont {
     /// from their capacities; for checking [`Self::variant_bytes_bound`].
     #[cfg(test)]
     fn option_bytes(&self) -> usize {
-        fn table_bytes<K, V>(capacity: usize) -> usize {
-            if capacity == 0 {
-                return 0;
-            }
-            table_buckets(capacity)
-                .saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
-                .saturating_add(TABLE_GROUP_BYTES)
-        }
         std::mem::size_of::<Self>()
-            .saturating_add(table_bytes::<u32, f32>(self.axis_values.capacity()))
-            .saturating_add(table_bytes::<u32, u32>(self.feature_values.capacity()))
+            .saturating_add(
+                self.axis_values
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, f32)>()),
+            )
+            .saturating_add(
+                self.feature_values
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+            )
             .saturating_add(
                 self.features
                     .capacity()
@@ -631,8 +727,8 @@ impl HbFont {
         Some(Arc::new(Self::with_stored_options(
             FontBytes::Owned(Arc::from(bytes)),
             face_index,
-            HashMap::new(),
-            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
         )))
     }
 
@@ -718,15 +814,15 @@ impl HbFont {
         font.axes().location(
             self.axis_values
                 .iter()
-                .map(|(&tag, &value)| VariationSetting::new(skrifa::Tag::from_u32(tag), value)),
+                .map(|&(tag, value)| VariationSetting::new(skrifa::Tag::from_u32(tag), value)),
         )
     }
 
     fn with_stored_options(
         bytes: FontBytes,
         face_index: u32,
-        axis_values: HashMap<u32, f32>,
-        feature_values: HashMap<u32, u32>,
+        axis_values: Vec<(u32, f32)>,
+        feature_values: Vec<(u32, u32)>,
     ) -> Self {
         Self::with_face_options(bytes, face_index, None, axis_values, feature_values)
     }
@@ -737,8 +833,8 @@ impl HbFont {
         bytes: FontBytes,
         face_index: u32,
         face: Option<Arc<HbFace>>,
-        axis_values: HashMap<u32, f32>,
-        feature_values: HashMap<u32, u32>,
+        axis_values: Vec<(u32, f32)>,
+        feature_values: Vec<(u32, u32)>,
     ) -> Self {
         let shaping = ShapingFont::from_index(&bytes, face_index).expect("validated shaping face");
         let outline = OutlineFont::from_index(&bytes, face_index).expect("validated outline face");
@@ -785,7 +881,7 @@ impl HbFont {
             &shaping,
             axis_values
                 .iter()
-                .map(|(&tag, &value)| harfrust::Variation {
+                .map(|&(tag, value)| harfrust::Variation {
                     tag: Tag::from_u32(tag),
                     value,
                 }),
@@ -793,7 +889,7 @@ impl HbFont {
         let location = outline.axes().location(
             axis_values
                 .iter()
-                .map(|(&tag, &value)| VariationSetting::new(skrifa::Tag::from_u32(tag), value)),
+                .map(|&(tag, value)| VariationSetting::new(skrifa::Tag::from_u32(tag), value)),
         );
         let line_metrics = make_line_metrics(&outline, LocationRef::from(&location));
         let features = shaping_features(&feature_values, face.suppress_legacy_kern);
@@ -814,8 +910,8 @@ impl HbFont {
             features,
             feature_values,
             axis_values,
-            color_layer_cache: Mutex::new(HashMap::new()),
-            glyph_path_cache: Mutex::new(HashMap::new()),
+            color_layer_cache: Mutex::new(SmallU64Map::default()),
+            glyph_path_cache: Mutex::new(SmallU64Map::default()),
             host_owner: None,
             variant_owner: None,
         }
@@ -960,7 +1056,7 @@ impl Font for HbFont {
         self.outline_font().axes().len() as u16
     }
     fn get_axis_value(&self, axis_tag: u32) -> f32 {
-        self.axis_values.get(&axis_tag).copied().unwrap_or_else(|| {
+        get_u32_pair(&self.axis_values, axis_tag).unwrap_or_else(|| {
             self.outline_font()
                 .axes()
                 .get_by_tag(skrifa::Tag::from_u32(axis_tag))
@@ -968,10 +1064,7 @@ impl Font for HbFont {
         })
     }
     fn get_feature_value(&self, feature_tag: u32) -> u32 {
-        self.feature_values
-            .get(&feature_tag)
-            .copied()
-            .unwrap_or(u32::MAX)
+        get_u32_pair(&self.feature_values, feature_tag).unwrap_or(u32::MAX)
     }
     fn get_weight(&self) -> u16 {
         let font = self.outline_font();
@@ -993,7 +1086,7 @@ impl Font for HbFont {
     }
     fn features(&self) -> Vec<u32> {
         let font = self.outline_font();
-        let mut features = HashSet::new();
+        let mut features: BTreeMap<u64, u32> = BTreeMap::new();
         if let Ok(table) = font.gsub() {
             if let (Ok(scripts), Ok(list)) = (table.script_list(), table.feature_list()) {
                 fill_features(scripts, list, &mut features);
@@ -1004,7 +1097,11 @@ impl Font for HbFont {
                 fill_features(scripts, list, &mut features);
             }
         }
-        features.into_iter().collect()
+        let mut out = Vec::with_capacity(features.len());
+        for tag in features.into_keys() {
+            out.push(tag as u32);
+        }
+        out
     }
     fn has_glyph(&self, value: Unichar) -> bool {
         nominal_has_glyph(&self.outline_font(), value)
@@ -1022,7 +1119,8 @@ impl Font for HbFont {
         self.glyph_path(glyph).as_ref().clone()
     }
     fn glyph_path(&self, glyph: GlyphId) -> Arc<RawPath> {
-        if let Some(path) = self.glyph_path_cache.lock().unwrap().get(&glyph) {
+        let key = u64::from(glyph);
+        if let Some(path) = self.glyph_path_cache.lock().unwrap().get(key) {
             return path.clone();
         }
         // Do not hold the cache lock across a host outline callback.
@@ -1034,21 +1132,21 @@ impl Font for HbFont {
                 let coords: Vec<_> = self
                     .axis_values
                     .iter()
-                    .map(|(&axis, &value)| Coord { axis, value })
+                    .map(|&(axis, value)| Coord { axis, value })
                     .collect();
                 path = outline(glyph, &coords);
             }
         }
         let mut cache = self.glyph_path_cache.lock().unwrap();
         // Another thread may have drawn the same glyph while the lock was released.
-        if let Some(path) = cache.get(&glyph) {
+        if let Some(path) = cache.get(key) {
             return path.clone();
         }
         if cache.len() >= 512 {
             cache.clear();
         }
         let path = Arc::new(path);
-        cache.insert(glyph, path.clone());
+        cache.insert(key, path.clone());
         path
     }
     fn has_color_glyphs(&self) -> bool {
@@ -1108,7 +1206,8 @@ impl Font for HbFont {
         if !self.has_color_glyphs() && self.host_pictures.is_none() {
             return 0;
         }
-        if let Some(cached) = self.color_layer_cache.lock().unwrap().get(&glyph).cloned() {
+        let glyph_key = u64::from(glyph);
+        if let Some(cached) = self.color_layer_cache.lock().unwrap().get(glyph_key).cloned() {
             let count = cached.len();
             out.extend(cached.into_iter().map(|mut layer| {
                 if layer.use_foreground {
@@ -1158,7 +1257,7 @@ impl Font for HbFont {
         self.color_layer_cache
             .lock()
             .unwrap()
-            .insert(glyph, layers.clone());
+            .insert(glyph_key, layers.clone());
         out.extend(layers);
         count
     }
@@ -1519,14 +1618,14 @@ fn make_decoration_metrics(font: &OutlineFont<'_>, location: LocationRef<'_>) ->
 fn fill_features(
     scripts: skrifa::raw::tables::layout::ScriptList<'_>,
     features: skrifa::raw::tables::layout::FeatureList<'_>,
-    out: &mut HashSet<u32>,
+    out: &mut BTreeMap<u64, u32>,
 ) {
     let mut language_features = |language: skrifa::raw::tables::layout::LangSys<'_>| {
         // hb_ot_layout_language_get_feature_tags enumerates feature_indices,
         // not the separately exposed required_feature_index.
         for index in language.feature_indices() {
             if let Ok(record) = features.get(index.get()) {
-                out.insert(u32::from_be_bytes(record.tag.to_be_bytes()));
+                out.insert(u64::from(u32::from_be_bytes(record.tag.to_be_bytes())), 0);
             }
         }
     };
@@ -1674,19 +1773,28 @@ fn shape_run(text: &[Unichar], text_run: &TextRun, text_offset: u32) -> GlyphRun
         boundaries.push(text_run.unichar_count as usize);
         boundaries.sort_unstable();
         boundaries.dedup();
-        let mut cluster_texts: HashMap<u32, Arc<[Unichar]>> = HashMap::new();
-        let mut leaders: HashMap<u32, GlyphId> = HashMap::new();
+        let mut cluster_texts: SmallU64Map<Arc<[Unichar]>> = SmallU64Map::default();
+        let mut leaders: SmallU64Map<GlyphId> = SmallU64Map::default();
         for index in 0..run.glyphs.len() {
             let text_index = run.text_indices[index];
+            let key = u64::from(text_index);
             let start = (text_index - text_offset) as usize;
             let end = boundaries[boundaries.binary_search(&start).unwrap() + 1];
-            let cluster = cluster_texts
-                .entry(text_index)
-                .or_insert_with(|| Arc::from(&text[start..end]))
-                .clone();
+            let cluster = if let Some(existing) = cluster_texts.get(key) {
+                existing.clone()
+            } else {
+                let created = Arc::from(&text[start..end]);
+                cluster_texts.insert(key, Arc::clone(&created));
+                created
+            };
             run.cluster_texts.push(cluster);
-            let is_leader = !leaders.contains_key(&text_index);
-            let leader = *leaders.entry(text_index).or_insert(run.glyphs[index]);
+            let (is_leader, leader) = if let Some(&existing) = leaders.get(key) {
+                (false, existing)
+            } else {
+                let glyph = run.glyphs[index];
+                leaders.insert(key, glyph);
+                (true, glyph)
+            };
             run.cluster_leaders.push(leader);
             run.cluster_leader_flags.push(is_leader);
         }

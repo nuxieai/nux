@@ -814,7 +814,7 @@ impl Core {
     /// per thread over them, is the lane-6 API's `Vm::sandbox`.
     pub fn sandbox_globals(&mut self) {
         let globals = self.exec.globals;
-        let mut visited = std::collections::HashSet::new();
+        let mut visited: Vec<bool> = Vec::new();
         let mut stack: Vec<TableId> = vec![globals];
         if let Some(mt) = self.string_meta {
             stack.push(mt);
@@ -823,8 +823,15 @@ impl Core {
             stack.push(mt);
         }
         while let Some(t) = stack.pop() {
-            if !visited.insert(t) {
-                continue;
+            let idx = t.0 as usize;
+            if idx >= visited.len() {
+                visited.resize(idx + 1, false);
+            }
+            if let Some(slot) = visited.get_mut(idx) {
+                if *slot {
+                    continue;
+                }
+                *slot = true;
             }
             self.heap.table_mut(t).readonly = true;
             if let Some(mt) = self.heap.table(t).meta {

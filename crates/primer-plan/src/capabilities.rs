@@ -175,7 +175,7 @@ impl Tables {
                 caps.push(cap);
             }
         }
-        caps.sort();
+        crate::compact_sort::sort_unstable(&mut caps);
         caps.dedup();
         caps
     }

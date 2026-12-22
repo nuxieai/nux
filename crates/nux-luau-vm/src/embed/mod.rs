@@ -73,7 +73,6 @@ impl HostError {
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -119,14 +118,15 @@ pub struct StackInfo {
 
 /// Direct-field getters for one userdata tag: key bytes to getter.
 pub(crate) struct DirectFields {
-    getters: HashMap<Vec<u8>, DirectGetter>,
+    getters: Vec<(Vec<u8>, DirectGetter)>,
 }
 
 impl DirectFields {
     /// Field `field` of `payload`, if this tag has a getter for it and the
     /// payload is the getter's type.
     pub(crate) fn get(&self, field: &[u8], payload: &dyn Any) -> Option<f64> {
-        self.getters.get(field)?(payload)
+        let (_, getter) = self.getters.iter().find(|(k, _)| k.as_slice() == field)?;
+        getter(payload)
     }
 }
 
@@ -506,12 +506,7 @@ impl<L: LoanFamily> Vm<L> {
         payload: Payload,
         size: usize,
     ) -> Result<AnyUserData, Error> {
-        let meta = self
-            .host
-            .state
-            .type_metas
-            .get(&payload.type_id)
-            .map(|&(meta, _)| meta);
+        let meta = self.host.state.type_meta(payload.type_id);
         self.new_userdata_handle(payload, size, 0, meta)
     }
 
@@ -593,7 +588,7 @@ impl<L: LoanFamily> Vm<L> {
         tag: u8,
         fields: &[DirectField<T>],
     ) -> Result<(), Error> {
-        let mut getters: HashMap<Vec<u8>, DirectGetter> = HashMap::new();
+        let mut getters: Vec<(Vec<u8>, DirectGetter)> = Vec::with_capacity(fields.len());
         for &(key, getter) in fields {
             let read: DirectGetter = Rc::new(move |payload: &dyn Any| {
                 let cell = payload.downcast_ref::<RefCell<T>>()?;

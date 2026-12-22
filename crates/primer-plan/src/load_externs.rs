@@ -95,7 +95,7 @@ fn check_steps_rows(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
     }
     let longest = names.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
     meter.charge(sort_work(names.len()).saturating_mul(longest.saturating_add(1)), Table::Externs, 0)?;
-    names.sort_unstable();
+    crate::compact_sort::sort_unstable(&mut names);
     let mut answered: Option<&str> = None;
     for (name, row) in names {
         let Some(row) = row else {

@@ -22,7 +22,6 @@
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::HostCtx;
@@ -143,9 +142,9 @@ pub(crate) struct CompatCore {
     free_payloads: Vec<u32>,
     /// The metatable each host userdata type gets at creation, and the
     /// root keeping it alive while it is here.
-    pub(crate) type_metas: HashMap<TypeId, (TableId, Root)>,
+    pub(crate) type_metas: Vec<(TypeId, TableId, Root)>,
     /// Per-VM host state (the old binding crate's app data), by type.
-    pub(crate) app_data: HashMap<TypeId, Rc<dyn Any>>,
+    pub(crate) app_data: Vec<(TypeId, Rc<dyn Any>)>,
     /// Direct-field getters per userdata tag.
     pub(crate) direct_fields: Vec<Option<Rc<DirectFields>>>,
     /// Bitmask of userdata tags (`1..UTAG_LIMIT`) claimed on this VM by tag
@@ -378,6 +377,14 @@ impl CompatCore {
     }
 
     #[inline(never)]
+    pub(crate) fn type_meta(&self, type_id: TypeId) -> Option<TableId> {
+        self.type_metas
+            .iter()
+            .find(|&&(id, _, _)| id == type_id)
+            .map(|&(_, meta, _)| meta)
+    }
+
+    #[inline(never)]
     pub(crate) fn set_type_meta(
         &mut self,
         core: &mut Core,
@@ -387,9 +394,24 @@ impl CompatCore {
         let old = match meta {
             Some(id) => {
                 let root = core.roots.insert(Value::Table(id))?;
-                self.type_metas.insert(type_id, (id, root))
+                if let Some(slot) = self.type_metas.iter_mut().find(|(t, _, _)| *t == type_id) {
+                    let prev = (slot.1, slot.2);
+                    slot.1 = id;
+                    slot.2 = root;
+                    Some(prev)
+                } else {
+                    self.type_metas.push((type_id, id, root));
+                    None
+                }
             }
-            None => self.type_metas.remove(&type_id),
+            None => self
+                .type_metas
+                .iter()
+                .position(|&(t, _, _)| t == type_id)
+                .map(|idx| {
+                    let (_, id, root) = self.type_metas.swap_remove(idx);
+                    (id, root)
+                }),
         };
         if let Some((_, root)) = old {
             core.roots.release(root);
@@ -425,7 +447,7 @@ impl CompatCore {
             .get(usize::from(tag))
             .copied()
             .flatten()
-            .or_else(|| self.type_metas.get(&type_id).map(|&(meta, _)| meta)))
+            .or_else(|| self.type_meta(type_id)))
     }
 
     #[inline(never)]
@@ -468,11 +490,16 @@ impl CompatCore {
 
     #[inline(never)]
     pub(crate) fn insert_direct_getter(
-        getters: &mut HashMap<Vec<u8>, DirectGetter>,
+        getters: &mut Vec<(Vec<u8>, DirectGetter)>,
         key: &str,
         getter: DirectGetter,
     ) {
-        getters.insert(key.as_bytes().to_vec(), getter);
+        let key_bytes = key.as_bytes();
+        if let Some((_, slot)) = getters.iter_mut().find(|(k, _)| k.as_slice() == key_bytes) {
+            *slot = getter;
+        } else {
+            getters.push((key_bytes.to_vec(), getter));
+        }
     }
 
     #[inline(never)]
@@ -480,7 +507,7 @@ impl CompatCore {
         &mut self,
         core: &mut Core,
         tag: u8,
-        getters: HashMap<Vec<u8>, DirectGetter>,
+        getters: Vec<(Vec<u8>, DirectGetter)>,
     ) -> Result<(), Error> {
         if tag >= UTAG_LIMIT {
             return Err(Self::tag_out_of_range_error(tag));
@@ -503,17 +530,28 @@ impl CompatCore {
         type_id: TypeId,
         value: Rc<dyn Any>,
     ) -> Option<Rc<dyn Any>> {
-        self.app_data.insert(type_id, value)
+        if let Some((_, slot)) = self.app_data.iter_mut().find(|(t, _)| *t == type_id) {
+            Some(std::mem::replace(slot, value))
+        } else {
+            self.app_data.push((type_id, value));
+            None
+        }
     }
 
     #[inline(never)]
     pub(crate) fn app_data_any(&self, type_id: TypeId) -> Option<Rc<dyn Any>> {
-        self.app_data.get(&type_id).map(Rc::clone)
+        self.app_data
+            .iter()
+            .find(|&&(t, _)| t == type_id)
+            .map(|(_, v)| Rc::clone(v))
     }
 
     #[inline(never)]
     pub(crate) fn remove_app_data_any(&mut self, type_id: TypeId) -> Option<Rc<dyn Any>> {
-        self.app_data.remove(&type_id)
+        self.app_data
+            .iter()
+            .position(|&(t, _)| t == type_id)
+            .map(|idx| self.app_data.swap_remove(idx).1)
     }
 
     #[inline(never)]

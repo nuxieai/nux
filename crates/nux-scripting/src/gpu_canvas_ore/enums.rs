@@ -1,5 +1,13 @@
 //! Exact string/enum mappings from upstream lua_gpu.cpp at e949498e.
 use super::*;
+
+#[cold]
+#[inline(never)]
+fn invalid_enum(kind: &str, value: &str) -> Error {
+    Error::runtime(format!("invalid {kind}: {value}"))
+}
+
+#[inline(never)]
 pub(super) fn buffer_usage(value: &str) -> Result<BufferUsage> {
     match value {
         "vertex" => Ok(BufferUsage::vertex),
@@ -10,6 +18,8 @@ pub(super) fn buffer_usage(value: &str) -> Result<BufferUsage> {
         ))),
     }
 }
+
+#[inline(never)]
 pub(super) fn texture_format(value: &str) -> Result<TextureFormat> {
     match value {
         "r8unorm" => Ok(TextureFormat::r8unorm),
@@ -34,18 +44,22 @@ pub(super) fn texture_format(value: &str) -> Result<TextureFormat> {
         "astc-4x4-unorm" => Ok(TextureFormat::astc4x4),
         "astc-6x6-unorm" => Ok(TextureFormat::astc6x6),
         "astc-8x8-unorm" => Ok(TextureFormat::astc8x8),
-        _ => Err(Error::runtime(format!("invalid TextureFormat: {value}"))),
+        _ => Err(invalid_enum("TextureFormat", value)),
     }
 }
+
+#[inline(never)]
 pub(super) fn texture_type(value: &str) -> Result<TextureType> {
     match value {
         "2d" => Ok(TextureType::texture2D),
         "cube" => Ok(TextureType::cube),
         "3d" => Ok(TextureType::texture3D),
         "2d-array" => Ok(TextureType::array2D),
-        _ => Err(Error::runtime(format!("invalid TextureType: {value}"))),
+        _ => Err(invalid_enum("TextureType", value)),
     }
 }
+
+#[inline(never)]
 pub(super) fn compare(value: &str) -> Result<CompareFunction> {
     match value {
         "never" => Ok(CompareFunction::never),
@@ -56,24 +70,30 @@ pub(super) fn compare(value: &str) -> Result<CompareFunction> {
         "not-equal" => Ok(CompareFunction::notEqual),
         "greater-equal" => Ok(CompareFunction::greaterEqual),
         "always" => Ok(CompareFunction::always),
-        _ => Err(Error::runtime(format!("invalid CompareFunction: {value}"))),
+        _ => Err(invalid_enum("CompareFunction", value)),
     }
 }
+
+#[inline(never)]
 pub(super) fn filter(value: &str) -> Result<Filter> {
     match value {
         "nearest" => Ok(Filter::nearest),
         "linear" => Ok(Filter::linear),
-        _ => Err(Error::runtime(format!("invalid Filter: {value}"))),
+        _ => Err(invalid_enum("Filter", value)),
     }
 }
+
+#[inline(never)]
 pub(super) fn wrap_mode(value: &str) -> Result<WrapMode> {
     match value {
         "repeat" => Ok(WrapMode::repeat),
         "mirror-repeat" => Ok(WrapMode::mirrorRepeat),
         "clamp-to-edge" => Ok(WrapMode::clampToEdge),
-        _ => Err(Error::runtime(format!("invalid WrapMode: {value}"))),
+        _ => Err(invalid_enum("WrapMode", value)),
     }
 }
+
+#[inline(never)]
 pub(super) fn vertex_format(value: &str) -> Result<VertexFormat> {
     match value {
         "float32" => Ok(VertexFormat::float1),
@@ -85,17 +105,21 @@ pub(super) fn vertex_format(value: &str) -> Result<VertexFormat> {
         "snorm8x4" => Ok(VertexFormat::snorm8x4),
         "float16x2" => Ok(VertexFormat::float16x2),
         "float16x4" => Ok(VertexFormat::float16x4),
-        _ => Err(Error::runtime(format!("invalid VertexFormat: {value}"))),
+        _ => Err(invalid_enum("VertexFormat", value)),
     }
 }
+
+#[inline(never)]
 pub(super) fn cull_mode(value: &str) -> Result<CullMode> {
     match value {
         "none" => Ok(CullMode::none),
         "front" => Ok(CullMode::front),
         "back" => Ok(CullMode::back),
-        _ => Err(Error::runtime(format!("invalid CullMode: {value}"))),
+        _ => Err(invalid_enum("CullMode", value)),
     }
 }
+
+#[inline(never)]
 pub(super) fn topology(value: &str) -> Result<PrimitiveTopology> {
     match value {
         "triangle-list" => Ok(PrimitiveTopology::triangleList),
@@ -103,11 +127,11 @@ pub(super) fn topology(value: &str) -> Result<PrimitiveTopology> {
         "line-list" => Ok(PrimitiveTopology::lineList),
         "line-strip" => Ok(PrimitiveTopology::lineStrip),
         "point-list" => Ok(PrimitiveTopology::pointList),
-        _ => Err(Error::runtime(format!(
-            "invalid PrimitiveTopology: {value}"
-        ))),
+        _ => Err(invalid_enum("PrimitiveTopology", value)),
     }
 }
+
+#[inline(never)]
 pub(super) fn blend_factor(value: &str) -> Result<BlendFactor> {
     match value {
         "zero" => Ok(BlendFactor::zero),
@@ -123,9 +147,11 @@ pub(super) fn blend_factor(value: &str) -> Result<BlendFactor> {
         "src-alpha-saturated" => Ok(BlendFactor::srcAlphaSaturated),
         "constant" => Ok(BlendFactor::blendColor),
         "one-minus-constant" => Ok(BlendFactor::oneMinusBlendColor),
-        _ => Err(Error::runtime(format!("invalid BlendFactor: {value}"))),
+        _ => Err(invalid_enum("BlendFactor", value)),
     }
 }
+
+#[inline(never)]
 pub(super) fn blend_op(value: &str) -> Result<BlendOp> {
     match value {
         "add" => Ok(BlendOp::add),
@@ -133,16 +159,20 @@ pub(super) fn blend_op(value: &str) -> Result<BlendOp> {
         "reverse-subtract" => Ok(BlendOp::reverseSubtract),
         "min" => Ok(BlendOp::min),
         "max" => Ok(BlendOp::max),
-        _ => Err(Error::runtime(format!("invalid BlendOp: {value}"))),
+        _ => Err(invalid_enum("BlendOp", value)),
     }
 }
+
+#[inline(never)]
 pub(super) fn winding(value: &str) -> Result<FaceWinding> {
     match value {
         "cw" => Ok(FaceWinding::clockwise),
         "ccw" => Ok(FaceWinding::counterClockwise),
-        _ => Err(Error::runtime(format!("invalid FaceWinding: {value}"))),
+        _ => Err(invalid_enum("FaceWinding", value)),
     }
 }
+
+#[inline(never)]
 pub(super) fn stencil_op(value: &str) -> Result<StencilOp> {
     match value {
         "keep" => Ok(StencilOp::keep),
@@ -153,6 +183,6 @@ pub(super) fn stencil_op(value: &str) -> Result<StencilOp> {
         "invert" => Ok(StencilOp::invert),
         "increment-wrap" => Ok(StencilOp::incrementWrap),
         "decrement-wrap" => Ok(StencilOp::decrementWrap),
-        _ => Err(Error::runtime(format!("invalid StencilOp: {value}"))),
+        _ => Err(invalid_enum("StencilOp", value)),
     }
 }

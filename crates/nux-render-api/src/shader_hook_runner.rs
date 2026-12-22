@@ -7,10 +7,9 @@
 //! returns `Ok(None)` cleanly.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::compact_hash_map::{CompactStringHashMap, CompactStringHashSet};
+use crate::compact_hash_map::{CompactStringHashMap, CompactStringHashSet, CompactU64HashMap};
 use std::sync::Arc;
 
 use nux_ore_metal::bind_group_layout::{bindingMapForEntries, makeBindGroupLayoutFromBindingMap};
@@ -519,11 +518,28 @@ impl ShaderHookSurfaceState {
     }
 }
 
+struct AssetPipelines {
+    first: (HookPipelineKey, CompiledHookPipeline),
+    extra: Vec<(HookPipelineKey, CompiledHookPipeline)>,
+}
+
+impl AssetPipelines {
+    fn get(&self, key: &HookPipelineKey) -> Option<&CompiledHookPipeline> {
+        if &self.first.0 == key {
+            return Some(&self.first.1);
+        }
+        self.extra.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+}
+
 /// Shared ORE pipeline & fallback-resource cache for all declarative shader
-/// hooks owned by one scene.
+/// hooks owned by one scene. Bucketed by `asset_id` through the shared
+/// `CompactU64HashMap<u64, _>` index so warm-cache lookups stay `O(1)` in the
+/// number of scene shader assets without emitting a separate `hashbrown`
+/// table for `HookPipelineKey`.
 #[derive(Default)]
 pub struct ShaderHookGpuCache {
-    pipelines: HashMap<HookPipelineKey, CompiledHookPipeline>,
+    pipelines: CompactU64HashMap<u64, AssetPipelines>,
     linear_sampler: Option<AnyResourceHandle>,
     fallback_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
 }
@@ -535,7 +551,34 @@ impl ShaderHookGpuCache {
 
     /// Invalidates any cached pipeline for `asset_id` (e.g. hot-reload).
     pub fn invalidate_asset(&mut self, asset_id: u32) {
-        self.pipelines.retain(|k, _| k.asset_id != asset_id);
+        self.pipelines.remove(&u64::from(asset_id));
+    }
+
+    fn get_pipeline(&self, key: &HookPipelineKey) -> Option<&CompiledHookPipeline> {
+        self.pipelines
+            .get(&u64::from(key.asset_id))
+            .and_then(|bucket| bucket.get(key))
+    }
+
+    fn insert_pipeline(&mut self, key: HookPipelineKey, compiled: CompiledHookPipeline) {
+        let asset_key = u64::from(key.asset_id);
+        if let Some(bucket) = self.pipelines.get_mut(&asset_key) {
+            if bucket.first.0 == key {
+                bucket.first.1 = compiled;
+            } else if let Some((_, existing)) = bucket.extra.iter_mut().find(|(k, _)| *k == key) {
+                *existing = compiled;
+            } else {
+                bucket.extra.push((key, compiled));
+            }
+        } else {
+            self.pipelines.insert(
+                asset_key,
+                AssetPipelines {
+                    first: (key, compiled),
+                    extra: Vec::new(),
+                },
+            );
+        }
     }
 
     /// Clears all GPU caches (call on device loss or scene teardown).
@@ -752,7 +795,7 @@ impl ShaderHookGpuCache {
                 vs_entry: vs_cache_key,
                 fs_entry: step.fs_entry.to_owned(),
             };
-            if !self.pipelines.contains_key(&key) {
+            if self.get_pipeline(&key).is_none() {
                 let compiled = compile_hook_pipeline(
                     &ore,
                     params.asset_id,
@@ -767,7 +810,7 @@ impl ShaderHookGpuCache {
                     step.fs_entry,
                     step.exact_fs_entry,
                 )?;
-                self.pipelines.insert(key.clone(), compiled);
+                self.insert_pipeline(key.clone(), compiled);
             }
             step_pipe_keys.push(key);
         }
@@ -1012,7 +1055,7 @@ impl ShaderHookGpuCache {
         // Execute each planned pass in topological order, binding upstream pass
         // outputs (or `nux_layer` / `nux_prev`) into Group 0 sampled texture slots.
         for (step, pipe_key) in steps.iter().zip(step_pipe_keys.iter()) {
-            let Some(compiled) = self.pipelines.get(pipe_key) else {
+            let Some(compiled) = self.get_pipeline(pipe_key) else {
                 return Ok(None);
             };
 

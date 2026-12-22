@@ -93,6 +93,7 @@ pub(crate) const MAX_SCRIPT_GPU_PIXELS: u64 = 16_777_216;
 
 /// Refuses a canvas or texture size over the fixed caps, before anything is
 /// charged or allocated.
+#[inline(never)]
 pub(crate) fn check_gpu_size(caller: &str, width: u32, height: u32, layers: u32) -> Result<()> {
     if width > MAX_SCRIPT_GPU_DIMENSION || height > MAX_SCRIPT_GPU_DIMENSION {
         return Err(Error::runtime(format!(
@@ -119,12 +120,14 @@ pub(crate) type GpuCharge = Rc<HostMemoryCharge>;
 
 /// Charges `bytes` of GPU memory to the VM's budget, before the backend is
 /// asked for them.
+#[inline(never)]
 pub(crate) fn charge_gpu_bytes(lua: &Lua, bytes: u64) -> Result<GpuCharge> {
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
     HostMemoryCharge::for_lua(lua, bytes).map(Rc::new)
 }
 
 /// Direct `vm::Vm` counterpart of [`charge_gpu_bytes`] for `HostCtx` bindings.
+#[inline(never)]
 pub(crate) fn charge_gpu_bytes_vm(vm: &mut crate::luau::vm::Vm, bytes: u64) -> Result<GpuCharge> {
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
     HostMemoryCharge::for_vm(vm, bytes).map(Rc::new)
@@ -158,6 +161,7 @@ pub(super) fn texture_layers(desc: &TextureDesc<'_>) -> u32 {
 /// An upper bound of the bytes the backend allocates for `desc`: every mip
 /// level of every layer and sample. A 3D texture's depth is charged at every
 /// level as if it did not shrink.
+#[inline(never)]
 pub(super) fn texture_bytes(desc: &TextureDesc<'_>) -> u64 {
     // (block width, block height, bytes per block)
     let (block_width, block_height, block_bytes) = match desc.format {
@@ -193,6 +197,7 @@ pub(super) fn texture_bytes(desc: &TextureDesc<'_>) -> u64 {
         .saturating_mul(u64::from(desc.sampleCount.max(1)))
 }
 
+#[inline(never)]
 fn context(lua: &Lua) -> Result<OreContextHandle> {
     RendererBindings::for_lua(lua)
         .and_then(|bindings| bindings.ore_context())
@@ -200,6 +205,7 @@ fn context(lua: &Lua) -> Result<OreContextHandle> {
 }
 // Descriptor reads honor `__index`, and pass on the loan of the call that
 // reads them, so a metamethod reached during a draw can still draw.
+#[inline(never)]
 fn number(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> Result<f64> {
     number_value(
         &table.lua(),
@@ -207,6 +213,7 @@ fn number(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> Result
         default,
     )
 }
+#[inline(never)]
 fn number_value(lua: &Lua, value: Value, default: f64) -> Result<f64> {
     // lua_isnumber/lua_tonumber accept integral numbers and Lua numeric strings.
     Ok(lua.coerce_number(value)?.unwrap_or(default))
@@ -227,32 +234,28 @@ fn vm_ud(lua: &Lua, value: vm::Value) -> Result<AnyUserData> {
 fn vm_num_default(lua: &Lua, value: vm::Value, default: f64) -> Result<f64> {
     number_value(lua, lua.from_vm_value(value)?, default)
 }
-#[cold]
 #[inline(never)]
-fn missing_method_err(type_name: &str, method: &[u8]) -> HostError {
-    HostError::new(format!(
-        "attempt to call missing method '{}' of {type_name}",
-        String::from_utf8_lossy(method)
-    ))
-}
 fn optional_table(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<Table>> {
     Ok(match table.get_with::<Value>(reborrow_loan(loan), key)? {
         Value::Table(value) => Some(value),
         _ => None,
     })
 }
+#[inline(never)]
 fn boolean(table: &Table, loan: &mut Loan<'_>, key: &str, default: bool) -> Result<bool> {
     Ok(match table.get_with::<Value>(reborrow_loan(loan), key)? {
         Value::Boolean(value) => value,
         _ => default,
     })
 }
+#[inline(never)]
 pub(super) fn string(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<String>> {
     string_value(
         &table.lua(),
         table.get_with::<Value>(reborrow_loan(loan), key)?,
     )
 }
+#[inline(never)]
 fn string_value(lua: &Lua, value: Value) -> Result<Option<String>> {
     if !matches!(
         value,
@@ -272,6 +275,7 @@ fn string_value(lua: &Lua, value: Value) -> Result<Option<String>> {
         .map(|value| Some(value.to_owned()))
         .map_err(|error| Error::runtime(error.to_string()))
 }
+#[inline(never)]
 fn checked_string(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<String>> {
     let value = table.get_with::<Value>(reborrow_loan(loan), key)?;
     if matches!(value, Value::Nil) {
@@ -281,6 +285,7 @@ fn checked_string(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Optio
         .map(Some)
         .ok_or_else(|| Error::runtime(format!("{key}: expected string")))
 }
+#[inline(never)]
 fn resource_result(
     ctx: &dyn ContextApi,
     value: Option<AnyResourceHandle>,
@@ -296,16 +301,15 @@ fn resource_result(
         })
     })
 }
+#[inline(never)]
 fn check_sample_count(ctx: &dyn ContextApi, samples: u32) -> Result<()> {
     check_guard(|error| {
         nux_ore_metal::script_guards::validateSampleCount(Some(ctx), samples, Some(error))
     })
 }
-// Rust errors unwind owned strings normally; unlike luaL_error's C longjmp,
-// this boundary does not require a temporary character array for destruction.
-fn check_guard(guard: impl FnOnce(&mut String) -> bool) -> Result<()> {
-    let mut error = String::new();
-    if !guard(&mut error) && !error.is_empty() {
+#[inline(never)]
+fn check_guard_result(ok: bool, mut error: String) -> Result<()> {
+    if !ok && !error.is_empty() {
         // The source carries at most 255 message bytes to luaL_error.
         let end = error
             .char_indices()
@@ -321,6 +325,15 @@ fn check_guard(guard: impl FnOnce(&mut String) -> bool) -> Result<()> {
         Ok(())
     }
 }
+// Rust errors unwind owned strings normally; unlike luaL_error's C longjmp,
+// this boundary does not require a temporary character array for destruction.
+#[inline]
+fn check_guard(guard: impl FnOnce(&mut String) -> bool) -> Result<()> {
+    let mut error = String::new();
+    let ok = guard(&mut error);
+    check_guard_result(ok, error)
+}
+#[inline(never)]
 fn constructor(
     lua: &Lua,
     name: &str,

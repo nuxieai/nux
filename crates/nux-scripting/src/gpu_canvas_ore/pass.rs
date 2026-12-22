@@ -83,23 +83,25 @@ impl Pass {
         self.pass.as_deref_mut()
     }
 }
+const ORE_PASS_METHODS: &[(&str, HostFn)] = &[
+    ("setPipeline", ore_pass_set_pipeline),
+    ("setVertexBuffer", ore_pass_set_vertex_buffer),
+    ("setIndexBuffer", ore_pass_set_index_buffer),
+    ("setBindGroup", ore_pass_set_bind_group),
+    ("setViewport", ore_pass_set_viewport),
+    ("setScissorRect", ore_pass_set_scissor_rect),
+    ("setStencilReference", ore_pass_set_stencil_reference),
+    ("setBlendColor", ore_pass_set_blend_color),
+    ("draw", ore_pass_draw),
+    ("drawIndexed", ore_pass_draw_indexed),
+    ("finish", ore_pass_finish),
+];
+
 pub(super) fn install_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     install_method_table_tag(
         vm,
         userdata_tags::ORE_PASS,
-        &[
-            ("setPipeline", ore_pass_set_pipeline as HostFn),
-            ("setVertexBuffer", ore_pass_set_vertex_buffer),
-            ("setIndexBuffer", ore_pass_set_index_buffer),
-            ("setBindGroup", ore_pass_set_bind_group),
-            ("setViewport", ore_pass_set_viewport),
-            ("setScissorRect", ore_pass_set_scissor_rect),
-            ("setStencilReference", ore_pass_set_stencil_reference),
-            ("setBlendColor", ore_pass_set_blend_color),
-            ("draw", ore_pass_draw),
-            ("drawIndexed", ore_pass_draw_indexed),
-            ("finish", ore_pass_finish),
-        ],
+        ORE_PASS_METHODS,
         &[("__namecall", ore_pass_namecall)],
     )
 }
@@ -109,23 +111,7 @@ fn check_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<Rc<RefCell<Pass>>, H
 }
 
 fn ore_pass_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"setPipeline" => ore_pass_set_pipeline(ctx),
-        b"setVertexBuffer" => ore_pass_set_vertex_buffer(ctx),
-        b"setIndexBuffer" => ore_pass_set_index_buffer(ctx),
-        b"setBindGroup" => ore_pass_set_bind_group(ctx),
-        b"setViewport" => ore_pass_set_viewport(ctx),
-        b"setScissorRect" => ore_pass_set_scissor_rect(ctx),
-        b"setStencilReference" => ore_pass_set_stencil_reference(ctx),
-        b"setBlendColor" => ore_pass_set_blend_color(ctx),
-        b"draw" => ore_pass_draw(ctx),
-        b"drawIndexed" => ore_pass_draw_indexed(ctx),
-        b"finish" => ore_pass_finish(ctx),
-        _ => Err(missing_method_err("GPURenderPass", &method)),
-    }
+    userdata_tags::dispatch_namecall(ctx, "GPURenderPass", ORE_PASS_METHODS)
 }
 
 fn ore_pass_set_pipeline(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

@@ -243,9 +243,10 @@ impl RendererBindings {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn gpu_features(&self, lua: &Lua) -> Result<crate::luau::Table> {
         let table = lua.create_table();
-        if let Some(context) = self.ore_context() {
+        let (bools, nums) = if let Some(context) = self.ore_context() {
             // Copied out, so the context is not borrowed while the table is
             // written.
             let features = {
@@ -257,60 +258,67 @@ impl RendererBindings {
                     "context.features is not available yet: this script is recording for a GPU device that has not been attached, so no capability can be reported without guessing at it. Read features from a method that runs after the first frame instead of at module scope",
                 ));
             };
-            macro_rules! field {
-                ($($name:ident),*) => { $(table.set(stringify!($name), features.$name)?;)* };
-            }
-            field!(
-                bc,
-                etc2,
-                astc,
-                maxTextureSize2D,
-                maxTextureSizeCube,
-                maxTextureSize3D,
-                anisotropicFiltering,
-                texture3D,
-                textureArrays,
-                colorBufferFloat,
-                colorBufferHalfFloat,
-                perTargetBlend,
-                perTargetWriteMask,
-                drawBaseInstance,
-                depthBiasClamp,
-                maxColorAttachments,
-                maxUniformBufferSize,
-                maxSamplers,
-                maxSamples,
-                minUniformBufferOffsetAlignment
-            );
+            (
+                [
+                    features.bc,
+                    features.etc2,
+                    features.astc,
+                    features.anisotropicFiltering,
+                    features.texture3D,
+                    features.textureArrays,
+                    features.colorBufferFloat,
+                    features.colorBufferHalfFloat,
+                    features.perTargetBlend,
+                    features.perTargetWriteMask,
+                    features.drawBaseInstance,
+                    features.depthBiasClamp,
+                ],
+                [
+                    features.maxTextureSize2D,
+                    features.maxTextureSizeCube,
+                    features.maxTextureSize3D,
+                    features.maxColorAttachments,
+                    features.maxUniformBufferSize,
+                    features.maxSamplers,
+                    features.maxSamples,
+                    features.minUniformBufferOffsetAlignment,
+                ],
+            )
         } else {
-            for name in [
-                "bc",
-                "etc2",
-                "astc",
-                "anisotropicFiltering",
-                "texture3D",
-                "textureArrays",
-                "colorBufferFloat",
-                "colorBufferHalfFloat",
-                "perTargetBlend",
-                "perTargetWriteMask",
-                "drawBaseInstance",
-                "depthBiasClamp",
-            ] {
-                table.set(name, false)?;
-            }
-            for (name, value) in [
-                ("maxTextureSize2D", 4096u32),
-                ("maxTextureSizeCube", 4096),
-                ("maxTextureSize3D", 256),
-                ("maxColorAttachments", 4),
-                ("maxUniformBufferSize", 16384),
-                ("maxSamplers", 16),
-                ("maxSamples", 4),
-                ("minUniformBufferOffsetAlignment", 256),
-            ] {
-                table.set(name, value)?;
-            }
+            (
+                [false; 12],
+                [4096u32, 4096, 256, 4, 16384, 16, 4, 256],
+            )
+        };
+        const BOOL_NAMES: [&str; 12] = [
+            "bc",
+            "etc2",
+            "astc",
+            "anisotropicFiltering",
+            "texture3D",
+            "textureArrays",
+            "colorBufferFloat",
+            "colorBufferHalfFloat",
+            "perTargetBlend",
+            "perTargetWriteMask",
+            "drawBaseInstance",
+            "depthBiasClamp",
+        ];
+        const NUM_NAMES: [&str; 8] = [
+            "maxTextureSize2D",
+            "maxTextureSizeCube",
+            "maxTextureSize3D",
+            "maxColorAttachments",
+            "maxUniformBufferSize",
+            "maxSamplers",
+            "maxSamples",
+            "minUniformBufferOffsetAlignment",
+        ];
+        for (name, value) in BOOL_NAMES.into_iter().zip(bools) {
+            table.set(name, value)?;
+        }
+        for (name, value) in NUM_NAMES.into_iter().zip(nums) {
+            table.set(name, value)?;
         }
         table.set_readonly(true);
         Ok(table)

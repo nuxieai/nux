@@ -10,9 +10,19 @@
 use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{AnyUserData, Error, Function, IntoLuaMulti, Lua, Result, Table, Value};
 
-use super::userdata_tags::{self, HostFn, install_method_table_tag, push_tagged_userdata};
+use super::userdata_tags::{
+    self, HostFn, dispatch_namecall, install_method_table_tag, push_tagged_userdata,
+};
 
 const PROMISE_ENGINE_REGISTRY_KEY: &str = "rive_scripting_promise_engine";
+const PROMISE_METHODS: &[(&str, HostFn)] = &[
+    ("andThen", promise_and_then),
+    ("catch", promise_catch),
+    ("finally", promise_finally),
+    ("cancel", promise_cancel),
+    ("onCancel", promise_on_cancel),
+    ("getStatus", promise_get_status),
+];
 
 struct PromiseTagInstalled;
 
@@ -23,14 +33,7 @@ fn ensure_promise_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     install_method_table_tag(
         vm,
         userdata_tags::PROMISE,
-        &[
-            ("andThen", promise_and_then as HostFn),
-            ("catch", promise_catch),
-            ("finally", promise_finally),
-            ("cancel", promise_cancel),
-            ("onCancel", promise_on_cancel),
-            ("getStatus", promise_get_status),
-        ],
+        PROMISE_METHODS,
         &[("__namecall", promise_namecall)],
     )?;
     vm.set_app_data(PromiseTagInstalled);
@@ -44,6 +47,7 @@ struct ScriptedPromise;
 /// carries: a handler the engine runs synchronously (a settled promise's
 /// `andThen`, a `cancel`) reaches what the caller could, such as a draw
 /// call's renderer.
+#[inline(never)]
 fn dispatch_vm(ctx: &mut HostCtx<'_>, method: &str) -> std::result::Result<usize, HostError> {
     crate::luau::run_in_script_boundary(|| {
         let args: vm::MultiValue = ctx.args()?;
@@ -63,21 +67,7 @@ fn dispatch_vm(ctx: &mut HostCtx<'_>, method: &str) -> std::result::Result<usize
 }
 
 fn promise_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"andThen" => dispatch_vm(ctx, "andThen"),
-        b"catch" => dispatch_vm(ctx, "catch"),
-        b"finally" => dispatch_vm(ctx, "finally"),
-        b"cancel" => dispatch_vm(ctx, "cancel"),
-        b"onCancel" => dispatch_vm(ctx, "onCancel"),
-        b"getStatus" => dispatch_vm(ctx, "getStatus"),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of Promise",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    dispatch_namecall(ctx, "Promise", PROMISE_METHODS)
 }
 
 fn promise_and_then(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

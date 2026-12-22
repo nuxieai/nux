@@ -8,8 +8,8 @@ use crate::luau::{Error, Lua, Result, with_lent_vm_result};
 
 use super::host_memory_budget::{HostMemoryCharge, grown_capacity};
 use super::userdata_tags::{
-    self, HostFn, borrow_tagged, borrow_tagged_mut, check_tagged_userdata, get_arg,
-    install_method_table_tag, push_tagged_userdata,
+    self, HostFn, borrow_tagged, borrow_tagged_mut, check_tagged_userdata, dispatch_namecall,
+    get_arg, install_callable_constructor_vm, install_method_table_tag, push_tagged_userdata,
 };
 
 use nux_render_api::{
@@ -23,6 +23,19 @@ const VERTEX_SLOT_BYTES: usize = 2 * std::mem::size_of::<Vec2D>();
 /// Host bytes one triangle-index slot holds: the staged `u16` and its mirror.
 const INDEX_SLOT_BYTES: usize = 2 * std::mem::size_of::<u16>();
 
+const VERTEX_BUFFER_METHODS: &[(&str, HostFn)] = &[
+    ("reset", vertex_buffer_reset),
+    ("add", vertex_buffer_add),
+];
+const TRIANGLE_BUFFER_METHODS: &[(&str, HostFn)] = &[
+    ("reset", triangle_buffer_reset),
+    ("add", triangle_buffer_add),
+];
+const MESH_INSTANCES_METHODS: &[(&str, HostFn)] = &[
+    ("resize", mesh_instances_resize),
+    ("set", mesh_instances_set),
+];
+
 struct MeshTagsInstalled;
 
 fn ensure_mesh_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
@@ -32,28 +45,19 @@ fn ensure_mesh_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     install_method_table_tag(
         vm,
         userdata_tags::VERTEX_BUFFER,
-        &[
-            ("reset", vertex_buffer_reset as HostFn),
-            ("add", vertex_buffer_add),
-        ],
+        VERTEX_BUFFER_METHODS,
         &[("__namecall", vertex_buffer_namecall)],
     )?;
     install_method_table_tag(
         vm,
         userdata_tags::TRIANGLE_BUFFER,
-        &[
-            ("reset", triangle_buffer_reset as HostFn),
-            ("add", triangle_buffer_add),
-        ],
+        TRIANGLE_BUFFER_METHODS,
         &[("__namecall", triangle_buffer_namecall)],
     )?;
     install_method_table_tag(
         vm,
         userdata_tags::IMAGE_MESH_INSTANCES,
-        &[
-            ("resize", mesh_instances_resize as HostFn),
-            ("set", mesh_instances_set),
-        ],
+        MESH_INSTANCES_METHODS,
         &[("__namecall", mesh_instances_namecall)],
     )?;
     vm.set_app_data(MeshTagsInstalled);
@@ -150,17 +154,7 @@ fn check_vertex_buffer(
 }
 
 fn vertex_buffer_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"reset" => vertex_buffer_reset(ctx),
-        b"add" => vertex_buffer_add(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of VertexBuffer",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    dispatch_namecall(ctx, "VertexBuffer", VERTEX_BUFFER_METHODS)
 }
 
 fn vertex_buffer_reset(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -279,17 +273,7 @@ fn check_triangle_buffer(
 }
 
 fn triangle_buffer_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"reset" => triangle_buffer_reset(ctx),
-        b"add" => triangle_buffer_add(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of TriangleBuffer",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    dispatch_namecall(ctx, "TriangleBuffer", TRIANGLE_BUFFER_METHODS)
 }
 
 fn triangle_buffer_reset(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -576,17 +560,7 @@ fn check_mesh_instances(
 }
 
 fn mesh_instances_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"resize" => mesh_instances_resize(ctx),
-        b"set" => mesh_instances_set(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of MeshInstances",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    dispatch_namecall(ctx, "MeshInstances", MESH_INSTANCES_METHODS)
 }
 
 fn mesh_instances_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -677,22 +651,6 @@ fn mesh_instances_constructor(ctx: &mut HostCtx<'_>) -> std::result::Result<usiz
             .map_err(Error::into_host)
     })?;
     push_tagged_userdata(ctx, instances, userdata_tags::IMAGE_MESH_INSTANCES)
-}
-
-fn install_callable_constructor_vm(
-    vm: &mut vm::Vm,
-    name: &str,
-    ctor: HostFn,
-) -> std::result::Result<(), vm::Error> {
-    let table = vm.create_table()?;
-    let metatable = vm.create_table()?;
-    let call_fn = userdata_tags::create_guarded_host_function(vm, name, ctor)?;
-    metatable.raw_set(vm, "__call", call_fn)?;
-    metatable.set_readonly(vm, true)?;
-    table.set_metatable(vm, Some(&metatable))?;
-    table.set_readonly(vm, true)?;
-    vm.globals()?.raw_set(vm, name, table)?;
-    Ok(())
 }
 
 pub(super) fn install_mesh_globals(lua: &Lua) -> Result<()> {

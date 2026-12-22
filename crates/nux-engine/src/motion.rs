@@ -2840,7 +2840,7 @@ impl MotionTable {
                     continue;
                 }
                 let mut sorted = kp.raw_frames.clone();
-                sorted.sort_by_key(|k| k.frame);
+                crate::compact_sort::sort_by_key(&mut sorted, |k| k.frame);
                 let start = kf_frames.len() as u32;
                 for kf in sorted {
                     kf_frames.push(kf.frame);
@@ -2939,7 +2939,7 @@ impl MotionTable {
                                     anims_to_compile.push(ba.anim_idx as usize);
                                 }
                             }
-                            anims.sort_by(|a, b| a.value.total_cmp(&b.value));
+                            crate::compact_sort::sort_by(anims, |a, b| a.value.total_cmp(&b.value));
                         }
                         SmStateKind::BlendDirect { anims } => {
                             for ba in anims.iter_mut() {

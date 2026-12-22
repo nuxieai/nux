@@ -707,17 +707,7 @@ fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
 }
 
 fn paint_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let is_copy: std::result::Result<(), HostError> =
-        ctx.with_namecall_method(|method| match method {
-            Some(b"copy") => Ok(()),
-            Some(other) => Err(HostError::new(format!(
-                "attempt to call missing method '{}' of Paint",
-                String::from_utf8_lossy(other)
-            ))),
-            None => Err(HostError::new("missing method name")),
-        });
-    is_copy?;
-    paint_copy(ctx)
+    super::userdata_tags::dispatch_namecall(ctx, "Paint", &[("copy", paint_copy)])
 }
 
 fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -731,15 +721,6 @@ fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         ctx.push(vm::Value::Nil)?;
         return Ok(1);
     };
-    if matches!(field, PaintField::Copy) {
-        if let Ok(vm::Value::Table(methods)) = ctx.named_registry_value(PAINT_METHODS_KEY) {
-            let value: vm::Value = methods.raw_get(ctx, key)?;
-            ctx.push(value)?;
-        } else {
-            ctx.push(vm::Value::Nil)?;
-        }
-        return Ok(1);
-    }
     enum PaintIndexVal {
         Str(&'static str),
         Num(f64),
@@ -747,6 +728,9 @@ fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         Mat2D(Mat2D),
     }
     let out = {
+        if matches!(field, PaintField::Copy) {
+            return super::userdata_tags::push_cached_method(ctx, PAINT_METHODS_KEY, key);
+        }
         let this = cell.try_borrow().map_err(|_| paint_in_use_err())?;
         match field {
             PaintField::Style => PaintIndexVal::Str(style_name(this.style)),
@@ -764,7 +748,10 @@ fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
                 PaintIndexVal::Gradient(slot.clone())
             }
             PaintField::GradientTransform => PaintIndexVal::Mat2D(this.gradient_transform),
-            PaintField::Copy => unreachable!(),
+            PaintField::Copy => {
+                drop(this);
+                return super::userdata_tags::push_cached_method(ctx, PAINT_METHODS_KEY, key);
+            }
         }
     };
     match out {

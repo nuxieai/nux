@@ -561,7 +561,7 @@ impl ShaderTable {
         if active_passes.len() > MAX_SHADER_PASSES {
             return None;
         }
-        active_passes.sort_by_key(|p| (p.0, p.1));
+        crate::compact_sort::sort_by_key(&mut active_passes, |p| (p.0, p.1));
 
         let mut pass_bytes = 0u64;
         for (pass_pos, &(_, _, pass_aid, pass_scale, pass_feedback)) in
@@ -2045,7 +2045,7 @@ impl ShaderTable {
                 })
             })
             .collect();
-        child_passes.sort_by_key(|p| (p.0, p.1));
+        crate::compact_sort::sort_by_key(&mut child_passes, |p| (p.0, p.1));
 
         // Execute primary pass (or chained passes) on ORE when factory exposes ORE.
         let mut final_canvas: Option<RenderCanvasHandle> = None;

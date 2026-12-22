@@ -3190,7 +3190,7 @@ impl ScriptTable {
                 }
             }
         }
-        to_cancel.sort_unstable_by_key(|&(pid, ..)| pid);
+        crate::compact_sort::sort_unstable_by_key(&mut to_cancel, |&(pid, ..)| pid);
         for &(pid, ..) in &to_cancel {
             self.captured_pointers.remove(&pid);
         }
@@ -3241,7 +3241,7 @@ impl ScriptTable {
                 .map(|(pid, (sid, node, lx, ly))| (pid, sid, node, lx, ly))
                 .collect(),
         };
-        to_cancel.sort_by_key(|(pid, ..)| *pid);
+        crate::compact_sort::sort_by_key(&mut to_cancel, |(pid, ..)| *pid);
         let mut dirtied = false;
         for (cap_pid, script_id, node, lx, ly) in to_cancel {
             let res = self.dispatch_pointer_for_node(

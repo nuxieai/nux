@@ -507,7 +507,7 @@ fn check_element_rows(t: &Tables, meter: &mut Meter) -> Result<Made, Malformed> 
     }
     // An object the plan names is made once.
     meter.charge(named.len(), Table::ElementObjects, 0)?;
-    named.sort_unstable();
+    crate::compact_sort::sort_unstable(&mut named);
     if let Some(pair) = named.windows(2).find(|pair| matches!(pair, [one, two] if one.0 == two.0 && one.1 == two.1)) {
         let element = pair.iter().map(|(_, _, element, _)| *element).max().unwrap_or(ElementId(0));
         return Err(malformed(Table::Elements, element.index(), "objects", Problem::Duplicate));
@@ -712,7 +712,7 @@ fn check_seats(t: &Tables, made: &Made, meter: &mut Meter) -> Result<(), Malform
         }
     }
     meter.charge(roots.len().saturating_mul(search_steps(roots.len())), Table::Elements, 0)?;
-    roots.sort_unstable();
+    crate::compact_sort::sort_unstable(&mut roots);
     let backward = roots.windows(2).find_map(|pair| match pair {
         [one, two] if (one.0, one.1) == (two.0, two.1) && one.3 > two.3 => Some(two.2),
         _ => None,
@@ -721,7 +721,7 @@ fn check_seats(t: &Tables, made: &Made, meter: &mut Meter) -> Result<(), Malform
         return Err(malformed(Table::Elements, row, "seat", Problem::OutOfOrder));
     }
     meter.charge(seats.len().saturating_mul(search_steps(seats.len())), Table::Regions, 0)?;
-    seats.sort_unstable();
+    crate::compact_sort::sort_unstable(&mut seats);
     let twice = seats.windows(2).find_map(|pair| match pair {
         [one, two] if (one.0, one.1, one.2) == (two.0, two.1, two.2) => Some(*two),
         _ => None,
@@ -1098,7 +1098,7 @@ pub(crate) fn check_site(
 
     if !site_objects.is_empty() {
         meter.charge(site_objects.len().saturating_mul(search_steps(site_objects.len())), Table::SiteTargets, 0)?;
-        site_objects.sort_unstable();
+        crate::compact_sort::sort_unstable(&mut site_objects);
         site_objects.dedup_by(|later, earlier| earlier.0 == later.0 && earlier.1 == later.1);
         let lookup = search_steps(site_objects.len()).saturating_add(1);
         let reject_if_site = |component: ComponentId, object: ObjectId, meter: &mut Meter| -> Result<(), Malformed> {
@@ -1154,7 +1154,7 @@ pub(crate) fn check_site(
     }
 
     meter.charge(seen.len().saturating_mul(search_steps(seen.len())), Table::SiteTargets, 0)?;
-    seen.sort_unstable();
+    crate::compact_sort::sort_unstable(&mut seen);
     if let Some(dup) = seen.windows(2).find_map(|pair| match pair {
         [a, b] if (a.0, a.1, a.2, a.3) == (b.0, b.1, b.2, b.3) => Some((b.4, b.5)),
         _ => None,

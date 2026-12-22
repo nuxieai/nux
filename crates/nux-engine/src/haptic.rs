@@ -227,7 +227,7 @@ pub fn normalize_script_pulses(
 
     // Stable sort by onset time preserves newest-wins when two pulses share
     // the exact same timestamp.
-    entries.sort_by(|a, b| a.at_ms.total_cmp(&b.at_ms));
+    crate::compact_sort::sort_by(&mut entries, |a, b| a.at_ms.total_cmp(&b.at_ms));
 
     let mut out: Vec<EngineHapticPulse> = Vec::with_capacity(entries.len());
     let mut starts: Vec<u64> = Vec::with_capacity(entries.len());
@@ -938,7 +938,9 @@ impl HapticQueue {
             }
         }
 
-        coalesced.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        crate::compact_sort::sort_by(&mut coalesced, |a, b| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+        });
         let emitted_plays: Vec<_> = coalesced.into_iter().take(play_budget).collect();
 
         // Communicate scripted preemption to the host: when a preempting
@@ -1026,7 +1028,9 @@ fn coalesce_owner_pulses(
     }
     // Stable sort by crossing time preserves newest-wins when two pulses share
     // the exact same timestamp.
-    entries.sort_by(|a, b| a.eval_offset_ms.total_cmp(&b.eval_offset_ms));
+    crate::compact_sort::sort_by(&mut entries, |a, b| {
+        a.eval_offset_ms.total_cmp(&b.eval_offset_ms)
+    });
 
     let mut base_ms = f64::from(entries[0].eval_offset_ms);
     let mut out: Vec<EngineHapticPulse> = Vec::with_capacity(entries.len());
