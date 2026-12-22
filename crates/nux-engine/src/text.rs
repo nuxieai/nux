@@ -11,7 +11,7 @@
 //! - Per-style GPU `RenderPath`s are reused in place (`rewind()` + `add_raw_path`)
 //!   and rebuilt strictly in `O(dirty)`.
 
-use std::collections::HashMap;
+use crate::compact_map::{CompactStringU32Map, CompactU64HashMap};
 
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath, vec2d::Vec2D};
 use nux_kernels::text::glyph_lookup::GlyphLookup;
@@ -450,8 +450,8 @@ pub struct TextTable {
     free_runs: Vec<TextRunId>,
     free_axes: Vec<u32>,
     free_features: Vec<u32>,
-    fonts: HashMap<u32, FontRef>,
-    font_names: HashMap<String, u32>,
+    fonts: CompactU64HashMap<u32, FontRef>,
+    font_names: CompactStringU32Map<u32>,
     default_font: Option<FontRef>,
 }
 
@@ -471,8 +471,8 @@ impl TextTable {
             free_runs: Vec::new(),
             free_axes: Vec::new(),
             free_features: Vec::new(),
-            fonts: HashMap::new(),
-            font_names: HashMap::new(),
+            fonts: CompactU64HashMap::new(),
+            font_names: CompactStringU32Map::new(),
             default_font: None,
         }
     }
@@ -1786,7 +1786,7 @@ impl TextTable {
         let resolved_font_asset = match (property, value) {
             (PROP_TEXT_STYLE_FONT_ASSET_ID, BorrowedValue::Unsigned(v)) => Some(v),
             (PROP_TEXT_STYLE_FONT_ASSET_ID, BorrowedValue::Asset(name)) => {
-                self.font_names.get(name).copied()
+                self.font_names.get(name)
             }
             _ => None,
         };

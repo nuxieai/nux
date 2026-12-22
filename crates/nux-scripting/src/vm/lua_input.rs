@@ -100,106 +100,73 @@ fn scroll_event_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         return Err(Error::runtime("key is not a valid field of ScrollEvent").into_host());
     }
     let bytes = userdata_tags::from_vm_arg::<Vec<u8>>(ctx, key)?;
-    let event = borrow_tagged(&cell, "ScrollEvent")?;
-    match bytes.as_slice() {
-        b"id" => {
-            let id = event.id;
-            drop(event);
-            ctx.push(f64::from(id))?;
+    enum ScrollVal {
+        Val(vm::Value),
+        Str(&'static str),
+    }
+    let out = {
+        let event = borrow_tagged(&cell, "ScrollEvent")?;
+        match bytes.as_slice() {
+            b"id" => Some(ScrollVal::Val(vm::Value::Number(f64::from(event.id)))),
+            b"position" => Some(ScrollVal::Val(vm::Value::Vector([
+                event.position.x,
+                event.position.y,
+                0.0,
+            ]))),
+            b"x" => Some(ScrollVal::Val(vm::Value::Number(f64::from(
+                event.position.x,
+            )))),
+            b"y" => Some(ScrollVal::Val(vm::Value::Number(f64::from(
+                event.position.y,
+            )))),
+            b"delta" => Some(ScrollVal::Val(vm::Value::Vector([
+                event.event.delta.x,
+                event.event.delta.y,
+                0.0,
+            ]))),
+            b"dx" => Some(ScrollVal::Val(vm::Value::Number(f64::from(
+                event.event.delta.x,
+            )))),
+            b"dy" => Some(ScrollVal::Val(vm::Value::Number(f64::from(
+                event.event.delta.y,
+            )))),
+            b"phase" => Some(ScrollVal::Str(phase_name(event.event.phase))),
+            b"precise" => Some(ScrollVal::Val(vm::Value::Boolean(event.event.precise))),
+            b"timeStamp" => Some(ScrollVal::Val(vm::Value::Number(f64::from(
+                event.timestamp,
+            )))),
+            b"modifiers" => Some(ScrollVal::Val(vm::Value::Number(f64::from(
+                event.modifiers,
+            )))),
+            b"shift" => Some(ScrollVal::Val(vm::Value::Boolean(
+                (event.modifiers & 1) != 0,
+            ))),
+            b"ctrl" => Some(ScrollVal::Val(vm::Value::Boolean(
+                (event.modifiers & 2) != 0,
+            ))),
+            b"alt" => Some(ScrollVal::Val(vm::Value::Boolean(
+                (event.modifiers & 4) != 0,
+            ))),
+            b"meta" => Some(ScrollVal::Val(vm::Value::Boolean(
+                (event.modifiers & 8) != 0,
+            ))),
+            _ => None,
+        }
+    };
+    match out {
+        Some(ScrollVal::Val(value)) => {
+            ctx.push(value)?;
             Ok(1)
         }
-        b"position" => {
-            let pos = [event.position.x, event.position.y, 0.0_f32];
-            drop(event);
-            ctx.push(pos)?;
-            Ok(1)
-        }
-        b"x" => {
-            let x = event.position.x;
-            drop(event);
-            ctx.push(f64::from(x))?;
-            Ok(1)
-        }
-        b"y" => {
-            let y = event.position.y;
-            drop(event);
-            ctx.push(f64::from(y))?;
-            Ok(1)
-        }
-        b"delta" => {
-            let delta = [event.event.delta.x, event.event.delta.y, 0.0_f32];
-            drop(event);
-            ctx.push(delta)?;
-            Ok(1)
-        }
-        b"dx" => {
-            let dx = event.event.delta.x;
-            drop(event);
-            ctx.push(f64::from(dx))?;
-            Ok(1)
-        }
-        b"dy" => {
-            let dy = event.event.delta.y;
-            drop(event);
-            ctx.push(f64::from(dy))?;
-            Ok(1)
-        }
-        b"phase" => {
-            let phase = phase_name(event.event.phase);
-            drop(event);
+        Some(ScrollVal::Str(phase)) => {
             ctx.push(phase)?;
             Ok(1)
         }
-        b"precise" => {
-            let precise = event.event.precise;
-            drop(event);
-            ctx.push(precise)?;
-            Ok(1)
-        }
-        b"timeStamp" => {
-            let ts = event.timestamp;
-            drop(event);
-            ctx.push(f64::from(ts))?;
-            Ok(1)
-        }
-        b"modifiers" => {
-            let mods = event.modifiers;
-            drop(event);
-            ctx.push(f64::from(mods))?;
-            Ok(1)
-        }
-        b"shift" => {
-            let mods = event.modifiers;
-            drop(event);
-            ctx.push((mods & 1) != 0)?;
-            Ok(1)
-        }
-        b"ctrl" => {
-            let mods = event.modifiers;
-            drop(event);
-            ctx.push((mods & 2) != 0)?;
-            Ok(1)
-        }
-        b"alt" => {
-            let mods = event.modifiers;
-            drop(event);
-            ctx.push((mods & 4) != 0)?;
-            Ok(1)
-        }
-        b"meta" => {
-            let mods = event.modifiers;
-            drop(event);
-            ctx.push((mods & 8) != 0)?;
-            Ok(1)
-        }
-        _ => {
-            drop(event);
-            Err(Error::runtime(format!(
-                "{} is not a valid field of ScrollEvent",
-                String::from_utf8_lossy(&bytes)
-            ))
-            .into_host())
-        }
+        None => Err(Error::runtime(format!(
+            "{} is not a valid field of ScrollEvent",
+            String::from_utf8_lossy(&bytes)
+        ))
+        .into_host()),
     }
 }
 

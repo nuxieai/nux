@@ -138,7 +138,10 @@ impl SignatureEnvelope {
         }
         validate_strict_json(bytes, false)
             .map_err(VerifyError::InvalidSignatureEnvelope)?;
-        let root: JsonValue = serde_json::from_slice(bytes).map_err(|error| {
+        let text = std::str::from_utf8(bytes).map_err(|error| {
+            VerifyError::InvalidSignatureEnvelope(format!("malformed JSON: {error}"))
+        })?;
+        let root: JsonValue = serde_json::from_str(text).map_err(|error| {
             VerifyError::InvalidSignatureEnvelope(format!("malformed JSON: {error}"))
         })?;
         let obj = root.as_object().ok_or_else(|| {
@@ -386,7 +389,10 @@ pub fn is_nux_signature_envelope_bytes(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > MAX_SIGNATURE_BYTES {
         return false;
     }
-    let Ok(JsonValue::Object(obj)) = serde_json::from_slice::<JsonValue>(bytes) else {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok(JsonValue::Object(obj)) = serde_json::from_str::<JsonValue>(text) else {
         return false;
     };
     obj.get("schema").and_then(JsonValue::as_str) == Some(SIGNATURE_SCHEMA)

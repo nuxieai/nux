@@ -8,7 +8,7 @@ use nux_scripting::vm::{ScriptExecutionLimits, ScriptVm};
 use std::{
     any::Any,
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
     sync::Arc,
 };
@@ -427,6 +427,72 @@ fn mint_shader_provenance(
     None
 }
 
+struct StringSlotMap<V> {
+    index: HashMap<String, u32>,
+    slots: Vec<Option<V>>,
+    free: Vec<u32>,
+}
+
+impl<V> StringSlotMap<V> {
+    fn new() -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.index.contains_key(key)
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        let slot = *self.index.get(key)?;
+        let idx = usize::try_from(slot).ok()?;
+        self.slots.get(idx)?.as_ref()
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        if let Some(&slot) = self.index.get(&key)
+            && let Ok(idx) = usize::try_from(slot)
+            && let Some(cell) = self.slots.get_mut(idx)
+        {
+            *cell = Some(value);
+            return;
+        }
+        if let Some(slot) = self.free.pop()
+            && let Ok(idx) = usize::try_from(slot)
+            && let Some(cell) = self.slots.get_mut(idx)
+        {
+            *cell = Some(value);
+            self.index.insert(key, slot);
+            return;
+        }
+        if let Ok(slot) = u32::try_from(self.slots.len()) {
+            self.slots.push(Some(value));
+            self.index.insert(key, slot);
+        }
+    }
+
+    fn remove(&mut self, key: &str) -> Option<V> {
+        let slot = self.index.remove(key)?;
+        let idx = usize::try_from(slot).ok()?;
+        let prev = self.slots.get_mut(idx)?.take();
+        if prev.is_some() {
+            self.free.push(slot);
+        }
+        prev
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&str, &V)> + '_ {
+        self.index.iter().filter_map(|(k, &slot)| {
+            let idx = usize::try_from(slot).ok()?;
+            let v = self.slots.get(idx)?.as_ref()?;
+            Some((k.as_str(), v))
+        })
+    }
+}
+
 /// Host-owned `ScriptVm` backing [`nux_engine::ExternalScriptBackend`] for
 /// `nux-engine` `EngineFile` / `EnginePlayer` surfaces (including GPU Canvas Ore,
 /// trusted native Metal MSL / Android Vulkan WGSL shaders, and `Input<Artboard>`).
@@ -440,9 +506,9 @@ pub struct EngineScriptHost {
     active_draw_contexts: Rc<RefCell<Vec<Option<nux_render_api::PersistentFactoryContext>>>>,
     pixel_ratio: std::cell::Cell<f32>,
     image_decoder: RefCell<Option<Arc<dyn nux_scripting::ScriptImageDecoder>>>,
-    shaders: HashMap<String, (Vec<u8>, Option<GpuCanvasShaderProvenance>)>,
-    programs: HashMap<String, nux_scripting::vm::ScriptProgram>,
-    pending_scripts: HashMap<String, Vec<u8>>,
+    shaders: StringSlotMap<(Vec<u8>, Option<GpuCanvasShaderProvenance>)>,
+    programs: StringSlotMap<nux_scripting::vm::ScriptProgram>,
+    pending_scripts: StringSlotMap<Vec<u8>>,
 }
 
 struct ActiveDrawContextGuard {
@@ -463,9 +529,9 @@ impl EngineScriptHost {
             active_draw_contexts: Rc::new(RefCell::new(Vec::new())),
             pixel_ratio: std::cell::Cell::new(1.0),
             image_decoder: RefCell::new(None),
-            shaders: HashMap::new(),
-            programs: HashMap::new(),
-            pending_scripts: HashMap::new(),
+            shaders: StringSlotMap::new(),
+            programs: StringSlotMap::new(),
+            pending_scripts: StringSlotMap::new(),
         }
     }
 
@@ -581,7 +647,7 @@ impl EngineScriptHost {
             vm.set_image_decoder(Some(Arc::clone(decoder)));
         }
         vm.install_render_factory(factory)?;
-        for (shader_name, (shader_bytes, provenance)) in &self.shaders {
+        for (shader_name, (shader_bytes, provenance)) in self.shaders.iter() {
             vm.upsert_gpu_canvas_shader_asset(shader_name, shader_bytes, provenance.clone())?;
         }
         self.bound_render_context = Some(candidate);
@@ -872,7 +938,9 @@ struct NestedArtboardHaptics {
     pending_prepare: Option<u64>,
     dropped_scopes: BTreeSet<u64>,
     stopped_owners: BTreeSet<(u64, u64)>,
-    pending_plays: HashMap<(u64, u64), (u64, nux_engine::EngineHapticCommand)>,
+    pending_play_index: BTreeMap<(u64, u64), u32>,
+    pending_play_slots: Vec<Option<(u64, nux_engine::EngineHapticCommand)>>,
+    pending_play_free: Vec<u32>,
 }
 
 impl NestedArtboardHaptics {
@@ -883,7 +951,9 @@ impl NestedArtboardHaptics {
             pending_prepare: None,
             dropped_scopes: BTreeSet::new(),
             stopped_owners: BTreeSet::new(),
-            pending_plays: HashMap::new(),
+            pending_play_index: BTreeMap::new(),
+            pending_play_slots: Vec::new(),
+            pending_play_free: Vec::new(),
         }
     }
 
@@ -901,20 +971,48 @@ impl NestedArtboardHaptics {
             nux_engine::EngineHapticCommandKind::Stop { owner_id } => {
                 let key = (scope_id, *owner_id);
                 self.stopped_owners.insert(key);
-                self.pending_plays.remove(&key);
+                // Tombstone the slot instead of removing from the BTreeMap so
+                // `(u64, u64)` does not monomorphize B-tree rebalancing/remove
+                // machinery; `drain_events` clears the map every frame.
+                if let Some(&slot) = self.pending_play_index.get(&key)
+                    && let Ok(idx) = usize::try_from(slot)
+                    && let Some(cell) = self.pending_play_slots.get_mut(idx)
+                {
+                    *cell = None;
+                }
             }
             nux_engine::EngineHapticCommandKind::Preset { owner_id, .. }
             | nux_engine::EngineHapticCommandKind::Pulses { owner_id, .. } => {
                 let key = (scope_id, *owner_id);
-                let seq = match self.pending_plays.get(&key) {
-                    Some(&(existing, _)) => existing,
-                    None => {
-                        let s = self.next_seq;
-                        self.next_seq = self.next_seq.wrapping_add(1);
-                        s
-                    }
-                };
-                self.pending_plays.insert(key, (seq, command));
+                if let Some(&slot) = self.pending_play_index.get(&key)
+                    && let Ok(idx) = usize::try_from(slot)
+                    && let Some(cell) = self.pending_play_slots.get_mut(idx)
+                {
+                    let seq = match cell.as_ref() {
+                        Some((existing, _)) => *existing,
+                        None => {
+                            let s = self.next_seq;
+                            self.next_seq = self.next_seq.wrapping_add(1);
+                            s
+                        }
+                    };
+                    *cell = Some((seq, command));
+                    return;
+                }
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                if let Some(slot) = self.pending_play_free.pop()
+                    && let Ok(idx) = usize::try_from(slot)
+                    && let Some(cell) = self.pending_play_slots.get_mut(idx)
+                {
+                    *cell = Some((seq, command));
+                    self.pending_play_index.insert(key, slot);
+                    return;
+                }
+                if let Ok(slot) = u32::try_from(self.pending_play_slots.len()) {
+                    self.pending_play_slots.push(Some((seq, command)));
+                    self.pending_play_index.insert(key, slot);
+                }
             }
         }
     }
@@ -928,13 +1026,17 @@ impl NestedArtboardHaptics {
     fn discard_unpublished_plays(&mut self) {
         self.pending_prepare = None;
         self.stopped_owners.clear();
-        self.pending_plays.clear();
+        self.pending_play_index.clear();
+        self.pending_play_slots.clear();
+        self.pending_play_free.clear();
     }
 
     fn drain_events(&mut self) -> Vec<nux_engine::NestedHapticEvent> {
         let dropped_scopes = std::mem::take(&mut self.dropped_scopes);
         let stopped_owners = std::mem::take(&mut self.stopped_owners);
-        let pending_plays = std::mem::take(&mut self.pending_plays);
+        let pending_play_index = std::mem::take(&mut self.pending_play_index);
+        let mut pending_play_slots = std::mem::take(&mut self.pending_play_slots);
+        self.pending_play_free.clear();
         let pending_prepare = self
             .pending_prepare
             .take()
@@ -944,7 +1046,7 @@ impl NestedArtboardHaptics {
                 .len()
                 .saturating_add(usize::from(pending_prepare.is_some()))
                 .saturating_add(stopped_owners.len())
-                .saturating_add(pending_plays.len()),
+                .saturating_add(pending_play_index.len()),
         );
         for &scope_id in &dropped_scopes {
             out.push(nux_engine::NestedHapticEvent::ScopeDropped { scope_id });
@@ -970,10 +1072,15 @@ impl NestedArtboardHaptics {
                 },
             });
         }
-        let mut plays: Vec<(u64, u64, nux_engine::EngineHapticCommand)> = pending_plays
+        let mut plays: Vec<(u64, u64, nux_engine::EngineHapticCommand)> = pending_play_index
             .into_iter()
-            .filter_map(|((scope_id, _), (seq, command))| {
-                (!dropped_scopes.contains(&scope_id)).then_some((seq, scope_id, command))
+            .filter_map(|((scope_id, _), slot)| {
+                if dropped_scopes.contains(&scope_id) {
+                    return None;
+                }
+                let idx = usize::try_from(slot).ok()?;
+                let (seq, command) = pending_play_slots.get_mut(idx)?.take()?;
+                Some((seq, scope_id, command))
             })
             .collect();
         plays.sort_by_key(|(seq, _, _)| *seq);

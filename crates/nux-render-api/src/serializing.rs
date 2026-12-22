@@ -11,7 +11,7 @@ use crate::{
 };
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::compact_hash_map::CompactU64HashMap;
 use std::rc::Rc;
 
 use crate::serialize_ops::*;
@@ -65,7 +65,7 @@ pub struct SerializingFactory {
 struct SerializingCanvases {
     next_image_id: u64,
     bitmap_cache_context: Option<PersistentFactoryContext>,
-    image_ids: HashMap<usize, u64>,
+    image_ids: CompactU64HashMap<usize, u64>,
     // Retain all registered canvases so recycled allocations never inherit IDs.
     retained: Vec<RenderCanvasHandle>,
 }

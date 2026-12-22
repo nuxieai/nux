@@ -57,7 +57,7 @@ use core::fmt::Write as _;
 use core::mem;
 #[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use primer_plan::compact_map::{CompactMap, CompactSet, EncodedMap, SortedVecMap};
 
@@ -502,11 +502,11 @@ pub struct Session {
     /// Each presented instance's operations not yet applied.
     pub(crate) held: Held,
     /// Static `SceneAsset::Picture` paths declared in `plan.assets()`, indexed
-    /// once on open for O(1) exclusion when recording runtime image addresses.
-    pub(crate) static_pictures: HashSet<String>,
+    /// once on open for O(log N) exclusion when recording runtime image addresses.
+    pub(crate) static_pictures: CompactSet<String>,
     /// Static `SceneAsset::Video` paths declared in `plan.assets()`, indexed
-    /// once on open for O(1) exclusion when recording runtime video addresses.
-    pub(crate) static_videos: HashSet<String>,
+    /// once on open for O(log N) exclusion when recording runtime video addresses.
+    pub(crate) static_videos: CompactSet<String>,
     /// Live command-created `Video` object ids (`kind == VIDEO_TYPE_KEY`),
     /// scoped per `Instance` (`instance.0`) across steps so `Write::SetId(206)`
     /// distinguishes video assets from image assets across rounds without
@@ -516,12 +516,12 @@ pub struct Session {
     /// `Image.assetId` or `Video.posterAssetId` writes that are not static
     /// `SceneAsset::Picture` entries, in deterministic first-seen order (UNIV-8019).
     runtime_images: Vec<String>,
-    runtime_image_set: HashSet<String>,
+    runtime_image_set: CompactSet<String>,
     /// Distinct non-empty runtime video asset names referenced by command
     /// `Video.assetId` writes that are not static `SceneAsset::Video` entries,
     /// in deterministic first-seen order (UNIV-8051).
     runtime_videos: Vec<String>,
-    runtime_video_set: HashSet<String>,
+    runtime_video_set: CompactSet<String>,
     /// Last delivered `timeupdate` timestamp (ms) per `(instance, target_kind, id)`,
     /// enforcing [`VIDEO_TIMEUPDATE_MIN_INTERVAL_MS`] throttling (~4 Hz).
     video_timeupdate_at: CompactMap<u64, CompactMap<(u64, u64), i64>>,
@@ -2491,7 +2491,7 @@ impl Session {
         // A session is opened by an app that is running: its app is open.
         device.set_open(true);
         device.alive.view.shared_surface = true;
-        let static_pictures: HashSet<String> = plan
+        let static_pictures: CompactSet<String> = plan
             .assets()
             .iter()
             .filter_map(|asset| match asset {
@@ -2499,7 +2499,7 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let static_videos: HashSet<String> = plan
+        let static_videos: CompactSet<String> = plan
             .assets()
             .iter()
             .filter_map(|asset| match asset {
@@ -2520,9 +2520,9 @@ impl Session {
             static_videos,
             created_video_ids: CompactMap::new(),
             runtime_images: Vec::new(),
-            runtime_image_set: HashSet::new(),
+            runtime_image_set: CompactSet::new(),
             runtime_videos: Vec::new(),
-            runtime_video_set: HashSet::new(),
+            runtime_video_set: CompactSet::new(),
             video_timeupdate_at: CompactMap::new(),
             fields: Fields::new(),
             islands: Vec::new(),

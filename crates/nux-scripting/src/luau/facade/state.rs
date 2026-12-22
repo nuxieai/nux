@@ -3,7 +3,6 @@
 
 use std::any::TypeId;
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use super::conversion::{FromLua, FromLuaMulti, IntoLua, IntoLuaMulti};
@@ -58,11 +57,11 @@ pub(crate) struct Shared {
     /// its error hook runs, keyed by the thread's identity (the old binding
     /// crate pushes it onto the thread; the safe VM's thread stack is not the
     /// host's to push on).
-    pub(crate) module_error_tops: RefCell<HashMap<usize, Value>>,
+    pub(crate) module_error_tops: RefCell<Vec<(usize, Value)>>,
     /// The facade's single shared per-VM app-data store. Reached directly by
     /// `Lua::*app_data*` (including from interrupt callbacks while the VM is
     /// out of `slot`) and by direct `HostCtx` callbacks via `facade_app_data`.
-    app_data: RefCell<HashMap<TypeId, Box<dyn std::any::Any>>>,
+    app_data: RefCell<Vec<(TypeId, Box<dyn std::any::Any>)>>,
     /// Next host-extension userdata tag considered by [`Lua::reserve_userdata_tag`],
     /// scanning upward across `FIRST_RESERVED_HOST_USERDATA_TAG..FIRST_BUILTIN_USERDATA_TAG`.
     next_host_userdata_tag: Cell<u8>,
@@ -86,15 +85,29 @@ impl Shared {
         })
     }
 
-    /// Runs `f` on the VM. The VM is out of the slot while `f` runs, so a
-    /// host callback `f` reaches can lend it back (see [`lend`]).
-    pub(crate) fn with_vm<R>(&self, f: impl FnOnce(&mut vm::Vm) -> Result<R>) -> Result<R> {
+    #[inline(never)]
+    fn with_vm_dyn(&self, f: &mut dyn FnMut(&mut vm::Vm) -> Result<()>) -> Result<()> {
         let mut taken = self.take_vm()?;
         let vm = taken.vm_mut()?;
         match f(vm) {
-            Ok(value) => Ok(value),
+            Ok(()) => Ok(()),
             Err(error) => Err(taken.recover_error(error)),
         }
+    }
+
+    /// Runs `f` on the VM. The VM is out of the slot while `f` runs, so a
+    /// host callback `f` reaches can lend it back (see [`lend`]).
+    #[inline]
+    pub(crate) fn with_vm<R>(&self, f: impl FnOnce(&mut vm::Vm) -> Result<R>) -> Result<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.with_vm_dyn(&mut |vm| {
+            if let Some(f) = f.take() {
+                out = Some(f(vm)?);
+            }
+            Ok(())
+        })?;
+        out.ok_or_else(vm_callback_did_not_run)
     }
 
     #[inline(never)]
@@ -107,11 +120,16 @@ impl Shared {
             return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
         }
         let old = {
-            let mut map = self
+            let mut entries = self
                 .app_data
                 .try_borrow_mut()
                 .map_err(|_| Error::runtime("cannot mutably borrow app data container"))?;
-            map.insert(type_id, data)
+            if let Some((_, existing)) = entries.iter_mut().find(|(id, _)| *id == type_id) {
+                Some(std::mem::replace(existing, data))
+            } else {
+                entries.push((type_id, data));
+                None
+            }
         };
         Ok(old)
     }
@@ -121,11 +139,16 @@ impl Shared {
         if self.closed.get() {
             return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
         }
-        let map = self
+        let entries = self
             .app_data
             .try_borrow()
             .map_err(|_| Error::runtime("app data is currently mutably borrowed"))?;
-        Ok(Ref::filter_map(map, |m| m.get(&type_id).map(Box::as_ref)).ok())
+        Ok(Ref::filter_map(entries, |m| {
+            m.iter()
+                .find(|(id, _)| *id == type_id)
+                .map(|(_, v)| Box::as_ref(v))
+        })
+        .ok())
     }
 
     #[inline(never)]
@@ -136,11 +159,16 @@ impl Shared {
         if self.closed.get() {
             return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
         }
-        let map = self
+        let entries = self
             .app_data
             .try_borrow_mut()
             .map_err(|_| Error::runtime("cannot mutably borrow app data container"))?;
-        Ok(RefMut::filter_map(map, |m| m.get_mut(&type_id).map(Box::as_mut)).ok())
+        Ok(RefMut::filter_map(entries, |m| {
+            m.iter_mut()
+                .find(|(id, _)| *id == type_id)
+                .map(|(_, v)| Box::as_mut(v))
+        })
+        .ok())
     }
 
     #[inline(never)]
@@ -148,8 +176,9 @@ impl Shared {
         if self.closed.get() {
             return None;
         }
-        let mut map = self.app_data.try_borrow_mut().ok()?;
-        map.remove(&type_id)
+        let mut entries = self.app_data.try_borrow_mut().ok()?;
+        let idx = entries.iter().position(|(id, _)| *id == type_id)?;
+        Some(entries.swap_remove(idx).1)
     }
 
     /// Drops the VM and what the facade keeps for it (the last owning
@@ -290,15 +319,39 @@ fn lend_enter<'a>(shared: &'a Shared, vm: &'a mut vm::Vm) -> Result<LendGuard<'a
     })
 }
 
+#[cold]
+#[inline(never)]
+fn vm_callback_did_not_run() -> Error {
+    Error::RuntimeError("host callback did not run".to_owned())
+}
+
+#[cold]
+#[inline(never)]
+fn host_callback_did_not_run() -> vm::HostError {
+    vm::HostError::raw("host callback did not run")
+}
+
+#[inline(never)]
+fn lend_dyn(shared: &Shared, vm: &mut vm::Vm, f: &mut dyn FnMut()) -> Result<()> {
+    let guard = lend_enter(shared, vm)?;
+    f();
+    guard.finish()
+}
+
 /// Runs `f` with the VM that `vm` (a host callback's `&mut HostCtx`) points
 /// at parked in the slot, so every handle operation `f` makes reaches it.
 /// The callback frame keeps a spare VM in its place until `f` returns or
 /// unwinds.
+#[inline]
 pub(crate) fn lend<R>(shared: &Shared, vm: &mut vm::Vm, f: impl FnOnce() -> R) -> Result<R> {
-    let guard = lend_enter(shared, vm)?;
-    let result = f();
-    guard.finish()?;
-    Ok(result)
+    let mut f = Some(f);
+    let mut out = None;
+    lend_dyn(shared, vm, &mut || {
+        if let Some(f) = f.take() {
+            out = Some(f());
+        }
+    })?;
+    out.ok_or_else(vm_callback_did_not_run)
 }
 
 /// A host callback in the old binding crate's shape, plus the loan its call
@@ -332,13 +385,11 @@ fn catch_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-/// Runs `f` inside the same panic-to-`HostError` boundary used by the facade
-/// callback trampoline so a host panic never unwinds past the interpreter's
-/// frame restoration in unwind builds.
 #[cfg(panic = "unwind")]
-pub(crate) fn run_in_script_boundary<R>(
-    f: impl FnOnce() -> std::result::Result<R, vm::HostError>,
-) -> std::result::Result<R, vm::HostError> {
+#[inline(never)]
+fn run_in_script_boundary_dyn(
+    f: &mut dyn FnMut() -> std::result::Result<(), vm::HostError>,
+) -> std::result::Result<(), vm::HostError> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(result) => result,
         Err(payload) => Err(vm::HostError::raw(format!(
@@ -349,10 +400,29 @@ pub(crate) fn run_in_script_boundary<R>(
 }
 
 #[cfg(not(panic = "unwind"))]
+#[inline]
+fn run_in_script_boundary_dyn(
+    f: &mut dyn FnMut() -> std::result::Result<(), vm::HostError>,
+) -> std::result::Result<(), vm::HostError> {
+    f()
+}
+
+/// Runs `f` inside the same panic-to-`HostError` boundary used by the facade
+/// callback trampoline so a host panic never unwinds past the interpreter's
+/// frame restoration in unwind builds.
+#[inline]
 pub(crate) fn run_in_script_boundary<R>(
     f: impl FnOnce() -> std::result::Result<R, vm::HostError>,
 ) -> std::result::Result<R, vm::HostError> {
-    f()
+    let mut f = Some(f);
+    let mut out = None;
+    run_in_script_boundary_dyn(&mut || {
+        if let Some(f) = f.take() {
+            out = Some(f()?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(host_callback_did_not_run)
 }
 
 #[cfg(panic = "unwind")]
@@ -405,61 +475,108 @@ pub(crate) fn facade_app_data<T: 'static + Clone>(vm: &vm::Vm) -> Option<T> {
     vm.app_data::<T>().map(|rc| (*rc).clone())
 }
 
-/// Temporarily parks `vm` in its owning `Lua` facade slot while `f` runs, so
-/// host callbacks invoked from direct `HostCtx` bindings (such as warning
-/// sinks or render factories) can inspect the `Lua` state without hitting
-/// "the Lua VM is in use", while keeping Rust panics inside the script error
-/// boundary in unwind builds.
-pub(crate) fn with_lent_vm_result<R>(
+#[inline(never)]
+fn with_lent_vm_result_dyn(
     vm: &mut vm::Vm,
-    f: impl FnOnce() -> std::result::Result<R, vm::HostError>,
-) -> std::result::Result<R, vm::HostError> {
+    f: &mut dyn FnMut() -> std::result::Result<(), vm::HostError>,
+) -> std::result::Result<(), vm::HostError> {
     let shared = vm.app_data::<FacadeHandle>().and_then(|h| h.0.upgrade());
-    run_in_script_boundary(|| {
-        let mut f = Some(f);
-        if let Some(shared) = shared {
-            match lend(&shared, vm, || f.take().map(|f| f())) {
-                Ok(Some(result)) => return result,
-                Ok(None) => {}
+    run_in_script_boundary_dyn(&mut || {
+        let mut ran = false;
+        let mut result = Ok(());
+        if let Some(shared) = shared.as_ref() {
+            match lend_dyn(shared, vm, &mut || {
+                ran = true;
+                result = f();
+            }) {
+                Ok(()) => return result,
                 Err(err) => {
-                    if f.is_none() {
+                    if ran {
                         return Err(err.into_host());
                     }
                 }
             }
         }
-        match f.take() {
-            Some(f) => f(),
-            None => Err(vm::HostError::raw("host callback did not run")),
+        if ran {
+            Err(host_callback_did_not_run())
+        } else {
+            f()
         }
     })
 }
 
+/// Temporarily parks `vm` in its owning `Lua` facade slot while `f` runs, so
+/// host callbacks invoked from direct `HostCtx` bindings (such as warning
+/// sinks or render factories) can inspect the `Lua` state without hitting
+/// "the Lua VM is in use", while keeping Rust panics inside the script error
+/// boundary in unwind builds.
+#[inline]
+pub(crate) fn with_lent_vm_result<R>(
+    vm: &mut vm::Vm,
+    f: impl FnOnce() -> std::result::Result<R, vm::HostError>,
+) -> std::result::Result<R, vm::HostError> {
+    let mut f = Some(f);
+    let mut out = None;
+    with_lent_vm_result_dyn(vm, &mut || {
+        if let Some(f) = f.take() {
+            out = Some(f()?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(host_callback_did_not_run)
+}
+
+#[inline]
 pub(crate) fn with_lent_vm(
     vm: &mut vm::Vm,
     f: impl FnOnce(),
 ) -> std::result::Result<(), vm::HostError> {
-    with_lent_vm_result(vm, || {
-        f();
+    let mut f = Some(f);
+    with_lent_vm_result_dyn(vm, &mut || {
+        if let Some(f) = f.take() {
+            f();
+        }
         Ok(())
+    })
+}
+
+#[inline(never)]
+fn with_lent_lua_result_dyn(
+    vm: &mut vm::Vm,
+    f: &mut dyn FnMut(&Lua) -> Result<()>,
+) -> std::result::Result<(), vm::HostError> {
+    let Some(shared) = vm.app_data::<FacadeHandle>().and_then(|h| h.0.upgrade()) else {
+        return Err(vm::HostError::raw("Lua facade is unavailable"));
+    };
+    let lua = Lua::borrowed(Rc::clone(&shared));
+    run_in_script_boundary_dyn(&mut || {
+        let mut result = Ok(());
+        match lend_dyn(&shared, vm, &mut || {
+            result = f(&lua);
+        }) {
+            Ok(()) => result.map_err(|err| err.raise(vm)),
+            Err(err) => Err(err.into_host()),
+        }
     })
 }
 
 /// Temporarily parks `vm` in its owning `Lua` facade slot and passes a
 /// non-owning `&Lua` to `f` inside the script panic boundary, so direct
 /// `HostCtx` callbacks can delegate to existing `&Lua`-based helpers cleanly.
+#[inline]
 pub(crate) fn with_lent_lua_result<R>(
     vm: &mut vm::Vm,
     f: impl FnOnce(&Lua) -> Result<R>,
 ) -> std::result::Result<R, vm::HostError> {
-    let Some(shared) = vm.app_data::<FacadeHandle>().and_then(|h| h.0.upgrade()) else {
-        return Err(vm::HostError::raw("Lua facade is unavailable"));
-    };
-    let lua = Lua::borrowed(Rc::clone(&shared));
-    run_in_script_boundary(|| match lend(&shared, vm, || f(&lua)) {
-        Ok(result) => result.map_err(|err| err.raise(vm)),
-        Err(err) => Err(err.into_host()),
-    })
+    let mut f = Some(f);
+    let mut out = None;
+    with_lent_lua_result_dyn(vm, &mut |lua| {
+        if let Some(f) = f.take() {
+            out = Some(f(lua)?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(host_callback_did_not_run)
 }
 
 /// Ownership of the VM: dropping the last one closes the [`Shared`].
@@ -607,8 +724,8 @@ impl Lua {
             slot: Cell::new(vm),
             spare_one: Cell::new(None),
             spares: RefCell::new(Vec::new()),
-            module_error_tops: RefCell::new(HashMap::new()),
-            app_data: RefCell::new(HashMap::new()),
+            module_error_tops: RefCell::new(Vec::new()),
+            app_data: RefCell::new(Vec::new()),
             next_host_userdata_tag: Cell::new(FIRST_RESERVED_HOST_USERDATA_TAG),
             closed: Cell::new(false),
         });

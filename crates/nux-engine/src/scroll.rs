@@ -4,7 +4,7 @@
 //! animated reveals, child scroll-offset propagation, and direct
 //! `AnimationFollow` source sampling.
 
-use std::collections::HashMap;
+use crate::compact_map::{CompactU64HashMap, CompactU64U32Map};
 use std::sync::LazyLock;
 
 use nux_kernels::math::mat2d::Mat2D;
@@ -2500,13 +2500,13 @@ pub struct ScrollAdvanceStats {
 pub struct ScrollTable {
     scrolls: Vec<ScrollEntry>,
     free_scrolls: Vec<ScrollId>,
-    box_to_scroll: HashMap<NodeIdx, ScrollId>,
+    box_to_scroll: CompactU64U32Map<NodeIdx, ScrollId>,
 
     drags: Vec<DragEntry>,
     free_drags: Vec<DragId>,
-    node_to_drag: HashMap<NodeIdx, DragId>,
+    node_to_drag: CompactU64U32Map<NodeIdx, DragId>,
 
-    physics_nodes: HashMap<NodeIdx, (ScrollPhysicsKind, Option<ScrollId>)>,
+    physics_nodes: CompactU64HashMap<NodeIdx, (ScrollPhysicsKind, Option<ScrollId>)>,
 
     /// Monotonic simulation clock (seconds) used for the 1.0 s fast-flick chain window.
     clock_s: f64,
@@ -2522,11 +2522,11 @@ impl ScrollTable {
         Self {
             scrolls: Vec::new(),
             free_scrolls: Vec::new(),
-            box_to_scroll: HashMap::new(),
+            box_to_scroll: CompactU64U32Map::new(),
             drags: Vec::new(),
             free_drags: Vec::new(),
-            node_to_drag: HashMap::new(),
-            physics_nodes: HashMap::new(),
+            node_to_drag: CompactU64U32Map::new(),
+            physics_nodes: CompactU64HashMap::new(),
             clock_s: 0.0,
             pixel_scale: 1.0,
             pixel_scale_explicit: false,
@@ -2644,7 +2644,7 @@ impl ScrollTable {
 
     #[inline]
     pub fn scroll_for_node(&self, owner_node: NodeIdx) -> Option<ScrollId> {
-        self.box_to_scroll.get(&owner_node).copied()
+        self.box_to_scroll.get(&owner_node)
     }
 
     #[inline]
@@ -2659,7 +2659,7 @@ impl ScrollTable {
 
     #[inline]
     pub fn drag_for_node(&self, owner_node: NodeIdx) -> Option<DragId> {
-        self.node_to_drag.get(&owner_node).copied()
+        self.node_to_drag.get(&owner_node)
     }
 
     pub fn alloc_scroll(
@@ -3138,7 +3138,7 @@ impl ScrollTable {
     /// Sample `(position, travel)` for an `AnimationFollow` source node (either
     /// a `ScrollConstraint`, its owning scroll box, or a `DraggableConstraint`).
     pub fn sample_follow_source(&self, source_node: NodeIdx, axis: u8) -> Option<(f32, f32)> {
-        if let Some(scroll_id) = self.box_to_scroll.get(&source_node).copied()
+        if let Some(scroll_id) = self.box_to_scroll.get(&source_node)
             && let Some(s) = self.scroll(scroll_id)
         {
             return if axis == 1 {
@@ -3158,7 +3158,7 @@ impl ScrollTable {
                 Some((s.offset_y, s.max_scroll_y()))
             };
         }
-        if let Some(drag_id) = self.node_to_drag.get(&source_node).copied()
+        if let Some(drag_id) = self.node_to_drag.get(&source_node)
             && let Some(d) = self.drag(drag_id)
         {
             return if axis == 1 {
@@ -3920,7 +3920,7 @@ impl ScrollTable {
         let mut any_moved = false;
         let mut cursor = tree.parent(target);
         while cursor.is_some() {
-            if let Some(&sid) = self.box_to_scroll.get(&cursor)
+            if let Some(sid) = self.box_to_scroll.get(&cursor)
                 && let Some(s) = self.scrolls.get_mut(sid.as_usize())
                 && s.alive
             {
@@ -4072,7 +4072,7 @@ impl ScrollTable {
         let mut active_chain: Vec<ScrollId> = Vec::new();
         let mut cursor = tree.parent(target_node);
         while cursor.is_some() {
-            if let Some(&sid) = self.box_to_scroll.get(&cursor)
+            if let Some(sid) = self.box_to_scroll.get(&cursor)
                 && let Some(s) = self.scrolls.get(sid.as_usize())
                 && s.alive
                 && s.direction.allows_y()
@@ -4169,7 +4169,7 @@ impl ScrollTable {
                     && self
                         .box_to_scroll
                         .get(&n)
-                        .and_then(|&id| self.scrolls.get(id.as_usize()))
+                        .and_then(|id| self.scrolls.get(id.as_usize()))
                         .is_some_and(|s| s.alive && s.direction.allows_x() && !s.direction.allows_y())
             };
             if is_horiz_scroll(p2)
@@ -4279,7 +4279,7 @@ impl ScrollTable {
         {
             let mut cursor = tree.parent(target_node);
             while cursor.is_some() {
-                if let Some(&sid) = self.box_to_scroll.get(&cursor)
+                if let Some(sid) = self.box_to_scroll.get(&cursor)
                     && let Some(s) = self.scrolls.get(sid.as_usize())
                     && s.alive
                     && s.direction.allows_y()

@@ -113,78 +113,36 @@ fn pointer_event_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
     let Some(bytes) = userdata_tags::short_key_bytes(ctx, &key, b"previousPosition".len())? else {
         return push_cached_method(ctx, POINTER_EVENT_METHODS_KEY, key);
     };
-    match bytes.as_slice() {
-        b"id" => {
-            let id = borrow_tagged(&cell, "PointerEvent")?.id;
-            ctx.push(f64::from(id))?;
+    let value = {
+        let this = borrow_tagged(&cell, "PointerEvent")?;
+        match bytes.as_slice() {
+            b"id" => Some(vm::Value::Number(f64::from(this.id))),
+            b"position" => Some(vm::Value::Vector([this.position.0, this.position.1, 0.0])),
+            b"x" => Some(vm::Value::Number(f64::from(this.position.0))),
+            b"y" => Some(vm::Value::Number(f64::from(this.position.1))),
+            b"delta" => Some(vm::Value::Vector([this.delta.0, this.delta.1, 0.0])),
+            b"dx" => Some(vm::Value::Number(f64::from(this.delta.0))),
+            b"dy" => Some(vm::Value::Number(f64::from(this.delta.1))),
+            b"previousPosition" => Some(vm::Value::Vector([
+                this.previous_position.0,
+                this.previous_position.1,
+                0.0,
+            ])),
+            b"modifiers" => Some(vm::Value::Number(f64::from(this.modifiers))),
+            b"shift" => Some(vm::Value::Boolean((this.modifiers & 1) != 0)),
+            b"ctrl" => Some(vm::Value::Boolean((this.modifiers & 2) != 0)),
+            b"alt" => Some(vm::Value::Boolean((this.modifiers & 4) != 0)),
+            b"meta" => Some(vm::Value::Boolean((this.modifiers & 8) != 0)),
+            b"timestamp" => Some(vm::Value::Number(f64::from(this.timestamp))),
+            _ => None,
+        }
+    };
+    match value {
+        Some(value) => {
+            ctx.push(value)?;
             Ok(1)
         }
-        b"position" => {
-            let (x, y) = borrow_tagged(&cell, "PointerEvent")?.position;
-            ctx.push([x, y, 0.0_f32])?;
-            Ok(1)
-        }
-        b"x" => {
-            let x = borrow_tagged(&cell, "PointerEvent")?.position.0;
-            ctx.push(f64::from(x))?;
-            Ok(1)
-        }
-        b"y" => {
-            let y = borrow_tagged(&cell, "PointerEvent")?.position.1;
-            ctx.push(f64::from(y))?;
-            Ok(1)
-        }
-        b"delta" => {
-            let (dx, dy) = borrow_tagged(&cell, "PointerEvent")?.delta;
-            ctx.push([dx, dy, 0.0_f32])?;
-            Ok(1)
-        }
-        b"dx" => {
-            let dx = borrow_tagged(&cell, "PointerEvent")?.delta.0;
-            ctx.push(f64::from(dx))?;
-            Ok(1)
-        }
-        b"dy" => {
-            let dy = borrow_tagged(&cell, "PointerEvent")?.delta.1;
-            ctx.push(f64::from(dy))?;
-            Ok(1)
-        }
-        b"previousPosition" => {
-            let (x, y) = borrow_tagged(&cell, "PointerEvent")?.previous_position;
-            ctx.push([x, y, 0.0_f32])?;
-            Ok(1)
-        }
-        b"modifiers" => {
-            let mods = borrow_tagged(&cell, "PointerEvent")?.modifiers;
-            ctx.push(f64::from(mods))?;
-            Ok(1)
-        }
-        b"shift" => {
-            let mods = borrow_tagged(&cell, "PointerEvent")?.modifiers;
-            ctx.push((mods & 1) != 0)?;
-            Ok(1)
-        }
-        b"ctrl" => {
-            let mods = borrow_tagged(&cell, "PointerEvent")?.modifiers;
-            ctx.push((mods & 2) != 0)?;
-            Ok(1)
-        }
-        b"alt" => {
-            let mods = borrow_tagged(&cell, "PointerEvent")?.modifiers;
-            ctx.push((mods & 4) != 0)?;
-            Ok(1)
-        }
-        b"meta" => {
-            let mods = borrow_tagged(&cell, "PointerEvent")?.modifiers;
-            ctx.push((mods & 8) != 0)?;
-            Ok(1)
-        }
-        b"timestamp" => {
-            let ts = borrow_tagged(&cell, "PointerEvent")?.timestamp;
-            ctx.push(f64::from(ts))?;
-            Ok(1)
-        }
-        _ => push_cached_method(ctx, POINTER_EVENT_METHODS_KEY, key),
+        None => push_cached_method(ctx, POINTER_EVENT_METHODS_KEY, key),
     }
 }
 

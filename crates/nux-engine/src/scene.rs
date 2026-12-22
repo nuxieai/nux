@@ -13,6 +13,9 @@ use nux_render_api::{
     Factory, FillRule, RenderImage, Renderer, SharedModel3dAssetCache, StrokeCap, StrokeJoin,
 };
 
+use crate::compact_map::{
+    CompactFastU64HashMap, CompactFastU64HashSet, CompactFastU64U32Map, CompactU64HashSet,
+};
 use crate::draw_order::{DrawOp, DrawOrder, DrawStats, InterleavedDrawOp};
 use crate::filter::{FilterTable, TYPE_BOX_FILTER};
 use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
@@ -739,7 +742,7 @@ pub struct Scene {
     pub flights: FlightTable,
     pub haptics: HapticQueue,
     pub draw_order: DrawOrder,
-    id_to_node: FastMap<CommandId, NodeId>,
+    id_to_node: CompactFastU64HashMap<CommandId, NodeId>,
     id_mark: CommandId,
     revision: u64,
     presentation_tick: u64,
@@ -751,11 +754,11 @@ pub struct Scene {
     last_keyboard_avoidance_key: Option<crate::scroll::KeyboardAvoidanceKey>,
     next_internal_motion_id: CommandId,
     /// Optional manual follow-source overrides `(pos_x, travel_x, pos_y, travel_y)` keyed by source `NodeIdx`.
-    follow_sources: FastMap<NodeIdx, (f32, f32, f32, f32)>,
+    follow_sources: CompactFastU64HashMap<NodeIdx, (f32, f32, f32, f32)>,
     /// Per-route presentation progress (`0.0` away -> `1.0` resting on top), keyed by route root `NodeIdx`.
-    presentation_progress: FastMap<NodeIdx, f32>,
+    presentation_progress: CompactFastU64U32Map<NodeIdx, f32>,
     /// Sparse component names (`Component.name`, key 4) keyed by `NodeIdx`.
-    node_names: FastMap<NodeIdx, String>,
+    node_names: CompactFastU64HashMap<NodeIdx, String>,
     walk_scratch: Vec<(NodeIdx, bool, bool)>,
     retire_scratch: Vec<(NodeIdx, Option<CommandId>)>,
     motion_writes_scratch: Vec<PropertyWrite>,
@@ -778,7 +781,7 @@ pub struct Scene {
     last_hover_hit: Option<NodeIdx>,
     /// Interactive `<canvas>` overlays that declined `pointerDown` for a given
     /// `pointer_id`, suppressed from blocking press-release hit-tests until up/cancel.
-    declined_script_overlays: FastMap<i32, Vec<NodeIdx>>,
+    declined_script_overlays: CompactFastU64HashMap<i32, Vec<NodeIdx>>,
     /// Optional hook installed by [`crate::player::EngineFile`] so scenes sync
     /// cached `.glb` assets lazily right after an `NXCB` batch creates the first
     /// `<model3d>` / `<scene3d>` node and strictly before Scene3D controllers run.
@@ -898,7 +901,7 @@ impl Scene {
             flights: FlightTable::new(),
             haptics: HapticQueue::new(),
             draw_order: DrawOrder::new(),
-            id_to_node: FastMap::default(),
+            id_to_node: CompactFastU64HashMap::new(),
             id_mark: 0,
             revision: 0,
             presentation_tick: 1,
@@ -909,9 +912,9 @@ impl Scene {
             last_keyboard_avoidance_focus: None,
             last_keyboard_avoidance_key: None,
             next_internal_motion_id: 1u64 << 62,
-            follow_sources: FastMap::default(),
-            presentation_progress: FastMap::default(),
-            node_names: FastMap::default(),
+            follow_sources: CompactFastU64HashMap::new(),
+            presentation_progress: CompactFastU64U32Map::new(),
+            node_names: CompactFastU64HashMap::new(),
             walk_scratch: Vec::new(),
             retire_scratch: Vec::new(),
             motion_writes_scratch: Vec::new(),
@@ -932,7 +935,7 @@ impl Scene {
             script_cursor_override: None,
             script_cursor_owner: None,
             last_hover_hit: None,
-            declined_script_overlays: FastMap::default(),
+            declined_script_overlays: CompactFastU64HashMap::new(),
             lazy_model3d_sync: None,
             nested_script_haptic_owners: FastMap::default(),
         }
@@ -970,10 +973,12 @@ impl Scene {
         let Some(idx) = self.resolve_ref(source) else {
             return false;
         };
-        let entry = self
+        let Some(entry) = self
             .follow_sources
-            .entry(idx)
-            .or_insert((0.0, 0.0, 0.0, 0.0));
+            .get_or_insert_with(idx, || (0.0, 0.0, 0.0, 0.0))
+        else {
+            return false;
+        };
         if axis == 1 {
             entry.0 = position;
             entry.1 = travel;
@@ -5801,7 +5806,7 @@ impl Scene {
     /// Resolve a unique `TextValueRun` by authored `Component.name` and return its owning `Text` node.
     fn find_unique_named_text_owner(&self, name: &str) -> Result<NodeIdx, EngineTextGeometryError> {
         let mut found: Option<NodeIdx> = None;
-        for (&node, node_name) in &self.node_names {
+        for (node, node_name) in self.node_names.iter() {
             if node_name != name
                 || !self.tree.is_idx_alive(node)
                 || self.tree.kind(node) != NodeKind::TextRun
@@ -6684,7 +6689,7 @@ impl Scene {
                 }
                 if axis == FOLLOW_AXIS_PRESENTATION {
                     return Some((
-                        presentation_progress.get(&src_node).copied().unwrap_or(1.0),
+                        presentation_progress.get(&src_node).unwrap_or(1.0),
                         1.0,
                     ));
                 }
@@ -7152,12 +7157,13 @@ impl Scene {
         // New motion definition parts created in this batch (strictly ascending CommandId).
         let mut batch_defs: Vec<(CommandId, u16, MotionPart)> = Vec::new();
         // Motions started in this batch (for validating Bind/Input/Fire/End in the same batch).
-        let mut batch_motions: FastSet<CommandId> = FastSet::default();
+        let mut batch_motions: CompactFastU64HashSet<CommandId> = CompactFastU64HashSet::new();
         // Existing nodes dropped by this batch (by root NodeIdx and original ObjectRef).
         let mut dropped_roots: Vec<(NodeIdx, ObjectRef)> = Vec::new();
-        let mut dropped_set: FastSet<NodeIdx> = FastSet::default();
+        let mut dropped_set: CompactFastU64HashSet<NodeIdx> = CompactFastU64HashSet::new();
         // Existing nodes moved by this batch (NodeIdx -> new_parent).
-        let mut moved_parents: FastMap<NodeIdx, ObjectRef> = FastMap::default();
+        let mut moved_parents: CompactFastU64HashMap<NodeIdx, ObjectRef> =
+            CompactFastU64HashMap::new();
         // Parent references that already received a `BoxFilter` in this batch.
         let mut batch_filter_parents: FastSet<ObjectRef> = FastSet::default();
         let mut box_count = 0usize;
@@ -8801,8 +8807,7 @@ impl Scene {
         // Preserve `ScriptInput` owner kind BEFORE `TreeTable::drop_subtree` clears
         // parent pointers, so dropping a `Scene3d` subtree retires its own input slots
         // instead of corrupting surviving `<canvas>` input slots.
-        let mut scene3d_input_nodes: std::collections::HashSet<NodeIdx> =
-            std::collections::HashSet::new();
+        let mut scene3d_input_nodes: CompactU64HashSet<NodeIdx> = CompactU64HashSet::new();
         {
             let mut stack = vec![idx];
             while let Some(cur) = stack.pop() {

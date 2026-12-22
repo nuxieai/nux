@@ -284,15 +284,19 @@ fn walk(
     dependencies_of: &mut impl FnMut(usize) -> Result<Vec<usize>>,
 ) -> std::result::Result<Vec<usize>, Stop> {
     let mut roots = roots.iter().rev().copied();
-    let mut marks = HashMap::new();
+    let mut marks: HashMap<u64, u32> = HashMap::new();
+    let mut mark_slots: Vec<Mark> = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
     let mut order = Vec::new();
     let mut open = |script: usize,
                     root: usize,
-                    marks: &mut HashMap<usize, Mark>,
+                    marks: &mut HashMap<u64, u32>,
+                    mark_slots: &mut Vec<Mark>,
                     stack: &mut Vec<Frame>|
      -> std::result::Result<(), Stop> {
-        marks.insert(script, Mark::Open { root });
+        let idx = mark_slots.len() as u32;
+        mark_slots.push(Mark::Open { root });
+        marks.insert(script as u64, idx);
         let dependencies = dependencies_of(script).map_err(Stop::Lua)?;
         stack.push(Frame {
             script,
@@ -307,15 +311,15 @@ fn walk(
             let Some(root) = roots.next() else {
                 return Ok(order);
             };
-            if !marks.contains_key(&root) {
-                open(root, root, &mut marks, &mut stack)?;
+            if !marks.contains_key(&(root as u64)) {
+                open(root, root, &mut marks, &mut mark_slots, &mut stack)?;
             }
             continue;
         };
         if let Some(dependency) = frame.dependencies.next() {
             let root = frame.root;
-            match marks.get(&dependency) {
-                None => open(dependency, root, &mut marks, &mut stack)?,
+            match marks.get(&(dependency as u64)).and_then(|&i| mark_slots.get(i as usize)) {
+                None => open(dependency, root, &mut marks, &mut mark_slots, &mut stack)?,
                 Some(Mark::Placed) => {}
                 Some(Mark::Open { root: open_in }) if *open_in == root => {
                     return Err(Stop::Cycle);
@@ -327,13 +331,17 @@ fn walk(
         // Everything this script requires is placed: place it.
         let script = frame.script;
         stack.pop();
-        marks.insert(script, Mark::Placed);
+        if let Some(&idx) = marks.get(&(script as u64))
+            && let Some(slot) = mark_slots.get_mut(idx as usize)
+        {
+            *slot = Mark::Placed;
+        }
         order.push(script);
         if interleave == Interleave::OnPlacement
             && let Some(root) = roots.next()
         {
-            match marks.get(&root) {
-                None => open(root, root, &mut marks, &mut stack)?,
+            match marks.get(&(root as u64)).and_then(|&i| mark_slots.get(i as usize)) {
+                None => open(root, root, &mut marks, &mut mark_slots, &mut stack)?,
                 Some(Mark::Placed) => {}
                 Some(Mark::Open { .. }) => return Err(Stop::EarlierRoot),
             }

@@ -28,7 +28,10 @@ use nux_render_api::{
     SharedModel3dAssetCache,
 };
 
-use crate::id::{FastMap, Model3dId, NodeIdx};
+use crate::compact_map::{
+    CompactFastU64U32Map, CompactStringU32Map, CompactU64HashMap,
+};
+use crate::id::{Model3dId, NodeIdx};
 use crate::nxcb::BorrowedValue;
 use crate::tree::TreeTable;
 
@@ -269,11 +272,11 @@ pub struct Model3dAdvanceStats {
 }
 
 pub struct Model3dTable {
-    assets: HashMap<u32, RegisteredModel3dAsset>,
-    asset_names: HashMap<String, u32>,
+    assets: CompactU64HashMap<u32, RegisteredModel3dAsset>,
+    asset_names: CompactStringU32Map<u32>,
     models: Vec<Model3dEntry>,
     free_models: Vec<Model3dId>,
-    node_to_model: FastMap<NodeIdx, Model3dId>,
+    node_to_model: CompactFastU64U32Map<NodeIdx, Model3dId>,
     gpu: Model3dGpuCache,
     pixel_ratio: f32,
     /// Captured interactive orbit gesture: `(model_node, pointer_id, last_x, last_y, viewport_height)`.
@@ -294,11 +297,11 @@ impl Model3dTable {
 
     pub fn new_with_shared_gpu_assets(shared_assets: SharedModel3dAssetCache) -> Self {
         Self {
-            assets: HashMap::new(),
-            asset_names: HashMap::new(),
+            assets: CompactU64HashMap::new(),
+            asset_names: CompactStringU32Map::new(),
             models: Vec::new(),
             free_models: Vec::new(),
-            node_to_model: FastMap::default(),
+            node_to_model: CompactFastU64U32Map::new(),
             gpu: Model3dGpuCache::new_with_shared_assets(shared_assets),
             pixel_ratio: 1.0,
             active_orbit: None,
@@ -428,7 +431,7 @@ impl Model3dTable {
             let mut alias_changed = existing.name != name;
             if !existing.name.is_empty()
                 && existing.name != name
-                && self.asset_names.get(&existing.name) == Some(&asset_id)
+                && self.asset_names.get(&existing.name) == Some(asset_id)
             {
                 self.asset_names.remove(&existing.name);
                 alias_changed = true;
@@ -449,7 +452,7 @@ impl Model3dTable {
                         continue;
                     }
                     if let Some(m_name) = m.asset_name.as_deref() {
-                        let resolved = self.asset_names.get(m_name).copied();
+                        let resolved = self.asset_names.get(m_name);
                         if m.asset_id != resolved {
                             m.asset_id = resolved;
                             m.dirty = true;
@@ -464,7 +467,7 @@ impl Model3dTable {
         if let Some(prev) = self.assets.get(&asset_id)
             && !prev.name.is_empty()
             && prev.name != name
-            && self.asset_names.get(&prev.name) == Some(&asset_id)
+            && self.asset_names.get(&prev.name) == Some(asset_id)
         {
             self.asset_names.remove(&prev.name);
         }
@@ -493,7 +496,7 @@ impl Model3dTable {
                     continue;
                 }
                 if let Some(m_name) = m.asset_name.as_deref() {
-                    let resolved = self.asset_names.get(m_name).copied();
+                    let resolved = self.asset_names.get(m_name);
                     if m.asset_id != resolved || resolved == Some(asset_id) {
                         m.asset_id = resolved;
                         m.dirty = true;
@@ -524,7 +527,7 @@ impl Model3dTable {
                 continue;
             }
             if let Some(name) = m.asset_name.as_deref() {
-                let resolved = self.asset_names.get(name).copied();
+                let resolved = self.asset_names.get(name);
                 let changed = resolved.is_some_and(|id| changed_asset_ids.contains(&id));
                 if m.asset_id != resolved || changed {
                     m.asset_id = resolved;
@@ -581,7 +584,7 @@ impl Model3dTable {
             let mut alias_changed = existing.name != name;
             if !existing.name.is_empty()
                 && existing.name != name
-                && self.asset_names.get(&existing.name) == Some(&asset_id)
+                && self.asset_names.get(&existing.name) == Some(asset_id)
             {
                 self.asset_names.remove(&existing.name);
                 alias_changed = true;
@@ -601,7 +604,7 @@ impl Model3dTable {
                     continue;
                 }
                 if let Some(m_name) = m.asset_name.as_deref() {
-                    let resolved = self.asset_names.get(m_name).copied();
+                    let resolved = self.asset_names.get(m_name);
                     if m.asset_id != resolved {
                         m.asset_id = resolved;
                         m.dirty = true;
@@ -637,7 +640,7 @@ impl Model3dTable {
         }
         if let Some(removed) = self.assets.remove(&asset_id)
             && !removed.name.is_empty()
-            && self.asset_names.get(&removed.name) == Some(&asset_id)
+            && self.asset_names.get(&removed.name) == Some(asset_id)
         {
             self.asset_names.remove(&removed.name);
         }
@@ -725,7 +728,7 @@ impl Model3dTable {
             Some(match value {
                 BorrowedValue::Unsigned(v) => (if v == u32::MAX { None } else { Some(v) }, None),
                 BorrowedValue::Asset(name) | BorrowedValue::Text(name) => {
-                    (self.asset_names.get(name).copied(), Some(name.to_owned()))
+                    (self.asset_names.get(name), Some(name.to_owned()))
                 }
                 _ => (None, None),
             })
@@ -866,7 +869,7 @@ impl Model3dTable {
         viewport_height: f32,
         dt: f32,
     ) -> bool {
-        let Some(&id) = self.node_to_model.get(&node) else {
+        let Some(id) = self.node_to_model.get(&node) else {
             return false;
         };
         let Some(m) = self.models.get_mut(id.as_usize()).filter(|m| m.alive) else {
@@ -910,7 +913,7 @@ impl Model3dTable {
     }
 
     pub fn end_orbit_drag_with_idle(&mut self, node: NodeIdx, release_idle_dt: f32) {
-        if let Some(&id) = self.node_to_model.get(&node)
+        if let Some(id) = self.node_to_model.get(&node)
             && let Some(m) = self.models.get_mut(id.as_usize()).filter(|m| m.alive)
         {
             let extra_idle = if release_idle_dt.is_finite() && release_idle_dt > 0.0 {
@@ -947,7 +950,7 @@ impl Model3dTable {
         if self.active_orbit.is_some() {
             return false;
         }
-        let Some(&id) = self.node_to_model.get(&node) else {
+        let Some(id) = self.node_to_model.get(&node) else {
             return false;
         };
         let Some(m) = self
@@ -1001,7 +1004,7 @@ impl Model3dTable {
         if height <= 0.0 {
             return None;
         }
-        if let Some(&id) = self.node_to_model.get(&node)
+        if let Some(id) = self.node_to_model.get(&node)
             && let Some(m) = self.models.get_mut(id.as_usize())
         {
             m.dragging = true;
@@ -1060,7 +1063,7 @@ impl Model3dTable {
             }
         }
         let (node, height) = hit?;
-        if let Some(&id) = self.node_to_model.get(&node)
+        if let Some(id) = self.node_to_model.get(&node)
             && let Some(m) = self.models.get_mut(id.as_usize())
         {
             m.dragging = true;
@@ -1124,7 +1127,7 @@ impl Model3dTable {
             return;
         }
         self.active_orbit = None;
-        if let Some(&id) = self.node_to_model.get(&node)
+        if let Some(id) = self.node_to_model.get(&node)
             && let Some(m) = self.models.get_mut(id.as_usize()).filter(|m| m.alive)
         {
             m.dragging = false;

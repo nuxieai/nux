@@ -616,7 +616,12 @@ impl ProjectDataConverterProgram {
             .ok_or_else(|| ProjectDataConverterProgramError::InvalidPayload {
                 reason: "missing payload".to_owned(),
             })?;
-        let serialized: SerializedProjectDataConverterProgram = serde_json::from_slice(payload)
+        let payload_str = std::str::from_utf8(payload).map_err(|error| {
+            ProjectDataConverterProgramError::InvalidPayload {
+                reason: error.to_string(),
+            }
+        })?;
+        let serialized: SerializedProjectDataConverterProgram = serde_json::from_str(payload_str)
             .map_err(|error| ProjectDataConverterProgramError::InvalidPayload {
                 reason: error.to_string(),
             })?;

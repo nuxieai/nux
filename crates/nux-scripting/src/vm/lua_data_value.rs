@@ -316,23 +316,14 @@ fn data_value_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                 ctx.push(vm_val)?;
                 return Ok(1);
             }
-            b"red" => {
-                let ch = borrow_tagged(&cell, "DataValue")?.color_channel("red", 16)?;
-                ctx.push(f64::from(ch))?;
-                return Ok(1);
-            }
-            b"green" => {
-                let ch = borrow_tagged(&cell, "DataValue")?.color_channel("green", 8)?;
-                ctx.push(f64::from(ch))?;
-                return Ok(1);
-            }
-            b"blue" => {
-                let ch = borrow_tagged(&cell, "DataValue")?.color_channel("blue", 0)?;
-                ctx.push(f64::from(ch))?;
-                return Ok(1);
-            }
-            b"alpha" => {
-                let ch = borrow_tagged(&cell, "DataValue")?.color_channel("alpha", 24)?;
+            b"red" | b"green" | b"blue" | b"alpha" => {
+                let (name, shift) = match bytes.as_slice() {
+                    b"red" => ("red", 16),
+                    b"green" => ("green", 8),
+                    b"blue" => ("blue", 0),
+                    _ => ("alpha", 24),
+                };
+                let ch = borrow_tagged(&cell, "DataValue")?.color_channel(name, shift)?;
                 ctx.push(f64::from(ch))?;
                 return Ok(1);
             }

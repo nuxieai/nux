@@ -402,7 +402,7 @@ pub(crate) struct EngineOccurrence {
     pub(crate) factory: Rc<RefCell<Box<dyn Factory>>>,
     pub(crate) semantics_enabled: bool,
     pub(crate) semantic_version: u64,
-    pub(crate) last_pointer_timestamps: std::collections::HashMap<i32, f32>,
+    pub(crate) last_pointer_timestamps: std::collections::HashMap<u64, u32>,
 }
 
 impl EngineOccurrence {
@@ -902,7 +902,7 @@ pub(crate) fn run_engine_step(
 
     let mut pointer_events = Vec::new();
     let mut pointer_ids = Vec::new();
-    let mut next_pointer_timestamps: Option<std::collections::HashMap<i32, f32>> = None;
+    let mut next_pointer_timestamps: Option<std::collections::HashMap<u64, u32>> = None;
     if step.pointer_count > 0 {
         if step.pointer_count > super::NUX_PLAYER_STEP_MAX_POINTERS {
             return Err(NuxStatus::LimitExceeded);
@@ -914,10 +914,11 @@ pub(crate) fn run_engine_step(
                 return Err(NuxStatus::InvalidArgument);
             }
             pointer_ids.push(ev.pointer_id);
+            let ptr_key = u64::from(ev.pointer_id as u32);
             match ev.kind {
                 NUX_PLAYER_POINTER_KIND_DOWN => {
                     if ev.timestamp_seconds.is_finite() {
-                        ts_map.insert(ev.pointer_id, ev.timestamp_seconds);
+                        ts_map.insert(ptr_key, ev.timestamp_seconds.to_bits());
                     }
                     pointer_events.push(EnginePointerEvent::Down {
                         x: ev.x,
@@ -926,7 +927,7 @@ pub(crate) fn run_engine_step(
                     });
                 }
                 NUX_PLAYER_POINTER_KIND_MOVE => {
-                    let prev_ts = ts_map.get(&ev.pointer_id).copied();
+                    let prev_ts = ts_map.get(&ptr_key).copied().map(f32::from_bits);
                     let dt = match prev_ts {
                         Some(prev)
                             if ev.timestamp_seconds.is_finite() && ev.timestamp_seconds > prev =>
@@ -939,7 +940,7 @@ pub(crate) fn run_engine_step(
                         && ev.timestamp_seconds.is_finite()
                         && ev.timestamp_seconds >= prev
                     {
-                        ts_map.insert(ev.pointer_id, ev.timestamp_seconds);
+                        ts_map.insert(ptr_key, ev.timestamp_seconds.to_bits());
                     }
                     pointer_events.push(EnginePointerEvent::Move {
                         x: ev.x,
@@ -949,7 +950,7 @@ pub(crate) fn run_engine_step(
                     });
                 }
                 NUX_PLAYER_POINTER_KIND_UP => {
-                    let prev_ts = ts_map.remove(&ev.pointer_id);
+                    let prev_ts = ts_map.remove(&ptr_key).map(f32::from_bits);
                     let release_idle_dt = match prev_ts {
                         Some(prev)
                             if ev.timestamp_seconds.is_finite() && ev.timestamp_seconds > prev =>
@@ -966,7 +967,7 @@ pub(crate) fn run_engine_step(
                     });
                 }
                 NUX_PLAYER_POINTER_KIND_EXIT => {
-                    ts_map.remove(&ev.pointer_id);
+                    ts_map.remove(&ptr_key);
                     pointer_events.push(EnginePointerEvent::Cancel {
                         pointer_id: ev.pointer_id,
                     });

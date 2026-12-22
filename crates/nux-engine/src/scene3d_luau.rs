@@ -34,56 +34,131 @@ use crate::script::{
 /// Pre-interned Luau string keys shared across all Scene3D host callbacks in
 /// one VM so per-frame handle checks and table reads/writes avoid re-interning
 /// and temporary rooted `LuaString` allocations.
-struct Scene3dKeys {
-    kind: LuaString,
-    slot: LuaString,
-    gen_key: LuaString,
-    entity: LuaString,
-    mesh: LuaString,
-    batch: LuaString,
-    material: LuaString,
-    x: LuaString,
-    y: LuaString,
-    z: LuaString,
-    w: LuaString,
-    r: LuaString,
-    g: LuaString,
-    b: LuaString,
-    a: LuaString,
-    origin: LuaString,
-    dir: LuaString,
-    depth: LuaString,
-    visible: LuaString,
-    min_key: LuaString,
-    max_key: LuaString,
+struct Scene3dKeys([LuaString; 21]);
+
+#[inline(never)]
+fn intern_key(vm: &mut Vm, bytes: &[u8]) -> Result<LuaString, ScriptError> {
+    vm.create_string(bytes).map_err(vm_init_err)
 }
 
 impl Scene3dKeys {
     #[inline(never)]
     fn new(vm: &mut Vm) -> Result<Self, ScriptError> {
-        Ok(Self {
-            kind: vm.create_string(b"_kind").map_err(vm_init_err)?,
-            slot: vm.create_string(b"_slot").map_err(vm_init_err)?,
-            gen_key: vm.create_string(b"_gen").map_err(vm_init_err)?,
-            entity: vm.create_string(b"entity").map_err(vm_init_err)?,
-            mesh: vm.create_string(b"mesh").map_err(vm_init_err)?,
-            batch: vm.create_string(b"batch").map_err(vm_init_err)?,
-            material: vm.create_string(b"material").map_err(vm_init_err)?,
-            x: vm.create_string(b"x").map_err(vm_init_err)?,
-            y: vm.create_string(b"y").map_err(vm_init_err)?,
-            z: vm.create_string(b"z").map_err(vm_init_err)?,
-            w: vm.create_string(b"w").map_err(vm_init_err)?,
-            r: vm.create_string(b"r").map_err(vm_init_err)?,
-            g: vm.create_string(b"g").map_err(vm_init_err)?,
-            b: vm.create_string(b"b").map_err(vm_init_err)?,
-            a: vm.create_string(b"a").map_err(vm_init_err)?,
-            origin: vm.create_string(b"origin").map_err(vm_init_err)?,
-            dir: vm.create_string(b"dir").map_err(vm_init_err)?,
-            depth: vm.create_string(b"depth").map_err(vm_init_err)?,
-            visible: vm.create_string(b"visible").map_err(vm_init_err)?,
-            min_key: vm.create_string(b"min").map_err(vm_init_err)?,
-            max_key: vm.create_string(b"max").map_err(vm_init_err)?,
-        })
+        const NAMES: [&[u8]; 21] = [
+            b"_kind",
+            b"_slot",
+            b"_gen",
+            b"entity",
+            b"mesh",
+            b"batch",
+            b"material",
+            b"x",
+            b"y",
+            b"z",
+            b"w",
+            b"r",
+            b"g",
+            b"b",
+            b"a",
+            b"origin",
+            b"dir",
+            b"depth",
+            b"visible",
+            b"min",
+            b"max",
+        ];
+        let mut keys = Vec::with_capacity(NAMES.len());
+        for &name in &NAMES {
+            keys.push(intern_key(vm, name)?);
+        }
+        keys.try_into()
+            .map(Self)
+            .map_err(|_| ScriptError::VmInit("scene3d key table mismatch".to_owned()))
+    }
+
+    #[inline]
+    fn kind(&self) -> &LuaString {
+        &self.0[0]
+    }
+    #[inline]
+    fn slot(&self) -> &LuaString {
+        &self.0[1]
+    }
+    #[inline]
+    fn gen_key(&self) -> &LuaString {
+        &self.0[2]
+    }
+    #[inline]
+    fn entity(&self) -> &LuaString {
+        &self.0[3]
+    }
+    #[inline]
+    fn mesh(&self) -> &LuaString {
+        &self.0[4]
+    }
+    #[inline]
+    fn batch(&self) -> &LuaString {
+        &self.0[5]
+    }
+    #[inline]
+    fn material(&self) -> &LuaString {
+        &self.0[6]
+    }
+    #[inline]
+    fn x(&self) -> &LuaString {
+        &self.0[7]
+    }
+    #[inline]
+    fn y(&self) -> &LuaString {
+        &self.0[8]
+    }
+    #[inline]
+    fn z(&self) -> &LuaString {
+        &self.0[9]
+    }
+    #[inline]
+    fn w(&self) -> &LuaString {
+        &self.0[10]
+    }
+    #[inline]
+    fn r(&self) -> &LuaString {
+        &self.0[11]
+    }
+    #[inline]
+    fn g(&self) -> &LuaString {
+        &self.0[12]
+    }
+    #[inline]
+    fn b(&self) -> &LuaString {
+        &self.0[13]
+    }
+    #[inline]
+    fn a(&self) -> &LuaString {
+        &self.0[14]
+    }
+    #[inline]
+    fn origin(&self) -> &LuaString {
+        &self.0[15]
+    }
+    #[inline]
+    fn dir(&self) -> &LuaString {
+        &self.0[16]
+    }
+    #[inline]
+    fn depth(&self) -> &LuaString {
+        &self.0[17]
+    }
+    #[inline]
+    fn visible(&self) -> &LuaString {
+        &self.0[18]
+    }
+    #[inline]
+    fn min_key(&self) -> &LuaString {
+        &self.0[19]
+    }
+    #[inline]
+    fn max_key(&self) -> &LuaString {
+        &self.0[20]
     }
 }
 
@@ -615,12 +690,81 @@ fn reset_callback_state(counter: &Cell<u64>, world: &Rc<RefCell<Scene3dWorld>>) 
     w.audio_this_callback = 0;
 }
 
-fn host_err(msg: impl Into<String>) -> HostError {
-    HostError::from(nux_luau_vm::Error::Host(msg.into()))
+trait HostErrMsg {
+    fn into_host_err(self) -> HostError;
 }
 
+#[cold]
+#[inline(never)]
+fn host_err_str(msg: &str) -> HostError {
+    HostError::from(nux_luau_vm::Error::Host(msg.to_owned()))
+}
+
+#[cold]
+#[inline(never)]
+fn host_err_string(msg: String) -> HostError {
+    HostError::from(nux_luau_vm::Error::Host(msg))
+}
+
+impl HostErrMsg for &str {
+    #[inline]
+    fn into_host_err(self) -> HostError {
+        host_err_str(self)
+    }
+}
+
+impl HostErrMsg for String {
+    #[inline]
+    fn into_host_err(self) -> HostError {
+        host_err_string(self)
+    }
+}
+
+#[inline]
+fn host_err(msg: impl HostErrMsg) -> HostError {
+    msg.into_host_err()
+}
+
+#[cold]
+#[inline(never)]
 fn vm_init_err(e: nux_luau_vm::Error) -> ScriptError {
     ScriptError::VmInit(format!("{e:?}"))
+}
+
+#[inline(never)]
+fn pack_rgba_u32(c: [f32; 4]) -> u32 {
+    (((c[3].clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
+        | (((c[0].clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
+        | (((c[1].clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
+        | ((c[2].clamp(0.0, 1.0) * 255.0).round() as u32)
+}
+
+#[inline(never)]
+fn tbl_get_val(vm: &mut Vm, t: &Table, key: &str) -> Option<Value> {
+    t.get::<_, Value>(vm, key).ok()
+}
+
+#[inline(never)]
+fn tbl_get_f64(vm: &mut Vm, t: &Table, key: &str) -> Option<f64> {
+    t.get::<_, f64>(vm, key).ok()
+}
+
+#[inline(never)]
+fn tbl_get_idx_f64(vm: &mut Vm, t: &Table, idx: i64) -> Option<f64> {
+    t.get::<_, f64>(vm, idx).ok()
+}
+
+#[inline(never)]
+fn tbl_get_opt_str(vm: &mut Vm, t: &Table, key: &str) -> Option<String> {
+    t.get::<_, Option<String>>(vm, key).ok().flatten()
+}
+
+#[inline(never)]
+fn tbl_get_opt_bool(vm: &mut Vm, t: &Table, key: &str) -> Option<bool> {
+    match tbl_get_val(vm, t, key)? {
+        Value::Boolean(b) => Some(b),
+        _ => None,
+    }
 }
 
 fn get_optional_fn(vm: &mut Vm, tbl: &Table, key: &str) -> Option<Function> {
@@ -813,6 +957,7 @@ fn val_string(vm: &mut Vm, v: Option<&Value>) -> Option<String> {
     }
 }
 
+#[inline(never)]
 fn extract_vec3(vm: &mut Vm, v: &Value) -> Option<[f32; 3]> {
     match v {
         Value::Vector(arr) => {
@@ -825,7 +970,7 @@ fn extract_vec3(vm: &mut Vm, v: &Value) -> Option<[f32; 3]> {
         Value::Table(t) => {
             let read_comp =
                 |vm: &mut Vm, named: &str, idx: i64, default: Option<f32>| -> Option<f32> {
-                    match t.get::<_, Value>(vm, named).ok() {
+                    match tbl_get_val(vm, t, named) {
                         Some(v) if !matches!(v, Value::Nil) => val_f32(Some(&v)),
                         _ => match t.get::<_, Value>(vm, idx).ok() {
                             Some(v) if !matches!(v, Value::Nil) => val_f32(Some(&v)),
@@ -870,33 +1015,40 @@ fn extract_scale(vm: &mut Vm, v: &Value) -> Option<[f32; 3]> {
     }
 }
 
+#[inline(never)]
 fn extract_quat(vm: &mut Vm, v: &Value) -> Option<Quat> {
     let Value::Table(t) = v else {
         return None;
     };
-    let x = t.get::<_, f64>(vm, "x").ok().and_then(finite_f32)?;
-    let y = t.get::<_, f64>(vm, "y").ok().and_then(finite_f32)?;
-    let z = t.get::<_, f64>(vm, "z").ok().and_then(finite_f32)?;
-    let w = t.get::<_, f64>(vm, "w").ok().and_then(finite_f32)?;
+    let x = tbl_get_f64(vm, t, "x").and_then(finite_f32)?;
+    let y = tbl_get_f64(vm, t, "y").and_then(finite_f32)?;
+    let z = tbl_get_f64(vm, t, "z").and_then(finite_f32)?;
+    let w = tbl_get_f64(vm, t, "w").and_then(finite_f32)?;
     Some(quat::normalize([x, y, z, w]))
 }
 
+#[inline(never)]
 fn extract_mat4(vm: &mut Vm, v: &Value) -> Option<Matrix> {
     let Value::Table(t) = v else {
         return None;
     };
     let mut m = [0.0f32; 16];
-    for i in 0..16 {
-        let f = t
-            .get::<_, f64>(vm, (i + 1) as i64)
-            .ok()
-            .and_then(finite_f32)?;
-        m[i] = f;
+    for (i, slot) in m.iter_mut().enumerate() {
+        *slot = tbl_get_idx_f64(vm, t, (i + 1) as i64).and_then(finite_f32)?;
     }
     Some(m)
 }
 
+#[inline(never)]
+fn read_color_channel(vm: &mut Vm, t: &Table, k1: &str, k2: &str, idx: i64) -> Option<f32> {
+    tbl_get_f64(vm, t, k1)
+        .and_then(finite_f32)
+        .or_else(|| tbl_get_f64(vm, t, k2).and_then(finite_f32))
+        .or_else(|| tbl_get_idx_f64(vm, t, idx).and_then(finite_f32))
+}
+
 /// Extracts RGBA in `0..1` (sRGB color space for tint / clear / uniform).
+#[inline(never)]
 fn extract_color_rgba(vm: &mut Vm, v: &Value) -> Option<[f32; 4]> {
     match v {
         Value::Number(n) if n.is_finite() => {
@@ -908,31 +1060,10 @@ fn extract_color_rgba(vm: &mut Vm, v: &Value) -> Option<[f32; 4]> {
             Some([arr[0], arr[1], arr[2], 1.0])
         }
         Value::Table(t) => {
-            let r = t
-                .get::<_, f64>(vm, "r")
-                .ok()
-                .and_then(finite_f32)
-                .or_else(|| t.get::<_, f64>(vm, "x").ok().and_then(finite_f32))
-                .or_else(|| t.get::<_, f64>(vm, 1).ok().and_then(finite_f32))?;
-            let g = t
-                .get::<_, f64>(vm, "g")
-                .ok()
-                .and_then(finite_f32)
-                .or_else(|| t.get::<_, f64>(vm, "y").ok().and_then(finite_f32))
-                .or_else(|| t.get::<_, f64>(vm, 2).ok().and_then(finite_f32))?;
-            let b = t
-                .get::<_, f64>(vm, "b")
-                .ok()
-                .and_then(finite_f32)
-                .or_else(|| t.get::<_, f64>(vm, "z").ok().and_then(finite_f32))
-                .or_else(|| t.get::<_, f64>(vm, 3).ok().and_then(finite_f32))?;
-            let a = t
-                .get::<_, f64>(vm, "a")
-                .ok()
-                .and_then(finite_f32)
-                .or_else(|| t.get::<_, f64>(vm, "w").ok().and_then(finite_f32))
-                .or_else(|| t.get::<_, f64>(vm, 4).ok().and_then(finite_f32))
-                .unwrap_or(1.0);
+            let r = read_color_channel(vm, t, "r", "x", 1)?;
+            let g = read_color_channel(vm, t, "g", "y", 2)?;
+            let b = read_color_channel(vm, t, "b", "z", 3)?;
+            let a = read_color_channel(vm, t, "a", "w", 4).unwrap_or(1.0);
             Some([r, g, b, a])
         }
         _ => None,
@@ -976,10 +1107,10 @@ fn read_handle_arg(
     expected: &LuaString,
     expected_str: &str,
 ) -> Option<(u32, u32)> {
-    if ctx.table_raw_field_equals(i, &keys.kind, expected)
+    if ctx.table_raw_field_equals(i, keys.kind(), expected)
         && let (Some(slot), Some(gen_val)) = (
-            ctx.table_raw_field_number(i, &keys.slot),
-            ctx.table_raw_field_number(i, &keys.gen_key),
+            ctx.table_raw_field_number(i, keys.slot()),
+            ctx.table_raw_field_number(i, keys.gen_key()),
         )
     {
         return Some((slot as u32, gen_val as u32));
@@ -989,16 +1120,11 @@ fn read_handle_arg(
     }
     let v = ctx.value(i).ok()?;
     let Value::Table(t) = v else { return None };
-    if t.get::<_, Option<String>>(ctx, "_kind")
-        .ok()
-        .flatten()
-        .as_deref()
-        != Some(expected_str)
-    {
+    if tbl_get_opt_str(ctx, &t, "_kind").as_deref() != Some(expected_str) {
         return None;
     }
-    let slot = t.get::<_, f64>(ctx, "_slot").ok()? as u32;
-    let generation = t.get::<_, f64>(ctx, "_gen").ok()? as u32;
+    let slot = tbl_get_f64(ctx, &t, "_slot")? as u32;
+    let generation = tbl_get_f64(ctx, &t, "_gen")? as u32;
     Some((slot, generation))
 }
 
@@ -1007,7 +1133,7 @@ fn read_entity_handle_arg(
     i: isize,
     keys: &Scene3dKeys,
 ) -> Option<Entity3dHandle> {
-    let (slot, generation) = read_handle_arg(ctx, i, keys, &keys.entity, "entity")?;
+    let (slot, generation) = read_handle_arg(ctx, i, keys, keys.entity(), "entity")?;
     Some(Entity3dHandle { slot, generation })
 }
 
@@ -1016,7 +1142,7 @@ fn read_mesh_handle_arg(
     i: isize,
     keys: &Scene3dKeys,
 ) -> Option<Mesh3dHandle> {
-    let (slot, generation) = read_handle_arg(ctx, i, keys, &keys.mesh, "mesh")?;
+    let (slot, generation) = read_handle_arg(ctx, i, keys, keys.mesh(), "mesh")?;
     Some(Mesh3dHandle { slot, generation })
 }
 
@@ -1025,7 +1151,7 @@ fn read_batch_handle_arg(
     i: isize,
     keys: &Scene3dKeys,
 ) -> Option<Batch3dHandle> {
-    let (slot, generation) = read_handle_arg(ctx, i, keys, &keys.batch, "batch")?;
+    let (slot, generation) = read_handle_arg(ctx, i, keys, keys.batch(), "batch")?;
     Some(Batch3dHandle { slot, generation })
 }
 
@@ -1034,7 +1160,7 @@ fn read_material_handle_arg(
     i: isize,
     keys: &Scene3dKeys,
 ) -> Option<Material3dHandle> {
-    let (slot, generation) = read_handle_arg(ctx, i, keys, &keys.material, "material")?;
+    let (slot, generation) = read_handle_arg(ctx, i, keys, keys.material(), "material")?;
     Some(Material3dHandle { slot, generation })
 }
 
@@ -1054,9 +1180,9 @@ fn extract_vec3_arg_raw(ctx: &HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Opti
                 },
             }
         };
-        let x = read_comp(&keys.x, 1, None)?;
-        let y = read_comp(&keys.y, 2, None)?;
-        let z = read_comp(&keys.z, 3, Some(0.0))?;
+        let x = read_comp(keys.x(), 1, None)?;
+        let y = read_comp(keys.y(), 2, None)?;
+        let z = read_comp(keys.z(), 3, Some(0.0))?;
         return Some([x, y, z]);
     }
     None
@@ -1082,10 +1208,10 @@ fn extract_scale_arg(ctx: &mut HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Opt
 
 fn extract_quat_arg(ctx: &mut HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Option<Quat> {
     if let (Some(x), Some(y), Some(z), Some(w)) = (
-        ctx.table_raw_field_number(i, &keys.x).and_then(finite_f32),
-        ctx.table_raw_field_number(i, &keys.y).and_then(finite_f32),
-        ctx.table_raw_field_number(i, &keys.z).and_then(finite_f32),
-        ctx.table_raw_field_number(i, &keys.w).and_then(finite_f32),
+        ctx.table_raw_field_number(i, keys.x()).and_then(finite_f32),
+        ctx.table_raw_field_number(i, keys.y()).and_then(finite_f32),
+        ctx.table_raw_field_number(i, keys.z()).and_then(finite_f32),
+        ctx.table_raw_field_number(i, keys.w()).and_then(finite_f32),
     ) {
         return Some(quat::normalize([x, y, z, w]));
     }
@@ -1173,10 +1299,10 @@ fn extract_color_rgba_arg_raw(ctx: &HostCtx<'_>, i: isize, keys: &Scene3dKeys) -
                 }
                 default
             };
-        let r = read_chan(&keys.r, &keys.x, 1, None)?;
-        let g = read_chan(&keys.g, &keys.y, 2, None)?;
-        let b = read_chan(&keys.b, &keys.z, 3, None)?;
-        let a = read_chan(&keys.a, &keys.w, 4, Some(1.0))?;
+        let r = read_chan(keys.r(), keys.x(), 1, None)?;
+        let g = read_chan(keys.g(), keys.y(), 2, None)?;
+        let b = read_chan(keys.b(), keys.z(), 3, None)?;
+        let a = read_chan(keys.a(), keys.w(), 4, Some(1.0))?;
         return Some([r, g, b, a]);
     }
     None
@@ -1218,10 +1344,10 @@ fn push_quat(
 ) -> Result<(), HostError> {
     ctx.push_table_fields(
         &[
-            (&keys.x, Value::Number(f64::from(q[0]))),
-            (&keys.y, Value::Number(f64::from(q[1]))),
-            (&keys.z, Value::Number(f64::from(q[2]))),
-            (&keys.w, Value::Number(f64::from(q[3]))),
+            (keys.x(), Value::Number(f64::from(q[0]))),
+            (keys.y(), Value::Number(f64::from(q[1]))),
+            (keys.z(), Value::Number(f64::from(q[2]))),
+            (keys.w(), Value::Number(f64::from(q[3]))),
         ],
         Some(mt),
     )
@@ -1240,8 +1366,8 @@ fn push_bounds(
 ) -> Result<(), HostError> {
     ctx.push_table_fields(
         &[
-            (&keys.min_key, Value::Vector(min_v)),
-            (&keys.max_key, Value::Vector(max_v)),
+            (keys.min_key(), Value::Vector(min_v)),
+            (keys.max_key(), Value::Vector(max_v)),
         ],
         None,
     )
@@ -1466,6 +1592,7 @@ enum IndexBufferFormat {
     U32,
 }
 
+#[inline(never)]
 fn extract_vec3_list(
     vm: &mut Vm,
     val: &Value,
@@ -1511,15 +1638,9 @@ fn extract_vec3_list(
                     }
                     let mut out = Vec::with_capacity(count);
                     for i in (1..=len).step_by(3) {
-                        let x = t.get::<_, f64>(vm, i as i64).ok().and_then(finite_f32);
-                        let y = t
-                            .get::<_, f64>(vm, (i + 1) as i64)
-                            .ok()
-                            .and_then(finite_f32);
-                        let z = t
-                            .get::<_, f64>(vm, (i + 2) as i64)
-                            .ok()
-                            .and_then(finite_f32);
+                        let x = tbl_get_idx_f64(vm, t, i as i64).and_then(finite_f32);
+                        let y = tbl_get_idx_f64(vm, t, (i + 1) as i64).and_then(finite_f32);
+                        let z = tbl_get_idx_f64(vm, t, (i + 2) as i64).and_then(finite_f32);
                         let (Some(x), Some(y), Some(z)) = (x, y, z) else {
                             return Err(host_err("vertex array contains non-finite number"));
                         };
@@ -1534,6 +1655,7 @@ fn extract_vec3_list(
     }
 }
 
+#[inline(never)]
 fn extract_vec2_list(
     vm: &mut Vm,
     val: &Value,
@@ -1597,11 +1719,8 @@ fn extract_vec2_list(
                 }
                 let mut out = Vec::with_capacity(count);
                 for i in (1..=len).step_by(2) {
-                    let u = t.get::<_, f64>(vm, i as i64).ok().and_then(finite_f32);
-                    let v = t
-                        .get::<_, f64>(vm, (i + 1) as i64)
-                        .ok()
-                        .and_then(finite_f32);
+                    let u = tbl_get_idx_f64(vm, t, i as i64).and_then(finite_f32);
+                    let v = tbl_get_idx_f64(vm, t, (i + 1) as i64).and_then(finite_f32);
                     let (Some(u), Some(v)) = (u, v) else {
                         return Err(host_err("uv array contains non-finite value"));
                     };
@@ -1614,6 +1733,7 @@ fn extract_vec2_list(
     }
 }
 
+#[inline(never)]
 fn extract_color_list(
     vm: &mut Vm,
     val: &Value,
@@ -1668,6 +1788,7 @@ fn extract_color_list(
     }
 }
 
+#[inline(never)]
 fn extract_index_list(
     vm: &mut Vm,
     val: &Value,
@@ -2150,11 +2271,7 @@ fn material_set(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
             }
             nux_render_api::UniformFieldKind::Color => {
                 if let Some(c) = extract_color_rgba_arg_raw(ctx, 3, keys) {
-                    let packed = (((c[3].clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
-                        | (((c[0].clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
-                        | (((c[1].clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
-                        | ((c[2].clamp(0.0, 1.0) * 255.0).round() as u32);
-                    ShaderUniformValue::Color(packed)
+                    ShaderUniformValue::Color(pack_rgba_u32(c))
                 } else if ctx.arg_is_table(3) {
                     return Ok(SetOutcome::NeedFallback {
                         field: field.to_owned(),
@@ -2197,11 +2314,7 @@ fn material_set(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
             nux_render_api::UniformFieldKind::Color => {
                 let c = extract_color_rgba(ctx, &raw_val)
                     .ok_or_else(|| host_err("Material3D:set expected Color"))?;
-                let packed = (((c[3].clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
-                    | (((c[0].clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
-                    | (((c[1].clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
-                    | ((c[2].clamp(0.0, 1.0) * 255.0).round() as u32);
-                ShaderUniformValue::Color(packed)
+                ShaderUniformValue::Color(pack_rgba_u32(c))
             }
             _ => return Ok(0),
         };
@@ -4276,8 +4389,8 @@ fn camera_screen_to_ray(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     let keys = &state.mts.keys;
     ctx.push_table_fields(
         &[
-            (&keys.origin, Value::Vector(origin)),
-            (&keys.dir, Value::Vector(dir)),
+            (keys.origin(), Value::Vector(origin)),
+            (keys.dir(), Value::Vector(dir)),
         ],
         None,
     )?;
@@ -4298,10 +4411,10 @@ fn camera_world_to_screen(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     };
     ctx.push_table_fields(
         &[
-            (&keys.x, Value::Number(f64::from(sx))),
-            (&keys.y, Value::Number(f64::from(sy))),
-            (&keys.depth, Value::Number(f64::from(depth))),
-            (&keys.visible, Value::Boolean(visible)),
+            (keys.x(), Value::Number(f64::from(sx))),
+            (keys.y(), Value::Number(f64::from(sy))),
+            (keys.depth(), Value::Number(f64::from(depth))),
+            (keys.visible(), Value::Boolean(visible)),
         ],
         None,
     )?;
@@ -4446,69 +4559,24 @@ fn scene_spawn(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
         .map_err(host_err)?;
 
     if let Some(Value::Table(opts)) = opts_val {
-        let mut parent_to_set: Option<Entity3dHandle> = None;
-        let pos_opt = opts
-            .get::<_, Value>(ctx, "position")
-            .ok()
-            .and_then(|v| extract_vec3(ctx, &v));
-        let rot_opt = opts
-            .get::<_, Value>(ctx, "rotation")
-            .ok()
-            .and_then(|v| extract_quat(ctx, &v));
-        let euler_opt = opts
-            .get::<_, Value>(ctx, "euler")
-            .ok()
-            .and_then(|v| extract_vec3(ctx, &v));
-        let scale_opt = opts
-            .get::<_, Value>(ctx, "scale")
-            .ok()
-            .and_then(|v| extract_scale(ctx, &v));
-        let mat_opt = opts
-            .get::<_, Value>(ctx, "material")
-            .ok()
-            .and_then(|v| read_material_handle(ctx, &v));
-        let tint_opt = opts
-            .get::<_, Value>(ctx, "tint")
-            .ok()
-            .and_then(|v| extract_color_linear_rgba(ctx, &v));
-        let vis_opt = opts
-            .get::<_, Value>(ctx, "visible")
-            .ok()
-            .and_then(|v| match v {
-                Value::Boolean(b) => Some(b),
-                _ => None,
-            });
-        let cs_opt = opts
-            .get::<_, Value>(ctx, "castShadow")
-            .ok()
-            .and_then(|v| match v {
-                Value::Boolean(b) => Some(b),
-                _ => None,
-            });
-        let rs_opt = opts
-            .get::<_, Value>(ctx, "receiveShadow")
-            .ok()
-            .and_then(|v| match v {
-                Value::Boolean(b) => Some(b),
-                _ => None,
-            });
-        let col_opt = opts
-            .get::<_, Option<String>>(ctx, "collider")
-            .ok()
-            .flatten();
-        let layer_opt = opts
-            .get::<_, Value>(ctx, "layerMask")
-            .ok()
+        let pos_opt = tbl_get_val(ctx, opts, "position").and_then(|v| extract_vec3(ctx, &v));
+        let rot_opt = tbl_get_val(ctx, opts, "rotation").and_then(|v| extract_quat(ctx, &v));
+        let euler_opt = tbl_get_val(ctx, opts, "euler").and_then(|v| extract_vec3(ctx, &v));
+        let scale_opt = tbl_get_val(ctx, opts, "scale").and_then(|v| extract_scale(ctx, &v));
+        let mat_opt =
+            tbl_get_val(ctx, opts, "material").and_then(|v| read_material_handle(ctx, &v));
+        let tint_opt =
+            tbl_get_val(ctx, opts, "tint").and_then(|v| extract_color_linear_rgba(ctx, &v));
+        let vis_opt = tbl_get_opt_bool(ctx, opts, "visible");
+        let cs_opt = tbl_get_opt_bool(ctx, opts, "castShadow");
+        let rs_opt = tbl_get_opt_bool(ctx, opts, "receiveShadow");
+        let col_opt = tbl_get_opt_str(ctx, opts, "collider");
+        let layer_opt = tbl_get_val(ctx, opts, "layerMask")
             .and_then(|v| val_f64(Some(&v)))
-            .or_else(|| {
-                opts.get::<_, Value>(ctx, "layer")
-                    .ok()
-                    .and_then(|v| val_f64(Some(&v)))
-            });
-        let tag_opt = opts.get::<_, Option<String>>(ctx, "tag").ok().flatten();
-        if let Ok(pv) = opts.get::<_, Value>(ctx, "parent") {
-            parent_to_set = read_entity_handle(ctx, &pv);
-        }
+            .or_else(|| tbl_get_val(ctx, opts, "layer").and_then(|v| val_f64(Some(&v))));
+        let tag_opt = tbl_get_opt_str(ctx, opts, "tag");
+        let parent_to_set =
+            tbl_get_val(ctx, opts, "parent").and_then(|pv| read_entity_handle(ctx, &pv));
 
         {
             let mut w = state.world.borrow_mut();

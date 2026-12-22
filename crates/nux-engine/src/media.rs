@@ -4,7 +4,7 @@
 //! measurement and submits directly via `Renderer::draw_image` with CSS/Rive
 //! `fit` and `alignment` transforms.
 
-use std::collections::HashMap;
+use crate::compact_map::{CompactStringU32Map, CompactU64HashMap};
 use std::rc::Rc;
 
 use nux_kernels::css_layout::replaced::resolve_replaced_size;
@@ -77,9 +77,9 @@ pub struct ImageEntry {
 pub struct MediaTable {
     images: Vec<ImageEntry>,
     free_images: Vec<ImageId>,
-    assets: HashMap<u32, Rc<dyn RenderImage>>,
-    asset_names: HashMap<String, u32>,
-    asset_sizes: HashMap<u32, (f32, f32)>,
+    assets: CompactU64HashMap<u32, Rc<dyn RenderImage>>,
+    asset_names: CompactStringU32Map<u32>,
+    asset_sizes: CompactU64HashMap<u32, (f32, f32)>,
 }
 
 impl MediaTable {
@@ -87,9 +87,9 @@ impl MediaTable {
         Self {
             images: Vec::new(),
             free_images: Vec::new(),
-            assets: HashMap::new(),
-            asset_names: HashMap::new(),
-            asset_sizes: HashMap::new(),
+            assets: CompactU64HashMap::new(),
+            asset_names: CompactStringU32Map::new(),
+            asset_sizes: CompactU64HashMap::new(),
         }
     }
 
@@ -100,7 +100,7 @@ impl MediaTable {
 
     /// Look up a decoded [`RenderImage`] registered under `name` (for `ShaderInputImage`).
     pub fn render_image_by_name(&self, name: &str) -> Option<&dyn RenderImage> {
-        let &id = self.asset_names.get(name)?;
+        let id = self.asset_names.get(name)?;
         self.assets.get(&id).map(|rc| rc.as_ref())
     }
 
@@ -179,7 +179,7 @@ impl MediaTable {
 
     /// Resolve declared or decoded intrinsic `(width, height)` for a named image asset.
     pub fn asset_dims(&self, name: &str) -> Option<(f32, f32)> {
-        let &asset_id = self.asset_names.get(name)?;
+        let asset_id = self.asset_names.get(name)?;
         if let Some(&(w, h)) = self.asset_sizes.get(&asset_id) {
             return Some((w, h));
         }
@@ -263,9 +263,7 @@ impl MediaTable {
         let resolved_asset = match (property, value) {
             (PROP_IMAGE_ASSET_ID, BorrowedValue::Unsigned(v)) => Some(v),
             (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("")) => Some(u32::MAX),
-            (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset(name)) => {
-                self.asset_names.get(name).copied()
-            }
+            (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset(name)) => self.asset_names.get(name),
             _ => None,
         };
         let Some(entry) = self.images.get_mut(id.as_usize()) else {

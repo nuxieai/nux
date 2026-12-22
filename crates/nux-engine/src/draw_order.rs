@@ -6,8 +6,6 @@
 //! ordering, `ClippingShape`, `BoxShadow` spread, `Feather` offsets, and
 //! `TrimPath`/`DashPath` per-paint effect paths.
 
-use std::collections::HashSet;
-
 use nux_kernels::css_layout::paint::{
     BorderStyle, add_overflow_clip, border_marks, box_border, inner_radii,
 };
@@ -17,6 +15,7 @@ use nux_render_api::{
     RenderCanvasHandle, RenderPaint, RenderPaintStyle, Renderer,
 };
 
+use crate::compact_map::{CompactFastU64HashMap, CompactFastU64HashSet};
 use crate::filter::FilterTable;
 use crate::flight::{DepartedRowSnapshot, FlightTable, PaintLayerKey, SnapIsolation};
 use crate::id::{
@@ -190,11 +189,23 @@ enum FlightSlot {
     EndOfContainer(NodeIdx),
 }
 
+type NodeMap<V> = CompactFastU64HashMap<NodeIdx, V>;
+type NodeSet = CompactFastU64HashSet<NodeIdx>;
+
+static EMPTY_NODE_RANKS: NodeMap<usize> = NodeMap::new();
+
+#[inline]
+fn push_node_bucket<V>(map: &mut NodeMap<Vec<V>>, key: NodeIdx, value: V) {
+    if let Some(bucket) = map.get_or_default(key) {
+        bucket.push(value);
+    }
+}
+
 #[derive(Default)]
 struct LiftedFlightPlan {
-    before: FastMap<NodeIdx, Vec<NodeIdx>>,
-    at_or_after: FastMap<NodeIdx, Vec<NodeIdx>>,
-    end_of_container: FastMap<NodeIdx, Vec<NodeIdx>>,
+    before: NodeMap<Vec<NodeIdx>>,
+    at_or_after: NodeMap<Vec<NodeIdx>>,
+    end_of_container: NodeMap<Vec<NodeIdx>>,
     signature: Vec<(NodeIdx, FlightSlot)>,
 }
 
@@ -224,7 +235,7 @@ impl LiftedFlightPlan {
         flights: &FlightTable,
         shaders: &ShaderTable,
         filters: &FilterTable,
-        owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+        owner_to_clips: &NodeMap<Vec<u32>>,
         clips: &[ClipEntry],
         ctxs: &[StackingCtx],
     ) -> Self {
@@ -240,11 +251,10 @@ impl LiftedFlightPlan {
         }
 
         type SuffixMinEntry = Option<(usize, NodeIdx)>;
-        let mut rank_cache: FastMap<NodeIdx, FastMap<NodeIdx, usize>> = FastMap::default();
-        let mut local_rank_cache: FastMap<NodeIdx, FastMap<NodeIdx, usize>> = FastMap::default();
-        let mut row_isolation_cache: FastMap<NodeIdx, (bool, bool, bool, bool)> =
-            FastMap::default();
-        let mut iso_cache: FastMap<NodeIdx, NodeIsolation> = FastMap::default();
+        let mut rank_cache: NodeMap<NodeMap<usize>> = NodeMap::new();
+        let mut local_rank_cache: NodeMap<NodeMap<usize>> = NodeMap::new();
+        let mut row_isolation_cache: NodeMap<(bool, bool, bool, bool)> = NodeMap::new();
+        let mut iso_cache: NodeMap<NodeIsolation> = NodeMap::new();
         let mut suffix_prefix_cache: FastMap<
             (usize, NodeIdx, bool),
             (Vec<SuffixMinEntry>, Vec<Option<usize>>),
@@ -252,9 +262,9 @@ impl LiftedFlightPlan {
 
         let mut case_a: Vec<(PendingEntry, NodeIdx)> = Vec::new();
         let mut case_b: Vec<(PendingEntry, NodeIdx)> = Vec::new();
-        let mut before_buckets: FastMap<NodeIdx, Vec<PendingEntry>> = FastMap::default();
-        let mut after_buckets: FastMap<NodeIdx, Vec<PendingEntry>> = FastMap::default();
-        let mut end_buckets: FastMap<NodeIdx, Vec<PendingEntry>> = FastMap::default();
+        let mut before_buckets: NodeMap<Vec<PendingEntry>> = NodeMap::new();
+        let mut after_buckets: NodeMap<Vec<PendingEntry>> = NodeMap::new();
+        let mut end_buckets: NodeMap<Vec<PendingEntry>> = NodeMap::new();
 
         for (flight_idx, f) in lifted.iter().enumerate() {
             let upper_row = match (f.from_row_root, f.to_row_root) {
@@ -281,7 +291,7 @@ impl LiftedFlightPlan {
             };
 
             if f.anchor == NodeIdx::ROOT || !tree.is_idx_alive(f.anchor) {
-                end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
+                push_node_bucket(&mut end_buckets, NodeIdx::ROOT, entry);
                 continue;
             }
 
@@ -292,23 +302,23 @@ impl LiftedFlightPlan {
                     && collect_direct_shader_effects(tree, shaders, ur).is_empty()
                     && filters.active_element_filter_for(ur, tree, None).is_none();
                 if !ur_safe {
-                    end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
+                    push_node_bucket(&mut end_buckets, NodeIdx::ROOT, entry);
                 } else if is_ancestor_or_eq(tree, ur, f.anchor) {
                     if has_asleep_or_collapsed_chain(tree, f.anchor) {
-                        end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
+                        push_node_bucket(&mut end_buckets, NodeIdx::ROOT, entry);
                     } else {
                         let host = highest_hoist_ancestor(
                             tree, transforms, flights, shaders, filters, f.anchor, ur,
                         )
                         .unwrap_or(f.anchor);
-                        after_buckets.entry(host).or_default().push(entry);
+                        push_node_bucket(&mut after_buckets, host, entry);
                         case_a.push((entry, host));
                     }
                 } else {
                     case_b.push((entry, ur));
                 }
             } else if has_asleep_or_collapsed_chain(tree, f.anchor) {
-                end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
+                push_node_bucket(&mut end_buckets, NodeIdx::ROOT, entry);
             } else {
                 let host = highest_hoist_ancestor(
                     tree,
@@ -320,7 +330,7 @@ impl LiftedFlightPlan {
                     NodeIdx::ROOT,
                 )
                 .unwrap_or(f.anchor);
-                after_buckets.entry(host).or_default().push(entry);
+                push_node_bucket(&mut after_buckets, host, entry);
             }
         }
 
@@ -334,7 +344,7 @@ impl LiftedFlightPlan {
         //    `upper_row`) when no valid pre-move slot for `upper_row` exists.
         // Collect Case-B vacated elements so escaped ROOT-scope successor lookup
         // excludes every moved element and its descendants at their destination rows.
-        let vacated_elements: HashSet<NodeIdx> = case_b
+        let vacated_elements: NodeSet = case_b
             .iter()
             .filter_map(|(e, _)| lifted.get(e.flight_idx).map(|f| f.element))
             .collect();
@@ -360,33 +370,39 @@ impl LiftedFlightPlan {
                 // Cache `ur`'s isolation & clip flags once per `ur` so `has_active_direct_shader_effect`
                 // never re-scans `ur`'s children per flight.
                 let (ur_collects_z0, ur_collects_nonzero, ur_collects_above, ur_clips) =
-                    *row_isolation_cache.entry(ur).or_insert_with(|| {
-                        let ur_is_ctx = ur == NodeIdx::ROOT
-                            || tree.flags(ur).contains(NodeFlags::IS_STACKING_CTX);
-                        let (collects_z0, collects_nonzero, collects_above) = if ur_is_ctx {
-                            (true, true, true)
-                        } else {
-                            let ur_iso = *iso_cache.entry(ur).or_insert_with(|| {
-                                node_isolation_kind(
-                                    tree,
-                                    layout,
-                                    shaders,
-                                    owner_to_clips,
-                                    clips,
-                                    ur,
+                    row_isolation_cache
+                        .get_or_insert_with(ur, || {
+                            let ur_is_ctx = ur == NodeIdx::ROOT
+                                || tree.flags(ur).contains(NodeFlags::IS_STACKING_CTX);
+                            let (collects_z0, collects_nonzero, collects_above) = if ur_is_ctx {
+                                (true, true, true)
+                            } else {
+                                let ur_iso = iso_cache
+                                    .get_or_insert_with(ur, || {
+                                        node_isolation_kind(
+                                            tree,
+                                            layout,
+                                            shaders,
+                                            owner_to_clips,
+                                            clips,
+                                            ur,
+                                        )
+                                    })
+                                    .copied()
+                                    .unwrap_or(NodeIsolation::None);
+                                (
+                                    ur_iso != NodeIsolation::None
+                                        || is_positioned_box(tree, layout, ur),
+                                    ur_iso != NodeIsolation::None,
+                                    ur_iso == NodeIsolation::Full,
                                 )
-                            });
-                            (
-                                ur_iso != NodeIsolation::None
-                                    || is_positioned_box(tree, layout, ur),
-                                ur_iso != NodeIsolation::None,
-                                ur_iso == NodeIsolation::Full,
-                            )
-                        };
-                        let clips_self = is_clipping_box_flags(tree, ur)
-                            || has_active_shape_clip(owner_to_clips, clips, tree, ur);
-                        (collects_z0, collects_nonzero, collects_above, clips_self)
-                    });
+                            };
+                            let clips_self = is_clipping_box_flags(tree, ur)
+                                || has_active_shape_clip(owner_to_clips, clips, tree, ur);
+                            (collects_z0, collects_nonzero, collects_above, clips_self)
+                        })
+                        .copied()
+                        .unwrap_or((false, false, false, false));
                 let node_escaped_ur = match slot.row_boundary_key.layer {
                     3 => !ur_collects_above,
                     0 => !ur_collects_nonzero,
@@ -394,7 +410,7 @@ impl LiftedFlightPlan {
                     2 => !ur_collects_z0,
                     _ => false,
                 };
-                let ranks: &FastMap<NodeIdx, usize> = if node_escaped_ur {
+                let ranks: &NodeMap<usize> = if node_escaped_ur {
                     cached_css_paint_ranks(
                         tree,
                         layout,
@@ -435,7 +451,7 @@ impl LiftedFlightPlan {
                         )
                 };
                 let dep_key_at =
-                    |lca: NodeIdx, cache: &mut FastMap<NodeIdx, NodeIsolation>| -> PaintLayerKey {
+                    |lca: NodeIdx, cache: &mut NodeMap<NodeIsolation>| -> PaintLayerKey {
                         match paint_host {
                             Some(ph) if is_ancestor_or_eq(tree, ph, lca) => slot.host_key,
                             Some(ph) => effective_layer_to_ancestor(
@@ -456,7 +472,7 @@ impl LiftedFlightPlan {
                 // after `Move` now paints its own background AFTER its negative-z children,
                 // so it must not stay in `min_bg_rank` or hoist negative-z flights after it.
                 let bg_now_paints_after_neg =
-                    |anc: NodeIdx, cache: &mut FastMap<NodeIdx, NodeIsolation>| -> bool {
+                    |anc: NodeIdx, cache: &mut NodeMap<NodeIsolation>| -> bool {
                         anc != NodeIdx::ROOT
                             && is_enclosing_host(anc)
                             && tree.flags(anc).contains(NodeFlags::IS_STACKING_CTX)
@@ -594,7 +610,7 @@ impl LiftedFlightPlan {
                 let mut max_unraised_pred_rank: Option<Option<usize>> = None;
                 let mut is_valid_successor = |cand: NodeIdx,
                                               cur_rank: usize,
-                                              cache: &mut FastMap<NodeIdx, NodeIsolation>|
+                                              cache: &mut NodeMap<NodeIsolation>|
                  -> bool {
                     if min_bg_rank.is_some_and(|min_rank| cur_rank <= min_rank) {
                         return false;
@@ -929,12 +945,12 @@ impl LiftedFlightPlan {
                                     .is_some_and(|&r| r < slot.departed_rank)
                                     && !bg_now_paints_after_neg(host, &mut iso_cache)
                                 {
-                                    after_buckets.entry(host).or_default().push(entry);
+                                    push_node_bucket(&mut after_buckets, host, entry);
                                 } else {
-                                    before_buckets.entry(host).or_default().push(entry);
+                                    push_node_bucket(&mut before_buckets, host, entry);
                                 }
                             } else {
-                                after_buckets.entry(prev_neg).or_default().push(entry);
+                                push_node_bucket(&mut after_buckets, prev_neg, entry);
                             }
                         } else {
                             let stop_at = if is_ancestor_or_eq(tree, ur, cand) {
@@ -952,12 +968,12 @@ impl LiftedFlightPlan {
                                     .is_some_and(|&r| r < slot.departed_rank)
                                     && !bg_now_paints_after_neg(host, &mut iso_cache)
                                 {
-                                    after_buckets.entry(host).or_default().push(entry);
+                                    push_node_bucket(&mut after_buckets, host, entry);
                                 } else {
-                                    before_buckets.entry(host).or_default().push(entry);
+                                    push_node_bucket(&mut before_buckets, host, entry);
                                 }
                             } else {
-                                before_buckets.entry(cand).or_default().push(entry);
+                                push_node_bucket(&mut before_buckets, cand, entry);
                             }
                         }
                     } else {
@@ -1020,21 +1036,21 @@ impl LiftedFlightPlan {
                                     .is_none_or(|&r| r < slot.departed_rank)
                                 && !bg_now_paints_after_neg(host, &mut iso_cache)
                             {
-                                after_buckets.entry(host).or_default().push(entry);
+                                push_node_bucket(&mut after_buckets, host, entry);
                             } else {
-                                before_buckets.entry(host).or_default().push(entry);
+                                push_node_bucket(&mut before_buckets, host, entry);
                             }
                         } else {
-                            before_buckets.entry(cand).or_default().push(entry);
+                            push_node_bucket(&mut before_buckets, cand, entry);
                         }
                     }
                 } else if node_escaped_ur
                     && (slot.row_boundary_key.layer == 3
                         || (slot.row_boundary_key.layer == 2 && slot.row_boundary_key.z_index > 0))
                 {
-                    end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
+                    push_node_bucket(&mut end_buckets, NodeIdx::ROOT, entry);
                 } else {
-                    end_buckets.entry(ur).or_default().push(entry);
+                    push_node_bucket(&mut end_buckets, ur, entry);
                 }
                 continue;
             }
@@ -1099,16 +1115,16 @@ impl LiftedFlightPlan {
                 }
             }
             if let Some((_, _, host)) = chosen_host {
-                before_buckets.entry(host).or_default().push(entry);
+                push_node_bucket(&mut before_buckets, host, entry);
             } else {
-                end_buckets.entry(ur).or_default().push(entry);
+                push_node_bucket(&mut end_buckets, ur, entry);
             }
         }
 
         let sort_bucket =
             |entries: &mut Vec<PendingEntry>,
              prefer_upper: bool,
-             cache: &mut FastMap<NodeIdx, FastMap<NodeIdx, usize>>| {
+             cache: &mut NodeMap<NodeMap<usize>>| {
                 if entries.len() <= 1 {
                     return;
                 }
@@ -1293,7 +1309,7 @@ impl LiftedFlightPlan {
         let mut plan = Self::default();
         let mut sig_keys: Vec<(u8, u32, FlightSlot, Vec<NodeIdx>)> = Vec::new();
 
-        for (host, mut entries) in before_buckets {
+        for (host, mut entries) in before_buckets.drain_pairs() {
             sort_bucket(&mut entries, false, &mut rank_cache);
             let nodes: Vec<NodeIdx> = entries
                 .into_iter()
@@ -1302,7 +1318,7 @@ impl LiftedFlightPlan {
             sig_keys.push((0, host.0, FlightSlot::Before(host), nodes.clone()));
             plan.before.insert(host, nodes);
         }
-        for (host, mut entries) in after_buckets {
+        for (host, mut entries) in after_buckets.drain_pairs() {
             sort_bucket(&mut entries, true, &mut rank_cache);
             let nodes: Vec<NodeIdx> = entries
                 .into_iter()
@@ -1311,7 +1327,7 @@ impl LiftedFlightPlan {
             sig_keys.push((1, host.0, FlightSlot::AtOrAfter(host), nodes.clone()));
             plan.at_or_after.insert(host, nodes);
         }
-        for (container, mut entries) in end_buckets {
+        for (container, mut entries) in end_buckets.drain_pairs() {
             sort_bucket(&mut entries, false, &mut rank_cache);
             let nodes: Vec<NodeIdx> = entries
                 .into_iter()
@@ -1365,19 +1381,22 @@ fn node_escapes_parent(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     ctxs: &[StackingCtx],
-    iso_cache: &mut FastMap<NodeIdx, NodeIsolation>,
+    iso_cache: &mut NodeMap<NodeIsolation>,
 ) -> bool {
     if parent == NodeIdx::ROOT || tree.flags(parent).contains(NodeFlags::IS_STACKING_CTX) {
         return false;
     }
     let parent_ctx = tree.stacking_ctx(parent);
     let (layer, z_index, _, _) = sibling_paint_key(tree, layout, ctxs, parent_ctx, node, 0);
-    let iso = *iso_cache.entry(parent).or_insert_with(|| {
-        node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, parent)
-    });
+    let iso = iso_cache
+        .get_or_insert_with(parent, || {
+            node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, parent)
+        })
+        .copied()
+        .unwrap_or(NodeIsolation::None);
     match iso {
         NodeIsolation::Full => false,
         NodeIsolation::ClipAllowsAbove => layer == 3,
@@ -1440,10 +1459,10 @@ fn effective_layer_to_ancestor(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     ctxs: &[StackingCtx],
-    iso_cache: &mut FastMap<NodeIdx, NodeIsolation>,
+    iso_cache: &mut NodeMap<NodeIsolation>,
 ) -> PaintLayerKey {
     effective_layer_walk(
         node,
@@ -1469,10 +1488,10 @@ fn effective_layer_and_pred_trap(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     ctxs: &[StackingCtx],
-    iso_cache: &mut FastMap<NodeIdx, NodeIsolation>,
+    iso_cache: &mut NodeMap<NodeIsolation>,
 ) -> (PaintLayerKey, Option<NodeIdx>) {
     effective_layer_walk(
         node,
@@ -1496,10 +1515,10 @@ fn effective_layer_walk(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     ctxs: &[StackingCtx],
-    iso_cache: &mut FastMap<NodeIdx, NodeIsolation>,
+    iso_cache: &mut NodeMap<NodeIsolation>,
 ) -> (PaintLayerKey, Option<NodeIdx>) {
     let mut parent = tree.parent(node);
     let parent_ctx = if parent.is_some() {
@@ -1516,9 +1535,12 @@ fn effective_layer_walk(
         let escapes_anc = if tree.flags(parent).contains(NodeFlags::IS_STACKING_CTX) {
             false
         } else {
-            let anc_iso = *iso_cache.entry(parent).or_insert_with(|| {
-                node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, parent)
-            });
+            let anc_iso = iso_cache
+                .get_or_insert_with(parent, || {
+                    node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, parent)
+                })
+                .copied()
+                .unwrap_or(NodeIsolation::None);
             match anc_iso {
                 NodeIsolation::Full => false,
                 NodeIsolation::ClipAllowsAbove => layer == 3,
@@ -1654,7 +1676,7 @@ fn resolve_clip_shape_node(tree: &TreeTable, src: NodeIdx) -> Option<NodeIdx> {
 
 #[inline]
 fn has_active_shape_clip(
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     tree: &TreeTable,
     owner: NodeIdx,
@@ -1718,7 +1740,7 @@ fn node_isolation_kind(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     node: NodeIdx,
 ) -> NodeIsolation {
@@ -1769,12 +1791,12 @@ fn later_row_in_paint_order(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     ctxs: &[StackingCtx],
     a: NodeIdx,
     b: NodeIdx,
-    rank_cache: &mut FastMap<NodeIdx, FastMap<NodeIdx, usize>>,
+    rank_cache: &mut NodeMap<NodeMap<usize>>,
 ) -> NodeIdx {
     if a == b {
         return a;
@@ -1801,22 +1823,24 @@ fn later_row_in_paint_order(
                 .then(ka.3.cmp(&kb.3));
         return if ord.is_gt() { a } else { b };
     }
-    let root_ranks = rank_cache.entry(NodeIdx::ROOT).or_insert_with(|| {
-        let mut ranks = FastMap::default();
-        let mut next_rank = 0usize;
-        assign_css_paint_ranks(
-            tree,
-            layout,
-            shaders,
-            owner_to_clips,
-            clips,
-            ctxs,
-            NodeIdx::ROOT,
-            &mut next_rank,
-            &mut ranks,
-        );
-        ranks
-    });
+    let root_ranks = rank_cache
+        .get_or_insert_with(NodeIdx::ROOT, || {
+            let mut ranks = NodeMap::new();
+            let mut next_rank = 0usize;
+            assign_css_paint_ranks(
+                tree,
+                layout,
+                shaders,
+                owner_to_clips,
+                clips,
+                ctxs,
+                NodeIdx::ROOT,
+                &mut next_rank,
+                &mut ranks,
+            );
+            ranks
+        })
+        .map_or(&EMPTY_NODE_RANKS, |r| &*r);
     let ra = root_ranks.get(&a).copied().unwrap_or(0);
     let rb = root_ranks.get(&b).copied().unwrap_or(0);
     if ra > rb { a } else { b }
@@ -1827,28 +1851,30 @@ fn cached_css_paint_ranks<'a>(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     ctxs: &[StackingCtx],
     root: NodeIdx,
-    cache: &'a mut FastMap<NodeIdx, FastMap<NodeIdx, usize>>,
-) -> &'a FastMap<NodeIdx, usize> {
-    cache.entry(root).or_insert_with(|| {
-        let mut ranks = FastMap::default();
-        let mut next_rank = 0usize;
-        assign_css_paint_ranks(
-            tree,
-            layout,
-            shaders,
-            owner_to_clips,
-            clips,
-            ctxs,
-            root,
-            &mut next_rank,
-            &mut ranks,
-        );
-        ranks
-    })
+    cache: &'a mut NodeMap<NodeMap<usize>>,
+) -> &'a NodeMap<usize> {
+    cache
+        .get_or_insert_with(root, || {
+            let mut ranks = NodeMap::new();
+            let mut next_rank = 0usize;
+            assign_css_paint_ranks(
+                tree,
+                layout,
+                shaders,
+                owner_to_clips,
+                clips,
+                ctxs,
+                root,
+                &mut next_rank,
+                &mut ranks,
+            );
+            ranks
+        })
+        .map_or(&EMPTY_NODE_RANKS, |r| &*r)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1856,28 +1882,30 @@ fn cached_css_local_paint_ranks<'a>(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     ctxs: &[StackingCtx],
     root: NodeIdx,
-    cache: &'a mut FastMap<NodeIdx, FastMap<NodeIdx, usize>>,
-) -> &'a FastMap<NodeIdx, usize> {
-    cache.entry(root).or_insert_with(|| {
-        let mut ranks = FastMap::default();
-        let mut next_rank = 0usize;
-        assign_css_local_paint_ranks(
-            tree,
-            layout,
-            shaders,
-            owner_to_clips,
-            clips,
-            ctxs,
-            root,
-            &mut next_rank,
-            &mut ranks,
-        );
-        ranks
-    })
+    cache: &'a mut NodeMap<NodeMap<usize>>,
+) -> &'a NodeMap<usize> {
+    cache
+        .get_or_insert_with(root, || {
+            let mut ranks = NodeMap::new();
+            let mut next_rank = 0usize;
+            assign_css_local_paint_ranks(
+                tree,
+                layout,
+                shaders,
+                owner_to_clips,
+                clips,
+                ctxs,
+                root,
+                &mut next_rank,
+                &mut ranks,
+            );
+            ranks
+        })
+        .map_or(&EMPTY_NODE_RANKS, |r| &*r)
 }
 
 /// Assign monotonically increasing CSS paint-order ranks to `root` and only the
@@ -1889,12 +1917,12 @@ fn assign_css_local_paint_ranks(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     ctxs: &[StackingCtx],
     root: NodeIdx,
     next_rank: &mut usize,
-    out: &mut FastMap<NodeIdx, usize>,
+    out: &mut NodeMap<usize>,
 ) {
     let root_is_ctx =
         root == NodeIdx::ROOT || tree.flags(root).contains(NodeFlags::IS_STACKING_CTX);
@@ -1938,12 +1966,12 @@ fn assign_css_paint_ranks(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     ctxs: &[StackingCtx],
     root: NodeIdx,
     next_rank: &mut usize,
-    out: &mut FastMap<NodeIdx, usize>,
+    out: &mut NodeMap<usize>,
 ) {
     assign_css_paint_ranks_inner(
         tree,
@@ -1966,7 +1994,7 @@ fn hoist_rank_escaped(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     ctxs: &[StackingCtx],
     parent: NodeIdx,
@@ -2046,7 +2074,7 @@ fn assign_css_paint_ranks_inner(
     tree: &TreeTable,
     layout: &LayoutTable,
     shaders: &ShaderTable,
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     ctxs: &[StackingCtx],
     root: NodeIdx,
@@ -2054,7 +2082,7 @@ fn assign_css_paint_ranks_inner(
     collect_nonzero: bool,
     collect_above: bool,
     next_rank: &mut usize,
-    out: &mut FastMap<NodeIdx, usize>,
+    out: &mut NodeMap<usize>,
 ) {
     if !tree.is_idx_alive(root) {
         return;
@@ -2088,7 +2116,7 @@ fn assign_css_paint_ranks_inner(
         tree: &TreeTable,
         layout: &LayoutTable,
         shaders: &ShaderTable,
-        owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+        owner_to_clips: &NodeMap<Vec<u32>>,
         clips: &[ClipEntry],
         ctxs: &[StackingCtx],
         parent: NodeIdx,
@@ -2357,8 +2385,8 @@ pub struct DrawOrder {
     above_ctx_count: usize,
     clips: Vec<ClipEntry>,
     free_clips: Vec<u32>,
-    owner_to_clips: FastMap<NodeIdx, Vec<u32>>,
-    source_to_clips: FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: NodeMap<Vec<u32>>,
+    source_to_clips: NodeMap<Vec<u32>>,
     scratch_neg: Vec<(i32, usize, StackingCtxId)>,
     scratch_z0: Vec<Z0Entry>,
     scratch_pos: Vec<(i32, usize, StackingCtxId)>,
@@ -2409,7 +2437,7 @@ struct ActiveOffscreenCapture {
     /// Nesting depth of active Backdrop Root captures (`0` = root `SceneTex`).
     backdrop_depth: u8,
     /// Pre-blurred backdrop textures coalesced during a mid-canvas split.
-    coalesced_backdrops: FastMap<NodeIdx, CoalescedBackdrop>,
+    coalesced_backdrops: NodeMap<CoalescedBackdrop>,
     world: Mat2D,
     /// Inherited render opacity of the capture owner (applied once at composite time).
     opacity: f32,
@@ -2446,8 +2474,8 @@ fn unwind_effect_stack(stack: &mut Vec<ActiveOffscreenCapture>) {
     }
 }
 
-fn build_marker_ancestors(tree: &TreeTable, marker_nodes: &[NodeIdx]) -> HashSet<NodeIdx> {
-    let mut ancestors = HashSet::new();
+fn build_marker_ancestors(tree: &TreeTable, marker_nodes: &[NodeIdx]) -> NodeSet {
+    let mut ancestors = NodeSet::new();
     for &marker in marker_nodes {
         let mut cursor = marker;
         while cursor.is_some() && ancestors.insert(cursor) {
@@ -2492,8 +2520,8 @@ impl DrawOrder {
             above_ctx_count: 0,
             clips: Vec::new(),
             free_clips: Vec::new(),
-            owner_to_clips: FastMap::default(),
-            source_to_clips: FastMap::default(),
+            owner_to_clips: NodeMap::new(),
+            source_to_clips: NodeMap::new(),
             scratch_neg: Vec::new(),
             scratch_z0: Vec::new(),
             scratch_pos: Vec::new(),
@@ -2686,7 +2714,7 @@ impl DrawOrder {
         layout: &LayoutTable,
         shaders: &ShaderTable,
     ) -> DepartedRowSnapshot {
-        let mut ranks = FastMap::default();
+        let mut ranks = NodeMap::new();
         let mut next_rank = 0usize;
         assign_css_paint_ranks(
             tree,
@@ -2700,7 +2728,7 @@ impl DrawOrder {
             &mut ranks,
         );
         let mut slots: Vec<Option<NodeId>> = vec![None; next_rank];
-        for (node, rank) in ranks {
+        for (node, &rank) in ranks.iter() {
             if !is_paintable_sibling_kind(tree.kind(node)) {
                 continue;
             }
@@ -2865,7 +2893,7 @@ impl DrawOrder {
             self.clips.push(entry);
             id
         };
-        self.owner_to_clips.entry(owner_node).or_default().push(id);
+        push_node_bucket(&mut self.owner_to_clips, owner_node, id);
         id
     }
 
@@ -2974,7 +3002,7 @@ impl DrawOrder {
                         self.detach_clip_source(id, old_src);
                     }
                     if let Some(new_src) = resolved_source {
-                        self.source_to_clips.entry(new_src).or_default().push(id);
+                        push_node_bucket(&mut self.source_to_clips, new_src, id);
                     }
                     true
                 } else {
@@ -3568,7 +3596,7 @@ impl DrawOrder {
         filters: &FilterTable,
         plan: &LiftedFlightPlan,
         marker_nodes: &[NodeIdx],
-        marker_ancestors: &HashSet<NodeIdx>,
+        marker_ancestors: &NodeSet,
         out: &mut Vec<InterleavedDrawOp>,
     ) {
         let Some(owner) = self
@@ -3977,7 +4005,7 @@ impl DrawOrder {
         child: NodeIdx,
         current_ctx: StackingCtxId,
         marker_nodes: &[NodeIdx],
-        marker_ancestors: &HashSet<NodeIdx>,
+        marker_ancestors: &NodeSet,
         out: &mut Vec<InterleavedDrawOp>,
         neg_ctxs: Option<&mut Vec<(i32, usize, StackingCtxId)>>,
         pos_z0: &mut Vec<Z0Entry>,
@@ -4354,7 +4382,7 @@ impl DrawOrder {
         node: NodeIdx,
         current_ctx: StackingCtxId,
         marker_nodes: &[NodeIdx],
-        marker_ancestors: &HashSet<NodeIdx>,
+        marker_ancestors: &NodeSet,
         out: &mut Vec<InterleavedDrawOp>,
     ) {
         let mut unused_z0 = Vec::new();
@@ -4392,7 +4420,7 @@ impl DrawOrder {
         parent: NodeIdx,
         current_ctx: StackingCtxId,
         marker_nodes: &[NodeIdx],
-        marker_ancestors: &HashSet<NodeIdx>,
+        marker_ancestors: &NodeSet,
         out: &mut Vec<InterleavedDrawOp>,
         mut neg_ctxs: Option<&mut Vec<(i32, usize, StackingCtxId)>>,
         pos_z0: &mut Vec<Z0Entry>,
@@ -4596,7 +4624,7 @@ impl DrawOrder {
                         capture_xform,
                         clip_base_len: 0,
                         backdrop_depth: 0,
-                        coalesced_backdrops: FastMap::default(),
+                        coalesced_backdrops: NodeMap::new(),
                         world: Mat2D::default(),
                         opacity: 1.0,
                         world_opacity: 1.0,
@@ -5210,7 +5238,7 @@ impl DrawOrder {
                         capture_xform,
                         clip_base_len: clip_stack.len(),
                         backdrop_depth: next_backdrop_depth,
-                        coalesced_backdrops: FastMap::default(),
+                        coalesced_backdrops: NodeMap::new(),
                         world,
                         opacity: composite_opacity,
                         world_opacity,
@@ -5445,7 +5473,7 @@ impl DrawOrder {
                     capture_xform,
                     clip_base_len: clip_stack.len(),
                     backdrop_depth: next_backdrop_depth,
-                    coalesced_backdrops: FastMap::default(),
+                    coalesced_backdrops: NodeMap::new(),
                     world,
                     opacity: composite_opacity,
                     world_opacity,
@@ -5643,7 +5671,7 @@ impl DrawOrder {
                     capture_xform,
                     clip_base_len: clip_stack.len(),
                     backdrop_depth: next_backdrop_depth,
-                    coalesced_backdrops: FastMap::default(),
+                    coalesced_backdrops: NodeMap::new(),
                     world,
                     opacity: composite_opacity,
                     world_opacity,
@@ -5763,7 +5791,7 @@ impl DrawOrder {
                                     capture_xform,
                                     clip_base_len: clip_stack.len(),
                                     backdrop_depth: 0,
-                                    coalesced_backdrops: FastMap::default(),
+                                    coalesced_backdrops: NodeMap::new(),
                                     world: Mat2D::default(),
                                     opacity: 1.0,
                                     world_opacity: 1.0,
@@ -5886,7 +5914,7 @@ impl DrawOrder {
                     capture_xform,
                     clip_base_len: clip_stack.len(),
                     backdrop_depth: next_backdrop_depth,
-                    coalesced_backdrops: FastMap::default(),
+                    coalesced_backdrops: NodeMap::new(),
                     world,
                     opacity: 1.0,
                     world_opacity: parent_world_opacity.min(world_opacity),
@@ -7385,7 +7413,7 @@ fn apply_feather_offset(world: Mat2D, feather: Option<crate::shape::FeatherSpec>
 
 #[inline]
 fn push_node_shape_clips(
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     tree: &TreeTable,
     node: NodeIdx,
@@ -7430,7 +7458,7 @@ fn hoist_escaped_ctxs(
     flights: &FlightTable,
     shaders: &ShaderTable,
     ctxs: &[StackingCtx],
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     plan: &LiftedFlightPlan,
     parent: NodeIdx,
@@ -7519,7 +7547,7 @@ fn emit_node_ops(
     flights: &FlightTable,
     shaders: &ShaderTable,
     ctxs: &[StackingCtx],
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     plan: &LiftedFlightPlan,
     child: NodeIdx,
@@ -7793,7 +7821,7 @@ fn emit_positioned_auto_ops(
     flights: &FlightTable,
     shaders: &ShaderTable,
     ctxs: &[StackingCtx],
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     plan: &LiftedFlightPlan,
     node: NodeIdx,
@@ -7828,7 +7856,7 @@ fn collect_subtree_ops(
     flights: &FlightTable,
     shaders: &ShaderTable,
     ctxs: &[StackingCtx],
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     plan: &LiftedFlightPlan,
     parent: NodeIdx,
@@ -8028,7 +8056,7 @@ fn collect_lifted_node_ops(
     shaders: &ShaderTable,
     filters: &FilterTable,
     ctxs: &[StackingCtx],
-    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &NodeMap<Vec<u32>>,
     clips: &[ClipEntry],
     node: NodeIdx,
     out: &mut Vec<DrawOp>,

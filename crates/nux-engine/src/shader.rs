@@ -21,7 +21,10 @@ use nux_render_api::{
     ShaderInterface, ShaderUniformValue, estimate_multipass_target_bytes, geometry_from_params,
 };
 
-use crate::id::{FastMap, NodeIdx, ShaderId, VideoId};
+use crate::compact_map::{
+    CompactFastU64U32Map, CompactStringU32Map, CompactU64HashMap,
+};
+use crate::id::{NodeIdx, ShaderId, VideoId};
 use crate::media::MediaTable;
 use crate::nxcb::BorrowedValue;
 use crate::tree::TreeTable;
@@ -204,7 +207,7 @@ pub struct ShaderEntry {
     pub draw_count: u64,
     pub last_error: Option<String>,
     pub(crate) surface_state: ShaderHookSurfaceState,
-    pub(crate) pass_states: HashMap<u32, ShaderHookSurfaceState>,
+    pub(crate) pass_states: CompactU64HashMap<u32, ShaderHookSurfaceState>,
     pub(crate) glyph_states: Vec<ShaderHookSurfaceState>,
 }
 
@@ -220,17 +223,17 @@ pub struct ShaderAdvanceStats {
 
 /// Flat DOD shader table owned by [`crate::EngineScene`].
 pub struct ShaderTable {
-    assets: HashMap<u32, RegisteredShaderAsset>,
-    asset_names: HashMap<String, u32>,
+    assets: CompactU64HashMap<u32, RegisteredShaderAsset>,
+    asset_names: CompactStringU32Map<u32>,
     shaders: Vec<ShaderEntry>,
     free_shaders: Vec<ShaderId>,
     inputs: Vec<ShaderInputSlot>,
     free_inputs: Vec<u32>,
     passes: Vec<ShaderPassEntry>,
     free_passes: Vec<u32>,
-    owner_to_effect: FastMap<NodeIdx, ShaderId>,
-    owner_to_paint: FastMap<NodeIdx, ShaderId>,
-    node_to_shader: FastMap<NodeIdx, ShaderId>,
+    owner_to_effect: CompactFastU64U32Map<NodeIdx, ShaderId>,
+    owner_to_paint: CompactFastU64U32Map<NodeIdx, ShaderId>,
+    node_to_shader: CompactFastU64U32Map<NodeIdx, ShaderId>,
     gpu_cache: ShaderHookGpuCache,
     pixel_ratio: f32,
     pub(crate) flush_ore_before_draw: bool,
@@ -245,17 +248,17 @@ impl Default for ShaderTable {
 impl ShaderTable {
     pub fn new() -> Self {
         Self {
-            assets: HashMap::new(),
-            asset_names: HashMap::new(),
+            assets: CompactU64HashMap::new(),
+            asset_names: CompactStringU32Map::new(),
             shaders: Vec::new(),
             free_shaders: Vec::new(),
             inputs: Vec::new(),
             free_inputs: Vec::new(),
             passes: Vec::new(),
             free_passes: Vec::new(),
-            owner_to_effect: FastMap::default(),
-            owner_to_paint: FastMap::default(),
-            node_to_shader: FastMap::default(),
+            owner_to_effect: CompactFastU64U32Map::new(),
+            owner_to_paint: CompactFastU64U32Map::new(),
+            node_to_shader: CompactFastU64U32Map::new(),
             gpu_cache: ShaderHookGpuCache::new(),
             pixel_ratio: 1.0,
             flush_ore_before_draw: false,
@@ -351,9 +354,9 @@ impl ShaderTable {
                 for gs in &mut s.glyph_states {
                     gs.invalidate_feedback_history();
                 }
-                for ps in s.pass_states.values_mut() {
+                s.pass_states.for_each_mut(|_, ps| {
                     ps.invalidate_feedback_history();
-                }
+                });
                 s.dirty = true;
                 s.last_error = None;
             }
@@ -439,7 +442,7 @@ impl ShaderTable {
             draw_count: 0,
             last_error: None,
             surface_state: ShaderHookSurfaceState::default(),
-            pass_states: HashMap::new(),
+            pass_states: CompactU64HashMap::new(),
             glyph_states: Vec::new(),
         };
         let id = if let Some(reused) = self.free_shaders.pop() {
@@ -475,12 +478,12 @@ impl ShaderTable {
         entry.alive = false;
         self.node_to_shader.remove(&entry.node);
         if entry.role == ShaderNodeRole::Effect
-            && self.owner_to_effect.get(&entry.owner_node) == Some(&id)
+            && self.owner_to_effect.get(&entry.owner_node) == Some(id)
         {
             self.owner_to_effect.remove(&entry.owner_node);
         }
         if entry.role == ShaderNodeRole::Paint
-            && self.owner_to_paint.get(&entry.owner_node) == Some(&id)
+            && self.owner_to_paint.get(&entry.owner_node) == Some(id)
         {
             self.owner_to_paint.remove(&entry.owner_node);
         }
@@ -500,13 +503,13 @@ impl ShaderTable {
 
     #[inline]
     pub fn owner_effect(&self, owner_box: NodeIdx) -> Option<ShaderId> {
-        let &id = self.owner_to_effect.get(&owner_box)?;
+        let id = self.owner_to_effect.get(&owner_box)?;
         self.shader(id).map(|_| id)
     }
 
     #[inline]
     pub fn owner_paint(&self, owner_node: NodeIdx) -> Option<ShaderId> {
-        let &id = self.owner_to_paint.get(&owner_node)?;
+        let id = self.owner_to_paint.get(&owner_node)?;
         self.shader(id).map(|_| id)
     }
 
@@ -749,11 +752,11 @@ impl ShaderTable {
         match value {
             BorrowedValue::Unsigned(v) => (if v == u32::MAX { None } else { Some(v) }, None),
             BorrowedValue::Asset(name) => {
-                let id = self.asset_names.get(name).copied();
+                let id = self.asset_names.get(name);
                 (id, Some(name.to_owned()))
             }
             BorrowedValue::Text(name) => {
-                let id = self.asset_names.get(name).copied();
+                let id = self.asset_names.get(name);
                 (id, Some(name.to_owned()))
             }
             _ => (None, None),
@@ -795,9 +798,9 @@ impl ShaderTable {
                         for gs in &mut entry.glyph_states {
                             gs.invalidate_feedback_history();
                         }
-                        for ps in entry.pass_states.values_mut() {
+                        entry.pass_states.for_each_mut(|_, ps| {
                             ps.invalidate_feedback_history();
-                        }
+                        });
                     }
                     entry.asset_id = aid;
                     entry.asset_name = aname;
@@ -1297,7 +1300,7 @@ impl ShaderTable {
         local_y: f32,
         down: bool,
     ) -> bool {
-        let Some(&id) = self.node_to_shader.get(&node) else {
+        let Some(id) = self.node_to_shader.get(&node) else {
             return false;
         };
         let uses_pointer = self
@@ -1549,7 +1552,7 @@ impl ShaderTable {
 
     /// Returns all live owner nodes that currently have a `ShaderPaint` attached.
     pub fn paint_owner_nodes(&self) -> Vec<NodeIdx> {
-        self.owner_to_paint.keys().copied().collect()
+        self.owner_to_paint.keys().collect()
     }
 
     /// Shrinks per-glyph retained GPU surface states on `id` to `glyph_count`
@@ -2181,8 +2184,9 @@ impl ShaderTable {
                             layer_canvas: pass_layer,
                             user_textures: &pass_textures,
                         };
-                        if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
-                            let pass_state = entry.pass_states.entry(pass_id).or_default();
+                        if let Some(entry) = self.shaders.get_mut(id.as_usize())
+                            && let Some(pass_state) = entry.pass_states.get_or_default(pass_id)
+                        {
                             match self.gpu_cache.execute_pass(factory, pass_state, &params) {
                                 Ok(Some(canvas)) => {
                                     prev_pass_canvas = Some(canvas);

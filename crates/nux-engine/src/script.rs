@@ -26,7 +26,10 @@ use nux_luau_vm::{Function, HostError, Limits, Table, Value, Vm};
 use nux_render_api::{BlendMode, FillRule, RenderPaintStyle};
 use nux_render_api::{ColorInt, Factory, Mat2D as RenderMat2D, RenderImage, Renderer};
 
-use crate::compact_map::CompactU64Set;
+use crate::compact_map::{
+    CompactStringHashMap, CompactStringU32Map, CompactU64HashMap, CompactU64HashSet,
+    CompactU64Set,
+};
 use crate::haptic::{NestedHapticEvent, ScriptHapticRequest, push_coalesced_script_haptic};
 use crate::id::{NodeIdx, ObjectRef, ScriptId, VideoId};
 use crate::layout::CursorStyle;
@@ -376,7 +379,7 @@ pub struct ScriptEntry {
     #[cfg(feature = "scripting-luau")]
     builtin_haptics: Rc<RefCell<Vec<ScriptHapticRequest>>>,
     pub inputs: HashMap<String, ScriptInputValue>,
-    video_inputs: HashMap<String, Rc<RefCell<ScriptVideoBridge>>>,
+    video_inputs: CompactStringHashMap<Rc<RefCell<ScriptVideoBridge>>>,
     #[cfg(feature = "scripting-luau")]
     methods: Option<PreInternedMethods>,
     external: Option<Box<dyn ExternalScriptInstance>>,
@@ -406,7 +409,7 @@ impl ScriptEntry {
             #[cfg(feature = "scripting-luau")]
             builtin_haptics: Rc::new(RefCell::new(Vec::new())),
             inputs: HashMap::new(),
-            video_inputs: HashMap::new(),
+            video_inputs: CompactStringHashMap::new(),
             #[cfg(feature = "scripting-luau")]
             methods: None,
             external: None,
@@ -513,19 +516,19 @@ pub struct ScriptTable {
     draw_cmds: Rc<RefCell<Vec<ScriptDrawCmd>>>,
     #[cfg(feature = "scripting-luau")]
     path_pool: Rc<RefCell<Vec<RawPath>>>,
-    artboard_templates: Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
+    artboard_templates: Rc<RefCell<CompactStringHashMap<ScriptArtboardTemplate>>>,
     #[cfg(feature = "scripting-luau")]
     artboard_instances: Rc<RefCell<Vec<crate::scene::Scene>>>,
-    image_assets: Rc<RefCell<HashMap<String, Rc<dyn RenderImage>>>>,
-    image_assets_by_id: Rc<RefCell<HashMap<u32, Rc<dyn RenderImage>>>>,
-    image_name_owners: HashMap<String, u32>,
-    image_id_to_name: HashMap<u32, String>,
-    video_bridges: HashMap<VideoId, Rc<RefCell<ScriptVideoBridge>>>,
+    image_assets: Rc<RefCell<CompactStringHashMap<Rc<dyn RenderImage>>>>,
+    image_assets_by_id: Rc<RefCell<CompactU64HashMap<u32, Rc<dyn RenderImage>>>>,
+    image_name_owners: CompactStringU32Map<u32>,
+    image_id_to_name: CompactU64HashMap<u32, String>,
+    video_bridges: CompactU64HashMap<VideoId, Rc<RefCell<ScriptVideoBridge>>>,
     scene_initializer: Option<Rc<dyn Fn(&mut crate::scene::Scene)>>,
     #[cfg(feature = "scripting-luau")]
     renderer_table: Option<Table>,
 
-    assets: HashMap<u32, ScriptAsset>,
+    assets: CompactU64HashMap<u32, ScriptAsset>,
     scripts: Vec<ScriptEntry>,
     free_scripts: Vec<ScriptId>,
     input_slots: Vec<ScriptInputSlot>,
@@ -536,7 +539,7 @@ pub struct ScriptTable {
     pending_event_bytes: usize,
     pending_cursor_override: Option<(NodeIdx, Option<CursorStyle>)>,
     pending_haptic_order: Vec<ScriptId>,
-    pending_haptics: HashMap<ScriptId, Vec<ScriptHapticRequest>>,
+    pending_haptics: CompactU64HashMap<ScriptId, Vec<ScriptHapticRequest>>,
     stopped_haptic_owners: Vec<u64>,
     pending_nested_haptics: Vec<(ScriptId, Vec<NestedHapticEvent>)>,
     stopped_nested_scripts: CompactU64Set,
@@ -549,13 +552,13 @@ pub struct ScriptTable {
     builtin_cursor: Rc<RefCell<Option<(ScriptId, Option<CursorStyle>)>>>,
     /// Active captured pointer gestures keyed by `pointer_id`:
     /// `pointer_id -> (script_id, node_idx, last_local_x, last_local_y)`.
-    captured_pointers: HashMap<i32, (ScriptId, NodeIdx, f32, f32)>,
+    captured_pointers: CompactU64HashMap<i32, (ScriptId, NodeIdx, f32, f32)>,
     /// Pointer IDs currently pressed (down), used to allow `pointerMove` capture promotion
     /// without locking hover moves that have no active press.
-    active_pointers: std::collections::HashSet<i32>,
+    active_pointers: CompactU64HashSet<i32>,
     /// Last delivered local position per `(pointer_id, ScriptId)`, tracked
     /// independently of capture ownership so non-captured move/up receive real deltas.
-    last_pointer_positions: HashMap<(i32, ScriptId), (f32, f32)>,
+    last_pointer_positions: CompactU64HashMap<(i32, ScriptId), (f32, f32)>,
     #[cfg(feature = "scripting-luau")]
     raw_path_scratch: RawPath,
 }
@@ -574,18 +577,18 @@ impl ScriptTable {
             draw_cmds: Rc::new(RefCell::new(Vec::new())),
             #[cfg(feature = "scripting-luau")]
             path_pool: Rc::new(RefCell::new(Vec::new())),
-            artboard_templates: Rc::new(RefCell::new(HashMap::new())),
+            artboard_templates: Rc::new(RefCell::new(CompactStringHashMap::new())),
             #[cfg(feature = "scripting-luau")]
             artboard_instances: Rc::new(RefCell::new(Vec::new())),
-            image_assets: Rc::new(RefCell::new(HashMap::new())),
-            image_assets_by_id: Rc::new(RefCell::new(HashMap::new())),
-            image_name_owners: HashMap::new(),
-            image_id_to_name: HashMap::new(),
-            video_bridges: HashMap::new(),
+            image_assets: Rc::new(RefCell::new(CompactStringHashMap::new())),
+            image_assets_by_id: Rc::new(RefCell::new(CompactU64HashMap::new())),
+            image_name_owners: CompactStringU32Map::new(),
+            image_id_to_name: CompactU64HashMap::new(),
+            video_bridges: CompactU64HashMap::new(),
             scene_initializer: None,
             #[cfg(feature = "scripting-luau")]
             renderer_table: None,
-            assets: HashMap::new(),
+            assets: CompactU64HashMap::new(),
             scripts: Vec::new(),
             free_scripts: Vec::new(),
             input_slots: Vec::new(),
@@ -596,7 +599,7 @@ impl ScriptTable {
             pending_event_bytes: 0,
             pending_cursor_override: None,
             pending_haptic_order: Vec::new(),
-            pending_haptics: HashMap::new(),
+            pending_haptics: CompactU64HashMap::new(),
             stopped_haptic_owners: Vec::new(),
             pending_nested_haptics: Vec::new(),
             stopped_nested_scripts: CompactU64Set::new(),
@@ -607,9 +610,9 @@ impl ScriptTable {
             builtin_emits: Rc::new(RefCell::new(Vec::new())),
             #[cfg(feature = "scripting-luau")]
             builtin_cursor: Rc::new(RefCell::new(None)),
-            captured_pointers: HashMap::new(),
-            active_pointers: std::collections::HashSet::new(),
-            last_pointer_positions: HashMap::new(),
+            captured_pointers: CompactU64HashMap::new(),
+            active_pointers: CompactU64HashSet::new(),
+            last_pointer_positions: CompactU64HashMap::new(),
             #[cfg(feature = "scripting-luau")]
             raw_path_scratch: RawPath::default(),
         }
@@ -778,7 +781,7 @@ impl ScriptTable {
             .is_some_and(|prev| prev.image_identity() == new_id);
         let unchanged_name = match clean_name.as_deref() {
             Some(n) => {
-                self.image_name_owners.get(n).copied() == Some(asset_id)
+                self.image_name_owners.get(n) == Some(asset_id)
                     && self
                         .image_assets
                         .borrow()
@@ -792,7 +795,7 @@ impl ScriptTable {
         }
         if let Some(old_name) = self.image_id_to_name.remove(&asset_id)
             && Some(old_name.as_str()) != clean_name.as_deref()
-            && self.image_name_owners.get(&old_name).copied() == Some(asset_id)
+            && self.image_name_owners.get(&old_name) == Some(asset_id)
         {
             self.image_name_owners.remove(&old_name);
             self.image_assets.borrow_mut().remove(&old_name);
@@ -846,13 +849,13 @@ impl ScriptTable {
             let renamed = clean_name.is_some_and(|n| n != old_name.as_str());
             if renamed {
                 self.image_id_to_name.remove(&asset_id);
-                if self.image_name_owners.get(&old_name).copied() == Some(asset_id) {
+                if self.image_name_owners.get(&old_name) == Some(asset_id) {
                     self.image_name_owners.remove(&old_name);
                     if self.image_assets.borrow_mut().remove(&old_name).is_some() {
                         cleared_names.push(old_name);
                     }
                 }
-            } else if self.image_name_owners.get(&old_name).copied() == Some(asset_id)
+            } else if self.image_name_owners.get(&old_name) == Some(asset_id)
                 && self.image_assets.borrow_mut().remove(&old_name).is_some()
             {
                 cleared_names.push(old_name);
@@ -905,7 +908,7 @@ impl ScriptTable {
             .remove(&asset_id)
             .is_some();
         if let Some(old_name) = self.image_id_to_name.remove(&asset_id)
-            && self.image_name_owners.get(&old_name).copied() == Some(asset_id)
+            && self.image_name_owners.get(&old_name) == Some(asset_id)
         {
             self.image_name_owners.remove(&old_name);
             self.image_assets.borrow_mut().remove(&old_name);
@@ -915,7 +918,6 @@ impl ScriptTable {
             let owned_by_other = self
                 .image_name_owners
                 .get(n)
-                .copied()
                 .is_some_and(|owner| owner != asset_id);
             if !owned_by_other {
                 self.image_name_owners.remove(n);
@@ -1117,7 +1119,7 @@ impl ScriptTable {
                 self.captured_pointers
                     .retain(|_, (cap_id, ..)| *cap_id != sid);
                 self.last_pointer_positions
-                    .retain(|&(_, cap_id), _| cap_id != sid);
+                    .retain(|(_, cap_id), _| cap_id != sid);
             }
         }
         if instantiate_now {
@@ -1170,7 +1172,7 @@ impl ScriptTable {
             s.video_inputs.clear();
             self.captured_pointers
                 .retain(|_, (cap_id, ..)| *cap_id != id);
-            self.last_pointer_positions.retain(|&(_, sid), _| sid != id);
+            self.last_pointer_positions.retain(|(_, sid), _| sid != id);
             if !self.pending_events.is_empty() {
                 self.pending_events.retain(|ev| ev.node != retired_node);
                 self.pending_event_bytes = self
@@ -1307,9 +1309,10 @@ impl ScriptTable {
         if !self.pending_haptics.contains_key(&sid) {
             self.pending_haptic_order.push(sid);
         }
-        let queue = self.pending_haptics.entry(sid).or_default();
-        for req in reqs {
-            push_coalesced_script_haptic(queue, req);
+        if let Some(queue) = self.pending_haptics.get_or_default(sid) {
+            for req in reqs {
+                push_coalesced_script_haptic(queue, req);
+            }
         }
     }
 
@@ -1774,7 +1777,7 @@ impl ScriptTable {
             ) => self
                 .assets
                 .iter()
-                .find_map(|(&aid, a)| (a.name == name).then_some(aid)),
+                .find_map(|(aid, a)| (a.name == name).then_some(aid)),
             _ => None,
         };
         let Some(aid) = resolved_aid else {
@@ -1800,7 +1803,7 @@ impl ScriptTable {
         self.captured_pointers
             .retain(|_, (cap_id, ..)| *cap_id != id);
         self.last_pointer_positions
-            .retain(|&(_, cap_id), _| cap_id != id);
+            .retain(|(_, cap_id), _| cap_id != id);
         true
     }
 
@@ -3181,7 +3184,7 @@ impl ScriptTable {
             if !node_alive {
                 continue;
             }
-            for (&pid, &(cap_sid, cap_node, lx, ly)) in &self.captured_pointers {
+            for (pid, &(cap_sid, cap_node, lx, ly)) in self.captured_pointers.iter() {
                 if cap_sid == sid {
                     to_cancel.push((pid, cap_sid, cap_node, lx, ly));
                 }
@@ -3200,7 +3203,7 @@ impl ScriptTable {
         self.captured_pointers
             .retain(|_, (sid, ..)| !inactive.iter().any(|&(in_sid, _)| in_sid == *sid));
         self.last_pointer_positions
-            .retain(|&(_, sid), _| !inactive.iter().any(|&(in_sid, _)| in_sid == sid));
+            .retain(|(_, sid), _| !inactive.iter().any(|&(in_sid, _)| in_sid == sid));
         dirtied
     }
 
@@ -3218,7 +3221,7 @@ impl ScriptTable {
     pub fn clear_pointer_history(&mut self, pointer_id: i32) {
         self.active_pointers.remove(&pointer_id);
         self.last_pointer_positions
-            .retain(|&(pid, _), _| pid != pointer_id);
+            .retain(|(pid, _), _| pid != pointer_id);
     }
 
     /// Cancel any active captured pointer on a script node (or matching `pointer_id`).
@@ -3233,7 +3236,8 @@ impl ScriptTable {
                 .collect(),
             None => self
                 .captured_pointers
-                .drain()
+                .drain_pairs()
+                .into_iter()
                 .map(|(pid, (sid, node, lx, ly))| (pid, sid, node, lx, ly))
                 .collect(),
         };
@@ -3253,7 +3257,7 @@ impl ScriptTable {
         match pointer_id {
             Some(pid) => {
                 self.active_pointers.remove(&pid);
-                self.last_pointer_positions.retain(|&(p, _), _| p != pid);
+                self.last_pointer_positions.retain(|(p, _), _| p != pid);
             }
             None => {
                 self.active_pointers.clear();
@@ -3742,7 +3746,7 @@ fn set_table_input(
     table: &Table,
     name: &str,
     value: &ScriptInputValue,
-    templates: &Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
+    templates: &Rc<RefCell<CompactStringHashMap<ScriptArtboardTemplate>>>,
     instances: &Rc<RefCell<Vec<crate::scene::Scene>>>,
     draw_cmds: &Rc<RefCell<Vec<ScriptDrawCmd>>>,
 ) -> Result<(), nux_luau_vm::Error> {
@@ -4094,9 +4098,9 @@ fn apply_external_input(
     ext: &mut dyn ExternalScriptInstance,
     name: &str,
     value: &ScriptInputValue,
-    templates: &Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
-    images: &Rc<RefCell<HashMap<String, Rc<dyn RenderImage>>>>,
-    images_by_id: &Rc<RefCell<HashMap<u32, Rc<dyn RenderImage>>>>,
+    templates: &Rc<RefCell<CompactStringHashMap<ScriptArtboardTemplate>>>,
+    images: &Rc<RefCell<CompactStringHashMap<Rc<dyn RenderImage>>>>,
+    images_by_id: &Rc<RefCell<CompactU64HashMap<u32, Rc<dyn RenderImage>>>>,
     video_bridge: Option<Rc<RefCell<ScriptVideoBridge>>>,
     scene_init: Option<&Rc<dyn Fn(&mut crate::scene::Scene)>>,
 ) {

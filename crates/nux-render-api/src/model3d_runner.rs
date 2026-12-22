@@ -10,6 +10,8 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::compact_hash_map::CompactU64HashMap;
+
 use nux_ore_metal::bind_group_layout::{bindingMapForStages, makeBindGroupLayoutFromBindingMap};
 use nux_ore_metal::context::{ContextApi, ShaderTarget};
 use nux_ore_metal::gpu_resource::AnyResourceHandle;
@@ -332,7 +334,9 @@ impl Model3dSurfaceState {
 /// so rendering the same `.glb` through both `<model3d>` and `<scene3d>` reuses
 /// vertex buffers, index buffers, textures, and mipmaps without duplication.
 #[derive(Clone, Default)]
-pub struct SharedModel3dAssetCache(pub(crate) Rc<RefCell<HashMap<u32, UploadedModelAsset>>>);
+pub struct SharedModel3dAssetCache(
+    pub(crate) Rc<RefCell<CompactU64HashMap<u32, UploadedModelAsset>>>,
+);
 
 impl SharedModel3dAssetCache {
     pub fn new() -> Self {
@@ -348,7 +352,7 @@ impl SharedModel3dAssetCache {
 /// instances owned by a scene.
 #[derive(Default)]
 pub struct Model3dGpuCache {
-    pipelines: HashMap<u32, CompiledPbrPipelines>,
+    pipelines: CompactU64HashMap<u32, CompiledPbrPipelines>,
     uploaded_assets: SharedModel3dAssetCache,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
@@ -469,7 +473,6 @@ impl Model3dGpuCache {
                 if cache_bytes.saturating_add(delta_bytes) > MAX_SHARED_MODEL3D_GPU_CACHE_BYTES {
                     let evict_ids: Vec<u32> = assets_map
                         .keys()
-                        .copied()
                         .filter(|&k| k != params.asset_id)
                         .collect();
                     for k in evict_ids {

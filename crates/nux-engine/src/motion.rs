@@ -10,7 +10,7 @@
 //! Single source of truth: zero `CoreHandle`, zero `RefCell`, zero `ImportStack`,
 //! zero per-frame heap allocations during `advance`.
 
-use std::collections::HashMap;
+use crate::compact_map::CompactU64HashMap;
 use std::ops::Range;
 
 use nux_kernels::css_layout::keys as css_keys;
@@ -928,10 +928,10 @@ pub struct MotionTable {
     events: Vec<MotionEventDef>,
     sm_fire_events: Vec<SmFireEventDef>,
 
-    def_map: HashMap<CommandId, DefHandle>,
+    def_map: CompactU64HashMap<CommandId, DefHandle>,
     /// Active playing motions indexed by `CommandId`.
     playing: Vec<PlayingMotion>,
-    motion_map: HashMap<CommandId, usize>,
+    motion_map: CompactU64HashMap<CommandId, usize>,
     /// Standalone spring transitions (Magic Move).
     transitions: Vec<SpringTransition>,
     /// Authored `PropertyTransition` specs (zero cost when empty).
@@ -939,7 +939,7 @@ pub struct MotionTable {
     free_prop_specs: Vec<u32>,
     /// O(1) index from `(target.0 << 16) | property_key` (for `property_key != 0`)
     /// to live `prop_specs` indices targeting that `(node, property)` pair.
-    prop_spec_index: HashMap<u64, Vec<u32>>,
+    prop_spec_index: CompactU64HashMap<u64, Vec<u32>>,
     /// Running CSS property transitions (ticked before animations).
     running_prop_transitions: Vec<RunningPropertyTransition>,
 
@@ -984,13 +984,13 @@ impl MotionTable {
             sm_conditions: Vec::new(),
             events: Vec::new(),
             sm_fire_events: Vec::new(),
-            def_map: HashMap::new(),
+            def_map: CompactU64HashMap::new(),
             playing: Vec::new(),
-            motion_map: HashMap::new(),
+            motion_map: CompactU64HashMap::new(),
             transitions: Vec::new(),
             prop_specs: Vec::new(),
             free_prop_specs: Vec::new(),
-            prop_spec_index: HashMap::new(),
+            prop_spec_index: CompactU64HashMap::new(),
             running_prop_transitions: Vec::new(),
             blend_scratch: Vec::new(),
             layer_accum: Vec::new(),
@@ -1390,10 +1390,12 @@ impl MotionTable {
         if property == 0 {
             return;
         }
-        let bucket = self
+        let Some(bucket) = self
             .prop_spec_index
-            .entry(Self::prop_spec_key(target, property))
-            .or_default();
+            .get_or_default(Self::prop_spec_key(target, property))
+        else {
+            return;
+        };
         if !bucket.contains(&id) {
             bucket.push(id);
         }

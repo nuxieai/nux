@@ -6,7 +6,6 @@
 // /Users/levi/dev/rive-rust/tools/golden-runner/recording_renderer.cpp
 use std::any::Any;
 use std::cell::{Ref, RefCell, RefMut};
-use std::collections::HashMap;
 use std::fmt::Write;
 use std::future::Future;
 use std::pin::Pin;
@@ -16,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod aabb;
 pub mod authored_ore_shader;
+pub(crate) mod compact_hash_map;
 mod factory;
 pub mod filter_runner;
 pub mod layer_mask_mode;
@@ -5359,7 +5359,7 @@ fn buffer_snapshot(buffer: Option<&dyn RenderBuffer>) -> Option<RecordingBufferS
 
 #[derive(Debug, Default)]
 struct CanonicalResourceIds {
-    raw_to_canonical: HashMap<u64, u64>,
+    raw_to_canonical: crate::compact_hash_map::CompactU64HashMap<u64, u64>,
 }
 
 impl CanonicalResourceIds {

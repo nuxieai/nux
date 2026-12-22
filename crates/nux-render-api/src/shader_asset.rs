@@ -13,7 +13,6 @@
 //! The WebGPU and WebGL2 decoders are here too, shared with the scripting
 //! host, which reads those targets through the runtime's own index.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -83,7 +82,7 @@ type Result<T> = std::result::Result<T, ShaderAssetError>;
 /// texture/sampler pair sections add up; the last entry-bindings section
 /// wins. A second supplemental-reflection section is malformed.
 pub struct RstbIndex<'a> {
-    variants: HashMap<u8, &'a [u8]>,
+    variants: Vec<(u8, &'a [u8])>,
     texture_sampler_pairs: Vec<GpuCanvasShaderTextureSamplerPair>,
     entry_bindings: &'a [u8],
     supplemental_reflection: Option<&'a [u8]>,
@@ -112,12 +111,16 @@ impl<'a> RstbIndex<'a> {
         }
         let variant_count = cursor.read_u8("header").map_err(|_| malformed())?;
         let section_count = cursor.read_u8("header").map_err(|_| malformed())?;
-        let mut descriptors = HashMap::new();
+        let mut descriptors: Vec<(u8, (u32, u32))> = Vec::with_capacity(usize::from(variant_count));
         for _ in 0..variant_count {
             let target = cursor.read_u8("variant").map_err(|_| malformed())?;
             let offset = cursor.read_u32("variant").map_err(|_| malformed())?;
             let size = cursor.read_u32("variant").map_err(|_| malformed())?;
-            descriptors.insert(target, (offset, size));
+            if let Some(slot) = descriptors.iter_mut().find(|(t, _)| *t == target) {
+                slot.1 = (offset, size);
+            } else {
+                descriptors.push((target, (offset, size)));
+            }
         }
         let mut texture_sampler_pairs = Vec::new();
         let mut entry_bindings: &[u8] = &[];
@@ -174,7 +177,7 @@ impl<'a> RstbIndex<'a> {
             }
         }
         let blob_data = cursor.rest;
-        let mut variants = HashMap::with_capacity(descriptors.len());
+        let mut variants = Vec::with_capacity(descriptors.len());
         for (target, (offset, size)) in descriptors {
             let start = usize::try_from(offset).map_err(|_| malformed())?;
             let size = usize::try_from(size).map_err(|_| malformed())?;
@@ -182,7 +185,7 @@ impl<'a> RstbIndex<'a> {
                 .get(start..)
                 .and_then(|tail| tail.get(..size))
                 .ok_or_else(malformed)?;
-            variants.insert(target, bytes);
+            variants.push((target, bytes));
         }
         Ok(Self {
             variants,
@@ -196,8 +199,9 @@ impl<'a> RstbIndex<'a> {
     /// The bytes of `target`; `None` when it is absent or empty.
     pub fn variant(&self, target: u8) -> Option<&'a [u8]> {
         self.variants
-            .get(&target)
-            .copied()
+            .iter()
+            .find(|(t, _)| *t == target)
+            .map(|&(_, bytes)| bytes)
             .filter(|bytes| !bytes.is_empty())
     }
 

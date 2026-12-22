@@ -1,7 +1,7 @@
 //! `include/utils/serialized_replay.hpp` + `utils/serialized_replay.cpp`.
 use crate::serialize_ops::*;
 use crate::*;
-use std::collections::HashMap;
+use crate::compact_hash_map::CompactU64HashMap;
 use std::rc::Rc;
 
 /// Owned renderer proxies preserve the upstream callback's renderer identity
@@ -55,13 +55,14 @@ pub fn replay_serialized_commands(
     if reader.read_var_uint() != 1 {
         return false;
     }
-    let mut paths: HashMap<u64, Box<dyn RenderPath>> = HashMap::new();
-    let mut paints: HashMap<u64, Box<dyn RenderPaint>> = HashMap::new();
-    let mut shaders: HashMap<u64, Box<dyn RenderShader>> = HashMap::new();
-    let mut images: HashMap<u64, Option<Rc<dyn RenderImage>>> = HashMap::new();
-    let mut buffers: HashMap<u64, Box<dyn RenderBuffer>> = HashMap::new();
-    let mut mesh_instances: HashMap<u64, ImageMeshInstancesHandle> = HashMap::new();
-    let mut canvas_sizes = HashMap::new();
+    let mut paths: CompactU64HashMap<u64, Box<dyn RenderPath>> = CompactU64HashMap::new();
+    let mut paints: CompactU64HashMap<u64, Box<dyn RenderPaint>> = CompactU64HashMap::new();
+    let mut shaders: CompactU64HashMap<u64, Box<dyn RenderShader>> = CompactU64HashMap::new();
+    let mut images: CompactU64HashMap<u64, Option<Rc<dyn RenderImage>>> = CompactU64HashMap::new();
+    let mut buffers: CompactU64HashMap<u64, Box<dyn RenderBuffer>> = CompactU64HashMap::new();
+    let mut mesh_instances: CompactU64HashMap<u64, ImageMeshInstancesHandle> =
+        CompactU64HashMap::new();
+    let mut canvas_sizes: CompactU64HashMap<u64, (u32, u32)> = CompactU64HashMap::new();
     let mut dropped_content = NullFactory::new().make_renderer();
     let mut active = ReplayTarget::Screen;
     let mut interrupted = Vec::new();
