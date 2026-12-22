@@ -173,10 +173,10 @@ impl TextureView {
         Ok(true)
     }
 
-    pub fn format(&self) -> Result<TextureFormat> {
+    pub(super) fn format_ore(&self) -> OreResult<TextureFormat> {
         view_format(&self.resource)
     }
-    pub fn sample_count(&self) -> Result<u32> {
+    pub(super) fn sample_count_ore(&self) -> OreResult<u32> {
         viewed_texture(&self.resource)?
             .sampleCount()
             .ok_or_else(texture_unavailable)
@@ -186,18 +186,20 @@ impl TextureView {
 /// The texture a texture-view resource views. ORE answers `None` when the
 /// handle is not a texture view or is read off its recording thread; both are
 /// an ordinary script error.
-pub(super) fn viewed_texture(view: &AnyResourceHandle) -> Result<&AnyResourceHandle> {
+pub(super) fn viewed_texture(view: &AnyResourceHandle) -> OreResult<&AnyResourceHandle> {
     view.textureViewBase()
         .map(|base| base.texture())
-        .ok_or_else(|| Error::runtime("GPU texture view is unavailable"))
+        .ok_or_else(|| ore_runtime("GPU texture view is unavailable"))
 }
-pub(super) fn view_format(view: &AnyResourceHandle) -> Result<TextureFormat> {
+pub(super) fn view_format(view: &AnyResourceHandle) -> OreResult<TextureFormat> {
     viewed_texture(view)?
         .format()
         .ok_or_else(texture_unavailable)
 }
-fn texture_unavailable() -> Error {
-    Error::runtime("GPU texture is unavailable")
+#[cold]
+#[inline(never)]
+fn texture_unavailable() -> Box<Error> {
+    ore_runtime("GPU texture is unavailable")
 }
 #[inline(never)]
 pub(super) fn push_texture_view_ud(
@@ -238,7 +240,7 @@ pub(super) fn push_view_property(
         };
     }
     let tex = view
-        .map(|v| viewed_texture(v).map_err(Error::into_host))
+        .map(|v| viewed_texture(v).map_err(|e| (*e).into_host()))
         .transpose()?;
     match key_slice {
         b"width" => ctx.push(f64::from(tex.and_then(|t| t.width()).unwrap_or(0)))?,
@@ -246,9 +248,10 @@ pub(super) fn push_view_property(
         b"sampleCount" => ctx.push(f64::from(tex.and_then(|t| t.sampleCount()).unwrap_or(1)))?,
         _ => {
             let fmt = match tex {
-                Some(t) if strict_format => {
-                    t.format().ok_or_else(texture_unavailable).map_err(Error::into_host)?
-                }
+                Some(t) if strict_format => t
+                    .format()
+                    .ok_or_else(texture_unavailable)
+                    .map_err(|e| (*e).into_host())?,
                 Some(t) => t.format().unwrap_or(TextureFormat::rgba8unorm),
                 None => TextureFormat::rgba8unorm,
             };
@@ -333,75 +336,79 @@ fn ore_texture_view(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
     };
     let (vm, mut loan) = ctx.vm_and_loan();
     let view = with_lent_lua_result(vm, |lua| {
-        let loan = &mut loan;
-        let table = lua.from_vm_value(table_val)?;
-        let mut desc = TextureViewDesc {
-            texture: Some(&resource),
-            mipCount: 0,
-            layerCount: 0,
-            dimension: match texture_type {
-                TextureType::texture2D => TextureViewDimension::texture2D,
-                TextureType::cube => TextureViewDimension::cube,
-                TextureType::texture3D => TextureViewDimension::texture3D,
-                TextureType::array2D => TextureViewDimension::array2D,
-            },
-            ..TextureViewDesc::default()
-        };
-        if let Value::Table(table) = table {
-            if let Some(value) = string(&table, loan, "dimension")? {
-                desc.dimension = match value.as_str() {
-                    "2d" => TextureViewDimension::texture2D,
-                    "cube" => TextureViewDimension::cube,
-                    "3d" => TextureViewDimension::texture3D,
-                    "2d-array" => TextureViewDimension::array2D,
-                    _ => desc.dimension,
-                };
+        ore_unbox((|| -> OreResult<vm::AnyUserData> {
+            let loan = &mut loan;
+            let table = lua.from_vm_value(table_val).map_err(ore_err)?;
+            let mut desc = TextureViewDesc {
+                texture: Some(&resource),
+                mipCount: 0,
+                layerCount: 0,
+                dimension: match texture_type {
+                    TextureType::texture2D => TextureViewDimension::texture2D,
+                    TextureType::cube => TextureViewDimension::cube,
+                    TextureType::texture3D => TextureViewDimension::texture3D,
+                    TextureType::array2D => TextureViewDimension::array2D,
+                },
+                ..TextureViewDesc::default()
+            };
+            if let Value::Table(table) = table {
+                if let Some(value) = ore_string(&table, loan, "dimension")? {
+                    desc.dimension = match value.as_str() {
+                        "2d" => TextureViewDimension::texture2D,
+                        "cube" => TextureViewDimension::cube,
+                        "3d" => TextureViewDimension::texture3D,
+                        "2d-array" => TextureViewDimension::array2D,
+                        _ => desc.dimension,
+                    };
+                }
+                let mut nums = [0u32; 4];
+                read_u32_fields(
+                    &table,
+                    loan,
+                    &[
+                        ("baseMipLevel", 0.0),
+                        ("mipCount", 0.0),
+                        ("baseLayer", 0.0),
+                        ("layerCount", 0.0),
+                    ],
+                    &mut nums,
+                )?;
+                let [base_mip, mip_count, base_layer, layer_count] = nums;
+                desc.baseMipLevel = base_mip;
+                desc.mipCount = mip_count;
+                desc.baseLayer = base_layer;
+                desc.layerCount = layer_count;
+                if let Some(value) = ore_string(&table, loan, "aspect")? {
+                    desc.aspect = match value.as_str() {
+                        "depth-only" => TextureAspect::depthOnly,
+                        "stencil-only" => TextureAspect::stencilOnly,
+                        "all" => TextureAspect::all,
+                        _ => desc.aspect,
+                    };
+                }
             }
-            let mut nums = [0u32; 4];
-            read_u32_fields(
-                &table,
-                loan,
-                &[
-                    ("baseMipLevel", 0.0),
-                    ("mipCount", 0.0),
-                    ("baseLayer", 0.0),
-                    ("layerCount", 0.0),
-                ],
-                &mut nums,
-            )?;
-            let [base_mip, mip_count, base_layer, layer_count] = nums;
-            desc.baseMipLevel = base_mip;
-            desc.mipCount = mip_count;
-            desc.baseLayer = base_layer;
-            desc.layerCount = layer_count;
-            if let Some(value) = string(&table, loan, "aspect")? {
-                desc.aspect = match value.as_str() {
-                    "depth-only" => TextureAspect::depthOnly,
-                    "stencil-only" => TextureAspect::stencilOnly,
-                    "all" => TextureAspect::all,
-                    _ => desc.aspect,
-                };
-            }
-        }
-        let context = context(lua)?;
-        let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
-        ctx.clearLastError();
-        let result = ctx.makeTextureView(&desc);
-        let view_resource = resource_result(&*ctx, result, "GPUTexture:view", "texture view")?;
-        // Release the context before allocating in the VM: a collection step there
-        // can drop other GPU userdata, which must find the context free.
-        drop(ctx);
-        Ok(create_texture_view(
-            lua,
-            TextureView {
-                resource: view_resource,
-                retained_image: None,
-                follows: None,
-                charge: Some(charge),
-            },
-        )?
-        .raw()
-        .clone())
+            let context = context(lua)?;
+            let mut ctx = ore_borrow_ctx_mut(&context)?;
+            ctx.clearLastError();
+            let result = ctx.makeTextureView(&desc);
+            let view_resource =
+                resource_result(&*ctx, result, "GPUTexture:view", "texture view")?;
+            // Release the context before allocating in the VM: a collection step there
+            // can drop other GPU userdata, which must find the context free.
+            drop(ctx);
+            Ok(create_texture_view(
+                lua,
+                TextureView {
+                    resource: view_resource,
+                    retained_image: None,
+                    follows: None,
+                    charge: Some(charge),
+                },
+            )
+            .map_err(ore_err)?
+            .raw()
+            .clone())
+        })())
     })?;
     ctx.push(view)?;
     Ok(1)
@@ -413,85 +420,89 @@ fn ore_texture_upload(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
     let resource = borrow_tagged(&cell, "GPUTexture")?.resource.clone();
     let (vm, mut loan) = ctx.vm_and_loan();
     with_lent_lua_result(vm, |lua| {
-        let loan = &mut loan;
-        let table = Table::wrap(lua, table_raw);
-        let data: LuaBuffer = table.get_field_with(reborrow_loan(loan), "data")?;
-        // Descriptors with a metatable can mutate `data` from `__index`
-        // callbacks when reading subsequent fields; snapshot upfront only
-        // when a metatable is present, keeping plain descriptors zero-copy.
-        let pre_snapshot = if table.metatable().is_some() {
-            let copy = charge_gpu_bytes(lua, data.len() as u64)?;
-            Some((copy, data.to_vec()))
-        } else {
-            None
-        };
-        let mut dims = [0u32; 10];
-        read_u32_fields(
-            &table,
-            loan,
-            &[
-                ("width", 0.0),
-                ("height", 0.0),
-                ("depth", 1.0),
-                ("x", 0.0),
-                ("y", 0.0),
-                ("z", 0.0),
-                ("mipLevel", 0.0),
-                ("layer", 0.0),
-                ("bytesPerRow", 0.0),
-                ("rowsPerImage", 0.0),
-            ],
-            &mut dims,
-        )?;
-        let [
-            width,
-            height,
-            depth,
-            x,
-            y,
-            z,
-            mip_level,
-            layer,
-            bytes_per_row,
-            rows_per_image,
-        ] = dims;
-        let upload_bytes = |bytes: &[u8]| {
-            let desc = TextureDataDesc {
-                data: Some(bytes),
-                dataSize: bytes.len() as u32,
+        ore_unbox((|| -> OreResult<()> {
+            let loan = &mut loan;
+            let table = Table::wrap(lua, table_raw);
+            let data: LuaBuffer = table
+                .get_field_with(reborrow_loan(loan), "data")
+                .map_err(ore_err)?;
+            // Descriptors with a metatable can mutate `data` from `__index`
+            // callbacks when reading subsequent fields; snapshot upfront only
+            // when a metatable is present, keeping plain descriptors zero-copy.
+            let pre_snapshot = if table.metatable().is_some() {
+                let copy = charge_gpu_bytes_ore(lua, data.len() as u64)?;
+                Some((copy, data.to_vec()))
+            } else {
+                None
+            };
+            let mut dims = [0u32; 10];
+            read_u32_fields(
+                &table,
+                loan,
+                &[
+                    ("width", 0.0),
+                    ("height", 0.0),
+                    ("depth", 1.0),
+                    ("x", 0.0),
+                    ("y", 0.0),
+                    ("z", 0.0),
+                    ("mipLevel", 0.0),
+                    ("layer", 0.0),
+                    ("bytesPerRow", 0.0),
+                    ("rowsPerImage", 0.0),
+                ],
+                &mut dims,
+            )?;
+            let [
                 width,
                 height,
                 depth,
                 x,
                 y,
                 z,
-                mipLevel: mip_level,
+                mip_level,
                 layer,
-                bytesPerRow: bytes_per_row,
-                rowsPerImage: rows_per_image,
+                bytes_per_row,
+                rows_per_image,
+            ] = dims;
+            let upload_bytes = |bytes: &[u8]| -> OreResult<()> {
+                let desc = TextureDataDesc {
+                    data: Some(bytes),
+                    dataSize: bytes.len() as u32,
+                    width,
+                    height,
+                    depth,
+                    x,
+                    y,
+                    z,
+                    mipLevel: mip_level,
+                    layer,
+                    bytesPerRow: bytes_per_row,
+                    rowsPerImage: rows_per_image,
+                };
+                resource
+                    .upload(&desc)
+                    .map_err(|error| ore_runtime_fmt(format_args!("{error}")))
             };
-            resource
-                .upload(&desc)
-                .map_err(|error| Error::runtime(error.to_string()))
-        };
-        // A recorder keeps a copy of the uploaded bytes until its frame is reset.
-        let copy = match pre_snapshot {
-            Some((copy, bytes)) => {
-                upload_bytes(&bytes)?;
-                copy
-            }
-            None => {
-                let copy = charge_gpu_bytes(lua, data.len() as u64)?;
-                data.with_bytes(upload_bytes)??;
-                copy
-            }
-        };
-        let ctx = context(lua)?;
-        let ctx = ctx
-            .try_borrow()
-            .map_err(|_| Error::runtime("GPUTexture:upload: GPU context is busy"))?;
-        keep_with_recording(&*ctx, &copy);
-        Ok(())
+            // A recorder keeps a copy of the uploaded bytes until its frame is reset.
+            let copy = match pre_snapshot {
+                Some((copy, bytes)) => {
+                    upload_bytes(&bytes)?;
+                    copy
+                }
+                None => {
+                    let copy = charge_gpu_bytes_ore(lua, data.len() as u64)?;
+                    data.with_bytes(upload_bytes).map_err(ore_err)??;
+                    copy
+                }
+            };
+            let ctx = context(lua)?;
+            let ctx = ctx
+                .try_borrow()
+                .map_err(|_| ore_runtime("GPUTexture:upload: GPU context is busy"))?;
+            keep_with_recording(&*ctx, &copy);
+            Ok(())
+        })())
     })?;
     Ok(0)
 }
@@ -523,36 +534,36 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let context = context(lua)?;
         let size = number(&table, loan, "size", 0.0)?;
         if !(size >= 1.0 && size <= u32::MAX as f64 && size == size as u32 as f64) {
-            return Err(Error::runtime(
+            return Err(ore_runtime(
                 "GPUBuffer.new: 'size' must be a positive integer number of bytes",
             ));
         }
-        let usage = match table.get_field_value_with(reborrow_loan(loan), "usage")? {
-            Value::String(value) => buffer_usage(&value.to_str()?)?,
+        let usage = match ore_get_field_val(&table, loan, "usage")? {
+            Value::String(value) => buffer_usage(&value.to_str().map_err(ore_err)?)?,
             Value::Table(values) => {
                 if values.raw_len() != 1 {
-                    return Err(Error::runtime(
+                    return Err(ore_runtime(
                         "GPUBuffer.new: usage array must hold exactly one value; multiple usages are not yet supported",
                     ));
                 }
-                buffer_usage(&values.raw_get::<String>(1)?)?
+                buffer_usage(&ore_raw_get_string(&values, 1)?)?
             }
             _ => {
-                return Err(Error::runtime(
+                return Err(ore_runtime(
                     "GPUBuffer.new: 'usage' is required (a string or array of strings)",
                 ));
             }
         };
         let immutable = boolean(&table, loan, "immutable", false)?;
-        let data = table.get_field_with::<Option<LuaBuffer>>(reborrow_loan(loan), "data")?;
+        let data = ore_get_field_opt_buf(&table, loan, "data")?;
         if data
             .as_ref()
             .is_some_and(|data| data.len() != size as usize)
         {
-            return Err(Error::runtime("GPUBuffer.new: data length must equal size"));
+            return Err(ore_runtime("GPUBuffer.new: data length must equal size"));
         }
         if immutable && data.is_none() {
-            return Err(Error::runtime(
+            return Err(ore_runtime(
                 "GPUBuffer.new: immutable=true requires 'data' (the GPU buffer is GPU-only after creation)",
             ));
         }
@@ -560,29 +571,29 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         // has a metatable whose `__index` callback could mutate `data`.
         let pre_snapshot = if table.metatable().is_some() {
             data.as_ref()
-                .map(|buf| -> Result<_> {
-                    let copy = charge_gpu_bytes(lua, buf.len() as u64)?;
+                .map(|buf| -> OreResult<_> {
+                    let copy = charge_gpu_bytes_ore(lua, buf.len() as u64)?;
                     Ok((copy, buf.to_vec()))
                 })
                 .transpose()?
         } else {
             None
         };
-        let label = string(&table, loan, "label")?;
-        let charge = charge_gpu_bytes(lua, u64::from(size as u32))?;
+        let label = ore_string(&table, loan, "label")?;
+        let charge = charge_gpu_bytes_ore(lua, u64::from(size as u32))?;
         // A recorder keeps a copy of the initial data until its frame is reset.
         let (copy, pre_bytes) = match pre_snapshot {
             Some((copy, bytes)) => (Some(copy), Some(bytes)),
             None => (
                 data.as_ref()
-                    .map(|data| charge_gpu_bytes(lua, data.len() as u64))
+                    .map(|data| charge_gpu_bytes_ore(lua, data.len() as u64))
                     .transpose()?,
                 None,
             ),
         };
         let mut ctx = context
             .try_borrow_mut()
-            .map_err(|_| Error::runtime("GPUBuffer.new: GPU context is busy"))?;
+            .map_err(|_| ore_runtime("GPUBuffer.new: GPU context is busy"))?;
         ctx.clearLastError();
         let mut make_buf = |bytes: Option<&[u8]>| {
             let desc = BufferDesc {
@@ -596,7 +607,9 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         };
         let value = match (&pre_bytes, &data) {
             (Some(bytes), _) => make_buf(Some(bytes)),
-            (None, Some(data)) => data.with_bytes(|bytes| make_buf(Some(bytes)))?,
+            (None, Some(data)) => data
+                .with_bytes(|bytes| make_buf(Some(bytes)))
+                .map_err(ore_err)?,
             (None, None) => make_buf(None),
         };
         let resource = resource_result(&*ctx, value, "GPUBuffer.new", "buffer")?;
@@ -607,7 +620,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         // Release the context before allocating in the VM: a collection step there
         // can drop other GPU userdata, which must find the context free.
         drop(ctx);
-        create_ore_userdata(
+        create_ore_userdata_box(
             lua,
             Buffer {
                 resource,
@@ -628,12 +641,12 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             ..TextureDesc::default()
         };
         if desc.width == 0 || desc.height == 0 {
-            return Err(runtime_err("GPUTexture requires width and height"));
+            return Err(ore_runtime("GPUTexture requires width and height"));
         }
-        check_gpu_size("GPUTexture.new", desc.width, desc.height, 1)?;
+        check_gpu_size_ore("GPUTexture.new", desc.width, desc.height, 1)?;
         opt_texture_format(&mut desc.format, &table, loan, "format")?;
         {
-            let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
+            let ctx = ore_borrow_ctx(&context)?;
             check_guard(|error| {
                 nux_ore_metal::script_guards::validateTextureFormat(
                     Some(&*ctx),
@@ -645,25 +658,22 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         opt_texture_type(&mut desc.r#type, &table, loan, "type")?;
         desc.renderTarget = boolean(&table, loan, "renderTarget", false)?;
         desc.sampleCount = field_u32(&table, loan, "sampleCount", 1.0)?;
-        check_sample_count(
-            &*crate::SafeRefCell::safe_borrow(&*context)?,
-            desc.sampleCount,
-        )?;
+        check_sample_count(&*ore_borrow_ctx(&context)?, desc.sampleCount)?;
         let mut ml = [0u32; 2];
         read_u32_fields(&table, loan, &[("mipmaps", 1.0), ("layers", 1.0)], &mut ml)?;
         let [mipmaps, layers] = ml;
         desc.numMipmaps = mipmaps;
         desc.depthOrArrayLayers = layers;
-        check_gpu_size(
+        check_gpu_size_ore(
             "GPUTexture.new",
             desc.width,
             desc.height,
             texture_layers(&desc),
         )?;
-        let charge = charge_gpu_bytes(lua, texture_bytes(&desc))?;
+        let charge = charge_gpu_bytes_ore(lua, texture_bytes(&desc))?;
         // Lua field access can invoke __index, including another ORE call.
         // Borrow the selected context only after those source field reads.
-        let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
+        let mut ctx = ore_borrow_ctx_mut(&context)?;
         if desc.renderTarget && ctx.featuresKnown() {
             let cap = match desc.format {
                 TextureFormat::rgba16float | TextureFormat::rg16float | TextureFormat::r16float
@@ -682,7 +692,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 _ => None,
             };
             if let Some(cap) = cap {
-                return Err(Error::runtime(format!(
+                return Err(ore_runtime_fmt(format_args!(
                     "GPUTexture.new: float format {} as a renderTarget requires the {cap} feature, which the active backend does not support",
                     format_string(desc.format)
                 )));
@@ -695,7 +705,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         // Release the context before allocating in the VM: a collection step there
         // can drop other GPU userdata, which must find the context free.
         drop(ctx);
-        create_ore_userdata(
+        create_ore_userdata_box(
             lua,
             Texture {
                 resource,
@@ -727,18 +737,18 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             desc.minLod = field_f32(&table, loan, "minLod", 0.0)?;
             desc.maxLod = field_f32(&table, loan, "maxLod", 32.0)?;
             desc.maxAnisotropy = field_u32(&table, loan, "maxAnisotropy", 1.0)?;
-            let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
+            let ctx = ore_borrow_ctx(&context)?;
             check_guard(|error| {
                 nux_ore_metal::script_guards::validateSamplerDesc(Some(&*ctx), &desc, Some(error))
             })?;
         }
-        let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
+        let mut ctx = ore_borrow_ctx_mut(&context)?;
         ctx.clearLastError();
         let value = ctx.makeSampler(&desc);
         let resource = resource_result(&*ctx, value, "GPUSampler.new", "sampler")?;
         // Release the context before allocating in the VM: a collection step there
         // can drop other GPU userdata, which must find the context free.
         drop(ctx);
-        create_ore_userdata(lua, Sampler { resource }, userdata_tags::ORE_SAMPLER)
+        create_ore_userdata_box(lua, Sampler { resource }, userdata_tags::ORE_SAMPLER)
     })
 }

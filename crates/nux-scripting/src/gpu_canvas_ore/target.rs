@@ -77,20 +77,20 @@ fn ore_target_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<us
     let descriptor = ctx.value(2)?;
     let (vm, mut loan) = ctx.vm_and_loan();
     let pass = with_lent_lua_result(vm, |lua| {
-        let context = super::canvas::check_begin_pass(lua, "GPUTarget")?;
+        let context = ore_unbox(super::canvas::check_begin_pass(lua, "GPUTarget"))?;
         let descriptor = lua.from_vm_value(descriptor)?;
         let table = Table::from_lua(descriptor, lua)?;
         let target = context.safe_borrow_mut()?.targetView();
         // luaur propagates errors as Result: the owned view drops on every
         // error path, including descriptor callbacks and stale-view errors.
-        Ok(super::canvas::begin_pass(
+        Ok(ore_unbox(super::canvas::begin_pass(
             lua,
             &mut loan,
             "GPUTarget",
             target.as_ref().map(|view| (view, None)),
             true,
             &table,
-        )?
+        ))?
         .raw()
         .clone())
     })?;

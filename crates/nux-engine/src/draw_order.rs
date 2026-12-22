@@ -2487,6 +2487,69 @@ fn unwind_effect_stack(stack: &mut Vec<ActiveOffscreenCapture>) {
     }
 }
 
+type OffscreenCaptureTarget = (
+    DeferredCanvasHostHandle,
+    RenderCanvasHandle,
+    Box<dyn Renderer>,
+    Mat2D,
+    f32,
+    f32,
+);
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn push_offscreen_capture(
+    effect_stack: &mut Vec<ActiveOffscreenCapture>,
+    kind: CaptureKind,
+    target: Option<OffscreenCaptureTarget>,
+    width: f32,
+    height: f32,
+    override_scale: Option<(f32, f32)>,
+    clip_base_len: usize,
+    backdrop_depth: u8,
+    world: Mat2D,
+    opacity: f32,
+    world_opacity: f32,
+) {
+    let (host, canvas, renderer, capture_xform, target_sx, target_sy) = match target {
+        Some((h, c, r, xform, sx, sy)) => (Some(h), Some(c), Some(r), xform, sx, sy),
+        None => (None, None, None, Mat2D::default(), 1.0, 1.0),
+    };
+    let (capture_scale_x, capture_scale_y) = override_scale.unwrap_or((target_sx, target_sy));
+    effect_stack.push(ActiveOffscreenCapture {
+        kind,
+        host,
+        canvas,
+        renderer,
+        width,
+        height,
+        capture_scale_x,
+        capture_scale_y,
+        capture_xform,
+        clip_base_len,
+        backdrop_depth,
+        coalesced_backdrops: NodeMap::new(),
+        world,
+        opacity,
+        world_opacity,
+        finished: false,
+    });
+}
+
+#[inline(never)]
+fn pop_matching_capture(
+    effect_stack: &mut Vec<ActiveOffscreenCapture>,
+    kind: CaptureKind,
+) -> Option<ActiveOffscreenCapture> {
+    if effect_stack.last().is_some_and(|c| c.kind == kind) {
+        let mut capture = effect_stack.pop()?;
+        capture.finish_content();
+        Some(capture)
+    } else {
+        None
+    }
+}
+
 fn build_marker_ancestors(tree: &TreeTable, marker_nodes: &[NodeIdx]) -> NodeSet {
     let mut ancestors = NodeSet::new();
     for &marker in marker_nodes {
@@ -4608,54 +4671,25 @@ impl DrawOrder {
                 .get(NodeIdx::ROOT.as_usize())
                 .copied()
                 .unwrap_or(0.0);
-            if vw > 0.0 && vh > 0.0 {
-                let max_dim = host.borrow().max_canvas_dim().max(1);
-                let dpi = self.pixel_ratio.max(1.0);
-                let mut req_w = (vw * dpi).ceil();
-                let mut req_h = (vh * dpi).ceil();
-                let longest = req_w.max(req_h);
-                if longest > max_dim as f32 {
-                    let fit = max_dim as f32 / longest;
-                    req_w = (req_w * fit).floor();
-                    req_h = (req_h * fit).floor();
-                }
-                let target_w = req_w.max(1.0).min(max_dim as f32) as u32;
-                let target_h = req_h.max(1.0).min(max_dim as f32) as u32;
-                let made_canvas =
-                    self.target_pool
-                        .acquire(&mut *host.borrow_mut(), target_w, target_h);
-                let cap_pair = made_canvas.and_then(|canvas| {
-                    let r = host
-                        .borrow_mut()
-                        .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
-                    Some((canvas, r))
-                });
-                if let Some((canvas, mut cap_renderer)) = cap_pair {
-                    let sx = target_w as f32 / vw;
-                    let sy = target_h as f32 / vh;
-                    let capture_xform = Mat2D::from_scale(sx, sy);
-                    cap_renderer.transform(RenderMat2D(*capture_xform.values()));
-                    effect_stack.push(ActiveOffscreenCapture {
-                        kind: CaptureKind::BackdropRoot {
-                            node: NodeIdx::ROOT,
-                        },
-                        host: Some(host),
-                        canvas: Some(canvas),
-                        renderer: Some(cap_renderer),
-                        width: vw,
-                        height: vh,
-                        capture_scale_x: sx,
-                        capture_scale_y: sy,
-                        capture_xform,
-                        clip_base_len: 0,
-                        backdrop_depth: 0,
-                        coalesced_backdrops: NodeMap::new(),
-                        world: Mat2D::default(),
-                        opacity: 1.0,
-                        world_opacity: 1.0,
-                        finished: false,
-                    });
-                }
+            if vw > 0.0
+                && vh > 0.0
+                && let Some(cap) = self.begin_clamped_offscreen_capture(host, vw, vh, Mat2D::default())
+            {
+                push_offscreen_capture(
+                    &mut effect_stack,
+                    CaptureKind::BackdropRoot {
+                        node: NodeIdx::ROOT,
+                    },
+                    Some(cap),
+                    vw,
+                    vh,
+                    None,
+                    0,
+                    0,
+                    Mat2D::default(),
+                    1.0,
+                    1.0,
+                );
             }
         }
         self.draw_ctx(
@@ -5277,10 +5311,7 @@ impl DrawOrder {
                         base_h,
                         owner_clip_axes,
                     );
-                    let mut captured_host = None;
-                    let mut captured_canvas = None;
-                    let mut captured_renderer = None;
-                    let mut capture_xform = Mat2D::default();
+                    let mut capture_target = None;
                     let next_backdrop_depth =
                         top_cap.map_or(0, |c| c.backdrop_depth.saturating_add(1));
                     // In interleaved single-op mode without an ORE device, bypass offscreen
@@ -5312,16 +5343,10 @@ impl DrawOrder {
                                 let target_h = req_h.max(1.0) as u32;
                                 let total_bytes = shaders
                                     .effect_total_target_bytes(shader_id, w, h, target_w, target_h);
-                                if total_bytes <= crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES
-                                    && let Some((h_out, canvas, cap_r, xform, _, _)) = self
-                                        .begin_offscreen_capture(
-                                            host, w, h, world, target_w, target_h,
-                                        )
-                                {
-                                    captured_host = Some(h_out);
-                                    captured_canvas = Some(canvas);
-                                    captured_renderer = Some(cap_r);
-                                    capture_xform = xform;
+                                if total_bytes <= crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES {
+                                    capture_target = self.begin_offscreen_capture(
+                                        host, w, h, world, target_w, target_h,
+                                    );
                                 }
                             }
                         }
@@ -5329,24 +5354,19 @@ impl DrawOrder {
                     } else {
                         (base_w, base_h, transforms.world(node))
                     };
-                    effect_stack.push(ActiveOffscreenCapture {
-                        kind: CaptureKind::ShaderEffect { node, shader_id },
-                        host: captured_host,
-                        canvas: captured_canvas,
-                        renderer: captured_renderer,
-                        width: w,
-                        height: h,
-                        capture_scale_x: dpi,
-                        capture_scale_y: dpi,
-                        capture_xform,
-                        clip_base_len: clip_stack.len(),
-                        backdrop_depth: next_backdrop_depth,
-                        coalesced_backdrops: NodeMap::new(),
+                    push_offscreen_capture(
+                        effect_stack,
+                        CaptureKind::ShaderEffect { node, shader_id },
+                        capture_target,
+                        w,
+                        h,
+                        Some((dpi, dpi)),
+                        clip_stack.len(),
+                        next_backdrop_depth,
                         world,
-                        opacity: composite_opacity,
+                        composite_opacity,
                         world_opacity,
-                        finished: false,
-                    });
+                    );
                 }
                 return;
             }
@@ -5354,12 +5374,9 @@ impl DrawOrder {
                 if !node_is_drawable(tree, node) {
                     return;
                 }
-                if effect_stack
-                    .last()
-                    .is_some_and(|c| c.kind == CaptureKind::ShaderEffect { node, shader_id })
-                    && let Some(mut capture) = effect_stack.pop()
+                if let Some(capture) =
+                    pop_matching_capture(effect_stack, CaptureKind::ShaderEffect { node, shader_id })
                 {
-                    capture.finish_content();
                     // If capture itself failed, the subtree already drew directly into the active
                     // renderer; bypass the shader rather than drawing an empty/broken effect.
                     let Some(canvas) = capture.canvas.as_ref() else {
@@ -5396,12 +5413,8 @@ impl DrawOrder {
                 }
                 let (world_opacity, composite_opacity, needs_isolation_opacity) =
                     compute_group_opacity(tree, transforms, layout, flights, effect_stack, node);
-                let mut captured_host = None;
-                let mut captured_canvas = None;
-                let mut captured_renderer = None;
-                let mut capture_xform = Mat2D::default();
-                let mut iso_sx = self.pixel_ratio.max(1.0);
-                let mut iso_sy = iso_sx;
+                let mut capture_target = None;
+                let dpi = self.pixel_ratio.max(1.0);
                 let top_cap = top_active_capture(effect_stack);
                 let next_backdrop_depth =
                     top_cap.map_or(0, |c| c.backdrop_depth.saturating_add(1));
@@ -5467,38 +5480,26 @@ impl DrawOrder {
                         w = (max_x - min_x).max(0.0);
                         h = (max_y - min_y).max(0.0);
                         world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
-                        if w > 0.0
-                            && h > 0.0
-                            && let Some((h_out, canvas, cap_r, xform, sx, sy)) =
-                                self.begin_clamped_offscreen_capture(host, w, h, world)
-                        {
-                            iso_sx = sx;
-                            iso_sy = sy;
-                            capture_xform = xform;
-                            captured_host = Some(h_out);
-                            captured_canvas = Some(canvas);
-                            captured_renderer = Some(cap_r);
+                        if w > 0.0 && h > 0.0 {
+                            capture_target =
+                                self.begin_clamped_offscreen_capture(host, w, h, world);
                         }
                     }
                 }
-                effect_stack.push(ActiveOffscreenCapture {
-                    kind: CaptureKind::Isolation(node),
-                    host: captured_host,
-                    canvas: captured_canvas,
-                    renderer: captured_renderer,
-                    width: w,
-                    height: h,
-                    capture_scale_x: iso_sx,
-                    capture_scale_y: iso_sy,
-                    capture_xform,
-                    clip_base_len: clip_stack.len(),
-                    backdrop_depth: next_backdrop_depth,
-                    coalesced_backdrops: NodeMap::new(),
+                let fallback_scale = capture_target.is_none().then_some((dpi, dpi));
+                push_offscreen_capture(
+                    effect_stack,
+                    CaptureKind::Isolation(node),
+                    capture_target,
+                    w,
+                    h,
+                    fallback_scale,
+                    clip_stack.len(),
+                    next_backdrop_depth,
                     world,
-                    opacity: composite_opacity,
+                    composite_opacity,
                     world_opacity,
-                    finished: false,
-                });
+                );
                 return;
             }
             DrawOp::PopIsolation { node } => {
@@ -5506,12 +5507,9 @@ impl DrawOrder {
                 if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
                     return;
                 }
-                if effect_stack
-                    .last()
-                    .is_some_and(|c| c.kind == CaptureKind::Isolation(node))
-                    && let Some(mut capture) = effect_stack.pop()
+                if let Some(capture) =
+                    pop_matching_capture(effect_stack, CaptureKind::Isolation(node))
                 {
-                    capture.finish_content();
                     let Some(canvas) = capture.canvas.as_ref() else {
                         return;
                     };
@@ -5529,18 +5527,14 @@ impl DrawOrder {
                 let flight_blur = flights.render_override(node).and_then(|o| o.filter_blur);
                 let (world_opacity, composite_opacity, _) =
                     compute_group_opacity(tree, transforms, layout, flights, effect_stack, node);
-                let mut captured_host = None;
-                let mut captured_canvas = None;
-                let mut captured_renderer = None;
-                let mut capture_xform = Mat2D::default();
+                let mut capture_target = None;
+                let dpi = self.pixel_ratio.max(1.0);
                 let top_cap = top_active_capture(effect_stack);
                 let next_backdrop_depth =
                     top_cap.map_or(0, |c| c.backdrop_depth.saturating_add(1));
                 let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
                 let mut w = base_w;
                 let mut h = base_h;
-                let mut capture_scale_x = self.pixel_ratio.max(1.0);
-                let mut capture_scale_y = capture_scale_x;
                 let mut world = transforms.world(node);
                 let allow_capture = !interleaved || factory.ore().is_some();
                 let inside_active_capture = top_cap.is_some();
@@ -5591,38 +5585,26 @@ impl DrawOrder {
                         w = (max_x - min_x).max(0.0);
                         h = (max_y - min_y).max(0.0);
                         world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
-                        if w > 0.0
-                            && h > 0.0
-                            && let Some((h_out, canvas, cap_r, xform, sx, sy)) =
-                                self.begin_clamped_offscreen_capture(host, w, h, world)
-                        {
-                            capture_scale_x = sx;
-                            capture_scale_y = sy;
-                            capture_xform = xform;
-                            captured_host = Some(h_out);
-                            captured_canvas = Some(canvas);
-                            captured_renderer = Some(cap_r);
+                        if w > 0.0 && h > 0.0 {
+                            capture_target =
+                                self.begin_clamped_offscreen_capture(host, w, h, world);
                         }
                     }
                 }
-                effect_stack.push(ActiveOffscreenCapture {
-                    kind: CaptureKind::Filter { node, filter_id },
-                    host: captured_host,
-                    canvas: captured_canvas,
-                    renderer: captured_renderer,
-                    width: w,
-                    height: h,
-                    capture_scale_x,
-                    capture_scale_y,
-                    capture_xform,
-                    clip_base_len: clip_stack.len(),
-                    backdrop_depth: next_backdrop_depth,
-                    coalesced_backdrops: NodeMap::new(),
+                let fallback_scale = capture_target.is_none().then_some((dpi, dpi));
+                push_offscreen_capture(
+                    effect_stack,
+                    CaptureKind::Filter { node, filter_id },
+                    capture_target,
+                    w,
+                    h,
+                    fallback_scale,
+                    clip_stack.len(),
+                    next_backdrop_depth,
                     world,
-                    opacity: composite_opacity,
+                    composite_opacity,
                     world_opacity,
-                    finished: false,
-                });
+                );
                 return;
             }
             DrawOp::PopFilter { node, filter_id } => {
@@ -5630,12 +5612,9 @@ impl DrawOrder {
                 if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
                     return;
                 }
-                if effect_stack
-                    .last()
-                    .is_some_and(|c| c.kind == CaptureKind::Filter { node, filter_id })
-                    && let Some(mut capture) = effect_stack.pop()
+                if let Some(capture) =
+                    pop_matching_capture(effect_stack, CaptureKind::Filter { node, filter_id })
                 {
-                    capture.finish_content();
                     let Some(source_canvas) = capture.canvas.as_ref() else {
                         return;
                     };
@@ -5686,29 +5665,28 @@ impl DrawOrder {
                             .unwrap_or(0.0);
                         if vw > 0.0
                             && vh > 0.0
-                            && let Some((h_out, canvas, cap_r, capture_xform, sx, sy)) =
-                                self.begin_clamped_offscreen_capture(host, vw, vh, Mat2D::default())
+                            && let Some(cap) = self.begin_clamped_offscreen_capture(
+                                host,
+                                vw,
+                                vh,
+                                Mat2D::default(),
+                            )
                         {
-                            effect_stack.push(ActiveOffscreenCapture {
-                                kind: CaptureKind::BackdropRoot {
+                            push_offscreen_capture(
+                                effect_stack,
+                                CaptureKind::BackdropRoot {
                                     node: NodeIdx::ROOT,
                                 },
-                                host: Some(h_out),
-                                canvas: Some(canvas),
-                                renderer: Some(cap_r),
-                                width: vw,
-                                height: vh,
-                                capture_scale_x: sx,
-                                capture_scale_y: sy,
-                                capture_xform,
-                                clip_base_len: clip_stack.len(),
-                                backdrop_depth: 0,
-                                coalesced_backdrops: NodeMap::new(),
-                                world: Mat2D::default(),
-                                opacity: 1.0,
-                                world_opacity: 1.0,
-                                finished: false,
-                            });
+                                Some(cap),
+                                vw,
+                                vh,
+                                None,
+                                clip_stack.len(),
+                                0,
+                                Mat2D::default(),
+                                1.0,
+                                1.0,
+                            );
                         }
                     }
                     return;
@@ -5719,12 +5697,8 @@ impl DrawOrder {
                 }
                 let next_backdrop_depth =
                     effective_backdrop_depth(effect_stack, node).saturating_add(1);
-                let mut captured_host = None;
-                let mut captured_canvas = None;
-                let mut captured_renderer = None;
-                let mut capture_xform = Mat2D::default();
-                let mut capture_scale_x = self.pixel_ratio.max(1.0);
-                let mut capture_scale_y = capture_scale_x;
+                let mut capture_target = None;
+                let dpi = self.pixel_ratio.max(1.0);
                 let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
                 let mut w = base_w;
                 let mut h = base_h;
@@ -5762,46 +5736,31 @@ impl DrawOrder {
                             if min_x != 0.0 || min_y != 0.0 {
                                 world = world * Mat2D::from_translate(min_x, min_y);
                             }
-                            if let Some((h_out, canvas, cap_r, xform, sx, sy)) =
-                                self.begin_clamped_offscreen_capture(host, w, h, world)
-                            {
-                                capture_scale_x = sx;
-                                capture_scale_y = sy;
-                                capture_xform = xform;
-                                captured_host = Some(h_out);
-                                captured_canvas = Some(canvas);
-                                captured_renderer = Some(cap_r);
-                            }
+                            capture_target =
+                                self.begin_clamped_offscreen_capture(host, w, h, world);
                         }
                     }
                 }
-                effect_stack.push(ActiveOffscreenCapture {
-                    kind: CaptureKind::BackdropRoot { node },
-                    host: captured_host,
-                    canvas: captured_canvas,
-                    renderer: captured_renderer,
-                    width: w,
-                    height: h,
-                    capture_scale_x,
-                    capture_scale_y,
-                    capture_xform,
-                    clip_base_len: clip_stack.len(),
-                    backdrop_depth: next_backdrop_depth,
-                    coalesced_backdrops: NodeMap::new(),
+                let fallback_scale = capture_target.is_none().then_some((dpi, dpi));
+                push_offscreen_capture(
+                    effect_stack,
+                    CaptureKind::BackdropRoot { node },
+                    capture_target,
+                    w,
+                    h,
+                    fallback_scale,
+                    clip_stack.len(),
+                    next_backdrop_depth,
                     world,
-                    opacity: 1.0,
-                    world_opacity: parent_world_opacity.min(world_opacity),
-                    finished: false,
-                });
+                    1.0,
+                    parent_world_opacity.min(world_opacity),
+                );
                 return;
             }
             DrawOp::PopBackdropRoot { node } => {
-                if effect_stack
-                    .last()
-                    .is_some_and(|c| c.kind == CaptureKind::BackdropRoot { node })
-                    && let Some(mut capture) = effect_stack.pop()
+                if let Some(capture) =
+                    pop_matching_capture(effect_stack, CaptureKind::BackdropRoot { node })
                 {
-                    capture.finish_content();
                     let Some(canvas) = capture.canvas.as_ref() else {
                         return;
                     };

@@ -783,6 +783,15 @@ impl<T: FacadeArg> FacadeArg for Option<T> {
     }
 }
 
+#[inline(never)]
+pub(crate) fn push_val(
+    ctx: &mut HostCtx<'_>,
+    value: vm::Value,
+) -> std::result::Result<usize, HostError> {
+    ctx.push(value)?;
+    Ok(1)
+}
+
 /// Coerces the stack argument at 1-based `index` to `f64` using Lua's
 /// `lua_isnumber`/`lua_tonumber` semantics (numbers and numeric strings),
 /// returning `default` when not convertible.

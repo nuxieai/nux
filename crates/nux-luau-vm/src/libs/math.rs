@@ -14,94 +14,140 @@
 //! `powi(2, e)`, which overflows or flushes for `|e| > 1023`).
 
 use crate::error::VmResult;
-use crate::fastcall::{arg, fast_number1, fast_number2};
+use crate::fastcall::arg;
 use crate::native::{Args, NativeFn, plain};
 use crate::value::Value;
 use crate::vm::Core;
 
-/// A one-number library function and its fast body, sharing `$f`.
+#[inline(never)]
+fn unary_op(vm: &mut Core, args: Args, f: fn(f64) -> f64) -> VmResult<usize> {
+    let x = vm.check_number(args, 1)?;
+    vm.ret(&[Value::Number(f(x))])
+}
+
+#[inline(never)]
+fn pred_op(vm: &mut Core, args: Args, f: fn(f64) -> bool) -> VmResult<usize> {
+    let x = vm.check_number(args, 1)?;
+    vm.ret(&[Value::Boolean(f(x))])
+}
+
+#[inline(never)]
+fn binary_op(vm: &mut Core, args: Args, f: fn(f64, f64) -> f64) -> VmResult<usize> {
+    let x = vm.check_number(args, 1)?;
+    let y = vm.check_number(args, 2)?;
+    vm.ret(&[Value::Number(f(x, y))])
+}
+
+#[inline]
+fn sign_f64(x: f64) -> f64 {
+    if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+/// A one-number library function.
 macro_rules! unary {
-    ($name:ident, $fast:ident, $f:expr) => {
+    ($name:ident, $f:expr) => {
         fn $name(vm: &mut Core, args: Args) -> VmResult<usize> {
-            let x = vm.check_number(args, 1)?;
-            let f: fn(f64) -> f64 = $f;
-            vm.ret(&[Value::Number(f(x))])
+            unary_op(vm, args, $f)
         }
-        fast_number1!($fast, |x| {
-            let f: fn(f64) -> f64 = $f;
-            Value::Number(f(x))
-        });
     };
 }
 
-unary!(abs, fast_abs, f64::abs);
-unary!(ceil, fast_ceil, f64::ceil);
-unary!(floor, fast_floor, f64::floor);
-unary!(sqrt, fast_sqrt, f64::sqrt);
-unary!(sin, fast_sin, f64::sin);
-unary!(cos, fast_cos, f64::cos);
-unary!(tan, fast_tan, f64::tan);
-unary!(asin, fast_asin, f64::asin);
-unary!(acos, fast_acos, f64::acos);
-unary!(atan, fast_atan, f64::atan);
-unary!(exp, fast_exp, f64::exp);
-unary!(log10, fast_log10, f64::log10);
-unary!(sinh, fast_sinh, f64::sinh);
-unary!(cosh, fast_cosh, f64::cosh);
-unary!(tanh, fast_tanh, f64::tanh);
+unary!(abs, f64::abs);
+unary!(ceil, f64::ceil);
+unary!(floor, f64::floor);
+unary!(sqrt, f64::sqrt);
+unary!(sin, f64::sin);
+unary!(cos, f64::cos);
+unary!(tan, f64::tan);
+unary!(asin, f64::asin);
+unary!(acos, f64::acos);
+unary!(atan, f64::atan);
+unary!(exp, f64::exp);
+unary!(log10, f64::log10);
+unary!(sinh, f64::sinh);
+unary!(cosh, f64::cosh);
+unary!(tanh, f64::tanh);
 // Upstream divides by RADIANS_PER_DEGREE; multiplying by its inverse rounds
 // differently.
-unary!(deg, fast_deg, |x| x / (std::f64::consts::PI / 180.0));
-unary!(rad, fast_rad, |x| x * (std::f64::consts::PI / 180.0));
-unary!(sign, fast_sign, |x| if x > 0.0 {
-    1.0
-} else if x < 0.0 {
-    -1.0
-} else {
-    0.0
-});
+unary!(deg, |x| x / (std::f64::consts::PI / 180.0));
+unary!(rad, |x| x * (std::f64::consts::PI / 180.0));
+unary!(sign, sign_f64);
 // C++ `math.round`: half away from zero.
-unary!(round, fast_round, f64::round);
-unary!(fround, fast_fround, |x| f64::from(x as f32));
+unary!(round, f64::round);
+unary!(fround, |x| f64::from(x as f32));
 
-/// A one-number predicate and its fast body.
+/// A one-number predicate library function.
 macro_rules! predicate {
-    ($name:ident, $fast:ident, $f:expr) => {
+    ($name:ident, $f:expr) => {
         fn $name(vm: &mut Core, args: Args) -> VmResult<usize> {
-            let x = vm.check_number(args, 1)?;
-            let f: fn(f64) -> bool = $f;
-            vm.ret(&[Value::Boolean(f(x))])
+            pred_op(vm, args, $f)
         }
-        fast_number1!($fast, |x| {
-            let f: fn(f64) -> bool = $f;
-            Value::Boolean(f(x))
-        });
     };
 }
 
-predicate!(isnan, fast_isnan, f64::is_nan);
-predicate!(isinf, fast_isinf, f64::is_infinite);
-predicate!(isfinite, fast_isfinite, f64::is_finite);
+predicate!(isnan, f64::is_nan);
+predicate!(isinf, f64::is_infinite);
+predicate!(isfinite, f64::is_finite);
 
-/// A two-number library function and its fast body, sharing `$f`.
+/// A two-number library function.
 macro_rules! binary {
-    ($name:ident, $fast:ident, $f:expr) => {
+    ($name:ident, $f:expr) => {
         fn $name(vm: &mut Core, args: Args) -> VmResult<usize> {
-            let x = vm.check_number(args, 1)?;
-            let y = vm.check_number(args, 2)?;
-            let f: fn(f64, f64) -> f64 = $f;
-            vm.ret(&[Value::Number(f(x, y))])
+            binary_op(vm, args, $f)
         }
-        fast_number2!($fast, |x, y| {
-            let f: fn(f64, f64) -> f64 = $f;
-            Value::Number(f(x, y))
-        });
     };
 }
 
-binary!(atan2, fast_atan2, f64::atan2);
-binary!(pow, fast_pow, f64::powf);
-binary!(fmod, fast_fmod, |x, y| x % y);
+binary!(atan2, f64::atan2);
+binary!(pow, f64::powf);
+binary!(fmod, |x, y| x % y);
+
+/// 1-number fastcall builtins (`math.*`).
+pub(crate) fn fast_num1(id: u8, x: f64) -> Option<Value> {
+    Some(match id {
+        2 => Value::Number(x.abs()),
+        3 => Value::Number(x.acos()),
+        4 => Value::Number(x.asin()),
+        6 => Value::Number(x.atan()),
+        7 => Value::Number(x.ceil()),
+        8 => Value::Number(x.cosh()),
+        9 => Value::Number(x.cos()),
+        10 => Value::Number(x / (std::f64::consts::PI / 180.0)),
+        11 => Value::Number(x.exp()),
+        12 => Value::Number(x.floor()),
+        16 => Value::Number(x.log10()),
+        22 => Value::Number(x * (std::f64::consts::PI / 180.0)),
+        23 => Value::Number(x.sinh()),
+        24 => Value::Number(x.sin()),
+        25 => Value::Number(x.sqrt()),
+        26 => Value::Number(x.tanh()),
+        27 => Value::Number(x.tan()),
+        47 => Value::Number(sign_f64(x)),
+        48 => Value::Number(x.round()),
+        91 => Value::Boolean(x.is_nan()),
+        92 => Value::Boolean(x.is_infinite()),
+        93 => Value::Boolean(x.is_finite()),
+        243 => Value::Number(f64::from(x as f32)),
+        _ => return None,
+    })
+}
+
+/// 2-number fastcall builtins (`math.*`).
+pub(crate) fn fast_num2(id: u8, x: f64, y: f64) -> Option<Value> {
+    Some(Value::Number(match id {
+        5 => x.atan2(y),
+        13 => x % y,
+        15 => ldexp_fast(x, y as i32),
+        21 => x.powf(y),
+        _ => return None,
+    }))
+}
 
 fn modf(vm: &mut Core, args: Args) -> VmResult<usize> {
     let x = vm.check_number(args, 1)?;
@@ -174,31 +220,29 @@ pub(crate) fn fast_log(
     Some(1)
 }
 
-fn min(vm: &mut Core, args: Args) -> VmResult<usize> {
+#[inline(never)]
+fn fold_minmax(vm: &mut Core, args: Args, keep: fn(f64, f64) -> bool) -> VmResult<usize> {
     let mut m = vm.check_number(args, 1)?;
     for i in 2..=args.nargs {
         let x = vm.check_number(args, i)?;
-        if x < m {
+        if keep(x, m) {
             m = x;
         }
     }
     vm.ret(&[Value::Number(m)])
 }
 
+fn min(vm: &mut Core, args: Args) -> VmResult<usize> {
+    fold_minmax(vm, args, |x, m| x < m)
+}
+
 fn max(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let mut m = vm.check_number(args, 1)?;
-    for i in 2..=args.nargs {
-        let x = vm.check_number(args, i)?;
-        if x > m {
-            m = x;
-        }
-    }
-    vm.ret(&[Value::Number(m)])
+    fold_minmax(vm, args, |x, m| x > m)
 }
 
 /// `luauF_min` and `luauF_max`: two or more numbers, `keep(x, m)` choosing
 /// `x` over the running `m`.
-fn fast_fold(
+pub(crate) fn fast_fold(
     vm: &mut Core,
     ra: usize,
     nresults: i32,
@@ -223,26 +267,6 @@ fn fast_fold(
     }
     vm.set(ra, Value::Number(r));
     Some(1)
-}
-
-pub(crate) fn fast_min(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_fold(vm, ra, nresults, args, nparams, |x, m| x < m)
-}
-
-pub(crate) fn fast_max(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_fold(vm, ra, nresults, args, nparams, |x, m| x > m)
 }
 
 /// `clamp(v, lo, hi)` for `lo <= hi`, shared with `luauF_clamp`.
@@ -340,9 +364,6 @@ fn ldexp(vm: &mut Core, args: Args) -> VmResult<usize> {
     // is representable. The fast body is exact (`ldexp_fast`).
     vm.ret(&[Value::Number(x * 2.0f64.powi(e))])
 }
-
-// `luauF_ldexp`: C `ldexp` on the exponent converted to `int`.
-fast_number2!(fast_ldexp, |x, e| Value::Number(ldexp_fast(x, e as i32)));
 
 /// `luauF_ldexp`'s body: C `ldexp`, scaling in at most three steps so an
 /// intermediate never overflows or loses a subnormal's bits early.

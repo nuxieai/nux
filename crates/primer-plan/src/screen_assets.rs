@@ -774,496 +774,48 @@ impl Plan {
         let Some(row) = t.entries.get(entry.index()) else {
             return EntryServerDependencies::malformed();
         };
-        let mut has_non_read =
+        let initial_non_read =
             row.starts == Place::Server || matches!(row.on, On::Becomes(_) | On::BecomesNot(_));
-        if stop_early && has_non_read {
+        if stop_early && initial_non_read {
             return EntryServerDependencies::requires_only();
         }
-        let mut has_server_mutation = false;
-        let mut malformed = false;
-        let mut server_read_mask = vec![false; t.reads.len()];
-
-        // `Stepping::look` evaluates every declared read's `when` and (when
-        // active) `arguments` during the startup pass and automatically asks
-        // any pending server read. Check server-read presence before seeding
-        // derives/mutations so `stop_early` exits in O(R).
-        let mut worklist: Vec<Code> = Vec::new();
-        let mut visited_codes: BTreeMap<u64, u32> = BTreeMap::new();
-        let mut visited_reads = vec![false; t.reads.len()];
-
-        let push_code = |code: Code, worklist: &mut Vec<Code>, visited_codes: &mut BTreeMap<u64, u32>| {
-            if visited_codes.insert(code_key(code), 0).is_none() {
-                worklist.push(code);
-            }
+        let mut scan = EntryDepScan {
+            t,
+            stop_early,
+            has_non_read: initial_non_read,
+            malformed: false,
+            server_read_mask: vec![false; t.reads.len()],
+            worklist: Vec::new(),
+            visited_codes: BTreeMap::new(),
+            visited_reads: vec![false; t.reads.len()],
+            visited_derives: vec![false; t.derives.len()],
+            visited_actions: vec![false; t.actions.len()],
+            visited_routes: vec![false; t.routes.len()],
+            visited_stack_routes: vec![false; t.stack_routes.len()],
+            visited_all_stack_routes: false,
+            mutation_has_server_sender: vec![false; t.mutations.len()],
+            mutation_has_malformed_sender: vec![false; t.mutations.len()],
+            sync_startup_sources: Vec::new(),
+            eligible_tasks: Vec::new(),
         };
-
-        for (read_idx, read_row) in t.reads.iter().enumerate() {
-            let Ok(read_u32) = u32::try_from(read_idx) else {
-                if stop_early {
-                    return EntryServerDependencies::requires_only();
-                }
-                malformed = true;
-                continue;
-            };
-            let read_id = ReadId(read_u32);
-            match t.read_source(read_id) {
-                Some(ext) if ext.place == Place::Client => {}
-                Some(_) => {
-                    if stop_early {
-                        return EntryServerDependencies::requires_only();
-                    }
-                    if let Some(slot) = server_read_mask.get_mut(read_idx) {
-                        *slot = true;
-                    } else {
-                        malformed = true;
-                    }
-                }
-                None => {
-                    if stop_early {
-                        return EntryServerDependencies::requires_only();
-                    }
-                    malformed = true;
-                }
-            }
-            if let Some(slot) = visited_reads.get_mut(read_idx)
-                && !*slot
-            {
-                *slot = true;
-                if let Some(when) = read_row.when {
-                    push_code(when, &mut worklist, &mut visited_codes);
-                    // In static `stop_early` mode, conservatively scan conditional read
-                    // arguments; in full mode, isolate conditional read arguments per
-                    // read so proven-inactive reads do not pollute `has_non_read`.
-                    if stop_early {
-                        push_code(read_row.arguments, &mut worklist, &mut visited_codes);
-                    }
-                } else {
-                    push_code(read_row.arguments, &mut worklist, &mut visited_codes);
-                }
-            }
+        if scan.run(self, entry, row, future_time_of_day_resources).is_err() {
+            return EntryServerDependencies::requires_only();
         }
-
-        // Precompute which mutations have any server or malformed extern sender once: O(S).
-        let mut mutation_has_server_sender = vec![false; t.mutations.len()];
-        let mut mutation_has_malformed_sender = vec![false; t.mutations.len()];
-        for &(ext, mutation) in self.sent_into_pairs() {
-            match t.externs.get(ext.index()) {
-                Some(ext_row) if ext_row.place == Place::Client => {}
-                Some(_) => {
-                    if let Some(slot) = mutation_has_server_sender.get_mut(mutation.index()) {
-                        *slot = true;
-                    }
-                }
-                None => {
-                    if let Some(slot) = mutation_has_malformed_sender.get_mut(mutation.index()) {
-                        *slot = true;
-                    }
-                }
-            }
-        }
-
-        let mut visited_derives = vec![false; t.derives.len()];
-        let mut visited_actions = vec![false; t.actions.len()];
-        let mut visited_routes = vec![false; t.routes.len()];
-        let mut visited_stack_routes = vec![false; t.stack_routes.len()];
-        let mut visited_all_stack_routes = false;
-
-        let enqueue_action = |action: ActionId,
-                              worklist: &mut Vec<Code>,
-                              visited_codes: &mut BTreeMap<u64, u32>,
-                              visited_actions: &mut [bool]|
-         -> bool {
-            let Some(slot) = visited_actions.get_mut(action.index()) else {
-                return false;
-            };
-            if *slot {
-                return true;
-            }
-            *slot = true;
-            let Some(action_row) = t.actions.get(action.index()) else {
-                return false;
-            };
-            push_code(action_row.body, worklist, visited_codes);
-            true
-        };
-
-        let enqueue_stack_route = |route_id: StackRouteId,
-                                   visited_stack_routes: &mut [bool],
-                                   worklist: &mut Vec<Code>,
-                                   visited_codes: &mut BTreeMap<u64, u32>,
-                                   visited_actions: &mut [bool]|
-         -> bool {
-            let mut cur = Some(route_id);
-            while let Some(sr_id) = cur {
-                let Some(slot) = visited_stack_routes.get_mut(sr_id.index()) else {
-                    return false;
-                };
-                if *slot {
-                    break;
-                }
-                *slot = true;
-                let Some(sr) = t.stack_routes.get(sr_id.index()) else {
-                    return false;
-                };
-                for prop in rows_slice(sr.props, &t.stack_props) {
-                    if let Fill::Value(prop_code) = prop.fill {
-                        push_code(prop_code, worklist, visited_codes);
-                    }
-                }
-                if let Some(end_action) = sr.presentationend
-                    && !enqueue_action(end_action, worklist, visited_codes, visited_actions)
-                {
-                    return false;
-                }
-                cur = sr.parent;
-            }
-            true
-        };
-
-        // `Record::make` and `state::recompute_rows` eagerly evaluate every derive
-        // during startup, even if not referenced by the entry action directly.
-        for (derive_idx, derive_row) in t.derives.iter().enumerate() {
-            if let Some(slot) = visited_derives.get_mut(derive_idx) {
-                *slot = true;
-            }
-            push_code(derive_row.body, &mut worklist, &mut visited_codes);
-        }
-
-        // Synchronous startup sources: `(Option<TaskId>, ActionId, is_non_future_after_moment)`.
-        let mut sync_startup_sources: Vec<(Option<TaskId>, ActionId, bool)> = Vec::new();
-        let mut eligible_tasks: Vec<TaskId> = Vec::new();
-
-        if let Some(cond) = row.if_ {
-            push_code(cond, &mut worklist, &mut visited_codes);
-        }
-        if !stop_early {
-            sync_startup_sources.push((None, row.action, false));
-        }
-        if !enqueue_action(row.action, &mut worklist, &mut visited_codes, &mut visited_actions) {
-            if stop_early {
-                return EntryServerDependencies::requires_only();
-            }
-            malformed = true;
-        }
-        if let Some(else_action) = row.else_ {
-            if !stop_early {
-                sync_startup_sources.push((None, else_action, false));
-            }
-            if !enqueue_action(else_action, &mut worklist, &mut visited_codes, &mut visited_actions) {
-                if stop_early {
-                    return EntryServerDependencies::requires_only();
-                }
-                malformed = true;
-            }
-        }
-        for exit in rows_slice(row.exits, &t.exits) {
-            push_code(exit.condition, &mut worklist, &mut visited_codes);
-        }
-
-        // Tasks settle in the same start step (`nux-machine/src/step.rs`), except
-        // tasks that own a different `On::Rest(Some(task))` entry (`tasks.rs:403`).
-        for (task_idx, task) in t.tasks.iter().enumerate() {
-            let Ok(task_u32) = u32::try_from(task_idx) else {
-                if stop_early {
-                    return EntryServerDependencies::requires_only();
-                }
-                malformed = true;
-                continue;
-            };
-            let task_id = TaskId(task_u32);
-            if task_own_entry(t, task_id, task).is_some_and(|owner| owner != entry) {
-                continue;
-            }
-            if !stop_early {
-                eligible_tasks.push(task_id);
-            }
-            push_code(task.when, &mut worklist, &mut visited_codes);
-            if let Some(key) = task.key {
-                push_code(key, &mut worklist, &mut visited_codes);
-            }
-            if let Schedule::AfterMoment(moment_code) = task.schedule {
-                push_code(moment_code, &mut worklist, &mut visited_codes);
-            }
-            if !stop_early {
-                match task.schedule {
-                    Schedule::Change => sync_startup_sources.push((Some(task_id), task.action, false)),
-                    Schedule::After(ms) if ms <= 0 => {
-                        sync_startup_sources.push((Some(task_id), task.action, false));
-                    }
-                    Schedule::AfterMoment(moment_code)
-                        if !is_future_time_of_day_code(t, moment_code, future_time_of_day_resources) =>
-                    {
-                        sync_startup_sources.push((Some(task_id), task.action, true));
-                    }
-                    Schedule::After(_) | Schedule::Every(_) | Schedule::AfterMoment(_) => {}
-                }
-            }
-            if !enqueue_action(task.action, &mut worklist, &mut visited_codes, &mut visited_actions) {
-                if stop_early {
-                    return EntryServerDependencies::requires_only();
-                }
-                malformed = true;
-            }
-        }
-
-        while let Some(code) = worklist.pop() {
-            let Some(instrs) = t.body(code) else {
-                if stop_early {
-                    return EntryServerDependencies::requires_only();
-                }
-                malformed = true;
-                continue;
-            };
-            let mut jump_targets = vec![false; instrs.len()];
-            for &instr in instrs {
-                if let Instr::Jump(target) | Instr::JumpIfFalse(target) | Instr::JumpIfNone(target) = instr
-                    && let Ok(idx) = usize::try_from(target)
-                    && let Some(flag) = jump_targets.get_mut(idx)
-                {
-                    *flag = true;
-                }
-            }
-            let mut unresolved_stack_grow = false;
-            for (pc, &instr) in instrs.iter().enumerate() {
-                match instr {
-                    Instr::Fact(_) | Instr::SinceFact(FactRef::Host(_)) => {
-                        if stop_early {
-                            return EntryServerDependencies::requires_only();
-                        }
-                        has_non_read = true;
-                    }
-                    Instr::SinceFact(FactRef::Derive(derive)) | Instr::Derive(derive) => {
-                        let Some(slot) = visited_derives.get_mut(derive.index()) else {
-                            if stop_early {
-                                return EntryServerDependencies::requires_only();
-                            }
-                            malformed = true;
-                            continue;
-                        };
-                        if !*slot {
-                            *slot = true;
-                            let Some(derive_row) = t.derives.get(derive.index()) else {
-                                if stop_early {
-                                    return EntryServerDependencies::requires_only();
-                                }
-                                malformed = true;
-                                continue;
-                            };
-                            push_code(derive_row.body, &mut worklist, &mut visited_codes);
-                        }
-                    }
-                    Instr::Resource(res) | Instr::ResourceState { resource: res, .. } => {
-                        match t.resources.get(res.index()) {
-                            Some(res_row) if res_row.from == Place::Client => {}
-                            Some(_) => {
-                                if stop_early {
-                                    return EntryServerDependencies::requires_only();
-                                }
-                                has_non_read = true;
-                            }
-                            None => {
-                                if stop_early {
-                                    return EntryServerDependencies::requires_only();
-                                }
-                                malformed = true;
-                            }
-                        }
-                    }
-                    Instr::ReadValue(read)
-                    | Instr::ReadPending(read)
-                    | Instr::ReadFailed(read)
-                    | Instr::ReadFailure { read, .. }
-                    | Instr::ReadCurrent(read)
-                    | Instr::Refresh(read) => {
-                        match t.read_source(read) {
-                            Some(ext) if ext.place == Place::Client => {}
-                            Some(_) => {
-                                if stop_early {
-                                    return EntryServerDependencies::requires_only();
-                                }
-                                if let Some(slot) = server_read_mask.get_mut(read.index()) {
-                                    *slot = true;
-                                } else {
-                                    malformed = true;
-                                }
-                            }
-                            None => {
-                                if stop_early {
-                                    return EntryServerDependencies::requires_only();
-                                }
-                                malformed = true;
-                            }
-                        }
-                        if let Some(slot) = visited_reads.get_mut(read.index())
-                            && !*slot
-                        {
-                            *slot = true;
-                            if let Some(read_row) = t.read(read) {
-                                if let Some(when) = read_row.when {
-                                    push_code(when, &mut worklist, &mut visited_codes);
-                                    if stop_early {
-                                        push_code(read_row.arguments, &mut worklist, &mut visited_codes);
-                                    }
-                                } else {
-                                    push_code(read_row.arguments, &mut worklist, &mut visited_codes);
-                                }
-                            }
-                        }
-                    }
-                    Instr::Send(ext) => match t.externs.get(ext.index()) {
-                        Some(ext_row) if ext_row.place == Place::Client => {}
-                        Some(_) => {
-                            if stop_early {
-                                return EntryServerDependencies::requires_only();
-                            }
-                            has_non_read = true;
-                        }
-                        None => {
-                            if stop_early {
-                                return EntryServerDependencies::requires_only();
-                            }
-                            malformed = true;
-                        }
-                    },
-                    Instr::SendInto { ext, mutation } => {
-                        match t.externs.get(ext.index()) {
-                            Some(ext_row) if ext_row.place == Place::Client => {}
-                            Some(_) => {
-                                if stop_early {
-                                    return EntryServerDependencies::requires_only();
-                                }
-                                has_non_read = true;
-                            }
-                            None => {
-                                if stop_early {
-                                    return EntryServerDependencies::requires_only();
-                                }
-                                malformed = true;
-                            }
-                        }
-                        // Client mutations run their `then` continuation action on reply
-                        // (`Stepping::reply`), which may read server facts before presenting.
-                        let Some(mut_row) = t.mutations.get(mutation.index()) else {
-                            if stop_early {
-                                return EntryServerDependencies::requires_only();
-                            }
-                            malformed = true;
-                            continue;
-                        };
-                        if let Some(then_action) = mut_row.then
-                            && !enqueue_action(
-                                then_action,
-                                &mut worklist,
-                                &mut visited_codes,
-                                &mut visited_actions,
-                            )
-                        {
-                            if stop_early {
-                                return EntryServerDependencies::requires_only();
-                            }
-                            malformed = true;
-                        }
-                    }
-                    Instr::Mutation(mutation)
-                    | Instr::MutationPending(mutation)
-                    | Instr::MutationFailed(mutation)
-                    | Instr::MutationFailure { mutation, .. }
-                    | Instr::ClearMutation(mutation) => {
-                        if mutation_has_malformed_sender.get(mutation.index()).copied().unwrap_or(true) {
-                            if stop_early {
-                                return EntryServerDependencies::requires_only();
-                            }
-                            malformed = true;
-                        } else if mutation_has_server_sender.get(mutation.index()).copied().unwrap_or(false) {
-                            if stop_early {
-                                return EntryServerDependencies::requires_only();
-                            }
-                            has_non_read = true;
-                        }
-                    }
-                    Instr::Go { route, .. } => {
-                        let Some(slot) = visited_routes.get_mut(route.index()) else {
-                            if stop_early {
-                                return EntryServerDependencies::requires_only();
-                            }
-                            malformed = true;
-                            continue;
-                        };
-                        if !*slot {
-                            *slot = true;
-                            if let Some(route_row) = t.routes.get(route.index()) {
-                                for prop in rows_slice(route_row.props, &t.route_props) {
-                                    if let Fill::Value(prop_code) = prop.fill {
-                                        push_code(prop_code, &mut worklist, &mut visited_codes);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Instr::Router(
-                        RouterOp::Push | RouterOp::Replace | RouterOp::Go | RouterOp::Open,
-                    ) => {
-                        // A router push/replace/go/open whose immediately preceding instruction
-                        // (with no branch landing directly on this op) is a literal `Path`
-                        // statically resolves to that exact route; any dynamic/branched
-                        // location operand conservatively falls back to all stack routes.
-                        let direct_route = pc
-                            .checked_sub(1)
-                            .filter(|_| !jump_targets.get(pc).copied().unwrap_or(true))
-                            .and_then(|prev| instrs.get(prev))
-                            .and_then(|prev| match prev {
-                                Instr::Router(RouterOp::Path { route, .. }) => Some(*route),
-                                _ => None,
-                            });
-                        if let Some(route) = direct_route {
-                            if !enqueue_stack_route(
-                                route,
-                                &mut visited_stack_routes,
-                                &mut worklist,
-                                &mut visited_codes,
-                                &mut visited_actions,
-                            ) {
-                                if stop_early {
-                                    return EntryServerDependencies::requires_only();
-                                }
-                                malformed = true;
-                            }
-                        } else {
-                            unresolved_stack_grow = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if unresolved_stack_grow && !visited_all_stack_routes {
-                visited_all_stack_routes = true;
-                for idx in 0..t.stack_routes.len() {
-                    let Ok(id_u32) = u32::try_from(idx) else {
-                        if stop_early {
-                            return EntryServerDependencies::requires_only();
-                        }
-                        malformed = true;
-                        break;
-                    };
-                    if !enqueue_stack_route(
-                        StackRouteId(id_u32),
-                        &mut visited_stack_routes,
-                        &mut worklist,
-                        &mut visited_codes,
-                        &mut visited_actions,
-                    ) {
-                        if stop_early {
-                            return EntryServerDependencies::requires_only();
-                        }
-                        malformed = true;
-                    }
-                }
-            }
-        }
-
         if stop_early {
             return EntryServerDependencies::default();
         }
+
+        let EntryDepScan {
+            has_non_read,
+            mut malformed,
+            server_read_mask,
+            mutation_has_server_sender,
+            mutation_has_malformed_sender,
+            sync_startup_sources,
+            eligible_tasks,
+            ..
+        } = scan;
+        let mut has_server_mutation = false;
 
         // Isolate non-read server dependencies inside conditional read `arguments`
         // so proven-inactive reads never force a live server answer.
@@ -1292,11 +844,13 @@ impl Plan {
         // Step A: Linear O(bytecode) backward pass computing which tasks (across
         // ALL schedules, including deferred timers for restored checkpoints) and
         // which reads/slots/mutations/derives can affect server dependencies.
-        let mut relevant_slot = vec![false; t.slots.len()];
-        let mut relevant_mutation_status = vec![false; t.mutations.len()];
-        let mut relevant_mutation_value = vec![false; t.mutations.len()];
-        let mut relevant_read = vec![false; t.reads.len()];
-        let mut relevant_derive = vec![false; t.derives.len()];
+        let mut rel = RelevantMasks {
+            slots: vec![false; t.slots.len()],
+            mut_status: vec![false; t.mutations.len()],
+            mut_value: vec![false; t.mutations.len()],
+            reads: vec![false; t.reads.len()],
+            derives: vec![false; t.derives.len()],
+        };
         let mut scanned_read = vec![false; t.reads.len()];
         let mut scanned_derive = vec![false; t.derives.len()];
         let mut server_affecting_tasks = vec![false; t.tasks.len()];
@@ -1308,67 +862,19 @@ impl Plan {
         let mut scanned_exit_tasks = false;
 
         for (idx, &is_srv) in server_read_mask.iter().enumerate() {
-            if is_srv && let Some(slot) = relevant_read.get_mut(idx) {
+            if is_srv && let Some(slot) = rel.reads.get_mut(idx) {
                 *slot = true;
             }
         }
         for &r in &conditional_reads_with_non_read_deps {
-            if let Some(slot) = relevant_read.get_mut(r.index()) {
+            if let Some(slot) = rel.reads.get_mut(r.index()) {
                 *slot = true;
             }
         }
 
-        let action_directly_affects_server_reads = |action: ActionId, malformed: &mut bool| -> bool {
-            let Some(action_row) = t.actions.get(action.index()) else {
-                *malformed = true;
-                return true;
-            };
-            let Some(instrs) = t.body(action_row.body) else {
-                *malformed = true;
-                return true;
-            };
-            instrs.iter().any(|&instr| match instr {
-                Instr::Refresh(r) => t.read_source(r).is_none_or(|s| s.place != Place::Client),
-                _ => false,
-            })
-        };
-
-        let action_touches_relevant = |action: ActionId,
-                                       rel_slots: &[bool],
-                                       rel_mut_status: &[bool],
-                                       rel_mut_value: &[bool],
-                                       rel_reads: &[bool]|
-         -> bool {
-            let Some(action_row) = t.actions.get(action.index()) else {
-                return true;
-            };
-            if rows_slice(action_row.writes, &t.writes)
-                .iter()
-                .any(|w| rel_slots.get(w.slot.index()).copied().unwrap_or(true))
-            {
-                return true;
-            }
-            let Some(instrs) = t.body(action_row.body) else {
-                return true;
-            };
-            instrs.iter().any(|&instr| match instr {
-                Instr::StoreSlot(s) => rel_slots.get(s.index()).copied().unwrap_or(true),
-                // `MutationRecord::send` updates pending/failure state but never
-                // mutates the mutation's reply value (`Instr::Mutation`); only
-                // `ClearMutation` clears both reply value and status.
-                Instr::SendInto { mutation: m, .. } => rel_mut_status.get(m.index()).copied().unwrap_or(true),
-                Instr::ClearMutation(m) => {
-                    rel_mut_status.get(m.index()).copied().unwrap_or(true)
-                        || rel_mut_value.get(m.index()).copied().unwrap_or(true)
-                }
-                Instr::Refresh(r) => rel_reads.get(r.index()).copied().unwrap_or(true),
-                _ => false,
-            })
-        };
-
         for (slot_idx, opt_action) in entry_actions.iter().enumerate() {
             if let Some(action) = *opt_action
-                && action_directly_affects_server_reads(action, &mut malformed)
+                && action_directly_affects_server_reads(t, action, &mut malformed)
                 && let Some(flag) = entry_actions_relevant.get_mut(slot_idx)
             {
                 *flag = true;
@@ -1376,7 +882,7 @@ impl Plan {
         }
         for &task_id in &eligible_tasks {
             if let Some(task_row) = t.tasks.get(task_id.index()) {
-                if action_directly_affects_server_reads(task_row.action, &mut malformed)
+                if action_directly_affects_server_reads(t, task_row.action, &mut malformed)
                     && let Some(flag) = server_affecting_tasks.get_mut(task_id.index())
                 {
                     *flag = true;
@@ -1386,73 +892,6 @@ impl Plan {
             }
         }
 
-        let mark_code_inputs = |code: Code,
-                                rel_slots: &mut [bool],
-                                rel_mut_status: &mut [bool],
-                                rel_mut_value: &mut [bool],
-                                rel_reads: &mut [bool],
-                                rel_derives: &mut [bool],
-                                malformed: &mut bool|
-         -> bool {
-            let Some(instrs) = t.body(code) else {
-                *malformed = true;
-                return false;
-            };
-            let mut added = false;
-            for &instr in instrs {
-                match instr {
-                    Instr::Slot(s) => {
-                        if let Some(flag) = rel_slots.get_mut(s.index())
-                            && !*flag
-                        {
-                            *flag = true;
-                            added = true;
-                        }
-                    }
-                    Instr::Mutation(m) => {
-                        if let Some(flag) = rel_mut_value.get_mut(m.index())
-                            && !*flag
-                        {
-                            *flag = true;
-                            added = true;
-                        }
-                    }
-                    Instr::MutationPending(m)
-                    | Instr::MutationFailed(m)
-                    | Instr::MutationFailure { mutation: m, .. } => {
-                        if let Some(flag) = rel_mut_status.get_mut(m.index())
-                            && !*flag
-                        {
-                            *flag = true;
-                            added = true;
-                        }
-                    }
-                    Instr::Derive(d) | Instr::SinceFact(FactRef::Derive(d)) => {
-                        if let Some(flag) = rel_derives.get_mut(d.index())
-                            && !*flag
-                        {
-                            *flag = true;
-                            added = true;
-                        }
-                    }
-                    Instr::ReadValue(r)
-                    | Instr::ReadPending(r)
-                    | Instr::ReadFailed(r)
-                    | Instr::ReadFailure { read: r, .. }
-                    | Instr::ReadCurrent(r) => {
-                        if let Some(flag) = rel_reads.get_mut(r.index())
-                            && !*flag
-                        {
-                            *flag = true;
-                            added = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            added
-        };
-
         loop {
             let mut changed = false;
             // Scan newly-relevant derives and reads in reverse row order so
@@ -1460,21 +899,13 @@ impl Plan {
             let mut next_r = t.reads.len();
             for row_pos in (0..=t.derives.len()).rev() {
                 if let Some(derive_row) = t.derives.get(row_pos)
-                    && relevant_derive.get(row_pos).copied().unwrap_or(false)
+                    && rel.derives.get(row_pos).copied().unwrap_or(false)
                     && !scanned_derive.get(row_pos).copied().unwrap_or(true)
                 {
                     if let Some(s) = scanned_derive.get_mut(row_pos) {
                         *s = true;
                     }
-                    changed |= mark_code_inputs(
-                        derive_row.body,
-                        &mut relevant_slot,
-                        &mut relevant_mutation_status,
-                        &mut relevant_mutation_value,
-                        &mut relevant_read,
-                        &mut relevant_derive,
-                        &mut malformed,
-                    );
+                    changed |= rel.mark_code_inputs(t, derive_row.body, &mut malformed);
                 }
                 while next_r > 0 {
                     let candidate = next_r.saturating_sub(1);
@@ -1485,32 +916,16 @@ impl Plan {
                         break;
                     }
                     next_r = candidate;
-                    if relevant_read.get(candidate).copied().unwrap_or(false)
+                    if rel.reads.get(candidate).copied().unwrap_or(false)
                         && !scanned_read.get(candidate).copied().unwrap_or(true)
                     {
                         if let Some(s) = scanned_read.get_mut(candidate) {
                             *s = true;
                         }
                         if let Some(w) = read_row.when {
-                            changed |= mark_code_inputs(
-                                w,
-                                &mut relevant_slot,
-                                &mut relevant_mutation_status,
-                                &mut relevant_mutation_value,
-                                &mut relevant_read,
-                                &mut relevant_derive,
-                                &mut malformed,
-                            );
+                            changed |= rel.mark_code_inputs(t, w, &mut malformed);
                         }
-                        changed |= mark_code_inputs(
-                            read_row.arguments,
-                            &mut relevant_slot,
-                            &mut relevant_mutation_status,
-                            &mut relevant_mutation_value,
-                            &mut relevant_read,
-                            &mut relevant_derive,
-                            &mut malformed,
-                        );
+                        changed |= rel.mark_code_inputs(t, read_row.arguments, &mut malformed);
                     }
                 }
             }
@@ -1519,13 +934,7 @@ impl Plan {
             for (slot_idx, opt_action) in entry_actions.iter().enumerate() {
                 if let Some(action) = *opt_action {
                     if !entry_actions_relevant.get(slot_idx).copied().unwrap_or(false)
-                        && action_touches_relevant(
-                            action,
-                            &relevant_slot,
-                            &relevant_mutation_status,
-                            &relevant_mutation_value,
-                            &relevant_read,
-                        )
+                        && rel.action_touches_relevant(t, action)
                         && let Some(flag) = entry_actions_relevant.get_mut(slot_idx)
                     {
                         *flag = true;
@@ -1538,15 +947,7 @@ impl Plan {
                                 *s = true;
                             }
                             if let Some(action_row) = t.actions.get(action.index()) {
-                                changed |= mark_code_inputs(
-                                    action_row.body,
-                                    &mut relevant_slot,
-                                    &mut relevant_mutation_status,
-                                    &mut relevant_mutation_value,
-                                    &mut relevant_read,
-                                    &mut relevant_derive,
-                                    &mut malformed,
-                                );
+                                changed |= rel.mark_code_inputs(t, action_row.body, &mut malformed);
                             }
                         }
                     }
@@ -1558,13 +959,7 @@ impl Plan {
                     continue;
                 };
                 if !server_affecting_tasks.get(idx).copied().unwrap_or(false)
-                    && action_touches_relevant(
-                        task_row.action,
-                        &relevant_slot,
-                        &relevant_mutation_status,
-                        &relevant_mutation_value,
-                        &relevant_read,
-                    )
+                    && rel.action_touches_relevant(t, task_row.action)
                     && let Some(flag) = server_affecting_tasks.get_mut(idx)
                 {
                     *flag = true;
@@ -1576,47 +971,15 @@ impl Plan {
                         if let Some(s) = scanned_task.get_mut(idx) {
                             *s = true;
                         }
-                        changed |= mark_code_inputs(
-                            task_row.when,
-                            &mut relevant_slot,
-                            &mut relevant_mutation_status,
-                            &mut relevant_mutation_value,
-                            &mut relevant_read,
-                            &mut relevant_derive,
-                            &mut malformed,
-                        );
+                        changed |= rel.mark_code_inputs(t, task_row.when, &mut malformed);
                         if let Some(k) = task_row.key {
-                            changed |= mark_code_inputs(
-                                k,
-                                &mut relevant_slot,
-                                &mut relevant_mutation_status,
-                                &mut relevant_mutation_value,
-                                &mut relevant_read,
-                                &mut relevant_derive,
-                                &mut malformed,
-                            );
+                            changed |= rel.mark_code_inputs(t, k, &mut malformed);
                         }
                         if let Schedule::AfterMoment(m) = task_row.schedule {
-                            changed |= mark_code_inputs(
-                                m,
-                                &mut relevant_slot,
-                                &mut relevant_mutation_status,
-                                &mut relevant_mutation_value,
-                                &mut relevant_read,
-                                &mut relevant_derive,
-                                &mut malformed,
-                            );
+                            changed |= rel.mark_code_inputs(t, m, &mut malformed);
                         }
                         if let Some(action_row) = t.actions.get(task_row.action.index()) {
-                            changed |= mark_code_inputs(
-                                action_row.body,
-                                &mut relevant_slot,
-                                &mut relevant_mutation_status,
-                                &mut relevant_mutation_value,
-                                &mut relevant_read,
-                                &mut relevant_derive,
-                                &mut malformed,
-                            );
+                            changed |= rel.mark_code_inputs(t, action_row.body, &mut malformed);
                         }
                     }
                 }
@@ -1624,15 +987,7 @@ impl Plan {
             if any_server_source && !scanned_exits {
                 scanned_exits = true;
                 for exit in rows_slice(row.exits, &t.exits) {
-                    changed |= mark_code_inputs(
-                        exit.condition,
-                        &mut relevant_slot,
-                        &mut relevant_mutation_status,
-                        &mut relevant_mutation_value,
-                        &mut relevant_read,
-                        &mut relevant_derive,
-                        &mut malformed,
-                    );
+                    changed |= rel.mark_code_inputs(t, exit.condition, &mut malformed);
                 }
             }
             let any_sync_server_task = sync_startup_sources.iter().any(|&(task_opt, _, _)| {
@@ -1671,37 +1026,25 @@ impl Plan {
         let mut derive_reads_clock = vec![false; t.derives.len()];
         let mut read_when_reads_clock = vec![false; t.reads.len()];
         let mut read_args_reads_clock = vec![false; t.reads.len()];
-        let body_reads_clock = |code: Code,
-                                d_clock: &[bool],
-                                r_when_clock: &[bool],
-                                malformed: &mut bool|
-         -> bool {
-            let Some(instrs) = t.body(code) else {
-                *malformed = true;
-                return true;
-            };
-            instrs.iter().any(|&instr| match instr {
-                Instr::Now | Instr::Since | Instr::SinceFact(_) => true,
-                Instr::Resource(res) | Instr::ResourceState { resource: res, .. } => {
-                    clock_dependent_resources.get(res.index()).copied().unwrap_or(false)
-                }
-                Instr::Derive(d) => d_clock.get(d.index()).copied().unwrap_or(true),
-                Instr::ReadValue(r)
-                | Instr::ReadPending(r)
-                | Instr::ReadFailed(r)
-                | Instr::ReadFailure { read: r, .. }
-                | Instr::ReadCurrent(r) => r_when_clock.get(r.index()).copied().unwrap_or(true),
-                _ => false,
-            })
-        };
         let mut next_read = 0usize;
         for row_pos in 0..=t.derives.len() {
             while let Some(read_row) = t.reads.get(next_read).filter(|r| r.position as usize <= row_pos) {
                 let wc = read_row.when.is_some_and(|w| {
-                    body_reads_clock(w, &derive_reads_clock, &read_when_reads_clock, &mut malformed)
+                    body_reads_clock_or_tainted(
+                        t,
+                        w,
+                        clock_dependent_resources,
+                        None,
+                        &derive_reads_clock,
+                        &read_when_reads_clock,
+                        &mut malformed,
+                    )
                 });
-                let ac = body_reads_clock(
+                let ac = body_reads_clock_or_tainted(
+                    t,
                     read_row.arguments,
+                    clock_dependent_resources,
+                    None,
                     &derive_reads_clock,
                     &read_when_reads_clock,
                     &mut malformed,
@@ -1715,8 +1058,11 @@ impl Plan {
                 next_read = next_read.saturating_add(1);
             }
             if let Some(derive_row) = t.derives.get(row_pos) {
-                let dc = body_reads_clock(
+                let dc = body_reads_clock_or_tainted(
+                    t,
                     derive_row.body,
+                    clock_dependent_resources,
+                    None,
                     &derive_reads_clock,
                     &read_when_reads_clock,
                     &mut malformed,
@@ -1731,8 +1077,11 @@ impl Plan {
         // action; if any exit condition depends on the clock, whether the entry
         // action executes (and its server effects) depends on `start(now)`.
         let entry_exit_reads_clock = rows_slice(row.exits, &t.exits).iter().any(|exit| {
-            body_reads_clock(
+            body_reads_clock_or_tainted(
+                t,
                 exit.condition,
+                clock_dependent_resources,
+                None,
                 &derive_reads_clock,
                 &read_when_reads_clock,
                 &mut malformed,
@@ -1826,42 +1175,6 @@ impl Plan {
             }
         }
 
-        let body_reads_clock_or_tainted = |code: Code,
-                                           c_slots: &[bool],
-                                           c_muts: &[bool],
-                                           c_reads: &[bool],
-                                           d_tainted: &[bool],
-                                           r_when_tainted: &[bool],
-                                           malformed: &mut bool|
-         -> bool {
-            let Some(instrs) = t.body(code) else {
-                *malformed = true;
-                return true;
-            };
-            instrs.iter().any(|&instr| match instr {
-                Instr::Now | Instr::Since | Instr::SinceFact(_) => true,
-                Instr::Resource(res) | Instr::ResourceState { resource: res, .. } => {
-                    clock_dependent_resources.get(res.index()).copied().unwrap_or(false)
-                }
-                Instr::Slot(s) => c_slots.get(s.index()).copied().unwrap_or(true),
-                Instr::Mutation(m)
-                | Instr::MutationPending(m)
-                | Instr::MutationFailed(m)
-                | Instr::MutationFailure { mutation: m, .. }
-                | Instr::ClearMutation(m) => c_muts.get(m.index()).copied().unwrap_or(true),
-                Instr::Derive(d) => d_tainted.get(d.index()).copied().unwrap_or(true),
-                Instr::ReadValue(r)
-                | Instr::ReadPending(r)
-                | Instr::ReadFailed(r)
-                | Instr::ReadFailure { read: r, .. }
-                | Instr::ReadCurrent(r) => {
-                    c_reads.get(r.index()).copied().unwrap_or(true)
-                        || r_when_tainted.get(r.index()).copied().unwrap_or(true)
-                }
-                _ => false,
-            })
-        };
-
         loop {
             let mut changed = false;
             for (src_idx, &(task_opt, action, is_after_moment)) in sync_startup_sources.iter().enumerate() {
@@ -1873,20 +1186,25 @@ impl Plan {
                 let mut initial_ctrl = clock_exit_reached && (task_opt.is_some() || entry_exit_reads_clock);
                 if !initial_ctrl && let Some(task_id) = task_opt {
                     if let Some(task_row) = t.tasks.get(task_id.index()) {
+                        let taint = Some((
+                            clock_written_slots.as_slice(),
+                            clock_mutated_mutations.as_slice(),
+                            clock_refreshed_reads.as_slice(),
+                        ));
                         initial_ctrl = body_reads_clock_or_tainted(
+                            t,
                             task_row.when,
-                            &clock_written_slots,
-                            &clock_mutated_mutations,
-                            &clock_refreshed_reads,
+                            clock_dependent_resources,
+                            taint,
                             &derive_tainted,
                             &read_when_tainted,
                             &mut malformed,
                         ) || task_row.key.is_some_and(|k| {
                             body_reads_clock_or_tainted(
+                                t,
                                 k,
-                                &clock_written_slots,
-                                &clock_mutated_mutations,
-                                &clock_refreshed_reads,
+                                clock_dependent_resources,
+                                taint,
                                 &derive_tainted,
                                 &read_when_tainted,
                                 &mut malformed,
@@ -1958,16 +1276,21 @@ impl Plan {
             }
 
             // Recompute derive/read clock-taint in interleaved row order.
+            let taint = Some((
+                clock_written_slots.as_slice(),
+                clock_mutated_mutations.as_slice(),
+                clock_refreshed_reads.as_slice(),
+            ));
             let mut r_idx = 0usize;
             for row_pos in 0..=t.derives.len() {
                 while let Some(read_row) = t.reads.get(r_idx).filter(|r| r.position as usize <= row_pos) {
                     let wt = read_when_reads_clock.get(r_idx).copied().unwrap_or(true)
                         || read_row.when.is_some_and(|w| {
                             body_reads_clock_or_tainted(
+                                t,
                                 w,
-                                &clock_written_slots,
-                                &clock_mutated_mutations,
-                                &clock_refreshed_reads,
+                                clock_dependent_resources,
+                                taint,
                                 &derive_tainted,
                                 &read_when_tainted,
                                 &mut malformed,
@@ -1976,10 +1299,10 @@ impl Plan {
                     let at = read_args_reads_clock.get(r_idx).copied().unwrap_or(true)
                         || clock_refreshed_reads.get(r_idx).copied().unwrap_or(false)
                         || body_reads_clock_or_tainted(
+                            t,
                             read_row.arguments,
-                            &clock_written_slots,
-                            &clock_mutated_mutations,
-                            &clock_refreshed_reads,
+                            clock_dependent_resources,
+                            taint,
                             &derive_tainted,
                             &read_when_tainted,
                             &mut malformed,
@@ -2002,10 +1325,10 @@ impl Plan {
                 if let Some(derive_row) = t.derives.get(row_pos) {
                     let dt = derive_reads_clock.get(row_pos).copied().unwrap_or(true)
                         || body_reads_clock_or_tainted(
+                            t,
                             derive_row.body,
-                            &clock_written_slots,
-                            &clock_mutated_mutations,
-                            &clock_refreshed_reads,
+                            clock_dependent_resources,
+                            taint,
                             &derive_tainted,
                             &read_when_tainted,
                             &mut malformed,
@@ -2022,10 +1345,10 @@ impl Plan {
             if !clock_exit_reached
                 && rows_slice(row.exits, &t.exits).iter().any(|exit| {
                     body_reads_clock_or_tainted(
+                        t,
                         exit.condition,
-                        &clock_written_slots,
-                        &clock_mutated_mutations,
-                        &clock_refreshed_reads,
+                        clock_dependent_resources,
+                        taint,
                         &derive_tainted,
                         &read_when_tainted,
                         &mut malformed,
@@ -2046,7 +1369,7 @@ impl Plan {
         // inactive reads never block readiness.
         let mut clock_arg_reads = Vec::new();
         for idx in 0..t.reads.len() {
-            if !relevant_read.get(idx).copied().unwrap_or(false) {
+            if !rel.reads.get(idx).copied().unwrap_or(false) {
                 continue;
             }
             if read_when_tainted.get(idx).copied().unwrap_or(true) {
@@ -2100,6 +1423,486 @@ impl Plan {
             clock_dependent_resources: clock_dependent_resources.to_vec(),
         }
     }
+}
+
+struct EntryDepScan<'a> {
+    t: &'a Tables,
+    stop_early: bool,
+    has_non_read: bool,
+    malformed: bool,
+    server_read_mask: Vec<bool>,
+    worklist: Vec<Code>,
+    visited_codes: BTreeMap<u64, u32>,
+    visited_reads: Vec<bool>,
+    visited_derives: Vec<bool>,
+    visited_actions: Vec<bool>,
+    visited_routes: Vec<bool>,
+    visited_stack_routes: Vec<bool>,
+    visited_all_stack_routes: bool,
+    mutation_has_server_sender: Vec<bool>,
+    mutation_has_malformed_sender: Vec<bool>,
+    sync_startup_sources: Vec<(Option<TaskId>, ActionId, bool)>,
+    eligible_tasks: Vec<TaskId>,
+}
+
+impl EntryDepScan<'_> {
+    fn mark_malformed(&mut self) -> Result<(), ()> {
+        if self.stop_early {
+            Err(())
+        } else {
+            self.malformed = true;
+            Ok(())
+        }
+    }
+
+    fn mark_non_read(&mut self) -> Result<(), ()> {
+        if self.stop_early {
+            Err(())
+        } else {
+            self.has_non_read = true;
+            Ok(())
+        }
+    }
+
+    fn push_code(&mut self, code: Code) {
+        if self.visited_codes.insert(code_key(code), 0).is_none() {
+            self.worklist.push(code);
+        }
+    }
+
+    #[inline(never)]
+    fn check_extern_place(&mut self, ext: crate::ids::ExternId) -> Result<(), ()> {
+        match self.t.externs.get(ext.index()) {
+            Some(ext_row) if ext_row.place == Place::Client => Ok(()),
+            Some(_) => self.mark_non_read(),
+            None => self.mark_malformed(),
+        }
+    }
+
+    #[inline(never)]
+    fn check_read_source(&mut self, read: ReadId, read_idx: usize) -> Result<(), ()> {
+        match self.t.read_source(read) {
+            Some(ext) if ext.place == Place::Client => Ok(()),
+            Some(_) => {
+                if self.stop_early {
+                    return Err(());
+                }
+                if let Some(slot) = self.server_read_mask.get_mut(read_idx) {
+                    *slot = true;
+                } else {
+                    self.malformed = true;
+                }
+                Ok(())
+            }
+            None => self.mark_malformed(),
+        }
+    }
+
+    #[inline(never)]
+    fn visit_read_row(&mut self, read_idx: usize, read_row: &crate::ReadRow) {
+        if let Some(slot) = self.visited_reads.get_mut(read_idx)
+            && !*slot
+        {
+            *slot = true;
+            if let Some(when) = read_row.when {
+                self.push_code(when);
+                if self.stop_early {
+                    self.push_code(read_row.arguments);
+                }
+            } else {
+                self.push_code(read_row.arguments);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn enqueue_action(&mut self, action: ActionId) -> Result<(), ()> {
+        let Some(slot) = self.visited_actions.get_mut(action.index()) else {
+            return self.mark_malformed();
+        };
+        if *slot {
+            return Ok(());
+        }
+        *slot = true;
+        let Some(action_row) = self.t.actions.get(action.index()) else {
+            return self.mark_malformed();
+        };
+        self.push_code(action_row.body);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn enqueue_stack_route(&mut self, route_id: StackRouteId) -> Result<(), ()> {
+        let mut cur = Some(route_id);
+        while let Some(sr_id) = cur {
+            let Some(slot) = self.visited_stack_routes.get_mut(sr_id.index()) else {
+                return self.mark_malformed();
+            };
+            if *slot {
+                break;
+            }
+            *slot = true;
+            let Some(sr) = self.t.stack_routes.get(sr_id.index()) else {
+                return self.mark_malformed();
+            };
+            for prop in rows_slice(sr.props, &self.t.stack_props) {
+                if let Fill::Value(prop_code) = prop.fill {
+                    self.push_code(prop_code);
+                }
+            }
+            if let Some(end_action) = sr.presentationend {
+                self.enqueue_action(end_action)?;
+            }
+            cur = sr.parent;
+        }
+        Ok(())
+    }
+
+    fn run(
+        &mut self,
+        plan: &Plan,
+        entry: EntryId,
+        row: &crate::flow::EntryRow,
+        future_time_of_day_resources: &[bool],
+    ) -> Result<(), ()> {
+        let t = self.t;
+        for (read_idx, read_row) in t.reads.iter().enumerate() {
+            let Ok(read_u32) = u32::try_from(read_idx) else {
+                self.mark_malformed()?;
+                continue;
+            };
+            self.check_read_source(ReadId(read_u32), read_idx)?;
+            self.visit_read_row(read_idx, read_row);
+        }
+
+        // Precompute which mutations have any server or malformed extern sender once: O(S).
+        for &(ext, mutation) in plan.sent_into_pairs() {
+            match t.externs.get(ext.index()) {
+                Some(ext_row) if ext_row.place == Place::Client => {}
+                Some(_) => {
+                    if let Some(slot) = self.mutation_has_server_sender.get_mut(mutation.index()) {
+                        *slot = true;
+                    }
+                }
+                None => {
+                    if let Some(slot) = self.mutation_has_malformed_sender.get_mut(mutation.index()) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+
+        // `Record::make` and `state::recompute_rows` eagerly evaluate every derive
+        // during startup, even if not referenced by the entry action directly.
+        for (derive_idx, derive_row) in t.derives.iter().enumerate() {
+            if let Some(slot) = self.visited_derives.get_mut(derive_idx) {
+                *slot = true;
+            }
+            self.push_code(derive_row.body);
+        }
+
+        if let Some(cond) = row.if_ {
+            self.push_code(cond);
+        }
+        if !self.stop_early {
+            self.sync_startup_sources.push((None, row.action, false));
+        }
+        self.enqueue_action(row.action)?;
+        if let Some(else_action) = row.else_ {
+            if !self.stop_early {
+                self.sync_startup_sources.push((None, else_action, false));
+            }
+            self.enqueue_action(else_action)?;
+        }
+        for exit in rows_slice(row.exits, &t.exits) {
+            self.push_code(exit.condition);
+        }
+
+        // Tasks settle in the same start step (`nux-machine/src/step.rs`), except
+        // tasks that own a different `On::Rest(Some(task))` entry (`tasks.rs:403`).
+        for (task_idx, task) in t.tasks.iter().enumerate() {
+            let Ok(task_u32) = u32::try_from(task_idx) else {
+                self.mark_malformed()?;
+                continue;
+            };
+            let task_id = TaskId(task_u32);
+            if task_own_entry(t, task_id, task).is_some_and(|owner| owner != entry) {
+                continue;
+            }
+            if !self.stop_early {
+                self.eligible_tasks.push(task_id);
+            }
+            self.push_code(task.when);
+            if let Some(key) = task.key {
+                self.push_code(key);
+            }
+            if let Schedule::AfterMoment(moment_code) = task.schedule {
+                self.push_code(moment_code);
+            }
+            if !self.stop_early {
+                match task.schedule {
+                    Schedule::Change => self.sync_startup_sources.push((Some(task_id), task.action, false)),
+                    Schedule::After(ms) if ms <= 0 => {
+                        self.sync_startup_sources.push((Some(task_id), task.action, false));
+                    }
+                    Schedule::AfterMoment(moment_code)
+                        if !is_future_time_of_day_code(t, moment_code, future_time_of_day_resources) =>
+                    {
+                        self.sync_startup_sources.push((Some(task_id), task.action, true));
+                    }
+                    Schedule::After(_) | Schedule::Every(_) | Schedule::AfterMoment(_) => {}
+                }
+            }
+            self.enqueue_action(task.action)?;
+        }
+
+        while let Some(code) = self.worklist.pop() {
+            let Some(instrs) = t.body(code) else {
+                self.mark_malformed()?;
+                continue;
+            };
+            let mut jump_targets = vec![false; instrs.len()];
+            for &instr in instrs {
+                if let Instr::Jump(target) | Instr::JumpIfFalse(target) | Instr::JumpIfNone(target) = instr
+                    && let Ok(idx) = usize::try_from(target)
+                    && let Some(flag) = jump_targets.get_mut(idx)
+                {
+                    *flag = true;
+                }
+            }
+            let mut unresolved_stack_grow = false;
+            for (pc, &instr) in instrs.iter().enumerate() {
+                match instr {
+                    Instr::Fact(_) | Instr::SinceFact(FactRef::Host(_)) => {
+                        self.mark_non_read()?;
+                    }
+                    Instr::SinceFact(FactRef::Derive(derive)) | Instr::Derive(derive) => {
+                        let Some(slot) = self.visited_derives.get_mut(derive.index()) else {
+                            self.mark_malformed()?;
+                            continue;
+                        };
+                        if !*slot {
+                            *slot = true;
+                            let Some(derive_row) = t.derives.get(derive.index()) else {
+                                self.mark_malformed()?;
+                                continue;
+                            };
+                            self.push_code(derive_row.body);
+                        }
+                    }
+                    Instr::Resource(res) | Instr::ResourceState { resource: res, .. } => {
+                        match t.resources.get(res.index()) {
+                            Some(res_row) if res_row.from == Place::Client => {}
+                            Some(_) => self.mark_non_read()?,
+                            None => self.mark_malformed()?,
+                        }
+                    }
+                    Instr::ReadValue(read)
+                    | Instr::ReadPending(read)
+                    | Instr::ReadFailed(read)
+                    | Instr::ReadFailure { read, .. }
+                    | Instr::ReadCurrent(read)
+                    | Instr::Refresh(read) => {
+                        self.check_read_source(read, read.index())?;
+                        if let Some(read_row) = t.read(read) {
+                            self.visit_read_row(read.index(), read_row);
+                        }
+                    }
+                    Instr::Send(ext) => self.check_extern_place(ext)?,
+                    Instr::SendInto { ext, mutation } => {
+                        self.check_extern_place(ext)?;
+                        let Some(mut_row) = t.mutations.get(mutation.index()) else {
+                            self.mark_malformed()?;
+                            continue;
+                        };
+                        if let Some(then_action) = mut_row.then {
+                            self.enqueue_action(then_action)?;
+                        }
+                    }
+                    Instr::Mutation(mutation)
+                    | Instr::MutationPending(mutation)
+                    | Instr::MutationFailed(mutation)
+                    | Instr::MutationFailure { mutation, .. }
+                    | Instr::ClearMutation(mutation) => {
+                        if self.mutation_has_malformed_sender.get(mutation.index()).copied().unwrap_or(true) {
+                            self.mark_malformed()?;
+                        } else if self.mutation_has_server_sender.get(mutation.index()).copied().unwrap_or(false) {
+                            self.mark_non_read()?;
+                        }
+                    }
+                    Instr::Go { route, .. } => {
+                        let Some(slot) = self.visited_routes.get_mut(route.index()) else {
+                            self.mark_malformed()?;
+                            continue;
+                        };
+                        if !*slot {
+                            *slot = true;
+                            if let Some(route_row) = t.routes.get(route.index()) {
+                                for prop in rows_slice(route_row.props, &t.route_props) {
+                                    if let Fill::Value(prop_code) = prop.fill {
+                                        self.push_code(prop_code);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Instr::Router(
+                        RouterOp::Push | RouterOp::Replace | RouterOp::Go | RouterOp::Open,
+                    ) => {
+                        let direct_route = pc
+                            .checked_sub(1)
+                            .filter(|_| !jump_targets.get(pc).copied().unwrap_or(true))
+                            .and_then(|prev| instrs.get(prev))
+                            .and_then(|prev| match prev {
+                                Instr::Router(RouterOp::Path { route, .. }) => Some(*route),
+                                _ => None,
+                            });
+                        if let Some(route) = direct_route {
+                            self.enqueue_stack_route(route)?;
+                        } else {
+                            unresolved_stack_grow = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if unresolved_stack_grow && !self.visited_all_stack_routes {
+                self.visited_all_stack_routes = true;
+                for idx in 0..t.stack_routes.len() {
+                    let Ok(id_u32) = u32::try_from(idx) else {
+                        self.mark_malformed()?;
+                        break;
+                    };
+                    self.enqueue_stack_route(StackRouteId(id_u32))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RelevantMasks {
+    slots: Vec<bool>,
+    mut_status: Vec<bool>,
+    mut_value: Vec<bool>,
+    reads: Vec<bool>,
+    derives: Vec<bool>,
+}
+
+impl RelevantMasks {
+    #[inline(never)]
+    fn action_touches_relevant(&self, t: &Tables, action: ActionId) -> bool {
+        let Some(action_row) = t.actions.get(action.index()) else {
+            return true;
+        };
+        if rows_slice(action_row.writes, &t.writes)
+            .iter()
+            .any(|w| self.slots.get(w.slot.index()).copied().unwrap_or(true))
+        {
+            return true;
+        }
+        let Some(instrs) = t.body(action_row.body) else {
+            return true;
+        };
+        instrs.iter().any(|&instr| match instr {
+            Instr::StoreSlot(s) => self.slots.get(s.index()).copied().unwrap_or(true),
+            Instr::SendInto { mutation: m, .. } => self.mut_status.get(m.index()).copied().unwrap_or(true),
+            Instr::ClearMutation(m) => {
+                self.mut_status.get(m.index()).copied().unwrap_or(true)
+                    || self.mut_value.get(m.index()).copied().unwrap_or(true)
+            }
+            Instr::Refresh(r) => self.reads.get(r.index()).copied().unwrap_or(true),
+            _ => false,
+        })
+    }
+
+    #[inline(never)]
+    fn mark_code_inputs(&mut self, t: &Tables, code: Code, malformed: &mut bool) -> bool {
+        let Some(instrs) = t.body(code) else {
+            *malformed = true;
+            return false;
+        };
+        let mut added = false;
+        for &instr in instrs {
+            let slot = match instr {
+                Instr::Slot(s) => self.slots.get_mut(s.index()),
+                Instr::Mutation(m) => self.mut_value.get_mut(m.index()),
+                Instr::MutationPending(m)
+                | Instr::MutationFailed(m)
+                | Instr::MutationFailure { mutation: m, .. } => self.mut_status.get_mut(m.index()),
+                Instr::Derive(d) | Instr::SinceFact(FactRef::Derive(d)) => self.derives.get_mut(d.index()),
+                Instr::ReadValue(r)
+                | Instr::ReadPending(r)
+                | Instr::ReadFailed(r)
+                | Instr::ReadFailure { read: r, .. }
+                | Instr::ReadCurrent(r) => self.reads.get_mut(r.index()),
+                _ => None,
+            };
+            if let Some(flag) = slot
+                && !*flag
+            {
+                *flag = true;
+                added = true;
+            }
+        }
+        added
+    }
+}
+
+#[inline(never)]
+fn action_directly_affects_server_reads(t: &Tables, action: ActionId, malformed: &mut bool) -> bool {
+    let Some(action_row) = t.actions.get(action.index()) else {
+        *malformed = true;
+        return true;
+    };
+    let Some(instrs) = t.body(action_row.body) else {
+        *malformed = true;
+        return true;
+    };
+    instrs.iter().any(|&instr| match instr {
+        Instr::Refresh(r) => t.read_source(r).is_none_or(|s| s.place != Place::Client),
+        _ => false,
+    })
+}
+
+#[inline(never)]
+fn body_reads_clock_or_tainted(
+    t: &Tables,
+    code: Code,
+    clock_dependent_resources: &[bool],
+    taint: Option<(&[bool], &[bool], &[bool])>,
+    d_tainted: &[bool],
+    r_when_tainted: &[bool],
+    malformed: &mut bool,
+) -> bool {
+    let Some(instrs) = t.body(code) else {
+        *malformed = true;
+        return true;
+    };
+    instrs.iter().any(|&instr| match instr {
+        Instr::Now | Instr::Since | Instr::SinceFact(_) => true,
+        Instr::Resource(res) | Instr::ResourceState { resource: res, .. } => {
+            clock_dependent_resources.get(res.index()).copied().unwrap_or(false)
+        }
+        Instr::Slot(s) => taint.is_some_and(|(c_slots, _, _)| c_slots.get(s.index()).copied().unwrap_or(true)),
+        Instr::Mutation(m)
+        | Instr::MutationPending(m)
+        | Instr::MutationFailed(m)
+        | Instr::MutationFailure { mutation: m, .. }
+        | Instr::ClearMutation(m) => {
+            taint.is_some_and(|(_, c_muts, _)| c_muts.get(m.index()).copied().unwrap_or(true))
+        }
+        Instr::Derive(d) => d_tainted.get(d.index()).copied().unwrap_or(true),
+        Instr::ReadValue(r)
+        | Instr::ReadPending(r)
+        | Instr::ReadFailed(r)
+        | Instr::ReadFailure { read: r, .. }
+        | Instr::ReadCurrent(r) => {
+            taint.is_some_and(|(_, _, c_reads)| c_reads.get(r.index()).copied().unwrap_or(true))
+                || r_when_tainted.get(r.index()).copied().unwrap_or(true)
+        }
+        _ => false,
+    })
 }
 
 #[derive(Default)]

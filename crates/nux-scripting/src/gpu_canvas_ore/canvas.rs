@@ -245,10 +245,9 @@ fn ore_canvas_color_view(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
     let (resource, charge) = {
         let this = borrow_tagged(&cell, "GPUCanvas")?;
         let resource = this.color_view.clone().ok_or_else(|| {
-            runtime_err(
+            userdata_tags::runtime_host_err(
                 "GPUCanvas:colorView() has no backing texture. Call resize(w, h) with non-zero dimensions first.",
             )
-            .into_host()
         })?;
         (resource, this.charge.clone())
     };
@@ -264,7 +263,7 @@ fn ore_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<us
         // descriptor so a re-entrant `__index` cannot resize or replace its
         // backing before the pass binds the implicit color attachment.
         let this = crate::SafeRefCell::safe_borrow(&*cell)?;
-        check_begin_pass(lua, "GPUCanvas")?;
+        ore_unbox(check_begin_pass(lua, "GPUCanvas"))?;
         let descriptor = lua.from_vm_value(descriptor)?;
         let table = Table::from_lua(descriptor, lua)?;
         let target = this
@@ -272,7 +271,7 @@ fn ore_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<us
             .as_ref()
             .map(|view| (view, this.charge.as_ref()));
         Ok(
-            begin_pass(lua, &mut loan, "GPUCanvas", target, false, &table)?
+            ore_unbox(begin_pass(lua, &mut loan, "GPUCanvas", target, false, &table))?
                 .raw()
                 .clone(),
         )
@@ -294,15 +293,15 @@ fn store_op(value: &str) -> StoreOp {
         StoreOp::store
     }
 }
-pub(super) fn check_begin_pass(lua: &Lua, type_name: &str) -> Result<OreContextHandle> {
+pub(super) fn check_begin_pass(lua: &Lua, type_name: &str) -> OreResult<OreContextHandle> {
     let context = context(lua).map_err(|_| {
-        Error::runtime(format!(
+        ore_runtime_fmt(format_args!(
             "{type_name}:beginRenderPass() requires a GPU context"
         ))
     })?;
-    let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
+    let ctx = ore_borrow_ctx(&context)?;
     if !ctx.isRecording() && !ctx.supportsDirectScriptPasses() {
-        return Err(Error::runtime(format!(
+        return Err(ore_runtime_fmt(format_args!(
             "{type_name}:beginRenderPass() requires the deferred recorder"
         )));
     }
@@ -315,7 +314,7 @@ fn record_pass_sample(
     sample_label: &mut String,
     samples: u32,
     color_index: Option<usize>,
-) -> Result<()> {
+) -> OreResult<()> {
     let make_label = || match color_index {
         Some(index) => format!("color[{index}]"),
         None => "depthStencil".to_owned(),
@@ -323,7 +322,7 @@ fn record_pass_sample(
     if let Some(current) = *sample_count {
         if current != samples {
             let label = make_label();
-            return Err(Error::runtime(format!(
+            return Err(ore_runtime_fmt(format_args!(
                 "beginRenderPass: {label} sampleCount ({samples}) does not match {sample_label} sampleCount ({current}). All render-pass attachments must share one sampleCount."
             )));
         }
@@ -342,17 +341,17 @@ pub(super) fn begin_pass(
     target_view: Option<(&AnyResourceHandle, Option<&GpuCharge>)>,
     host_target: bool,
     table: &Table,
-) -> Result<AnyUserData> {
+) -> OreResult<AnyUserData> {
     let context = check_begin_pass(lua, type_name)?;
     let mut dropped = false;
     // lua_isstring accepts strings and numbers, and ignores other values.
-    let label = string(table, loan, "label")?;
+    let label = ore_string(table, loan, "label")?;
     let mut sample_count = None;
     let mut sample_label = String::new();
     let mut colors = Vec::new();
     if let Some(entries) = optional_table(table, loan, "color")? {
         for index in 1..=4 {
-            let Value::Table(entry) = entries.raw_get::<Value>(index)? else {
+            let Value::Table(entry) = ore_raw_get_val(&entries, index)? else {
                 break;
             };
             let view = match opt_texture_view_field(&entry, loan, "view")? {
@@ -369,7 +368,7 @@ pub(super) fn begin_pass(
                         None
                     }
                     None => {
-                        return Err(Error::runtime(format!(
+                        return Err(ore_runtime_fmt(format_args!(
                             "beginRenderPass: color[{index}].view omitted but the receiving canvas has no backing texture (zero-sized). Call canvas:resize(w, h) before drawing, or pass an explicit view."
                         )));
                     }
@@ -379,37 +378,38 @@ pub(super) fn begin_pass(
                 record_pass_sample(
                     &mut sample_count,
                     &mut sample_label,
-                    view.sample_count()?,
+                    view.sample_count_ore()?,
                     Some(index),
                 )?;
             }
             let resolve = opt_texture_view_field(&entry, loan, "resolveTarget")?;
             if let Some(resolve) = &resolve {
                 if let Some(view) = &view {
-                    if view.sample_count()? == 1 {
-                        return Err(Error::runtime(format!(
+                    if view.sample_count_ore()? == 1 {
+                        return Err(ore_runtime_fmt(format_args!(
                             "beginRenderPass: color[{index}].resolveTarget is meaningless when the source `view` is single-sampled — drop it, or use an MSAA texture as `view`"
                         )));
                     }
-                    let (resolve_format, view_format) = (resolve.format()?, view.format()?);
+                    let (resolve_format, view_format) =
+                        (resolve.format_ore()?, view.format_ore()?);
                     if resolve_format != view_format {
-                        return Err(Error::runtime(format!(
+                        return Err(ore_runtime_fmt(format_args!(
                             "beginRenderPass: resolveTarget format '{}' does not match MSAA attachment format '{}' — resolve requires identical formats. Use canvas.format to match your pipeline and textures.",
                             format_string(resolve_format),
                             format_string(view_format)
                         )));
                     }
                 }
-                let resolve_samples = resolve.sample_count()?;
+                let resolve_samples = resolve.sample_count_ore()?;
                 if resolve_samples != 1 {
-                    return Err(Error::runtime(format!(
+                    return Err(ore_runtime_fmt(format_args!(
                         "beginRenderPass: color[{index}].resolveTarget must have sampleCount=1 (got {resolve_samples})"
                     )));
                 }
             }
             let load_operation = load_op(checked_string(&entry, loan, "loadOp")?);
             let store = checked_string(&entry, loan, "storeOp")?.ok_or_else(|| {
-                Error::runtime(format!(
+                ore_runtime_fmt(format_args!(
                     "beginRenderPass: color[{index}].storeOp is required — use 'discard' for MSAA color (after resolve) or 'store' to keep the rendered output"
                 ))
             })?;
@@ -417,11 +417,9 @@ pub(super) fn begin_pass(
             if let Some(values) = optional_table(&entry, loan, "clearColor")? {
                 let mut rgba = [0.0f32; 4];
                 for (i, slot) in rgba.iter_mut().enumerate() {
-                    *slot = number_value(
-                        lua,
-                        values.raw_get::<Value>(i.saturating_add(1))?,
-                        0.0,
-                    )? as f32;
+                    *slot =
+                        number_value(lua, ore_raw_get_val(&values, i.saturating_add(1))?, 0.0)?
+                            as f32;
                 }
                 let [r, g, b, a] = rgba;
                 clear = ClearColor { r, g, b, a };
@@ -433,32 +431,31 @@ pub(super) fn begin_pass(
     let mut depth = None;
     if let Some(entry) = optional_table(table, loan, "depthStencil")? {
         let view = opt_texture_view_field(&entry, loan, "view")?.ok_or_else(|| {
-            runtime_err("beginRenderPass: depthStencil.view is required — pass GPUTexture:view()")
+            ore_runtime("beginRenderPass: depthStencil.view is required — pass GPUTexture:view()")
         })?;
         record_pass_sample(
             &mut sample_count,
             &mut sample_label,
-            view.sample_count()?,
+            view.sample_count_ore()?,
             None,
         )?;
         depth_desc.depthLoadOp = load_op(checked_string(&entry, loan, "depthLoadOp")?);
         depth_desc.depthStoreOp = store_op(&checked_string(&entry, loan, "depthStoreOp")?.ok_or_else(|| {
-            runtime_err("beginRenderPass: depthStencil.depthStoreOp is required — use 'discard' for transient/MSAA depth or 'store' if you need to read it later")
+            ore_runtime("beginRenderPass: depthStencil.depthStoreOp is required — use 'discard' for transient/MSAA depth or 'store' if you need to read it later")
         })?);
-        depth_desc.depthClearValue =
-            match entry.get_field_value_with(reborrow_loan(loan), "depthClearValue")? {
-                Value::Nil => 1.0,
-                value => number_value(lua, value, 0.0)? as f32,
-            };
+        depth_desc.depthClearValue = match ore_get_field_val(&entry, loan, "depthClearValue")? {
+            Value::Nil => 1.0,
+            value => number_value(lua, value, 0.0)? as f32,
+        };
         depth = Some(view);
     }
     if colors.is_empty() && depth.is_none() {
-        return Err(Error::runtime(
+        return Err(ore_runtime(
             "beginRenderPass: descriptor must include at least one color attachment or a depthStencil attachment",
         ));
     }
     if dropped {
-        return create_ore_userdata(
+        return create_ore_userdata_box(
             lua,
             Pass {
                 pass: None,
@@ -493,15 +490,15 @@ pub(super) fn begin_pass(
             clearColor: *clear,
         };
     }
-    crate::SafeRefCell::safe_borrow(&*context)?.clearLastError();
+    ore_borrow_ctx(&context)?.clearLastError();
     let pass = nux_ore_metal::ore_cmd::ore_deferred_render_pass::beginRecordedRenderPass(
         context.clone(),
         &desc,
     );
     if pass.is_none() {
-        let error = crate::SafeRefCell::safe_borrow(&*context)?.lastError();
+        let error = ore_borrow_ctx(&context)?.lastError();
         if !error.is_empty() {
-            return Err(Error::runtime(format!("beginRenderPass: {error}")));
+            return Err(ore_runtime_fmt(format_args!("beginRenderPass: {error}")));
         }
     }
     let mut pass = Pass {
@@ -524,5 +521,5 @@ pub(super) fn begin_pass(
     for charge in attachments.filter_map(|view| view.charge.as_ref()) {
         pass.hold(charge);
     }
-    create_ore_userdata(lua, pass, userdata_tags::ORE_PASS)
+    create_ore_userdata_box(lua, pass, userdata_tags::ORE_PASS)
 }

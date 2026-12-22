@@ -36,11 +36,59 @@ pub enum ReadError {
     TooLarge,
 }
 
+pub(super) type ReadResult<T> = Result<T, Box<ReadError>>;
+
 impl ReadError {
     pub(super) fn damaged(detail: impl Into<String>) -> Self {
         Self::Damaged {
             detail: detail.into(),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn boxed(self) -> Box<Self> {
+        Box::new(self)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn damaged_box(detail: &'static str) -> Box<Self> {
+        Box::new(Self::Damaged {
+            detail: detail.to_owned(),
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn damaged_fmt(args: fmt::Arguments<'_>) -> Box<Self> {
+        Box::new(Self::Damaged {
+            detail: fmt::format(args),
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn too_large() -> Box<Self> {
+        Box::new(Self::TooLarge)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn not_gltf() -> Box<Self> {
+        Box::new(Self::NotGltf)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn truncated() -> Box<Self> {
+        Box::new(Self::Truncated)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn node_tree() -> Box<Self> {
+        Box::new(Self::NodeTree)
     }
 }
 

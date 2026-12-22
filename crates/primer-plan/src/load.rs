@@ -1195,13 +1195,32 @@ impl Meter {
 
     #[cold]
     #[inline(never)]
+    fn record_err(
+        &mut self,
+        table: Table,
+        row: usize,
+        field: &'static str,
+        at: Option<usize>,
+        problem: Problem,
+    ) {
+        self.err = Some(Malformed {
+            table,
+            row: row_number(row),
+            field,
+            at: at.map(row_number),
+            problem,
+        });
+    }
+
+    #[cold]
+    #[inline]
     pub(crate) fn fail<T>(&mut self, table: Table, row: usize, field: &'static str, problem: Problem) -> LoadResult<T> {
-        self.err = Some(malformed(table, row, field, problem));
+        self.record_err(table, row, field, None, problem);
         Err(())
     }
 
     #[cold]
-    #[inline(never)]
+    #[inline]
     pub(crate) fn fail_at<T>(
         &mut self,
         table: Table,
@@ -1210,13 +1229,7 @@ impl Meter {
         at: Option<usize>,
         problem: Problem,
     ) -> LoadResult<T> {
-        self.err = Some(Malformed {
-            table,
-            row: row_number(row),
-            field,
-            at: at.map(row_number),
-            problem,
-        });
+        self.record_err(table, row, field, at, problem);
         Err(())
     }
 

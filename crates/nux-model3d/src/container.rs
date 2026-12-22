@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use super::budget::Budget;
-use super::error::ReadError;
+use super::error::{ReadError, ReadResult};
 use super::schema::{Buffer, Document};
 
 const GLB_MAGIC: &[u8; 4] = b"glTF";
@@ -14,7 +14,7 @@ fn base64_decoded_upper_bound(encoded_len: usize) -> usize {
     (encoded_len / 4).saturating_mul(3).saturating_add(3)
 }
 
-fn decode_standard_base64(input: &str, budget: &Budget) -> Result<Vec<u8>, ReadError> {
+fn decode_standard_base64(input: &str, budget: &Budget) -> ReadResult<Vec<u8>> {
     let bytes = input.as_bytes();
     let mut out = budget.vec::<u8>(base64_decoded_upper_bound(bytes.len()))?;
     let mut buf = 0u32;
@@ -29,7 +29,7 @@ fn decode_standard_base64(input: &str, budget: &Budget) -> Result<Vec<u8>, ReadE
             continue;
         }
         if saw_pad {
-            return Err(ReadError::damaged("a data URI holds invalid base64"));
+            return Err(ReadError::damaged_box("a data URI holds invalid base64"));
         }
         let val = match b {
             b'A'..=b'Z' => (b - b'A') as u32,
@@ -37,7 +37,7 @@ fn decode_standard_base64(input: &str, budget: &Budget) -> Result<Vec<u8>, ReadE
             b'0'..=b'9' => (b - b'0' + 52) as u32,
             b'+' => 62,
             b'/' => 63,
-            _ => return Err(ReadError::damaged("a data URI holds invalid base64")),
+            _ => return Err(ReadError::damaged_box("a data URI holds invalid base64")),
         };
         buf = (buf << 6) | val;
         bits += 6;
@@ -47,7 +47,7 @@ fn decode_standard_base64(input: &str, budget: &Budget) -> Result<Vec<u8>, ReadE
         }
     }
     if bits >= 6 {
-        return Err(ReadError::damaged("a data URI holds invalid base64"));
+        return Err(ReadError::damaged_box("a data URI holds invalid base64"));
     }
     Ok(out)
 }
@@ -59,50 +59,53 @@ pub(super) struct Container<'a> {
 
 /// Splits a GLB into its JSON and binary chunks, or takes the whole input as
 /// `.gltf` JSON.
-pub(super) fn open(bytes: &[u8]) -> Result<Container<'_>, ReadError> {
+pub(super) fn open(bytes: &[u8]) -> ReadResult<Container<'_>> {
     if bytes.starts_with(GLB_MAGIC) {
         return open_glb(bytes);
     }
     let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     match json.iter().find(|byte| !byte.is_ascii_whitespace()) {
         Some(b'{') => Ok(Container { json, bin: None }),
-        _ => Err(ReadError::NotGltf),
+        _ => Err(ReadError::not_gltf()),
     }
 }
 
-fn open_glb(bytes: &[u8]) -> Result<Container<'_>, ReadError> {
-    let version = read_u32(bytes, 4).ok_or(ReadError::Truncated)?;
+fn open_glb(bytes: &[u8]) -> ReadResult<Container<'_>> {
+    let version = read_u32(bytes, 4).ok_or_else(ReadError::truncated)?;
     if version != 2 {
         return Err(ReadError::UnsupportedVersion {
             version: format!("{version}.0"),
-        });
+        }
+        .boxed());
     }
-    let length = read_u32(bytes, 8).ok_or(ReadError::Truncated)? as usize;
-    let bytes = bytes.get(..length).ok_or(ReadError::Truncated)?;
+    let length = read_u32(bytes, 8).ok_or_else(ReadError::truncated)? as usize;
+    let bytes = bytes.get(..length).ok_or_else(ReadError::truncated)?;
     let mut offset = 12;
     let mut json = None;
     let mut bin = None;
     while offset < bytes.len() {
-        let chunk_length = read_u32(bytes, offset).ok_or(ReadError::Truncated)? as usize;
-        let chunk_type = read_u32(bytes, offset + 4).ok_or(ReadError::Truncated)?;
+        let chunk_length = read_u32(bytes, offset).ok_or_else(ReadError::truncated)? as usize;
+        let chunk_type = read_u32(bytes, offset + 4).ok_or_else(ReadError::truncated)?;
         let start = offset + 8;
         let end = start
             .checked_add(chunk_length)
             .filter(|end| *end <= bytes.len())
-            .ok_or(ReadError::Truncated)?;
+            .ok_or_else(ReadError::truncated)?;
         let data = &bytes[start..end];
         match chunk_type {
             // The JSON chunk comes first, and only once.
             CHUNK_JSON if offset == 12 => json = Some(data),
-            _ if offset == 12 => return Err(ReadError::damaged("its first chunk is not JSON")),
-            CHUNK_JSON => return Err(ReadError::damaged("it has two JSON chunks")),
+            _ if offset == 12 => {
+                return Err(ReadError::damaged_box("its first chunk is not JSON"));
+            }
+            CHUNK_JSON => return Err(ReadError::damaged_box("it has two JSON chunks")),
             CHUNK_BIN if bin.is_none() => bin = Some(data),
             // Unknown chunks are skipped, as glTF asks.
             _ => {}
         }
         offset = end;
     }
-    let json = json.ok_or_else(|| ReadError::damaged("it has no JSON chunk"))?;
+    let json = json.ok_or_else(|| ReadError::damaged_box("it has no JSON chunk"))?;
     // Writers pad the JSON chunk with spaces; some use zeros.
     let trimmed = json.len() - json.iter().rev().take_while(|byte| **byte == 0).count();
     Ok(Container {
@@ -130,7 +133,7 @@ pub(super) fn buffers<'a>(
     document: &Document,
     bin: Option<&'a [u8]>,
     budget: &Budget,
-) -> Result<Vec<BufferData<'a>>, ReadError> {
+) -> ReadResult<Vec<BufferData<'a>>> {
     budget.charge_for::<BufferData>(document.buffers.len())?;
     document
         .buffers
@@ -145,7 +148,7 @@ fn buffer_data<'a>(
     buffer: &Buffer,
     bin: Option<&'a [u8]>,
     budget: &Budget,
-) -> Result<BufferData<'a>, ReadError> {
+) -> ReadResult<BufferData<'a>> {
     let bytes = match (&buffer.uri, bin) {
         (None, Some(bin)) if index == 0 => Cow::Borrowed(bin),
         (None, _) => return Ok(BufferData::Empty),
@@ -157,7 +160,7 @@ fn buffer_data<'a>(
     // A GLB's binary chunk may run up to three bytes of padding past the
     // buffer's declared length; a buffer shorter than declared is damaged.
     if bytes.len() < buffer.byte_length {
-        return Err(ReadError::damaged(format!(
+        return Err(ReadError::damaged_fmt(format_args!(
             "buffer {index} is shorter than it says"
         )));
     }
@@ -173,15 +176,15 @@ fn buffer_data<'a>(
 /// Decodes a base64 `data:` URI's bytes, counted against the budget; the
 /// bytes, not its media type, decide what they are. Any other URI names an
 /// outside file and returns `None`.
-pub(super) fn decode_data_uri(uri: &str, budget: &Budget) -> Result<Option<Vec<u8>>, ReadError> {
+pub(super) fn decode_data_uri(uri: &str, budget: &Budget) -> ReadResult<Option<Vec<u8>>> {
     let Some(rest) = uri.strip_prefix("data:") else {
         return Ok(None);
     };
     let (header, payload) = rest
         .split_once(',')
-        .ok_or_else(|| ReadError::damaged("a data URI has no data"))?;
+        .ok_or_else(|| ReadError::damaged_box("a data URI has no data"))?;
     if !header.ends_with(";base64") {
-        return Err(ReadError::damaged("a data URI is not base64"));
+        return Err(ReadError::damaged_box("a data URI is not base64"));
     }
     decode_standard_base64(payload, budget).map(Some)
 }
@@ -223,7 +226,7 @@ mod tests {
             // Budget 1 byte below the upper bound fails cleanly before allocating.
             let too_small = Budget::new(expected_bound - 1);
             assert_eq!(
-                decode_data_uri(&uri, &too_small),
+                decode_data_uri(&uri, &too_small).map_err(|e| *e),
                 Err(ReadError::TooLarge),
                 "payload len {} should fail when budget is 1 byte short",
                 payload.len()
@@ -254,15 +257,15 @@ mod tests {
         assert_eq!(budget.remaining(), 64);
 
         assert!(matches!(
-            decode_data_uri("data:application/octet-stream;base64,Q", &budget),
+            decode_data_uri("data:application/octet-stream;base64,Q", &budget).map_err(|e| *e),
             Err(ReadError::Damaged { .. })
         ));
         assert!(matches!(
-            decode_data_uri("data:application/octet-stream;base64,QQ=A", &budget),
+            decode_data_uri("data:application/octet-stream;base64,QQ=A", &budget).map_err(|e| *e),
             Err(ReadError::Damaged { .. })
         ));
         assert!(matches!(
-            decode_data_uri("data:application/octet-stream;base64,!!!!", &budget),
+            decode_data_uri("data:application/octet-stream;base64,!!!!", &budget).map_err(|e| *e),
             Err(ReadError::Damaged { .. })
         ));
     }

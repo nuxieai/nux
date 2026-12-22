@@ -117,19 +117,22 @@ fn angle(vm: &mut Core, args: Args) -> VmResult<usize> {
     vm.ret(&[Value::Number(r)])
 }
 
-fn floor(vm: &mut Core, args: Args) -> VmResult<usize> {
+#[inline(never)]
+fn unary_vec(vm: &mut Core, args: Args, f: fn(f32) -> f32) -> VmResult<usize> {
     let v = vm.check_vector(args, 1)?;
-    ret_v(vm, map(v, f32::floor))
+    ret_v(vm, map(v, f))
+}
+
+fn floor(vm: &mut Core, args: Args) -> VmResult<usize> {
+    unary_vec(vm, args, f32::floor)
 }
 
 fn ceil(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let v = vm.check_vector(args, 1)?;
-    ret_v(vm, map(v, f32::ceil))
+    unary_vec(vm, args, f32::ceil)
 }
 
 fn abs(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let v = vm.check_vector(args, 1)?;
-    ret_v(vm, map(v, f32::abs))
+    unary_vec(vm, args, f32::abs)
 }
 
 #[inline]
@@ -144,8 +147,7 @@ pub(crate) fn signf(v: f32) -> f32 {
 }
 
 fn sign(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let v = vm.check_vector(args, 1)?;
-    ret_v(vm, map(v, signf))
+    unary_vec(vm, args, signf)
 }
 
 #[inline]
@@ -219,75 +221,8 @@ fn lerp(vm: &mut Core, args: Args) -> VmResult<usize> {
 
 // ---- fast bodies -----------------------------------------------------------
 
-/// One vector in, one value out: `nparams >= 1`, `nresults <= 1`.
-macro_rules! fast_vector1 {
-    ($name:ident, $f:expr) => {
-        pub(crate) fn $name(
-            vm: &mut Core,
-            ra: usize,
-            nresults: i32,
-            [a0, ..]: [Value; 3],
-            nparams: usize,
-        ) -> Option<usize> {
-            let Value::Vector(v) = a0 else { return None };
-            if nparams < 1 || nresults > 1 {
-                return None;
-            }
-            let f: fn(V3) -> Value = $f;
-            vm.set(ra, f(v));
-            Some(1)
-        }
-    };
-}
-
-/// Two vectors in, one value out: `nparams >= 2`, `nresults <= 1`.
-macro_rules! fast_vector2 {
-    ($name:ident, $f:expr) => {
-        pub(crate) fn $name(
-            vm: &mut Core,
-            ra: usize,
-            nresults: i32,
-            [a0, a1, _]: [Value; 3],
-            nparams: usize,
-        ) -> Option<usize> {
-            let (Value::Vector(a), Value::Vector(b)) = (a0, a1) else {
-                return None;
-            };
-            if nparams < 2 || nresults > 1 {
-                return None;
-            }
-            let f: fn(V3, V3) -> Value = $f;
-            vm.set(ra, f(a, b));
-            Some(1)
-        }
-    };
-}
-
-/// Two vectors and a number in, a vector out: `nparams >= 3`.
-macro_rules! fast_vector_vvn {
-    ($name:ident, $f:expr) => {
-        pub(crate) fn $name(
-            vm: &mut Core,
-            ra: usize,
-            nresults: i32,
-            [a0, a1, a2]: [Value; 3],
-            nparams: usize,
-        ) -> Option<usize> {
-            let (Value::Vector(a), Value::Vector(b), Value::Number(t)) = (a0, a1, a2) else {
-                return None;
-            };
-            if nparams < 3 || nresults > 1 {
-                return None;
-            }
-            let f: fn(V3, V3, f32) -> V3 = $f;
-            vm.set(ra, Value::Vector(f(a, b, t as f32)));
-            Some(1)
-        }
-    };
-}
-
 /// `luauF_vector` (`vector.create`, `Vector.xy`): two or three numbers.
-pub(crate) fn fast_create(
+fn fast_create(
     vm: &mut Core,
     ra: usize,
     nresults: i32,
@@ -310,26 +245,9 @@ pub(crate) fn fast_create(
     Some(1)
 }
 
-fast_vector1!(fast_magnitude, |v| Value::Number(magnitude_fast(v)));
-fast_vector1!(fast_normalize, |[x, y, z]| {
-    let inv = 1.0 / (x * x + y * y + z * z).sqrt();
-    Value::Vector([x * inv, y * inv, z * inv])
-});
-fast_vector2!(fast_cross, |a, b| Value::Vector(cross3(a, b)));
-fast_vector2!(fast_dot, |a, b| Value::Number(dot_fast(a, b)));
-fast_vector1!(fast_floor, |v| Value::Vector(map(v, f32::floor)));
-fast_vector1!(fast_ceil, |v| Value::Vector(map(v, f32::ceil)));
-fast_vector1!(fast_abs, |v| Value::Vector(map(v, f32::abs)));
-fast_vector1!(fast_sign, |v| Value::Vector(map(v, signf)));
-fast_vector_vvn!(fast_lerp, |a, b, t| [
-    lerpf(a[0], b[0], t),
-    lerpf(a[1], b[1], t),
-    lerpf(a[2], b[2], t),
-]);
-
 /// `luauF_vectorclamp`: falls through for unordered bounds, so the
 /// library raises.
-pub(crate) fn fast_clamp(
+fn fast_clamp(
     vm: &mut Core,
     ra: usize,
     nresults: i32,
@@ -387,26 +305,6 @@ fn fast_fold(
     Some(1)
 }
 
-pub(crate) fn fast_min(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_fold(vm, ra, nresults, args, nparams, |b, r| b < r)
-}
-
-pub(crate) fn fast_max(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_fold(vm, ra, nresults, args, nparams, |b, r| b > r)
-}
-
 // The Rive `Vector` builtins (`luauF_vectordistance` and the rest).
 
 /// `a . a` (or the squared distance) with two fused multiply-adds.
@@ -418,51 +316,107 @@ fn difference(a: V3, b: V3) -> V3 {
     [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
 }
 
-fast_vector2!(fast_rive_distance, |a, b| {
-    Value::Number(f64::from(length_squared_fused(difference(a, b)).sqrt()))
-});
-fast_vector2!(fast_rive_distance_squared, |a, b| {
-    Value::Number(f64::from(length_squared_fused(difference(a, b))))
-});
-fast_vector1!(fast_rive_length_squared, |v| Value::Number(f64::from(
-    length_squared_fused(v)
-)));
-fast_vector1!(fast_rive_normalize, |v| {
-    let len_sq = length_squared_fused(v);
-    let inv = if len_sq > 0.0 {
-        1.0 / len_sq.sqrt()
-    } else {
-        1.0
-    };
-    Value::Vector(map(v, |c| c * inv))
-});
-fast_vector2!(fast_rive_cross, |a, b| Value::Number(f64::from(
-    a[0].mul_add(b[1], -(a[1] * b[0]))
-)));
-fast_vector_vvn!(fast_rive_scale_and_add, |a, b, s| [
-    b[0].mul_add(s, a[0]),
-    b[1].mul_add(s, a[1]),
-    b[2].mul_add(s, a[2]),
-]);
-fast_vector_vvn!(fast_rive_scale_and_sub, |a, b, s| [
-    b[0].mul_add(-s, a[0]),
-    b[1].mul_add(-s, a[1]),
-    b[2].mul_add(-s, a[2]),
-]);
-
-/// `luauF_vectororigin` (`Vector.origin()`): any arguments.
-pub(crate) fn fast_rive_origin(
+/// All `vector.*` and Rive `Vector.*` fastcall builtins.
+#[inline(never)]
+pub(crate) fn fast_dispatch(
     vm: &mut Core,
+    id: u8,
     ra: usize,
     nresults: i32,
-    _: [Value; 3],
-    _: usize,
+    args: [Value; 3],
+    nparams: usize,
 ) -> Option<usize> {
-    if nresults > 1 {
-        return None;
+    match id {
+        54 => fast_create(vm, ra, nresults, args, nparams),
+        78 | 79 | 82 | 83 | 84 | 85 | 248 | 250 | 251 => {
+            let Value::Vector(v) = args[0] else {
+                return None;
+            };
+            if nparams < 1 || nresults > 1 {
+                return None;
+            }
+            let r = match id {
+                78 | 250 => Value::Number(magnitude_fast(v)),
+                79 => {
+                    let [x, y, z] = v;
+                    let inv = 1.0 / (x * x + y * y + z * z).sqrt();
+                    Value::Vector([x * inv, y * inv, z * inv])
+                }
+                82 => Value::Vector(map(v, f32::floor)),
+                83 => Value::Vector(map(v, f32::ceil)),
+                84 => Value::Vector(map(v, f32::abs)),
+                85 => Value::Vector(map(v, signf)),
+                248 => Value::Number(f64::from(length_squared_fused(v))),
+                _ => {
+                    let len_sq = length_squared_fused(v);
+                    let inv = if len_sq > 0.0 {
+                        1.0 / len_sq.sqrt()
+                    } else {
+                        1.0
+                    };
+                    Value::Vector(map(v, |c| c * inv))
+                }
+            };
+            vm.set(ra, r);
+            Some(1)
+        }
+        80 | 81 | 245 | 246 | 249 | 253 => {
+            let (Value::Vector(a), Value::Vector(b)) = (args[0], args[1]) else {
+                return None;
+            };
+            if nparams < 2 || nresults > 1 {
+                return None;
+            }
+            let r = match id {
+                80 => Value::Vector(cross3(a, b)),
+                81 | 249 => Value::Number(dot_fast(a, b)),
+                245 => Value::Number(f64::from(length_squared_fused(difference(a, b)).sqrt())),
+                246 => Value::Number(f64::from(length_squared_fused(difference(a, b)))),
+                _ => Value::Number(f64::from(a[0].mul_add(b[1], -(a[1] * b[0])))),
+            };
+            vm.set(ra, r);
+            Some(1)
+        }
+        90 | 252 | 254 | 255 => {
+            let [Value::Vector(a), Value::Vector(b), Value::Number(t)] = args else {
+                return None;
+            };
+            if nparams < 3 || nresults > 1 {
+                return None;
+            }
+            let s = t as f32;
+            let r = match id {
+                90 | 252 => [
+                    lerpf(a[0], b[0], s),
+                    lerpf(a[1], b[1], s),
+                    lerpf(a[2], b[2], s),
+                ],
+                254 => [
+                    b[0].mul_add(s, a[0]),
+                    b[1].mul_add(s, a[1]),
+                    b[2].mul_add(s, a[2]),
+                ],
+                _ => [
+                    b[0].mul_add(-s, a[0]),
+                    b[1].mul_add(-s, a[1]),
+                    b[2].mul_add(-s, a[2]),
+                ],
+            };
+            vm.set(ra, Value::Vector(r));
+            Some(1)
+        }
+        86 => fast_clamp(vm, ra, nresults, args, nparams),
+        87 => fast_fold(vm, ra, nresults, args, nparams, |b, r| b < r),
+        88 => fast_fold(vm, ra, nresults, args, nparams, |b, r| b > r),
+        247 => {
+            if nresults > 1 {
+                return None;
+            }
+            vm.set(ra, Value::Vector([0.0; 3]));
+            Some(1)
+        }
+        _ => None,
     }
-    vm.set(ra, Value::Vector([0.0; 3]));
-    Some(1)
 }
 
 /// The vector metatable's `__index` (C++ `vector_index`).

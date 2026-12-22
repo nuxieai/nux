@@ -127,89 +127,196 @@ fn borrow_valid_pass_mut<'a>(
     Ok(Some(this))
 }
 
-fn ore_pass_set_pipeline(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+#[inline(never)]
+fn ore_pass_op(ctx: &mut HostCtx<'_>, op: u8) -> std::result::Result<usize, HostError> {
     let cell = check_pass(ctx)?;
     let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
         return Ok(0);
     };
     let this = &mut *this;
-    let pipeline_cell =
-        check_tagged_userdata::<Pipeline>(ctx, 2, userdata_tags::ORE_PIPELINE, "GPUPipeline")?;
-    let pipeline = borrow_tagged(&pipeline_cell, "GPUPipeline")?;
-    if pipeline.sample_count != this.sample_count {
-        return Err(userdata_tags::runtime_host_err(&format!(
-            "pipeline sampleCount ({}) does not match render pass sampleCount ({}) — recreate the pipeline with matching sampleCount",
-            pipeline.sample_count, this.sample_count
-        )));
-    }
-    let context = context_vm(ctx)?;
-    clear_context_last_error(&context)?;
-    if let Some(pass) = this.pass() {
-        pass.setPipeline(Some(&pipeline.resource));
-    }
-    if let Some(groups) = this.deferred_bind_groups.as_mut()
-        && let Some(pass) = this.pass.as_deref_mut()
-    {
-        groups.flush(pass);
-    }
-    check_context_last_error(&context, "setPipeline")?;
-    this.draw_bindings.setPipeline(Some(&pipeline.resource));
-    this.pipeline_set = true;
-    Ok(0)
-}
-
-fn ore_pass_set_vertex_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_pass(ctx)?;
-    let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
-        return Ok(0);
-    };
-    let slot = get_arg::<u32>(ctx, 2)?;
-    if slot >= kMaxVertexBufferSlots {
-        return Err(userdata_tags::runtime_host_err(&vertex_slot_range_message(
-            kMaxVertexBufferSlots - 1,
-            slot,
-        )));
-    }
-    let buffer_cell =
-        check_tagged_userdata::<Buffer>(ctx, 3, userdata_tags::ORE_BUFFER, "GPUBuffer")?;
-    let buffer = borrow_tagged(&buffer_cell, "GPUBuffer")?;
-    if let Some(pass) = this.pass() {
-        pass.setVertexBuffer(slot, Some(&buffer.resource), 0);
-    }
-    this.hold(&buffer.charge);
-    Ok(0)
-}
-
-fn ore_pass_set_index_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_pass(ctx)?;
-    let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
-        return Ok(0);
-    };
-    let buffer_cell =
-        check_tagged_userdata::<Buffer>(ctx, 2, userdata_tags::ORE_BUFFER, "GPUBuffer")?;
-    let buffer = borrow_tagged(&buffer_cell, "GPUBuffer")?;
-    let is_u32 = match ctx.value(3)? {
-        vm::Value::String(s) => s.with_bytes(ctx, |b| {
-            let prefix = b.split(|&c| c == 0).next().unwrap_or_default();
-            std::str::from_utf8(prefix)
-                .map(|text| text == "uint32")
-                .map_err(|error| HostError::new(error.to_string()))
-        })??,
-        _ => false,
-    };
-    if let Some(pass) = this.pass() {
-        pass.setIndexBuffer(
-            Some(&buffer.resource),
-            if is_u32 {
-                IndexFormat::uint32
+    match op {
+        0 => {
+            // setPipeline
+            let pipeline_cell = check_tagged_userdata::<Pipeline>(
+                ctx,
+                2,
+                userdata_tags::ORE_PIPELINE,
+                "GPUPipeline",
+            )?;
+            let pipeline = borrow_tagged(&pipeline_cell, "GPUPipeline")?;
+            if pipeline.sample_count != this.sample_count {
+                return Err(userdata_tags::runtime_host_err_display(&format_args!(
+                    "pipeline sampleCount ({}) does not match render pass sampleCount ({}) — recreate the pipeline with matching sampleCount",
+                    pipeline.sample_count, this.sample_count
+                )));
+            }
+            let context = context_vm(ctx)?;
+            clear_context_last_error(&context)?;
+            if let Some(pass) = this.pass() {
+                pass.setPipeline(Some(&pipeline.resource));
+            }
+            if let Some(groups) = this.deferred_bind_groups.as_mut()
+                && let Some(pass) = this.pass.as_deref_mut()
+            {
+                groups.flush(pass);
+            }
+            check_context_last_error(&context, "setPipeline")?;
+            this.draw_bindings.setPipeline(Some(&pipeline.resource));
+            this.pipeline_set = true;
+        }
+        1 => {
+            // setVertexBuffer
+            let slot = get_arg::<u32>(ctx, 2)?;
+            if slot >= kMaxVertexBufferSlots {
+                return Err(userdata_tags::runtime_host_err(&vertex_slot_range_message(
+                    kMaxVertexBufferSlots - 1,
+                    slot,
+                )));
+            }
+            let buffer_cell =
+                check_tagged_userdata::<Buffer>(ctx, 3, userdata_tags::ORE_BUFFER, "GPUBuffer")?;
+            let buffer = borrow_tagged(&buffer_cell, "GPUBuffer")?;
+            if let Some(pass) = this.pass() {
+                pass.setVertexBuffer(slot, Some(&buffer.resource), 0);
+            }
+            this.hold(&buffer.charge);
+        }
+        2 => {
+            // setIndexBuffer
+            let buffer_cell =
+                check_tagged_userdata::<Buffer>(ctx, 2, userdata_tags::ORE_BUFFER, "GPUBuffer")?;
+            let buffer = borrow_tagged(&buffer_cell, "GPUBuffer")?;
+            let is_u32 = match ctx.value(3)? {
+                vm::Value::String(s) => s.with_bytes(ctx, |b| {
+                    let prefix = b.split(|&c| c == 0).next().unwrap_or_default();
+                    std::str::from_utf8(prefix)
+                        .map(|text| text == "uint32")
+                        .map_err(|error| HostError::new(error.to_string()))
+                })??,
+                _ => false,
+            };
+            if let Some(pass) = this.pass() {
+                pass.setIndexBuffer(
+                    Some(&buffer.resource),
+                    if is_u32 {
+                        IndexFormat::uint32
+                    } else {
+                        IndexFormat::uint16
+                    },
+                    0,
+                );
+            }
+            this.hold(&buffer.charge);
+        }
+        3 | 4 => {
+            // setViewport / setBlendColor
+            let [a, b, c, d] = [
+                get_arg::<f32>(ctx, 2)?,
+                get_arg::<f32>(ctx, 3)?,
+                get_arg::<f32>(ctx, 4)?,
+                get_arg::<f32>(ctx, 5)?,
+            ];
+            if let Some(pass) = this.pass() {
+                if op == 3 {
+                    pass.setViewport(a, b, c, d, 0.0, 1.0);
+                } else {
+                    pass.setBlendColor(a, b, c, d);
+                }
+            }
+        }
+        5 => {
+            // setScissorRect
+            let [x, y, w, h] = [
+                get_arg::<u32>(ctx, 2)?,
+                get_arg::<u32>(ctx, 3)?,
+                get_arg::<u32>(ctx, 4)?,
+                get_arg::<u32>(ctx, 5)?,
+            ];
+            if let Some(pass) = this.pass() {
+                pass.setScissorRect(x, y, w, h);
+            }
+        }
+        6 => {
+            // setStencilReference
+            let value = get_arg::<u32>(ctx, 2)?;
+            if let Some(pass) = this.pass() {
+                pass.setStencilReference(value);
+            }
+        }
+        _ => {
+            // draw (7) / drawIndexed (8)
+            let indexed = op == 8;
+            this.require_pipeline()?;
+            let count = get_arg::<u32>(ctx, 2)?;
+            let instances = userdata_tags::coerce_num_default_ctx(ctx, 3, 1.0)? as u32;
+            let first = userdata_tags::coerce_num_default_ctx(ctx, 4, 0.0)? as u32;
+            let (base, first_instance) = if indexed {
+                (
+                    userdata_tags::coerce_num_default_ctx(ctx, 5, 0.0)? as i32,
+                    userdata_tags::coerce_num_default_ctx(ctx, 6, 0.0)? as u32,
+                )
             } else {
-                IndexFormat::uint16
-            },
-            0,
-        );
+                (
+                    0,
+                    userdata_tags::coerce_num_default_ctx(ctx, 5, 0.0)? as u32,
+                )
+            };
+            let context = context_vm(ctx)?;
+            let ctx_ref = crate::SafeRefCell::safe_borrow_host(&*context)?;
+            if ctx_ref.featuresKnown() && !ctx_ref.features().drawBaseInstance {
+                let name = if indexed { "drawIndexed" } else { "draw" };
+                if indexed && base != 0 {
+                    return Err(userdata_tags::runtime_host_err(&base_vertex_message(
+                        name, base,
+                    )));
+                }
+                if first_instance > 0 {
+                    return Err(userdata_tags::runtime_host_err(&first_instance_message(
+                        name,
+                        first_instance,
+                    )));
+                }
+            }
+            drop(ctx_ref);
+            if let Some(pass) = this.pass() {
+                if indexed {
+                    pass.drawIndexed(count, instances, first, base, first_instance);
+                } else {
+                    pass.draw(count, instances, first, first_instance);
+                }
+            }
+            this.draw_call_count = this.draw_call_count.wrapping_add(1);
+        }
     }
-    this.hold(&buffer.charge);
     Ok(0)
+}
+
+fn ore_pass_set_pipeline(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ore_pass_op(ctx, 0)
+}
+fn ore_pass_set_vertex_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ore_pass_op(ctx, 1)
+}
+fn ore_pass_set_index_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ore_pass_op(ctx, 2)
+}
+fn ore_pass_set_viewport(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ore_pass_op(ctx, 3)
+}
+fn ore_pass_set_blend_color(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ore_pass_op(ctx, 4)
+}
+fn ore_pass_set_scissor_rect(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ore_pass_op(ctx, 5)
+}
+fn ore_pass_set_stencil_reference(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ore_pass_op(ctx, 6)
+}
+fn ore_pass_draw(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ore_pass_op(ctx, 7)
+}
+fn ore_pass_draw_indexed(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ore_pass_op(ctx, 8)
 }
 
 fn ore_pass_set_bind_group(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -228,7 +335,7 @@ fn ore_pass_set_bind_group(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
     if let vm::Value::Table(offsets) = ctx.value(4)? {
         let len = offsets.raw_len(ctx)?;
         if len > kMaxDynamicOffsets as usize {
-            return Err(userdata_tags::runtime_host_err(&format!(
+            return Err(userdata_tags::runtime_host_err_display(&format_args!(
                 "setBindGroup: dynamicOffsets count {len} exceeds maximum of {kMaxDynamicOffsets}",
             )));
         }
@@ -294,125 +401,6 @@ fn ore_pass_set_bind_group(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
     this.draw_bindings.setBindGroup(group, Some(&bg.resource));
     this.hold_group(&bg);
     Ok(0)
-}
-
-#[inline(never)]
-fn read_4_f32_args(ctx: &mut HostCtx<'_>) -> std::result::Result<[f32; 4], HostError> {
-    Ok([
-        get_arg::<f32>(ctx, 2)?,
-        get_arg::<f32>(ctx, 3)?,
-        get_arg::<f32>(ctx, 4)?,
-        get_arg::<f32>(ctx, 5)?,
-    ])
-}
-
-fn ore_pass_set_viewport(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_pass(ctx)?;
-    let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
-        return Ok(0);
-    };
-    let [x, y, w, h] = read_4_f32_args(ctx)?;
-    if let Some(pass) = this.pass() {
-        pass.setViewport(x, y, w, h, 0.0, 1.0);
-    }
-    Ok(0)
-}
-
-fn ore_pass_set_scissor_rect(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_pass(ctx)?;
-    let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
-        return Ok(0);
-    };
-    let x = get_arg::<u32>(ctx, 2)?;
-    let y = get_arg::<u32>(ctx, 3)?;
-    let w = get_arg::<u32>(ctx, 4)?;
-    let h = get_arg::<u32>(ctx, 5)?;
-    if let Some(pass) = this.pass() {
-        pass.setScissorRect(x, y, w, h);
-    }
-    Ok(0)
-}
-
-fn ore_pass_set_stencil_reference(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_pass(ctx)?;
-    let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
-        return Ok(0);
-    };
-    let value = get_arg::<u32>(ctx, 2)?;
-    if let Some(pass) = this.pass() {
-        pass.setStencilReference(value);
-    }
-    Ok(0)
-}
-
-fn ore_pass_set_blend_color(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_pass(ctx)?;
-    let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
-        return Ok(0);
-    };
-    let [r, g, b, a] = read_4_f32_args(ctx)?;
-    if let Some(pass) = this.pass() {
-        pass.setBlendColor(r, g, b, a);
-    }
-    Ok(0)
-}
-
-#[inline(never)]
-fn ore_pass_draw_common(
-    ctx: &mut HostCtx<'_>,
-    indexed: bool,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_pass(ctx)?;
-    let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
-        return Ok(0);
-    };
-    this.require_pipeline()?;
-    let count = get_arg::<u32>(ctx, 2)?;
-    let instances = userdata_tags::coerce_num_default_ctx(ctx, 3, 1.0)? as u32;
-    let first = userdata_tags::coerce_num_default_ctx(ctx, 4, 0.0)? as u32;
-    let (base, first_instance) = if indexed {
-        (
-            userdata_tags::coerce_num_default_ctx(ctx, 5, 0.0)? as i32,
-            userdata_tags::coerce_num_default_ctx(ctx, 6, 0.0)? as u32,
-        )
-    } else {
-        (
-            0,
-            userdata_tags::coerce_num_default_ctx(ctx, 5, 0.0)? as u32,
-        )
-    };
-    let context = context_vm(ctx)?;
-    let ctx_ref = crate::SafeRefCell::safe_borrow_host(&*context)?;
-    if ctx_ref.featuresKnown() && !ctx_ref.features().drawBaseInstance {
-        let name = if indexed { "drawIndexed" } else { "draw" };
-        if indexed && base != 0 {
-            return Err(userdata_tags::runtime_host_err(&base_vertex_message(name, base)));
-        }
-        if first_instance > 0 {
-            return Err(userdata_tags::runtime_host_err(&first_instance_message(
-                name,
-                first_instance,
-            )));
-        }
-    }
-    drop(ctx_ref);
-    if let Some(pass) = this.pass() {
-        if indexed {
-            pass.drawIndexed(count, instances, first, base, first_instance);
-        } else {
-            pass.draw(count, instances, first, first_instance);
-        }
-    }
-    this.draw_call_count = this.draw_call_count.wrapping_add(1);
-    Ok(0)
-}
-
-fn ore_pass_draw(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    ore_pass_draw_common(ctx, false)
-}
-
-fn ore_pass_draw_indexed(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    ore_pass_draw_common(ctx, true)
 }
 
 fn ore_pass_finish(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

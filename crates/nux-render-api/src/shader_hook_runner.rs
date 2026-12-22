@@ -21,8 +21,8 @@ use nux_ore_metal::types::{
     ClearColor, ColorAttachment, ColorTargetState, ColorWriteMask, CompareFunction, CullMode,
     DepthStencilAttachment, DepthStencilState, FaceWinding, Filter, IndexFormat, LoadOp,
     PipelineDesc, RenderPassDesc, SampEntry, SamplerDesc, StoreOp, TexEntry, TextureAspect,
-    TextureDataDesc, TextureDesc, TextureFormat, TextureViewDesc, TextureViewDimension, UBOEntry,
-    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode, WrapMode,
+    TextureDesc, TextureFormat, TextureViewDesc, TextureViewDimension, UBOEntry, VertexAttribute,
+    VertexBufferLayout, VertexFormat, VertexStepMode, WrapMode,
 };
 
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
@@ -43,7 +43,6 @@ use crate::{
 };
 
 const HOOK_LABEL: &str = "nuxie.shader.hook";
-const ROW_ALIGNMENT: u32 = 256;
 pub const PAINT_META_BYTE_SIZE: usize = 48;
 pub const PAINT_VERTEX_STRIDE: u32 = 40;
 /// Upper bound on `vertex_count * instance_count` for `Custom` geometry draws so
@@ -839,28 +838,23 @@ impl ShaderHookGpuCache {
                 continue;
             }
             if let Some(pass_name) = step.name {
-                let mut existing = state.named_pass_targets.remove(pass_name);
-                let front_reallocated =
-                    ensure_retained_target(factory, &ore, &mut existing, step.width, step.height)?;
-                if let Some(target) = existing {
-                    state
-                        .named_pass_targets
-                        .insert(pass_name.to_owned(), target);
-                }
+                let front_reallocated = ensure_named_pass_target(
+                    factory,
+                    &ore,
+                    &mut state.named_pass_targets,
+                    pass_name,
+                    step.width,
+                    step.height,
+                )?;
                 if active_feedback_intermediates.contains(&pass_name) {
-                    let mut existing_prev = state.named_pass_prev_targets.remove(pass_name);
-                    let prev_reallocated = ensure_retained_target(
+                    let prev_reallocated = ensure_named_pass_target(
                         factory,
                         &ore,
-                        &mut existing_prev,
+                        &mut state.named_pass_prev_targets,
+                        pass_name,
                         step.width,
                         step.height,
                     )?;
-                    if let Some(prev_target) = existing_prev {
-                        state
-                            .named_pass_prev_targets
-                            .insert(pass_name.to_owned(), prev_target);
-                    }
                     if front_reallocated || prev_reallocated {
                         state.named_pass_prev_valid.remove(pass_name);
                     }
@@ -892,26 +886,22 @@ impl ShaderHookGpuCache {
                 self.linear_sampler = Some(s);
             }
             if self.fallback_tex.is_none() {
-                self.fallback_tex = Some(make_fallback_transparent_texture(&mut *ctx)?);
+                self.fallback_tex = Some(crate::model3d_runner::make_solid_1x1_texture(
+                    &mut *ctx,
+                    [0, 0, 0, 0],
+                    "nux.fallback.transparent",
+                )?);
             }
 
             // Ensure Group 0 NuxFrame UBO (64 bytes) exists and upload current frame values.
             let frame_bytes = params.frame.to_le_bytes();
-            if state.frame_ubo.is_none() {
-                ctx.clearLastError();
-                let buf = ctx
-                    .makeBuffer(&BufferDesc {
-                        usage: BufferUsage::uniform,
-                        size: NuxFrameUniforms::BYTE_SIZE as u32,
-                        data: Some(&frame_bytes),
-                        immutable: false,
-                        label: Some("nux.frame"),
-                    })
-                    .ok_or_else(|| format!("NuxFrame UBO failed: {}", ctx.lastError()))?;
-                state.frame_ubo = Some(buf);
-            } else if let Some(buf) = &state.frame_ubo {
-                let _ = buf.update(&frame_bytes, NuxFrameUniforms::BYTE_SIZE as u32, 0);
-            }
+            ensure_fixed_uniform_buffer(
+                &mut *ctx,
+                &mut state.frame_ubo,
+                &frame_bytes,
+                "nux.frame",
+                "NuxFrame UBO",
+            )?;
 
             // Ensure Paint metadata UBO (48 bytes) and Paint VB when executing Paint hooks.
             if let ShaderHookDrawGeometry::Paint {
@@ -923,21 +913,13 @@ impl ShaderHookGpuCache {
                 let resolved_meta = glyph_meta
                     .unwrap_or_else(|| PaintGlyphMeta::full_box(logical_width, logical_height));
                 let paint_meta_bytes = pack_paint_meta_ubo(resolved_meta);
-                if state.paint_meta_ubo.is_none() {
-                    ctx.clearLastError();
-                    let buf = ctx
-                        .makeBuffer(&BufferDesc {
-                            usage: BufferUsage::uniform,
-                            size: PAINT_META_BYTE_SIZE as u32,
-                            data: Some(&paint_meta_bytes),
-                            immutable: false,
-                            label: Some("nux.paint_meta"),
-                        })
-                        .ok_or_else(|| format!("NuxPaintMeta UBO failed: {}", ctx.lastError()))?;
-                    state.paint_meta_ubo = Some(buf);
-                } else if let Some(buf) = &state.paint_meta_ubo {
-                    let _ = buf.update(&paint_meta_bytes, PAINT_META_BYTE_SIZE as u32, 0);
-                }
+                ensure_fixed_uniform_buffer(
+                    &mut *ctx,
+                    &mut state.paint_meta_ubo,
+                    &paint_meta_bytes,
+                    "nux.paint_meta",
+                    "NuxPaintMeta UBO",
+                )?;
 
                 if let Some(custom_verts) = params.paint_vertices
                     && !custom_verts.is_empty()
@@ -977,16 +959,14 @@ impl ShaderHookGpuCache {
                     padded
                 };
                 if state.inputs_ubo.is_none() || state.inputs_ubo_size != ubo_size {
-                    ctx.clearLastError();
-                    let buf = ctx
-                        .makeBuffer(&BufferDesc {
-                            usage: BufferUsage::uniform,
-                            size: ubo_size,
-                            data: Some(&upload),
-                            immutable: false,
-                            label: Some("nux.inputs"),
-                        })
-                        .ok_or_else(|| format!("Inputs UBO failed: {}", ctx.lastError()))?;
+                    let buf = make_ore_buffer(
+                        &mut *ctx,
+                        BufferUsage::uniform,
+                        &upload,
+                        false,
+                        "nux.inputs",
+                        "Inputs UBO",
+                    )?;
                     state.inputs_ubo = Some(buf);
                     state.inputs_ubo_size = ubo_size;
                 } else if let Some(buf) = &state.inputs_ubo {
@@ -1073,10 +1053,7 @@ impl ShaderHookGpuCache {
                         && params.interface.reads.uses_prev
                         && state.prev_valid
                     {
-                        state
-                            .prev
-                            .as_ref()
-                            .and_then(|t| wrap_canvas_for_sampling(&mut *ctx, &t.canvas))
+                        wrap_target_for_sampling(&mut *ctx, state.prev.as_ref())
                     } else {
                         None
                     };
@@ -1088,41 +1065,26 @@ impl ShaderHookGpuCache {
                                 .layer_canvas
                                 .and_then(|canvas| wrap_canvas_for_sampling(&mut *ctx, canvas))
                         } else if read_name == NUX_PASS_INPUT_PREV {
-                            if state.prev_valid {
-                                state
-                                    .prev
-                                    .as_ref()
-                                    .and_then(|t| wrap_canvas_for_sampling(&mut *ctx, &t.canvas))
-                            } else {
-                                None
-                            }
+                            state
+                                .prev_valid
+                                .then(|| wrap_target_for_sampling(&mut *ctx, state.prev.as_ref()))
+                                .flatten()
                         } else if let Some(target_name) = parse_pass_prev_read(read_name) {
-                            if final_pass_name == Some(target_name) {
-                                if state.prev_valid {
-                                    state.prev.as_ref().and_then(|t| {
-                                        wrap_canvas_for_sampling(&mut *ctx, &t.canvas)
-                                    })
-                                } else {
-                                    None
-                                }
+                            let target = if final_pass_name == Some(target_name) {
+                                state.prev_valid.then_some(state.prev.as_ref()).flatten()
                             } else if state.named_pass_prev_valid.contains(target_name) {
-                                state
-                                    .named_pass_prev_targets
-                                    .get(target_name)
-                                    .and_then(|t| wrap_canvas_for_sampling(&mut *ctx, &t.canvas))
+                                state.named_pass_prev_targets.get(target_name)
                             } else {
                                 None
-                            }
-                        } else if final_pass_name == Some(read_name.as_str()) {
-                            state
-                                .front
-                                .as_ref()
-                                .and_then(|t| wrap_canvas_for_sampling(&mut *ctx, &t.canvas))
+                            };
+                            wrap_target_for_sampling(&mut *ctx, target)
                         } else {
-                            state
-                                .named_pass_targets
-                                .get(read_name.as_str())
-                                .and_then(|t| wrap_canvas_for_sampling(&mut *ctx, &t.canvas))
+                            let target = if final_pass_name == Some(read_name.as_str()) {
+                                state.front.as_ref()
+                            } else {
+                                state.named_pass_targets.get(read_name.as_str())
+                            };
+                            wrap_target_for_sampling(&mut *ctx, target)
                         };
                         owned_read_views.push(wrapped);
                     }
@@ -1180,79 +1142,35 @@ impl ShaderHookGpuCache {
                             view: Some(view),
                         });
                     }
-                    ctx.clearLastError();
-                    let bg = ctx
-                        .makeBindGroup(&BindGroupDesc {
-                            layout: Some(layout0),
-                            ubos: &ubos,
-                            uboCount: ubos.len() as u32,
-                            textures: &textures,
-                            textureCount: textures.len() as u32,
-                            samplers: &samplers,
-                            samplerCount: samplers.len() as u32,
-                            label: Some("nux.group0"),
-                        })
-                        .ok_or_else(|| format!("Group 0 bind group failed: {}", ctx.lastError()))?;
-                    Some(bg)
+                    Some(make_ore_bind_group(
+                        &mut *ctx,
+                        layout0,
+                        &ubos,
+                        &textures,
+                        &samplers,
+                        "nux.group0",
+                        "Group 0 bind group",
+                    )?)
                 } else {
                     None
                 };
 
                 let group1 = if let Some(ref layout1) = compiled.group1_layout {
-                    let mut ubos = Vec::new();
-                    let mut textures = Vec::new();
-                    let mut samplers = Vec::new();
-                    if let Some(base) = layout1.bindGroupLayoutBase() {
-                        for entry in base.entries() {
-                            match entry.kind {
-                                BindingKind::uniformBuffer if entry.binding == 0 => {
-                                    if let Some(ref inputs_buf) = state.inputs_ubo
-                                        && ubo_size > 0
-                                    {
-                                        ubos.push(UBOEntry {
-                                            slot: 0,
-                                            buffer: Some(inputs_buf),
-                                            offset: 0,
-                                            size: 0,
-                                        });
-                                    }
-                                }
-                                BindingKind::sampledTexture if (1..=7).contains(&entry.binding) => {
-                                    let b = entry.binding as u8;
-                                    let view = wrapped_user_views
-                                        .iter()
-                                        .find(|(slot_b, _)| *slot_b == b)
-                                        .map(|(_, v)| v)
-                                        .unwrap_or(fallback_view);
-                                    textures.push(TexEntry {
-                                        slot: entry.binding,
-                                        view: Some(view),
-                                    });
-                                }
-                                BindingKind::sampler if (9..=15).contains(&entry.binding) => {
-                                    samplers.push(SampEntry {
-                                        slot: entry.binding,
-                                        sampler: Some(sampler),
-                                    });
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    ctx.clearLastError();
-                    let bg = ctx
-                        .makeBindGroup(&BindGroupDesc {
-                            layout: Some(layout1),
-                            ubos: &ubos,
-                            uboCount: ubos.len() as u32,
-                            textures: &textures,
-                            textureCount: textures.len() as u32,
-                            samplers: &samplers,
-                            samplerCount: samplers.len() as u32,
-                            label: Some("nux.group1"),
-                        })
-                        .ok_or_else(|| format!("Group 1 bind group failed: {}", ctx.lastError()))?;
-                    Some(bg)
+                    let inputs_ubo = if ubo_size > 0 {
+                        state.inputs_ubo.as_ref()
+                    } else {
+                        None
+                    };
+                    Some(build_group1_bind_group(
+                        &mut *ctx,
+                        layout1,
+                        inputs_ubo,
+                        &wrapped_user_views,
+                        fallback_view,
+                        sampler,
+                        "nux.group1",
+                        "Group 1 bind group",
+                    )?)
                 } else {
                     None
                 };
@@ -1366,7 +1284,230 @@ impl ShaderHookGpuCache {
     }
 }
 
-fn wrap_canvas_for_sampling(
+pub(crate) fn make_ore_buffer(
+    ctx: &mut dyn ContextApi,
+    usage: BufferUsage,
+    data: &[u8],
+    immutable: bool,
+    label: &str,
+    err_ctx: &str,
+) -> Result<AnyResourceHandle, String> {
+    ctx.clearLastError();
+    ctx.makeBuffer(&BufferDesc {
+        usage,
+        size: data.len() as u32,
+        data: Some(data),
+        immutable,
+        label: Some(label),
+    })
+    .ok_or_else(|| format!("{err_ctx} failed: {}", ctx.lastError()))
+}
+
+fn ensure_fixed_uniform_buffer(
+    ctx: &mut dyn ContextApi,
+    slot: &mut Option<AnyResourceHandle>,
+    data: &[u8],
+    label: &str,
+    err_ctx: &str,
+) -> Result<(), String> {
+    if let Some(buf) = slot {
+        let _ = buf.update(data, data.len() as u32, 0);
+    } else {
+        *slot = Some(make_ore_buffer(
+            ctx,
+            BufferUsage::uniform,
+            data,
+            false,
+            label,
+            err_ctx,
+        )?);
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_sized_ore_buffer(
+    ctx: &mut dyn ContextApi,
+    slot: &mut Option<(AnyResourceHandle, u32)>,
+    usage: BufferUsage,
+    data: &[u8],
+    drop_first: bool,
+    label: &str,
+    err_ctx: &str,
+) -> Result<(), String> {
+    let byte_len = data.len() as u32;
+    if slot.as_ref().is_none_or(|(_, cap)| *cap < byte_len) {
+        if drop_first {
+            *slot = None;
+        }
+        let buf = make_ore_buffer(ctx, usage, data, false, label, err_ctx)?;
+        *slot = Some((buf, byte_len));
+    } else if let Some((buf, _)) = slot {
+        let _ = buf.update(data, byte_len, 0);
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_ubo_pool(
+    ctx: &mut dyn ContextApi,
+    pool: &mut Vec<AnyResourceHandle>,
+    needed: usize,
+    zero: &[u8],
+    label: &str,
+    err_ctx: &str,
+) -> Result<(), String> {
+    while pool.len() < needed {
+        pool.push(make_ore_buffer(
+            ctx,
+            BufferUsage::uniform,
+            zero,
+            false,
+            label,
+            err_ctx,
+        )?);
+    }
+    Ok(())
+}
+
+pub(crate) fn make_ore_bind_group(
+    ctx: &mut dyn ContextApi,
+    layout: &AnyResourceHandle,
+    ubos: &[UBOEntry<'_>],
+    textures: &[TexEntry<'_>],
+    samplers: &[SampEntry<'_>],
+    label: &str,
+    err_ctx: &str,
+) -> Result<AnyResourceHandle, String> {
+    ctx.clearLastError();
+    ctx.makeBindGroup(&BindGroupDesc {
+        layout: Some(layout),
+        ubos,
+        uboCount: ubos.len() as u32,
+        textures,
+        textureCount: textures.len() as u32,
+        samplers,
+        samplerCount: samplers.len() as u32,
+        label: Some(label),
+    })
+    .ok_or_else(|| format!("{err_ctx} failed: {}", ctx.lastError()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_group1_bind_group(
+    ctx: &mut dyn ContextApi,
+    layout1: &AnyResourceHandle,
+    ubo: Option<&AnyResourceHandle>,
+    wrapped_user_views: &[(u8, AnyResourceHandle)],
+    fallback_view: &AnyResourceHandle,
+    sampler: &AnyResourceHandle,
+    label: &str,
+    err_ctx: &str,
+) -> Result<AnyResourceHandle, String> {
+    let mut ubos = Vec::new();
+    let mut textures = Vec::new();
+    let mut samplers = Vec::new();
+    if let Some(base) = layout1.bindGroupLayoutBase() {
+        for entry in base.entries() {
+            match entry.kind {
+                BindingKind::uniformBuffer if entry.binding == 0 => {
+                    if let Some(buf) = ubo {
+                        ubos.push(UBOEntry {
+                            slot: 0,
+                            buffer: Some(buf),
+                            offset: 0,
+                            size: 0,
+                        });
+                    }
+                }
+                BindingKind::sampledTexture if (1..=7).contains(&entry.binding) => {
+                    let b = entry.binding as u8;
+                    let view = wrapped_user_views
+                        .iter()
+                        .find(|(slot_b, _)| *slot_b == b)
+                        .map(|(_, v)| v)
+                        .unwrap_or(fallback_view);
+                    textures.push(TexEntry {
+                        slot: entry.binding,
+                        view: Some(view),
+                    });
+                }
+                BindingKind::sampler if (9..=15).contains(&entry.binding) => {
+                    samplers.push(SampEntry {
+                        slot: entry.binding,
+                        sampler: Some(sampler),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    make_ore_bind_group(ctx, layout1, &ubos, &textures, &samplers, label, err_ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_render_target_texture_and_view(
+    ctx: &mut dyn ContextApi,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    sample_count: u32,
+    aspect: TextureAspect,
+    label: &str,
+    tex_err: &str,
+    view_err: &str,
+) -> Result<(AnyResourceHandle, AnyResourceHandle), String> {
+    ctx.clearLastError();
+    let tex = ctx
+        .makeTexture(&TextureDesc {
+            width,
+            height,
+            depthOrArrayLayers: 1,
+            format,
+            renderTarget: true,
+            numMipmaps: 1,
+            sampleCount: sample_count,
+            label: Some(label),
+            ..TextureDesc::default()
+        })
+        .ok_or_else(|| format!("{tex_err} failed: {}", ctx.lastError()))?;
+    ctx.clearLastError();
+    let view = ctx
+        .makeTextureView(&TextureViewDesc {
+            texture: Some(&tex),
+            dimension: TextureViewDimension::texture2D,
+            aspect,
+            baseMipLevel: 0,
+            mipCount: 1,
+            baseLayer: 0,
+            layerCount: 1,
+        })
+        .ok_or_else(|| format!("{view_err} failed: {}", ctx.lastError()))?;
+    Ok((tex, view))
+}
+
+fn ensure_named_pass_target(
+    factory: &mut dyn Factory,
+    ore: &OreContextHandle,
+    map: &mut CompactStringHashMap<RetainedTarget>,
+    pass_name: &str,
+    width: u32,
+    height: u32,
+) -> Result<bool, String> {
+    let mut existing = map.remove(pass_name);
+    let reallocated = ensure_retained_target(factory, ore, &mut existing, width, height)?;
+    if let Some(target) = existing {
+        map.insert(pass_name.to_owned(), target);
+    }
+    Ok(reallocated)
+}
+
+fn wrap_target_for_sampling(
+    ctx: &mut dyn ContextApi,
+    target: Option<&RetainedTarget>,
+) -> Option<AnyResourceHandle> {
+    target.and_then(|t| wrap_canvas_for_sampling(ctx, &t.canvas))
+}
+
+pub(crate) fn wrap_canvas_for_sampling(
     ctx: &mut dyn ContextApi,
     canvas: &RenderCanvasHandle,
 ) -> Option<AnyResourceHandle> {
@@ -1452,32 +1593,17 @@ fn ensure_hook_depth_target(
     {
         return Ok(());
     }
-    ctx.clearLastError();
-    let tex = ctx
-        .makeTexture(&TextureDesc {
-            width,
-            height,
-            depthOrArrayLayers: 1,
-            format: TextureFormat::depth32float,
-            renderTarget: true,
-            numMipmaps: 1,
-            sampleCount: 1,
-            label: Some("nux.shader.depth"),
-            ..TextureDesc::default()
-        })
-        .ok_or_else(|| format!("shader hook depth texture failed: {}", ctx.lastError()))?;
-    ctx.clearLastError();
-    let view = ctx
-        .makeTextureView(&TextureViewDesc {
-            texture: Some(&tex),
-            dimension: TextureViewDimension::texture2D,
-            aspect: TextureAspect::depthOnly,
-            baseMipLevel: 0,
-            mipCount: 1,
-            baseLayer: 0,
-            layerCount: 1,
-        })
-        .ok_or_else(|| format!("shader hook depth view failed: {}", ctx.lastError()))?;
+    let (tex, view) = make_render_target_texture_and_view(
+        ctx,
+        width,
+        height,
+        TextureFormat::depth32float,
+        1,
+        TextureAspect::depthOnly,
+        "nux.shader.depth",
+        "shader hook depth texture",
+        "shader hook depth view",
+    )?;
     *slot = Some(RetainedDepthTarget {
         _texture: tex,
         view,
@@ -1899,16 +2025,14 @@ fn build_paint_quad(
     for vert in &verts {
         vert.write_le_bytes(&mut v_bytes);
     }
-    ctx.clearLastError();
-    let vertex_buffer = ctx
-        .makeBuffer(&BufferDesc {
-            usage: BufferUsage::vertex,
-            size: v_bytes.len() as u32,
-            data: Some(&v_bytes),
-            immutable: true,
-            label: Some("nux.paint.vb"),
-        })
-        .ok_or_else(|| format!("paint quad vertex buffer failed: {}", ctx.lastError()))?;
+    let vertex_buffer = make_ore_buffer(
+        ctx,
+        BufferUsage::vertex,
+        &v_bytes,
+        true,
+        "nux.paint.vb",
+        "paint quad vertex buffer",
+    )?;
     let resolved_box =
         glyph_meta
             .map(|m| m.glyph_box)
@@ -1930,55 +2054,18 @@ fn build_paint_mesh(
     for vert in verts {
         vert.write_le_bytes(&mut v_bytes);
     }
-    ctx.clearLastError();
-    let vertex_buffer = ctx
-        .makeBuffer(&BufferDesc {
-            usage: BufferUsage::vertex,
-            size: v_bytes.len() as u32,
-            data: Some(&v_bytes),
-            immutable: true,
-            label: Some("nux.paint.mesh.vb"),
-        })
-        .ok_or_else(|| format!("paint mesh vertex buffer failed: {}", ctx.lastError()))?;
+    let vertex_buffer = make_ore_buffer(
+        ctx,
+        BufferUsage::vertex,
+        &v_bytes,
+        true,
+        "nux.paint.mesh.vb",
+        "paint mesh vertex buffer",
+    )?;
     Ok(CachedPaintMesh {
         vertex_count: verts.len() as u32,
         vertex_buffer,
     })
-}
-
-fn make_fallback_transparent_texture(
-    ctx: &mut dyn ContextApi,
-) -> Result<(AnyResourceHandle, AnyResourceHandle), String> {
-    ctx.clearLastError();
-    let tex = ctx
-        .makeTexture(&TextureDesc {
-            width: 1,
-            height: 1,
-            format: TextureFormat::rgba8unorm,
-            numMipmaps: 1,
-            label: Some("nux.fallback.transparent"),
-            ..TextureDesc::default()
-        })
-        .ok_or_else(|| format!("fallback texture failed: {}", ctx.lastError()))?;
-    let padded = vec![0u8; ROW_ALIGNMENT as usize];
-    tex.upload(&TextureDataDesc {
-        data: Some(&padded),
-        bytesPerRow: ROW_ALIGNMENT,
-        rowsPerImage: 1,
-        mipLevel: 0,
-        width: 1,
-        height: 1,
-        ..TextureDataDesc::default()
-    })
-    .map_err(|e| format!("fallback texture upload failed: {e:?}"))?;
-    let view = ctx
-        .makeTextureView(&TextureViewDesc {
-            texture: Some(&tex),
-            mipCount: 1,
-            ..TextureViewDesc::default()
-        })
-        .ok_or_else(|| format!("fallback texture view failed: {}", ctx.lastError()))?;
-    Ok((tex, view))
 }
 
 fn build_grid_mesh(
@@ -2010,25 +2097,22 @@ fn build_grid_mesh(
     let v_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_le_bytes()).collect();
     let i_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
 
-    ctx.clearLastError();
-    let vertex_buffer = ctx
-        .makeBuffer(&BufferDesc {
-            usage: BufferUsage::vertex,
-            size: v_bytes.len() as u32,
-            data: Some(&v_bytes),
-            immutable: true,
-            label: Some("nux.grid.vb"),
-        })
-        .ok_or_else(|| format!("grid vertex buffer failed: {}", ctx.lastError()))?;
-    let index_buffer = ctx
-        .makeBuffer(&BufferDesc {
-            usage: BufferUsage::index,
-            size: i_bytes.len() as u32,
-            data: Some(&i_bytes),
-            immutable: true,
-            label: Some("nux.grid.ib"),
-        })
-        .ok_or_else(|| format!("grid index buffer failed: {}", ctx.lastError()))?;
+    let vertex_buffer = make_ore_buffer(
+        ctx,
+        BufferUsage::vertex,
+        &v_bytes,
+        true,
+        "nux.grid.vb",
+        "grid vertex buffer",
+    )?;
+    let index_buffer = make_ore_buffer(
+        ctx,
+        BufferUsage::index,
+        &i_bytes,
+        true,
+        "nux.grid.ib",
+        "grid index buffer",
+    )?;
 
     Ok(CachedGridMesh {
         columns,

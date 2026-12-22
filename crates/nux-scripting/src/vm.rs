@@ -4013,6 +4013,261 @@ impl Drop for LuaScriptInstance {
     }
 }
 
+impl LuaScriptInstance {
+    #[inline(never)]
+    fn set_table_bytes(
+        &self,
+        table: &Table,
+        key_bytes: &[u8],
+        value: Value,
+    ) -> std::result::Result<(), ScriptError> {
+        let lua = table.lua();
+        let key = Value::String(lua.create_string(key_bytes));
+        table
+            .set(key, value)
+            .map_err(|error| self.script_error(error))
+    }
+
+    #[inline(never)]
+    fn set_artboard_input_bytes(
+        &mut self,
+        name: &[u8],
+        artboard: Box<dyn ScriptArtboard>,
+    ) -> std::result::Result<(), ScriptError> {
+        self.reset_execution_budget();
+        if self.table.is_none() {
+            return Ok(());
+        }
+        let table = self.live_table()?;
+        let lua = table.lua();
+        let artboard = self
+            .renderer_bindings
+            .create_scripted_artboard(&lua, artboard)
+            .map_err(|error| self.script_error(error))?;
+        self.set_table_bytes(&table, name, Value::UserData(artboard))
+    }
+
+    #[inline(never)]
+    fn set_view_model_input_bytes(
+        &mut self,
+        name: &[u8],
+        view_model: ScriptViewModel,
+    ) -> std::result::Result<(), ScriptError> {
+        self.reset_execution_budget();
+        if self.table.is_none() {
+            return Ok(());
+        }
+        let table = self.live_table()?;
+        let lua = table.lua();
+        let view_model = create_scripted_view_model(&lua, view_model)
+            .map_err(|error| self.script_error(error))?;
+        self.set_table_bytes(&table, name, Value::Table(view_model))
+    }
+
+    #[inline(never)]
+    fn set_image_input_bytes(
+        &mut self,
+        name: &[u8],
+        image: Option<std::rc::Rc<dyn nux_render_api::RenderImage>>,
+    ) -> std::result::Result<(), ScriptError> {
+        self.reset_execution_budget();
+        if self.table.is_none() {
+            return Ok(());
+        }
+        let table = self.live_table()?;
+        let lua = table.lua();
+        let value = match image {
+            Some(image) => Value::UserData(
+                lua_image::create_scripted_image(
+                    &lua,
+                    lua_image::ScriptedImage::from_render_image_rc(image),
+                )
+                .map_err(|error| self.script_error(error))?,
+            ),
+            None => Value::Nil,
+        };
+        self.set_table_bytes(&table, name, value)
+    }
+
+    #[inline(never)]
+    fn set_input_bytes(
+        &mut self,
+        name: &[u8],
+        value: ScriptValue,
+    ) -> std::result::Result<(), ScriptError> {
+        let Some(table) = self.table.as_ref() else {
+            self.reset_execution_budget();
+            return Ok(());
+        };
+        let raw_table = table.raw().map_err(|error| self.script_error(error))?;
+        table
+            .lua()
+            .with_vm(|vm| {
+                self.reset_execution_budget_in_vm(vm);
+                let key = vm.create_string(name).map_err(Error::from)?;
+                let vm_val = script_value_to_vm(vm, &value)?;
+                raw_table.set(vm, key, vm_val).map_err(Error::from)
+            })
+            .map_err(|error| self.script_error(error))
+    }
+
+    #[inline(never)]
+    fn call_input_trigger_bytes(
+        &mut self,
+        name: &[u8],
+        host: &mut dyn ScriptHost,
+    ) -> std::result::Result<(), ScriptError> {
+        self.reset_execution_budget();
+        if self.table.is_none() {
+            return Ok(());
+        }
+        let table = self.live_table()?;
+        let lua = table.lua();
+        let key = Value::String(lua.create_string(name));
+        let value: Value = table.get(key).map_err(|error| self.script_error(error))?;
+        let Value::Function(function) = value else {
+            host.mark_script_update();
+            return Ok(());
+        };
+        let _property_owner = self.enter_property_owner(&lua);
+        let result = function
+            .protected_call::<()>(table)
+            .map_err(|error| self.script_error(error));
+        if result.is_err() {
+            self.abort_pending_haptics_with_stop();
+        }
+        // This direct-instance seam carries ScriptedObject::trigger's dirt
+        // effect as well as the backend call. Missing fields above and ordinary
+        // protected-call failures both dirty, matching the owner protocol.
+        host.mark_script_update();
+        result
+    }
+
+    #[inline(never)]
+    fn lookup_script_method_field(
+        &self,
+        table: &Table,
+        method: ScriptMethod,
+    ) -> std::result::Result<Option<Function>, ScriptError> {
+        let value: Value = match table
+            .get_field(method.as_str())
+            .map_err(|error| self.script_error(error))?
+        {
+            Value::Function(f) => Value::Function(f),
+            _ if method == ScriptMethod::PointerCancel => table
+                .get_field(ScriptMethod::PointerExit.as_str())
+                .map_err(|error| self.script_error(error))?,
+            _ if method == ScriptMethod::PointerScroll => table
+                .get_field("pointerWheel")
+                .map_err(|error| self.script_error(error))?,
+            other => other,
+        };
+        Ok(match value {
+            Value::Function(function) => Some(function),
+            _ => None,
+        })
+    }
+
+    #[inline(never)]
+    fn finish_drawable_event(
+        &mut self,
+        table: Table,
+        function: Function,
+        argument: AnyUserData,
+        hit_result: Rc<Cell<listener_invocation::ScriptedPointerHitResult>>,
+        log_scroll_failure: bool,
+    ) -> std::result::Result<nux_runtime::ScriptedDrawablePointerResult, ScriptError> {
+        let lua = table.lua();
+        let _property_owner = self.enter_property_owner(&lua);
+        let call_result = function.protected_call::<Value>((table, argument));
+        let mut hit = match hit_result.get() {
+            listener_invocation::ScriptedPointerHitResult::None => {
+                nux_runtime::ScriptedDrawablePointerHit::None
+            }
+            listener_invocation::ScriptedPointerHitResult::Hit => {
+                nux_runtime::ScriptedDrawablePointerHit::Hit
+            }
+            listener_invocation::ScriptedPointerHitResult::HitOpaque => {
+                nux_runtime::ScriptedDrawablePointerHit::HitOpaque
+            }
+        };
+        match call_result {
+            Ok(Value::Boolean(true)) => {
+                hit = nux_runtime::ScriptedDrawablePointerHit::HitOpaque;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.abort_pending_haptics_with_stop();
+                let error = self.script_error(error);
+                if error.resource_code().is_some() {
+                    return Err(error);
+                }
+                if log_scroll_failure {
+                    eprintln!("pointerScroll failed");
+                }
+            }
+        }
+        Ok(nux_runtime::ScriptedDrawablePointerResult { invoked: true, hit })
+    }
+
+    #[inline(never)]
+    fn call_advance_with_args(
+        &mut self,
+        args: &[ScriptValue],
+        host: &mut dyn ScriptHost,
+    ) -> std::result::Result<bool, ScriptError> {
+        self.context_mark_needs_update_requested.set(false);
+        let result = match self.call_scripted_object_advance_truthy(args) {
+            Ok(value) => Ok(value),
+            Err(error)
+                if error.resource_code().is_none() && !host.requires_atomic_script_callbacks() =>
+            {
+                self.abort_pending_haptics_with_stop();
+                Ok(false)
+            }
+            Err(error) => {
+                self.abort_pending_haptics_with_stop();
+                Err(error)
+            }
+        };
+        let requested = self.context_mark_needs_update_requested.replace(false);
+        if requested && (result.is_ok() || !host.requires_atomic_script_callbacks()) {
+            host.mark_script_update();
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn has_function_field(
+        &self,
+        primary: &str,
+        fallback: Option<&str>,
+    ) -> std::result::Result<bool, ScriptError> {
+        let Some(table) = self.table.as_ref() else {
+            self.reset_execution_budget();
+            return Ok(false);
+        };
+        let raw_table = table.raw().map_err(|error| self.script_error(error))?;
+        table
+            .lua()
+            .with_vm(|vm| {
+                self.reset_execution_budget_in_vm(vm);
+                let value: crate::luau::vm::Value =
+                    raw_table.get_field(vm, primary).map_err(Error::from)?;
+                if matches!(value, crate::luau::vm::Value::Function(_)) {
+                    return Ok(true);
+                }
+                if let Some(fb) = fallback {
+                    let fb_val: crate::luau::vm::Value =
+                        raw_table.get_field(vm, fb).map_err(Error::from)?;
+                    return Ok(matches!(fb_val, crate::luau::vm::Value::Function(_)));
+                }
+                Ok(false)
+            })
+            .map_err(|error| self.script_error(error))
+    }
+}
+
 impl ScriptInstance for LuaScriptInstance {
     fn script_artboard_input_context_live(&self) -> bool {
         // `table` is the concrete `m_self`/live-table owner. A retained
@@ -4033,15 +4288,12 @@ impl ScriptInstance for LuaScriptInstance {
         }
         let table = self.live_table()?;
         let lua = table.lua();
-        let key = lua.create_string(name.as_c_str_bytes());
         let artboard = recipe.construct()?;
         let artboard = self
             .renderer_bindings
             .create_scripted_artboard(&lua, artboard)
             .map_err(|error| self.script_error(error))?;
-        table
-            .set(key, artboard)
-            .map_err(|error| self.script_error(error))
+        self.set_table_bytes(&table, name.as_c_str_bytes(), Value::UserData(artboard))
     }
 
     fn poll_async_work(&mut self) -> std::result::Result<bool, ScriptError> {
@@ -4117,33 +4369,14 @@ impl ScriptInstance for LuaScriptInstance {
     }
 
     fn has_method(&self, method: ScriptMethod) -> std::result::Result<bool, ScriptError> {
-        let Some(table) = self.table.as_ref() else {
-            self.reset_execution_budget();
-            return Ok(false);
-        };
-        let raw_table = table.raw().map_err(|error| self.script_error(error))?;
         // ScriptingVM::hasMethod uses lua_getfield, including __index, and
         // accepts only LUA_TFUNCTION (not merely a truthy/callable value).
-        table
-            .lua()
-            .with_vm(|vm| {
-                self.reset_execution_budget_in_vm(vm);
-                let value: crate::luau::vm::Value = raw_table
-                    .get_field(vm, method.as_str())
-                    .map_err(Error::from)?;
-                let value = match value {
-                    crate::luau::vm::Value::Function(_) => value,
-                    _ if method == ScriptMethod::PointerCancel => raw_table
-                        .get_field(vm, ScriptMethod::PointerExit.as_str())
-                        .map_err(Error::from)?,
-                    _ if method == ScriptMethod::PointerScroll => raw_table
-                        .get_field(vm, "pointerWheel")
-                        .map_err(Error::from)?,
-                    other => other,
-                };
-                Ok(matches!(value, crate::luau::vm::Value::Function(_)))
-            })
-            .map_err(|error| self.script_error(error))
+        let fallback = match method {
+            ScriptMethod::PointerCancel => Some(ScriptMethod::PointerExit.as_str()),
+            ScriptMethod::PointerScroll => Some("pointerWheel"),
+            _ => None,
+        };
+        self.has_function_field(method.as_str(), fallback)
     }
 
     fn call_method(
@@ -4152,23 +4385,13 @@ impl ScriptInstance for LuaScriptInstance {
         args: &[ScriptValue],
         host: &mut dyn ScriptHost,
     ) -> std::result::Result<ScriptValue, ScriptError> {
+        if method == ScriptMethod::Advance {
+            return self
+                .call_advance_with_args(args, host)
+                .map(ScriptValue::Bool);
+        }
         self.context_mark_needs_update_requested.set(false);
-        let result = if method == ScriptMethod::Advance {
-            match self.call_scripted_object_advance_truthy(args) {
-                Ok(value) => Ok(ScriptValue::Bool(value)),
-                Err(error)
-                    if error.resource_code().is_none()
-                        && !host.requires_atomic_script_callbacks() =>
-                {
-                    self.abort_pending_haptics_with_stop();
-                    Ok(ScriptValue::Bool(false))
-                }
-                Err(error) => {
-                    self.abort_pending_haptics_with_stop();
-                    Err(error)
-                }
-            }
-        } else {
+        let result = {
             let res = self.call_method_value(method, args).and_then(|value| {
                 script_value_from_lua(value).map_err(|error| self.script_error(error))
             });
@@ -4194,20 +4417,7 @@ impl ScriptInstance for LuaScriptInstance {
         let Some(table) = self.table.clone() else {
             return Ok(ScriptOptionalMethodResult::Missing);
         };
-        let value: Value = match table
-            .get_field(method.as_str())
-            .map_err(|error| self.script_error(error))?
-        {
-            Value::Function(f) => Value::Function(f),
-            _ if method == ScriptMethod::PointerCancel => table
-                .get_field(ScriptMethod::PointerExit.as_str())
-                .map_err(|error| self.script_error(error))?,
-            _ if method == ScriptMethod::PointerScroll => table
-                .get_field("pointerWheel")
-                .map_err(|error| self.script_error(error))?,
-            other => other,
-        };
-        let Value::Function(function) = value else {
+        let Some(function) = self.lookup_script_method_field(&table, method)? else {
             return Ok(ScriptOptionalMethodResult::Missing);
         };
         let lua = table.lua();
@@ -4309,27 +4519,7 @@ impl ScriptInstance for LuaScriptInstance {
         elapsed_seconds: f32,
         host: &mut dyn ScriptHost,
     ) -> std::result::Result<bool, ScriptError> {
-        self.context_mark_needs_update_requested.set(false);
-        let result = match self
-            .call_scripted_object_advance_truthy(&[ScriptValue::Number(f64::from(elapsed_seconds))])
-        {
-            Ok(value) => Ok(value),
-            Err(error)
-                if error.resource_code().is_none() && !host.requires_atomic_script_callbacks() =>
-            {
-                self.abort_pending_haptics_with_stop();
-                Ok(false)
-            }
-            Err(error) => {
-                self.abort_pending_haptics_with_stop();
-                Err(error)
-            }
-        };
-        let requested = self.context_mark_needs_update_requested.replace(false);
-        if requested && (result.is_ok() || !host.requires_atomic_script_callbacks()) {
-            host.mark_script_update();
-        }
-        result
+        self.call_advance_with_args(&[ScriptValue::Number(f64::from(elapsed_seconds))], host)
     }
 
     fn call_method_with_factory(
@@ -4446,34 +4636,7 @@ impl ScriptInstance for LuaScriptInstance {
             self.pointer_modifiers,
         )
         .map_err(|error| self.script_error(error))?;
-        let _property_owner = self.enter_property_owner(&lua);
-        let call_result = function.protected_call::<Value>((table, argument.clone()));
-        let mut hit = match hit_result.get() {
-            listener_invocation::ScriptedPointerHitResult::None => {
-                nux_runtime::ScriptedDrawablePointerHit::None
-            }
-            listener_invocation::ScriptedPointerHitResult::Hit => {
-                nux_runtime::ScriptedDrawablePointerHit::Hit
-            }
-            listener_invocation::ScriptedPointerHitResult::HitOpaque => {
-                nux_runtime::ScriptedDrawablePointerHit::HitOpaque
-            }
-        };
-        match call_result {
-            Ok(Value::Boolean(true)) => {
-                hit = nux_runtime::ScriptedDrawablePointerHit::HitOpaque;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                self.abort_pending_haptics_with_stop();
-                let error = self.script_error(error);
-                if error.resource_code().is_some() {
-                    return Err(error);
-                }
-                eprintln!("pointerScroll failed");
-            }
-        }
-        Ok(nux_runtime::ScriptedDrawablePointerResult { invoked: true, hit })
+        self.finish_drawable_event(table, function, argument, hit_result, true)
     }
 
     fn set_pointer_modifiers(&mut self, modifiers: u8) {
@@ -4494,20 +4657,7 @@ impl ScriptInstance for LuaScriptInstance {
         let Some(table) = self.table.clone() else {
             return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
         };
-        let value: Value = match table
-            .get_field(method.as_str())
-            .map_err(|error| self.script_error(error))?
-        {
-            Value::Function(f) => Value::Function(f),
-            _ if method == ScriptMethod::PointerCancel => table
-                .get_field(ScriptMethod::PointerExit.as_str())
-                .map_err(|error| self.script_error(error))?,
-            _ if method == ScriptMethod::PointerScroll => table
-                .get_field("pointerWheel")
-                .map_err(|error| self.script_error(error))?,
-            other => other,
-        };
-        let Value::Function(function) = value else {
+        let Some(function) = self.lookup_script_method_field(&table, method)? else {
             return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
         };
         let lua = table.lua();
@@ -4521,33 +4671,7 @@ impl ScriptInstance for LuaScriptInstance {
             self.pointer_modifiers,
         )
         .map_err(|error| self.script_error(error))?;
-        let _property_owner = self.enter_property_owner(&lua);
-        let call_result = function.protected_call::<Value>((table, argument.clone()));
-        let mut hit = match hit_result.get() {
-            listener_invocation::ScriptedPointerHitResult::None => {
-                nux_runtime::ScriptedDrawablePointerHit::None
-            }
-            listener_invocation::ScriptedPointerHitResult::Hit => {
-                nux_runtime::ScriptedDrawablePointerHit::Hit
-            }
-            listener_invocation::ScriptedPointerHitResult::HitOpaque => {
-                nux_runtime::ScriptedDrawablePointerHit::HitOpaque
-            }
-        };
-        match call_result {
-            Ok(Value::Boolean(true)) => {
-                hit = nux_runtime::ScriptedDrawablePointerHit::HitOpaque;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                self.abort_pending_haptics_with_stop();
-                let error = self.script_error(error);
-                if error.resource_code().is_some() {
-                    return Err(error);
-                }
-            }
-        }
-        Ok(nux_runtime::ScriptedDrawablePointerResult { invoked: true, hit })
+        self.finish_drawable_event(table, function, argument, hit_result, false)
     }
 
     fn call_input_trigger(
@@ -4555,28 +4679,7 @@ impl ScriptInstance for LuaScriptInstance {
         name: &str,
         host: &mut dyn ScriptHost,
     ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(());
-        }
-        let table = self.live_table()?;
-        let value: Value = table.get(name).map_err(|error| self.script_error(error))?;
-        let Value::Function(function) = value else {
-            host.mark_script_update();
-            return Ok(());
-        };
-        let _property_owner = self.enter_property_owner(&function.lua());
-        let result = function
-            .protected_call::<()>(table)
-            .map_err(|error| self.script_error(error));
-        if result.is_err() {
-            self.abort_pending_haptics_with_stop();
-        }
-        // This direct-instance seam carries ScriptedObject::trigger's dirt
-        // effect as well as the backend call. Missing fields above and ordinary
-        // protected-call failures both dirty, matching the owner protocol.
-        host.mark_script_update();
-        result
+        self.call_input_trigger_bytes(name.as_bytes(), host)
     }
 
     fn call_input_trigger_core(
@@ -4584,27 +4687,7 @@ impl ScriptInstance for LuaScriptInstance {
         name: &ScriptCoreString,
         host: &mut dyn ScriptHost,
     ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(());
-        }
-        let table = self.live_table()?;
-        let lua = table.lua();
-        let key = lua.create_string(name.as_c_str_bytes());
-        let value: Value = table.get(key).map_err(|error| self.script_error(error))?;
-        let Value::Function(function) = value else {
-            host.mark_script_update();
-            return Ok(());
-        };
-        let _property_owner = self.enter_property_owner(&lua);
-        let result = function
-            .protected_call::<()>(table)
-            .map_err(|error| self.script_error(error));
-        if result.is_err() {
-            self.abort_pending_haptics_with_stop();
-        }
-        host.mark_script_update();
-        result
+        self.call_input_trigger_bytes(name.as_c_str_bytes(), host)
     }
 
     fn call_init(&mut self, _host: &mut dyn ScriptHost) -> std::result::Result<bool, ScriptError> {
@@ -4755,21 +4838,7 @@ impl ScriptInstance for LuaScriptInstance {
         &self,
         method: ScriptDataConverterMethod,
     ) -> std::result::Result<bool, ScriptError> {
-        let Some(table) = self.table.as_ref() else {
-            self.reset_execution_budget();
-            return Ok(false);
-        };
-        let raw_table = table.raw().map_err(|error| self.script_error(error))?;
-        table
-            .lua()
-            .with_vm(|vm| {
-                self.reset_execution_budget_in_vm(vm);
-                let value: crate::luau::vm::Value = raw_table
-                    .get_field(vm, method.as_str())
-                    .map_err(Error::from)?;
-                Ok(matches!(value, crate::luau::vm::Value::Function(_)))
-            })
-            .map_err(|error| self.script_error(error))
+        self.has_function_field(method.as_str(), None)
     }
 
     fn get_input(&self, name: &str) -> std::result::Result<ScriptValue, ScriptError> {
@@ -4794,19 +4863,7 @@ impl ScriptInstance for LuaScriptInstance {
         name: &str,
         value: ScriptValue,
     ) -> std::result::Result<(), ScriptError> {
-        let Some(table) = self.table.as_ref() else {
-            self.reset_execution_budget();
-            return Ok(());
-        };
-        let raw_table = table.raw().map_err(|error| self.script_error(error))?;
-        table
-            .lua()
-            .with_vm(|vm| {
-                self.reset_execution_budget_in_vm(vm);
-                let vm_val = script_value_to_vm(vm, &value)?;
-                raw_table.set_field(vm, name, vm_val).map_err(Error::from)
-            })
-            .map_err(|error| self.script_error(error))
+        self.set_input_bytes(name.as_bytes(), value)
     }
 
     fn set_input_core(
@@ -4814,16 +4871,7 @@ impl ScriptInstance for LuaScriptInstance {
         name: &ScriptCoreString,
         value: ScriptValue,
     ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(());
-        }
-        let table = self.live_table()?;
-        let lua = table.lua();
-        let key = lua.create_string(name.as_c_str_bytes());
-        table
-            .set(key, script_value_to_lua(&lua, &value))
-            .map_err(|error| self.script_error(error))
+        self.set_input_bytes(name.as_c_str_bytes(), value)
     }
 
     fn set_artboard_input(
@@ -4831,19 +4879,7 @@ impl ScriptInstance for LuaScriptInstance {
         name: &str,
         artboard: Box<dyn ScriptArtboard>,
     ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(());
-        }
-        let table = self.live_table()?;
-        let lua = table.lua();
-        let artboard = self
-            .renderer_bindings
-            .create_scripted_artboard(&lua, artboard)
-            .map_err(|error| self.script_error(error))?;
-        table
-            .set(name, artboard)
-            .map_err(|error| self.script_error(error))
+        self.set_artboard_input_bytes(name.as_bytes(), artboard)
     }
 
     fn set_artboard_input_core(
@@ -4851,20 +4887,7 @@ impl ScriptInstance for LuaScriptInstance {
         name: &ScriptCoreString,
         artboard: Box<dyn ScriptArtboard>,
     ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(());
-        }
-        let table = self.live_table()?;
-        let lua = table.lua();
-        let key = lua.create_string(name.as_c_str_bytes());
-        let artboard = self
-            .renderer_bindings
-            .create_scripted_artboard(&lua, artboard)
-            .map_err(|error| self.script_error(error))?;
-        table
-            .set(key, artboard)
-            .map_err(|error| self.script_error(error))
+        self.set_artboard_input_bytes(name.as_c_str_bytes(), artboard)
     }
 
     fn set_view_model_input(
@@ -4872,18 +4895,7 @@ impl ScriptInstance for LuaScriptInstance {
         name: &str,
         view_model: ScriptViewModel,
     ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(());
-        }
-        let table = self.live_table()?;
-        let lua = table.lua();
-        let view_model = create_scripted_view_model(&lua, view_model)
-            .map_err(|error| self.script_error(error))?;
-        table
-            .set(name, view_model)
-            .map_err(|error| self.script_error(error))?;
-        Ok(())
+        self.set_view_model_input_bytes(name.as_bytes(), view_model)
     }
 
     fn set_view_model_input_core(
@@ -4891,19 +4903,7 @@ impl ScriptInstance for LuaScriptInstance {
         name: &ScriptCoreString,
         view_model: ScriptViewModel,
     ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(());
-        }
-        let table = self.live_table()?;
-        let lua = table.lua();
-        let key = lua.create_string(name.as_c_str_bytes());
-        let view_model = create_scripted_view_model(&lua, view_model)
-            .map_err(|error| self.script_error(error))?;
-        table
-            .set(key, view_model)
-            .map_err(|error| self.script_error(error))?;
-        Ok(())
+        self.set_view_model_input_bytes(name.as_c_str_bytes(), view_model)
     }
 
     fn set_image_input(
@@ -4911,25 +4911,7 @@ impl ScriptInstance for LuaScriptInstance {
         name: &str,
         image: Option<std::rc::Rc<dyn nux_render_api::RenderImage>>,
     ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(());
-        }
-        let table = self.live_table()?;
-        let lua = table.lua();
-        let value = match image {
-            Some(image) => Value::UserData(
-                lua_image::create_scripted_image(
-                    &lua,
-                    lua_image::ScriptedImage::from_render_image_rc(image),
-                )
-                .map_err(|error| self.script_error(error))?,
-            ),
-            None => Value::Nil,
-        };
-        table
-            .set(name, value)
-            .map_err(|error| self.script_error(error))
+        self.set_image_input_bytes(name.as_bytes(), image)
     }
 
     fn set_image_input_core(
@@ -4937,26 +4919,7 @@ impl ScriptInstance for LuaScriptInstance {
         name: &ScriptCoreString,
         image: Option<std::rc::Rc<dyn nux_render_api::RenderImage>>,
     ) -> std::result::Result<(), ScriptError> {
-        self.reset_execution_budget();
-        if self.table.is_none() {
-            return Ok(());
-        }
-        let table = self.live_table()?;
-        let lua = table.lua();
-        let key = lua.create_string(name.as_c_str_bytes());
-        let value = match image {
-            Some(image) => Value::UserData(
-                lua_image::create_scripted_image(
-                    &lua,
-                    lua_image::ScriptedImage::from_render_image_rc(image),
-                )
-                .map_err(|error| self.script_error(error))?,
-            ),
-            None => Value::Nil,
-        };
-        table
-            .set(key, value)
-            .map_err(|error| self.script_error(error))
+        self.set_image_input_bytes(name.as_c_str_bytes(), image)
     }
 
     fn set_video_controller(
@@ -4988,9 +4951,7 @@ impl ScriptInstance for LuaScriptInstance {
             ),
             None => Value::Nil,
         };
-        table
-            .set(name, value)
-            .map_err(|error| self.script_error(error))
+        self.set_table_bytes(&table, name.as_bytes(), value)
     }
 
     fn drain_emitted_events(&mut self) -> Vec<(String, ScriptValue)> {

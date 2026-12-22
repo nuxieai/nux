@@ -663,20 +663,20 @@ impl Core {
         pc: usize,
     ) -> usize {
         self.exec.pc = pc;
-        if let Some(fast) = crate::fastcall::entry(id) {
-            let ra = base.wrapping_add(usize::from(insn_a(call)));
-            let nresults = i32::from(insn_c(call)).wrapping_sub(1);
-            if let Some(n) = (fast.f)(self, ra, nresults, args, nparams) {
-                self.exec.top = if nresults < 0 {
-                    ra.wrapping_add(n)
-                } else {
-                    frame_top
-                };
-                if fast.allocates {
-                    self.safepoint();
-                }
-                return call_at.wrapping_add(1);
+        let ra = base.wrapping_add(usize::from(insn_a(call)));
+        let nresults = i32::from(insn_c(call)).wrapping_sub(1);
+        if let Some((n, allocates)) =
+            crate::fastcall::run(self, id, ra, nresults, args, nparams)
+        {
+            self.exec.top = if nresults < 0 {
+                ra.wrapping_add(n)
+            } else {
+                frame_top
+            };
+            if allocates {
+                self.safepoint();
             }
+            return call_at.wrapping_add(1);
         }
         pc
     }
