@@ -26,10 +26,32 @@ use crate::json::{css_color, js_number, js_string, sanitize_js_comment};
 use crate::keys;
 use crate::{WasmIslandNode, WebDomError};
 
+/// Returns `true` when `objects` represents an explicit `<scroll>` tag (whose
+/// inner scroll-content box uses `DISPLAY_FLOW_ROOT = 4`), as opposed to a
+/// regular container (`box`, `column`, `row`, `stack`) with `overflow-x` or
+/// `overflow-y` set to `"scroll"`/`"auto"` (which keeps its own `display` on
+/// the inner scroll-content box so DOM lowering preserves its flex/block class
+/// and explicit `scroll` vs `auto` CSS keyword).
+pub(crate) fn is_explicit_scroll_element(tables: &Tables, objects: &[ElementObjectRow]) -> bool {
+    const DISPLAY_FLOW_ROOT: u32 = 4;
+    if !objects.iter().any(|o| o.kind == keys::TYPE_SCROLL_CONSTRAINT) {
+        return false;
+    }
+    objects.iter().any(|o| {
+        o.kind == keys::TYPE_LAYOUT_CSS_STYLE
+            && o.parent != Some(0)
+            && find_uint(object_constants(tables, o), keys::PROP_CSS_DISPLAY)
+                == Some(DISPLAY_FLOW_ROOT)
+    })
+}
+
 /// Validates that every `HandlerRow` attached to a non-island DOM element uses
 /// an event kind lowered by `primer-web-dom` (rather than silently dropping
 /// gesture handlers such as `swiperight` / `swipeleft` / `swipeup` / `swipedown`).
-pub(crate) fn validate_supported_view_handlers(tables: &Tables) -> Result<(), WebDomError> {
+pub(crate) fn validate_supported_view_handlers(
+    tables: &Tables,
+    allow_host_features: bool,
+) -> Result<(), WebDomError> {
     let empty_modals = BTreeSet::new();
     for (idx, comp) in tables.components.iter().enumerate() {
         let comp_id = ComponentId(u32::try_from(idx).unwrap_or(0));
@@ -135,7 +157,7 @@ pub(crate) fn validate_supported_view_handlers(tables: &Tables) -> Result<(), We
             if detect_canvas_island_object(objects).is_some() {
                 continue;
             }
-            let supported = if detect_host_module_tag(tables, objects).is_some() {
+            let supported = if allow_host_features && detect_host_module_tag(tables, objects).is_some() {
                 is_host_module_event(ev_name)
                     || is_app_desktop_event(ev_name)
                     || ev_name == primer_plan::TAP_EVENT
@@ -374,14 +396,37 @@ pub fn emit_components(
     collector: &mut ViewManifestCollector,
     ctx: &mut EmitCtx,
 ) -> String {
-    let mut plan_modal_targets: BTreeSet<&str> = BTreeSet::new();
+    // Collect modal command targets (`commandfor` with `command="show-modal" | "close"`)
+    // per component first so local instance-scoped overlays never leak into
+    // unrelated components that happen to share the same `id=`. Only unresolved
+    // cross-component references are propagated globally.
+    let mut comp_local_ids: Vec<BTreeSet<&str>> = vec![BTreeSet::new(); tables.components.len()];
+    let mut comp_modal_refs: Vec<BTreeSet<&str>> = vec![BTreeSet::new(); tables.components.len()];
     for el in &tables.elements {
-        let css_consts = layout_css_consts(tables, element_objects(tables, el));
-        if let Some(target) = find_text(tables, css_consts, keys::PROP_COMMAND_FOR) {
-            if matches!(
+        let c_idx = el.component.index();
+        let objs = element_objects(tables, el);
+        if let Some(root) = objs.first()
+            && let Some(name) = find_text(tables, object_constants(tables, root), keys::PROP_COMPONENT_NAME)
+            && !name.is_empty()
+            && let Some(ids) = comp_local_ids.get_mut(c_idx)
+        {
+            ids.insert(name);
+        }
+        let css_consts = layout_css_consts(tables, objs);
+        if let Some(target) = find_text(tables, css_consts, keys::PROP_COMMAND_FOR)
+            && matches!(
                 find_text(tables, css_consts, keys::PROP_COMMAND_NAME),
                 Some("show-modal" | "close")
-            ) {
+            )
+            && let Some(refs) = comp_modal_refs.get_mut(c_idx)
+        {
+            refs.insert(target);
+        }
+    }
+    let mut plan_modal_targets: BTreeSet<&str> = BTreeSet::new();
+    for (local_ids, modal_refs) in comp_local_ids.iter().zip(&comp_modal_refs) {
+        for &target in modal_refs {
+            if !local_ids.contains(target) {
                 plan_modal_targets.insert(target);
             }
         }
@@ -486,6 +531,7 @@ impl<'a> ComponentIndex<'a> {
 
         let mut local_ids: BTreeSet<&'a str> = BTreeSet::new();
         let mut overlay_refs: BTreeSet<&'a str> = BTreeSet::new();
+        let mut local_modal_refs: BTreeSet<&'a str> = BTreeSet::new();
 
         for (e_i, el) in tables.elements.iter().enumerate() {
             if el.component != comp_id {
@@ -506,6 +552,12 @@ impl<'a> ComponentIndex<'a> {
             }
             if let Some(target) = find_text(tables, css_consts, keys::PROP_COMMAND_FOR) {
                 overlay_refs.insert(target);
+                if matches!(
+                    find_text(tables, css_consts, keys::PROP_COMMAND_NAME),
+                    Some("show-modal" | "close")
+                ) {
+                    local_modal_refs.insert(target);
+                }
             }
             let mut owned_ids = Vec::new();
             for obj in objs {
@@ -532,7 +584,7 @@ impl<'a> ComponentIndex<'a> {
             if overlay_refs.contains(id) {
                 idx.scoped_overlay_ids.insert(id);
             }
-            if plan_modal_targets.contains(id) {
+            if local_modal_refs.contains(id) || plan_modal_targets.contains(id) {
                 idx.modal_target_ids.insert(id);
             }
         }
@@ -1158,7 +1210,7 @@ fn emit_element(
     let child_nodes = collect_element_children(tables, idx, el_id, objects, css, collector, ctx);
     let has_text_obj = objects.iter().any(|o| o.kind == keys::TYPE_TEXT);
     let has_sub_elements = idx.el_children.contains_key(&el_id) || idx.el_regions.contains_key(&el_id);
-    let has_scroll = objects.iter().any(|o| o.kind == keys::TYPE_SCROLL_CONSTRAINT);
+    let has_scroll = is_explicit_scroll_element(tables, objects);
 
     let (tag, base_cls) = if is_modal_dialog {
         ("dialog", infer_layout_class(tables, objects, !has_text_obj && !has_sub_elements))

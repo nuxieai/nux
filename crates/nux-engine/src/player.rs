@@ -4130,4 +4130,90 @@ end
         assert!(Arc::ptr_eq(&registered_after.baked, &replacement.baked));
         assert_eq!(registered_after.baked.images, vec![None]);
     }
+
+    #[test]
+    fn universal_overlay_inset_shadow_flex_wrap_and_overflow_axes_apply_cleanly() {
+        use crate::layout::{
+            PROP_APP_ALIGN_CONTENT, PROP_APP_BOX_SHADOW_INSET, PROP_APP_COMMAND_FOR,
+            PROP_APP_COMMAND_NAME, PROP_APP_FLEX_WRAP, PROP_APP_HATCH_NAME, PROP_APP_POPOVER_MODE,
+            PROP_APP_POPOVER_TARGET,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        let mut player = file.instantiate(0).expect("instantiate");
+
+        let mut b = NxcbBuilder::new();
+        // Root wrapping row (width 100) with 2 children of width 60 each -> child 2 must wrap to row 2.
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1) // flex
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 0) // row
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_text(ObjectRef::Id(2), PROP_APP_FLEX_WRAP, "wrap")
+            .set_text(ObjectRef::Id(2), PROP_APP_ALIGN_CONTENT, "flex-start")
+            .set_text(ObjectRef::Id(2), PROP_APP_POPOVER_MODE, "auto")
+            .set_text(ObjectRef::Id(2), PROP_APP_POPOVER_TARGET, "pop")
+            .set_text(ObjectRef::Id(2), PROP_APP_COMMAND_FOR, "dlg")
+            .set_text(ObjectRef::Id(2), PROP_APP_COMMAND_NAME, "show-modal")
+            .set_text(ObjectRef::Id(2), PROP_APP_HATCH_NAME, "slot");
+
+        // BoxShadow with inset flag on child 1 (width 60, height 30).
+        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 60.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 30.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_X, 2) // hidden -> cross-axis computes to clipping
+            .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+            .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+            .create(14, css_keys::BOX_SHADOW, Some(ObjectRef::Id(12)), None)
+            .set_bool(ObjectRef::Id(14), PROP_APP_BOX_SHADOW_INSET, true);
+
+        // Child 2 (width 60, height 30) with overflow-x=clip (independent of Y).
+        b.create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 60.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 30.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::OVERFLOW_X, 1); // clip -> Y stays unclipped
+
+        player
+            .apply_command_buffer(&b.finish())
+            .expect("command batch with universal overlay, inset shadow, and flex-wrap must validate and apply");
+        let _ = player.step(&EngineStepInput::default()).expect("step");
+
+        let r1 = player
+            .scene
+            .layout_rect(ObjectRef::Id(10))
+            .expect("child 1 rect");
+        let r2 = player
+            .scene
+            .layout_rect(ObjectRef::Id(20))
+            .expect("child 2 rect");
+        assert!(
+            (r2.y - r1.y).abs() >= 29.0 && r1.x.abs() < 0.5 && r2.x.abs() < 0.5,
+            "flex-wrap=\"wrap\" must wrap the two 60px children onto two stacked rows inside a 100px row: r1={r1:?}, r2={r2:?}"
+        );
+
+        let id10 = player.scene.resolve_ref(ObjectRef::Id(10)).expect("node 10");
+        let id20 = player.scene.resolve_ref(ObjectRef::Id(20)).expect("node 20");
+        let box10 = crate::id::BoxId(player.scene.tree.payload(id10));
+        let box20 = crate::id::BoxId(player.scene.tree.payload(id20));
+        assert_eq!(
+            player.scene.layout.box_overflow_axes(box10),
+            (true, true),
+            "overflow-x=hidden must clip both axes per CSS Overflow 3"
+        );
+        assert_eq!(
+            player.scene.layout.box_overflow_axes(box20),
+            (true, false),
+            "overflow-x=clip must keep Y axis unclipped"
+        );
+    }
 }

@@ -562,7 +562,12 @@ fn validate_property_value(
         }
         if matches!(
             property,
-            crate::layout::PROP_APP_CURSOR_STYLE
+            crate::layout::PROP_APP_HATCH_NAME
+                | crate::layout::PROP_APP_POPOVER_MODE
+                | crate::layout::PROP_APP_POPOVER_TARGET
+                | crate::layout::PROP_APP_COMMAND_FOR
+                | crate::layout::PROP_APP_COMMAND_NAME
+                | crate::layout::PROP_APP_CURSOR_STYLE
                 | crate::layout::PROP_APP_FONT_VARIANT_NUMERIC
                 | crate::layout::PROP_APP_FLEX_WRAP
                 | crate::layout::PROP_APP_ALIGN_CONTENT
@@ -589,6 +594,13 @@ fn validate_property_value(
                 };
             }
         }
+    }
+    if tk == css_keys::BOX_SHADOW && property == crate::layout::PROP_APP_BOX_SHADOW_INSET {
+        return if matches!(value, BorrowedValue::Bool(_)) {
+            Ok(())
+        } else {
+            Err(BatchProblem::ValueDoesNotFit { property })
+        };
     }
     if matches!(tk, 1 | TYPE_LAYOUT_COMPONENT) {
         if matches!(

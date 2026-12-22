@@ -30,12 +30,24 @@ use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
 use crate::video::VideoTable;
 
+/// Reserved trusted host escape hatch name on `LayoutCssStyle`.
+pub const PROP_APP_HATCH_NAME: u16 = 64010;
+/// Reserved web-overlay `popover` mode keyword on `LayoutCssStyle`.
+pub const PROP_APP_POPOVER_MODE: u16 = 64011;
+/// Reserved web-overlay `popovertarget` target id on `LayoutCssStyle`.
+pub const PROP_APP_POPOVER_TARGET: u16 = 64012;
+/// Reserved web-overlay `commandfor` target id on `LayoutCssStyle`.
+pub const PROP_APP_COMMAND_FOR: u16 = 64013;
+/// Reserved web-overlay `command` keyword on `LayoutCssStyle`.
+pub const PROP_APP_COMMAND_NAME: u16 = 64014;
 /// Reserved extended CSS `cursor` keyword property on `LayoutCssStyle`.
 pub const PROP_APP_CURSOR_STYLE: u16 = 64020;
 /// Reserved extended CSS `backdrop-blur` points property on `LayoutCssStyle`.
 pub const PROP_APP_BACKDROP_BLUR: u16 = 64021;
 /// Reserved extended CSS `font-variant-numeric` keyword on `LayoutCssStyle`.
 pub const PROP_APP_FONT_VARIANT_NUMERIC: u16 = 64022;
+/// Reserved `inset` flag on `BoxShadow`.
+pub const PROP_APP_BOX_SHADOW_INSET: u16 = 64023;
 /// Reserved extended CSS `flex-wrap` keyword on `LayoutCssStyle`.
 pub const PROP_APP_FLEX_WRAP: u16 = 64024;
 /// Reserved extended CSS `align-content` keyword on `LayoutCssStyle`.
@@ -1401,8 +1413,10 @@ impl LayoutTable {
         let ox = self.css_slot_value(id, keys::OVERFLOW_X) as u8;
         let oy = self.css_slot_value(id, keys::OVERFLOW_Y) as u8;
         // 0 = visible; 1 = clip, 2 = hidden, 3 = scroll, 4 = auto.
-        // CSS Overflow 3: `scroll` or `auto` on either axis promotes `visible` on the other to `auto` (clips).
-        if ox == 3 || oy == 3 || ox == 4 || oy == 4 {
+        // CSS Overflow 3: `hidden`, `scroll`, or `auto` on either axis establishes a
+        // scroll container and computes `visible` on the other axis to `auto` (clips),
+        // while `clip` remains independent per axis.
+        if matches!(ox, 2..=4) || matches!(oy, 2..=4) {
             (true, true)
         } else {
             (ox != 0, oy != 0)
@@ -1597,6 +1611,47 @@ impl LayoutTable {
                     return true;
                 }
             }
+            return false;
+        }
+        if key == PROP_APP_FLEX_WRAP {
+            if let BorrowedValue::Text(s) = value {
+                let code = match s {
+                    "wrap" => 1u32,
+                    "wrap-reverse" => 2u32,
+                    _ => 0u32,
+                };
+                return self.set_css_property(id, keys::FLEX_WRAP, BorrowedValue::Unsigned(code));
+            }
+            return false;
+        }
+        if key == PROP_APP_ALIGN_CONTENT {
+            if let BorrowedValue::Text(s) = value {
+                let code = match s {
+                    "start" => 1u32,
+                    "end" => 2u32,
+                    "flex-start" => 3u32,
+                    "flex-end" => 4u32,
+                    "center" => 5u32,
+                    "stretch" => 6u32,
+                    "space-between" => 7u32,
+                    "space-evenly" => 8u32,
+                    "space-around" => 9u32,
+                    _ => 0u32,
+                };
+                return self.set_css_property(id, keys::ALIGN_CONTENT, BorrowedValue::Unsigned(code));
+            }
+            return false;
+        }
+        if matches!(
+            key,
+            PROP_APP_HATCH_NAME
+                | PROP_APP_POPOVER_MODE
+                | PROP_APP_POPOVER_TARGET
+                | PROP_APP_COMMAND_FOR
+                | PROP_APP_COMMAND_NAME
+                | PROP_APP_FONT_VARIANT_NUMERIC
+                | PROP_APP_BACKDROP_BLUR
+        ) {
             return false;
         }
 

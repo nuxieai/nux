@@ -10,6 +10,7 @@ use primer_plan::{
     BindingId, ConstantRow, ElementId, ElementObjectRow, ElementRow, EngineValue, RowId, Tables,
 };
 
+use crate::emit_view::is_explicit_scroll_element;
 use crate::json::{css_color, js_number};
 use crate::keys;
 
@@ -311,7 +312,7 @@ fn extract_element_css(
     let mut transitions: Vec<String> = Vec::new();
     let mut resting_opacity: f32 = 1.0;
     let mut has_packaged_font = false;
-    let is_scroll_container = objects.iter().any(|o| o.kind == keys::TYPE_SCROLL_CONSTRAINT);
+    let is_scroll_container = is_explicit_scroll_element(tables, objects);
 
     let reactive_bg = has_binding_named(tables, bindings, "background-color");
     let reactive_opacity = has_binding_named(tables, bindings, "opacity");

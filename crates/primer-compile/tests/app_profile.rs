@@ -739,3 +739,36 @@ component Screen
         hover_tables.data
     );
 }
+
+#[test]
+fn host_modules_without_allow_hatches_refuses_hatch_and_data_attrs() {
+    let wrap = |line: &str| {
+        format!(
+            "routes nav\n  home \"/\"\n\nevent client opened()\n\ncomponent App\n  on opened\n    start\n  action start\n    nav = push(nav, path(\"home\"))\n  view\n    for e in stack(nav) key=e.id\n      Screen()\n\ncomponent Screen\n  view\n    {line}\n"
+        )
+    };
+    let opts = CheckOptions {
+        catalog: LibraryCatalog::EditorPanel,
+        budget: AdmissionBudget::Desktop,
+        host_features: HostFeatures {
+            allow_hatches: false,
+            allow_host_modules: true,
+            host_modules: &["nuxie-canvas"],
+        },
+        ..CheckOptions::default()
+    };
+    let valid_mod = wrap("nuxie-canvas zoom=1");
+    check_with_options(&[("main.pr", &valid_mod)], opts, "main.pr")
+        .expect("custom module prop should compile when allow_host_modules is true");
+
+    for line in ["nuxie-canvas hatch=\"foo\"", "nuxie-canvas data-id=\"a\""] {
+        let forbidden = wrap(line);
+        let err = check_with_options(&[("main.pr", &forbidden)], opts, "main.pr")
+            .expect_err("hatch= and data-* must be refused on host modules when allow_hatches is false");
+        assert!(
+            err.refusals.iter().any(|r| r.id == "view.unknown_attribute"),
+            "expected view.unknown_attribute refusal for `{line}`, got: {:?}",
+            err.refusals
+        );
+    }
+}

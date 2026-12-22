@@ -578,7 +578,9 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     }
 
     let web_dom_files = if asked.web_dom {
-        match compile_web_dom_files(&asked.out, &built, &publication) {
+        let allow_host_features = effective_catalog.allows_host_features()
+            && (host_features.allow_hatches || host_features.allow_host_modules);
+        match compile_web_dom_files(&asked.out, &built, &publication, allow_host_features) {
             Ok(files) => files,
             Err(said) => return said::say(out, asked.json, &[said]),
         }
@@ -1018,6 +1020,7 @@ fn compile_web_dom_files(
     out: &Path,
     built: &primer_folder::Built,
     publication: &Publication,
+    allow_host_features: bool,
 ) -> Result<Vec<WebDomFile>, Said> {
     let dir = out.join(WEB_DOM_FOLDER);
     let mut asset_digests = BTreeMap::new();
@@ -1029,6 +1032,7 @@ fn compile_web_dom_files(
     let web_dom_options = primer_web_dom::CompileOptions {
         asset_digests,
         embed_styles_css: false,
+        allow_host_features,
     };
     let bundle = primer_web_dom::compile_plan_with_options(built.loaded_plan(), &web_dom_options)
         .map_err(|error| not_written(&dir, &error.to_string()))?;

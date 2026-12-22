@@ -163,6 +163,64 @@ pub(super) const SCROLL_CONTENT_SIZE: f32 = 100.0;
 /// A size that fills its containing block: 100%.
 pub(super) const FULL_PERCENT: f32 = 100.0;
 
+/// `ScrollConstraint` direction needed when a non-`scroll` container box
+/// (`box`, `column`, `row`, `stack`, etc.) sets `overflow-x` or `overflow-y`
+/// to `"scroll"` or `"auto"` (statically or dynamically). Returns `None` for
+/// elements that already own their scroll container (`scroll`, `input`,
+/// `select`, platform `button`), replaced media/drawables, host modules, or
+/// elements whose overflow axes never scroll.
+pub(super) fn overflow_scroll_direction(meter: &Meter, element: &ElementDecl) -> Option<u32> {
+    if element.tag.text == "scroll"
+        || element.input.is_some()
+        || element.select.is_some()
+        || (element.tag.text == words::BUTTON && element.is_platform_island())
+        || element.picture.is_some()
+        || element.picture_placeholder
+        || element.picture_choices.is_some()
+        || element.runtime_picture.is_some()
+        || element.video.is_some()
+        || element.canvas.is_some()
+        || element.shader.is_some()
+        || element.model3d.is_some()
+        || element.scene3d.is_some()
+        || element.symbol.is_some()
+        || element.svg.is_some()
+        || element.app.as_deref().is_some_and(|a| a.host_module_tag.is_some())
+    {
+        return None;
+    }
+    fn shown_scrolls(meter: &Meter, shown: &Shown) -> bool {
+        meter.charge(1);
+        match shown {
+            Shown::Keyword(w) => matches!(w.as_str(), "scroll" | "auto"),
+            Shown::Fixed(Expr { kind: ExprKind::Text(w), .. }) => matches!(w.as_str(), "scroll" | "auto"),
+            Shown::Chosen { then, otherwise, .. } => shown_scrolls(meter, then) || shown_scrolls(meter, otherwise),
+            Shown::Bound(_) => true,
+            _ => false,
+        }
+    }
+    let mut scroll_x = false;
+    let mut scroll_y = false;
+    for attr in meter.each(&element.attributes) {
+        let axis = match attr.name.text.as_str() {
+            "overflow-x" => &mut scroll_x,
+            "overflow-y" => &mut scroll_y,
+            _ => continue,
+        };
+        if shown_scrolls(meter, &attr.value)
+            || attr.disabled.as_ref().is_some_and(|d| shown_scrolls(meter, d))
+        {
+            *axis = true;
+        }
+    }
+    match (scroll_x, scroll_y) {
+        (true, true) => Some(SCROLL_BOTH),
+        (true, false) => Some(SCROLL_HORIZONTAL),
+        (false, true) => Some(SCROLL_VERTICAL),
+        (false, false) => None,
+    }
+}
+
 /// How a tag lays out the elements beneath it: its `display`, and for a
 /// flex box its direction's word.
 pub(super) fn layout(tag: &str) -> (u32, Option<&'static str>) {

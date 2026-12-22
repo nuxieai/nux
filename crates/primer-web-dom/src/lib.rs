@@ -66,6 +66,11 @@ pub struct CompileOptions {
     /// `bundle.css`, avoiding duplicating the entire stylesheet inside
     /// `bundle.mjs` (`export const stylesCss = "";`).
     pub embed_styles_css: bool,
+    /// When `true`, authorizes trusted host-only escape hatches (`hatch=`,
+    /// `data-*`, and `[modules]` custom host module tags) when lowering a
+    /// `PRMP` plan to Web DOM. Defaults to `false` (fail closed for untrusted
+    /// customer Experiences and sandboxed Workspace Tools).
+    pub allow_host_features: bool,
 }
 
 /// Errors produced when decoding or compiling a `PRMP` plan to web DOM output.
@@ -500,11 +505,18 @@ pub fn compile_prmp_bytes_for_budget(
     bytes: &[u8],
     budget: primer_plan::AdmissionBudget,
 ) -> Result<WebDomBundle, WebDomError> {
-    compile_prmp_bytes_inner(
-        bytes,
-        primer_plan::PlanLimits::for_budget(budget),
-        &CompileOptions::default(),
-    )
+    compile_prmp_bytes_for_budget_with_options(bytes, budget, &CompileOptions::default())
+}
+
+/// Decodes raw `PRMP` bytes, verifies them via [`Plan::load_for_budget`] using
+/// [`aot_provides_for`], and compiles to a [`WebDomBundle`] with custom
+/// [`CompileOptions`].
+pub fn compile_prmp_bytes_for_budget_with_options(
+    bytes: &[u8],
+    budget: primer_plan::AdmissionBudget,
+    options: &CompileOptions,
+) -> Result<WebDomBundle, WebDomError> {
+    compile_prmp_bytes_inner(bytes, primer_plan::PlanLimits::for_budget(budget), options)
 }
 
 /// Decodes raw `PRMP` bytes, verifies them via [`Plan::load_with_limits`] using
@@ -549,7 +561,33 @@ pub fn compile_plan(plan: &Plan) -> Result<WebDomBundle, WebDomError> {
 /// lazy `<canvas>` island lowering subset. Plans using constructs that cannot
 /// execute faithfully in AOT DOM fail closed with [`WebDomError::Unsupported`]
 /// so the publish pipeline can emit a Phase 1 Slim WASM fallback descriptor.
-fn validate_supported_dom_subset(tables: &Tables) -> Result<(), WebDomError> {
+fn validate_supported_dom_subset(
+    tables: &Tables,
+    options: &CompileOptions,
+) -> Result<(), WebDomError> {
+    if !options.allow_host_features {
+        for obj in &tables.element_objects {
+            if obj.kind == keys::TYPE_HOST_MODULE {
+                return Err(WebDomError::Unsupported(
+                    "custom host module tags require CompileOptions::allow_host_features".to_owned(),
+                ));
+            }
+            if obj.kind == keys::TYPE_DATA_ATTR {
+                return Err(WebDomError::Unsupported(
+                    "data-* and host module attributes require CompileOptions::allow_host_features"
+                        .to_owned(),
+                ));
+            }
+        }
+        for constant in &tables.constants {
+            if constant.property == keys::PROP_HATCH_NAME {
+                return Err(WebDomError::Unsupported(
+                    "hatch= escape hatches require CompileOptions::allow_host_features".to_owned(),
+                ));
+            }
+        }
+    }
+
     if tables
         .follows
         .iter()
@@ -604,7 +642,7 @@ fn validate_supported_dom_subset(tables: &Tables) -> Result<(), WebDomError> {
         ));
     }
 
-    validate_supported_view_handlers(tables)?;
+    validate_supported_view_handlers(tables, options.allow_host_features)?;
 
     Ok(())
 }
@@ -884,7 +922,7 @@ fn compile_plan_inner(
     options: &CompileOptions,
 ) -> Result<WebDomBundle, WebDomError> {
     let tables = plan.tables();
-    validate_supported_dom_subset(tables)?;
+    validate_supported_dom_subset(tables, options)?;
     let asset_digests = normalize_asset_digests(&options.asset_digests)?;
     let mut css = CssEmitter::with_asset_digests(asset_digests.clone());
     let mut collector = ViewManifestCollector::default();
