@@ -157,6 +157,104 @@ fn match_paint_field(bytes: &[u8]) -> Option<PaintField> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn paint_in_use_err() -> HostError {
+    HostError::new("Paint is in use")
+}
+
+#[cold]
+#[inline(never)]
+fn paint_data_in_use_err() -> HostError {
+    HostError::new("PaintData is in use")
+}
+
+#[derive(Clone, Copy)]
+enum PaintUpdate {
+    Style(RenderPaintStyle),
+    Join(StrokeJoin),
+    Cap(StrokeCap),
+    Thickness(f32),
+    BlendMode(BlendMode),
+    Feather(f32),
+    Color(ColorInt),
+    GradientTransform(Mat2D),
+}
+
+#[inline(never)]
+fn apply_cached_paint_update(this: &mut ScriptedPaint, update: PaintUpdate) {
+    match update {
+        PaintUpdate::Style(style) => this.style = style,
+        PaintUpdate::Join(join) => this.join = join,
+        PaintUpdate::Cap(cap) => this.cap = cap,
+        PaintUpdate::Thickness(thickness) => this.thickness = thickness,
+        PaintUpdate::BlendMode(blend_mode) => this.blend_mode = blend_mode,
+        PaintUpdate::Feather(feather) => this.feather = feather,
+        PaintUpdate::Color(color) => this.color = color,
+        PaintUpdate::GradientTransform(transform) => this.gradient_transform = transform,
+    }
+}
+
+#[inline(never)]
+fn apply_backend_paint_update(paint: &mut dyn RenderPaintTrait, update: PaintUpdate) {
+    match update {
+        PaintUpdate::Style(style) => paint.style(style),
+        PaintUpdate::Join(join) => paint.join(join),
+        PaintUpdate::Cap(cap) => paint.cap(cap),
+        PaintUpdate::Thickness(thickness) => paint.thickness(thickness),
+        PaintUpdate::BlendMode(blend_mode) => {
+            paint.blend_mode(blend_mode);
+            paint.additiveness(
+                nux_runtime::source::shapes::paint::blend_mode::additiveness_for(blend_mode, 255),
+            );
+        }
+        PaintUpdate::Feather(feather) => paint.feather(feather),
+        PaintUpdate::Color(color) => paint.color(color),
+        PaintUpdate::GradientTransform(transform) => paint.shader_transform(transform),
+    }
+}
+
+#[inline(never)]
+fn apply_paint_update_direct(
+    ctx: &mut HostCtx<'_>,
+    this: &mut ScriptedPaint,
+    update: PaintUpdate,
+) -> std::result::Result<(), HostError> {
+    let render_paint = Rc::clone(&this.render_paint);
+    let mut paint = render_paint
+        .try_borrow_mut()
+        .map_err(|_| paint_in_use_err())?;
+    apply_cached_paint_update(this, update);
+    crate::luau::with_lent_vm_result(ctx, || {
+        apply_backend_paint_update(&mut **paint, update);
+        Ok(())
+    })
+}
+
+#[inline(never)]
+fn apply_paint_gradient(
+    ctx: &mut HostCtx<'_>,
+    render_paint: &Rc<RefCell<Box<dyn RenderPaintTrait>>>,
+    gradient_slot: &GradientSlot,
+    gradient: Option<ScriptedGradient>,
+) -> std::result::Result<(), HostError> {
+    let mut paint = render_paint
+        .try_borrow_mut()
+        .map_err(|_| paint_in_use_err())?;
+    let prev_gradient = {
+        let mut slot = gradient_slot
+            .try_borrow_mut()
+            .map_err(|_| HostError::new("Gradient is in use"))?;
+        std::mem::replace(&mut *slot, gradient.clone())
+    };
+    crate::luau::with_lent_vm_result(ctx, || {
+        paint.shader(gradient.as_ref().map(|g| &*g.shader));
+        drop(prev_gradient);
+        drop(gradient);
+        Ok(())
+    })
+}
+
 fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let Some(cell) = ctx.to_userdata_tagged::<ScriptedPaintData>(1, PAINT_DATA_USERDATA_TAG) else {
         return Err(ctx.type_error(1, "PaintData"));
@@ -167,65 +265,60 @@ fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
         return Ok(1);
     };
     let field = s.with_bytes(ctx, match_paint_field)?;
+    let Some(field) = field else {
+        ctx.push(vm::Value::Nil)?;
+        return Ok(1);
+    };
+    if matches!(field, PaintField::GradientTransform) {
+        push_mat2d(ctx, Mat2D::IDENTITY)?;
+        return Ok(1);
+    }
+    if matches!(field, PaintField::Gradient | PaintField::Copy) {
+        ctx.push(vm::Value::Nil)?;
+        return Ok(1);
+    }
+    let data = cell.try_borrow().map_err(|_| paint_data_in_use_err())?;
+    let p = &data.0;
     match field {
-        Some(PaintField::Style) => {
-            let style = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("PaintData is in use"))?
-                .0
-                .style;
-            ctx.push(style_name(style))?;
+        PaintField::Style => {
+            let v = style_name(p.style);
+            drop(data);
+            ctx.push(v)?;
         }
-        Some(PaintField::Join) => {
-            let join = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("PaintData is in use"))?
-                .0
-                .join;
-            ctx.push(join_name(join))?;
+        PaintField::Join => {
+            let v = join_name(p.join);
+            drop(data);
+            ctx.push(v)?;
         }
-        Some(PaintField::Cap) => {
-            let cap = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("PaintData is in use"))?
-                .0
-                .cap;
-            ctx.push(cap_name(cap))?;
+        PaintField::Cap => {
+            let v = cap_name(p.cap);
+            drop(data);
+            ctx.push(v)?;
         }
-        Some(PaintField::Thickness) => {
-            let thickness = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("PaintData is in use"))?
-                .0
-                .thickness;
-            ctx.push(f64::from(thickness))?;
+        PaintField::Thickness => {
+            let v = f64::from(p.thickness);
+            drop(data);
+            ctx.push(v)?;
         }
-        Some(PaintField::BlendMode) => {
-            let blend_mode = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("PaintData is in use"))?
-                .0
-                .blend_mode();
-            ctx.push(blend_mode_name(blend_mode))?;
+        PaintField::BlendMode => {
+            let v = blend_mode_name(p.blend_mode());
+            drop(data);
+            ctx.push(v)?;
         }
-        Some(PaintField::Feather) => {
-            let feather = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("PaintData is in use"))?
-                .0
-                .feather;
-            ctx.push(f64::from(feather))?;
+        PaintField::Feather => {
+            let v = f64::from(p.feather);
+            drop(data);
+            ctx.push(v)?;
         }
-        Some(PaintField::Color) => {
-            let color = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("PaintData is in use"))?
-                .0
-                .color;
-            ctx.push(f64::from(color))?;
+        PaintField::Color => {
+            let v = f64::from(p.color);
+            drop(data);
+            ctx.push(v)?;
         }
-        Some(PaintField::GradientTransform) => push_mat2d(ctx, Mat2D::IDENTITY)?,
-        _ => ctx.push(vm::Value::Nil)?,
+        PaintField::Gradient | PaintField::GradientTransform | PaintField::Copy => {
+            drop(data);
+            ctx.push(vm::Value::Nil)?;
+        }
     }
     Ok(1)
 }
@@ -333,121 +426,40 @@ impl ScriptedPaint {
         key: &str,
         value: &vm::Value,
     ) -> std::result::Result<(), HostError> {
-        match key {
-            "style" => {
-                let style = parse_style_vm(ctx, value)?;
-                let mut paint = self
-                    .render_paint
-                    .try_borrow_mut()
-                    .map_err(|_| HostError::new("Paint is in use"))?;
-                self.style = style;
-                crate::luau::with_lent_vm_result(ctx, || {
-                    paint.style(style);
-                    Ok(())
-                })?;
-            }
-            "join" => {
-                let join = parse_join_vm(ctx, value)?;
-                let mut paint = self
-                    .render_paint
-                    .try_borrow_mut()
-                    .map_err(|_| HostError::new("Paint is in use"))?;
-                self.join = join;
-                crate::luau::with_lent_vm_result(ctx, || {
-                    paint.join(join);
-                    Ok(())
-                })?;
-            }
-            "cap" => {
-                let cap = parse_cap_vm(ctx, value)?;
-                let mut paint = self
-                    .render_paint
-                    .try_borrow_mut()
-                    .map_err(|_| HostError::new("Paint is in use"))?;
-                self.cap = cap;
-                crate::luau::with_lent_vm_result(ctx, || {
-                    paint.cap(cap);
-                    Ok(())
-                })?;
-            }
+        let update = match key {
+            "style" => PaintUpdate::Style(parse_style_vm(ctx, value)?),
+            "join" => PaintUpdate::Join(parse_join_vm(ctx, value)?),
+            "cap" => PaintUpdate::Cap(parse_cap_vm(ctx, value)?),
             "thickness" => {
                 let thickness = number_value_vm(value, "thickness")?;
-                if thickness.is_finite() {
-                    let mut paint = self
-                        .render_paint
-                        .try_borrow_mut()
-                        .map_err(|_| HostError::new("Paint is in use"))?;
-                    self.thickness = thickness;
-                    crate::luau::with_lent_vm_result(ctx, || {
-                        paint.thickness(thickness);
-                        Ok(())
-                    })?;
-                } else {
+                if !thickness.is_finite() {
                     report_non_finite_vm(
                         ctx,
                         "paint.thickness",
                         "was ignored",
                         &format!("{thickness}"),
                     )?;
+                    return Ok(());
                 }
+                PaintUpdate::Thickness(thickness)
             }
-            "blendMode" => {
-                let blend_mode = parse_blend_mode_vm(ctx, value)?;
-                let mut paint = self
-                    .render_paint
-                    .try_borrow_mut()
-                    .map_err(|_| HostError::new("Paint is in use"))?;
-                self.blend_mode = blend_mode;
-                crate::luau::with_lent_vm_result(ctx, || {
-                    paint.blend_mode(blend_mode);
-                    paint.additiveness(
-                        nux_runtime::source::shapes::paint::blend_mode::additiveness_for(
-                            blend_mode, 255,
-                        ),
-                    );
-                    Ok(())
-                })?;
-            }
+            "blendMode" => PaintUpdate::BlendMode(parse_blend_mode_vm(ctx, value)?),
             "feather" => {
                 let feather = number_value_vm(value, "feather")?;
-                if feather.is_finite() {
-                    let mut paint = self
-                        .render_paint
-                        .try_borrow_mut()
-                        .map_err(|_| HostError::new("Paint is in use"))?;
-                    self.feather = feather;
-                    crate::luau::with_lent_vm_result(ctx, || {
-                        paint.feather(feather);
-                        Ok(())
-                    })?;
-                } else {
+                if !feather.is_finite() {
                     report_non_finite_vm(
                         ctx,
                         "paint.feather",
                         "was ignored",
                         &format!("{feather}"),
                     )?;
+                    return Ok(());
                 }
+                PaintUpdate::Feather(feather)
             }
             "gradient" => {
                 let gradient = extract_gradient_vm(ctx, value)?;
-                let mut paint = self
-                    .render_paint
-                    .try_borrow_mut()
-                    .map_err(|_| HostError::new("Paint is in use"))?;
-                let prev_gradient = {
-                    let mut slot = self
-                        .gradient
-                        .try_borrow_mut()
-                        .map_err(|_| HostError::new("Gradient is in use"))?;
-                    std::mem::replace(&mut *slot, gradient.clone())
-                };
-                crate::luau::with_lent_vm_result(ctx, || {
-                    paint.shader(gradient.as_ref().map(|g| &*g.shader));
-                    drop(prev_gradient);
-                    drop(gradient);
-                    Ok(())
-                })?;
+                return apply_paint_gradient(ctx, &self.render_paint, &self.gradient, gradient);
             }
             "gradientTransform" => {
                 let transform = extract_mat2d_vm(ctx, value)?;
@@ -460,31 +472,12 @@ impl ScriptedPaint {
                     )?;
                     return Ok(());
                 }
-                let mut paint = self
-                    .render_paint
-                    .try_borrow_mut()
-                    .map_err(|_| HostError::new("Paint is in use"))?;
-                self.gradient_transform = transform;
-                crate::luau::with_lent_vm_result(ctx, || {
-                    paint.shader_transform(transform);
-                    Ok(())
-                })?;
+                PaintUpdate::GradientTransform(transform)
             }
-            "color" => {
-                let color = color_value_vm(value)?;
-                let mut paint = self
-                    .render_paint
-                    .try_borrow_mut()
-                    .map_err(|_| HostError::new("Paint is in use"))?;
-                self.color = color;
-                crate::luau::with_lent_vm_result(ctx, || {
-                    paint.color(color);
-                    Ok(())
-                })?;
-            }
-            _ => {}
-        }
-        Ok(())
+            "color" => PaintUpdate::Color(color_value_vm(value)?),
+            _ => return Ok(()),
+        };
+        apply_paint_update_direct(ctx, self, update)
     }
 
     fn set_style(&mut self, style: RenderPaintStyle) {
@@ -734,116 +727,75 @@ fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         ctx.push(vm::Value::Nil)?;
         return Ok(1);
     };
-    let field = s.with_bytes(ctx, match_paint_field)?;
-    match field {
-        Some(PaintField::Style) => {
-            let style = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("Paint is in use"))?
-                .style;
-            ctx.push(style_name(style))?;
+    let Some(field) = s.with_bytes(ctx, match_paint_field)? else {
+        ctx.push(vm::Value::Nil)?;
+        return Ok(1);
+    };
+    if matches!(field, PaintField::Copy) {
+        if let Ok(vm::Value::Table(methods)) = ctx.named_registry_value(PAINT_METHODS_KEY) {
+            let value: vm::Value = methods.raw_get(ctx, key)?;
+            ctx.push(value)?;
+        } else {
+            ctx.push(vm::Value::Nil)?;
         }
-        Some(PaintField::Join) => {
-            let join = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("Paint is in use"))?
-                .join;
-            ctx.push(join_name(join))?;
-        }
-        Some(PaintField::Cap) => {
-            let cap = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("Paint is in use"))?
-                .cap;
-            ctx.push(cap_name(cap))?;
-        }
-        Some(PaintField::Thickness) => {
-            let thickness = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("Paint is in use"))?
-                .thickness;
-            ctx.push(f64::from(thickness))?;
-        }
-        Some(PaintField::BlendMode) => {
-            let blend_mode = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("Paint is in use"))?
-                .blend_mode;
-            ctx.push(blend_mode_name(blend_mode))?;
-        }
-        Some(PaintField::Feather) => {
-            let feather = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("Paint is in use"))?
-                .feather;
-            ctx.push(f64::from(feather))?;
-        }
-        Some(PaintField::Color) => {
-            let color = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("Paint is in use"))?
-                .color;
-            ctx.push(f64::from(color))?;
-        }
-        Some(PaintField::Gradient) => {
-            let gradient = {
-                let this = cell
-                    .try_borrow()
-                    .map_err(|_| HostError::new("Paint is in use"))?;
+        return Ok(1);
+    }
+    enum PaintIndexVal {
+        Str(&'static str),
+        Num(f64),
+        Gradient(Option<ScriptedGradient>),
+        Mat2D(Mat2D),
+    }
+    let out = {
+        let this = cell.try_borrow().map_err(|_| paint_in_use_err())?;
+        match field {
+            PaintField::Style => PaintIndexVal::Str(style_name(this.style)),
+            PaintField::Join => PaintIndexVal::Str(join_name(this.join)),
+            PaintField::Cap => PaintIndexVal::Str(cap_name(this.cap)),
+            PaintField::Thickness => PaintIndexVal::Num(f64::from(this.thickness)),
+            PaintField::BlendMode => PaintIndexVal::Str(blend_mode_name(this.blend_mode)),
+            PaintField::Feather => PaintIndexVal::Num(f64::from(this.feather)),
+            PaintField::Color => PaintIndexVal::Num(f64::from(this.color)),
+            PaintField::Gradient => {
                 let slot = this
                     .gradient
                     .try_borrow()
                     .map_err(|_| HostError::new("Gradient is in use"))?;
-                slot.clone()
-            };
-            match gradient {
-                Some(gradient) => push_gradient(ctx, gradient)?,
-                None => ctx.push(vm::Value::Nil)?,
+                PaintIndexVal::Gradient(slot.clone())
             }
+            PaintField::GradientTransform => PaintIndexVal::Mat2D(this.gradient_transform),
+            PaintField::Copy => unreachable!(),
         }
-        Some(PaintField::GradientTransform) => {
-            let transform = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("Paint is in use"))?
-                .gradient_transform;
-            push_mat2d(ctx, transform)?;
-        }
-        Some(PaintField::Copy) => {
-            if let Ok(vm::Value::Table(methods)) = ctx.named_registry_value(PAINT_METHODS_KEY) {
-                let value: vm::Value = methods.raw_get(ctx, key)?;
-                ctx.push(value)?;
-            } else {
-                ctx.push(vm::Value::Nil)?;
-            }
-        }
-        None => ctx.push(vm::Value::Nil)?,
+    };
+    match out {
+        PaintIndexVal::Str(s) => ctx.push(s)?,
+        PaintIndexVal::Num(n) => ctx.push(n)?,
+        PaintIndexVal::Gradient(Some(gradient)) => push_gradient(ctx, gradient)?,
+        PaintIndexVal::Gradient(None) => ctx.push(vm::Value::Nil)?,
+        PaintIndexVal::Mat2D(transform) => push_mat2d(ctx, transform)?,
     }
     Ok(1)
 }
 
+#[inline(never)]
 fn update_paint_field(
     ctx: &mut HostCtx<'_>,
     cell: &Rc<RefCell<ScriptedPaint>>,
-    update_cached: impl FnOnce(&mut ScriptedPaint),
-    update_backend: impl FnOnce(&mut dyn RenderPaintTrait),
+    update: PaintUpdate,
 ) -> std::result::Result<(), HostError> {
     let render_paint = {
-        let this = cell
-            .try_borrow()
-            .map_err(|_| HostError::new("Paint is in use"))?;
+        let this = cell.try_borrow().map_err(|_| paint_in_use_err())?;
         Rc::clone(&this.render_paint)
     };
     let mut paint = render_paint
         .try_borrow_mut()
-        .map_err(|_| HostError::new("Paint is in use"))?;
+        .map_err(|_| paint_in_use_err())?;
     {
-        let mut this = cell
-            .try_borrow_mut()
-            .map_err(|_| HostError::new("Paint is in use"))?;
-        update_cached(&mut this);
+        let mut this = cell.try_borrow_mut().map_err(|_| paint_in_use_err())?;
+        apply_cached_paint_update(&mut this, update);
     }
     crate::luau::with_lent_vm_result(ctx, || {
-        update_backend(&mut **paint);
+        apply_backend_paint_update(&mut **paint, update);
         Ok(())
     })
 }
@@ -865,108 +817,41 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 ))
             })
     })?;
-    match field? {
-        PaintField::Style => {
-            let style = parse_style_vm(ctx, &value)?;
-            update_paint_field(
-                ctx,
-                &cell,
-                |this| this.style = style,
-                |paint| paint.style(style),
-            )?;
-        }
-        PaintField::Join => {
-            let join = parse_join_vm(ctx, &value)?;
-            update_paint_field(
-                ctx,
-                &cell,
-                |this| this.join = join,
-                |paint| paint.join(join),
-            )?;
-        }
-        PaintField::Cap => {
-            let cap = parse_cap_vm(ctx, &value)?;
-            update_paint_field(ctx, &cell, |this| this.cap = cap, |paint| paint.cap(cap))?;
-        }
+    let update = match field? {
+        PaintField::Style => PaintUpdate::Style(parse_style_vm(ctx, &value)?),
+        PaintField::Join => PaintUpdate::Join(parse_join_vm(ctx, &value)?),
+        PaintField::Cap => PaintUpdate::Cap(parse_cap_vm(ctx, &value)?),
         PaintField::Thickness => {
             let thickness = check_f32_setter_vm(ctx, &value)?;
-            if thickness.is_finite() {
-                update_paint_field(
-                    ctx,
-                    &cell,
-                    |this| this.thickness = thickness,
-                    |paint| paint.thickness(thickness),
-                )?;
-            } else {
+            if !thickness.is_finite() {
                 report_non_finite_vm(
                     ctx,
                     "paint.thickness",
                     "was ignored",
                     &format!("{thickness}"),
                 )?;
+                return Ok(0);
             }
+            PaintUpdate::Thickness(thickness)
         }
-        PaintField::BlendMode => {
-            let blend_mode = parse_blend_mode_vm(ctx, &value)?;
-            update_paint_field(
-                ctx,
-                &cell,
-                |this| this.blend_mode = blend_mode,
-                |paint| {
-                    paint.blend_mode(blend_mode);
-                    paint.additiveness(
-                        nux_runtime::source::shapes::paint::blend_mode::additiveness_for(
-                            blend_mode, 255,
-                        ),
-                    );
-                },
-            )?;
-        }
+        PaintField::BlendMode => PaintUpdate::BlendMode(parse_blend_mode_vm(ctx, &value)?),
         PaintField::Feather => {
             let feather = check_f32_setter_vm(ctx, &value)?;
-            if feather.is_finite() {
-                update_paint_field(
-                    ctx,
-                    &cell,
-                    |this| this.feather = feather,
-                    |paint| paint.feather(feather),
-                )?;
-            } else {
+            if !feather.is_finite() {
                 report_non_finite_vm(ctx, "paint.feather", "was ignored", &format!("{feather}"))?;
+                return Ok(0);
             }
+            PaintUpdate::Feather(feather)
         }
-        PaintField::Color => {
-            let color = color_value_vm(&value)?;
-            update_paint_field(
-                ctx,
-                &cell,
-                |this| this.color = color,
-                |paint| paint.color(color),
-            )?;
-        }
+        PaintField::Color => PaintUpdate::Color(color_value_vm(&value)?),
         PaintField::Gradient => {
             let gradient = extract_gradient_vm(ctx, &value)?;
             let (render_paint, gradient_slot) = {
-                let this = cell
-                    .try_borrow()
-                    .map_err(|_| HostError::new("Paint is in use"))?;
+                let this = cell.try_borrow().map_err(|_| paint_in_use_err())?;
                 (Rc::clone(&this.render_paint), Rc::clone(&this.gradient))
             };
-            let mut paint = render_paint
-                .try_borrow_mut()
-                .map_err(|_| HostError::new("Paint is in use"))?;
-            let prev_gradient = {
-                let mut slot = gradient_slot
-                    .try_borrow_mut()
-                    .map_err(|_| HostError::new("Gradient is in use"))?;
-                std::mem::replace(&mut *slot, gradient.clone())
-            };
-            crate::luau::with_lent_vm_result(ctx, || {
-                paint.shader(gradient.as_ref().map(|g| &*g.shader));
-                drop(prev_gradient);
-                drop(gradient);
-                Ok(())
-            })?;
+            apply_paint_gradient(ctx, &render_paint, &gradient_slot, gradient)?;
+            return Ok(0);
         }
         PaintField::GradientTransform => {
             let transform = extract_mat2d_vm(ctx, &value)?;
@@ -979,17 +864,13 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 )?;
                 return Ok(0);
             }
-            update_paint_field(
-                ctx,
-                &cell,
-                |this| this.gradient_transform = transform,
-                |paint| paint.shader_transform(transform),
-            )?;
+            PaintUpdate::GradientTransform(transform)
         }
         PaintField::Copy => {
             return Err(HostError::new("unknown field 'copy'"));
         }
-    }
+    };
+    update_paint_field(ctx, &cell, update)?;
     Ok(0)
 }
 

@@ -6,7 +6,7 @@
 //! analytical IK constraints, transform constraints, and dense skinning
 //! matrices (`bone_world * inv_tendon_bind * skin_bind`) in flat arrays.
 
-use std::collections::HashMap;
+use crate::compact_map::CompactU64U32Map;
 
 use nux_kernels::math::{mat2d::Mat2D, vec2d::Vec2D};
 
@@ -131,18 +131,18 @@ pub struct RigSolveStats {
 pub struct RigTable {
     bones: Vec<BoneEntry>,
     free_bones: Vec<BoneId>,
-    node_to_bone: HashMap<NodeIdx, BoneId>,
+    node_to_bone: CompactU64U32Map<NodeIdx, BoneId>,
 
     skins: Vec<SkinEntry>,
     free_skins: Vec<SkinId>,
-    path_to_skin: HashMap<NodeIdx, SkinId>,
+    path_to_skin: CompactU64U32Map<NodeIdx, SkinId>,
 
     tendons: Vec<TendonEntry>,
     free_tendons: Vec<TendonId>,
 
     weights: Vec<WeightEntry>,
     free_weights: Vec<u32>,
-    vertex_to_weight: HashMap<NodeIdx, u32>,
+    vertex_to_weight: CompactU64U32Map<NodeIdx, u32>,
 
     constraints: Vec<ConstraintEntry>,
     free_constraints: Vec<ConstraintId>,
@@ -155,15 +155,15 @@ impl RigTable {
         Self {
             bones: Vec::new(),
             free_bones: Vec::new(),
-            node_to_bone: HashMap::new(),
+            node_to_bone: CompactU64U32Map::new(),
             skins: Vec::new(),
             free_skins: Vec::new(),
-            path_to_skin: HashMap::new(),
+            path_to_skin: CompactU64U32Map::new(),
             tendons: Vec::new(),
             free_tendons: Vec::new(),
             weights: Vec::new(),
             free_weights: Vec::new(),
-            vertex_to_weight: HashMap::new(),
+            vertex_to_weight: CompactU64U32Map::new(),
             constraints: Vec::new(),
             free_constraints: Vec::new(),
             live_count: 0,
@@ -182,7 +182,7 @@ impl RigTable {
 
     #[inline]
     pub fn bone_for_node(&self, node: NodeIdx) -> Option<BoneId> {
-        self.node_to_bone.get(&node).copied()
+        self.node_to_bone.get(&node)
     }
 
     #[inline]
@@ -192,12 +192,12 @@ impl RigTable {
 
     #[inline]
     pub fn skin_for_path(&self, path_node: NodeIdx) -> Option<SkinId> {
-        self.path_to_skin.get(&path_node).copied()
+        self.path_to_skin.get(&path_node)
     }
 
     #[inline]
     pub fn weight_for_vertex(&self, vertex_node: NodeIdx) -> Option<&WeightEntry> {
-        let &idx = self.vertex_to_weight.get(&vertex_node)?;
+        let idx = self.vertex_to_weight.get(&vertex_node)?;
         self.weights.get(idx as usize).filter(|w| w.alive)
     }
 

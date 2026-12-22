@@ -13,7 +13,9 @@
 //! - Clean `Ok(None)` return on headless/recording factories (`factory.ore().is_none()`)
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+use crate::compact_hash_map::{CompactU64HashMap, CompactU64HashSet};
 use std::rc::Rc;
 
 use nux_ore_metal::bind_group_layout::{bindingMapForStages, makeBindGroupLayoutFromBindingMap};
@@ -520,13 +522,13 @@ pub struct Scene3dSurfaceState {
     depth: Option<RetainedDepthTarget>,
     shadow_color: Option<RetainedShadowColorTarget>,
     shadow_depth: Option<RetainedDepthTarget>,
-    procedural_meshes: HashMap<u64, UploadedProceduralMesh>,
+    procedural_meshes: CompactU64HashMap<u64, UploadedProceduralMesh>,
     draw_ubos: Vec<AnyResourceHandle>,
     shadow_ubos: Vec<AnyResourceHandle>,
     material_ubos: Vec<Option<(AnyResourceHandle, u32)>>,
     dynamic_vbs: Vec<Option<(AnyResourceHandle, u32)>>,
     instance_vbs: Vec<Option<(AnyResourceHandle, u32)>>,
-    cached_instance_vbs: HashMap<u64, (AnyResourceHandle, u32, u64)>,
+    cached_instance_vbs: CompactU64HashMap<u64, (AnyResourceHandle, u32, u64)>,
     last_sample_count: Option<u32>,
     last_confirmed_max_samples: Option<u32>,
 }
@@ -589,10 +591,10 @@ impl Scene3dSurfaceState {
 /// for all `<scene3d>` instances owned by a scene.
 #[derive(Default)]
 pub struct Scene3dGpuCache {
-    pbr_pipelines: HashMap<u32, CompiledScene3dPipelines>,
+    pbr_pipelines: CompactU64HashMap<u32, CompiledScene3dPipelines>,
     shadow_pipelines: Option<CompiledShadowPipelines>,
-    custom_materials: HashMap<(u32, u32), CompiledScene3dPipelines>,
-    failed_custom_materials: HashSet<(u32, u32)>,
+    custom_materials: CompactU64HashMap<(u32, u32), CompiledScene3dPipelines>,
+    failed_custom_materials: CompactU64HashSet<(u32, u32)>,
     uploaded_assets: SharedModel3dAssetCache,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
@@ -633,8 +635,8 @@ impl Scene3dGpuCache {
     }
 
     pub fn invalidate_shader_asset(&mut self, asset_id: u32) {
-        self.custom_materials.retain(|&(id, _), _| id != asset_id);
-        self.failed_custom_materials.retain(|&(id, _)| id != asset_id);
+        self.custom_materials.retain(|(id, _), _| id != asset_id);
+        self.failed_custom_materials.retain(|(id, _)| id != asset_id);
     }
 
     /// Returns the active ORE device's confirmed maximum MSAA sample count (`1` when
@@ -809,7 +811,7 @@ impl Scene3dGpuCache {
 
         // Tally unique referenced procedural meshes BEFORE uploading them so index-heavy
         // procedural meshes cannot exceed the 64 MiB per-scene GPU memory cap.
-        let mut unique_proc_meshes: HashMap<u64, (u64, u64)> = HashMap::new();
+        let mut unique_proc_meshes: CompactU64HashMap<u64, (u64, u64)> = CompactU64HashMap::new();
         for draw in params.draws {
             if let Scene3dGeometryRef::ProceduralMesh {
                 mesh_id,
@@ -822,9 +824,9 @@ impl Scene3dGpuCache {
                 if vertex_bytes.is_empty() || index_bytes.is_empty() || index_count == 0 {
                     continue;
                 }
-                unique_proc_meshes
-                    .entry(mesh_id)
-                    .or_insert((vertex_bytes.len() as u64, index_bytes.len() as u64));
+                let _ = unique_proc_meshes.get_or_insert_with(mesh_id, || {
+                    (vertex_bytes.len() as u64, index_bytes.len() as u64)
+                });
             }
         }
         let needed_proc_bytes: u64 = unique_proc_meshes
@@ -896,14 +898,12 @@ impl Scene3dGpuCache {
 
         // Pre-flight check static glTF geometry & texture cache budget across all
         // referenced models in this frame BEFORE allocating GPU targets or buffers.
-        let mut frame_asset_bytes_by_id: HashMap<u32, u64> = HashMap::new();
+        let mut frame_asset_bytes_by_id: CompactU64HashMap<u32, u64> = CompactU64HashMap::new();
         let mut frame_static_asset_bytes = 0u64;
         for asset in params.assets {
-            if let std::collections::hash_map::Entry::Vacant(slot) =
-                frame_asset_bytes_by_id.entry(asset.asset_id)
-            {
+            if !frame_asset_bytes_by_id.contains_key(&asset.asset_id) {
                 let bytes = estimate_model_asset_gpu_bytes(asset.primitives, asset.images);
-                slot.insert(bytes);
+                frame_asset_bytes_by_id.insert(asset.asset_id, bytes);
                 frame_static_asset_bytes = frame_static_asset_bytes.saturating_add(bytes);
             }
         }
@@ -925,7 +925,7 @@ impl Scene3dGpuCache {
         state.shadow_ubos.truncate(shadow_caster_count);
         {
             let mut projected_retained = target_bytes.saturating_add(frame_ubo_bytes);
-            for (&mesh_id, m) in &state.procedural_meshes {
+            for (mesh_id, m) in state.procedural_meshes.iter() {
                 if let Some(&(vlen, ilen)) = unique_proc_meshes.get(&mesh_id) {
                     let cap_v = u64::from(m.vertex_capacity);
                     let cap_i = u64::from(m.index_capacity);
@@ -943,7 +943,7 @@ impl Scene3dGpuCache {
                         .saturating_add(u64::from(m.index_capacity));
                 }
             }
-            for (&mesh_id, &(vlen, ilen)) in &unique_proc_meshes {
+            for (mesh_id, &(vlen, ilen)) in unique_proc_meshes.iter() {
                 if !state.procedural_meshes.contains_key(&mesh_id) {
                     projected_retained =
                         projected_retained.saturating_add(vlen).saturating_add(ilen);
@@ -967,7 +967,7 @@ impl Scene3dGpuCache {
                     .map_or(0u64, |(_, c)| u64::from(*c));
                 projected_retained = projected_retained.saturating_add(cap.max(needed));
             }
-            for (&batch_id, (_, cap, _)) in &state.cached_instance_vbs {
+            for (batch_id, (_, cap, _)) in state.cached_instance_vbs.iter() {
                 if let Some(&(_, bytes)) = unique_cached_inst_streams.get(&batch_id) {
                     let cap_u64 = u64::from(*cap);
                     let needed = bytes.len() as u64;
@@ -976,7 +976,7 @@ impl Scene3dGpuCache {
                     projected_retained = projected_retained.saturating_add(u64::from(*cap));
                 }
             }
-            for (&batch_id, &(_, bytes)) in &unique_cached_inst_streams {
+            for (batch_id, &(_, bytes)) in unique_cached_inst_streams.iter() {
                 if !state.cached_instance_vbs.contains_key(&batch_id) {
                     projected_retained = projected_retained.saturating_add(bytes.len() as u64);
                 }
@@ -1001,7 +1001,6 @@ impl Scene3dGpuCache {
                 let unreferenced_ids: Vec<u64> = state
                     .procedural_meshes
                     .keys()
-                    .copied()
                     .filter(|id| !unique_proc_meshes.contains_key(id))
                     .collect();
                 for id in unreferenced_ids {
@@ -1018,7 +1017,6 @@ impl Scene3dGpuCache {
                     let unreferenced_batches: Vec<u64> = state
                         .cached_instance_vbs
                         .keys()
-                        .copied()
                         .filter(|id| !unique_cached_inst_streams.contains_key(id))
                         .collect();
                     for id in unreferenced_batches {
@@ -1036,7 +1034,7 @@ impl Scene3dGpuCache {
                     let oversized_ids: Vec<(u64, u64)> = state
                         .procedural_meshes
                         .iter()
-                        .filter_map(|(&id, m)| {
+                        .filter_map(|(id, m)| {
                             let &(vlen, ilen) = unique_proc_meshes.get(&id)?;
                             if u64::from(m.vertex_capacity) < vlen
                                 || u64::from(m.index_capacity) < ilen
@@ -1063,7 +1061,7 @@ impl Scene3dGpuCache {
                     let oversized_batches: Vec<(u64, u64)> = state
                         .cached_instance_vbs
                         .iter()
-                        .filter_map(|(&id, (_, cap, _))| {
+                        .filter_map(|(id, (_, cap, _))| {
                             let &(_, bytes) = unique_cached_inst_streams.get(&id)?;
                             let cap_u64 = u64::from(*cap);
                             let needed = bytes.len() as u64;
@@ -1210,10 +1208,10 @@ impl Scene3dGpuCache {
         };
         if !ordered_indices.is_empty() {
             let uploaded_assets = self.uploaded_assets.0.borrow();
-            let mut frame_assets_by_id: HashMap<u32, &Scene3dAssetUpload<'_>> =
-                HashMap::with_capacity(params.assets.len());
+            let mut frame_assets_by_id: CompactU64HashMap<u32, &Scene3dAssetUpload<'_>> =
+                CompactU64HashMap::with_capacity(params.assets.len());
             for asset in params.assets {
-                frame_assets_by_id.entry(asset.asset_id).or_insert(asset);
+                let _ = frame_assets_by_id.get_or_insert_with(asset.asset_id, || asset);
             }
             let draw_will_resolve = |draw: &Scene3dPassDraw<'_>| -> bool {
                 match draw.geometry {
@@ -1423,7 +1421,6 @@ impl Scene3dGpuCache {
                         {
                             let evict_ids: Vec<u32> = uploaded_assets
                                 .keys()
-                                .copied()
                                 .filter(|k| !frame_asset_bytes_by_id.contains_key(k))
                                 .collect();
                             for k in evict_ids {
@@ -1512,7 +1509,7 @@ impl Scene3dGpuCache {
                 )?;
             }
 
-            for (&batch_id, &(rev, inst_bytes)) in &unique_cached_inst_streams {
+            for (batch_id, &(rev, inst_bytes)) in unique_cached_inst_streams.iter() {
                 let byte_len = inst_bytes.len() as u32;
                 let unchanged = state
                     .cached_instance_vbs
@@ -2087,7 +2084,7 @@ fn effective_draw_instance_count(draw: &Scene3dPassDraw<'_>) -> u32 {
 fn estimate_scene3d_submitted_indices(
     params: &Scene3dPassParams<'_>,
     ordered_indices: &[usize],
-    uploaded_assets: &HashMap<u32, UploadedModelAsset>,
+    uploaded_assets: &CompactU64HashMap<u32, UploadedModelAsset>,
     want_shadow: bool,
 ) -> (u64, u64) {
     let mut main_total = 0u64;
@@ -2144,11 +2141,11 @@ fn estimate_scene3d_submitted_indices(
 }
 
 fn resolve_draw_buffers<'a>(
-    uploaded_assets: &'a HashMap<u32, UploadedModelAsset>,
+    uploaded_assets: &'a CompactU64HashMap<u32, UploadedModelAsset>,
     draw: &Scene3dPassDraw<'_>,
     dyn_vb_slot: Option<usize>,
     dynamic_vbs: &'a [Option<(AnyResourceHandle, u32)>],
-    procedural_meshes: &'a HashMap<u64, UploadedProceduralMesh>,
+    procedural_meshes: &'a CompactU64HashMap<u64, UploadedProceduralMesh>,
 ) -> Option<(&'a AnyResourceHandle, &'a AnyResourceHandle, u32)> {
     match draw.geometry {
         Scene3dGeometryRef::ModelPrimitive {
@@ -2177,7 +2174,7 @@ fn resolve_draw_buffers<'a>(
 fn resolve_instance_vb<'a>(
     binding: Option<InstVbBinding>,
     instance_vbs: &'a [Option<(AnyResourceHandle, u32)>],
-    cached_instance_vbs: &'a HashMap<u64, (AnyResourceHandle, u32, u64)>,
+    cached_instance_vbs: &'a CompactU64HashMap<u64, (AnyResourceHandle, u32, u64)>,
 ) -> Option<&'a AnyResourceHandle> {
     match binding? {
         InstVbBinding::Dynamic(slot) => instance_vbs
@@ -2377,7 +2374,7 @@ fn upload_scene3d_asset(
 
 fn upload_or_update_procedural_mesh(
     ctx: &mut dyn ContextApi,
-    cache: &mut HashMap<u64, UploadedProceduralMesh>,
+    cache: &mut CompactU64HashMap<u64, UploadedProceduralMesh>,
     mesh_id: u64,
     revision: u64,
     vertex_bytes: &[u8],
@@ -3164,12 +3161,12 @@ fn dedup_scene3d_instance_slots<'a>(
     ordered_indices: &[usize],
 ) -> (
     Vec<&'a [u8]>,
-    HashMap<u64, (u64, &'a [u8])>,
+    CompactU64HashMap<u64, (u64, &'a [u8])>,
     Vec<Option<InstVbBinding>>,
 ) {
     let mut unique: Vec<&'a [u8]> = Vec::new();
     let mut key_to_slot: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut unique_cached: HashMap<u64, (u64, &'a [u8])> = HashMap::new();
+    let mut unique_cached: CompactU64HashMap<u64, (u64, &'a [u8])> = CompactU64HashMap::new();
     let mut draw_slots: Vec<Option<InstVbBinding>> = Vec::with_capacity(ordered_indices.len());
     for &draw_idx in ordered_indices {
         let draw = &draws[draw_idx];
@@ -3783,7 +3780,7 @@ mod tests {
             assets: &[],
             draws: std::slice::from_ref(&draw),
         };
-        let uploaded = HashMap::new();
+        let uploaded = CompactU64HashMap::new();
         let (main_idx, shadow_idx) =
             estimate_scene3d_submitted_indices(&params, &[0], &uploaded, true);
         assert_eq!(main_idx, 128u64 * 128 * 6 * 16_384);

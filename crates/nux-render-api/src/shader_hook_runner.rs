@@ -7,8 +7,10 @@
 //! returns `Ok(None)` cleanly.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
+
+use crate::compact_hash_map::{CompactStringHashMap, CompactStringHashSet};
 use std::sync::Arc;
 
 use nux_ore_metal::bind_group_layout::{bindingMapForEntries, makeBindGroupLayoutFromBindingMap};
@@ -411,10 +413,10 @@ pub struct ShaderHookSurfaceState {
     /// `true` after a feedback pass swaps the just-rendered target into `prev`.
     last_rendered_in_prev: bool,
     depth: Option<RetainedDepthTarget>,
-    named_pass_targets: HashMap<String, RetainedTarget>,
-    named_pass_prev_targets: HashMap<String, RetainedTarget>,
-    named_pass_prev_valid: HashSet<String>,
-    named_pass_depths: HashMap<String, RetainedDepthTarget>,
+    named_pass_targets: CompactStringHashMap<RetainedTarget>,
+    named_pass_prev_targets: CompactStringHashMap<RetainedTarget>,
+    named_pass_prev_valid: CompactStringHashSet,
+    named_pass_depths: CompactStringHashMap<RetainedDepthTarget>,
     frame_ubo: Option<AnyResourceHandle>,
     paint_meta_ubo: Option<AnyResourceHandle>,
     inputs_ubo: Option<AnyResourceHandle>,
@@ -433,10 +435,10 @@ impl Default for ShaderHookSurfaceState {
             prev_valid: false,
             last_rendered_in_prev: false,
             depth: None,
-            named_pass_targets: HashMap::new(),
-            named_pass_prev_targets: HashMap::new(),
-            named_pass_prev_valid: HashSet::new(),
-            named_pass_depths: HashMap::new(),
+            named_pass_targets: CompactStringHashMap::new(),
+            named_pass_prev_targets: CompactStringHashMap::new(),
+            named_pass_prev_valid: CompactStringHashSet::new(),
+            named_pass_depths: CompactStringHashMap::new(),
             frame_ubo: None,
             paint_meta_ubo: None,
             inputs_ubo: None,
@@ -669,19 +671,21 @@ impl ShaderHookGpuCache {
                 || plan.uses_prev
                 || plan.feedback_passes.contains(&final_pass_idx);
             let total_steps = plan.execution_order.len();
-            let mut active_intermediates: HashSet<&str> = HashSet::new();
-            let mut active_fb_intermediate_set: HashSet<&str> = HashSet::new();
+            let mut active_intermediates: Vec<&str> = Vec::with_capacity(total_steps);
             let mut active_fb_intermediates: Vec<&str> = Vec::new();
             let mut planned = Vec::with_capacity(total_steps);
             for &pass_idx in &plan.execution_order {
                 let spec = &params.interface.passes[pass_idx];
                 let is_final = pass_idx == final_pass_idx;
                 if !is_final {
-                    active_intermediates.insert(spec.name.as_str());
+                    let pname = spec.name.as_str();
+                    if !active_intermediates.contains(&pname) {
+                        active_intermediates.push(pname);
+                    }
                     if plan.feedback_passes.contains(&pass_idx)
-                        && active_fb_intermediate_set.insert(spec.name.as_str())
+                        && !active_fb_intermediates.contains(&pname)
                     {
-                        active_fb_intermediates.push(spec.name.as_str());
+                        active_fb_intermediates.push(pname);
                     }
                 }
                 let (pw, ph) = multipass_target_dimensions(params.width, params.height, spec.scale);
@@ -710,16 +714,16 @@ impl ShaderHookGpuCache {
             // Drop targets belonging to pruned or removed passes immediately.
             state
                 .named_pass_targets
-                .retain(|name, _| active_intermediates.contains(name.as_str()));
+                .retain(|name, _| active_intermediates.contains(&name));
             state
                 .named_pass_prev_targets
-                .retain(|name, _| active_fb_intermediate_set.contains(name.as_str()));
+                .retain(|name, _| active_fb_intermediates.contains(&name));
             state
                 .named_pass_prev_valid
-                .retain(|name| active_fb_intermediate_set.contains(name.as_str()));
+                .retain(|name| active_fb_intermediates.contains(&name));
             state
                 .named_pass_depths
-                .retain(|name, _| active_intermediates.contains(name.as_str()));
+                .retain(|name, _| active_intermediates.contains(&name));
             (planned, uses_final_fb, active_fb_intermediates)
         };
 

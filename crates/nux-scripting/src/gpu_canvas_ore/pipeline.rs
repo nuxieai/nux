@@ -30,10 +30,7 @@ fn ore_pipeline_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
         .ok_or_else(|| HostError::new("missing method name"))?;
     match method.as_slice() {
         b"getBindGroupLayout" => ore_pipeline_get_bind_group_layout(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of GPUPipeline",
-            String::from_utf8_lossy(&method)
-        ))),
+        _ => Err(missing_method_err("GPUPipeline", &method)),
     }
 }
 

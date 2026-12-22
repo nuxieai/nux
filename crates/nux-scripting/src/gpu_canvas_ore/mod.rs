@@ -211,6 +211,30 @@ fn number_value(lua: &Lua, value: Value, default: f64) -> Result<f64> {
     // lua_isnumber/lua_tonumber accept integral numbers and Lua numeric strings.
     Ok(lua.coerce_number(value)?.unwrap_or(default))
 }
+#[inline(never)]
+fn vm_f32(lua: &Lua, value: vm::Value) -> Result<f32> {
+    <f32 as crate::luau::FromLua>::from_lua(lua.from_vm_value(value)?, lua)
+}
+#[inline(never)]
+fn vm_u32(lua: &Lua, value: vm::Value) -> Result<u32> {
+    <u32 as crate::luau::FromLua>::from_lua(lua.from_vm_value(value)?, lua)
+}
+#[inline(never)]
+fn vm_ud(lua: &Lua, value: vm::Value) -> Result<AnyUserData> {
+    <AnyUserData as crate::luau::FromLua>::from_lua(lua.from_vm_value(value)?, lua)
+}
+#[inline(never)]
+fn vm_num_default(lua: &Lua, value: vm::Value, default: f64) -> Result<f64> {
+    number_value(lua, lua.from_vm_value(value)?, default)
+}
+#[cold]
+#[inline(never)]
+fn missing_method_err(type_name: &str, method: &[u8]) -> HostError {
+    HostError::new(format!(
+        "attempt to call missing method '{}' of {type_name}",
+        String::from_utf8_lossy(method)
+    ))
+}
 fn optional_table(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<Table>> {
     Ok(match table.get_with::<Value>(reborrow_loan(loan), key)? {
         Value::Table(value) => Some(value),

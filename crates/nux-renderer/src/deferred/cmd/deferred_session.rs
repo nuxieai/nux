@@ -17,6 +17,84 @@ use std::{
     rc::{Rc, Weak},
 };
 
+#[derive(Default)]
+pub(super) struct U64SlotMap<V> {
+    index: HashMap<u64, u32>,
+    slots: Vec<Option<V>>,
+    free: Vec<u32>,
+}
+
+impl<V> U64SlotMap<V> {
+    pub(super) fn new() -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.index.clear();
+        self.slots.clear();
+        self.free.clear();
+    }
+
+    pub(super) fn get(&self, key: &u64) -> Option<&V> {
+        let slot = *self.index.get(key)?;
+        self.slots.get(slot as usize)?.as_ref()
+    }
+
+    pub(super) fn insert(&mut self, key: u64, value: V) -> Option<V> {
+        if let Some(&slot) = self.index.get(&key) {
+            return self.slots.get_mut(slot as usize)?.replace(value);
+        }
+        if let Some(slot) = self.free.pop() {
+            if let Some(cell) = self.slots.get_mut(slot as usize) {
+                *cell = Some(value);
+                self.index.insert(key, slot);
+            }
+            return None;
+        }
+        if let Ok(slot) = u32::try_from(self.slots.len()) {
+            self.slots.push(Some(value));
+            self.index.insert(key, slot);
+        }
+        None
+    }
+
+    pub(super) fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: u64, make: F) -> &mut V {
+        if let Some(&slot) = self.index.get(&key) {
+            return self.slots[slot as usize].get_or_insert_with(make);
+        }
+        let value = make();
+        if let Some(slot) = self.free.pop() {
+            self.index.insert(key, slot);
+            return self.slots[slot as usize].insert(value);
+        }
+        let slot = self.slots.len();
+        self.slots.push(None);
+        self.index.insert(key, slot as u32);
+        self.slots[slot].insert(value)
+    }
+
+    pub(super) fn remove(&mut self, key: &u64) -> Option<V> {
+        let slot = self.index.remove(key)?;
+        let prev = self.slots.get_mut(slot as usize)?.take();
+        if prev.is_some() {
+            self.free.push(slot);
+        }
+        prev
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &V> + '_ {
+        self.slots.iter().flatten()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentTarget {
     Canvas,
@@ -346,11 +424,11 @@ pub struct DeferredSession {
     pub routing: Rc<RefCell<SessionRouting>>,
     render_context: Rc<RefCell<Option<PersistentFactoryContext>>>,
     pub(super) canvas_renderers:
-        Rc<RefCell<HashMap<u64, (RendererOwner, RecorderShadow, DeferredRenderer)>>>,
-    screen_renderers: Rc<RefCell<HashMap<u64, RendererOwner>>>,
+        Rc<RefCell<U64SlotMap<(RendererOwner, RecorderShadow, DeferredRenderer)>>>,
+    screen_renderers: Rc<RefCell<U64SlotMap<RendererOwner>>>,
     // The shadow of each retained screen recorder, reset at the frame
     // boundary. Held beside the owner because the owner is type-erased.
-    screen_shadows: Rc<RefCell<HashMap<u64, RecorderShadow>>>,
+    screen_shadows: Rc<RefCell<U64SlotMap<RecorderShadow>>>,
     targets: Rc<RefCell<SessionTargets>>,
 }
 impl Drop for DeferredSession {
@@ -387,9 +465,9 @@ impl DeferredSession {
             ore_context: Rc::new(RefCell::new(ore)),
             routing,
             render_context: Rc::new(RefCell::new(None)),
-            canvas_renderers: Rc::new(RefCell::new(HashMap::new())),
-            screen_renderers: Rc::new(RefCell::new(HashMap::new())),
-            screen_shadows: Rc::new(RefCell::new(HashMap::new())),
+            canvas_renderers: Rc::new(RefCell::new(U64SlotMap::new())),
+            screen_renderers: Rc::new(RefCell::new(U64SlotMap::new())),
+            screen_shadows: Rc::new(RefCell::new(U64SlotMap::new())),
             targets: Rc::new(RefCell::new(SessionTargets::default())),
         };
         out.wire_ore_canvases();
@@ -440,8 +518,7 @@ impl DeferredSession {
             .check_recording_thread();
         self.screen_renderers
             .borrow_mut()
-            .entry(target)
-            .or_insert_with(|| {
+            .get_or_insert_with(target, || {
                 let renderer = DeferredRenderer::new(
                     self.command_buffer(),
                     Some(self.canvases()),
@@ -791,8 +868,7 @@ impl DeferredCanvasHost for DeferredSession {
         let (renderer, shadow, controller) = self
             .canvas_renderers
             .borrow_mut()
-            .entry(u64::from(id))
-            .or_insert_with(|| {
+            .get_or_insert_with(u64::from(id), || {
                 let renderer = DeferredRenderer::new(
                     self.command_buffer(),
                     Some(self.canvases()),
@@ -835,8 +911,7 @@ impl DeferredCanvasHost for DeferredSession {
         let (renderer, shadow, controller) = self
             .canvas_renderers
             .borrow_mut()
-            .entry(u64::from(id))
-            .or_insert_with(|| {
+            .get_or_insert_with(u64::from(id), || {
                 let renderer = DeferredRenderer::new(
                     self.command_buffer(),
                     Some(self.canvases()),

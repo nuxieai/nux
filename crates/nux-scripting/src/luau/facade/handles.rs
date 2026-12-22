@@ -882,7 +882,12 @@ impl Thread {
                 .module_error_tops
                 .try_borrow()
                 .ok()
-                .and_then(|tops| tops.get(&key).cloned());
+                .and_then(|tops| {
+                    tops.iter()
+                        .rev()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, v)| v.clone())
+                });
             if let Some(top) = top {
                 return Ok(top);
             }
@@ -923,11 +928,13 @@ impl Thread {
     fn with_top(&self, top: Value, on_error: impl FnOnce(&Thread)) {
         let key = self.to_pointer().addr();
         if let Ok(mut tops) = self.lua.0.module_error_tops.try_borrow_mut() {
-            tops.insert(key, top);
+            tops.push((key, top));
         }
         on_error(self);
-        if let Ok(mut tops) = self.lua.0.module_error_tops.try_borrow_mut() {
-            tops.remove(&key);
+        if let Ok(mut tops) = self.lua.0.module_error_tops.try_borrow_mut()
+            && let Some(idx) = tops.iter().rposition(|(k, _)| *k == key)
+        {
+            tops.remove(idx);
         }
     }
 

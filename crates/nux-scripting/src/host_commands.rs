@@ -6,7 +6,7 @@
 //! rolls the transaction back.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::{Rc, Weak};
 
 use crate::luau::{Error, Function, Lua, LuaString, MultiValue, Result, Table, Value};
@@ -413,7 +413,7 @@ fn host_module(lua: &Lua, host: HostCommandHost) -> Result<Table> {
 
 struct Conversion<'a> {
     next: &'a Function,
-    active_tables: HashSet<usize>,
+    active_tables: Vec<usize>,
     nodes: usize,
     bytes: usize,
     limits: HostCommandLimits,
@@ -458,7 +458,7 @@ fn host_value(
         1,
         &mut Conversion {
             next,
-            active_tables: HashSet::new(),
+            active_tables: Vec::new(),
             nodes: 0,
             bytes: 0,
             limits,
@@ -508,11 +508,12 @@ fn value_at_depth(value: Value, depth: usize, conversion: &mut Conversion) -> Re
 
 fn table_value(table: Table, depth: usize, conversion: &mut Conversion) -> Result<HostValue> {
     let identity = table.to_pointer() as usize;
-    if !conversion.active_tables.insert(identity) {
+    if conversion.active_tables.contains(&identity) {
         return Err(Error::runtime(
             "cyclic host command values are not supported",
         ));
     }
+    conversion.active_tables.push(identity);
     let result = (|| {
         let mut object = BTreeMap::new();
         let mut list = Vec::new();
@@ -580,7 +581,7 @@ fn table_value(table: Table, depth: usize, conversion: &mut Conversion) -> Resul
             list.into_iter().map(|(_, value)| value).collect(),
         ))
     })();
-    conversion.active_tables.remove(&identity);
+    let _ = conversion.active_tables.pop();
     result
 }
 

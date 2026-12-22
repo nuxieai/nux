@@ -3,7 +3,7 @@
 //! Indexed 1-to-1 by [`NodeIdx`]. Dirty-subtree propagation skips sleeping,
 //! collapsed, and clean subtrees without allocating or touching untouched nodes.
 
-use std::collections::HashMap;
+use crate::compact_map::CompactU64HashMap;
 
 use nux_kernels::math::mat2d::Mat2D;
 
@@ -34,7 +34,7 @@ pub struct TransformTable {
     /// Optional per-parent post-transform applied to direct children (e.g.
     /// Android `EdgeEffect` overscroll stretch, which stretches scrolled content
     /// while leaving the viewport box and its overflow clip unscaled).
-    child_transforms: HashMap<NodeIdx, Mat2D>,
+    child_transforms: CompactU64HashMap<NodeIdx, Mat2D>,
 }
 
 impl TransformTable {
@@ -57,7 +57,7 @@ impl TransformTable {
             world: Vec::new(),
             render_opacity: Vec::new(),
             authored_transform: Vec::new(),
-            child_transforms: HashMap::new(),
+            child_transforms: CompactU64HashMap::new(),
         };
         table.ensure_and_reset_slot(NodeIdx::ROOT);
         table

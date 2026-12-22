@@ -869,13 +869,69 @@ struct HandleRecord {
     poisoned: bool,
 }
 
-static HANDLE_REGISTRY: OnceLock<Mutex<HashMap<usize, HandleRecord>>> = OnceLock::new();
-
-fn handle_registry() -> &'static Mutex<HashMap<usize, HandleRecord>> {
-    HANDLE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+struct HandleRegistry {
+    index: HashMap<u64, u32>,
+    slots: Vec<Option<HandleRecord>>,
+    free: Vec<u32>,
 }
 
-fn registry_lock() -> std::sync::MutexGuard<'static, HashMap<usize, HandleRecord>> {
+impl HandleRegistry {
+    fn new() -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    fn get(&self, key: &usize) -> Option<&HandleRecord> {
+        let slot = *self.index.get(&(*key as u64))?;
+        self.slots.get(slot as usize)?.as_ref()
+    }
+
+    fn get_mut(&mut self, key: &usize) -> Option<&mut HandleRecord> {
+        let slot = *self.index.get(&(*key as u64))?;
+        self.slots.get_mut(slot as usize)?.as_mut()
+    }
+
+    fn insert(&mut self, key: usize, value: HandleRecord) {
+        let raw_key = key as u64;
+        if let Some(&slot) = self.index.get(&raw_key) {
+            if let Some(cell) = self.slots.get_mut(slot as usize) {
+                *cell = Some(value);
+            }
+            return;
+        }
+        if let Some(slot) = self.free.pop() {
+            if let Some(cell) = self.slots.get_mut(slot as usize) {
+                *cell = Some(value);
+                self.index.insert(raw_key, slot);
+            }
+            return;
+        }
+        if let Ok(slot) = u32::try_from(self.slots.len()) {
+            self.slots.push(Some(value));
+            self.index.insert(raw_key, slot);
+        }
+    }
+
+    fn remove(&mut self, key: &usize) -> Option<HandleRecord> {
+        let slot = self.index.remove(&(*key as u64))?;
+        let prev = self.slots.get_mut(slot as usize)?.take();
+        if prev.is_some() {
+            self.free.push(slot);
+        }
+        prev
+    }
+}
+
+static HANDLE_REGISTRY: OnceLock<Mutex<HandleRegistry>> = OnceLock::new();
+
+fn handle_registry() -> &'static Mutex<HandleRegistry> {
+    HANDLE_REGISTRY.get_or_init(|| Mutex::new(HandleRegistry::new()))
+}
+
+fn registry_lock() -> std::sync::MutexGuard<'static, HandleRegistry> {
     handle_registry()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

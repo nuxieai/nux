@@ -218,7 +218,9 @@ fn parse_manifest_inner(
         });
     }
     validate_strict_json(manifest_bytes, true).map_err(VerifyError::InvalidManifest)?;
-    let root: JsonValue = serde_json::from_slice(manifest_bytes)
+    let text = std::str::from_utf8(manifest_bytes)
+        .map_err(|error| VerifyError::InvalidManifest(format!("malformed JSON: {error}")))?;
+    let root: JsonValue = serde_json::from_str(text)
         .map_err(|error| VerifyError::InvalidManifest(format!("malformed JSON: {error}")))?;
     let obj = root
         .as_object()

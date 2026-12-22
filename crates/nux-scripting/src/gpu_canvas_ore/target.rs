@@ -67,42 +67,30 @@ fn ore_target_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
     let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"sampleCount".len())? else {
         return push_cached_method(ctx, ORE_TARGET_METHODS_KEY, key);
     };
-    match key_bytes.as_slice() {
-        b"width" => {
-            let width = with_lent_lua_result(ctx, |lua| {
-                Ok(read_texture(lua, |texture| texture.width())?.unwrap_or(0))
-            })?;
-            ctx.push(f64::from(width))?;
-            Ok(1)
-        }
-        b"height" => {
-            let height = with_lent_lua_result(ctx, |lua| {
-                Ok(read_texture(lua, |texture| texture.height())?.unwrap_or(0))
-            })?;
-            ctx.push(f64::from(height))?;
-            Ok(1)
-        }
-        b"format" => {
-            let format = with_lent_lua_result(ctx, |lua| {
-                Ok(format_string(
-                    read_texture(lua, |texture| texture.format())?
-                        .unwrap_or(TextureFormat::rgba8unorm),
-                ))
-            })?;
-            let s = ctx.create_string(format.as_bytes())?;
-            ctx.push(s)?;
-            Ok(1)
-        }
-        b"sampleCount" => {
-            let samples = with_lent_lua_result(ctx, |lua| {
-                Ok(read_texture(lua, |texture| texture.sampleCount())?.unwrap_or(1))
-            })?;
-            ctx.push(f64::from(samples))?;
-            Ok(1)
-        }
-        b"view" => {
-            let view = with_lent_lua_result(ctx, |lua| match view(lua)? {
-                Some(resource) => Ok(Some(
+    enum TargetProp {
+        Num(f64),
+        Str(&'static str),
+        View(Option<vm::AnyUserData>),
+        Method,
+    }
+    let key_slice = key_bytes.as_slice();
+    let prop = with_lent_lua_result(ctx, |lua| {
+        Ok(match key_slice {
+            b"width" => TargetProp::Num(f64::from(
+                read_texture(lua, |texture| texture.width())?.unwrap_or(0),
+            )),
+            b"height" => TargetProp::Num(f64::from(
+                read_texture(lua, |texture| texture.height())?.unwrap_or(0),
+            )),
+            b"format" => TargetProp::Str(format_string(
+                read_texture(lua, |texture| texture.format())?
+                    .unwrap_or(TextureFormat::rgba8unorm),
+            )),
+            b"sampleCount" => TargetProp::Num(f64::from(
+                read_texture(lua, |texture| texture.sampleCount())?.unwrap_or(1),
+            )),
+            b"view" => TargetProp::View(match view(lua)? {
+                Some(resource) => Some(
                     create_texture_view(
                         lua,
                         TextureView {
@@ -114,16 +102,31 @@ fn ore_target_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                     )?
                     .raw()
                     .clone(),
-                )),
-                None => Ok(None),
-            })?;
-            match view {
-                Some(view) => ctx.push(view)?,
-                None => ctx.push(vm::Value::Nil)?,
-            }
+                ),
+                None => None,
+            }),
+            _ => TargetProp::Method,
+        })
+    })?;
+    match prop {
+        TargetProp::Num(n) => {
+            ctx.push(n)?;
             Ok(1)
         }
-        _ => push_cached_method(ctx, ORE_TARGET_METHODS_KEY, key),
+        TargetProp::Str(s) => {
+            let s = ctx.create_string(s.as_bytes())?;
+            ctx.push(s)?;
+            Ok(1)
+        }
+        TargetProp::View(Some(ud)) => {
+            ctx.push(ud)?;
+            Ok(1)
+        }
+        TargetProp::View(None) => {
+            ctx.push(vm::Value::Nil)?;
+            Ok(1)
+        }
+        TargetProp::Method => push_cached_method(ctx, ORE_TARGET_METHODS_KEY, key),
     }
 }
 
@@ -133,10 +136,7 @@ fn ore_target_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
         .ok_or_else(|| HostError::new("missing method name"))?;
     match method.as_slice() {
         b"beginRenderPass" => ore_target_begin_render_pass(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of GPUTarget",
-            String::from_utf8_lossy(&method)
-        ))),
+        _ => Err(missing_method_err("GPUTarget", &method)),
     }
 }
 

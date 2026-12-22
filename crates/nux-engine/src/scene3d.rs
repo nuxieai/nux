@@ -41,7 +41,11 @@ use nux_render_api::{
 };
 
 use crate::haptic::{ScriptHapticRequest, push_coalesced_script_haptic};
-use crate::id::{BoxId, FastMap, NodeIdx, ObjectRef, Scene3dId, VideoId};
+use crate::compact_map::{
+    CompactFastU64U32Map, CompactStringHashMap, CompactStringU32Map, CompactU64HashMap,
+    CompactU64HashSet,
+};
+use crate::id::{BoxId, NodeIdx, ObjectRef, Scene3dId, VideoId};
 use crate::layout::LayoutTable;
 use crate::model3d::{
     Model3dEnvironmentPreset, Model3dTable, Model3dToneMapping, RegisteredModel3dAsset,
@@ -3101,11 +3105,11 @@ pub struct Scene3dTable {
     contact_shadow_quad_ib: Vec<u8>,
     contact_shadow_quad_indices: u32,
     contact_shadow_image: DecodedTextureImage,
-    scripts: HashMap<u32, Scene3dScriptAsset>,
-    script_names: HashMap<String, u32>,
+    scripts: CompactU64HashMap<u32, Scene3dScriptAsset>,
+    script_names: CompactStringU32Map<u32>,
     entries: Vec<Scene3dEntry>,
     free_entries: Vec<Scene3dId>,
-    node_to_entry: FastMap<NodeIdx, Scene3dId>,
+    node_to_entry: CompactFastU64U32Map<NodeIdx, Scene3dId>,
     input_slots: Vec<Scene3dInputSlot>,
     free_input_slots: Vec<u32>,
     event_slots: Vec<Scene3dEventSlotEntry>,
@@ -3118,13 +3122,13 @@ pub struct Scene3dTable {
     deterministic_seed: Option<u64>,
     /// Active captured pointer gestures keyed by `pointer_id`:
     /// `pointer_id -> (scene3d_id, node, last_local_x, last_local_y)`.
-    captured_pointers: HashMap<i32, (Scene3dId, NodeIdx, f32, f32)>,
+    captured_pointers: CompactU64HashMap<i32, (Scene3dId, NodeIdx, f32, f32)>,
     /// Pointer IDs currently pressed (down), enabling `pointerMove` capture promotion
     /// without locking unpressed hover moves.
-    active_pointers: std::collections::HashSet<i32>,
+    active_pointers: CompactU64HashSet<i32>,
     /// Last delivered local position per `(pointer_id, Scene3dId)`, tracked
     /// independently of capture ownership so non-captured move/up receive real deltas.
-    last_pointer_positions: HashMap<(i32, Scene3dId), (f32, f32)>,
+    last_pointer_positions: CompactU64HashMap<(i32, Scene3dId), (f32, f32)>,
     pending_events: Vec<ScriptEventReport>,
     pending_event_bytes: usize,
     pending_audio: Vec<Scene3dAudioCommand>,
@@ -3134,12 +3138,12 @@ pub struct Scene3dTable {
     /// per-step audio command budget for surviving or replacement controllers.
     teardown_audio_stops: Vec<Scene3dAudioCommand>,
     pending_haptic_order: Vec<Scene3dId>,
-    pending_haptics: HashMap<Scene3dId, Vec<ScriptHapticRequest>>,
+    pending_haptics: CompactU64HashMap<Scene3dId, Vec<ScriptHapticRequest>>,
     stopped_haptic_owners: Vec<u64>,
     next_audio_owner_id: u64,
     /// Audio clip paths previously published to the host as playing per controller owner ID,
     /// bounded per owner so tearing down or replacing a controller stops every active clip.
-    published_audio: HashMap<u64, VecDeque<String>>,
+    published_audio: CompactU64HashMap<u64, VecDeque<String>>,
     pub(crate) flush_ore_before_draw: bool,
 }
 
@@ -3170,11 +3174,11 @@ impl Scene3dTable {
             contact_shadow_quad_ib: cs_ib,
             contact_shadow_quad_indices: cs_idxs.len() as u32,
             contact_shadow_image: contact_shadow_texture_rgba(),
-            scripts: HashMap::new(),
-            script_names: HashMap::new(),
+            scripts: CompactU64HashMap::new(),
+            script_names: CompactStringU32Map::new(),
             entries: Vec::new(),
             free_entries: Vec::new(),
-            node_to_entry: FastMap::default(),
+            node_to_entry: CompactFastU64U32Map::new(),
             input_slots: Vec::new(),
             free_input_slots: Vec::new(),
             event_slots: Vec::new(),
@@ -3185,19 +3189,19 @@ impl Scene3dTable {
             pixel_ratio: 1.0,
             reduced_motion: false,
             deterministic_seed: None,
-            captured_pointers: HashMap::new(),
-            active_pointers: std::collections::HashSet::new(),
-            last_pointer_positions: HashMap::new(),
+            captured_pointers: CompactU64HashMap::new(),
+            active_pointers: CompactU64HashSet::new(),
+            last_pointer_positions: CompactU64HashMap::new(),
             pending_events: Vec::new(),
             pending_event_bytes: 0,
             pending_audio: Vec::new(),
             pending_audio_bytes: 0,
             teardown_audio_stops: Vec::new(),
             pending_haptic_order: Vec::new(),
-            pending_haptics: HashMap::new(),
+            pending_haptics: CompactU64HashMap::new(),
             stopped_haptic_owners: Vec::new(),
             next_audio_owner_id: 1,
-            published_audio: HashMap::new(),
+            published_audio: CompactU64HashMap::new(),
             flush_ore_before_draw: false,
         }
     }
@@ -3416,7 +3420,7 @@ impl Scene3dTable {
 
     fn release_entry_captures(&mut self, id: Scene3dId) {
         self.captured_pointers.retain(|_, (cid, ..)| *cid != id);
-        self.last_pointer_positions.retain(|&(_, cid), _| cid != id);
+        self.last_pointer_positions.retain(|(_, cid), _| cid != id);
     }
 
     /// Parses a Rive `SignedContent` envelope (`[flags:1][sig:64 if bit7][content]`),
@@ -3619,7 +3623,7 @@ impl Scene3dTable {
         } else {
             // Evict any stale aliases owned by `asset_id` before recording the current name,
             // consistent with `EngineAssetStore::register_script`, `sync_model_asset`, and `sync_shader_asset`.
-            self.script_names.retain(|_, &mut id| id != asset_id);
+            self.script_names.retain(|_, id| *id != asset_id);
             if !name.is_empty() {
                 self.script_names.insert(name.clone(), asset_id);
             }
@@ -3652,11 +3656,7 @@ impl Scene3dTable {
                     continue;
                 }
                 let next_script_id = if let Some(bound_name) = e.script_asset_name.as_deref() {
-                    let resolved_id = self
-                        .script_names
-                        .get(bound_name)
-                        .copied()
-                        .unwrap_or(u32::MAX);
+                    let resolved_id = self.script_names.get(bound_name).unwrap_or(u32::MAX);
                     let matched_by_name = !name.is_empty() && bound_name == name.as_str();
                     let alias_lost = !matched_by_name && e.script_asset_id == asset_id;
                     if alias_lost {
@@ -3716,7 +3716,7 @@ impl Scene3dTable {
             for (sid, owner_node, old_audio_owner, old_haptic_owner, world_rc) in to_reset {
                 self.captured_pointers.retain(|_, (cid, ..)| *cid != sid);
                 self.last_pointer_positions
-                    .retain(|&(_, cid), _| cid != sid);
+                    .retain(|(_, cid), _| cid != sid);
                 self.stop_scene_audio(old_audio_owner, owner_node);
                 self.stop_scene_haptics(sid, old_haptic_owner);
                 let new_audio_owner = self.alloc_audio_owner_id();
@@ -4001,17 +4001,17 @@ impl Scene3dTable {
             .iter()
             .map(|c| (c.name.clone(), c.duration))
             .collect();
-        let mut new_node_indices: HashMap<String, usize> = HashMap::new();
+        let mut new_node_indices: CompactStringHashMap<usize> = CompactStringHashMap::new();
         for (ni, n) in asset.model.nodes.iter().enumerate() {
             if let Some(ref bname) = n.name {
                 // Match `Model::find_node_by_name` first-match semantics for duplicate names.
-                new_node_indices.entry(bname.clone()).or_insert(ni);
+                let _ = new_node_indices.get_or_insert_with(bname.clone(), || ni);
             }
         }
-        let mut new_mat_indices: HashMap<String, usize> = HashMap::new();
+        let mut new_mat_indices: CompactStringHashMap<usize> = CompactStringHashMap::new();
         for (mi, m) in asset.model.materials.iter().enumerate() {
             if let Some(ref mname) = m.name {
-                new_mat_indices.entry(mname.clone()).or_insert(mi);
+                let _ = new_mat_indices.get_or_insert_with(mname.clone(), || mi);
             }
         }
         let new_model = std::sync::Arc::clone(&asset.model);
@@ -4711,7 +4711,7 @@ impl Scene3dTable {
             Rc::clone(&self.next_gpu_mesh_id),
         );
         self.captured_pointers.retain(|_, (cid, ..)| *cid != id);
-        self.last_pointer_positions.retain(|&(_, cid), _| cid != id);
+        self.last_pointer_positions.retain(|(_, cid), _| cid != id);
         self.pending_events.retain(|ev| ev.node != node);
         self.pending_event_bytes = self.pending_events.iter().fold(0usize, |acc, ev| {
             acc.saturating_add(script_event_bytes(&ev.name, &ev.payload))
@@ -4795,7 +4795,8 @@ impl Scene3dTable {
                 .collect(),
             None => self
                 .captured_pointers
-                .drain()
+                .drain_pairs()
+                .into_iter()
                 .map(|(pid, (_, node, lx, ly))| (pid, node, lx, ly))
                 .collect(),
         };
@@ -4809,7 +4810,7 @@ impl Scene3dTable {
         match pointer_id {
             Some(pid) => {
                 self.active_pointers.remove(&pid);
-                self.last_pointer_positions.retain(|&(p, _), _| p != pid);
+                self.last_pointer_positions.retain(|(p, _), _| p != pid);
             }
             None => {
                 self.active_pointers.clear();
@@ -4820,7 +4821,7 @@ impl Scene3dTable {
     }
 
     pub fn entry_for_node(&self, node: NodeIdx) -> Option<Scene3dId> {
-        self.node_to_entry.get(&node).copied()
+        self.node_to_entry.get(&node)
     }
 
     pub fn alloc_input_slot(&mut self, owner: Scene3dId, initial: ScriptInputValue) -> u32 {
@@ -5118,7 +5119,7 @@ impl Scene3dTable {
             Some(match value {
                 BorrowedValue::Unsigned(v) => (v, None),
                 BorrowedValue::Asset(name) | BorrowedValue::Text(name) => (
-                    self.script_names.get(name).copied().unwrap_or(u32::MAX),
+                    self.script_names.get(name).unwrap_or(u32::MAX),
                     Some(name.to_owned()),
                 ),
                 _ => return false,
@@ -5189,7 +5190,7 @@ impl Scene3dTable {
                     }
                 }
                 self.captured_pointers.retain(|_, (cid, ..)| *cid != id);
-                self.last_pointer_positions.retain(|&(_, cid), _| cid != id);
+                self.last_pointer_positions.retain(|(_, cid), _| cid != id);
             }
             return changed;
         }
@@ -5924,9 +5925,10 @@ impl Scene3dTable {
             if !self.pending_haptics.contains_key(&id) {
                 self.pending_haptic_order.push(id);
             }
-            let queue = self.pending_haptics.entry(id).or_default();
-            for req in drained_haptics {
-                push_coalesced_script_haptic(queue, req);
+            if let Some(queue) = self.pending_haptics.get_or_default(id) {
+                for req in drained_haptics {
+                    push_coalesced_script_haptic(queue, req);
+                }
             }
         }
         let mut limit_err: Option<String> = None;
@@ -6025,28 +6027,29 @@ impl Scene3dTable {
                 }
                 out.push(cmd);
             } else {
-                let paths = self.published_audio.entry(cmd.owner_id).or_default();
-                if let Some(pos) = paths.iter().position(|p| p == &cmd.path) {
-                    if let Some(existing) = paths.remove(pos) {
-                        paths.push_back(existing);
+                if let Some(paths) = self.published_audio.get_or_default(cmd.owner_id) {
+                    if let Some(pos) = paths.iter().position(|p| p == &cmd.path) {
+                        if let Some(existing) = paths.remove(pos) {
+                            paths.push_back(existing);
+                        }
+                    } else {
+                        if paths.len() >= MAX_PENDING_SCENE3D_AUDIO
+                            && let Some(evicted_path) = paths.pop_front()
+                        {
+                            // Evict the oldest tracked path with an explicit stop before
+                            // publishing the new clip so every active clip remains stoppable.
+                            out.push(Scene3dAudioCommand {
+                                node: cmd.node,
+                                owner_id: cmd.owner_id,
+                                path: evicted_path,
+                                stop: true,
+                                volume: 0.0,
+                                pitch: 1.0,
+                                looping: false,
+                            });
+                        }
+                        paths.push_back(cmd.path.clone());
                     }
-                } else {
-                    if paths.len() >= MAX_PENDING_SCENE3D_AUDIO
-                        && let Some(evicted_path) = paths.pop_front()
-                    {
-                        // Evict the oldest tracked path with an explicit stop before
-                        // publishing the new clip so every active clip remains stoppable.
-                        out.push(Scene3dAudioCommand {
-                            node: cmd.node,
-                            owner_id: cmd.owner_id,
-                            path: evicted_path,
-                            stop: true,
-                            volume: 0.0,
-                            pitch: 1.0,
-                            looping: false,
-                        });
-                    }
-                    paths.push_back(cmd.path.clone());
                 }
                 out.push(cmd);
             }
@@ -6057,7 +6060,7 @@ impl Scene3dTable {
     fn cancel_and_release_entry_captures(&mut self, id: Scene3dId, deliver_cancel: bool) -> bool {
         let mut to_cancel: Vec<(i32, NodeIdx, f32, f32)> = Vec::new();
         if deliver_cancel {
-            for (&pid, &(cid, node, lx, ly)) in &self.captured_pointers {
+            for (pid, &(cid, node, lx, ly)) in self.captured_pointers.iter() {
                 if cid == id {
                     to_cancel.push((pid, node, lx, ly));
                 }
@@ -6191,7 +6194,7 @@ impl Scene3dTable {
         self.captured_pointers.remove(&pointer_id);
         self.active_pointers.remove(&pointer_id);
         self.last_pointer_positions
-            .retain(|&(pid, _), _| pid != pointer_id);
+            .retain(|(pid, _), _| pid != pointer_id);
     }
 
     pub fn dispatch_pointer_for_node(
@@ -6202,7 +6205,7 @@ impl Scene3dTable {
         local_x: f32,
         local_y: f32,
     ) -> ScriptPointerDispatch {
-        let Some(id) = self.node_to_entry.get(&node).copied() else {
+        let Some(id) = self.node_to_entry.get(&node) else {
             return ScriptPointerDispatch::default();
         };
         if phase == ScriptPointerPhase::Down {
@@ -6360,7 +6363,7 @@ impl Scene3dTable {
         dx: f32,
         dy: f32,
     ) -> (bool, bool) {
-        let Some(id) = self.node_to_entry.get(&node).copied() else {
+        let Some(id) = self.node_to_entry.get(&node) else {
             return (false, false);
         };
         let (invoked, handled, failed_cb) = {

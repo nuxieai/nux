@@ -2872,46 +2872,64 @@ pub fn resolve_surface_shared_pairs(
 ) -> ResolvedSharedPairs {
     // Prefer the first visible element for each key; only fall back to a
     // `visibility: hidden` element if no visible element on that side claims it.
-    let mut lower_by_key: std::collections::HashMap<&str, &LiveSharedElement> = std::collections::HashMap::new();
-    for el in lower {
+    // Reuse `HashMap<String, u32>` (shared with `nux-engine`/`nux-render-api`)
+    // to keep O(1) lookup without instantiating extra `RawTable` or `slice::sort` code.
+    let mut lower_by_key: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for (idx, el) in lower.iter().enumerate() {
         if el.key.is_empty() {
             continue;
         }
-        lower_by_key
-            .entry(el.key.as_str())
-            .and_modify(|prev| {
-                if !prev.visible && el.visible {
-                    *prev = el;
-                }
-            })
-            .or_insert(el);
+        let Ok(idx_u32) = u32::try_from(idx) else {
+            continue;
+        };
+        if let Some(prev_slot) = lower_by_key.get_mut(el.key.as_str()) {
+            let prev_visible = usize::try_from(*prev_slot)
+                .ok()
+                .and_then(|i| lower.get(i))
+                .is_some_and(|prev| prev.visible);
+            if !prev_visible && el.visible {
+                *prev_slot = idx_u32;
+            }
+        } else {
+            lower_by_key.insert(el.key.clone(), idx_u32);
+        }
     }
-    let mut upper_by_key: std::collections::HashMap<&str, &LiveSharedElement> = std::collections::HashMap::new();
+    let mut upper_by_key: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut upper_key_order: Vec<&str> = Vec::new();
-    for u in upper {
+    for (idx, u) in upper.iter().enumerate() {
         if u.key.is_empty() {
             continue;
         }
-        match upper_by_key.entry(u.key.as_str()) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                upper_key_order.push(u.key.as_str());
-                slot.insert(u);
-            }
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                if !slot.get().visible && u.visible {
-                    slot.insert(u);
-                }
-            }
-        }
-    }
-    let mut used_lower_boxes: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    let mut used_upper_boxes: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    let mut candidates: Vec<(&LiveSharedElement, &LiveSharedElement)> = Vec::new();
-    for key in upper_key_order {
-        let Some(&u) = upper_by_key.get(key) else {
+        let Ok(idx_u32) = u32::try_from(idx) else {
             continue;
         };
-        let Some(&l) = lower_by_key.get(key) else {
+        if let Some(prev_slot) = upper_by_key.get_mut(u.key.as_str()) {
+            let prev_visible = usize::try_from(*prev_slot)
+                .ok()
+                .and_then(|i| upper.get(i))
+                .is_some_and(|prev| prev.visible);
+            if !prev_visible && u.visible {
+                *prev_slot = idx_u32;
+            }
+        } else {
+            upper_key_order.push(u.key.as_str());
+            upper_by_key.insert(u.key.clone(), idx_u32);
+        }
+    }
+    let mut used_lower_boxes: CompactSet<u64> = CompactSet::new();
+    let mut used_upper_boxes: CompactSet<u64> = CompactSet::new();
+    let mut candidates: Vec<(&LiveSharedElement, &LiveSharedElement)> = Vec::new();
+    for key in upper_key_order {
+        let Some(&ui) = upper_by_key.get(key) else {
+            continue;
+        };
+        let Some(u) = usize::try_from(ui).ok().and_then(|i| upper.get(i)) else {
+            continue;
+        };
+        let Some(&li) = lower_by_key.get(key) else {
+            continue;
+        };
+        let Some(l) = usize::try_from(li).ok().and_then(|i| lower.get(i)) else {
             continue;
         };
         if used_lower_boxes.contains(&l.box_id) || used_upper_boxes.contains(&u.box_id) {
@@ -2925,8 +2943,8 @@ pub fn resolve_surface_shared_pairs(
             candidates.push((l, u));
         }
     }
-    let matched_lower: std::collections::HashSet<u64> = candidates.iter().map(|(l, _)| l.box_id).collect();
-    let matched_upper: std::collections::HashSet<u64> = candidates.iter().map(|(_, u)| u.box_id).collect();
+    let matched_lower: CompactSet<u64> = candidates.iter().map(|(l, _)| l.box_id).collect();
+    let matched_upper: CompactSet<u64> = candidates.iter().map(|(_, u)| u.box_id).collect();
     let mut result = ResolvedSharedPairs::default();
     for (l, u) in candidates {
         let lower_rides = l.ancestors.iter().any(|id| matched_lower.contains(id));

@@ -72,10 +72,11 @@ impl PersistentRenderContext {
         }
     }
 
-    pub(crate) fn with_factory<R>(
+    #[inline(never)]
+    fn with_factory_dyn(
         &self,
-        f: impl FnOnce(&mut dyn RenderFactory) -> Result<R>,
-    ) -> Result<R> {
+        f: &mut dyn FnMut(&mut dyn RenderFactory) -> Result<()>,
+    ) -> Result<()> {
         let context = crate::SafeRefCell::safe_borrow(&self.context)?.clone();
         let Some(mut context) = context else {
             return Err(Error::runtime(
@@ -85,12 +86,27 @@ impl PersistentRenderContext {
         f(&mut context)
     }
 
-    /// Borrows the concrete factory once without panicking if the host still
-    /// holds a borrow; use for leaf factory calls that do not re-enter Lua.
-    pub(crate) fn with_factory_borrowed<R>(
+    #[inline]
+    pub(crate) fn with_factory<R>(
         &self,
         f: impl FnOnce(&mut dyn RenderFactory) -> Result<R>,
     ) -> Result<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.with_factory_dyn(&mut |factory| {
+            if let Some(f) = f.take() {
+                out = Some(f(factory)?);
+            }
+            Ok(())
+        })?;
+        out.ok_or_else(|| Error::runtime("render factory callback did not run"))
+    }
+
+    #[inline(never)]
+    fn with_factory_borrowed_dyn(
+        &self,
+        f: &mut dyn FnMut(&mut dyn RenderFactory) -> Result<()>,
+    ) -> Result<()> {
         let context = crate::SafeRefCell::safe_borrow(&self.context)?.clone();
         let Some(context) = context else {
             return Err(Error::runtime(
@@ -98,19 +114,52 @@ impl PersistentRenderContext {
             ));
         };
         context
-            .try_with_factory(f)
+            .try_with_factory(|factory| f(factory))
             .ok_or_else(|| Error::runtime("persistent render factory is already borrowed"))?
+    }
+
+    /// Borrows the concrete factory once without panicking if the host still
+    /// holds a borrow; use for leaf factory calls that do not re-enter Lua.
+    #[inline]
+    pub(crate) fn with_factory_borrowed<R>(
+        &self,
+        f: impl FnOnce(&mut dyn RenderFactory) -> Result<R>,
+    ) -> Result<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.with_factory_borrowed_dyn(&mut |factory| {
+            if let Some(f) = f.take() {
+                out = Some(f(factory)?);
+            }
+            Ok(())
+        })?;
+        out.ok_or_else(|| Error::runtime("render factory callback did not run"))
+    }
+
+    #[inline(never)]
+    fn try_with_factory_dyn(&self, f: &mut dyn FnMut(&mut dyn RenderFactory)) -> bool {
+        let Some(context) = self.context.try_borrow().ok().and_then(|c| c.clone()) else {
+            return false;
+        };
+        context.try_with_factory(|factory| f(factory)).is_some()
     }
 
     /// Run `f` on the installed factory; None, without building
     /// `with_factory`'s error or panicking, when no context is installed or
     /// the concrete factory is already borrowed.
+    #[inline]
     pub(crate) fn try_with_factory<R>(
         &self,
         f: impl FnOnce(&mut dyn RenderFactory) -> R,
     ) -> Option<R> {
-        let context = self.context.try_borrow().ok()?.clone()?;
-        context.try_with_factory(f)
+        let mut f = Some(f);
+        let mut out = None;
+        self.try_with_factory_dyn(&mut |factory| {
+            if let Some(f) = f.take() {
+                out = Some(f(factory));
+            }
+        });
+        out
     }
 
     pub(crate) fn try_render_context(&self) -> Option<PersistentFactoryContext> {

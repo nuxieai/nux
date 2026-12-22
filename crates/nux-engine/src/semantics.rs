@@ -1,7 +1,7 @@
 //! Flat accessibility/semantics pool (`SemanticsTable`, `SemanticData = 668`)
 //! and single-pass preorder snapshot builder.
 
-use std::collections::HashMap;
+use crate::compact_map::{CompactU64HashMap, CompactU64U32Map};
 
 use nux_kernels::math::{aabb::Aabb, vec2d::Vec2D};
 
@@ -94,8 +94,8 @@ pub struct SemanticNodeSnapshot {
 pub struct SemanticsTable {
     entries: Vec<SemanticEntry>,
     free_list: Vec<SemanticId>,
-    owner_to_semantic: HashMap<NodeIdx, SemanticId>,
-    id_to_semantic: HashMap<u32, SemanticId>,
+    owner_to_semantic: CompactU64U32Map<NodeIdx, SemanticId>,
+    id_to_semantic: CompactU64U32Map<u32, SemanticId>,
     next_semantic_id: u32,
 }
 
@@ -104,8 +104,8 @@ impl SemanticsTable {
         Self {
             entries: Vec::new(),
             free_list: Vec::new(),
-            owner_to_semantic: HashMap::new(),
-            id_to_semantic: HashMap::new(),
+            owner_to_semantic: CompactU64U32Map::new(),
+            id_to_semantic: CompactU64U32Map::new(),
             next_semantic_id: 1,
         }
     }
@@ -122,20 +122,20 @@ impl SemanticsTable {
 
     #[inline]
     pub fn semantic_id_for_owner(&self, owner: NodeIdx) -> Option<u32> {
-        let &sem_id = self.owner_to_semantic.get(&owner)?;
+        let sem_id = self.owner_to_semantic.get(&owner)?;
         self.entry(sem_id).map(|e| e.semantic_id)
     }
 
     #[inline]
     pub fn entry_by_semantic_id(&self, semantic_id: u32) -> Option<&SemanticEntry> {
-        let &sem_id = self.id_to_semantic.get(&semantic_id)?;
+        let sem_id = self.id_to_semantic.get(&semantic_id)?;
         self.entry(sem_id)
     }
 
     /// Whether `start` or any ancestor has a disabled `SemanticData`.
     pub fn nearest_disabled(&self, tree: &TreeTable, mut cursor: NodeIdx) -> bool {
         while cursor.is_some() {
-            if let Some(&sem_id) = self.owner_to_semantic.get(&cursor)
+            if let Some(sem_id) = self.owner_to_semantic.get(&cursor)
                 && let Some(e) = self.entry(sem_id)
                 && (e.state_flags & STATE_BIT_DISABLED) != 0
             {
@@ -324,7 +324,7 @@ impl SemanticsTable {
             &mut roots,
             &mut nodes,
         );
-        let mut derived_labels: HashMap<usize, String> = HashMap::new();
+        let mut derived_labels: CompactU64HashMap<usize, String> = CompactU64HashMap::new();
         let mut excluded: Vec<bool> = vec![false; nodes.len()];
         for &root in &roots {
             Self::derive_visit(root, &nodes, &mut derived_labels, &mut excluded);
@@ -365,7 +365,7 @@ impl SemanticsTable {
             return;
         }
         let mut child_parent = parent_temp;
-        if let Some(&sem_id) = self.owner_to_semantic.get(&node)
+        if let Some(sem_id) = self.owner_to_semantic.get(&node)
             && let Some(e) = self.entry(sem_id)
         {
             if (e.state_flags & STATE_BIT_HIDDEN) != 0 {
@@ -517,7 +517,7 @@ impl SemanticsTable {
     fn derive_visit(
         idx: usize,
         nodes: &[TempSemNode],
-        derived_labels: &mut HashMap<usize, String>,
+        derived_labels: &mut CompactU64HashMap<usize, String>,
         excluded: &mut [bool],
     ) {
         let n = &nodes[idx];
@@ -551,7 +551,7 @@ impl SemanticsTable {
     fn flatten_tree(
         idx: usize,
         nodes: &[TempSemNode],
-        derived_labels: &HashMap<usize, String>,
+        derived_labels: &CompactU64HashMap<usize, String>,
         excluded: &[bool],
         parent_semantic_id: u32,
         sibling_counter: &mut u32,

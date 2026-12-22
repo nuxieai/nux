@@ -395,11 +395,75 @@ struct PendingDecode {
     cancelled: Arc<AtomicBool>,
 }
 
+struct PendingDecodeMap {
+    index: HashMap<u64, u32>,
+    slots: Vec<Option<PendingDecode>>,
+    free: Vec<u32>,
+}
+
+impl PendingDecodeMap {
+    fn new() -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn contains_key(&self, key: &u64) -> bool {
+        self.index.contains_key(key)
+    }
+
+    fn get_mut(&mut self, key: &u64) -> Option<&mut PendingDecode> {
+        let slot = *self.index.get(key)?;
+        self.slots.get_mut(slot as usize)?.as_mut()
+    }
+
+    fn insert(&mut self, key: u64, value: PendingDecode) {
+        if let Some(&slot) = self.index.get(&key) {
+            if let Some(cell) = self.slots.get_mut(slot as usize) {
+                *cell = Some(value);
+            }
+            return;
+        }
+        if let Some(slot) = self.free.pop() {
+            if let Some(cell) = self.slots.get_mut(slot as usize) {
+                *cell = Some(value);
+                self.index.insert(key, slot);
+            }
+            return;
+        }
+        if let Ok(slot) = u32::try_from(self.slots.len()) {
+            self.slots.push(Some(value));
+            self.index.insert(key, slot);
+        }
+    }
+
+    fn remove(&mut self, key: &u64) -> Option<PendingDecode> {
+        let slot = self.index.remove(key)?;
+        let prev = self.slots.get_mut(slot as usize)?.take();
+        if prev.is_some() {
+            self.free.push(slot);
+        }
+        prev
+    }
+
+    fn drain_values(&mut self) -> Vec<PendingDecode> {
+        self.index.clear();
+        self.free.clear();
+        self.slots.drain(..).flatten().collect()
+    }
+}
+
 pub(super) struct ImageDecodeRegistry {
     next_request_id: Cell<u64>,
     owner_id: u64,
     decoder: RefCell<Arc<dyn ScriptImageDecoder>>,
-    pending: RefCell<HashMap<u64, PendingDecode>>,
+    pending: RefCell<PendingDecodeMap>,
     completions: Arc<Mutex<CompletionQueue>>,
     in_flight: Arc<AtomicUsize>,
 }
@@ -410,7 +474,7 @@ impl ImageDecodeRegistry {
             next_request_id: Cell::new(1),
             owner_id: WorkPool::next_owner_id(),
             decoder: RefCell::new(decoder),
-            pending: RefCell::new(HashMap::new()),
+            pending: RefCell::new(PendingDecodeMap::new()),
             completions: Arc::new(Mutex::new(CompletionQueue::default())),
             in_flight: Arc::new(AtomicUsize::new(0)),
         }
@@ -450,7 +514,7 @@ impl ImageDecodeRegistry {
 
     fn cancel_all(&self) {
         if let Ok(mut pending_map) = self.pending.try_borrow_mut() {
-            for pending in pending_map.drain().map(|(_, pending)| pending) {
+            for pending in pending_map.drain_values() {
                 pending.cancelled.store(true, Ordering::Release);
                 if let Some(cancellation) = pending.cancellation {
                     cancellation.cancel();

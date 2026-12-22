@@ -125,109 +125,141 @@ impl FromLua for bool {
 // Integers (range-checked)
 // ---------------------------------------------------------------------------
 
+#[cold]
+#[inline(never)]
+fn from_lua_err(from: &'static str, to: &'static str) -> Error {
+    Error::FromLuaConversionError {
+        from,
+        to: to.to_owned(),
+        message: None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn from_lua_err_msg(from: &'static str, to: &'static str, msg: &'static str) -> Error {
+    Error::FromLuaConversionError {
+        from,
+        to: to.to_owned(),
+        message: Some(msg.to_owned()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn to_lua_int_err(from: &'static str) -> Error {
+    Error::ToLuaConversionError {
+        from,
+        to: "integer",
+        message: Some("value out of i64 range".to_owned()),
+    }
+}
+
+#[inline(never)]
+fn into_lua_int(value: std::result::Result<i64, ()>, from: &'static str) -> Result<Value> {
+    match value {
+        Ok(as_i64) => Ok(Value::Integer(as_i64)),
+        Err(()) => Err(to_lua_int_err(from)),
+    }
+}
+
+#[inline(never)]
+fn from_lua_float_to_int(f: f64, from: &'static str, to: &'static str, min: i128, max: i128) -> Result<i128> {
+    if !f.is_finite() {
+        return Err(from_lua_err_msg(
+            from,
+            to,
+            "number has no integer representation",
+        ));
+    }
+    let t = f.trunc();
+    if t < (i128::MIN as f64) || t > (i128::MAX as f64) {
+        return Err(from_lua_err_msg("number", to, "out of range"));
+    }
+    let wide = t as i128;
+    if wide < min || wide > max {
+        return Err(from_lua_err_msg("number", to, "out of range"));
+    }
+    Ok(wide)
+}
+
+#[inline(never)]
+fn from_lua_int_i128(value: Value, to: &'static str, min: i128, max: i128) -> Result<i128> {
+    match value {
+        Value::Integer(i) => {
+            let wide = i128::from(i);
+            if wide < min || wide > max {
+                return Err(from_lua_err_msg("number", to, "out of range"));
+            }
+            Ok(wide)
+        }
+        Value::Number(f) => from_lua_float_to_int(f, "number", to, min, max),
+        Value::String(ref s) => {
+            let text = s.to_string_lossy();
+            let trimmed = text.trim();
+            if let Ok(i) = trimmed.parse::<i64>() {
+                let wide = i128::from(i);
+                if wide < min || wide > max {
+                    return Err(from_lua_err_msg("string", to, "out of range"));
+                }
+                Ok(wide)
+            } else if let Ok(f) = trimmed.parse::<f64>() {
+                from_lua_float_to_int(f, "string", to, min, max)
+            } else {
+                Err(from_lua_err_msg("string", to, "not a number"))
+            }
+        }
+        other => Err(from_lua_err(other.type_name(), to)),
+    }
+}
+
 macro_rules! impl_integer {
     ($($ty:ty),*) => {$(
         impl IntoLua for $ty {
+            #[inline]
             fn into_lua(self, _lua: &Lua) -> Result<Value> {
-                let as_i64 = i64::try_from(self).map_err(|_| Error::ToLuaConversionError {
-                    from: stringify!($ty),
-                    to: "integer",
-                    message: Some("value out of i64 range".to_string()),
-                })?;
-                Ok(Value::Integer(as_i64))
+                into_lua_int(i64::try_from(self).map_err(|_| ()), stringify!($ty))
             }
         }
 
         impl FromLua for $ty {
+            #[inline]
             fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
-                // Convert an (already truncated, finite) float directly into the
-                // target type with a range check against its f64 bounds, so a
-                // value beyond `i64` range (e.g. `2^64` for `u64`) is correctly
-                // rejected rather than silently saturating through `i64`.
-                fn from_float(f: f64) -> Result<$ty> {
-                    // Truncate toward zero, then range-check in `i128` space so a
-                    // value beyond the target's range (e.g. `2^64` for `u64`) is
-                    // rejected rather than saturating. Values whose magnitude
-                    // exceeds `i128` are likewise out of range for any `$ty`.
-                    let t = f.trunc();
-                    if t < (i128::MIN as f64) || t > (i128::MAX as f64) {
-                        return Err(Error::FromLuaConversionError {
-                            from: "number",
-                            to: stringify!($ty).to_string(),
-                            message: Some("out of range".to_string()),
-                        });
-                    }
-                    let wide = t as i128;
-                    <$ty>::try_from(wide).map_err(|_| Error::FromLuaConversionError {
-                        from: "number",
-                        to: stringify!($ty).to_string(),
-                        message: Some("out of range".to_string()),
-                    })
-                }
-                match value {
-                    Value::Integer(i) => {
-                        <$ty>::try_from(i).map_err(|_| Error::FromLuaConversionError {
-                            from: "number",
-                            to: stringify!($ty).to_string(),
-                            message: Some("out of range".to_string()),
-                        })
-                    }
-                    Value::Number(f) => {
-                        // Luau is f64-backed: `tonumber`/`lua_tointegerx`
-                        // **truncate** a fractional float toward zero rather than
-                        // rejecting it (matching mlua on the Luau backend). A
-                        // non-finite number has no integer representation.
-                        if !f.is_finite() {
-                            return Err(Error::FromLuaConversionError {
-                                from: "number",
-                                to: stringify!($ty).to_string(),
-                                message: Some("number has no integer representation".to_string()),
-                            });
-                        }
-                        from_float(f)
-                    }
-                    // Lua coerces numeric strings to numbers (mirrors mlua's
-                    // string fallback for integer conversions).
-                    Value::String(ref s) => {
-                        let text = s.to_string_lossy();
-                        let trimmed = text.trim();
-                        if let Ok(i) = trimmed.parse::<i64>() {
-                            <$ty>::try_from(i).map_err(|_| Error::FromLuaConversionError {
-                                from: "string",
-                                to: stringify!($ty).to_string(),
-                                message: Some("out of range".to_string()),
-                            })
-                        } else if let Ok(f) = trimmed.parse::<f64>() {
-                            if !f.is_finite() {
-                                return Err(Error::FromLuaConversionError {
-                                    from: "string",
-                                    to: stringify!($ty).to_string(),
-                                    message: Some("number has no integer representation".to_string()),
-                                });
-                            }
-                            from_float(f)
-                        } else {
-                            Err(Error::FromLuaConversionError {
-                                from: "string",
-                                to: stringify!($ty).to_string(),
-                                message: Some("not a number".to_string()),
-                            })
-                        }
-                    }
-                    other => {
-                        Err(Error::FromLuaConversionError {
-                            from: other.type_name(),
-                            to: stringify!($ty).to_string(),
-                            message: None,
-                        })
-                    }
-                }
+                let wide = from_lua_int_i128(
+                    value,
+                    stringify!($ty),
+                    <$ty>::MIN as i128,
+                    <$ty>::MAX as i128,
+                )?;
+                Ok(wide as $ty)
             }
         }
     )*};
 }
 
 impl_integer!(i8, u8, i16, u16, i32, u32, i64, u64, isize, usize);
+
+#[inline(never)]
+fn from_lua_int_128_f64(value: Value, to: &'static str) -> Result<f64> {
+    let n: f64 = match value {
+        Value::Integer(i) => i as f64,
+        Value::Number(f) => f,
+        Value::String(ref s) => s
+            .to_string_lossy()
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| from_lua_err_msg("string", to, "not a number"))?,
+        other => return Err(from_lua_err(other.type_name(), to)),
+    };
+    if n.fract() != 0.0 || !n.is_finite() {
+        return Err(from_lua_err_msg(
+            "number",
+            to,
+            "number has no integer representation",
+        ));
+    }
+    Ok(n)
+}
 
 // 128-bit integers exceed Luau's f64-backed number range, so they round-trip
 // **lossily** through `f64` (matching mlua, which has no 128-bit Lua number).
@@ -242,34 +274,7 @@ macro_rules! impl_integer_128 {
 
         impl FromLua for $ty {
             fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
-                let n: f64 = match value {
-                    Value::Integer(i) => i as f64,
-                    Value::Number(f) => f,
-                    Value::String(ref s) => {
-                        s.to_string_lossy().trim().parse::<f64>().map_err(|_| {
-                            Error::FromLuaConversionError {
-                                from: "string",
-                                to: stringify!($ty).to_string(),
-                                message: Some("not a number".to_string()),
-                            }
-                        })?
-                    }
-                    other => {
-                        return Err(Error::FromLuaConversionError {
-                            from: other.type_name(),
-                            to: stringify!($ty).to_string(),
-                            message: None,
-                        });
-                    }
-                };
-                if n.fract() != 0.0 || !n.is_finite() {
-                    return Err(Error::FromLuaConversionError {
-                        from: "number",
-                        to: stringify!($ty).to_string(),
-                        message: Some("number has no integer representation".to_string()),
-                    });
-                }
-                Ok(n as $ty)
+                Ok(from_lua_int_128_f64(value, stringify!($ty))? as $ty)
             }
         }
     )*};
@@ -305,17 +310,9 @@ impl FromLua for f64 {
                 let text = s.to_string_lossy();
                 text.trim()
                     .parse::<f64>()
-                    .map_err(|_| Error::FromLuaConversionError {
-                        from: "string",
-                        to: "f64".to_string(),
-                        message: Some("not a number".to_string()),
-                    })
+                    .map_err(|_| from_lua_err_msg("string", "f64", "not a number"))
             }
-            other => Err(Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "f64".to_string(),
-                message: None,
-            }),
+            other => Err(from_lua_err(other.type_name(), "f64")),
         }
     }
 }
@@ -361,11 +358,7 @@ impl FromLua for String {
             // Lua coerces numbers to strings in many contexts; mirror that.
             Value::Integer(i) => Ok(i.to_string()),
             Value::Number(n) => Ok(n.to_string()),
-            other => Err(Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "String".to_string(),
-                message: None,
-            }),
+            other => Err(from_lua_err(other.type_name(), "String")),
         }
     }
 }
@@ -388,11 +381,7 @@ impl FromLua for LuaString {
             Value::String(s) => Ok(s),
             Value::Integer(i) => Ok(_lua.create_string(i.to_string())),
             Value::Number(n) => Ok(_lua.create_string(n.to_string())),
-            other => Err(Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "String".to_string(),
-                message: None,
-            }),
+            other => Err(from_lua_err(other.type_name(), "String")),
         }
     }
 }
@@ -417,11 +406,7 @@ impl FromLua for Table {
     fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
         match value {
             Value::Table(t) => Ok(t),
-            other => Err(Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "Table".to_string(),
-                message: None,
-            }),
+            other => Err(from_lua_err(other.type_name(), "Table")),
         }
     }
 }
@@ -442,11 +427,7 @@ impl FromLua for Function {
     fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
         match value {
             Value::Function(f) => Ok(f),
-            other => Err(Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "Function".to_string(),
-                message: None,
-            }),
+            other => Err(from_lua_err(other.type_name(), "Function")),
         }
     }
 }
@@ -465,11 +446,7 @@ impl FromLua for super::value::Vector {
     fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
         match value {
             Value::Vector(v) => Ok(v),
-            other => Err(Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "vector".to_string(),
-                message: None,
-            }),
+            other => Err(from_lua_err(other.type_name(), "vector")),
         }
     }
 }
@@ -494,11 +471,7 @@ impl FromLua for super::handles::Buffer {
     fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
         match value {
             Value::Buffer(buf) => Ok(buf),
-            other => Err(Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "buffer".to_string(),
-                message: None,
-            }),
+            other => Err(from_lua_err(other.type_name(), "buffer")),
         }
     }
 }

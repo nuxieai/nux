@@ -6,7 +6,7 @@
 //! zero per-box heap allocations, zero child scans (`find_in`), zero
 //! `CoreHandle` or `Rc<DirtyQueue>`.
 
-use std::collections::HashMap;
+use crate::compact_map::CompactU64HashMap;
 
 use nux_kernels::css_layout::{
     keys,
@@ -272,7 +272,7 @@ pub struct LayoutTable {
     /// Sparse corner-radius overrides for active `LiveFlight`s (zero cost when empty).
     flight_corner_overrides: Vec<(BoxId, [f32; 4])>,
     /// Host-reported intrinsic natural sizes `(width, height)` for island boxes.
-    natural_sizes: HashMap<BoxId, (f32, f32)>,
+    natural_sizes: CompactU64HashMap<BoxId, (f32, f32)>,
 
     last_root_size: (f32, f32),
     layout_dirty: bool,
@@ -343,7 +343,7 @@ impl LayoutTable {
             leaving_boxes: Vec::new(),
             flight_size_overrides: Vec::new(),
             flight_corner_overrides: Vec::new(),
-            natural_sizes: HashMap::new(),
+            natural_sizes: CompactU64HashMap::new(),
             last_root_size: (f32::NAN, f32::NAN),
             layout_dirty: true,
             force_full_rect_sync: true,
@@ -1898,7 +1898,7 @@ impl LayoutTable {
         #[allow(clippy::too_many_arguments)]
         fn solve_taffy_subtree(
             taffy: &mut TaffyTree<NodeIdx>,
-            natural_sizes: &HashMap<BoxId, (f32, f32)>,
+            natural_sizes: &CompactU64HashMap<BoxId, (f32, f32)>,
             tree: &TreeTable,
             texts: &mut TextTable,
             media: &MediaTable,

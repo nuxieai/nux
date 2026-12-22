@@ -238,8 +238,10 @@ fn read_within(bytes: &[u8], budget: &Budget) -> Result<Model, ReadError> {
 }
 
 fn parse<T: serde::de::DeserializeOwned>(json: &[u8], budget: &Budget) -> Result<T, ReadError> {
+    let text = std::str::from_utf8(json)
+        .map_err(|_| ReadError::damaged("its description is not valid JSON"))?;
     budget
-        .parsing(|| serde_json::from_slice(json))?
+        .parsing(|| serde_json::from_str(text))?
         .map_err(|error| match error.classify() {
             serde_json::error::Category::Data => {
                 ReadError::damaged("its description does not follow glTF 2.0")

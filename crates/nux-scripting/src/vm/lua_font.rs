@@ -109,52 +109,60 @@ fn tag_table(
     Ok(values)
 }
 
+#[inline(never)]
+fn drop_font_lent(vm: &mut vm::Vm, font: FontRef) {
+    let _ = with_lent_vm_result(vm, move || {
+        drop(font);
+        Ok(())
+    });
+}
+
 fn font_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_font(ctx)?;
     let key_bytes = get_arg::<Vec<u8>>(ctx, 2)?;
     let font = borrow_tagged(&cell, "Font")?
         .native()
         .map_err(Error::into_host)?;
-    match key_bytes.as_slice() {
-        b"ascent" => {
-            let ascent = with_lent_vm_result(ctx, move || Ok(font.line_metrics().ascent))?;
-            ctx.push(f64::from(ascent))?;
-            Ok(1)
-        }
-        b"descent" => {
-            let descent = with_lent_vm_result(ctx, move || Ok(font.line_metrics().descent))?;
-            ctx.push(f64::from(descent))?;
-            Ok(1)
-        }
-        b"capHeight" => {
-            let cap_height = with_lent_vm_result(ctx, move || Ok(font.line_metrics().cap_height))?;
-            ctx.push(f64::from(cap_height))?;
-            Ok(1)
-        }
-        b"xHeight" => {
-            let x_height = with_lent_vm_result(ctx, move || Ok(font.line_metrics().x_height))?;
-            ctx.push(f64::from(x_height))?;
-            Ok(1)
-        }
-        b"weight" => {
-            let weight = with_lent_vm_result(ctx, move || Ok(font.get_weight()))?;
-            ctx.push(f64::from(weight))?;
-            Ok(1)
-        }
-        b"isItalic" => {
-            let is_italic = with_lent_vm_result(ctx, move || Ok(font.is_italic()))?;
-            ctx.push(is_italic)?;
-            Ok(1)
-        }
-        b"axes" => {
-            let axes_data = with_lent_vm_result(ctx, move || {
+    enum FontProp {
+        Num(f64),
+        Bool(bool),
+        Axes(Vec<nux_runtime::source::text_engine::Axis>),
+        Features(Vec<u32>),
+        Invalid,
+    }
+    let key_slice = key_bytes.as_slice();
+    let prop = with_lent_vm_result(ctx, move || {
+        let out = match key_slice {
+            b"ascent" => FontProp::Num(f64::from(font.line_metrics().ascent)),
+            b"descent" => FontProp::Num(f64::from(font.line_metrics().descent)),
+            b"capHeight" => FontProp::Num(f64::from(font.line_metrics().cap_height)),
+            b"xHeight" => FontProp::Num(f64::from(font.line_metrics().x_height)),
+            b"weight" => FontProp::Num(f64::from(font.get_weight())),
+            b"isItalic" => FontProp::Bool(font.is_italic()),
+            b"axes" => {
                 let count = font.get_axis_count();
                 let mut out = Vec::with_capacity(usize::from(count));
                 for i in 0..count {
                     out.push(font.get_axis(i));
                 }
-                Ok(out)
-            })?;
+                FontProp::Axes(out)
+            }
+            b"features" => FontProp::Features(font.features()),
+            _ => FontProp::Invalid,
+        };
+        drop(font);
+        Ok(out)
+    })?;
+    match prop {
+        FontProp::Num(n) => {
+            ctx.push(n)?;
+            Ok(1)
+        }
+        FontProp::Bool(b) => {
+            ctx.push(b)?;
+            Ok(1)
+        }
+        FontProp::Axes(axes_data) => {
             let axes = ctx.create_table()?;
             for axis in axes_data {
                 let row = ctx.create_table()?;
@@ -168,8 +176,7 @@ fn font_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             ctx.push(axes)?;
             Ok(1)
         }
-        b"features" => {
-            let feature_tags = with_lent_vm_result(ctx, move || Ok(font.features()))?;
+        FontProp::Features(feature_tags) => {
             let table = ctx.create_table()?;
             for feature in feature_tags {
                 let tag_str = ctx.create_string(feature.to_be_bytes())?;
@@ -178,16 +185,10 @@ fn font_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             ctx.push(table)?;
             Ok(1)
         }
-        _ => {
-            with_lent_vm_result(ctx, move || {
-                drop(font);
-                Ok(())
-            })?;
-            Err(HostError::new(format!(
-                "'{}' is not a valid index of Font",
-                String::from_utf8_lossy(&key_bytes)
-            )))
-        }
+        FontProp::Invalid => Err(HostError::new(format!(
+            "'{}' is not a valid index of Font",
+            String::from_utf8_lossy(&key_bytes)
+        ))),
     }
 }
 
@@ -202,10 +203,7 @@ fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
             let size = match get_arg::<f32>(ctx, 2) {
                 Ok(size) => size,
                 Err(error) => {
-                    let _ = with_lent_vm_result(ctx, || {
-                        drop(font);
-                        Ok(())
-                    });
+                    drop_font_lent(ctx, font);
                     return Err(error);
                 }
             };
@@ -215,49 +213,25 @@ fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
             Ok(1)
         }
         b"hasGlyph" => {
-            let value = match ctx.value(2) {
-                Ok(value) => value,
+            let codepoint = match ctx
+                .value(2)
+                .and_then(|v| super::lua_color::required_unsigned_vm(ctx, Some(&v), "codepoint"))
+            {
+                Ok(codepoint) => codepoint,
                 Err(error) => {
-                    let _ = with_lent_vm_result(ctx, || {
-                        drop(font);
-                        Ok(())
-                    });
+                    drop_font_lent(ctx, font);
                     return Err(error);
                 }
             };
-            let codepoint =
-                match super::lua_color::required_unsigned_vm(ctx, Some(&value), "codepoint") {
-                    Ok(codepoint) => codepoint,
-                    Err(error) => {
-                        let _ = with_lent_vm_result(ctx, || {
-                            drop(font);
-                            Ok(())
-                        });
-                        return Err(error);
-                    }
-                };
             let has = with_lent_vm_result(ctx, move || Ok(font.has_glyph(codepoint)))?;
             ctx.push(has)?;
             Ok(1)
         }
         b"axisValue" => {
-            let bytes = match get_arg::<Vec<u8>>(ctx, 2) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    let _ = with_lent_vm_result(ctx, || {
-                        drop(font);
-                        Ok(())
-                    });
-                    return Err(error);
-                }
-            };
-            let axis_tag = match tag_from_bytes(&bytes) {
+            let axis_tag = match get_arg::<Vec<u8>>(ctx, 2).and_then(|b| tag_from_bytes(&b)) {
                 Ok(axis_tag) => axis_tag,
                 Err(error) => {
-                    let _ = with_lent_vm_result(ctx, || {
-                        drop(font);
-                        Ok(())
-                    });
+                    drop_font_lent(ctx, font);
                     return Err(error);
                 }
             };
@@ -296,10 +270,7 @@ fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
             let (coords, features) = match parsed {
                 Ok(parsed) => parsed,
                 Err(error) => {
-                    let _ = with_lent_vm_result(ctx, || {
-                        drop(font);
-                        Ok(())
-                    });
+                    drop_font_lent(ctx, font);
                     return Err(error);
                 }
             };
@@ -311,10 +282,7 @@ fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
                 Some(bytes) => match HostMemoryCharge::for_vm(ctx, bytes) {
                     Ok(charge) => Some(charge),
                     Err(error) => {
-                        let _ = with_lent_vm_result(ctx, || {
-                            drop(font);
-                            Ok(())
-                        });
+                        drop_font_lent(ctx, font);
                         return Err(error.into_host());
                     }
                 },
@@ -338,17 +306,13 @@ fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
             Ok(1)
         }
         b"glyphPath" => {
-            let glyph = (|| -> std::result::Result<u32, HostError> {
-                let value = ctx.value(2)?;
-                super::lua_color::required_unsigned_vm(ctx, Some(&value), "glyph")
-            })();
-            let glyph = match glyph {
+            let glyph = match ctx
+                .value(2)
+                .and_then(|v| super::lua_color::required_unsigned_vm(ctx, Some(&v), "glyph"))
+            {
                 Ok(glyph) => glyph,
                 Err(error) => {
-                    let _ = with_lent_vm_result(ctx, || {
-                        drop(font);
-                        Ok(())
-                    });
+                    drop_font_lent(ctx, font);
                     return Err(error);
                 }
             };
@@ -366,10 +330,7 @@ fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
             Ok(1)
         }
         _ => {
-            with_lent_vm_result(ctx, || {
-                drop(font);
-                Ok(())
-            })?;
+            drop_font_lent(ctx, font);
             Err(HostError::new(format!(
                 "{} is not a valid method of Font",
                 String::from_utf8_lossy(&method)
@@ -421,10 +382,7 @@ pub(super) fn set_font_asset_owners(lua: &Lua, owners: Arc<RuntimeFontAssetOwner
 
 fn push_font_vm(vm: &mut vm::Vm, font: FontRef) -> std::result::Result<vm::AnyUserData, HostError> {
     if let Err(error) = ensure_font_tag(vm) {
-        let _ = with_lent_vm_result(vm, || {
-            drop(font);
-            Ok(())
-        });
+        drop_font_lent(vm, font);
         return Err(error.into());
     }
     create_tagged_userdata_vm(vm, ScriptedFont::from_native(font), userdata_tags::FONT)

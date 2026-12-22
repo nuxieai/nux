@@ -10,7 +10,7 @@
 //! - Zero per-frame cost when `videos.is_empty()`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use nux_kernels::css_layout::replaced::resolve_replaced_size;
@@ -19,6 +19,7 @@ use nux_render_api::{BlendMode, ImageSampler, RenderImage};
 use taffy::LayoutInput;
 use taffy::prelude::{Size, Style};
 
+use crate::compact_map::{CompactStringU32Map, CompactU64HashMap};
 use crate::id::{NodeIdx, VideoId};
 use crate::media::{
     ImageFit, PROP_IMAGE_ASSET_ID, PROP_IMAGE_FIT, PROP_IMAGE_ORIGIN_X, PROP_IMAGE_ORIGIN_Y,
@@ -363,10 +364,10 @@ pub struct VideoAdvanceStats {
 
 /// Flat pool of `Video` nodes and `VideoAsset` registrations.
 pub struct VideoTable {
-    assets: HashMap<u32, VideoAssetEntry>,
-    asset_names: HashMap<String, u32>,
-    posters: HashMap<u32, Rc<dyn RenderImage>>,
-    poster_names: HashMap<String, u32>,
+    assets: CompactU64HashMap<u32, VideoAssetEntry>,
+    asset_names: CompactStringU32Map<u32>,
+    posters: CompactU64HashMap<u32, Rc<dyn RenderImage>>,
+    poster_names: CompactStringU32Map<u32>,
     videos: Vec<VideoEntry>,
     free_videos: Vec<VideoId>,
 }
@@ -374,10 +375,10 @@ pub struct VideoTable {
 impl VideoTable {
     pub fn new() -> Self {
         Self {
-            assets: HashMap::new(),
-            asset_names: HashMap::new(),
-            posters: HashMap::new(),
-            poster_names: HashMap::new(),
+            assets: CompactU64HashMap::new(),
+            asset_names: CompactStringU32Map::new(),
+            posters: CompactU64HashMap::new(),
+            poster_names: CompactStringU32Map::new(),
             videos: Vec::new(),
             free_videos: Vec::new(),
         }
@@ -520,7 +521,7 @@ impl VideoTable {
     /// Look up the current decoded frame (or poster) for a named video asset
     /// (for `ShaderInputVideo`).
     pub fn render_image_by_name(&self, name: &str) -> Option<&dyn RenderImage> {
-        let &asset_id = self.asset_names.get(name)?;
+        let asset_id = self.asset_names.get(name)?;
         self.render_image_by_asset_id(asset_id)
     }
 
@@ -804,7 +805,6 @@ impl VideoTable {
                 let found = self
                     .asset_names
                     .get(name)
-                    .copied()
                     .and_then(|aid| self.assets.get(&aid).map(|a| (aid, Some(a.duration))))
                     .or_else(|| {
                         self.assets
@@ -823,7 +823,7 @@ impl VideoTable {
             (PROP_VIDEO_POSTER_ASSET_ID, BorrowedValue::Unsigned(pid)) => Some(pid),
             (PROP_VIDEO_POSTER_ASSET_ID, BorrowedValue::Asset("")) => Some(u32::MAX),
             (PROP_VIDEO_POSTER_ASSET_ID, BorrowedValue::Asset(name)) => {
-                self.poster_names.get(name).copied()
+                self.poster_names.get(name)
             }
             _ => None,
         };

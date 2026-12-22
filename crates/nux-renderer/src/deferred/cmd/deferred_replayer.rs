@@ -2,7 +2,7 @@
 use super::{
     canvas_schedule::{live_segments, schedule_canvases},
     deferred_cmd::replay_render_commands_with_optional_factory,
-    deferred_session::{DeferredSegment, DeferredSession, SegmentTarget},
+    deferred_session::{DeferredSegment, DeferredSession, SegmentTarget, U64SlotMap},
     gpu_census::{GpuCensus, take_gpu_census},
     render_handle::{CANVAS_HANDLE_FLAG, CANVAS_HANDLE_MASK, INVALID_RENDER_HANDLE},
     render_replay::*,
@@ -301,7 +301,7 @@ impl DeferredReplayer {
             // and future ORE segments are never drained before their producers.
             let mut ore_cursor = 0usize;
             let mut screens: Vec<&DeferredSegment> = Vec::new();
-            let mut canvas_state: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+            let mut canvas_state: U64SlotMap<Vec<Vec<u8>>> = U64SlotMap::new();
             let mut any_canvas = false;
             let empty_canvas_bracket_bytes =
                 2 + super::render_commands::payload_size_of(
@@ -359,8 +359,7 @@ impl DeferredReplayer {
                         preserve_next_canvas.set(false);
                         record_canvas_state_ops(
                             canvas_state
-                                .entry(segment.target_id)
-                                .or_insert_with(|| vec![Vec::new()]),
+                                .get_or_insert_with(segment.target_id, || vec![Vec::new()]),
                             seg_bytes,
                         );
                         let content_renderer = open_content.borrow().1.clone();
@@ -406,11 +405,12 @@ impl DeferredReplayer {
             }
             // Phase B: Replay screen segments (and any trailing un-flushed ORE tail
             // strictly after a screen frame has been successfully opened).
-            let mut open_screens: HashMap<u64, Option<RendererOwner>> = HashMap::new();
+            let mut open_screens: U64SlotMap<Option<RendererOwner>> = U64SlotMap::new();
             for segment in &screens {
                 let screen = open_screens
-                    .entry(segment.target_id)
-                    .or_insert_with(|| sink.borrow_mut().begin_screen_frame(segment.target_id))
+                    .get_or_insert_with(segment.target_id, || {
+                        sink.borrow_mut().begin_screen_frame(segment.target_id)
+                    })
                     .clone();
                 if screen.is_some() && ore_cursor < ore_commands.len() {
                     replay_ore_slice(
@@ -449,8 +449,7 @@ impl DeferredReplayer {
             if open_screens.is_empty() && (any_canvas || !ore_commands.is_empty()) {
                 let target = sink.borrow_mut().default_screen_target();
                 let screen = open_screens
-                    .entry(target)
-                    .or_insert_with(|| sink.borrow_mut().begin_screen_frame(target))
+                    .get_or_insert_with(target, || sink.borrow_mut().begin_screen_frame(target))
                     .clone();
                 if screen.is_some() && ore_cursor < ore_commands.len() {
                     replay_ore_slice(
@@ -470,14 +469,13 @@ impl DeferredReplayer {
         } else {
             let live = live_segments(segments);
             let mut screens = Vec::new();
-            let mut canvas_ranges: HashMap<u64, Vec<&DeferredSegment>> = HashMap::new();
+            let mut canvas_ranges: U64SlotMap<Vec<&DeferredSegment>> = U64SlotMap::new();
             for segment in &live {
                 if segment.target == SegmentTarget::Screen {
                     screens.push(segment);
                 } else {
                     canvas_ranges
-                        .entry(segment.target_id)
-                        .or_default()
+                        .get_or_insert_with(segment.target_id, Vec::new)
                         .push(segment);
                 }
             }
@@ -492,15 +490,17 @@ impl DeferredReplayer {
                 }
             }
             for canvas_id in schedule.order {
-                for segment in &canvas_ranges[&canvas_id] {
-                    replay_render_commands(
-                        &mut factory,
-                        None,
-                        &commands[segment.begin as usize..segment.end as usize],
-                        blobs,
-                        &mut self.table,
-                        &mut hooks,
-                    );
+                if let Some(segs) = canvas_ranges.get(&canvas_id) {
+                    for segment in segs {
+                        replay_render_commands(
+                            &mut factory,
+                            None,
+                            &commands[segment.begin as usize..segment.end as usize],
+                            blobs,
+                            &mut self.table,
+                            &mut hooks,
+                        );
+                    }
                 }
                 let content_renderer = open_content.borrow().1.clone();
                 if let Some(renderer) = content_renderer {
@@ -511,7 +511,7 @@ impl DeferredReplayer {
                 *open_content.borrow_mut() = (INVALID_RENDER_HANDLE, None);
             }
             let mut ore_replayed = false;
-            let mut open_screens: HashMap<u64, Option<RendererOwner>> = HashMap::new();
+            let mut open_screens: U64SlotMap<Option<RendererOwner>> = U64SlotMap::new();
             for segment in screens {
                 let screen = open_screen_and_ore(
                     segment.target_id,
@@ -716,7 +716,7 @@ fn replay_ore_slice(
 fn open_screen_and_ore(
     target: u64,
     sink: &RefCell<&mut dyn DeferredFrameSink>,
-    screens: &mut HashMap<u64, Option<RendererOwner>>,
+    screens: &mut U64SlotMap<Option<RendererOwner>>,
     ore_replayed: &mut bool,
     commands: &[u8],
     blobs: &[u8],
@@ -728,8 +728,7 @@ fn open_screen_and_ore(
     ore_caps: &ReplayCaps,
 ) -> Option<RendererOwner> {
     let screen = screens
-        .entry(target)
-        .or_insert_with(|| sink.borrow_mut().begin_screen_frame(target))
+        .get_or_insert_with(target, || sink.borrow_mut().begin_screen_frame(target))
         .clone();
     // Ore commands may depend on this frame's screen command buffer.
     // Never consume them when the host failed to open that screen.

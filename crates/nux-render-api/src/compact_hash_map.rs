@@ -1,0 +1,959 @@
+//! Minimal monomorphization-collapsed hash maps and sets backed by concrete
+//! `HashMap<u64, u32>` and `HashMap<String, u32>` key indexes.
+//!
+//! Sharing these concrete `HashMap` types across crates lets fat LTO
+//! deduplicate `hashbrown::RawTable` machinery workspace-wide with zero
+//! `unsafe` code, pointer-sized inline footprint when empty, and O(1) ops.
+
+use std::collections::{HashMap, hash_map};
+use std::marker::PhantomData;
+
+pub(crate) trait CompactU64Key: Copy {
+    fn to_u64(self) -> u64;
+    fn from_u64(raw: u64) -> Self;
+}
+
+impl CompactU64Key for u64 {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        self
+    }
+    #[inline]
+    fn from_u64(raw: u64) -> Self {
+        raw
+    }
+}
+
+impl CompactU64Key for u32 {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        u64::from(self)
+    }
+    #[inline]
+    fn from_u64(raw: u64) -> Self {
+        raw as u32
+    }
+}
+
+impl CompactU64Key for u8 {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        u64::from(self)
+    }
+    #[inline]
+    fn from_u64(raw: u64) -> Self {
+        raw as u8
+    }
+}
+
+impl CompactU64Key for usize {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        self as u64
+    }
+    #[inline]
+    fn from_u64(raw: u64) -> Self {
+        raw as usize
+    }
+}
+
+impl CompactU64Key for (u32, u32) {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        (u64::from(self.0) << 32) | u64::from(self.1)
+    }
+    #[inline]
+    fn from_u64(raw: u64) -> Self {
+        ((raw >> 32) as u32, raw as u32)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SlotTarget {
+    Existing(usize),
+    Reuse(usize),
+    Push,
+}
+
+struct U64KeysIter<'a>(Option<hash_map::Keys<'a, u64, u32>>);
+
+impl Iterator for U64KeysIter<'_> {
+    type Item = u64;
+
+    #[inline]
+    fn next(&mut self) -> Option<u64> {
+        self.0.as_mut()?.next().copied()
+    }
+}
+
+struct U64MapIter<'a, V> {
+    index: Option<hash_map::Iter<'a, u64, u32>>,
+    slots: &'a [Option<V>],
+}
+
+impl<'a, V> Iterator for U64MapIter<'a, V> {
+    type Item = (u64, &'a V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let iter = self.index.as_mut()?;
+        for (&k, &slot) in iter.by_ref() {
+            if let Some(v) = usize::try_from(slot)
+                .ok()
+                .and_then(|idx| self.slots.get(idx))
+                .and_then(Option::as_ref)
+            {
+                return Some((k, v));
+            }
+        }
+        None
+    }
+}
+
+struct StringKeysIter<'a>(Option<hash_map::Keys<'a, String, u32>>);
+
+impl<'a> Iterator for StringKeysIter<'a> {
+    type Item = &'a String;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a String> {
+        self.0.as_mut()?.next()
+    }
+}
+
+#[derive(Debug, Default)]
+struct U64HashIndex(HashMap<u64, u32>);
+
+#[allow(dead_code)]
+impl U64HashIndex {
+    #[inline]
+    fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline(never)]
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline(never)]
+    fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+
+    #[inline(never)]
+    fn get(&self, key: u64) -> Option<u32> {
+        self.0.get(&key).copied()
+    }
+
+    #[inline(never)]
+    fn remove(&mut self, key: u64) -> Option<u32> {
+        self.0.remove(&key)
+    }
+
+    #[inline(never)]
+    fn get_slot(&self, key: u64) -> Option<usize> {
+        usize::try_from(*self.0.get(&key)?).ok()
+    }
+
+    #[inline(never)]
+    fn allocate_slot(
+        &mut self,
+        free: &mut Vec<u32>,
+        slots_len: usize,
+        key: u64,
+    ) -> Option<SlotTarget> {
+        match self.0.entry(key) {
+            hash_map::Entry::Occupied(occupied) => usize::try_from(*occupied.get())
+                .ok()
+                .map(SlotTarget::Existing),
+            hash_map::Entry::Vacant(vacant) => {
+                if let Some(reused) = free.pop() {
+                    if let Ok(idx) = usize::try_from(reused) {
+                        vacant.insert(reused);
+                        Some(SlotTarget::Reuse(idx))
+                    } else {
+                        None
+                    }
+                } else {
+                    let slot = u32::try_from(slots_len).ok()?;
+                    vacant.insert(slot);
+                    Some(SlotTarget::Push)
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn release_slot(&mut self, free: &mut Vec<u32>, key: u64) -> Option<usize> {
+        let slot = self.0.remove(&key)?;
+        let idx = usize::try_from(slot).ok()?;
+        free.push(slot);
+        Some(idx)
+    }
+
+    #[inline(never)]
+    fn reserve_slot(&mut self, key: u64, candidate_slot: u32) -> Result<u32, u32> {
+        match self.0.entry(key) {
+            hash_map::Entry::Occupied(occupied) => Ok(*occupied.get()),
+            hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(candidate_slot);
+                Err(candidate_slot)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn retain_dyn(&mut self, keep: &mut dyn FnMut(u64, &mut u32) -> bool) {
+        self.0.retain(|&k, slot| keep(k, slot));
+    }
+
+    #[inline]
+    fn iter(&self) -> hash_map::Iter<'_, u64, u32> {
+        self.0.iter()
+    }
+
+    #[inline]
+    fn keys(&self) -> hash_map::Keys<'_, u64, u32> {
+        self.0.keys()
+    }
+
+    #[inline]
+    fn values(&self) -> hash_map::Values<'_, u64, u32> {
+        self.0.values()
+    }
+}
+
+impl Clone for U64HashIndex {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+#[derive(Debug)]
+struct CompactU64HashMapInner<V> {
+    index: U64HashIndex,
+    slots: Vec<Option<V>>,
+    free: Vec<u32>,
+}
+
+impl<V> CompactU64HashMapInner<V> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            index: U64HashIndex::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CompactU64RawHashMap<V> {
+    inner: Option<Box<CompactU64HashMapInner<V>>>,
+}
+
+impl<V> Default for CompactU64RawHashMap<V> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V: Clone> Clone for CompactU64RawHashMap<V> {
+    fn clone(&self) -> Self {
+        match self.inner.as_deref() {
+            Some(inner) if !inner.index.is_empty() => Self {
+                inner: Some(Box::new(CompactU64HashMapInner {
+                    index: inner.index.clone(),
+                    slots: inner.slots.clone(),
+                    free: inner.free.clone(),
+                })),
+            },
+            _ => Self::new(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<V> CompactU64RawHashMap<V> {
+    #[inline]
+    const fn new() -> Self {
+        Self { inner: None }
+    }
+
+    #[inline(never)]
+    fn alloc_inner(&mut self) -> &mut CompactU64HashMapInner<V> {
+        self.inner
+            .get_or_insert_with(|| Box::new(CompactU64HashMapInner::new()))
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inner.as_deref().map_or(0, |inner| inner.index.len())
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inner
+            .as_deref()
+            .is_none_or(|inner| inner.index.is_empty())
+    }
+
+    fn clear(&mut self) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.index.clear();
+            inner.slots.clear();
+            inner.free.clear();
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
+        let inner = self.alloc_inner();
+        inner.index.reserve(additional);
+        inner.slots.reserve(additional);
+    }
+
+    #[inline]
+    fn contains_key(&self, key: u64) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| inner.index.get(key).is_some())
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<&V> {
+        let inner = self.inner.as_deref()?;
+        let idx = inner.index.get_slot(key)?;
+        inner.slots.get(idx)?.as_ref()
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: u64) -> Option<&mut V> {
+        let inner = self.inner.as_deref_mut()?;
+        let idx = inner.index.get_slot(key)?;
+        inner.slots.get_mut(idx)?.as_mut()
+    }
+
+    fn insert(&mut self, key: u64, value: V) -> Option<V> {
+        let inner = self.alloc_inner();
+        match inner
+            .index
+            .allocate_slot(&mut inner.free, inner.slots.len(), key)?
+        {
+            SlotTarget::Existing(idx) | SlotTarget::Reuse(idx) => {
+                inner.slots.get_mut(idx)?.replace(value)
+            }
+            SlotTarget::Push => {
+                inner.slots.push(Some(value));
+                None
+            }
+        }
+    }
+
+    fn insert_at(&mut self, key: u64, value: V) -> Option<&mut V> {
+        let inner = self.alloc_inner();
+        match inner
+            .index
+            .allocate_slot(&mut inner.free, inner.slots.len(), key)?
+        {
+            SlotTarget::Existing(idx) => inner.slots.get_mut(idx)?.as_mut(),
+            SlotTarget::Reuse(idx) => Some(inner.slots.get_mut(idx)?.insert(value)),
+            SlotTarget::Push => {
+                inner.slots.push(Some(value));
+                inner.slots.last_mut()?.as_mut()
+            }
+        }
+    }
+
+    #[inline]
+    fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: u64, make: F) -> Option<&mut V> {
+        if let Some(idx) = self.inner.as_deref().and_then(|i| i.index.get_slot(key)) {
+            return self.inner.as_deref_mut()?.slots.get_mut(idx)?.as_mut();
+        }
+        self.insert_at(key, make())
+    }
+
+    fn remove(&mut self, key: u64) -> Option<V> {
+        let inner = self.inner.as_deref_mut()?;
+        let idx = inner.index.release_slot(&mut inner.free, key)?;
+        inner.slots.get_mut(idx)?.take()
+    }
+
+    fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(u64, &mut V) -> bool,
+    {
+        let Some(inner) = self.inner.as_deref_mut() else {
+            return;
+        };
+        let slots = &mut inner.slots;
+        let free = &mut inner.free;
+        inner.index.retain_dyn(&mut |key, slot| {
+            let slot_idx = *slot;
+            let Some(idx) = usize::try_from(slot_idx).ok() else {
+                return false;
+            };
+            let Some(cell) = slots.get_mut(idx) else {
+                return false;
+            };
+            let Some(val) = cell.as_mut() else {
+                return false;
+            };
+            if f(key, val) {
+                true
+            } else {
+                *cell = None;
+                free.push(slot_idx);
+                false
+            }
+        });
+    }
+
+    #[inline]
+    fn iter(&self) -> U64MapIter<'_, V> {
+        match self.inner.as_deref() {
+            Some(inner) => U64MapIter {
+                index: Some(inner.index.iter()),
+                slots: &inner.slots,
+            },
+            None => U64MapIter {
+                index: None,
+                slots: &[],
+            },
+        }
+    }
+
+    #[inline]
+    fn keys(&self) -> U64KeysIter<'_> {
+        U64KeysIter(self.inner.as_deref().map(|inner| inner.index.keys()))
+    }
+
+    #[inline]
+    fn values(&self) -> std::iter::Flatten<std::slice::Iter<'_, Option<V>>> {
+        self.inner
+            .as_deref()
+            .map_or(&[][..], |inner| inner.slots.as_slice())
+            .iter()
+            .flatten()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CompactU64HashMap<K, V> {
+    raw: CompactU64RawHashMap<V>,
+    _key: PhantomData<K>,
+}
+
+impl<K, V> Default for CompactU64HashMap<K, V> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V: Clone> Clone for CompactU64HashMap<K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            raw: self.raw.clone(),
+            _key: PhantomData,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<K, V> CompactU64HashMap<K, V> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            raw: CompactU64RawHashMap::new(),
+            _key: PhantomData,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<K: CompactU64Key, V> CompactU64HashMap<K, V> {
+    #[inline]
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        let mut map = Self::new();
+        map.reserve(cap);
+        map
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.raw.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.raw.clear();
+    }
+
+    #[inline]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.raw.reserve(additional);
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, key: &K) -> bool {
+        self.raw.contains_key(key.to_u64())
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+        self.raw.get(key.to_u64())
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.raw.get_mut(key.to_u64())
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
+        self.raw.insert(key.to_u64(), value)
+    }
+
+    #[inline]
+    pub(crate) fn get_or_insert_with<F: FnOnce() -> V>(
+        &mut self,
+        key: K,
+        make: F,
+    ) -> Option<&mut V> {
+        self.raw.get_or_insert_with(key.to_u64(), make)
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+        self.raw.remove(key.to_u64())
+    }
+
+    #[inline]
+    pub(crate) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(K, &mut V) -> bool,
+    {
+        self.raw.retain(|raw_k, v| f(K::from_u64(raw_k), v));
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (K, &V)> + '_ {
+        self.raw.iter().map(|(raw_k, v)| (K::from_u64(raw_k), v))
+    }
+
+    #[inline]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = K> + '_ {
+        self.raw.keys().map(K::from_u64)
+    }
+
+    #[inline]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> + '_ {
+        self.raw.values()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CompactU64HashSet<K> {
+    inner: Option<Box<U64HashIndex>>,
+    _key: PhantomData<K>,
+}
+
+impl<K> Default for CompactU64HashSet<K> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K> Clone for CompactU64HashSet<K> {
+    fn clone(&self) -> Self {
+        match self.inner.as_deref() {
+            Some(inner) if !inner.is_empty() => Self {
+                inner: Some(Box::new(inner.clone())),
+                _key: PhantomData,
+            },
+            _ => Self::new(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<K> CompactU64HashSet<K> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: None,
+            _key: PhantomData,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<K: CompactU64Key> CompactU64HashSet<K> {
+    #[inline(never)]
+    fn alloc_inner(&mut self) -> &mut U64HashIndex {
+        self.inner
+            .get_or_insert_with(|| Box::new(U64HashIndex::new()))
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, key: &K) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| inner.get(key.to_u64()).is_some())
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: K) -> bool {
+        self.alloc_inner().reserve_slot(key.to_u64(), 0).is_err()
+    }
+
+    pub(crate) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(K) -> bool,
+    {
+        let Some(inner) = self.inner.as_deref_mut() else {
+            return;
+        };
+        inner.retain_dyn(&mut |raw_k, _| f(K::from_u64(raw_k)));
+    }
+}
+
+#[derive(Debug, Default)]
+struct StringHashIndex(HashMap<String, u32>);
+
+impl StringHashIndex {
+    #[inline]
+    fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline(never)]
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline(never)]
+    fn get(&self, key: &str) -> Option<u32> {
+        self.0.get(key).copied()
+    }
+
+    #[inline(never)]
+    fn remove(&mut self, key: &str) -> Option<u32> {
+        self.0.remove(key)
+    }
+
+    #[inline(never)]
+    fn get_slot(&self, key: &str) -> Option<usize> {
+        usize::try_from(*self.0.get(key)?).ok()
+    }
+
+    #[inline(never)]
+    fn allocate_slot(
+        &mut self,
+        free: &mut Vec<u32>,
+        slots_len: usize,
+        key: String,
+    ) -> Option<SlotTarget> {
+        match self.0.entry(key) {
+            hash_map::Entry::Occupied(occupied) => usize::try_from(*occupied.get())
+                .ok()
+                .map(SlotTarget::Existing),
+            hash_map::Entry::Vacant(vacant) => {
+                if let Some(reused) = free.pop() {
+                    if let Ok(idx) = usize::try_from(reused) {
+                        vacant.insert(reused);
+                        Some(SlotTarget::Reuse(idx))
+                    } else {
+                        None
+                    }
+                } else {
+                    let slot = u32::try_from(slots_len).ok()?;
+                    vacant.insert(slot);
+                    Some(SlotTarget::Push)
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn release_slot(&mut self, free: &mut Vec<u32>, key: &str) -> Option<usize> {
+        let slot = self.0.remove(key)?;
+        let idx = usize::try_from(slot).ok()?;
+        free.push(slot);
+        Some(idx)
+    }
+
+    #[inline(never)]
+    fn reserve_slot(&mut self, key: String, candidate_slot: u32) -> Result<u32, u32> {
+        match self.0.entry(key) {
+            hash_map::Entry::Occupied(occupied) => Ok(*occupied.get()),
+            hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(candidate_slot);
+                Err(candidate_slot)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn retain_dyn(&mut self, keep: &mut dyn FnMut(&str, &mut u32) -> bool) {
+        self.0.retain(|k, slot| keep(k.as_str(), slot));
+    }
+
+    #[inline]
+    fn keys(&self) -> hash_map::Keys<'_, String, u32> {
+        self.0.keys()
+    }
+}
+
+impl Clone for StringHashIndex {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+#[derive(Debug)]
+struct CompactStringHashMapInner<V> {
+    index: StringHashIndex,
+    slots: Vec<Option<V>>,
+    free: Vec<u32>,
+}
+
+impl<V> CompactStringHashMapInner<V> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            index: StringHashIndex::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CompactStringHashMap<V> {
+    inner: Option<Box<CompactStringHashMapInner<V>>>,
+}
+
+impl<V> Default for CompactStringHashMap<V> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V: Clone> Clone for CompactStringHashMap<V> {
+    fn clone(&self) -> Self {
+        match self.inner.as_deref() {
+            Some(inner) if !inner.index.is_empty() => Self {
+                inner: Some(Box::new(CompactStringHashMapInner {
+                    index: inner.index.clone(),
+                    slots: inner.slots.clone(),
+                    free: inner.free.clone(),
+                })),
+            },
+            _ => Self::new(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<V> CompactStringHashMap<V> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { inner: None }
+    }
+
+    #[inline(never)]
+    fn alloc_inner(&mut self) -> &mut CompactStringHashMapInner<V> {
+        self.inner
+            .get_or_insert_with(|| Box::new(CompactStringHashMapInner::new()))
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner
+            .as_deref()
+            .is_none_or(|inner| inner.index.is_empty())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.index.clear();
+            inner.slots.clear();
+            inner.free.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, key: &str) -> Option<&V> {
+        let inner = self.inner.as_deref()?;
+        let idx = inner.index.get_slot(key)?;
+        inner.slots.get(idx)?.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        let inner = self.inner.as_deref_mut()?;
+        let idx = inner.index.get_slot(key)?;
+        inner.slots.get_mut(idx)?.as_mut()
+    }
+
+    pub(crate) fn insert(&mut self, key: String, value: V) -> Option<V> {
+        let inner = self.alloc_inner();
+        match inner
+            .index
+            .allocate_slot(&mut inner.free, inner.slots.len(), key)?
+        {
+            SlotTarget::Existing(idx) | SlotTarget::Reuse(idx) => {
+                inner.slots.get_mut(idx)?.replace(value)
+            }
+            SlotTarget::Push => {
+                inner.slots.push(Some(value));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> Option<V> {
+        let inner = self.inner.as_deref_mut()?;
+        let idx = inner.index.release_slot(&mut inner.free, key)?;
+        inner.slots.get_mut(idx)?.take()
+    }
+
+    pub(crate) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&str, &mut V) -> bool,
+    {
+        let Some(inner) = self.inner.as_deref_mut() else {
+            return;
+        };
+        let slots = &mut inner.slots;
+        let free = &mut inner.free;
+        inner.index.retain_dyn(&mut |key, slot| {
+            let slot_idx = *slot;
+            let Some(idx) = usize::try_from(slot_idx).ok() else {
+                return false;
+            };
+            let Some(cell) = slots.get_mut(idx) else {
+                return false;
+            };
+            let Some(val) = cell.as_mut() else {
+                return false;
+            };
+            if f(key, val) {
+                true
+            } else {
+                *cell = None;
+                free.push(slot_idx);
+                false
+            }
+        });
+    }
+
+    #[inline]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> + '_ {
+        StringKeysIter(self.inner.as_deref().map(|inner| inner.index.keys()))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CompactStringHashSet {
+    inner: Option<Box<StringHashIndex>>,
+}
+
+impl Clone for CompactStringHashSet {
+    fn clone(&self) -> Self {
+        match self.inner.as_deref() {
+            Some(inner) if !inner.is_empty() => Self {
+                inner: Some(Box::new(inner.clone())),
+            },
+            _ => Self::new(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl CompactStringHashSet {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { inner: None }
+    }
+
+    #[inline(never)]
+    fn alloc_inner(&mut self) -> &mut StringHashIndex {
+        self.inner
+            .get_or_insert_with(|| Box::new(StringHashIndex::new()))
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| inner.get(key).is_some())
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: String) -> bool {
+        self.alloc_inner().reserve_slot(key, 0).is_err()
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, key: &str) -> bool {
+        self.inner
+            .as_deref_mut()
+            .is_some_and(|inner| inner.remove(key).is_some())
+    }
+
+    pub(crate) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let Some(inner) = self.inner.as_deref_mut() else {
+            return;
+        };
+        inner.retain_dyn(&mut |key, _| f(key));
+    }
+}

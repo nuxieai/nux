@@ -5,12 +5,12 @@ use std::{collections::HashMap, rc::Rc};
 
 #[derive(Default)]
 pub struct ForeignImageRegistry {
-    ids: HashMap<usize, u32>,
+    ids: HashMap<u64, u32>,
     images: Vec<Rc<dyn RenderImage>>,
 }
 impl ForeignImageRegistry {
     pub fn image_draw_id(&mut self, image: &dyn RenderImage) -> u32 {
-        let key = image.image_identity();
+        let key = image.image_identity() as u64;
         let id = *self.ids.entry(key).or_insert_with(|| {
             let id = self.images.len();
             assert!(id <= HANDLE_FOREIGN_MASK as usize);

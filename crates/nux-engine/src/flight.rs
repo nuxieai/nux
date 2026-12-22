@@ -16,6 +16,7 @@ use std::rc::Rc;
 use nux_kernels::math::{mat2d::Mat2D, vec2d::Vec2D};
 use nux_render_api::ColorInt;
 
+use crate::compact_map::CompactU64HashMap;
 use crate::draw_order::DrawOrder;
 use crate::id::{BoxId, NodeId, NodeIdx};
 use crate::layout::LayoutTable;
@@ -385,28 +386,28 @@ pub struct FlightTable {
     active_surface: Vec<ActiveSurfaceFlight>,
     active_keyed: Vec<KeyedSpringFlight>,
     completed_keyed: Vec<NodeIdx>,
-    render_overrides: HashMap<NodeIdx, FlightRenderOverride>,
+    render_overrides: CompactU64HashMap<NodeIdx, FlightRenderOverride>,
     /// Pre-move resting world rectangles captured right before `CommandRecord::Move`
     /// reparents a live node (used when a carried `transferable` component flies
     /// back from a vacated leaving row via `BeginFlights` with `from == to`).
-    recently_moved: HashMap<NodeIdx, WorldRect>,
+    recently_moved: CompactU64HashMap<NodeIdx, WorldRect>,
     /// Pre-move CSS paint-order anchors captured right before a cross-row
     /// `CommandRecord::Move` detaches a live node from its departed row.
-    recently_moved_slots: HashMap<NodeIdx, PreMoveAnchor>,
+    recently_moved_slots: CompactU64HashMap<NodeIdx, PreMoveAnchor>,
     /// Per-frame shared paint-order snapshots keyed by scope root (`departed_row`
     /// or `NodeIdx::ROOT`) so multiple transfers out of the same row compute CSS
     /// paint order only once.
-    departed_row_snapshots: HashMap<NodeIdx, Rc<DepartedRowSnapshot>>,
+    departed_row_snapshots: CompactU64HashMap<NodeIdx, Rc<DepartedRowSnapshot>>,
     /// Per-frame cached row isolation flags `(collects_z0, collects_nonzero, collects_above)`
     /// keyed by departed row root so batch transfers skip repeated child shader scans.
-    departed_row_isolation: HashMap<NodeIdx, (bool, bool, bool)>,
+    departed_row_isolation: CompactU64HashMap<NodeIdx, (bool, bool, bool)>,
     /// Monotonic snapshot generation counter within the current frame.
     snapshot_gen_counter: u32,
     /// Live lifted poses preserved when `on_node_dropped` prunes an active flight
     /// whose sibling endpoint or row root was dropped in the same frame before an
     /// interrupting `BeginFlights` replaces the lift (so `f.element` keeps its
     /// exact mid-flight departure pose regardless of Drop/Move command order).
-    interrupted_by_drop: HashMap<NodeIdx, WorldRect>,
+    interrupted_by_drop: CompactU64HashMap<NodeIdx, WorldRect>,
 }
 
 impl FlightTable {
@@ -421,13 +422,13 @@ impl FlightTable {
             active_surface: Vec::new(),
             active_keyed: Vec::new(),
             completed_keyed: Vec::new(),
-            render_overrides: HashMap::new(),
-            recently_moved: HashMap::new(),
-            recently_moved_slots: HashMap::new(),
-            departed_row_snapshots: HashMap::new(),
-            departed_row_isolation: HashMap::new(),
+            render_overrides: CompactU64HashMap::new(),
+            recently_moved: CompactU64HashMap::new(),
+            recently_moved_slots: CompactU64HashMap::new(),
+            departed_row_snapshots: CompactU64HashMap::new(),
+            departed_row_isolation: CompactU64HashMap::new(),
             snapshot_gen_counter: 0,
-            interrupted_by_drop: HashMap::new(),
+            interrupted_by_drop: CompactU64HashMap::new(),
         }
     }
 
@@ -906,12 +907,13 @@ impl FlightTable {
             {
                 false
             } else {
-                let (collects_z0, collects_nonzero, collects_above) = *self
+                let (collects_z0, collects_nonzero, collects_above) = self
                     .departed_row_isolation
-                    .entry(departed_row)
-                    .or_insert_with(|| {
+                    .get_or_insert_with(departed_row, || {
                         draw_order.row_collection_flags(departed_row, tree, layout, shaders)
-                    });
+                    })
+                    .copied()
+                    .unwrap_or((false, false, false));
                 match row_boundary_key.layer {
                     3 => !collects_above,
                     0 => !collects_nonzero,
@@ -929,10 +931,9 @@ impl FlightTable {
             if let Some(scope_root_id) = tree.node_id(scope_root)
                 && let Some(paint_host_id) = tree.node_id(paint_host)
             {
-                let snapshot = self
+                if let Some(snapshot) = self
                     .departed_row_snapshots
-                    .entry(scope_root)
-                    .or_insert_with(|| {
+                    .get_or_insert_with(scope_root, || {
                         let snap_gen = self.snapshot_gen_counter;
                         self.snapshot_gen_counter = self.snapshot_gen_counter.wrapping_add(1);
                         Rc::new(draw_order.snapshot_row_paint_order(
@@ -943,8 +944,9 @@ impl FlightTable {
                             layout,
                             shaders,
                         ))
-                    });
-                if let Some(&departed_rank) = snapshot.rank_of.get(&node) {
+                    })
+                    && let Some(&departed_rank) = snapshot.rank_of.get(&node)
+                {
                     self.recently_moved_slots.insert(
                         node,
                         PreMoveAnchor {
@@ -967,7 +969,7 @@ impl FlightTable {
             .and_then(|f| f.live_end)
             .or_else(|| self.interrupted_by_drop.get(&node).copied())
         {
-            self.recently_moved.entry(node).or_insert(live);
+            let _ = self.recently_moved.get_or_insert_with(node, || live);
             return;
         }
         // Exclude the owning page row root (direct child of `NodeIdx::ROOT`)
@@ -977,7 +979,7 @@ impl FlightTable {
             sample_world_rect_stopping_before(node, old_row_root, tree, layout, transforms)
             && (rect.width > 0.0 || rect.height > 0.0)
         {
-            self.recently_moved.entry(node).or_insert(rect);
+            let _ = self.recently_moved.get_or_insert_with(node, || rect);
         }
     }
 
@@ -1098,7 +1100,7 @@ impl FlightTable {
                     && f.currently_lifted
                     && let Some(live) = f.live_end
                 {
-                    self.interrupted_by_drop.entry(element).or_insert(live);
+                    let _ = self.interrupted_by_drop.get_or_insert_with(element, || live);
                 }
                 if tree.is_idx_alive(element) && tree.kind(element).is_layout_box() {
                     layout.clear_flight_overrides(BoxId(tree.payload(element)));

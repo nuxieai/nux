@@ -1,7 +1,7 @@
 //! Reverse paint-order hit-testing, pressable state + pressed look overrides,
 //! keyboard focus management, and flat `TextInput` editing (`InputTable`).
 
-use std::collections::HashMap;
+use crate::compact_map::CompactU64HashMap;
 
 use nux_kernels::css_layout::paint::overflow_clip_contains;
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, vec2d::Vec2D};
@@ -607,7 +607,7 @@ pub struct InputTable {
     scroll_rejected: Vec<ScrollId>,
 
     /// Per-route interactive presentation drag constraints (`PROP_TRANSITION_DRAG_MODE`/`TRAVEL`).
-    transition_drags: HashMap<NodeIdx, TransitionDragConfig>,
+    transition_drags: CompactU64HashMap<NodeIdx, TransitionDragConfig>,
     /// Candidate presentation drag latched on `pointer_down`: `(node, config, resolved_travel)`.
     candidate_presentation_drag: Option<(NodeIdx, TransitionDragConfig, f32)>,
     /// True once the candidate presentation drag crossed slop and owns the pointer.
@@ -648,7 +648,7 @@ impl InputTable {
             pre_drag_velocity: VelocityEstimator::default(),
             pre_drag_impulse: ImpulseVelocityTracker::new(),
             scroll_rejected: Vec::new(),
-            transition_drags: HashMap::new(),
+            transition_drags: CompactU64HashMap::new(),
             candidate_presentation_drag: None,
             presentation_drag_active: false,
             presentation_drag_progress: 1.0,
@@ -668,7 +668,9 @@ impl InputTable {
         if mode == TransitionDragMode::None {
             return self.transition_drags.remove(&node).is_some();
         }
-        let entry = self.transition_drags.entry(node).or_default();
+        let Some(entry) = self.transition_drags.get_or_default(node) else {
+            return false;
+        };
         let changed = entry.mode != mode || entry.rtl != rtl;
         entry.mode = mode;
         entry.rtl = rtl;
@@ -682,7 +684,9 @@ impl InputTable {
         } else {
             0.0
         };
-        let entry = self.transition_drags.entry(node).or_default();
+        let Some(entry) = self.transition_drags.get_or_default(node) else {
+            return false;
+        };
         let changed = entry.travel.to_bits() != clamped.to_bits();
         entry.travel = clamped;
         changed

@@ -4,7 +4,7 @@
 //! `LayoutComponent` or `Artboard`) and drives [`FilterGpuCache`] for GPU execution.
 //! Zero per-frame cost when no box in the scene carries an active filter.
 
-use std::collections::HashMap;
+use crate::compact_map::CompactU64U32Map;
 
 use nux_render_api::{
     BackdropFilterSpec, ColorInt, ColorMatrix5x4, CssFilterSpec, DropShadowSpec, Factory,
@@ -240,7 +240,7 @@ impl BoxFilterEntry {
 pub struct FilterTable {
     entries: Vec<BoxFilterEntry>,
     free_ids: Vec<FilterId>,
-    owner_to_filter: HashMap<NodeIdx, FilterId>,
+    owner_to_filter: CompactU64U32Map<NodeIdx, FilterId>,
     gpu_cache: FilterGpuCache,
     pixel_ratio: f32,
     reduce_transparency: bool,
@@ -257,7 +257,7 @@ impl FilterTable {
         Self {
             entries: Vec::new(),
             free_ids: Vec::new(),
-            owner_to_filter: HashMap::new(),
+            owner_to_filter: CompactU64U32Map::new(),
             gpu_cache: FilterGpuCache::new(),
             pixel_ratio: 1.0,
             reduce_transparency: false,
@@ -335,7 +335,7 @@ impl FilterTable {
             entry.alive = false;
             entry.element_surface.clear();
             entry.backdrop_surface.clear();
-            if self.owner_to_filter.get(&entry.owner_node) == Some(&id) {
+            if self.owner_to_filter.get(&entry.owner_node) == Some(id) {
                 self.owner_to_filter.remove(&entry.owner_node);
             }
             self.free_ids.push(id);
@@ -352,7 +352,7 @@ impl FilterTable {
         if self.owner_to_filter.is_empty() {
             return None;
         }
-        self.owner_to_filter.get(&owner_node).copied()
+        self.owner_to_filter.get(&owner_node)
     }
 
     /// Returns the awake, non-collapsed `FilterId` for `owner_node` when it has

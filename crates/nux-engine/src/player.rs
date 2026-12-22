@@ -11,7 +11,7 @@
 //!   complete [`EngineStepOutput`] matching `nux_player_step`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +22,7 @@ use nux_kernels::math::aabb::Aabb;
 use nux_kernels::text::text_engine::FontRef;
 use nux_render_api::{Factory, RenderImage, Renderer};
 
+use crate::compact_map::CompactStringHashMap;
 use crate::draw_order::{DrawOp, InterleavedDrawOp};
 use crate::haptic::EngineHapticCommand;
 use crate::id::{NodeIdx, ObjectRef};
@@ -177,20 +178,20 @@ struct EngineAssetStore {
     models3d_revision: u64,
     next_asset_id: u32,
     fonts: Vec<StoredFont>,
-    font_by_name: HashMap<String, usize>,
+    font_by_name: CompactStringHashMap<usize>,
     default_font: Option<FontRef>,
     images: Vec<StoredImage>,
-    image_by_name: HashMap<String, usize>,
+    image_by_name: CompactStringHashMap<usize>,
     videos: Vec<StoredVideo>,
-    video_by_name: HashMap<String, usize>,
+    video_by_name: CompactStringHashMap<usize>,
     scripts: Vec<StoredScript>,
-    script_by_name: HashMap<String, usize>,
+    script_by_name: CompactStringHashMap<usize>,
     shaders: Vec<StoredShader>,
-    shader_by_name: HashMap<String, usize>,
+    shader_by_name: CompactStringHashMap<usize>,
     models3d: Vec<StoredModel3d>,
-    model3d_by_name: HashMap<String, usize>,
+    model3d_by_name: CompactStringHashMap<usize>,
     artboard_templates: Vec<ScriptArtboardTemplate>,
-    artboard_template_by_name: HashMap<String, usize>,
+    artboard_template_by_name: CompactStringHashMap<usize>,
 }
 
 impl EngineAssetStore {

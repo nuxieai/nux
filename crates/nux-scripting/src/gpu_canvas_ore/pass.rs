@@ -1,7 +1,6 @@
 //! ScriptedGPURenderPass command dispatch from lua_gpu.cpp.
 use super::pipeline::{BindGroup, Pipeline};
 use super::*;
-use crate::luau::FromLua;
 use nux_ore_metal::bind_group::{scriptDynamicOffsetAlignment, validateSetBindGroup};
 use nux_ore_metal::deferred_bind_groups::DeferredBindGroups;
 use nux_ore_metal::draw_bindings::DrawBindings;
@@ -125,10 +124,7 @@ fn ore_pass_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
         b"draw" => ore_pass_draw(ctx),
         b"drawIndexed" => ore_pass_draw_indexed(ctx),
         b"finish" => ore_pass_finish(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of GPURenderPass",
-            String::from_utf8_lossy(&method)
-        ))),
+        _ => Err(missing_method_err("GPURenderPass", &method)),
     }
 }
 
@@ -141,7 +137,7 @@ fn ore_pass_set_pipeline(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
         if !this.validate()? {
             return Ok(());
         }
-        let data = AnyUserData::from_lua(lua.from_vm_value(data)?, lua)?;
+        let data = vm_ud(lua, data)?;
         let pipeline = data.borrow::<Pipeline>()?;
         if pipeline.sample_count != this.sample_count {
             return Err(Error::runtime(format!(
@@ -180,14 +176,14 @@ fn ore_pass_set_vertex_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usiz
         if !this.validate()? {
             return Ok(());
         }
-        let slot = u32::from_lua(lua.from_vm_value(slot_val)?, lua)?;
+        let slot = vm_u32(lua, slot_val)?;
         if slot >= kMaxVertexBufferSlots {
             return Err(Error::runtime(vertex_slot_range_message(
                 kMaxVertexBufferSlots - 1,
                 slot,
             )));
         }
-        let data = AnyUserData::from_lua(lua.from_vm_value(data_val)?, lua)?;
+        let data = vm_ud(lua, data_val)?;
         let buffer = data.borrow::<Buffer>()?;
         if let Some(pass) = this.pass() {
             pass.setVertexBuffer(slot, Some(&buffer.resource), 0);
@@ -208,7 +204,7 @@ fn ore_pass_set_index_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usize
         if !this.validate()? {
             return Ok(());
         }
-        let data = AnyUserData::from_lua(lua.from_vm_value(data_val)?, lua)?;
+        let data = vm_ud(lua, data_val)?;
         let buffer = data.borrow::<Buffer>()?;
         let format = string_value(lua, lua.from_vm_value(format_val)?)?;
         if let Some(pass) = this.pass() {
@@ -238,8 +234,8 @@ fn ore_pass_set_bind_group(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
         if !this.validate()? {
             return Ok(());
         }
-        let group = u32::from_lua(lua.from_vm_value(group_val)?, lua)?;
-        let data = AnyUserData::from_lua(lua.from_vm_value(data_val)?, lua)?;
+        let group = vm_u32(lua, group_val)?;
+        let data = vm_ud(lua, data_val)?;
         let bg_cell = data.shared_cell::<BindGroup>()?;
         BindGroup::follow_cell(lua, &bg_cell)?;
         let bg = crate::SafeRefCell::safe_borrow(&*bg_cell)?;
@@ -332,10 +328,10 @@ fn ore_pass_set_viewport(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
         if !this.validate()? {
             return Ok(());
         }
-        let x = f32::from_lua(lua.from_vm_value(x_val)?, lua)?;
-        let y = f32::from_lua(lua.from_vm_value(y_val)?, lua)?;
-        let w = f32::from_lua(lua.from_vm_value(w_val)?, lua)?;
-        let h = f32::from_lua(lua.from_vm_value(h_val)?, lua)?;
+        let x = vm_f32(lua, x_val)?;
+        let y = vm_f32(lua, y_val)?;
+        let w = vm_f32(lua, w_val)?;
+        let h = vm_f32(lua, h_val)?;
         if let Some(pass) = this.pass() {
             pass.setViewport(x, y, w, h, 0.0, 1.0);
         }
@@ -356,10 +352,10 @@ fn ore_pass_set_scissor_rect(ctx: &mut HostCtx<'_>) -> std::result::Result<usize
         if !this.validate()? {
             return Ok(());
         }
-        let x = u32::from_lua(lua.from_vm_value(x_val)?, lua)?;
-        let y = u32::from_lua(lua.from_vm_value(y_val)?, lua)?;
-        let w = u32::from_lua(lua.from_vm_value(w_val)?, lua)?;
-        let h = u32::from_lua(lua.from_vm_value(h_val)?, lua)?;
+        let x = vm_u32(lua, x_val)?;
+        let y = vm_u32(lua, y_val)?;
+        let w = vm_u32(lua, w_val)?;
+        let h = vm_u32(lua, h_val)?;
         if let Some(pass) = this.pass() {
             pass.setScissorRect(x, y, w, h);
         }
@@ -377,7 +373,7 @@ fn ore_pass_set_stencil_reference(ctx: &mut HostCtx<'_>) -> std::result::Result<
         if !this.validate()? {
             return Ok(());
         }
-        let value = u32::from_lua(lua.from_vm_value(value)?, lua)?;
+        let value = vm_u32(lua, value)?;
         if let Some(pass) = this.pass() {
             pass.setStencilReference(value);
         }
@@ -398,10 +394,10 @@ fn ore_pass_set_blend_color(ctx: &mut HostCtx<'_>) -> std::result::Result<usize,
         if !this.validate()? {
             return Ok(());
         }
-        let r = f32::from_lua(lua.from_vm_value(r_val)?, lua)?;
-        let g = f32::from_lua(lua.from_vm_value(g_val)?, lua)?;
-        let b = f32::from_lua(lua.from_vm_value(b_val)?, lua)?;
-        let a = f32::from_lua(lua.from_vm_value(a_val)?, lua)?;
+        let r = vm_f32(lua, r_val)?;
+        let g = vm_f32(lua, g_val)?;
+        let b = vm_f32(lua, b_val)?;
+        let a = vm_f32(lua, a_val)?;
         if let Some(pass) = this.pass() {
             pass.setBlendColor(r, g, b, a);
         }
@@ -423,10 +419,10 @@ fn ore_pass_draw(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
             return Ok(());
         }
         this.require_pipeline()?;
-        let count = u32::from_lua(lua.from_vm_value(count_val)?, lua)?;
-        let instances = number_value(lua, lua.from_vm_value(instances_val)?, 1.0)? as u32;
-        let first = number_value(lua, lua.from_vm_value(first_val)?, 0.0)? as u32;
-        let first_instance = number_value(lua, lua.from_vm_value(first_instance_val)?, 0.0)? as u32;
+        let count = vm_u32(lua, count_val)?;
+        let instances = vm_num_default(lua, instances_val, 1.0)? as u32;
+        let first = vm_num_default(lua, first_val, 0.0)? as u32;
+        let first_instance = vm_num_default(lua, first_instance_val, 0.0)? as u32;
         let context = context(lua)?;
         let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
         if first_instance > 0 && ctx.featuresKnown() && !ctx.features().drawBaseInstance {
@@ -459,11 +455,11 @@ fn ore_pass_draw_indexed(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
             return Ok(());
         }
         this.require_pipeline()?;
-        let count = u32::from_lua(lua.from_vm_value(count_val)?, lua)?;
-        let instances = number_value(lua, lua.from_vm_value(instances_val)?, 1.0)? as u32;
-        let first = number_value(lua, lua.from_vm_value(first_val)?, 0.0)? as u32;
-        let base = number_value(lua, lua.from_vm_value(base_val)?, 0.0)? as i32;
-        let first_instance = number_value(lua, lua.from_vm_value(first_instance_val)?, 0.0)? as u32;
+        let count = vm_u32(lua, count_val)?;
+        let instances = vm_num_default(lua, instances_val, 1.0)? as u32;
+        let first = vm_num_default(lua, first_val, 0.0)? as u32;
+        let base = vm_num_default(lua, base_val, 0.0)? as i32;
+        let first_instance = vm_num_default(lua, first_instance_val, 0.0)? as u32;
         let context = context(lua)?;
         let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
         if ctx.featuresKnown() && !ctx.features().drawBaseInstance {

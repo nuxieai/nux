@@ -282,7 +282,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
         ));
     }
 
-    let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(passes.len());
+    let mut name_to_idx: Vec<(&str, usize)> = Vec::with_capacity(passes.len());
     for (idx, pass) in passes.iter().enumerate() {
         if pass.name.is_empty() {
             return Err(format!("pass {idx} has an empty name"));
@@ -299,9 +299,10 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
                 pass.name
             ));
         }
-        if name_to_idx.insert(pass.name.as_str(), idx).is_some() {
+        if name_to_idx.iter().any(|&(n, _)| n == pass.name.as_str()) {
             return Err(format!("duplicate pass name '{}'", pass.name));
         }
+        name_to_idx.push((pass.name.as_str(), idx));
         if pass.entry_point.is_empty() {
             return Err(format!("pass '{}' has an empty entry_point", pass.name));
         }
@@ -318,6 +319,13 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
                 pass.reads.len()
             ));
         }
+    }
+
+    fn find_pass_idx(name_to_idx: &[(&str, usize)], name: &str) -> Option<usize> {
+        name_to_idx
+            .iter()
+            .find(|&&(n, _)| n == name)
+            .map(|&(_, i)| i)
     }
 
     for pass in passes {
@@ -338,7 +346,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
                         pass.name
                     ));
                 }
-                if !name_to_idx.contains_key(target) {
+                if find_pass_idx(&name_to_idx, target).is_none() {
                     return Err(format!(
                         "pass '{}' reads unknown feedback pass '{target}'",
                         pass.name
@@ -352,7 +360,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
                     pass.name, pass.name
                 ));
             }
-            if !name_to_idx.contains_key(read.as_str()) {
+            if find_pass_idx(&name_to_idx, read.as_str()).is_none() {
                 return Err(format!("pass '{}' reads unknown pass '{read}'", pass.name));
             }
         }
@@ -379,7 +387,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
                 continue;
             }
             if let Some(target) = parse_pass_prev_read(read) {
-                if let Some(&dep_idx) = name_to_idx.get(target) {
+                if let Some(dep_idx) = find_pass_idx(&name_to_idx, target) {
                     feedback_mask[dep_idx] = true;
                     if !reachable[dep_idx] {
                         reachable[dep_idx] = true;
@@ -388,7 +396,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
                 }
                 continue;
             }
-            if let Some(&dep_idx) = name_to_idx.get(read.as_str())
+            if let Some(dep_idx) = find_pass_idx(&name_to_idx, read.as_str())
                 && !reachable[dep_idx]
             {
                 reachable[dep_idx] = true;
@@ -414,7 +422,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
     fn check_same_frame_cycles(
         idx: usize,
         passes: &[ShaderPassSpec],
-        name_to_idx: &HashMap<&str, usize>,
+        name_to_idx: &[(&str, usize)],
         state: &mut [u8],
     ) -> Result<(), String> {
         state[idx] = 1;
@@ -425,7 +433,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
             {
                 continue;
             }
-            if let Some(&dep_idx) = name_to_idx.get(read.as_str()) {
+            if let Some(dep_idx) = find_pass_idx(name_to_idx, read.as_str()) {
                 match state[dep_idx] {
                     1 => {
                         return Err(format!(
@@ -460,7 +468,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
         idx: usize,
         final_idx: usize,
         passes: &[ShaderPassSpec],
-        name_to_idx: &HashMap<&str, usize>,
+        name_to_idx: &[(&str, usize)],
         memo: &mut [Option<bool>],
     ) -> bool {
         if let Some(cached) = memo[idx] {
@@ -474,7 +482,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
             {
                 continue;
             }
-            if let Some(&dep_idx) = name_to_idx.get(read.as_str())
+            if let Some(dep_idx) = find_pass_idx(name_to_idx, read.as_str())
                 && (dep_idx == final_idx
                     || same_frame_depends_on_final(dep_idx, final_idx, passes, name_to_idx, memo))
             {
@@ -489,7 +497,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
     fn emit_topo(
         idx: usize,
         passes: &[ShaderPassSpec],
-        name_to_idx: &HashMap<&str, usize>,
+        name_to_idx: &[(&str, usize)],
         emitted: &mut [bool],
         execution_order: &mut Vec<usize>,
     ) {
@@ -504,7 +512,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
             {
                 continue;
             }
-            if let Some(&dep_idx) = name_to_idx.get(read.as_str()) {
+            if let Some(dep_idx) = find_pass_idx(name_to_idx, read.as_str()) {
                 emit_topo(dep_idx, passes, name_to_idx, emitted, execution_order);
             }
         }
@@ -523,7 +531,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
         {
             continue;
         }
-        if let Some(&dep_idx) = name_to_idx.get(read.as_str()) {
+        if let Some(dep_idx) = find_pass_idx(&name_to_idx, read.as_str()) {
             emit_topo(
                 dep_idx,
                 passes,

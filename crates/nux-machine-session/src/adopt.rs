@@ -7291,7 +7291,7 @@ pub(crate) fn adopt_session(
         new_device.disk.given = Some(migrated_given);
     }
 
-    let static_pictures: std::collections::HashSet<String> = plan
+    let static_pictures: CompactSet<String> = plan
         .assets()
         .iter()
         .filter_map(|asset| match asset {
@@ -7299,7 +7299,7 @@ pub(crate) fn adopt_session(
             _ => None,
         })
         .collect();
-    let static_videos: std::collections::HashSet<String> = plan
+    let static_videos: CompactSet<String> = plan
         .assets()
         .iter()
         .filter_map(|asset| match asset {

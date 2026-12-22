@@ -150,98 +150,87 @@ fn ore_canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
     let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"sampleCount".len())? else {
         return push_cached_method(ctx, ORE_CANVAS_METHODS_KEY, key);
     };
-    match key_bytes.as_slice() {
-        b"width" => {
-            let width = with_lent_lua_result(ctx, |lua| {
-                let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
-                this.satisfy_pending(lua)?;
-                Ok(this.width())
-            })?;
-            ctx.push(f64::from(width))?;
-            Ok(1)
+    enum CanvasProp {
+        Num(f64),
+        Str(&'static str),
+        UserData(Option<vm::AnyUserData>),
+        Method,
+    }
+    let key_slice = key_bytes.as_slice();
+    let prop = with_lent_lua_result(ctx, |lua| {
+        if !matches!(
+            key_slice,
+            b"width" | b"height" | b"image" | b"format" | b"sampleCount" | b"view"
+        ) {
+            return Ok(CanvasProp::Method);
         }
-        b"height" => {
-            let height = with_lent_lua_result(ctx, |lua| {
+        if key_slice == b"view" {
+            let (resource, charge) = {
                 let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
                 this.satisfy_pending(lua)?;
-                Ok(this.height())
-            })?;
-            ctx.push(f64::from(height))?;
-            Ok(1)
+                (this.color_view.clone(), this.charge.clone())
+            };
+            let view = match resource {
+                Some(resource) => Some(
+                    create_texture_view(
+                        lua,
+                        TextureView {
+                            resource,
+                            retained_image: None,
+                            follows: None,
+                            charge,
+                        },
+                    )?
+                    .raw()
+                    .clone(),
+                ),
+                None => None,
+            };
+            return Ok(CanvasProp::UserData(view));
         }
-        b"image" => {
-            let image = with_lent_lua_result(ctx, |lua| {
-                let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
-                this.satisfy_pending(lua)?;
-                Ok(this.image.clone())
-            })?;
-            match image {
-                Some(image) => ctx.push(image)?,
-                None => ctx.push(vm::Value::Nil)?,
-            }
-            Ok(1)
-        }
-        b"format" => {
-            let format = with_lent_lua_result(ctx, |lua| {
-                let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
-                this.satisfy_pending(lua)?;
-                Ok(this
-                    .color_view
+        let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
+        this.satisfy_pending(lua)?;
+        Ok(match key_slice {
+            b"width" => CanvasProp::Num(f64::from(this.width())),
+            b"height" => CanvasProp::Num(f64::from(this.height())),
+            b"image" => CanvasProp::UserData(this.image.clone()),
+            b"format" => CanvasProp::Str(
+                this.color_view
                     .as_ref()
                     .map(view_format)
                     .transpose()?
-                    .map_or("rgba8unorm", format_string))
-            })?;
-            let s = ctx.create_string(format.as_bytes())?;
-            ctx.push(s)?;
-            Ok(1)
-        }
-        b"sampleCount" => {
-            let sample_count = with_lent_lua_result(ctx, |lua| {
-                let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
-                this.satisfy_pending(lua)?;
-                Ok(this
-                    .color_view
+                    .map_or("rgba8unorm", format_string),
+            ),
+            b"sampleCount" => CanvasProp::Num(f64::from(
+                this.color_view
                     .as_ref()
                     .map(viewed_texture)
                     .transpose()?
                     .and_then(|texture| texture.sampleCount())
-                    .unwrap_or(1))
-            })?;
-            ctx.push(f64::from(sample_count))?;
+                    .unwrap_or(1),
+            )),
+            _ => CanvasProp::Method,
+        })
+    })?;
+    match prop {
+        CanvasProp::Num(n) => {
+            ctx.push(n)?;
             Ok(1)
         }
-        b"view" => {
-            let view = with_lent_lua_result(ctx, |lua| {
-                let (resource, charge) = {
-                    let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
-                    this.satisfy_pending(lua)?;
-                    (this.color_view.clone(), this.charge.clone())
-                };
-                match resource {
-                    Some(resource) => Ok(Some(
-                        create_texture_view(
-                            lua,
-                            TextureView {
-                                resource,
-                                retained_image: None,
-                                follows: None,
-                                charge,
-                            },
-                        )?
-                        .raw()
-                        .clone(),
-                    )),
-                    None => Ok(None),
-                }
-            })?;
-            match view {
-                Some(view) => ctx.push(view)?,
-                None => ctx.push(vm::Value::Nil)?,
-            }
+        CanvasProp::Str(s) => {
+            let s = ctx.create_string(s.as_bytes())?;
+            ctx.push(s)?;
             Ok(1)
         }
-        _ => push_cached_method(ctx, ORE_CANVAS_METHODS_KEY, key),
+        CanvasProp::UserData(Some(ud)) => {
+            ctx.push(ud)?;
+            Ok(1)
+        }
+        CanvasProp::UserData(None) => {
+            ctx.push(vm::Value::Nil)?;
+            Ok(1)
+        }
+        CanvasProp::Method => push_cached_method(ctx, ORE_CANVAS_METHODS_KEY, key),
     }
 }
 
@@ -253,10 +242,7 @@ fn ore_canvas_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
         b"resize" => ore_canvas_resize(ctx),
         b"colorView" => ore_canvas_color_view(ctx),
         b"beginRenderPass" => ore_canvas_begin_render_pass(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of GPUCanvas",
-            String::from_utf8_lossy(&method)
-        ))),
+        _ => Err(missing_method_err("GPUCanvas", &method)),
     }
 }
 

@@ -82,10 +82,7 @@ fn ore_buffer_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
         .ok_or_else(|| HostError::new("missing method name"))?;
     match method.as_slice() {
         b"write" => ore_buffer_write(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of GPUBuffer",
-            String::from_utf8_lossy(&method)
-        ))),
+        _ => Err(missing_method_err("GPUBuffer", &method)),
     }
 }
 
@@ -106,15 +103,15 @@ fn ore_buffer_write(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
             ));
         }
         let data = LuaBuffer::wrap(lua, data);
-        let dst = number_value(lua, lua.from_vm_value(dst_val)?, 0.0)? as u32;
-        let src = number_value(lua, lua.from_vm_value(src_val)?, 0.0)? as u32;
+        let dst = vm_num_default(lua, dst_val, 0.0)? as u32;
+        let src = vm_num_default(lua, src_val, 0.0)? as u32;
         let data_len = data.len();
         let Some(available) = data_len.checked_sub(src as usize) else {
             return Err(Error::runtime(format!(
                 "GPUBuffer:write: srcOffset({src}) exceeds source buffer size({data_len})"
             )));
         };
-        let length = number_value(lua, lua.from_vm_value(length_val)?, available as f64)? as u32;
+        let length = vm_num_default(lua, length_val, available as f64)? as u32;
         if u64::from(length) > available as u64 {
             return Err(Error::runtime(
                 "GPUBuffer:write: source range exceeds source buffer size",
@@ -226,45 +223,43 @@ fn ore_texture_view_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, H
         ctx.push(vm::Value::Nil)?;
         return Ok(1);
     };
-    match key_bytes.as_slice() {
-        b"width" => {
-            let resource = borrow_tagged(&cell, "GPUTextureView")?.resource.clone();
-            let width = with_lent_vm_result(ctx, move || {
-                Ok(viewed_texture(&resource)
+    let key_slice = key_bytes.as_slice();
+    if !matches!(key_slice, b"width" | b"height" | b"format") {
+        ctx.push(vm::Value::Nil)?;
+        return Ok(1);
+    }
+    enum ViewProp {
+        Num(f64),
+        Str(&'static str),
+    }
+    let resource = borrow_tagged(&cell, "GPUTextureView")?.resource.clone();
+    let prop = with_lent_vm_result(ctx, move || {
+        Ok(match key_slice {
+            b"width" => ViewProp::Num(f64::from(
+                viewed_texture(&resource)
                     .map_err(Error::into_host)?
                     .width()
-                    .unwrap_or(0))
-            })?;
-            ctx.push(f64::from(width))?;
-            Ok(1)
-        }
-        b"height" => {
-            let resource = borrow_tagged(&cell, "GPUTextureView")?.resource.clone();
-            let height = with_lent_vm_result(ctx, move || {
-                Ok(viewed_texture(&resource)
+                    .unwrap_or(0),
+            )),
+            b"height" => ViewProp::Num(f64::from(
+                viewed_texture(&resource)
                     .map_err(Error::into_host)?
                     .height()
-                    .unwrap_or(0))
-            })?;
-            ctx.push(f64::from(height))?;
-            Ok(1)
-        }
-        b"format" => {
-            let resource = borrow_tagged(&cell, "GPUTextureView")?.resource.clone();
-            let fmt = with_lent_vm_result(ctx, move || {
-                Ok(format_string(
-                    view_format(&resource).map_err(Error::into_host)?,
-                ))
-            })?;
+                    .unwrap_or(0),
+            )),
+            _ => ViewProp::Str(format_string(
+                view_format(&resource).map_err(Error::into_host)?,
+            )),
+        })
+    })?;
+    match prop {
+        ViewProp::Num(n) => ctx.push(n)?,
+        ViewProp::Str(fmt) => {
             let s = ctx.create_string(fmt.as_bytes())?;
             ctx.push(s)?;
-            Ok(1)
-        }
-        _ => {
-            ctx.push(vm::Value::Nil)?;
-            Ok(1)
         }
     }
+    Ok(1)
 }
 
 #[derive(Clone)]
@@ -310,10 +305,7 @@ fn ore_texture_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Hos
     match method.as_slice() {
         b"view" => ore_texture_view(ctx),
         b"upload" => ore_texture_upload(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of GPUTexture",
-            String::from_utf8_lossy(&method)
-        ))),
+        _ => Err(missing_method_err("GPUTexture", &method)),
     }
 }
 

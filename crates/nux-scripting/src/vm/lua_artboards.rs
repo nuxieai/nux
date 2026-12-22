@@ -316,60 +316,56 @@ fn artboard_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
     let Some(bytes) = userdata_tags::short_key_bytes(ctx, &key, b"frameOrigin".len())? else {
         return push_cached_method(ctx, ARTBOARD_METHODS_KEY, key);
     };
-    match bytes.as_slice() {
-        b"width" => {
-            let this = borrow_tagged(&cell, "Artboard")?;
-            let owner = Rc::clone(&this.owner);
-            let width = with_lent_vm_result(ctx, || Ok(owner.artboard.width()))?;
+    let key_slice = bytes.as_slice();
+    if key_slice == b"data" {
+        let this = borrow_tagged(&cell, "Artboard")?;
+        let cached = {
+            let slot = crate::SafeRefCell::safe_borrow(&this.data).map_err(Error::into_host)?;
+            slot.clone()
+        };
+        if let Some(cloned) = cached {
             drop(this);
-            ctx.push(f64::from(width))?;
-            Ok(1)
+            ctx.push(cloned)?;
+            return Ok(1);
         }
-        b"height" => {
-            let this = borrow_tagged(&cell, "Artboard")?;
-            let owner = Rc::clone(&this.owner);
-            let height = with_lent_vm_result(ctx, || Ok(owner.artboard.height()))?;
-            drop(this);
-            ctx.push(f64::from(height))?;
-            Ok(1)
-        }
-        b"frameOrigin" => {
-            let this = borrow_tagged(&cell, "Artboard")?;
-            let owner = Rc::clone(&this.owner);
-            let origin = with_lent_vm_result(ctx, || Ok(owner.artboard.frame_origin()))?;
-            drop(this);
-            ctx.push(origin)?;
-            Ok(1)
-        }
-        b"data" => {
-            let this = borrow_tagged(&cell, "Artboard")?;
-            let cached = {
-                let slot = crate::SafeRefCell::safe_borrow(&this.data).map_err(Error::into_host)?;
-                slot.clone()
-            };
-            if let Some(cloned) = cached {
-                drop(this);
-                ctx.push(cloned)?;
-                return Ok(1);
-            }
-            let owner = Rc::clone(&this.owner);
-            let model = with_lent_vm_result(ctx, || Ok(owner.artboard.data()))?;
-            let data = match model {
-                Some(model) => with_lent_lua_result(ctx, |lua| {
-                    Ok(vm::Value::Table(
-                        create_scripted_view_model(lua, model)?.raw()?.clone(),
-                    ))
-                })?,
-                None => vm::Value::Nil,
-            };
-            *crate::SafeRefCell::safe_borrow_mut(&this.data).map_err(Error::into_host)? =
-                Some(data.clone());
-            drop(this);
-            ctx.push(data)?;
-            Ok(1)
-        }
-        _ => push_cached_method(ctx, ARTBOARD_METHODS_KEY, key),
+        let owner = Rc::clone(&this.owner);
+        let model = with_lent_vm_result(ctx, || Ok(owner.artboard.data()))?;
+        let data = match model {
+            Some(model) => with_lent_lua_result(ctx, |lua| {
+                Ok(vm::Value::Table(
+                    create_scripted_view_model(lua, model)?.raw()?.clone(),
+                ))
+            })?,
+            None => vm::Value::Nil,
+        };
+        *crate::SafeRefCell::safe_borrow_mut(&this.data).map_err(Error::into_host)? =
+            Some(data.clone());
+        drop(this);
+        ctx.push(data)?;
+        return Ok(1);
     }
+    if !matches!(key_slice, b"width" | b"height" | b"frameOrigin") {
+        return push_cached_method(ctx, ARTBOARD_METHODS_KEY, key);
+    }
+    enum ArtboardProp {
+        Num(f64),
+        Bool(bool),
+    }
+    let this = borrow_tagged(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    let prop = with_lent_vm_result(ctx, || {
+        Ok(match key_slice {
+            b"width" => ArtboardProp::Num(f64::from(owner.artboard.width())),
+            b"height" => ArtboardProp::Num(f64::from(owner.artboard.height())),
+            _ => ArtboardProp::Bool(owner.artboard.frame_origin()),
+        })
+    })?;
+    drop(this);
+    match prop {
+        ArtboardProp::Num(v) => ctx.push(v)?,
+        ArtboardProp::Bool(v) => ctx.push(v)?,
+    }
+    Ok(1)
 }
 
 fn artboard_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -381,42 +377,34 @@ fn artboard_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
         ));
     };
     let bytes = s.as_bytes(ctx)?;
-    match bytes.as_slice() {
-        b"width" => {
-            let value = get_arg::<f32>(ctx, 3)?;
-            let this = borrow_tagged_mut(&cell, "Artboard")?;
-            let owner = Rc::clone(&this.owner);
-            with_lent_vm_result(ctx, || {
-                owner.artboard.retained_handle().set_width(value);
-                Ok(())
-            })?;
-            Ok(0)
-        }
-        b"height" => {
-            let value = get_arg::<f32>(ctx, 3)?;
-            let this = borrow_tagged_mut(&cell, "Artboard")?;
-            let owner = Rc::clone(&this.owner);
-            with_lent_vm_result(ctx, || {
-                owner.artboard.retained_handle().set_height(value);
-                Ok(())
-            })?;
-            Ok(0)
-        }
-        b"frameOrigin" => {
-            let value = get_arg::<bool>(ctx, 3)?;
-            let this = borrow_tagged_mut(&cell, "Artboard")?;
-            let owner = Rc::clone(&this.owner);
-            with_lent_vm_result(ctx, || {
-                owner.artboard.retained_handle().set_frame_origin(value);
-                Ok(())
-            })?;
-            Ok(0)
-        }
-        _ => Err(HostError::new(format!(
-            "cannot assign to field '{}' of Artboard",
-            String::from_utf8_lossy(&bytes)
-        ))),
+    enum ArtboardField {
+        Width(f32),
+        Height(f32),
+        FrameOrigin(bool),
     }
+    let update = match bytes.as_slice() {
+        b"width" => ArtboardField::Width(get_arg::<f32>(ctx, 3)?),
+        b"height" => ArtboardField::Height(get_arg::<f32>(ctx, 3)?),
+        b"frameOrigin" => ArtboardField::FrameOrigin(get_arg::<bool>(ctx, 3)?),
+        _ => {
+            return Err(HostError::new(format!(
+                "cannot assign to field '{}' of Artboard",
+                String::from_utf8_lossy(&bytes)
+            )));
+        }
+    };
+    let this = borrow_tagged_mut(&cell, "Artboard")?;
+    let owner = Rc::clone(&this.owner);
+    with_lent_vm_result(ctx, || {
+        let mut handle = owner.artboard.retained_handle();
+        match update {
+            ArtboardField::Width(v) => handle.set_width(v),
+            ArtboardField::Height(v) => handle.set_height(v),
+            ArtboardField::FrameOrigin(v) => handle.set_frame_origin(v),
+        }
+        Ok(())
+    })?;
+    Ok(0)
 }
 
 fn artboard_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -784,56 +772,46 @@ fn node_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let Some(bytes) = userdata_tags::short_key_bytes(ctx, &key, b"worldTransform".len())? else {
         return push_cached_method(ctx, NODE_METHODS_KEY, key);
     };
-    match bytes.as_slice() {
-        b"x" => {
-            let value = borrow_tagged(&cell, "Node")?.node.x();
-            ctx.push(f64::from(value))?;
+    enum NodeProp {
+        Num(f64),
+        Vec3([f32; 3]),
+        Mat2D(nux_render_api::Mat2D),
+        Children(Vec<nux_runtime::ScriptNode>, Option<Rc<ScriptedArtboardOwner>>),
+        Parent(Option<nux_runtime::ScriptNode>, Option<Rc<ScriptedArtboardOwner>>),
+        Paint(Option<nux_runtime::ScriptPaint>),
+        Method,
+    }
+    let prop = {
+        let this = borrow_tagged(&cell, "Node")?;
+        match bytes.as_slice() {
+            b"x" => NodeProp::Num(f64::from(this.node.x())),
+            b"y" => NodeProp::Num(f64::from(this.node.y())),
+            b"position" => NodeProp::Vec3([this.node.x(), this.node.y(), 0.0_f32]),
+            b"rotation" => NodeProp::Num(f64::from(this.node.rotation())),
+            b"scale" => NodeProp::Vec3([this.node.scale_x(), this.node.scale_y(), 0.0_f32]),
+            b"scaleX" => NodeProp::Num(f64::from(this.node.scale_x())),
+            b"scaleY" => NodeProp::Num(f64::from(this.node.scale_y())),
+            b"worldTransform" => NodeProp::Mat2D(this.node.world_transform()),
+            b"children" => NodeProp::Children(this.node.children(), this.owner.clone()),
+            b"parent" => NodeProp::Parent(this.node.parent(), this.owner.clone()),
+            b"paint" => NodeProp::Paint(this.node.paint()),
+            _ => NodeProp::Method,
+        }
+    };
+    match prop {
+        NodeProp::Num(v) => {
+            ctx.push(v)?;
             Ok(1)
         }
-        b"y" => {
-            let value = borrow_tagged(&cell, "Node")?.node.y();
-            ctx.push(f64::from(value))?;
+        NodeProp::Vec3(v) => {
+            ctx.push(v)?;
             Ok(1)
         }
-        b"position" => {
-            let this = borrow_tagged(&cell, "Node")?;
-            let vec = [this.node.x(), this.node.y(), 0.0_f32];
-            drop(this);
-            ctx.push(vec)?;
-            Ok(1)
-        }
-        b"rotation" => {
-            let value = borrow_tagged(&cell, "Node")?.node.rotation();
-            ctx.push(f64::from(value))?;
-            Ok(1)
-        }
-        b"scale" => {
-            let this = borrow_tagged(&cell, "Node")?;
-            let vec = [this.node.scale_x(), this.node.scale_y(), 0.0_f32];
-            drop(this);
-            ctx.push(vec)?;
-            Ok(1)
-        }
-        b"scaleX" => {
-            let value = borrow_tagged(&cell, "Node")?.node.scale_x();
-            ctx.push(f64::from(value))?;
-            Ok(1)
-        }
-        b"scaleY" => {
-            let value = borrow_tagged(&cell, "Node")?.node.scale_y();
-            ctx.push(f64::from(value))?;
-            Ok(1)
-        }
-        b"worldTransform" => {
-            let transform = borrow_tagged(&cell, "Node")?.node.world_transform();
+        NodeProp::Mat2D(transform) => {
             push_mat2d(ctx, transform)?;
             Ok(1)
         }
-        b"children" => {
-            let (children, owner) = {
-                let this = borrow_tagged(&cell, "Node")?;
-                (this.node.children(), this.owner.clone())
-            };
+        NodeProp::Children(children, owner) => {
             let table = ctx.create_table()?;
             for (index, child) in (1_i64..).zip(children) {
                 let ud = create_tagged_userdata_vm(
@@ -849,41 +827,28 @@ fn node_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             ctx.push(table)?;
             Ok(1)
         }
-        b"parent" => {
-            let (parent, owner) = {
-                let this = borrow_tagged(&cell, "Node")?;
-                (this.node.parent(), this.owner.clone())
-            };
-            match parent {
-                Some(parent) => push_tagged_userdata(
-                    ctx,
-                    ScriptedNode {
-                        node: parent,
-                        owner,
-                    },
-                    userdata_tags::NODE,
-                ),
-                None => {
-                    ctx.push(vm::Value::Nil)?;
-                    Ok(1)
-                }
-            }
+        NodeProp::Parent(Some(parent), owner) => push_tagged_userdata(
+            ctx,
+            ScriptedNode {
+                node: parent,
+                owner,
+            },
+            userdata_tags::NODE,
+        ),
+        NodeProp::Parent(None, _) => {
+            ctx.push(vm::Value::Nil)?;
+            Ok(1)
         }
-        b"paint" => {
-            let paint = borrow_tagged(&cell, "Node")?.node.paint();
-            match paint {
-                Some(paint) => {
-                    let ud = create_scripted_paint_data_vm(ctx, paint)?;
-                    ctx.push(ud)?;
-                    Ok(1)
-                }
-                None => {
-                    ctx.push(vm::Value::Nil)?;
-                    Ok(1)
-                }
-            }
+        NodeProp::Paint(Some(paint)) => {
+            let ud = create_scripted_paint_data_vm(ctx, paint)?;
+            ctx.push(ud)?;
+            Ok(1)
         }
-        _ => push_cached_method(ctx, NODE_METHODS_KEY, key),
+        NodeProp::Paint(None) => {
+            ctx.push(vm::Value::Nil)?;
+            Ok(1)
+        }
+        NodeProp::Method => push_cached_method(ctx, NODE_METHODS_KEY, key),
     }
 }
 
@@ -895,43 +860,28 @@ fn node_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
     };
     let bytes = s.as_bytes(ctx)?;
     match bytes.as_slice() {
-        b"x" => {
+        b"x" | b"y" | b"rotation" | b"scaleX" | b"scaleY" => {
             let value = get_arg::<f32>(ctx, 3)?;
-            borrow_tagged_mut(&cell, "Node")?.node.set_x(value);
+            let this = borrow_tagged_mut(&cell, "Node")?;
+            match bytes.as_slice() {
+                b"x" => this.node.set_x(value),
+                b"y" => this.node.set_y(value),
+                b"rotation" => this.node.set_rotation(value),
+                b"scaleX" => this.node.set_scale_x(value),
+                _ => this.node.set_scale_y(value),
+            }
             Ok(0)
         }
-        b"y" => {
-            let value = get_arg::<f32>(ctx, 3)?;
-            borrow_tagged_mut(&cell, "Node")?.node.set_y(value);
-            Ok(0)
-        }
-        b"position" => {
+        b"position" | b"scale" => {
             let value = ctx.get::<[f32; 3]>(3)?;
             let this = borrow_tagged_mut(&cell, "Node")?;
-            this.node.set_x(value[0]);
-            this.node.set_y(value[1]);
-            Ok(0)
-        }
-        b"rotation" => {
-            let value = get_arg::<f32>(ctx, 3)?;
-            borrow_tagged_mut(&cell, "Node")?.node.set_rotation(value);
-            Ok(0)
-        }
-        b"scale" => {
-            let value = ctx.get::<[f32; 3]>(3)?;
-            let this = borrow_tagged_mut(&cell, "Node")?;
-            this.node.set_scale_x(value[0]);
-            this.node.set_scale_y(value[1]);
-            Ok(0)
-        }
-        b"scaleX" => {
-            let value = get_arg::<f32>(ctx, 3)?;
-            borrow_tagged_mut(&cell, "Node")?.node.set_scale_x(value);
-            Ok(0)
-        }
-        b"scaleY" => {
-            let value = get_arg::<f32>(ctx, 3)?;
-            borrow_tagged_mut(&cell, "Node")?.node.set_scale_y(value);
+            if bytes.as_slice() == b"position" {
+                this.node.set_x(value[0]);
+                this.node.set_y(value[1]);
+            } else {
+                this.node.set_scale_x(value[0]);
+                this.node.set_scale_y(value[1]);
+            }
             Ok(0)
         }
         b"worldTransform" => {
