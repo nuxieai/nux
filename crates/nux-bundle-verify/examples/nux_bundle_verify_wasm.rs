@@ -23,7 +23,11 @@ compile_error!("nux_bundle_verify_wasm must be compiled verify-only without the 
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
+use nux_bundle_verify::__wasm_json::{
+    JsonObject, JsonValue, json_escape_string, parse_strict_json,
+};
 use nux_bundle_verify::{
     DEFAULT_CLOCK_SKEW_SECS, MAX_PINNED_KEYS, MAX_SAFE_JSON_INTEGER, ManifestAsset, ManifestFile,
     ManifestSizePolicy, ParsedManifest, PinnedKey, PublicKey, VerifiedSignature, VerifyError,
@@ -33,8 +37,132 @@ use nux_bundle_verify::{
     verify_ed25519_strict, verify_file_bytes, verify_manifest_signature, verify_shader_bytes,
     verify_signed_manifest,
 };
-use serde_json::{Map, Value as JsonValue, json};
 use sha2::{Digest as _, Sha256};
+
+type OutMap = BTreeMap<String, OutValue>;
+
+enum OutValue {
+    Bool(bool),
+    U64(u64),
+    I64(i64),
+    String(String),
+    Array(Vec<OutValue>),
+    Object(OutMap),
+}
+
+impl From<bool> for OutValue {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<u64> for OutValue {
+    fn from(value: u64) -> Self {
+        Self::U64(value)
+    }
+}
+
+impl From<u32> for OutValue {
+    fn from(value: u32) -> Self {
+        Self::U64(u64::from(value))
+    }
+}
+
+impl From<usize> for OutValue {
+    fn from(value: usize) -> Self {
+        Self::U64(value as u64)
+    }
+}
+
+impl From<i64> for OutValue {
+    fn from(value: i64) -> Self {
+        Self::I64(value)
+    }
+}
+
+impl From<String> for OutValue {
+    fn from(value: String) -> Self {
+        Self::String(value)
+    }
+}
+
+impl From<&str> for OutValue {
+    fn from(value: &str) -> Self {
+        Self::String(value.to_owned())
+    }
+}
+
+impl From<&String> for OutValue {
+    fn from(value: &String) -> Self {
+        Self::String(value.clone())
+    }
+}
+
+impl From<Vec<String>> for OutValue {
+    fn from(values: Vec<String>) -> Self {
+        Self::Array(values.into_iter().map(OutValue::String).collect())
+    }
+}
+
+impl From<Vec<OutValue>> for OutValue {
+    fn from(values: Vec<OutValue>) -> Self {
+        Self::Array(values)
+    }
+}
+
+impl From<OutMap> for OutValue {
+    fn from(map: OutMap) -> Self {
+        Self::Object(map)
+    }
+}
+
+macro_rules! out_obj {
+    () => {{
+        OutValue::Object(OutMap::new())
+    }};
+    ($($key:literal : $val:expr),+ $(,)?) => {{
+        let mut map = OutMap::new();
+        $(
+            map.insert($key.to_owned(), OutValue::from($val));
+        )+
+        OutValue::Object(map)
+    }};
+}
+
+fn write_out_value(val: &OutValue, out: &mut String) {
+    match val {
+        OutValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        OutValue::U64(n) => {
+            let _ = write!(out, "{n}");
+        }
+        OutValue::I64(n) => {
+            let _ = write!(out, "{n}");
+        }
+        OutValue::String(s) => out.push_str(&json_escape_string(s)),
+        OutValue::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_out_value(item, out);
+            }
+            out.push(']');
+        }
+        OutValue::Object(map) => {
+            out.push('{');
+            for (idx, (key, value)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_escape_string(key));
+                out.push(':');
+                write_out_value(value, out);
+            }
+            out.push('}');
+        }
+    }
+}
 
 const MAX_OPEN_ARCHIVES: usize = 32;
 const MAX_OPEN_HASHERS: usize = 16;
@@ -167,40 +295,33 @@ fn error_code(error: &VerifyError) -> &'static str {
     }
 }
 
-fn finish_json(result: Result<JsonValue, VerifyError>) -> u32 {
+fn finish_json(result: Result<OutValue, VerifyError>) -> u32 {
     let (status, payload) = match result {
-        Ok(mut val) => {
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("ok".to_owned(), JsonValue::Bool(true));
-                (1u32, val)
-            } else {
-                (1u32, json!({ "ok": true, "value": val }))
-            }
+        Ok(OutValue::Object(mut obj)) => {
+            obj.insert("ok".to_owned(), OutValue::Bool(true));
+            (1u32, OutValue::Object(obj))
         }
+        Ok(val) => (1u32, out_obj! { "ok": true, "value": val }),
         Err(error) => (
             0u32,
-            json!({
+            out_obj! {
                 "ok": false,
                 "code": error_code(&error),
                 "message": error.to_string(),
-            }),
+            },
         ),
     };
-    let encoded = serde_json::to_vec(&payload).unwrap_or_else(|_| {
-        b"{\"ok\":false,\"code\":\"io\",\"message\":\"failed to serialize verifier response\"}"
-            .to_vec()
-    });
+    let mut encoded = String::new();
+    write_out_value(&payload, &mut encoded);
     STATE.with(|cell| {
-        cell.borrow_mut().last_json = encoded;
+        cell.borrow_mut().last_json = encoded.into_bytes();
     });
     status
 }
 
 fn parse_strict_json_value(bytes: &[u8], label: &str) -> Result<JsonValue, VerifyError> {
-    validate_strict_json(bytes, false)
-        .map_err(|msg| VerifyError::InvalidManifest(format!("{label}: {msg}")))?;
-    serde_json::from_slice(bytes)
-        .map_err(|err| VerifyError::InvalidManifest(format!("{label}: malformed JSON: {err}")))
+    parse_strict_json(bytes, false)
+        .map_err(|msg| VerifyError::InvalidManifest(format!("{label}: {msg}")))
 }
 
 fn parse_pinned_keys_json(bytes: &[u8]) -> Result<Vec<PinnedKey>, VerifyError> {
@@ -275,7 +396,7 @@ fn parse_size_policy_str(value: &str) -> Result<ManifestSizePolicy, VerifyError>
     }
 }
 
-fn parse_u64_field(obj: &Map<String, JsonValue>, name: &str) -> Result<Option<u64>, VerifyError> {
+fn parse_u64_field(obj: &JsonObject, name: &str) -> Result<Option<u64>, VerifyError> {
     match obj.get(name) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(v) => {
@@ -292,7 +413,7 @@ fn parse_u64_field(obj: &Map<String, JsonValue>, name: &str) -> Result<Option<u6
     }
 }
 
-fn parse_i64_field(obj: &Map<String, JsonValue>, name: &str) -> Result<Option<i64>, VerifyError> {
+fn parse_i64_field(obj: &JsonObject, name: &str) -> Result<Option<i64>, VerifyError> {
     match obj.get(name) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(v) => {
@@ -405,110 +526,110 @@ fn parse_policy_json(bytes: &[u8]) -> Result<VerifyPolicy, VerifyError> {
     })
 }
 
-fn serialize_signature(sig: &VerifiedSignature) -> JsonValue {
-    json!({
-        "keyId": sig.key_id,
-        "manifestSha256": sig.manifest_sha256,
-        "signedAt": sig.signed_at,
+fn serialize_signature(sig: &VerifiedSignature) -> OutValue {
+    out_obj! {
+        "keyId": &sig.key_id,
+        "manifestSha256": &sig.manifest_sha256,
+        "signedAt": &sig.signed_at,
         "pinnedIndex": sig.pinned_index,
-    })
-}
-
-fn serialize_manifest_file(file: &ManifestFile) -> JsonValue {
-    let mut obj = Map::new();
-    obj.insert("key".to_owned(), JsonValue::String(file.key.clone()));
-    obj.insert("sha256".to_owned(), JsonValue::String(file.sha256.clone()));
-    obj.insert("sizeBytes".to_owned(), JsonValue::Number(file.size_bytes.into()));
-    if let Some(ct) = &file.content_type {
-        obj.insert("contentType".to_owned(), JsonValue::String(ct.clone()));
     }
-    JsonValue::Object(obj)
 }
 
-fn serialize_manifest_asset(asset: &ManifestAsset) -> JsonValue {
-    json!({
-        "path": asset.path,
-        "kind": asset.kind,
-        "key": asset.key,
-        "sha256": asset.sha256,
+fn serialize_manifest_file(file: &ManifestFile) -> OutValue {
+    let mut obj = OutMap::new();
+    obj.insert("key".to_owned(), OutValue::String(file.key.clone()));
+    obj.insert("sha256".to_owned(), OutValue::String(file.sha256.clone()));
+    obj.insert("sizeBytes".to_owned(), OutValue::U64(file.size_bytes));
+    if let Some(ct) = &file.content_type {
+        obj.insert("contentType".to_owned(), OutValue::String(ct.clone()));
+    }
+    OutValue::Object(obj)
+}
+
+fn serialize_manifest_asset(asset: &ManifestAsset) -> OutValue {
+    out_obj! {
+        "path": &asset.path,
+        "kind": &asset.kind,
+        "key": &asset.key,
+        "sha256": &asset.sha256,
         "sizeBytes": asset.size_bytes,
-        "contentType": asset.content_type,
-    })
+        "contentType": &asset.content_type,
+    }
 }
 
-fn serialize_manifest(manifest: &ParsedManifest) -> JsonValue {
-    let assets: Vec<JsonValue> = manifest.assets.iter().map(serialize_manifest_asset).collect();
-    let web_dom_files: Vec<JsonValue> = manifest
+fn serialize_manifest(manifest: &ParsedManifest) -> OutValue {
+    let assets: Vec<OutValue> = manifest.assets.iter().map(serialize_manifest_asset).collect();
+    let web_dom_files: Vec<OutValue> = manifest
         .web_dom_files
         .iter()
         .map(serialize_manifest_file)
         .collect();
-    let mut obj = Map::new();
-    obj.insert("schema".to_owned(), JsonValue::String(manifest.schema.clone()));
+    let mut obj = OutMap::new();
+    obj.insert("schema".to_owned(), OutValue::String(manifest.schema.clone()));
     if let Some(id) = &manifest.bundle_id {
-        obj.insert("bundleId".to_owned(), JsonValue::String(id.clone()));
+        obj.insert("bundleId".to_owned(), OutValue::String(id.clone()));
     }
     if let Some(version) = manifest.version {
-        obj.insert("version".to_owned(), JsonValue::Number(version.into()));
+        obj.insert("version".to_owned(), OutValue::U64(version));
     }
     if let Some(mode) = &manifest.mode {
-        obj.insert("mode".to_owned(), JsonValue::String(mode.clone()));
+        obj.insert("mode".to_owned(), OutValue::String(mode.clone()));
     }
     if let Some(created_at) = &manifest.created_at {
-        obj.insert("createdAt".to_owned(), JsonValue::String(created_at.clone()));
+        obj.insert("createdAt".to_owned(), OutValue::String(created_at.clone()));
     }
     if let Some(expires_at) = &manifest.expires_at {
-        obj.insert("expiresAt".to_owned(), JsonValue::String(expires_at.clone()));
+        obj.insert("expiresAt".to_owned(), OutValue::String(expires_at.clone()));
     }
     if let Some(min_plan_format) = manifest.min_plan_format {
         obj.insert(
             "minPlanFormat".to_owned(),
-            JsonValue::Number(min_plan_format.into()),
+            OutValue::from(min_plan_format),
         );
     }
     if let Some(min_engine_api) = manifest.min_engine_api {
         obj.insert(
             "minEngineApi".to_owned(),
-            JsonValue::Number(min_engine_api.into()),
+            OutValue::from(min_engine_api),
         );
     }
     if let Some(experience_id) = &manifest.experience_id {
         obj.insert(
             "experienceId".to_owned(),
-            JsonValue::String(experience_id.clone()),
+            OutValue::String(experience_id.clone()),
         );
     }
     if let Some(experience_version_id) = &manifest.experience_version_id {
         obj.insert(
             "experienceVersionId".to_owned(),
-            JsonValue::String(experience_version_id.clone()),
+            OutValue::String(experience_version_id.clone()),
         );
     }
     if let Some(app_platform_id) = &manifest.app_platform_id {
         obj.insert(
             "appPlatformId".to_owned(),
-            JsonValue::String(app_platform_id.clone()),
+            OutValue::String(app_platform_id.clone()),
         );
     }
     if let Some(environment) = &manifest.environment {
         obj.insert(
             "environment".to_owned(),
-            JsonValue::String(environment.clone()),
+            OutValue::String(environment.clone()),
         );
     }
     if let Some(build_id) = &manifest.build_id {
-        obj.insert("buildId".to_owned(), JsonValue::String(build_id.clone()));
+        obj.insert("buildId".to_owned(), OutValue::String(build_id.clone()));
     }
     if let Some(version_number) = manifest.version_number {
         obj.insert(
             "versionNumber".to_owned(),
-            JsonValue::Number(version_number.into()),
+            OutValue::U64(version_number),
         );
     }
     obj.insert("program".to_owned(), serialize_manifest_file(&manifest.program));
-    obj.insert("assets".to_owned(), JsonValue::Array(assets));
-    obj.insert("webDomFiles".to_owned(), JsonValue::Array(web_dom_files));
-    JsonValue::Object(obj)
+    obj.insert("assets".to_owned(), OutValue::Array(assets));
+    obj.insert("webDomFiles".to_owned(), OutValue::Array(web_dom_files));
+    OutValue::Object(obj)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -526,12 +647,12 @@ pub extern "C" fn nux_wasm_parse_public_key(key_ptr: *const u8, key_len: usize) 
     finish_json((|| {
         let key_text = utf8_from_raw(key_ptr, key_len, "publicKey")?;
         let pk = PublicKey::parse_str(key_text)?;
-        Ok(json!({
+        Ok(out_obj! {
             "nuxpub": pk.to_nuxpub_string(),
             "base64": pk.to_base64(),
             "hex": hex_encode(pk.as_bytes()),
             "defaultKeyId": pk.default_key_id(),
-        }))
+        })
     })())
 }
 
@@ -551,7 +672,7 @@ pub extern "C" fn nux_wasm_verify_ed25519_strict(
         let sig_b64 = utf8_from_raw(sig_ptr, sig_len, "signature")?;
         let sig_bytes = decode_signature_base64_strict(sig_b64)?;
         verify_ed25519_strict(msg, &sig_bytes, &pk)?;
-        Ok(json!({}))
+        Ok(out_obj! {})
     })())
 }
 
@@ -570,7 +691,7 @@ pub extern "C" fn nux_wasm_verify_manifest_signature(
         let pins_bytes = slice_from_raw(pins_ptr, pins_len)?;
         let pins = parse_pinned_keys_json(pins_bytes)?;
         let verified = verify_manifest_signature(manifest_bytes, sig_bytes, &pins)?;
-        Ok(json!({ "signature": serialize_signature(&verified) }))
+        Ok(out_obj! { "signature": serialize_signature(&verified) })
     })())
 }
 
@@ -593,10 +714,10 @@ pub extern "C" fn nux_wasm_verify_signed_manifest(
         let pins = parse_pinned_keys_json(pins_bytes)?;
         let policy = parse_policy_json(policy_bytes)?;
         let verified = verify_signed_manifest(manifest_bytes, sig_bytes, &pins, &policy)?;
-        Ok(json!({
+        Ok(out_obj! {
             "signature": serialize_signature(&verified.signature),
             "manifest": serialize_manifest(&verified.manifest),
-        }))
+        })
     })())
 }
 
@@ -616,7 +737,7 @@ pub extern "C" fn nux_wasm_parse_manifest(
             let size_policy = parse_size_policy_str(policy_name)?;
             parse_manifest_with_size_policy(manifest_bytes, size_policy)?
         };
-        Ok(json!({ "manifest": serialize_manifest(&parsed) }))
+        Ok(out_obj! { "manifest": serialize_manifest(&parsed) })
     })())
 }
 
@@ -655,7 +776,7 @@ pub extern "C" fn nux_wasm_verify_file_bytes(
             VerifyError::InvalidManifest("fileSpec missing `expectedSizeBytes`".to_owned())
         })?;
         verify_file_bytes(path, expected_sha256, expected_size, bytes)?;
-        Ok(json!({}))
+        Ok(out_obj! {})
     })())
 }
 
@@ -700,7 +821,7 @@ pub extern "C" fn nux_wasm_verify_shader_bytes(
             content_type: req_str("contentType")?,
         };
         verify_shader_bytes(&asset, bytes)?;
-        Ok(json!({}))
+        Ok(out_obj! {})
     })())
 }
 
@@ -713,7 +834,7 @@ pub extern "C" fn nux_wasm_parse_rfc3339_utc_secs(ts_ptr: *const u8, ts_len: usi
                 "timestamp must be canonical 20-byte UTC YYYY-MM-DDTHH:MM:SSZ: `{ts}`"
             ))
         })?;
-        Ok(json!({ "unixSecs": secs }))
+        Ok(out_obj! { "unixSecs": secs })
     })())
 }
 
@@ -727,7 +848,7 @@ pub extern "C" fn nux_wasm_validate_strict_json(
         let bytes = slice_from_raw(bytes_ptr, bytes_len)?;
         validate_strict_json(bytes, check_safe_integers != 0)
             .map_err(VerifyError::InvalidManifest)?;
-        Ok(json!({}))
+        Ok(out_obj! {})
     })())
 }
 
@@ -736,7 +857,7 @@ pub extern "C" fn nux_wasm_validate_relative_path(path_ptr: *const u8, path_len:
     finish_json((|| {
         let path = utf8_from_raw(path_ptr, path_len, "path")?;
         validate_relative_path(path, "path")?;
-        Ok(json!({}))
+        Ok(out_obj! {})
     })())
 }
 
@@ -744,7 +865,7 @@ pub extern "C" fn nux_wasm_validate_relative_path(path_ptr: *const u8, path_len:
 pub extern "C" fn nux_wasm_sha256_hex(bytes_ptr: *const u8, bytes_len: usize) -> u32 {
     finish_json((|| {
         let bytes = slice_from_raw(bytes_ptr, bytes_len)?;
-        Ok(json!({ "sha256": sha256_hex(bytes) }))
+        Ok(out_obj! { "sha256": sha256_hex(bytes) })
     })())
 }
 
@@ -781,7 +902,7 @@ pub extern "C" fn nux_wasm_sha256_init() -> u32 {
                     total_bytes: 0,
                 },
             );
-            Ok(json!({ "handle": handle }))
+            Ok(out_obj! { "handle": handle })
         })
     })())
 }
@@ -802,7 +923,7 @@ pub extern "C" fn nux_wasm_sha256_update(
                 .ok_or_else(|| VerifyError::Io("invalid sha256 stream handle".to_owned()))?;
             stream.hasher.update(chunk);
             stream.total_bytes = stream.total_bytes.saturating_add(chunk.len() as u64);
-            Ok(json!({}))
+            Ok(out_obj! {})
         })
     })())
 }
@@ -823,7 +944,7 @@ fn take_sha256_stream(handle: u32) -> Result<(String, u64), VerifyError> {
 pub extern "C" fn nux_wasm_sha256_finish(handle: u32) -> u32 {
     finish_json((|| {
         let (sha256, total_bytes) = take_sha256_stream(handle)?;
-        Ok(json!({ "sha256": sha256, "sizeBytes": total_bytes }))
+        Ok(out_obj! { "sha256": sha256, "sizeBytes": total_bytes })
     })())
 }
 
@@ -872,7 +993,7 @@ pub extern "C" fn nux_wasm_sha256_finish_verify_file(
                 reason: format!("expected SHA-256 {expected_sha256}, got {actual_sha256}"),
             });
         }
-        Ok(json!({}))
+        Ok(out_obj! {})
     })())
 }
 
@@ -939,7 +1060,7 @@ pub extern "C" fn nux_wasm_sha256_finish_verify_shader(
                 reason: format!("expected SHA-256 {expected_sha256}, got {actual_sha256}"),
             });
         }
-        Ok(json!({}))
+        Ok(out_obj! {})
     })())
 }
 
@@ -995,13 +1116,13 @@ pub extern "C" fn nux_wasm_archive_verify_open(
         let policy = parse_policy_json(policy_bytes)?;
         let verified = verify_and_extract_archive_bundle(archive_bytes, &pins, &policy)?;
         let (handle, entry_paths) = insert_archive(verified.files)?;
-        Ok(json!({
+        Ok(out_obj! {
             "handle": handle,
             "signature": serialize_signature(&verified.signature),
             "manifest": serialize_manifest(&verified.manifest),
             "verifiedFiles": verified.verified_files,
             "entryPaths": entry_paths,
-        }))
+        })
     })())
 }
 
@@ -1018,12 +1139,12 @@ pub extern "C" fn nux_wasm_archive_open_unsigned(
         let policy = parse_policy_json(policy_bytes)?;
         let verified = verify_and_extract_unsigned_archive_bundle(archive_bytes, &policy)?;
         let (handle, entry_paths) = insert_archive(verified.files)?;
-        Ok(json!({
+        Ok(out_obj! {
             "handle": handle,
             "manifest": serialize_manifest(&verified.manifest),
             "verifiedFiles": verified.verified_files,
             "entryPaths": entry_paths,
-        }))
+        })
     })())
 }
 
@@ -1045,7 +1166,7 @@ pub extern "C" fn nux_wasm_archive_read_entry(
                 .ok_or_else(|| VerifyError::MissingFile(path.to_owned()))?;
             let size = bytes.len();
             state.last_bin = bytes;
-            Ok(json!({ "sizeBytes": size }))
+            Ok(out_obj! { "sizeBytes": size })
         })
     })())
 }
@@ -1056,4 +1177,64 @@ pub extern "C" fn nux_wasm_archive_close(handle: u32) -> u32 {
         let removed = cell.borrow_mut().archives.remove(&handle).is_some();
         u32::from(removed)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_json_parses_signed_and_unsigned_fields_strictly() {
+        let policy = parse_policy_json(
+            br#"{
+                "expectedBundleId": "com.example.app",
+                "minimumVersion": 42,
+                "nowUnixSecs": -100,
+                "enforceExpiration": false,
+                "clockSkewSecs": 0,
+                "supportedPlanFormat": 7,
+                "supportedEngineApi": 9,
+                "sizePolicy": "cloudDelivery"
+            }"#,
+        );
+        assert!(policy.is_ok(), "unexpected policy error: {policy:?}");
+        if let Ok(p) = policy {
+            assert_eq!(p.expected_bundle_id.as_deref(), Some("com.example.app"));
+            assert_eq!(p.minimum_version, Some(42));
+            assert_eq!(p.now_unix_secs, Some(-100));
+            assert!(!p.enforce_expiration);
+            assert_eq!(p.clock_skew_secs, 0);
+            assert_eq!(p.supported_plan_format, Some(7));
+            assert_eq!(p.supported_engine_api, Some(9));
+            assert_eq!(p.size_policy, Some(ManifestSizePolicy::cloud_delivery()));
+        }
+
+        // `-0` is rejected as an integer, matching serde_json::Value::as_i64().
+        assert!(parse_policy_json(br#"{"nowUnixSecs": -0}"#).is_err());
+        // Duplicate keys are rejected by strict JSON parsing.
+        assert!(parse_policy_json(br#"{"minimumVersion": 1, "minimumVersion": 2}"#).is_err());
+    }
+
+    #[test]
+    fn finish_json_encodes_sorted_keys_and_escaped_strings() {
+        let status = finish_json(Ok(out_obj! {
+            "z": "quote\"slash\\nl\n",
+            "a": -7i64,
+            "items": vec!["x".to_owned(), "y".to_owned()],
+        }));
+        assert_eq!(status, 1);
+        let raw = STATE.with(|cell| cell.borrow().last_json.clone());
+        assert_eq!(
+            String::from_utf8(raw).ok().as_deref(),
+            Some(r#"{"a":-7,"items":["x","y"],"ok":true,"z":"quote\"slash\\nl\n"}"#)
+        );
+
+        let err_status = finish_json(Err(VerifyError::InvalidKey("bad \"key\"".to_owned())));
+        assert_eq!(err_status, 0);
+        let err_raw = STATE.with(|cell| cell.borrow().last_json.clone());
+        assert_eq!(
+            String::from_utf8(err_raw).ok().as_deref(),
+            Some(r#"{"code":"invalidKey","message":"invalid Ed25519 key: bad \"key\"","ok":false}"#)
+        );
+    }
 }
