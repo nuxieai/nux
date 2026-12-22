@@ -920,27 +920,36 @@ fn verify_manifest_files_inner(
         count = count.saturating_add(1);
     }
 
-    for extra_file in manifest
-        .operations
-        .iter()
-        .chain(manifest.generated_skill_md.iter())
-    {
-        if verified_keys.insert(extra_file.key.clone(), 0).is_none() {
+    if let Some(ops_file) = &manifest.operations {
+        let bytes = load_bounded_entry(
+            &ops_file.key,
+            &ops_file.key,
+            ops_file.size_bytes,
+            size_policy.max_file_bytes,
+            &mut load,
+        )?;
+        verify_file_bytes(&ops_file.key, &ops_file.sha256, ops_file.size_bytes, &bytes)?;
+        crate::manifest::validate_operations_document(&bytes, &manifest.exported_operations)?;
+        if verified_keys.insert(ops_file.key.clone(), 0).is_none()
+            && let Some(files) = collected.as_deref_mut()
+        {
+            files.insert(ops_file.key.clone(), bytes);
+        }
+        count = count.saturating_add(1);
+    }
+
+    if let Some(skill_file) = &manifest.generated_skill_md {
+        if verified_keys.insert(skill_file.key.clone(), 0).is_none() {
             let bytes = load_bounded_entry(
-                &extra_file.key,
-                &extra_file.key,
-                extra_file.size_bytes,
+                &skill_file.key,
+                &skill_file.key,
+                skill_file.size_bytes,
                 size_policy.max_file_bytes,
                 &mut load,
             )?;
-            verify_file_bytes(
-                &extra_file.key,
-                &extra_file.sha256,
-                extra_file.size_bytes,
-                &bytes,
-            )?;
+            verify_file_bytes(&skill_file.key, &skill_file.sha256, skill_file.size_bytes, &bytes)?;
             if let Some(files) = collected.as_deref_mut() {
-                files.insert(extra_file.key.clone(), bytes);
+                files.insert(skill_file.key.clone(), bytes);
             }
         }
         count = count.saturating_add(1);

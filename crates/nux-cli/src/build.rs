@@ -637,6 +637,17 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         None
     };
 
+    if output_format == OutputFormat::Delivery && !built.exported_operations.is_empty() {
+        return said::say(
+            out,
+            asked.json,
+            &[Said::about_line(
+                &said::BAD_VALUE,
+                "projects declaring `export operation` require `--format bundle` so `operations.json` and `SKILL.md` are bound into the signed manifest".to_owned(),
+            )],
+        );
+    }
+
     let manifest = match output_format {
         OutputFormat::Delivery => publication.manifest(name_in_out),
         OutputFormat::Bundle => {
@@ -759,7 +770,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
                 return said::say(out, asked.json, &[said]);
             }
         }
-        if let Err(said) = write(&asked.out, &publication, &manifest, &web_dom_files) {
+        if let Err(said) = write(&asked.out, &publication, &manifest, &web_dom_files, output_format) {
             return said::say(out, asked.json, &[said]);
         }
         if let Some(env) = &signature_envelope {
@@ -963,6 +974,7 @@ fn write(
     publication: &Publication,
     manifest: &str,
     web_dom_files: &[WebDomFile],
+    output_format: OutputFormat,
 ) -> Result<(), Said> {
     let put = |name: &str, bytes: &[u8]| {
         let path = on_disk(out, name);
@@ -979,11 +991,13 @@ fn write(
     for web_file in web_dom_files {
         put(&web_file.key, &web_file.file.bytes)?;
     }
-    if let Some(ops) = &publication.operations {
-        put(OPERATIONS_FILE, &ops.bytes)?;
-    }
-    if let Some(skill) = &publication.generated_skill_md {
-        put(SKILL_FILE, &skill.bytes)?;
+    if output_format == OutputFormat::Bundle {
+        if let Some(ops) = &publication.operations {
+            put(OPERATIONS_FILE, &ops.bytes)?;
+        }
+        if let Some(skill) = &publication.generated_skill_md {
+            put(SKILL_FILE, &skill.bytes)?;
+        }
     }
     put(MANIFEST_FILE, manifest.as_bytes())
 }

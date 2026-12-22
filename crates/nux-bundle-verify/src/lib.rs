@@ -62,7 +62,8 @@ pub use manifest::{
     ManifestSizePolicy, ParsedManifest,
     VerifiedManifest, VerifyPolicy, enforce_policy, parse_manifest,
     parse_manifest_with_size_policy, parse_rfc3339_timestamp_secs, parse_rfc3339_utc_secs,
-    validate_relative_path, verify_file_bytes, verify_shader_bytes, verify_signed_manifest,
+    validate_operations_document, validate_relative_path, verify_file_bytes, verify_shader_bytes,
+    verify_signed_manifest,
 };
 pub use signature::{
     MAX_KEY_ID_BYTES, MAX_PINNED_KEYS, MAX_SIGNATURE_BYTES, MAX_SIGNATURES, MAX_SIGNED_AT_BYTES,

@@ -1941,4 +1941,190 @@ component App
             other => panic!("expected Returned, got {other:?}"),
         }
     }
+
+    #[test]
+    fn operation_compiler_enforces_ir_bounds_item_capture_nullable_enum_schema_cap_and_case_else() {
+        let compile_main = |main_src: &str| {
+            let files = [("main.pr", main_src)];
+            let folder = Folder {
+                root: ROOT,
+                header: header("ops-guards"),
+                files: &files,
+                assets: &[],
+                drawings: &[],
+            };
+            compile_with_options(
+                &folder,
+                CompileOptions {
+                    catalog: CatalogSpec::SANDBOXED,
+                    budget: AdmissionBudget::WorkspaceTool,
+                    ..CompileOptions::default()
+                },
+            )
+        };
+
+        // 1. Optional enum output schema includes `null` alongside enum members.
+        let opt_enum_src = r#"shape Out
+  choice: option<enum<"a", "b">>
+
+export operation echo(c: option<enum<"a", "b">>): Out
+  Out(choice=c)
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#;
+        match compile_main(opt_enum_src) {
+            Compiled::Built(built) => {
+                let desc = &built.exported_operations.descriptors[0];
+                assert!(
+                    desc.input_schema_json.contains("\"enum\":[\"a\",\"b\",null]"),
+                    "input schema must include null in optional enum: {}",
+                    desc.input_schema_json
+                );
+                assert!(
+                    desc.output_schema_json.contains("\"enum\":[\"a\",\"b\",null]"),
+                    "output schema must include null in optional enum: {}",
+                    desc.output_schema_json
+                );
+            }
+            Compiled::Refused(r) => panic!("expected clean compile, got: {}", r.text(&[("main.pr", opt_enum_src)])),
+        }
+
+        // 2. Exponential nested `abs` must fail closed before blowing up operations.json.
+        let nested_abs_src = r#"shape Out
+  v: number
+
+export operation explode(x: number): Out
+  Out(v=abs(abs(abs(abs(abs(abs(abs(abs(x)))))))))
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#;
+        match compile_main(nested_abs_src) {
+            Compiled::Refused(r) => {
+                let text = r.text(&[("main.pr", nested_abs_src)]);
+                assert!(text.contains("operation.body"), "expected operation.body, got:\n{text}");
+            }
+            Compiled::Built(_) => panic!("deeply nested abs must be refused by IR node/depth cap"),
+        }
+
+        // 3. Helper function capturing outer `map` item inside nested `filter` must be refused.
+        let capture_src = r#"shape Row
+  count: number
+
+shape Out
+  rows: Row[]
+
+fn smaller(xs: number[], cutoff: number): number = length(filter(xs, x => x < cutoff))
+
+export operation bad_capture(xs: number[]): Out
+  Out(rows=map(xs, n => Row(count=smaller(xs=xs, cutoff=n))))
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#;
+        match compile_main(capture_src) {
+            Compiled::Refused(r) => {
+                let text = r.text(&[("main.pr", capture_src)]);
+                assert!(text.contains("operation.body"), "expected operation.body, got:\n{text}");
+            }
+            Compiled::Built(_) => panic!("outer item capture into nested collection must be refused"),
+        }
+
+        // 4. Enum `case else` followed by another case must be refused.
+        let case_after_else_src = r#"shape Out
+  label: string
+
+export operation classify(k: enum<"a", "b">): Out
+  match k
+    case else
+      Out(label="other")
+    case "a"
+      Out(label="a")
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#;
+        match compile_main(case_after_else_src) {
+            Compiled::Refused(r) => {
+                let text = r.text(&[("main.pr", case_after_else_src)]);
+                assert!(text.contains("operation.body"), "expected operation.body, got:\n{text}");
+            }
+            Compiled::Built(_) => panic!("case after case else must be refused"),
+        }
+
+        // 5. Oversized shape schema (> 64 KiB) must be refused during compilation.
+        let huge_schema_src = r#"shape L0
+  a: string
+  b: string
+  c: string
+  d: string
+
+shape L1
+  a: L0
+  b: L0
+  c: L0
+  d: L0
+
+shape L2
+  a: L1
+  b: L1
+  c: L1
+  d: L1
+
+shape L3
+  a: L2
+  b: L2
+  c: L2
+  d: L2
+
+shape L4
+  a: L3
+  b: L3
+  c: L3
+  d: L3
+
+shape L5
+  a: L4
+  b: L4
+  c: L4
+  d: L4
+
+export operation huge(x: L5): L5
+  x
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#;
+        match compile_main(huge_schema_src) {
+            Compiled::Refused(r) => {
+                let text = r.text(&[("main.pr", huge_schema_src)]);
+                assert!(
+                    text.contains("operation.declaration") && text.contains("maximum size"),
+                    "expected schema size refusal, got:\n{text}"
+                );
+            }
+            Compiled::Built(_) => panic!("oversized schema must be refused at compile time"),
+        }
+    }
 }

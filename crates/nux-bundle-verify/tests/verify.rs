@@ -1537,7 +1537,7 @@ fn v2_manifest_parses_required_widgets_and_enforces_allowed_widgets_policy() {
 fn v2_manifest_parses_and_verifies_exported_operations_and_skill_md() {
     let kp = SigningKeyPair::from_seed([0x88; 32]).unwrap();
     let plan = b"PRMP-ops";
-    let ops_bytes = b"{\"descriptors\":[],\"format\":\"nux.operations.v1\",\"programs\":{}}";
+    let ops_bytes = br#"{"descriptors":[{"description":"Summarize splits.","entrypoint":"ops/summarize","inputSchema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"mode":"read","name":"summarize","outputSchema":{"additionalProperties":false,"properties":{"found":{"type":"boolean"}},"required":["found"],"type":"object"},"requiredCapabilities":["drafts.read","experiments.read"]}],"format":"nux.operations.v1","programs":{"ops/summarize":{"entrypoint":"ops/summarize","steps":[{"kind":"return","value":{"fields":{"found":true},"op":"object"}}],"version":1}}}"#;
     let skill_bytes = b"# offer-review\n\n## Exported Operations\n";
     let plan_sha = sha256_hex(plan);
     let ops_sha = sha256_hex(ops_bytes);
@@ -1562,7 +1562,7 @@ fn v2_manifest_parses_and_verifies_exported_operations_and_skill_md() {
     ])
     .unwrap();
     let extracted = verify_and_extract_archive_bundle(&archive, &keys, &VerifyPolicy::default())
-        .expect("signed bundle with operations.json and SKILL.md should verify");
+        .expect("signed bundle with matching operations.json and SKILL.md should verify");
     assert_eq!(extracted.manifest.exported_operations.len(), 1);
     assert_eq!(extracted.manifest.exported_operations[0].name, "summarize");
     assert_eq!(extracted.manifest.exported_operations[0].mode, "read");
@@ -1572,6 +1572,34 @@ fn v2_manifest_parses_and_verifies_exported_operations_and_skill_md() {
     );
     assert_eq!(extracted.files.get("operations.json").map(Vec::as_slice), Some(ops_bytes.as_slice()));
     assert_eq!(extracted.files.get("SKILL.md").map(Vec::as_slice), Some(skill_bytes.as_slice()));
+
+    // Signed archive whose `operations.json` disagrees with manifest `exportedOperations` must fail closed.
+    let mismatched_ops = b"{\"descriptors\":[],\"format\":\"nux.operations.v1\",\"programs\":{}}";
+    let mismatched_sha = sha256_hex(mismatched_ops);
+    let v2_mismatched = v2.replace(
+        &format!("\"operations\":{{\"contentType\":\"application/json\",\"key\":\"operations.json\",\"sha256\":\"{ops_sha}\",\"sizeBytes\":{}}}", ops_bytes.len()),
+        &format!("\"operations\":{{\"contentType\":\"application/json\",\"key\":\"operations.json\",\"sha256\":\"{mismatched_sha}\",\"sizeBytes\":{}}}", mismatched_ops.len()),
+    );
+    let sig_mismatched = SignatureEnvelope::sign_manifest(
+        v2_mismatched.as_bytes(),
+        &kp,
+        Some("k1"),
+        "2026-12-22T00:00:00Z",
+    )
+    .unwrap()
+    .to_canonical_json();
+    let mismatched_archive = write_archive(&[
+        ("manifest.json", v2_mismatched.as_bytes()),
+        ("signature.json", sig_mismatched.as_bytes()),
+        ("plan.bin", plan),
+        ("operations.json", mismatched_ops),
+        ("SKILL.md", skill_bytes),
+    ])
+    .unwrap();
+    assert!(matches!(
+        verify_and_extract_archive_bundle(&mismatched_archive, &keys, &VerifyPolicy::default()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
 
     // Tampered `operations.json` inside archive must fail integrity verification.
     let tampered = write_archive(&[
@@ -1585,6 +1613,24 @@ fn v2_manifest_parses_and_verifies_exported_operations_and_skill_md() {
     assert!(matches!(
         verify_archive_bundle(&tampered, &keys, &VerifyPolicy::default()),
         Err(VerifyError::FileIntegrityMismatch { .. })
+    ));
+
+    // Malformed nested schema (non-object properties, forbidden key, or non-array required) must fail closed.
+    let bad_schema = v2.replace(
+        "\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]",
+        "\"properties\":42,\"required\":false",
+    );
+    assert!(matches!(
+        parse_manifest(bad_schema.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+    let forbidden_prop_schema = v2.replace(
+        "\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]",
+        "\"properties\":{\"__proto__\":{\"type\":\"string\"}},\"required\":[]",
+    );
+    assert!(matches!(
+        parse_manifest(forbidden_prop_schema.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
     ));
 
     // Operation capability missing from manifest `capabilities.requiredCapabilities` must fail closed.

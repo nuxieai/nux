@@ -371,7 +371,7 @@ impl<'p> OperationMachine<'p> {
                         Ok(v) => v,
                         Err(fault) => return OperationOutcome::Fault(fault),
                     };
-                    if let Err(fault) = self.charge_expanded_value(&evaluated, 0) {
+                    if let Err(fault) = self.validate_value_depth(&evaluated, 0) {
                         return OperationOutcome::Fault(fault);
                     }
                     self.vars.insert(bind.clone(), evaluated);
@@ -421,6 +421,9 @@ impl<'p> OperationMachine<'p> {
                             Ok(v) => v,
                             Err(fault) => return OperationOutcome::Fault(fault),
                         };
+                        if let Err(fault) = self.validate_value_depth(&val, 0) {
+                            return OperationOutcome::Fault(fault);
+                        }
                         evaluated_args.push(val);
                     }
                     self.pending_bind = Some(bind.clone());
@@ -439,6 +442,9 @@ impl<'p> OperationMachine<'p> {
                         Ok(v) => v,
                         Err(fault) => return OperationOutcome::Fault(fault),
                     };
+                    if let Err(fault) = self.validate_value_depth(&result, 0) {
+                        return OperationOutcome::Fault(fault);
+                    }
                     let canonical_json = match result.to_canonical_json_bounded(
                         self.limits.max_output_bytes,
                         self.limits.max_value_nodes,
@@ -515,6 +521,48 @@ impl<'p> OperationMachine<'p> {
         }
     }
 
+    fn validate_value_depth(&self, value: &OpValue, depth: usize) -> Result<(), OperationFault> {
+        if depth > self.limits.max_depth {
+            return Err(OperationFault::DepthExceeded {
+                limit: self.limits.max_depth,
+            });
+        }
+        match value {
+            OpValue::Array(items) => {
+                for item in items {
+                    self.validate_value_depth(item, depth.saturating_add(1))?;
+                }
+            }
+            OpValue::Object(map) => {
+                for (k, v) in map {
+                    if is_forbidden_operation_key(k) {
+                        return Err(OperationFault::ForbiddenKey(k.clone()));
+                    }
+                    self.validate_value_depth(v, depth.saturating_add(1))?;
+                }
+            }
+            OpValue::Null | OpValue::Bool(_) | OpValue::Number(_) | OpValue::String(_) => {}
+        }
+        Ok(())
+    }
+
+    fn resolve_path_charged(
+        &mut self,
+        root: &OpValue,
+        path: Option<&str>,
+    ) -> Result<OpValue, OperationFault> {
+        match resolve_path_ref(root, path)? {
+            Some(target) => {
+                self.charge_expanded_value(target, 0)?;
+                Ok(target.clone())
+            }
+            None => {
+                self.charge_allocation(4, 1)?;
+                Ok(OpValue::Null)
+            }
+        }
+    }
+
     fn eval_expr(
         &mut self,
         expr: &OperationExpr,
@@ -529,28 +577,92 @@ impl<'p> OperationMachine<'p> {
         self.charge_instruction()?;
         let next_depth = depth.saturating_add(1);
         match expr {
-            OperationExpr::Null => Ok(OpValue::Null),
-            OperationExpr::Bool(b) => Ok(OpValue::Bool(*b)),
+            OperationExpr::Null => {
+                self.charge_allocation(4, 1)?;
+                Ok(OpValue::Null)
+            }
+            OperationExpr::Bool(b) => {
+                self.charge_allocation(5, 1)?;
+                Ok(OpValue::Bool(*b))
+            }
             OperationExpr::Number(n) => {
                 if !n.is_finite() {
                     return Err(OperationFault::TypeError("non-finite number literal".to_owned()));
                 }
+                self.charge_allocation(8, 1)?;
                 Ok(OpValue::Number(*n))
             }
-            OperationExpr::String(s) => Ok(OpValue::String(s.clone())),
-            OperationExpr::Input { path } => resolve_path(&self.input, path.as_deref()),
+            OperationExpr::String(s) => {
+                self.charge_allocation(s.len().saturating_add(2), 1)?;
+                Ok(OpValue::String(s.clone()))
+            }
+            OperationExpr::Input { path } => {
+                let measured = match resolve_path_ref(&self.input, path.as_deref())? {
+                    Some(v) => {
+                        let mut bytes = 0usize;
+                        let mut nodes = 0usize;
+                        measure_value_checked(v, 0, self.limits.max_depth, &mut bytes, &mut nodes)?;
+                        Some((bytes, nodes))
+                    }
+                    None => None,
+                };
+                match measured {
+                    Some((bytes, nodes)) => {
+                        self.charge_allocation(bytes, nodes)?;
+                        Ok(resolve_path_ref(&self.input, path.as_deref())?
+                            .cloned()
+                            .unwrap_or(OpValue::Null))
+                    }
+                    None => {
+                        self.charge_allocation(4, 1)?;
+                        Ok(OpValue::Null)
+                    }
+                }
+            }
             OperationExpr::Var { name, path } => {
                 if is_forbidden_operation_key(name) {
                     return Err(OperationFault::ForbiddenKey(name.clone()));
                 }
-                match self.vars.get(name) {
-                    Some(val) => resolve_path(val, path.as_deref()),
-                    None => Ok(OpValue::Null),
+                let measured = match self.vars.get(name) {
+                    Some(val) => match resolve_path_ref(val, path.as_deref())? {
+                        Some(target) => {
+                            let mut bytes = 0usize;
+                            let mut nodes = 0usize;
+                            measure_value_checked(
+                                target,
+                                0,
+                                self.limits.max_depth,
+                                &mut bytes,
+                                &mut nodes,
+                            )?;
+                            Some((bytes, nodes))
+                        }
+                        None => None,
+                    },
+                    None => None,
+                };
+                match measured {
+                    Some((bytes, nodes)) => {
+                        self.charge_allocation(bytes, nodes)?;
+                        let Some(val) = self.vars.get(name) else {
+                            return Ok(OpValue::Null);
+                        };
+                        Ok(resolve_path_ref(val, path.as_deref())?
+                            .cloned()
+                            .unwrap_or(OpValue::Null))
+                    }
+                    None => {
+                        self.charge_allocation(4, 1)?;
+                        Ok(OpValue::Null)
+                    }
                 }
             }
             OperationExpr::Item { path } => match current_item {
-                Some(item) => resolve_path(item, path.as_deref()),
-                None => Ok(OpValue::Null),
+                Some(item) => self.resolve_path_charged(item, path.as_deref()),
+                None => {
+                    self.charge_allocation(4, 1)?;
+                    Ok(OpValue::Null)
+                }
             },
             OperationExpr::Coalesce(args) => {
                 for candidate in args {
@@ -672,14 +784,16 @@ impl<'p> OperationMachine<'p> {
                 for entry in &list {
                     self.charge_instruction()?;
                     let target = match field.as_deref() {
-                        Some(path) => resolve_path(entry, Some(path))?,
-                        None => entry.clone(),
+                        Some(path) => resolve_path_ref(entry, Some(path))?,
+                        None => Some(entry),
                     };
-                    total += target.as_finite_number("sum item")?;
+                    let val = target.unwrap_or(&OpValue::Null);
+                    total += val.as_finite_number("sum item")?;
                     if !total.is_finite() {
                         return Err(OperationFault::TypeError("sum overflowed finite number".to_owned()));
                     }
                 }
+                self.charge_allocation(8, 1)?;
                 Ok(OpValue::Number(if total == 0.0 { 0.0 } else { total }))
             }
             OperationExpr::CountWhere {
@@ -688,19 +802,25 @@ impl<'p> OperationMachine<'p> {
                 equals,
             } => {
                 let list = self.eval_array(items, current_item, next_depth, "count_where")?;
+                if list.is_empty() {
+                    self.charge_allocation(8, 1)?;
+                    return Ok(OpValue::Number(0.0));
+                }
                 let expected = self.eval_expr(equals, current_item, next_depth)?;
                 let mut count = 0usize;
                 for entry in &list {
                     self.charge_instruction()?;
-                    let actual = resolve_path(entry, Some(field))?;
-                    if op_values_equal(&actual, &expected) {
+                    let actual = resolve_path_ref(entry, Some(field))?.unwrap_or(&OpValue::Null);
+                    if op_values_equal(actual, &expected) {
                         count = count.saturating_add(1);
                     }
                 }
+                self.charge_allocation(8, 1)?;
                 Ok(OpValue::Number(count as f64))
             }
             OperationExpr::Filter { items, where_expr } => {
                 let list = self.eval_array(items, current_item, next_depth, "filter")?;
+                self.charge_allocation(2, 1)?;
                 let mut out = Vec::new();
                 for entry in list {
                     self.charge_instruction()?;
@@ -713,27 +833,33 @@ impl<'p> OperationMachine<'p> {
             }
             OperationExpr::Project { items, fields } => {
                 let list = self.eval_array(items, current_item, next_depth, "project")?;
+                self.charge_allocation(2, 1)?;
                 let mut out = Vec::with_capacity(list.len());
                 for entry in &list {
                     self.charge_instruction()?;
+                    self.charge_allocation(2, 1)?;
                     let mut map = BTreeMap::new();
                     for (k, field_expr) in fields {
                         if is_forbidden_operation_key(k) {
                             return Err(OperationFault::ForbiddenKey(k.clone()));
                         }
+                        self.charge_allocation(k.len().saturating_add(3), 0)?;
                         let val = self.eval_expr(field_expr, Some(entry), next_depth)?;
                         map.insert(k.clone(), val);
                     }
                     out.push(OpValue::Object(map));
                 }
-                Ok(OpValue::Array(out))
+                let projected = OpValue::Array(out);
+                self.validate_value_depth(&projected, 0)?;
+                Ok(projected)
             }
             OperationExpr::SortBy { items, field, dir } => {
                 let list = self.eval_array(items, current_item, next_depth, "sort_by")?;
+                self.charge_allocation(2, 1)?;
                 let mut keyed: Vec<(OpValue, OpValue)> = Vec::with_capacity(list.len());
                 for entry in list {
                     self.charge_instruction()?;
-                    let key = resolve_path(&entry, Some(field))?;
+                    let key = self.resolve_path_charged(&entry, Some(field))?;
                     keyed.push((key, entry));
                 }
                 let desc = matches!(dir, Some(OperationSortDir::Desc));
@@ -752,22 +878,29 @@ impl<'p> OperationMachine<'p> {
                         actual: items.len(),
                     });
                 }
+                self.charge_allocation(2, 1)?;
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     out.push(self.eval_expr(item, current_item, next_depth)?);
                 }
-                Ok(OpValue::Array(out))
+                let arr = OpValue::Array(out);
+                self.validate_value_depth(&arr, 0)?;
+                Ok(arr)
             }
             OperationExpr::Object(fields) => {
+                self.charge_allocation(2, 1)?;
                 let mut map = BTreeMap::new();
                 for (k, field_expr) in fields {
                     if is_forbidden_operation_key(k) {
                         return Err(OperationFault::ForbiddenKey(k.clone()));
                     }
+                    self.charge_allocation(k.len().saturating_add(3), 0)?;
                     let val = self.eval_expr(field_expr, current_item, next_depth)?;
                     map.insert(k.clone(), val);
                 }
-                Ok(OpValue::Object(map))
+                let obj = OpValue::Object(map);
+                self.validate_value_depth(&obj, 0)?;
+                Ok(obj)
             }
         }
     }
@@ -804,9 +937,61 @@ fn finite_result(n: f64, label: &str) -> Result<OpValue, OperationFault> {
     Ok(OpValue::Number(if n == 0.0 { 0.0 } else { n }))
 }
 
-fn resolve_path(root: &OpValue, path: Option<&str>) -> Result<OpValue, OperationFault> {
+fn measure_value_checked(
+    value: &OpValue,
+    depth: usize,
+    max_depth: usize,
+    bytes: &mut usize,
+    nodes: &mut usize,
+) -> Result<(), OperationFault> {
+    if depth > max_depth {
+        return Err(OperationFault::DepthExceeded { limit: max_depth });
+    }
+    match value {
+        OpValue::Null => {
+            *bytes = bytes.saturating_add(4);
+            *nodes = nodes.saturating_add(1);
+        }
+        OpValue::Bool(_) => {
+            *bytes = bytes.saturating_add(5);
+            *nodes = nodes.saturating_add(1);
+        }
+        OpValue::Number(_) => {
+            *bytes = bytes.saturating_add(8);
+            *nodes = nodes.saturating_add(1);
+        }
+        OpValue::String(s) => {
+            *bytes = bytes.saturating_add(s.len().saturating_add(2));
+            *nodes = nodes.saturating_add(1);
+        }
+        OpValue::Array(items) => {
+            *bytes = bytes.saturating_add(2);
+            *nodes = nodes.saturating_add(1);
+            for item in items {
+                measure_value_checked(item, depth.saturating_add(1), max_depth, bytes, nodes)?;
+            }
+        }
+        OpValue::Object(map) => {
+            *bytes = bytes.saturating_add(2);
+            *nodes = nodes.saturating_add(1);
+            for (k, v) in map {
+                if is_forbidden_operation_key(k) {
+                    return Err(OperationFault::ForbiddenKey(k.clone()));
+                }
+                *bytes = bytes.saturating_add(k.len().saturating_add(3));
+                measure_value_checked(v, depth.saturating_add(1), max_depth, bytes, nodes)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_path_ref<'a>(
+    root: &'a OpValue,
+    path: Option<&str>,
+) -> Result<Option<&'a OpValue>, OperationFault> {
     let Some(path) = path else {
-        return Ok(root.clone());
+        return Ok(Some(root));
     };
     let mut current = root;
     for seg in path.split('.') {
@@ -816,21 +1001,21 @@ fn resolve_path(root: &OpValue, path: Option<&str>) -> Result<OpValue, Operation
         match current {
             OpValue::Object(map) => match map.get(seg) {
                 Some(next) => current = next,
-                None => return Ok(OpValue::Null),
+                None => return Ok(None),
             },
             OpValue::Array(items) => {
                 let Ok(idx) = seg.parse::<usize>() else {
-                    return Ok(OpValue::Null);
+                    return Ok(None);
                 };
                 match items.get(idx) {
                     Some(next) => current = next,
-                    None => return Ok(OpValue::Null),
+                    None => return Ok(None),
                 }
             }
-            _ => return Ok(OpValue::Null),
+            _ => return Ok(None),
         }
     }
-    Ok(current.clone())
+    Ok(Some(current))
 }
 
 fn op_values_equal(a: &OpValue, b: &OpValue) -> bool {
@@ -1105,6 +1290,91 @@ mod tests {
         assert!(matches!(
             OperationMachine::start(&big_out, obj(vec![]), BTreeMap::new(), tiny_out_limits),
             OperationOutcome::Fault(OperationFault::OutputByteLimitExceeded { limit: 64, .. })
+        ));
+
+        // Projecting a large input string across many rows into a host call must fail
+        // incrementally with AllocationLimitExceeded before cloning past budget.
+        let amplify_prog = OperationProgram {
+            version: 1,
+            entrypoint: "ops/amplify".to_owned(),
+            steps: vec![
+                OperationStep::Call {
+                    bind: "res".to_owned(),
+                    library: "acme/svc".to_owned(),
+                    name: "send".to_owned(),
+                    call_kind: OperationCallKind::Send,
+                    args: vec![OperationExpr::Project {
+                        items: Box::new(OperationExpr::Input {
+                            path: Some("rows".to_owned()),
+                        }),
+                        fields: vec![(
+                            "copy".to_owned(),
+                            OperationExpr::Input {
+                                path: Some("big".to_owned()),
+                            },
+                        )],
+                    }],
+                },
+                OperationStep::Return {
+                    value: OperationExpr::Var {
+                        name: "res".to_owned(),
+                        path: None,
+                    },
+                },
+            ],
+        };
+        let rows = OpValue::Array((0..20).map(|i| OpValue::Number(i as f64)).collect());
+        let amplify_input = obj(vec![
+            ("rows", rows),
+            ("big", OpValue::String("A".repeat(256))),
+        ]);
+        let tight_alloc = OperationLimits {
+            max_allocated_bytes: 1_500,
+            ..OperationLimits::default()
+        };
+        assert!(matches!(
+            OperationMachine::start(&amplify_prog, amplify_input, BTreeMap::new(), tight_alloc),
+            OperationOutcome::Fault(OperationFault::AllocationLimitExceeded { limit: 1_500, .. })
+        ));
+
+        // Constructing nested arrays deeper than max_depth must fail with DepthExceeded.
+        let deep_prog = OperationProgram {
+            version: 1,
+            entrypoint: "ops/deep".to_owned(),
+            steps: vec![OperationStep::Return {
+                value: OperationExpr::Array(vec![OperationExpr::Array(vec![
+                    OperationExpr::Array(vec![OperationExpr::Number(1.0)]),
+                ])]),
+            }],
+        };
+        let shallow_limits = OperationLimits {
+            max_depth: 2,
+            ..OperationLimits::default()
+        };
+        assert_eq!(
+            OperationMachine::start(&deep_prog, obj(vec![]), BTreeMap::new(), shallow_limits),
+            OperationOutcome::Fault(OperationFault::DepthExceeded { limit: 2 })
+        );
+
+        // CountWhere on an empty array must return 0 without evaluating `equals`.
+        let empty_cw = OperationProgram {
+            version: 1,
+            entrypoint: "ops/cw".to_owned(),
+            steps: vec![OperationStep::Return {
+                value: OperationExpr::CountWhere {
+                    items: Box::new(OperationExpr::Array(vec![])),
+                    field: "n".to_owned(),
+                    equals: Box::new(OperationExpr::Binary {
+                        op: OperationBinOp::Div,
+                        left: Box::new(OperationExpr::Number(1.0)),
+                        right: Box::new(OperationExpr::Number(0.0)),
+                    }),
+                },
+            }],
+        };
+        assert!(matches!(
+            OperationMachine::start(&empty_cw, obj(vec![]), BTreeMap::new(), OperationLimits::default()),
+            OperationOutcome::Returned { value: OpValue::Number(n), .. } if n == 0.0
         ));
     }
 }

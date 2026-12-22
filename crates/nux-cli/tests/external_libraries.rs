@@ -789,4 +789,21 @@ component App
     let (bad_code, bad_out) = call(&["check", bad_dir.to_str().unwrap(), "--json"]);
     assert_ne!(bad_code, CLEAN);
     assert!(bad_out.contains("operation.host_ui"), "expected operation.host_ui, got:\n{bad_out}");
+
+    // 4. Verify `--format delivery` refuses projects declaring `export operation`
+    // so unbound `operations.json` / `SKILL.md` are never emitted outside a signed v2 manifest.
+    let delivery_dir = tmp.path.join("delivery-out");
+    let (del_code, del_out) = call(&[
+        "build",
+        app_dir.to_str().unwrap(),
+        delivery_dir.to_str().unwrap(),
+        "--format",
+        "delivery",
+    ]);
+    assert_ne!(del_code, CLEAN, "delivery format must refuse export operation projects");
+    assert!(
+        del_out.contains("--format bundle"),
+        "expected guidance to use --format bundle, got:\n{del_out}"
+    );
+    assert!(!delivery_dir.join("operations.json").exists());
 }
