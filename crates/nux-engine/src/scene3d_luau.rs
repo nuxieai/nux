@@ -7,7 +7,6 @@
 //! closure allocation, zero `unsafe`, strict `is_finite` validation).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use nux_luau_vm::{Function, HostCtx, HostError, LuaString, NativeHostFn, Table, Value, Vm};
@@ -15,6 +14,7 @@ use nux_model3d::math::{self as model_math, Matrix};
 use nux_model3d::primitive::{self, MAX_PROCEDURAL_INDICES, MAX_PROCEDURAL_VERTICES};
 use nux_model3d::quat::{self, Quat};
 use nux_model3d::spatial;
+use nux_render_api::compact_hash_map::CompactStringHashMap as SharedStringMap;
 use nux_render_api::{ColorInt, SCENE3D_INSTANCE_STRIDE, ShaderUniformValue};
 
 use super::{
@@ -372,8 +372,8 @@ impl Scene3dVmState {
     pub(super) fn instantiate(
         name: &str,
         bytecode: &[u8],
-        inputs: &HashMap<String, ScriptInputValue>,
-        slot_videos: &HashMap<String, VideoId>,
+        inputs: &SharedStringMap<ScriptInputValue>,
+        slot_videos: &SharedStringMap<VideoId>,
         world: Rc<RefCell<Scene3dWorld>>,
         step_budget: Rc<Cell<u64>>,
         deterministic_seed: Option<u64>,
@@ -516,7 +516,7 @@ impl Scene3dVmState {
         &mut self,
         name: &str,
         value: &ScriptInputValue,
-        slot_videos: &HashMap<String, VideoId>,
+        slot_videos: &SharedStringMap<VideoId>,
         world: &Rc<RefCell<Scene3dWorld>>,
     ) -> Result<(), ScriptError> {
         reset_callback_state(&self.step_counter, world);
@@ -861,7 +861,7 @@ fn write_input_into_table(
     self_table: &Table,
     name: &str,
     value: &ScriptInputValue,
-    slot_videos: &HashMap<String, VideoId>,
+    slot_videos: &SharedStringMap<VideoId>,
     world: &Rc<RefCell<Scene3dWorld>>,
     mts: &Scene3dMetatables,
 ) -> Result<(), nux_luau_vm::Error> {
@@ -5644,8 +5644,8 @@ mod host_binding_tests {
             "##,
         );
 
-        let inputs = HashMap::new();
-        let slot_videos = HashMap::new();
+        let inputs = SharedStringMap::new();
+        let slot_videos = SharedStringMap::new();
         let mut state = Scene3dVmState::instantiate(
             "host_binding_tests.luau",
             &bc,

@@ -28,6 +28,9 @@ use nux_model3d::{
 };
 #[cfg(feature = "scripting-luau")]
 use nux_render_api::ColorInt;
+use nux_render_api::compact_hash_map::{
+    CompactStringHashMap as SharedStringMap, CompactU64HashMap as SharedU64Map,
+};
 use nux_render_api::{
     BlendMode, Factory, ImageSampler, MAX_SCENE3D_AGGREGATE_GPU_BYTES, MAX_SCENE3D_DRAWS_PER_FRAME,
     MAX_SCENE3D_TARGET_DIMENSION, Mat2D as RenderMat2D, Material3dFlags, Model3dAddressMode,
@@ -558,14 +561,14 @@ pub struct MaterialInstanceEntry {
     pub alive: bool,
     pub shader_asset_id: u32,
     pub shader_ref: ScriptAssetRef,
-    pub uniform_values: HashMap<String, ShaderUniformValue>,
+    pub uniform_values: SharedStringMap<ShaderUniformValue>,
     pub ubo_bytes: Vec<u8>,
     pub alpha_mode_override: Option<u8>,
     pub double_sided_override: Option<bool>,
     /// User Group 1 texture bindings: `binding_slot -> (slot_name, image_asset_ref)`.
-    pub image_bindings: HashMap<u8, (String, ScriptAssetRef)>,
+    pub image_bindings: SharedU64Map<u8, (String, ScriptAssetRef)>,
     /// User Group 1 live video bindings: `binding_slot -> (slot_name, VideoId)`.
-    pub video_bindings: HashMap<u8, (String, VideoId)>,
+    pub video_bindings: SharedU64Map<u8, (String, VideoId)>,
     /// Reflected NXIF v3 `Material3D` defaults (`alpha_mode`, `double_sided`, `unlit`, etc.).
     pub shader_flags: Material3dFlags,
     pub uses_time: bool,
@@ -683,23 +686,23 @@ type PrimMorphBounds = ([f32; 3], [f32; 3], Vec<([f32; 3], [f32; 3])>);
 /// with zero `RefCell` cycles on the parent `Scene`.
 #[derive(Default)]
 pub struct Scene3dAssetRegistry {
-    pub models_by_id: HashMap<u32, RegisteredModel3dAsset>,
+    pub models_by_id: SharedU64Map<u32, RegisteredModel3dAsset>,
     /// Precomputed local-space AABB per baked primitive (`asset.baked.meshes[i]`),
     /// computed once on model registration so animated shadow bounds stay O(1) per draw.
-    pub model_prim_bounds: HashMap<u32, Vec<([f32; 3], [f32; 3])>>,
+    pub model_prim_bounds: SharedU64Map<u32, Vec<([f32; 3], [f32; 3])>>,
     /// Precomputed unmorphed base AABB plus per-target position-delta `(min, max)`
     /// per baked primitive (`asset.baked.meshes[i]`) for O(targets) conservative bounds
     /// when a morphed primitive exceeds the spatial-query deformation vertex budget.
-    pub model_prim_morph_bounds: HashMap<u32, Vec<Option<PrimMorphBounds>>>,
+    pub model_prim_morph_bounds: SharedU64Map<u32, Vec<Option<PrimMorphBounds>>>,
     pub model_names: HashMap<String, u32>,
-    pub shaders_by_id: HashMap<u32, RegisteredShaderAsset>,
+    pub shaders_by_id: SharedU64Map<u32, RegisteredShaderAsset>,
     pub shader_names: HashMap<String, u32>,
-    pub images: HashMap<String, Rc<dyn RenderImage>>,
-    pub images_by_id: HashMap<u32, Rc<dyn RenderImage>>,
+    pub images: SharedStringMap<Rc<dyn RenderImage>>,
+    pub images_by_id: SharedU64Map<u32, Rc<dyn RenderImage>>,
     /// Tracks which numeric image `asset_id` currently owns each alias in `images`
     /// so renaming an asset ID removes superseded aliases in O(1).
     pub image_names: HashMap<String, u32>,
-    pub image_id_to_name: HashMap<u32, String>,
+    pub image_id_to_name: SharedU64Map<u32, String>,
 }
 
 impl Scene3dAssetRegistry {
@@ -753,10 +756,10 @@ pub struct Scene3dWorld {
     pub anim_bounds_dirty: Vec<bool>,
     pub source: Vec<EntityGeometrySource>,
     pub default_material: Vec<Option<Material3dHandle>>,
-    pub slot_materials: Vec<HashMap<usize, Material3dHandle>>,
+    pub slot_materials: Vec<SharedU64Map<usize, Material3dHandle>>,
     /// Preserves named material slot overrides (`slot_name -> (resolved_idx, handle)`)
     /// so GLB hot-reloads with reordered material slots rebind cleanly by name.
-    pub named_slot_materials: Vec<HashMap<String, (Option<usize>, Material3dHandle)>>,
+    pub named_slot_materials: Vec<SharedStringMap<(Option<usize>, Material3dHandle)>>,
     pub tint: Vec<[f32; 4]>,
     pub anim_state: Vec<Option<EntityAnimState>>,
     /// Sorted draw indices whose deformation fell back to rest-pose vertices on the last
@@ -789,7 +792,7 @@ pub struct Scene3dWorld {
     pub live_material_count: usize,
     /// Input-owned `Material3D` handles keyed by input field name so input rebinding
     /// reclaims replaced instances instead of leaking the 128-material budget.
-    pub input_owned_materials: HashMap<String, Material3dHandle>,
+    pub input_owned_materials: SharedStringMap<Material3dHandle>,
 
     pub lights: Vec<Light3dEntry>,
     pub free_lights: Vec<u32>,
@@ -832,8 +835,8 @@ pub struct Scene3dWorld {
     // Live generation tokens for bound video inputs so cached Luau video tables
     // cannot bind a retired/reused VideoId after the input slot is cleared or dropped.
     pub next_video_token: u64,
-    pub live_video_tokens: HashMap<u64, VideoId>,
-    pub input_video_tokens: HashMap<String, u64>,
+    pub live_video_tokens: SharedU64Map<u64, VideoId>,
+    pub input_video_tokens: SharedStringMap<u64>,
 
     // Shared immutable view of registered models/shaders/images for O(1) lookup from Luau
     pub registry: Rc<RefCell<Scene3dAssetRegistry>>,
@@ -885,7 +888,7 @@ impl Scene3dWorld {
             materials: Vec::new(),
             free_materials: Vec::new(),
             live_material_count: 0,
-            input_owned_materials: HashMap::new(),
+            input_owned_materials: SharedStringMap::new(),
             lights: Vec::new(),
             free_lights: Vec::new(),
             live_light_count: 0,
@@ -916,8 +919,8 @@ impl Scene3dWorld {
             missing_models: Vec::new(),
             missing_materials: Vec::new(),
             next_video_token: 1,
-            live_video_tokens: HashMap::new(),
-            input_video_tokens: HashMap::new(),
+            live_video_tokens: SharedU64Map::new(),
+            input_video_tokens: SharedStringMap::new(),
             registry,
         }
     }
@@ -1108,8 +1111,8 @@ impl Scene3dWorld {
             self.anim_bounds_dirty.push(false);
             self.source.push(source);
             self.default_material.push(None);
-            self.slot_materials.push(HashMap::new());
-            self.named_slot_materials.push(HashMap::new());
+            self.slot_materials.push(SharedU64Map::new());
+            self.named_slot_materials.push(SharedStringMap::new());
             self.tint.push([1.0; 4]);
             self.anim_state.push(None);
             self.deform_fallback_draws.push(Vec::new());
@@ -1512,7 +1515,7 @@ impl Scene3dWorld {
                     "shader '{label}' has hook kind {kind:?}, expected Material3d"
                 ));
             }
-            let buf = asset.interface.pack_inputs_ubo(&HashMap::new());
+            let buf = asset.interface.pack_inputs_ubo_dyn(&|_| None);
             let inst = material3d_artifact_supports_instancing(
                 &asset.artifact_bytes,
                 asset.provenance.as_ref(),
@@ -1548,12 +1551,12 @@ impl Scene3dWorld {
                 alive: true,
                 shader_asset_id,
                 shader_ref: shader_ref.clone(),
-                uniform_values: HashMap::new(),
+                uniform_values: SharedStringMap::new(),
                 ubo_bytes,
                 alpha_mode_override: None,
                 double_sided_override: None,
-                image_bindings: HashMap::new(),
-                video_bindings: HashMap::new(),
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
                 shader_flags,
                 uses_time,
                 supports_instancing,
@@ -1646,7 +1649,9 @@ impl Scene3dWorld {
         }
         let m = &mut self.materials[handle.slot as usize];
         m.uniform_values.insert(field_name.to_owned(), value);
-        m.ubo_bytes = asset.interface.pack_inputs_ubo(&m.uniform_values);
+        m.ubo_bytes = asset
+            .interface
+            .pack_inputs_ubo_dyn(&|k| m.uniform_values.get(k).copied());
         self.dirty_render = true;
         Ok(())
     }
@@ -3078,11 +3083,11 @@ pub struct Scene3dEntry {
     pub inputs_dirty: bool,
     pub pixel_ratio_dirty: bool,
     pub pending_triggers: Vec<String>,
-    pub inputs: HashMap<String, ScriptInputValue>,
-    pub slot_videos: HashMap<String, VideoId>,
+    pub inputs: SharedStringMap<ScriptInputValue>,
+    pub slot_videos: SharedStringMap<VideoId>,
     /// Last rendered video frame `(image_identity, frame_revision)` tracked
     /// strictly for videos bound on rendered `owned_draws` materials.
-    pub last_video_frames: HashMap<VideoId, (Option<usize>, u64)>,
+    pub last_video_frames: SharedU64Map<VideoId, (Option<usize>, u64)>,
     pub world: Rc<RefCell<Scene3dWorld>>,
     #[cfg(feature = "scripting-luau")]
     vm_state: Option<luau_bindings::Scene3dVmState>,
@@ -4076,7 +4081,7 @@ impl Scene3dTable {
                     w.anim_bounds_dirty[idx] = true;
                     w.deform_fallback_draws[idx].clear();
                     if !w.named_slot_materials[idx].is_empty() {
-                        let named_entries = std::mem::take(&mut w.named_slot_materials[idx]);
+                        let mut named_entries = std::mem::take(&mut w.named_slot_materials[idx]);
                         // First remove old indices owned by named overrides so swapped slot
                         // names do not erase each other during rebinding.
                         for (_, &(prev_idx, handle)) in &named_entries {
@@ -4086,8 +4091,8 @@ impl Scene3dTable {
                                 w.slot_materials[idx].remove(&pi);
                             }
                         }
-                        let mut rebound = HashMap::with_capacity(named_entries.len());
-                        for (mname, (_, handle)) in named_entries {
+                        let mut rebound = SharedStringMap::with_capacity(named_entries.len());
+                        for (mname, (_, handle)) in named_entries.drain_pairs() {
                             let next_idx = new_mat_indices.get(&mname).copied();
                             if let Some(ni) = next_idx {
                                 w.slot_materials[idx].insert(ni, handle);
@@ -4283,23 +4288,24 @@ impl Scene3dTable {
                     };
                     if should_update && is_material3d {
                         m.shader_asset_id = aid;
-                        m.ubo_bytes = new_iface.pack_inputs_ubo(&m.uniform_values);
+                        m.ubo_bytes = new_iface
+                            .pack_inputs_ubo_dyn(&|k| m.uniform_values.get(k).copied());
                         m.shader_flags = new_iface.material_flags;
                         m.uses_time = new_iface.reads.uses_time;
                         m.supports_instancing = supports_instancing;
                         // Remap image and video bindings by texture slot name so
                         // reordered or replaced slots in the reloaded shader never
                         // swap textures or bind stale slots.
-                        let old_imgs = std::mem::take(&mut m.image_bindings);
-                        for (_, (slot_name, img_ref)) in old_imgs {
+                        let mut old_imgs = std::mem::take(&mut m.image_bindings);
+                        for (_, (slot_name, img_ref)) in old_imgs.drain_pairs() {
                             if let Some(tex) =
                                 new_iface.textures.iter().find(|t| t.name == slot_name)
                             {
                                 m.image_bindings.insert(tex.binding, (slot_name, img_ref));
                             }
                         }
-                        let old_vids = std::mem::take(&mut m.video_bindings);
-                        for (_, (slot_name, vid)) in old_vids {
+                        let mut old_vids = std::mem::take(&mut m.video_bindings);
+                        for (_, (slot_name, vid)) in old_vids.drain_pairs() {
                             if let Some(tex) =
                                 new_iface.textures.iter().find(|t| t.name == slot_name)
                             {
@@ -4668,9 +4674,9 @@ impl Scene3dTable {
             inputs_dirty: false,
             pixel_ratio_dirty: false,
             pending_triggers: Vec::new(),
-            inputs: HashMap::new(),
-            slot_videos: HashMap::new(),
-            last_video_frames: HashMap::new(),
+            inputs: SharedStringMap::new(),
+            slot_videos: SharedStringMap::new(),
+            last_video_frames: SharedU64Map::new(),
             world: Rc::new(RefCell::new(world)),
             #[cfg(feature = "scripting-luau")]
             vm_state: None,
@@ -6798,7 +6804,7 @@ impl Scene3dTable {
             let video_frame_changed =
                 e.last_video_frames
                     .iter()
-                    .any(|(&vid, &(last_id, last_rev))| {
+                    .any(|(vid, &(last_id, last_rev))| {
                         let cur_id = videos
                             .render_image_for_video(vid)
                             .map(|img| img.image_identity());
@@ -8796,12 +8802,13 @@ impl Scene3dTable {
         // Resolve custom Material3D user texture bindings (images + live video frames).
         let mut draw_tex_lists: Vec<Vec<ShaderHookTextureBinding<'_>>> =
             Vec::with_capacity(owned_draws.len());
-        let mut observed_video_frames: HashMap<VideoId, (Option<usize>, u64)> = HashMap::new();
+        let mut observed_video_frames: SharedU64Map<VideoId, (Option<usize>, u64)> =
+            SharedU64Map::new();
         for d in &owned_draws {
             let mut list = Vec::new();
             if let Some(mslot) = d.material_slot {
                 let mat = &w.materials[mslot];
-                for (&binding, (_, img_ref)) in &mat.image_bindings {
+                for (binding, (_, img_ref)) in mat.image_bindings.iter() {
                     if let Some(img) = reg.resolve_image(img_ref) {
                         list.push(ShaderHookTextureBinding {
                             binding,
@@ -8809,7 +8816,7 @@ impl Scene3dTable {
                         });
                     }
                 }
-                for (&binding, &(_, vid)) in &mat.video_bindings {
+                for (binding, &(_, vid)) in mat.video_bindings.iter() {
                     let frame_opt = videos.render_image_for_video(vid);
                     observed_video_frames.insert(
                         vid,
@@ -10947,10 +10954,10 @@ mod tests {
                 alive: true,
                 shader_asset_id: 1,
                 shader_ref: ScriptAssetRef::Name("time.wgsl".to_owned()),
-                uniform_values: HashMap::new(),
+                uniform_values: SharedStringMap::new(),
                 ubo_bytes: Vec::new(),
-                image_bindings: HashMap::new(),
-                video_bindings: HashMap::new(),
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
                 shader_flags: Material3dFlags::default(),
                 alpha_mode_override: None,
                 double_sided_override: None,
@@ -11105,10 +11112,10 @@ mod tests {
                 alive: true,
                 shader_asset_id: 1,
                 shader_ref: ScriptAssetRef::Name("time.wgsl".to_owned()),
-                uniform_values: HashMap::new(),
+                uniform_values: SharedStringMap::new(),
                 ubo_bytes: Vec::new(),
-                image_bindings: HashMap::new(),
-                video_bindings: HashMap::new(),
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
                 shader_flags: Material3dFlags::default(),
                 alpha_mode_override: None,
                 double_sided_override: None,
@@ -12313,10 +12320,10 @@ mod tests {
                     alive: true,
                     shader_asset_id: 1,
                     shader_ref: ScriptAssetRef::Name("time.wgsl".to_owned()),
-                    uniform_values: HashMap::new(),
+                    uniform_values: SharedStringMap::new(),
                     ubo_bytes: Vec::new(),
-                    image_bindings: HashMap::new(),
-                    video_bindings: HashMap::new(),
+                    image_bindings: SharedU64Map::new(),
+                    video_bindings: SharedU64Map::new(),
                     shader_flags: Material3dFlags::default(),
                     alpha_mode_override: Some(1),
                     double_sided_override: None,
@@ -15134,12 +15141,12 @@ mod tests {
                 generation: 1,
                 shader_asset_id: 99,
                 shader_ref: ScriptAssetRef::Id(99),
-                uniform_values: HashMap::new(),
+                uniform_values: SharedStringMap::new(),
                 ubo_bytes: Vec::new(),
                 alpha_mode_override: None,
                 double_sided_override: None,
-                image_bindings: HashMap::new(),
-                video_bindings: HashMap::new(),
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
                 shader_flags: Material3dFlags {
                     has_vertex_hook: true,
                     alpha_mode: Material3dFlags::ALPHA_BLEND,

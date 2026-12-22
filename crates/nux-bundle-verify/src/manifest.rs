@@ -7,12 +7,10 @@
 
 use std::collections::HashMap;
 
-use serde_json::{Map, Value as JsonValue};
-
 use crate::VerifyError;
 use crate::archive::{MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES};
 use crate::crypto::{PinnedKey, is_lowercase_sha256_hex, sha256_hex};
-use crate::json_strict::{MAX_SAFE_JSON_INTEGER, validate_strict_json};
+use crate::json_strict::{JsonObject, JsonValue, MAX_SAFE_JSON_INTEGER, parse_strict_json};
 use crate::signature::{VerifiedSignature, verify_manifest_signature};
 
 /// Standalone bundle manifest schema (`nux.bundle.v2`).
@@ -217,11 +215,7 @@ fn parse_manifest_inner(
             actual: manifest_bytes.len() as u64,
         });
     }
-    validate_strict_json(manifest_bytes, true).map_err(VerifyError::InvalidManifest)?;
-    let text = std::str::from_utf8(manifest_bytes)
-        .map_err(|error| VerifyError::InvalidManifest(format!("malformed JSON: {error}")))?;
-    let root: JsonValue = serde_json::from_str(text)
-        .map_err(|error| VerifyError::InvalidManifest(format!("malformed JSON: {error}")))?;
+    let root = parse_strict_json(manifest_bytes, true).map_err(VerifyError::InvalidManifest)?;
     let obj = root
         .as_object()
         .ok_or_else(|| VerifyError::InvalidManifest("root must be a JSON object".to_owned()))?;
@@ -319,7 +313,7 @@ fn enforce_total_size_limit(
 }
 
 fn required_non_empty_string_when_present(
-    obj: &Map<String, JsonValue>,
+    obj: &JsonObject,
     field: &str,
 ) -> Result<Option<String>, VerifyError> {
     match obj.get(field) {
@@ -332,7 +326,7 @@ fn required_non_empty_string_when_present(
 }
 
 fn parse_v1(
-    obj: &Map<String, JsonValue>,
+    obj: &JsonObject,
     schema: &str,
     size_policy: ManifestSizePolicy,
 ) -> Result<ParsedManifest, VerifyError> {
@@ -548,7 +542,7 @@ fn parse_v1_web_bundle_files(
 }
 
 fn parse_v2(
-    obj: &Map<String, JsonValue>,
+    obj: &JsonObject,
     schema: &str,
     size_policy: ManifestSizePolicy,
 ) -> Result<ParsedManifest, VerifyError> {
@@ -690,7 +684,7 @@ fn parse_v2(
 }
 
 fn optional_non_empty_string(
-    obj: &Map<String, JsonValue>,
+    obj: &JsonObject,
     field: &str,
 ) -> Result<Option<String>, VerifyError> {
     match obj.get(field) {

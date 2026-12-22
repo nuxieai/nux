@@ -202,24 +202,22 @@ fn write_mask(value: &str) -> Result<ColorWriteMask> {
 fn stencil(table: Option<Table>, loan: &mut Loan<'_>) -> Result<StencilFaceState> {
     let mut face = StencilFaceState::default();
     if let Some(table) = table {
-        if let Some(value) = string(&table, loan, "compare")? {
-            face.compare = compare(&value)?;
-        }
-        if let Some(value) = string(&table, loan, "failOp")? {
-            face.failOp = stencil_op(&value)?;
-        }
-        if let Some(value) = string(&table, loan, "depthFailOp")? {
-            face.depthFailOp = stencil_op(&value)?;
-        }
-        if let Some(value) = string(&table, loan, "passOp")? {
-            face.passOp = stencil_op(&value)?;
-        }
+        apply_opt_enum(&mut face.compare, &table, loan, "compare", compare)?;
+        apply_opt_enum(&mut face.failOp, &table, loan, "failOp", stencil_op)?;
+        apply_opt_enum(
+            &mut face.depthFailOp,
+            &table,
+            loan,
+            "depthFailOp",
+            stencil_op,
+        )?;
+        apply_opt_enum(&mut face.passOp, &table, loan, "passOp", stencil_op)?;
     }
     Ok(face)
 }
 #[inline(never)]
 fn read_bind_slot(entry: &Table, loan: &mut Loan<'_>, kind: &str) -> Result<u32> {
-    let slot = number(entry, loan, "slot", 0.0)? as u32;
+    let slot = field_u32(entry, loan, "slot", 0.0)?;
     if slot > 7 {
         return Err(bind_slot_out_of_range(kind, slot));
     }
@@ -236,13 +234,13 @@ fn bind_slot_out_of_range(kind: &str, slot: u32) -> Error {
 
 pub(super) fn install(lua: &Lua) -> Result<()> {
     constructor(lua, "GPUBindGroup", |lua, loan, table| {
-        let layout_data: AnyUserData = table.get_with(reborrow_loan(loan), "layout")?;
+        let layout_data: AnyUserData = table.get_field_with(reborrow_loan(loan), "layout")?;
         let layout = layout_data.borrow::<Layout>()?;
         let mut ubos = Vec::new();
         let mut charges = Vec::new();
         for entry in tables(&table, loan, "ubos", 8)? {
             let slot = read_bind_slot(&entry, loan, "UBO")?;
-            let buffer: AnyUserData = entry.get_with(reborrow_loan(loan), "buffer")?;
+            let buffer: AnyUserData = entry.get_field_with(reborrow_loan(loan), "buffer")?;
             let resource = {
                 let buffer = buffer.borrow::<Buffer>()?;
                 charges.push(Rc::clone(&buffer.charge));
@@ -251,15 +249,15 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             ubos.push((
                 slot,
                 resource,
-                number(&entry, loan, "offset", 0.0)? as u32,
-                number(&entry, loan, "size", 0.0)? as u32,
+                field_u32(&entry, loan, "offset", 0.0)?,
+                field_u32(&entry, loan, "size", 0.0)?,
             ));
         }
         let mut textures = Vec::new();
         let mut views = Vec::new();
         for entry in tables(&table, loan, "textures", 8)? {
             let slot = read_bind_slot(&entry, loan, "texture")?;
-            let view: AnyUserData = entry.get_with(reborrow_loan(loan), "view")?;
+            let view: AnyUserData = entry.get_field_with(reborrow_loan(loan), "view")?;
             let view_cell = view.shared_cell::<TextureView>()?;
             let (resource, follows) = {
                 let view = crate::SafeRefCell::safe_borrow(&*view_cell)?;
@@ -272,7 +270,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let mut samplers = Vec::new();
         for entry in tables(&table, loan, "samplers", 8)? {
             let slot = read_bind_slot(&entry, loan, "sampler")?;
-            let sampler: AnyUserData = entry.get_with(reborrow_loan(loan), "sampler")?;
+            let sampler: AnyUserData = entry.get_field_with(reborrow_loan(loan), "sampler")?;
             samplers.push((slot, sampler.borrow::<Sampler>()?.resource.clone()));
         }
         let resource = make_bind_group(lua, &layout.resource, &ubos, &textures, &samplers)?;
@@ -305,7 +303,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 .ok_or_else(|| Error::runtime("GPUPipeline.new: 'vertex' is required"))?;
         let mut fragment = resolve_stage_entry(&table, loan, "fragment", ShaderStage::fragment)?
             .map(|(_, entry)| entry);
-        let layouts: Table = table.get_with(reborrow_loan(loan), "vertexLayout")?;
+        let layouts: Table = table.get_field_with(reborrow_loan(loan), "vertexLayout")?;
         let mut owned_attributes = Vec::new();
         let mut strides = Vec::new();
         let mut total_attributes: usize = 0;
@@ -322,14 +320,15 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         for index in 1..=layouts.raw_len() {
             let layout: Table = layouts.raw_get(index)?;
             strides.push((
-                number(&layout, loan, "stride", 0.0)? as u32,
+                field_u32(&layout, loan, "stride", 0.0)?,
                 if string(&layout, loan, "stepMode")?.as_deref() == Some("instance") {
                     VertexStepMode::instance
                 } else {
                     VertexStepMode::vertex
                 },
             ));
-            let attributes_value = layout.get_with::<Value>(reborrow_loan(loan), "attributes")?;
+            let attributes_value =
+                layout.get_field_value_with(reborrow_loan(loan), "attributes")?;
             // The source reads lua_objlen before checking its fixed array
             // budget. This includes raw string/buffer/userdata byte lengths,
             // even though a later lua_rawgeti requires a table.
@@ -356,11 +355,9 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 for index in 1..=attribute_count {
                     let attribute: Table = attributes.raw_get(index)?;
                     let mut attr = VertexAttribute::default();
-                    if let Some(value) = string(&attribute, loan, "format")? {
-                        attr.format = vertex_format(&value)?;
-                    }
-                    attr.shaderSlot = number(&attribute, loan, "slot", 0.0)? as u32;
-                    attr.offset = number(&attribute, loan, "offset", 0.0)? as u32;
+                    apply_opt_enum(&mut attr.format, &attribute, loan, "format", vertex_format)?;
+                    attr.shaderSlot = field_u32(&attribute, loan, "slot", 0.0)?;
+                    attr.offset = field_u32(&attribute, loan, "offset", 0.0)?;
                     owned.push(attr);
                 }
             }
@@ -394,32 +391,52 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             // At most four entries (checked above), one per target slot.
             for (index, target) in (1..=colors.raw_len()).zip(desc.colorTargets.iter_mut()) {
                 let color: Table = colors.raw_get(index)?;
-                if let Some(value) = string(&color, loan, "format")? {
-                    target.format = texture_format(&value)?;
-                }
-                if let Some(value) = string(&color, loan, "writeMask")? {
-                    target.writeMask = write_mask(&value)?;
-                }
+                apply_opt_enum(&mut target.format, &color, loan, "format", texture_format)?;
+                apply_opt_enum(&mut target.writeMask, &color, loan, "writeMask", write_mask)?;
                 if let Some(blend) = optional_table(&color, loan, "blend")? {
                     target.blendEnabled = true;
-                    if let Some(value) = string(&blend, loan, "srcColor")? {
-                        target.blend.srcColor = blend_factor(&value)?;
-                    }
-                    if let Some(value) = string(&blend, loan, "dstColor")? {
-                        target.blend.dstColor = blend_factor(&value)?;
-                    }
-                    if let Some(value) = string(&blend, loan, "colorOp")? {
-                        target.blend.colorOp = blend_op(&value)?;
-                    }
-                    if let Some(value) = string(&blend, loan, "srcAlpha")? {
-                        target.blend.srcAlpha = blend_factor(&value)?;
-                    }
-                    if let Some(value) = string(&blend, loan, "dstAlpha")? {
-                        target.blend.dstAlpha = blend_factor(&value)?;
-                    }
-                    if let Some(value) = string(&blend, loan, "alphaOp")? {
-                        target.blend.alphaOp = blend_op(&value)?;
-                    }
+                    apply_opt_enum(
+                        &mut target.blend.srcColor,
+                        &blend,
+                        loan,
+                        "srcColor",
+                        blend_factor,
+                    )?;
+                    apply_opt_enum(
+                        &mut target.blend.dstColor,
+                        &blend,
+                        loan,
+                        "dstColor",
+                        blend_factor,
+                    )?;
+                    apply_opt_enum(
+                        &mut target.blend.colorOp,
+                        &blend,
+                        loan,
+                        "colorOp",
+                        blend_op,
+                    )?;
+                    apply_opt_enum(
+                        &mut target.blend.srcAlpha,
+                        &blend,
+                        loan,
+                        "srcAlpha",
+                        blend_factor,
+                    )?;
+                    apply_opt_enum(
+                        &mut target.blend.dstAlpha,
+                        &blend,
+                        loan,
+                        "dstAlpha",
+                        blend_factor,
+                    )?;
+                    apply_opt_enum(
+                        &mut target.blend.alphaOp,
+                        &blend,
+                        loan,
+                        "alphaOp",
+                        blend_op,
+                    )?;
                 }
             }
         }
@@ -435,17 +452,25 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         desc.fragmentModule = fragment.as_ref().map(|entry| &entry.module);
         desc.fragmentEntryPoint = fragment.as_ref().map(|entry| entry.physical.as_str());
         if let Some(depth) = optional_table(&table, loan, "depthStencil")? {
-            if let Some(value) = string(&depth, loan, "format")? {
-                desc.depthStencil.format = texture_format(&value)?;
-            }
-            if let Some(value) = string(&depth, loan, "compare")? {
-                desc.depthStencil.depthCompare = compare(&value)?;
-            }
+            apply_opt_enum(
+                &mut desc.depthStencil.format,
+                &depth,
+                loan,
+                "format",
+                texture_format,
+            )?;
+            apply_opt_enum(
+                &mut desc.depthStencil.depthCompare,
+                &depth,
+                loan,
+                "compare",
+                compare,
+            )?;
             desc.depthStencil.depthWriteEnabled = boolean(&depth, loan, "write", false)?;
             desc.depthStencil.depthBias = number(&depth, loan, "depthBias", 0.0)? as i32;
             desc.depthStencil.depthBiasSlopeScale =
-                number(&depth, loan, "depthBiasSlopeScale", 0.0)? as f32;
-            desc.depthStencil.depthBiasClamp = number(&depth, loan, "depthBiasClamp", 0.0)? as f32;
+                field_f32(&depth, loan, "depthBiasSlopeScale", 0.0)?;
+            desc.depthStencil.depthBiasClamp = field_f32(&depth, loan, "depthBiasClamp", 0.0)?;
         }
         desc.stencilFront = stencil(optional_table(&table, loan, "stencilFront")?, loan)?;
         desc.stencilBack = stencil(optional_table(&table, loan, "stencilBack")?, loan)?;
@@ -484,16 +509,10 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             .collect();
         desc.bindGroupLayouts = Some(&layout_refs);
         desc.bindGroupLayoutCount = layout_refs.len() as u32;
-        if let Some(value) = string(&table, loan, "cullMode")? {
-            desc.cullMode = cull_mode(&value)?;
-        }
-        if let Some(value) = string(&table, loan, "winding")? {
-            desc.winding = winding(&value)?;
-        }
-        if let Some(value) = string(&table, loan, "topology")? {
-            desc.topology = topology(&value)?;
-        }
-        desc.sampleCount = number(&table, loan, "sampleCount", 1.0)? as u32;
+        apply_opt_enum(&mut desc.cullMode, &table, loan, "cullMode", cull_mode)?;
+        apply_opt_enum(&mut desc.winding, &table, loan, "winding", winding)?;
+        apply_opt_enum(&mut desc.topology, &table, loan, "topology", topology)?;
+        desc.sampleCount = field_u32(&table, loan, "sampleCount", 1.0)?;
         let mut error = String::new();
         let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
         check_guard(|error| {

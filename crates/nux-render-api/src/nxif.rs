@@ -777,6 +777,17 @@ impl ShaderInterface {
     /// Packs `values` (keyed by `Inputs` field name) into a 16-byte-aligned UBO
     /// buffer sized `self.ubo_size`, applying field defaults and range clamps.
     pub fn pack_inputs_ubo(&self, values: &HashMap<String, ShaderUniformValue>) -> Vec<u8> {
+        self.pack_inputs_ubo_dyn(&|name| values.get(name).copied())
+    }
+
+    /// Packs input overrides resolved via `lookup` into a 16-byte-aligned UBO
+    /// buffer sized `self.ubo_size`, avoiding `HashMap<String, ShaderUniformValue>`
+    /// monomorphization for internal compact-map callers.
+    #[inline(never)]
+    pub fn pack_inputs_ubo_dyn(
+        &self,
+        lookup: &dyn Fn(&str) -> Option<ShaderUniformValue>,
+    ) -> Vec<u8> {
         let mut buf = vec![0u8; self.ubo_size as usize];
         for field in &self.fields {
             let offset = field.byte_offset as usize;
@@ -784,7 +795,7 @@ impl ShaderInterface {
             let Some(slot) = buf.get_mut(offset..offset.saturating_add(size)) else {
                 continue;
             };
-            let override_val = values.get(&field.name).copied();
+            let override_val = lookup(&field.name);
             match field.kind {
                 UniformFieldKind::F32 => {
                     let raw = match override_val {

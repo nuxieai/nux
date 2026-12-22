@@ -163,21 +163,30 @@ impl RectEvent {
     }
 }
 
-struct RectEventAxisLess {
-    axis: u8,
+fn compare_f32(a: f32, b: f32) -> Ordering {
+    if a < b {
+        Ordering::Less
+    } else if b < a {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
 }
 
-impl RectEventAxisLess {
+struct RectEventLess {
+    axis_a: u8,
+    axis_b: u8,
+}
+
+impl RectEventLess {
     fn compare(&self, a: &RectEvent, b: &RectEvent) -> Ordering {
-        let a = a.get_value(self.axis);
-        let b = b.get_value(self.axis);
-        if a < b {
-            Ordering::Less
-        } else if b < a {
-            Ordering::Greater
-        } else {
-            Ordering::Equal
-        }
+        // Order primarily along `axis_a`, breaking ties with open (`0`) before
+        // close (`1`) so shared boundaries merge cleanly without dropping
+        // `opened` to 0 and overwriting `begin_y` in `subdivide_rectangles`.
+        compare_f32(a.get_value(self.axis_a), b.get_value(self.axis_a))
+            .then_with(|| a.event_type.cmp(&b.event_type))
+            .then_with(|| compare_f32(a.get_value(self.axis_b), b.get_value(self.axis_b)))
+            .then_with(|| a.index.cmp(&b.index))
     }
 }
 
@@ -191,9 +200,9 @@ impl PointLess {
     }
 }
 
-// Keep one sort instantiation per element type; the axis is comparator data.
-fn sort_events_by_axis(events: &mut [RectEvent], axis: u8) {
-    let compare = RectEventAxisLess { axis };
+// Keep one sort instantiation per element type; the axes are comparator data.
+fn sort_events_by_axes(events: &mut [RectEvent], axis_a: u8, axis_b: u8) {
+    let compare = RectEventLess { axis_a, axis_b };
     nux_render_api::compact_sort::sort_unstable_by(events, |a, b| compare.compare(a, b));
 }
 
@@ -418,8 +427,7 @@ fn sort_rect_events(
             output.push(event);
         }
     }
-    sort_events_by_axis(&mut output[start..], axis_b);
-    sort_events_by_axis(&mut output[start..], axis_a);
+    sort_events_by_axes(&mut output[start..], axis_a, axis_b);
     start..output.len()
 }
 fn first_horizontal_key(map: &EdgeMap) -> Option<PointKey> {
@@ -467,5 +475,70 @@ fn extract_polygons(
             edge_remove(horizontal, PointKey(point.vector));
             edge_remove(vertical, PointKey(point.vector));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_merged_vertical_stack(count: usize) {
+        let mut builder = RectanglesToContour::default();
+        for i in 0..count {
+            let y0 = (i as f32) * 10.0;
+            let y1 = ((i + 1) as f32) * 10.0;
+            builder.add_rect(Aabb::new(0.0, y0, 10.0, y1));
+        }
+        builder.compute_contours();
+        assert_eq!(
+            builder.contour_count(),
+            1,
+            "expected {count} vertically stacked touching rects to merge into 1 contour"
+        );
+        let contour = builder.contour(0);
+        let pts: Vec<Vec2D> = contour.iter().collect();
+        assert_eq!(pts.len(), 4, "merged rectangle should have 4 corners: {pts:?}");
+        let min_x = pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let max_x = pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let max_y = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!((min_x, max_x, min_y, max_y), (0.0, 10.0, 0.0, (count as f32) * 10.0));
+    }
+
+    #[test]
+    fn vertically_stacked_touching_rects_merge_beyond_sort_threshold() {
+        // 9 rects => 18 events (> 16 compact_sort heapsort threshold).
+        assert_merged_vertical_stack(9);
+        // 12 rects => 24 events (> 20 stdlib insertion-sort threshold).
+        assert_merged_vertical_stack(12);
+        // 25 rects => 50 events.
+        assert_merged_vertical_stack(25);
+    }
+
+    #[test]
+    fn vertically_stacked_rects_with_gap_produce_two_contours() {
+        let mut builder = RectanglesToContour::default();
+        for i in 0..10 {
+            let y0 = (i as f32) * 10.0;
+            builder.add_rect(Aabb::new(0.0, y0, 10.0, y0 + 10.0));
+        }
+        for i in 12..22 {
+            let y0 = (i as f32) * 10.0;
+            builder.add_rect(Aabb::new(0.0, y0, 10.0, y0 + 10.0));
+        }
+        builder.compute_contours();
+        assert_eq!(builder.contour_count(), 2);
+        let mut ranges: Vec<(f32, f32)> = builder
+            .contours()
+            .map(|c| {
+                let pts: Vec<Vec2D> = c.iter().collect();
+                assert_eq!(pts.len(), 4);
+                let min_y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                let max_y = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                (min_y, max_y)
+            })
+            .collect();
+        ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(ranges, vec![(0.0, 100.0), (120.0, 220.0)]);
     }
 }

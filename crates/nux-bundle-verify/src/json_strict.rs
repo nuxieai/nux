@@ -1,7 +1,7 @@
-//! Strict iterative RFC 8259 JSON validator rejecting duplicate object
-//! member names, UTF-8 BOMs, embedded NUL bytes, excessive nesting depth,
-//! and non-canonical `version` number tokens (`^[1-9][0-9]*$` in
-//! `1..=2^53 - 1`) before downstream `serde_json` deserialization.
+//! Strict iterative RFC 8259 JSON validator and lightweight DOM parser
+//! rejecting duplicate object member names, UTF-8 BOMs, embedded NUL bytes,
+//! excessive nesting depth, out-of-range numbers, and non-canonical `version`
+//! number tokens (`^[1-9][0-9]*$` in `1..=2^53 - 1`).
 
 use std::collections::HashMap;
 
@@ -10,6 +10,79 @@ pub const MAX_JSON_DEPTH: usize = 64;
 
 /// Maximum IEEE-754 safe integer (`2^53 - 1`), matching cross-SDK JS/TS limits.
 pub const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// Lightweight JSON object preserving source key order with O(1) lookup via
+/// the shared `HashMap<String, u32>` index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JsonObject {
+    index: HashMap<String, u32>,
+    entries: Vec<(String, JsonValue)>,
+}
+
+impl JsonObject {
+    pub(crate) fn get(&self, key: &str) -> Option<&JsonValue> {
+        let &slot = self.index.get(key)?;
+        self.entries.get(slot as usize).map(|(_, value)| value)
+    }
+
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.index.contains_key(key)
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.iter().map(|(key, _)| key)
+    }
+}
+
+/// Lightweight JSON value parsed by [`parse_strict_json`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JsonValue {
+    Null,
+    Bool(bool),
+    U64(u64),
+    NumberOther,
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(JsonObject),
+}
+
+impl JsonValue {
+    pub(crate) fn as_object(&self) -> Option<&JsonObject> {
+        match self {
+            Self::Object(obj) => Some(obj),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Array(arr) => Some(arr),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::U64(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_boolean(&self) -> bool {
+        matches!(self, Self::Bool(_))
+    }
+
+    pub(crate) fn is_array(&self) -> bool {
+        matches!(self, Self::Array(_))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObjState {
@@ -30,11 +103,13 @@ enum ArrState {
 enum Frame {
     Object {
         keys: HashMap<String, u32>,
+        entries: Vec<(String, JsonValue)>,
         state: ObjState,
         is_root: bool,
-        pending_key: Option<String>,
+        pending_version: bool,
     },
     Array {
+        items: Vec<JsonValue>,
         state: ArrState,
     },
 }
@@ -48,6 +123,24 @@ pub fn validate_strict_json(
     bytes: &[u8],
     check_top_level_version: bool,
 ) -> Result<(), String> {
+    let _ = parse_strict_json_inner(bytes, check_top_level_version, false)?;
+    Ok(())
+}
+
+/// Strictly validates and parses UTF-8 JSON bytes into a [`JsonValue`] in a
+/// single iterative pass.
+pub(crate) fn parse_strict_json(
+    bytes: &[u8],
+    check_top_level_version: bool,
+) -> Result<JsonValue, String> {
+    parse_strict_json_inner(bytes, check_top_level_version, true)
+}
+
+fn parse_strict_json_inner(
+    bytes: &[u8],
+    check_top_level_version: bool,
+    build_dom: bool,
+) -> Result<JsonValue, String> {
     if bytes.is_empty() {
         return Err("JSON payload is empty".to_owned());
     }
@@ -64,12 +157,21 @@ pub fn validate_strict_json(
     let mut pos = 0usize;
     skip_ws(bytes, &mut pos);
     let mut stack: Vec<Frame> = Vec::new();
+    let mut root_value: Option<JsonValue> = None;
     let mut expect_root_value = true;
 
     loop {
         if expect_root_value {
             expect_root_value = false;
-            consume_value(bytes, &mut pos, &mut stack, true, false)?;
+            consume_value(
+                bytes,
+                &mut pos,
+                &mut stack,
+                &mut root_value,
+                true,
+                false,
+                build_dom,
+            )?;
             if stack.is_empty() {
                 break;
             }
@@ -81,27 +183,41 @@ pub fn validate_strict_json(
             break;
         };
         match top {
-            Frame::Object { keys, state, is_root, pending_key } => match *state {
+            Frame::Object {
+                keys,
+                entries,
+                state,
+                is_root,
+                pending_version,
+            } => match *state {
                 ObjState::StartOrEnd => {
                     if peek(bytes, pos) == Some(b'}') {
                         pos = pos.saturating_add(1);
-                        stack.pop();
-                        complete_value_in_parent(&mut stack);
+                        let closed = pop_object(&mut stack, build_dom);
+                        attach_value(&mut stack, &mut root_value, closed, build_dom);
                     } else {
                         let key = parse_json_string(bytes, &mut pos)?;
-                        if keys.insert(key.clone(), 0).is_some() {
-                            return Err(format!("duplicate JSON object key `{key}`"));
-                        }
-                        *pending_key = Some(key);
+                        insert_object_key(
+                            keys,
+                            entries,
+                            key,
+                            check_top_level_version && *is_root,
+                            pending_version,
+                            build_dom,
+                        )?;
                         *state = ObjState::ExpectColon;
                     }
                 }
                 ObjState::ExpectKey => {
                     let key = parse_json_string(bytes, &mut pos)?;
-                    if keys.insert(key.clone(), 0).is_some() {
-                        return Err(format!("duplicate JSON object key `{key}`"));
-                    }
-                    *pending_key = Some(key);
+                    insert_object_key(
+                        keys,
+                        entries,
+                        key,
+                        check_top_level_version && *is_root,
+                        pending_version,
+                        build_dom,
+                    )?;
                     *state = ObjState::ExpectColon;
                 }
                 ObjState::ExpectColon => {
@@ -112,12 +228,18 @@ pub fn validate_strict_json(
                     *state = ObjState::ExpectValue;
                 }
                 ObjState::ExpectValue => {
-                    let check_version = check_top_level_version
-                        && *is_root
-                        && pending_key.as_deref() == Some("version");
-                    *pending_key = None;
+                    let check_version = *pending_version;
+                    *pending_version = false;
                     *state = ObjState::AfterValue;
-                    consume_value(bytes, &mut pos, &mut stack, false, check_version)?;
+                    consume_value(
+                        bytes,
+                        &mut pos,
+                        &mut stack,
+                        &mut root_value,
+                        false,
+                        check_version,
+                        build_dom,
+                    )?;
                 }
                 ObjState::AfterValue => match peek(bytes, pos) {
                     Some(b',') => {
@@ -126,26 +248,42 @@ pub fn validate_strict_json(
                     }
                     Some(b'}') => {
                         pos = pos.saturating_add(1);
-                        stack.pop();
-                        complete_value_in_parent(&mut stack);
+                        let closed = pop_object(&mut stack, build_dom);
+                        attach_value(&mut stack, &mut root_value, closed, build_dom);
                     }
                     _ => return Err("expected `,` or `}` in JSON object".to_owned()),
                 },
             },
-            Frame::Array { state } => match *state {
+            Frame::Array { state, .. } => match *state {
                 ArrState::StartOrEnd => {
                     if peek(bytes, pos) == Some(b']') {
                         pos = pos.saturating_add(1);
-                        stack.pop();
-                        complete_value_in_parent(&mut stack);
+                        let closed = pop_array(&mut stack, build_dom);
+                        attach_value(&mut stack, &mut root_value, closed, build_dom);
                     } else {
                         *state = ArrState::AfterValue;
-                        consume_value(bytes, &mut pos, &mut stack, false, false)?;
+                        consume_value(
+                            bytes,
+                            &mut pos,
+                            &mut stack,
+                            &mut root_value,
+                            false,
+                            false,
+                            build_dom,
+                        )?;
                     }
                 }
                 ArrState::ExpectValue => {
                     *state = ArrState::AfterValue;
-                    consume_value(bytes, &mut pos, &mut stack, false, false)?;
+                    consume_value(
+                        bytes,
+                        &mut pos,
+                        &mut stack,
+                        &mut root_value,
+                        false,
+                        false,
+                        build_dom,
+                    )?;
                 }
                 ArrState::AfterValue => match peek(bytes, pos) {
                     Some(b',') => {
@@ -154,8 +292,8 @@ pub fn validate_strict_json(
                     }
                     Some(b']') => {
                         pos = pos.saturating_add(1);
-                        stack.pop();
-                        complete_value_in_parent(&mut stack);
+                        let closed = pop_array(&mut stack, build_dom);
+                        attach_value(&mut stack, &mut root_value, closed, build_dom);
                     }
                     _ => return Err("expected `,` or `]` in JSON array".to_owned()),
                 },
@@ -167,15 +305,74 @@ pub fn validate_strict_json(
     if pos != bytes.len() {
         return Err("unexpected trailing content after JSON value".to_owned());
     }
+    Ok(root_value.unwrap_or(JsonValue::Null))
+}
+
+fn insert_object_key(
+    keys: &mut HashMap<String, u32>,
+    entries: &mut Vec<(String, JsonValue)>,
+    key: String,
+    check_root_version: bool,
+    pending_version: &mut bool,
+    build_dom: bool,
+) -> Result<(), String> {
+    if keys.contains_key(&key) {
+        return Err(format!("duplicate JSON object key `{key}`"));
+    }
+    *pending_version = check_root_version && key == "version";
+    if build_dom {
+        let slot = u32::try_from(entries.len())
+            .map_err(|_| "JSON object exceeds entry limit".to_owned())?;
+        keys.insert(key.clone(), slot);
+        entries.push((key, JsonValue::Null));
+    } else {
+        keys.insert(key, 0);
+    }
     Ok(())
 }
 
-fn complete_value_in_parent(stack: &mut [Frame]) {
+fn pop_object(stack: &mut Vec<Frame>, build_dom: bool) -> JsonValue {
+    match stack.pop() {
+        Some(Frame::Object { keys, entries, .. }) if build_dom => {
+            JsonValue::Object(JsonObject {
+                index: keys,
+                entries,
+            })
+        }
+        _ => JsonValue::Null,
+    }
+}
+
+fn pop_array(stack: &mut Vec<Frame>, build_dom: bool) -> JsonValue {
+    match stack.pop() {
+        Some(Frame::Array { items, .. }) if build_dom => JsonValue::Array(items),
+        _ => JsonValue::Null,
+    }
+}
+
+fn attach_value(
+    stack: &mut [Frame],
+    root_value: &mut Option<JsonValue>,
+    value: JsonValue,
+    build_dom: bool,
+) {
     if let Some(parent) = stack.last_mut() {
         match parent {
-            Frame::Object { state, .. } => *state = ObjState::AfterValue,
-            Frame::Array { state } => *state = ArrState::AfterValue,
+            Frame::Object { entries, state, .. } => {
+                if build_dom && let Some((_, slot_val)) = entries.last_mut() {
+                    *slot_val = value;
+                }
+                *state = ObjState::AfterValue;
+            }
+            Frame::Array { items, state } => {
+                if build_dom {
+                    items.push(value);
+                }
+                *state = ArrState::AfterValue;
+            }
         }
+    } else if build_dom {
+        *root_value = Some(value);
     }
 }
 
@@ -183,15 +380,19 @@ fn consume_value(
     bytes: &[u8],
     pos: &mut usize,
     stack: &mut Vec<Frame>,
+    root_value: &mut Option<JsonValue>,
     is_root: bool,
     check_version: bool,
+    build_dom: bool,
 ) -> Result<(), String> {
     skip_ws(bytes, pos);
     let Some(byte) = peek(bytes, *pos) else {
         return Err("unexpected end of JSON input".to_owned());
     };
     if check_version {
-        return parse_strict_version_integer(bytes, pos);
+        let ver = parse_strict_version_integer(bytes, pos)?;
+        attach_value(stack, root_value, JsonValue::U64(ver), build_dom);
+        return Ok(());
     }
     match byte {
         b'{' => {
@@ -201,9 +402,10 @@ fn consume_value(
             *pos = pos.saturating_add(1);
             stack.push(Frame::Object {
                 keys: HashMap::new(),
+                entries: Vec::new(),
                 state: ObjState::StartOrEnd,
                 is_root,
-                pending_key: None,
+                pending_version: false,
             });
             Ok(())
         }
@@ -212,24 +414,49 @@ fn consume_value(
                 return Err(format!("JSON nesting depth exceeds limit ({MAX_JSON_DEPTH})"));
             }
             *pos = pos.saturating_add(1);
-            stack.push(Frame::Array { state: ArrState::StartOrEnd });
+            stack.push(Frame::Array {
+                items: Vec::new(),
+                state: ArrState::StartOrEnd,
+            });
             Ok(())
         }
         b'"' => {
-            let _ = parse_json_string(bytes, pos)?;
+            let text = parse_json_string(bytes, pos)?;
+            let val = if build_dom {
+                JsonValue::String(text)
+            } else {
+                JsonValue::Null
+            };
+            attach_value(stack, root_value, val, build_dom);
             Ok(())
         }
-        b't' => parse_literal(bytes, pos, b"true"),
-        b'f' => parse_literal(bytes, pos, b"false"),
-        b'n' => parse_literal(bytes, pos, b"null"),
-        b'-' | b'0'..=b'9' => parse_json_number(bytes, pos),
+        b't' => {
+            parse_literal(bytes, pos, b"true")?;
+            attach_value(stack, root_value, JsonValue::Bool(true), build_dom);
+            Ok(())
+        }
+        b'f' => {
+            parse_literal(bytes, pos, b"false")?;
+            attach_value(stack, root_value, JsonValue::Bool(false), build_dom);
+            Ok(())
+        }
+        b'n' => {
+            parse_literal(bytes, pos, b"null")?;
+            attach_value(stack, root_value, JsonValue::Null, build_dom);
+            Ok(())
+        }
+        b'-' | b'0'..=b'9' => {
+            let num = parse_json_number(bytes, pos)?;
+            attach_value(stack, root_value, num, build_dom);
+            Ok(())
+        }
         _ => Err(format!("unexpected JSON token byte 0x{byte:02x}")),
     }
 }
 
-fn parse_strict_version_integer(bytes: &[u8], pos: &mut usize) -> Result<(), String> {
+fn parse_strict_version_integer(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
     let start = *pos;
-    parse_json_number(bytes, pos)?;
+    let _ = parse_json_number(bytes, pos)?;
     let raw = bytes
         .get(start..*pos)
         .ok_or_else(|| "invalid version token slice".to_owned())?;
@@ -250,7 +477,7 @@ fn parse_strict_version_integer(bytes: &[u8], pos: &mut usize) -> Result<(), Str
             "`version` must be in 1..={MAX_SAFE_JSON_INTEGER}, found {value}"
         ));
     }
-    Ok(())
+    Ok(value)
 }
 
 fn parse_literal(bytes: &[u8], pos: &mut usize, expected: &[u8]) -> Result<(), String> {
@@ -262,8 +489,10 @@ fn parse_literal(bytes: &[u8], pos: &mut usize, expected: &[u8]) -> Result<(), S
     Ok(())
 }
 
-fn parse_json_number(bytes: &[u8], pos: &mut usize) -> Result<(), String> {
-    if peek(bytes, *pos) == Some(b'-') {
+fn parse_json_number(bytes: &[u8], pos: &mut usize) -> Result<JsonValue, String> {
+    let start = *pos;
+    let is_neg = peek(bytes, *pos) == Some(b'-');
+    if is_neg {
         *pos = pos.saturating_add(1);
     }
     match peek(bytes, *pos) {
@@ -278,7 +507,9 @@ fn parse_json_number(bytes: &[u8], pos: &mut usize) -> Result<(), String> {
         }
         _ => return Err("invalid JSON number".to_owned()),
     }
+    let mut is_float = false;
     if peek(bytes, *pos) == Some(b'.') {
+        is_float = true;
         *pos = pos.saturating_add(1);
         if !matches!(peek(bytes, *pos), Some(b'0'..=b'9')) {
             return Err("expected digit after decimal point in JSON number".to_owned());
@@ -288,6 +519,7 @@ fn parse_json_number(bytes: &[u8], pos: &mut usize) -> Result<(), String> {
         }
     }
     if matches!(peek(bytes, *pos), Some(b'e' | b'E')) {
+        is_float = true;
         *pos = pos.saturating_add(1);
         if matches!(peek(bytes, *pos), Some(b'+' | b'-')) {
             *pos = pos.saturating_add(1);
@@ -299,7 +531,20 @@ fn parse_json_number(bytes: &[u8], pos: &mut usize) -> Result<(), String> {
             *pos = pos.saturating_add(1);
         }
     }
-    Ok(())
+    let raw = bytes
+        .get(start..*pos)
+        .ok_or_else(|| "invalid JSON number slice".to_owned())?;
+    let text = std::str::from_utf8(raw).map_err(|_| "invalid UTF-8 in JSON number".to_owned())?;
+    if !is_neg && !is_float && let Ok(n) = text.parse::<u64>() {
+        return Ok(JsonValue::U64(n));
+    }
+    if !is_float && text.parse::<i64>().is_ok() {
+        return Ok(JsonValue::NumberOther);
+    }
+    if text.parse::<f64>().is_ok_and(f64::is_finite) {
+        return Ok(JsonValue::NumberOther);
+    }
+    Err("JSON number out of range".to_owned())
 }
 
 fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
@@ -372,6 +617,38 @@ fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
         }
     }
     Err("unterminated JSON string".to_owned())
+}
+
+/// Escapes `text` as a double-quoted RFC 8259 JSON string literal, matching
+/// `serde_json::to_string(&str)` byte-for-byte.
+pub(crate) fn json_escape_string(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(text.len().saturating_add(2));
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let code = c as u32;
+                let hi = ((code >> 4) & 0xF) as usize;
+                let lo = (code & 0xF) as usize;
+                out.push_str("\\u00");
+                if let (Some(&h), Some(&l)) = (HEX.get(hi), HEX.get(lo)) {
+                    out.push(h as char);
+                    out.push(l as char);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn append_utf8_slice(bytes: &[u8], start: usize, end: usize, out: &mut String) -> Result<(), String> {

@@ -22,7 +22,7 @@ use nux_render_api::{
 };
 
 use crate::compact_map::{
-    CompactFastU64U32Map, CompactStringU32Map, CompactU64HashMap,
+    CompactFastU64U32Map, CompactStringHashMap, CompactStringU32Map, CompactU64HashMap,
 };
 use crate::id::{NodeIdx, ShaderId, VideoId};
 use crate::media::MediaTable;
@@ -1486,6 +1486,23 @@ impl ShaderTable {
         out
     }
 
+    fn collect_uniform_inputs_compact(
+        &self,
+        id: ShaderId,
+    ) -> CompactStringHashMap<ShaderUniformValue> {
+        let mut out = CompactStringHashMap::new();
+        for slot in &self.inputs {
+            if slot.alive
+                && slot.owner == id
+                && !slot.name.is_empty()
+                && let Some(uval) = slot.value.to_uniform_value()
+            {
+                out.insert(slot.name.clone(), uval);
+            }
+        }
+        out
+    }
+
     /// Packs Group 0 [`NuxFrameUniforms`] and Group 1 `Inputs` UBO bytes for `id`.
     pub fn pack_frame_and_inputs(
         &self,
@@ -1506,8 +1523,10 @@ impl ShaderTable {
             _pad0: [0.0, 0.0],
             safe_area: [0.0; 4],
         };
-        let overrides = self.collect_uniform_inputs(id);
-        let inputs_ubo = asset.interface.pack_inputs_ubo(&overrides);
+        let overrides = self.collect_uniform_inputs_compact(id);
+        let inputs_ubo = asset
+            .interface
+            .pack_inputs_ubo_dyn(&|name| overrides.get(name).copied());
         Some((frame, inputs_ubo))
     }
 
@@ -1776,8 +1795,10 @@ impl ShaderTable {
             return false;
         };
 
-        let overrides = self.collect_uniform_inputs(id);
-        let inputs_ubo = asset.interface.pack_inputs_ubo(&overrides);
+        let overrides = self.collect_uniform_inputs_compact(id);
+        let inputs_ubo = asset
+            .interface
+            .pack_inputs_ubo_dyn(&|name| overrides.get(name).copied());
 
         let mut user_textures = Vec::new();
         for tex_slot in &asset.interface.textures {
@@ -1972,8 +1993,10 @@ impl ShaderTable {
             return false;
         };
 
-        let overrides = self.collect_uniform_inputs(id);
-        let inputs_ubo = asset.interface.pack_inputs_ubo(&overrides);
+        let overrides = self.collect_uniform_inputs_compact(id);
+        let inputs_ubo = asset
+            .interface
+            .pack_inputs_ubo_dyn(&|name| overrides.get(name).copied());
 
         let resolve_textures = |iface: &ShaderInterface| -> Vec<ShaderHookTextureBinding<'_>> {
             let mut out = Vec::new();
@@ -2143,7 +2166,9 @@ impl ShaderTable {
                             paint_vertices.is_some() && last_resolved_idx == Some(pass_pos);
                         let pw = ((width * dpi * pass_scale).round() as u32).clamp(1, 4096);
                         let ph = ((height * dpi * pass_scale).round() as u32).clamp(1, 4096);
-                        let pass_ubo = pass_asset.interface.pack_inputs_ubo(&overrides);
+                        let pass_ubo = pass_asset
+                            .interface
+                            .pack_inputs_ubo_dyn(&|name| overrides.get(name).copied());
                         let pass_textures = resolve_textures(&pass_asset.interface);
                         let pass_layer = if pass_asset.interface.effective_uses_prev()
                             && !pass_asset.interface.effective_uses_layer()

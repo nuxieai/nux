@@ -489,17 +489,15 @@ impl ScriptImage {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct ScriptImageAssets {
-    by_name: BTreeMap<String, ScriptImage>,
-}
+pub struct ScriptImageAssets {}
 
 impl ScriptImageAssets {
-    pub fn named(&self, name: &str) -> Option<ScriptImage> {
-        self.by_name.get(name).copied()
+    pub fn named(&self, _name: &str) -> Option<ScriptImage> {
+        None
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.by_name.keys().map(String::as_str)
+        std::iter::empty()
     }
 }
 

@@ -10,6 +10,8 @@
 use std::collections::{BTreeMap, HashMap, btree_map, hash_map};
 use std::marker::PhantomData;
 
+use nux_render_api::compact_hash_map::{SlotTarget, StringHashIndex, U64HashIndex};
+
 use crate::id::{
     BoneId, BoxId, DragId, FastBuildHasher, FilterId, Model3dId, NodeIdx, Scene3dId, ScriptId,
     ScrollId, SemanticId, ShaderId, SkinId, VideoId,
@@ -564,13 +566,6 @@ impl CompactU64Key for (i32, Scene3dId) {
     }
 }
 
-#[derive(Clone, Copy)]
-enum SlotTarget {
-    Existing(usize),
-    Reuse(usize),
-    Push,
-}
-
 struct U64KeysIter<'a>(Option<hash_map::Keys<'a, u64, u32>>);
 
 impl Iterator for U64KeysIter<'_> {
@@ -674,16 +669,11 @@ impl<'a, V> Iterator for StringMapIter<'a, V> {
     }
 }
 
-macro_rules! define_u64_hash_family {
+macro_rules! define_u64_hash_index {
     (
         index: $index_name:ident,
         map_type: $hash_map_ty:ty,
-        new_map: $new_map:expr,
-        u32_map: $u32_map:ident,
-        raw_inner: $raw_inner:ident,
-        raw_map: $raw_map:ident,
-        map: $map:ident,
-        set: $set:ident
+        new_map: $new_map:expr
     ) => {
         #[derive(Debug, Default)]
         struct $index_name($hash_map_ty);
@@ -820,6 +810,18 @@ macro_rules! define_u64_hash_family {
                 Self(self.0.clone())
             }
         }
+    };
+}
+
+macro_rules! define_u64_hash_wrappers {
+    (
+        index: $index_name:ident,
+        u32_map: $u32_map:ident,
+        raw_inner: $raw_inner:ident,
+        raw_map: $raw_map:ident,
+        map: $map:ident,
+        set: $set:ident
+    ) => {
 
         #[derive(Debug)]
         pub(crate) struct $u32_map<K, V> {
@@ -1435,10 +1437,8 @@ macro_rules! define_u64_hash_family {
     };
 }
 
-define_u64_hash_family!(
+define_u64_hash_wrappers!(
     index: U64HashIndex,
-    map_type: HashMap<u64, u32>,
-    new_map: HashMap::new(),
     u32_map: CompactU64U32Map,
     raw_inner: CompactU64HashMapInner,
     raw_map: CompactU64RawHashMap,
@@ -1446,10 +1446,14 @@ define_u64_hash_family!(
     set: CompactU64HashSet
 );
 
-define_u64_hash_family!(
+define_u64_hash_index!(
     index: FastU64HashIndex,
     map_type: HashMap<u64, u32, FastBuildHasher>,
-    new_map: HashMap::with_hasher(FastBuildHasher::default()),
+    new_map: HashMap::with_hasher(FastBuildHasher::default())
+);
+
+define_u64_hash_wrappers!(
+    index: FastU64HashIndex,
     u32_map: CompactFastU64U32Map,
     raw_inner: CompactFastU64HashMapInner,
     raw_map: CompactFastU64RawHashMap,
@@ -1459,134 +1463,8 @@ define_u64_hash_family!(
 
 // =========================================================================
 // Monomorphization-collapsed `String`-keyed hash map and set
+// (backed by shared `nux_render_api::compact_hash_map::StringHashIndex`)
 // =========================================================================
-
-#[derive(Debug, Default)]
-struct StringHashIndex(HashMap<String, u32>);
-
-#[allow(dead_code)]
-impl StringHashIndex {
-    #[inline]
-    fn new() -> Self {
-        Self(HashMap::new())
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    #[inline(never)]
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    #[inline(never)]
-    fn get(&self, key: &str) -> Option<u32> {
-        self.0.get(key).copied()
-    }
-
-    #[inline(never)]
-    fn insert(&mut self, key: String, val: u32) -> Option<u32> {
-        self.0.insert(key, val)
-    }
-
-    #[inline(never)]
-    fn remove(&mut self, key: &str) -> Option<u32> {
-        self.0.remove(key)
-    }
-
-    #[inline(never)]
-    fn get_slot(&self, key: &str) -> Option<usize> {
-        usize::try_from(*self.0.get(key)?).ok()
-    }
-
-    #[inline(never)]
-    fn allocate_slot(
-        &mut self,
-        free: &mut Vec<u32>,
-        slots_len: usize,
-        key: String,
-    ) -> Option<SlotTarget> {
-        match self.0.entry(key) {
-            hash_map::Entry::Occupied(occupied) => usize::try_from(*occupied.get())
-                .ok()
-                .map(SlotTarget::Existing),
-            hash_map::Entry::Vacant(vacant) => {
-                if let Some(reused) = free.pop() {
-                    if let Ok(idx) = usize::try_from(reused) {
-                        vacant.insert(reused);
-                        Some(SlotTarget::Reuse(idx))
-                    } else {
-                        None
-                    }
-                } else {
-                    let slot = u32::try_from(slots_len).ok()?;
-                    vacant.insert(slot);
-                    Some(SlotTarget::Push)
-                }
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn release_slot(&mut self, free: &mut Vec<u32>, key: &str) -> Option<usize> {
-        let slot = self.0.remove(key)?;
-        let idx = usize::try_from(slot).ok()?;
-        free.push(slot);
-        Some(idx)
-    }
-
-    #[inline(never)]
-    fn reserve_slot(&mut self, key: String, candidate_slot: u32) -> Result<u32, u32> {
-        match self.0.entry(key) {
-            hash_map::Entry::Occupied(occupied) => Ok(*occupied.get()),
-            hash_map::Entry::Vacant(vacant) => {
-                vacant.insert(candidate_slot);
-                Err(candidate_slot)
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn retain_dyn(&mut self, keep: &mut dyn FnMut(&str, &mut u32) -> bool) {
-        self.0.retain(|k, slot| keep(k.as_str(), slot));
-    }
-
-    #[inline(never)]
-    fn for_each_dyn(&self, f: &mut dyn FnMut(&str, u32)) {
-        for (k, &slot) in &self.0 {
-            f(k.as_str(), slot);
-        }
-    }
-
-    #[inline]
-    fn iter(&self) -> hash_map::Iter<'_, String, u32> {
-        self.0.iter()
-    }
-
-    #[inline]
-    fn keys(&self) -> hash_map::Keys<'_, String, u32> {
-        self.0.keys()
-    }
-
-    #[inline]
-    fn values(&self) -> hash_map::Values<'_, String, u32> {
-        self.0.values()
-    }
-}
-
-impl Clone for StringHashIndex {
-    #[inline(never)]
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct CompactStringU32Map<V> {

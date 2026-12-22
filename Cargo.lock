@@ -1184,8 +1184,6 @@ dependencies = [
  "flate2",
  "miniz_oxide",
  "nux-image-codec",
- "serde",
- "serde_json",
 ]
 
 [[package]]

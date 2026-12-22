@@ -553,15 +553,16 @@ impl Model {
     /// skins in deterministic encounter order (empty for unskinned models).
     pub fn bone_names(&self) -> Vec<String> {
         let mut names = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
         for skin in &self.skins {
             for &joint_idx in &skin.joints {
                 if let Some(name) = self
                     .nodes
                     .get(joint_idx)
                     .and_then(|node| node.name.as_deref())
-                    && seen.insert(name)
+                    && !seen.contains_key(name)
                 {
+                    seen.insert(name.to_owned(), 0);
                     names.push(name.to_owned());
                 }
             }
@@ -960,7 +961,7 @@ fn meshes(
             && let Some(raw_extras) = mesh.extras.as_ref()
         {
             let cap = morph_target_count.min(MAX_MORPH_TARGETS_PER_PRIMITIVE);
-            morph_target_names = parse_bounded_morph_target_names(raw_extras.get(), cap, budget)?;
+            morph_target_names = parse_bounded_morph_target_names(raw_extras, cap, budget)?;
         }
         meshes.push(Mesh {
             name: mesh.name.clone(),
@@ -981,134 +982,41 @@ fn parse_bounded_morph_target_names(
     cap: usize,
     budget: &Budget,
 ) -> Result<Vec<String>, ReadError> {
-    use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-    use std::borrow::Cow;
-    use std::fmt;
+    use super::json::{JsonError, JsonReader};
 
     if cap == 0 {
         return Ok(Vec::new());
     }
 
-    struct TargetNamesSeqSeed<'a> {
-        cap: usize,
-        budget: &'a Budget,
-        budget_exceeded: &'a mut bool,
-    }
-
-    impl<'de> DeserializeSeed<'de> for TargetNamesSeqSeed<'_> {
-        type Value = Vec<String>;
-
-        fn deserialize<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            struct SeqVisitor<'a> {
-                cap: usize,
-                budget: &'a Budget,
-                budget_exceeded: &'a mut bool,
-            }
-
-            impl<'de> Visitor<'de> for SeqVisitor<'_> {
-                type Value = Vec<String>;
-
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("a sequence of morph target names")
-                }
-
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    let mut names = Vec::new();
-                    while names.len() < self.cap {
-                        let Some(name) = seq.next_element::<Cow<'de, str>>()? else {
-                            return Ok(names);
-                        };
-                        let bytes = name.len().checked_add(size_of::<String>());
-                        if self.budget.charge(bytes).is_err() {
-                            *self.budget_exceeded = true;
-                            return Err(de::Error::custom("morph target names budget exceeded"));
-                        }
-                        if names.try_reserve(1).is_err() {
-                            *self.budget_exceeded = true;
-                            return Err(de::Error::custom("morph target names OOM"));
-                        }
-                        names.push(name.into_owned());
-                    }
+    let mut reader = JsonReader::new(raw_json, None);
+    let mut result: Option<Vec<String>> = None;
+    let parsed = reader.read_object(&mut |r, key| {
+        if key == "targetNames" && result.is_none() {
+            let mut names = Vec::new();
+            r.read_array(&mut |r| {
+                if names.len() < cap {
+                    let name = r.read_string_cow()?;
+                    let bytes = name.len().checked_add(size_of::<String>());
+                    budget.charge(bytes).map_err(|_| JsonError::TooLarge)?;
+                    names.try_reserve(1).map_err(|_| JsonError::TooLarge)?;
+                    names.push(name.into_owned());
+                } else {
                     // Skip any excess names beyond `cap` without allocating.
-                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
-                    Ok(names)
+                    r.skip_value()?;
                 }
-            }
-
-            deserializer.deserialize_seq(SeqVisitor {
-                cap: self.cap,
-                budget: self.budget,
-                budget_exceeded: self.budget_exceeded,
-            })
+                Ok(())
+            })?;
+            result = Some(names);
+            Ok(())
+        } else {
+            r.skip_value()
         }
+    });
+    match parsed {
+        Ok(()) => Ok(result.unwrap_or_default()),
+        Err(JsonError::TooLarge) => Err(ReadError::TooLarge),
+        Err(_) => Ok(Vec::new()),
     }
-
-    struct ExtrasMapSeed<'a> {
-        cap: usize,
-        budget: &'a Budget,
-        budget_exceeded: &'a mut bool,
-    }
-
-    impl<'de> DeserializeSeed<'de> for ExtrasMapSeed<'_> {
-        type Value = Vec<String>;
-
-        fn deserialize<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            struct MapVisitor<'a> {
-                cap: usize,
-                budget: &'a Budget,
-                budget_exceeded: &'a mut bool,
-            }
-
-            impl<'de> Visitor<'de> for MapVisitor<'_> {
-                type Value = Vec<String>;
-
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("a mesh extras JSON object")
-                }
-
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let mut result: Option<Vec<String>> = None;
-                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                        if key == "targetNames" && result.is_none() {
-                            result = Some(map.next_value_seed(TargetNamesSeqSeed {
-                                cap: self.cap,
-                                budget: self.budget,
-                                budget_exceeded: self.budget_exceeded,
-                            })?);
-                        } else {
-                            let _ = map.next_value::<de::IgnoredAny>()?;
-                        }
-                    }
-                    Ok(result.unwrap_or_default())
-                }
-            }
-
-            deserializer.deserialize_map(MapVisitor {
-                cap: self.cap,
-                budget: self.budget,
-                budget_exceeded: self.budget_exceeded,
-            })
-        }
-    }
-
-    let mut budget_exceeded = false;
-    let mut de = serde_json::Deserializer::from_str(raw_json);
-    let parsed = ExtrasMapSeed {
-        cap,
-        budget,
-        budget_exceeded: &mut budget_exceeded,
-    }
-    .deserialize(&mut de);
-    if budget_exceeded {
-        return Err(ReadError::TooLarge);
-    }
-    Ok(parsed.unwrap_or_default())
 }
 
 /// What a primitive checks of an accessor, worked out once for every

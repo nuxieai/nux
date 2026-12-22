@@ -81,6 +81,9 @@ pub(super) fn texture_format_for_host(value: &str) -> Result<TextureFormat> {
 pub(super) fn texture_type_for_host(value: &str) -> Result<TextureType> {
     texture_type(value)
 }
+pub(super) fn compare_for_host(value: &str) -> Result<CompareFunction> {
+    compare(value)
+}
 
 /// Largest width or height of a canvas or texture a script creates: the
 /// image decoder's per-side limit (`nux_image_codec::MAX_IMAGE_DIMENSION`).
@@ -222,9 +225,30 @@ fn context_vm(vm: &mut vm::Vm) -> std::result::Result<OreContextHandle, HostErro
 fn number(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> Result<f64> {
     number_value(
         &table.lua(),
-        table.get_with::<Value>(reborrow_loan(loan), key)?,
+        table.get_field_value_with(reborrow_loan(loan), key)?,
         default,
     )
+}
+#[inline(never)]
+fn field_u32(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> Result<u32> {
+    Ok(number(table, loan, key, default)? as u32)
+}
+#[inline(never)]
+fn field_f32(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> Result<f32> {
+    Ok(number(table, loan, key, default)? as f32)
+}
+#[inline(never)]
+fn apply_opt_enum<T: Copy>(
+    slot: &mut T,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+    parse: fn(&str) -> Result<T>,
+) -> Result<()> {
+    if let Some(value) = string(table, loan, key)? {
+        *slot = parse(&value)?;
+    }
+    Ok(())
 }
 #[inline(never)]
 fn number_value(lua: &Lua, value: Value, default: f64) -> Result<f64> {
@@ -233,14 +257,14 @@ fn number_value(lua: &Lua, value: Value, default: f64) -> Result<f64> {
 }
 #[inline(never)]
 fn optional_table(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<Table>> {
-    Ok(match table.get_with::<Value>(reborrow_loan(loan), key)? {
+    Ok(match table.get_field_value_with(reborrow_loan(loan), key)? {
         Value::Table(value) => Some(value),
         _ => None,
     })
 }
 #[inline(never)]
 fn boolean(table: &Table, loan: &mut Loan<'_>, key: &str, default: bool) -> Result<bool> {
-    Ok(match table.get_with::<Value>(reborrow_loan(loan), key)? {
+    Ok(match table.get_field_value_with(reborrow_loan(loan), key)? {
         Value::Boolean(value) => value,
         _ => default,
     })
@@ -249,7 +273,7 @@ fn boolean(table: &Table, loan: &mut Loan<'_>, key: &str, default: bool) -> Resu
 pub(super) fn string(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<String>> {
     string_value(
         &table.lua(),
-        table.get_with::<Value>(reborrow_loan(loan), key)?,
+        table.get_field_value_with(reborrow_loan(loan), key)?,
     )
 }
 #[inline(never)]
@@ -274,13 +298,33 @@ fn string_value(lua: &Lua, value: Value) -> Result<Option<String>> {
 }
 #[inline(never)]
 fn checked_string(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<String>> {
-    let value = table.get_with::<Value>(reborrow_loan(loan), key)?;
+    let value = table.get_field_value_with(reborrow_loan(loan), key)?;
     if matches!(value, Value::Nil) {
         return Ok(None);
     }
     string_value(&table.lua(), value)?
         .map(Some)
         .ok_or_else(|| Error::runtime(format!("{key}: expected string")))
+}
+#[inline(never)]
+fn clear_context_last_error(context: &OreContextHandle) -> std::result::Result<(), HostError> {
+    crate::SafeRefCell::safe_borrow(&**context)
+        .map_err(Error::into_host)?
+        .clearLastError();
+    Ok(())
+}
+#[inline(never)]
+fn check_context_last_error(
+    context: &OreContextHandle,
+    caller: &str,
+) -> std::result::Result<(), HostError> {
+    let error = crate::SafeRefCell::safe_borrow(&**context)
+        .map_err(Error::into_host)?
+        .lastError();
+    if !error.is_empty() {
+        return Err(Error::runtime(format!("{caller}: {error}")).into_host());
+    }
+    Ok(())
 }
 #[inline(never)]
 fn resource_result(

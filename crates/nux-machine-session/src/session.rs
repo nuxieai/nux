@@ -524,7 +524,7 @@ pub struct Session {
     runtime_video_set: CompactSet<String>,
     /// Last delivered `timeupdate` timestamp (ms) per `(instance, target_kind, id)`,
     /// enforcing [`VIDEO_TIMEUPDATE_MIN_INTERVAL_MS`] throttling (~4 Hz).
-    video_timeupdate_at: CompactMap<u64, CompactMap<(u64, u64), i64>>,
+    video_timeupdate_at: CompactMap<u64, EncodedMap<(u64, u64), i64>>,
     /// What each text field shows beside what the machine last wrote.
     pub(crate) fields: Fields,
     /// Each island of what is shown, with its engine path, as [`Fields`]
@@ -712,7 +712,7 @@ pub struct Session {
     /// Currently hovered target per native page bottom instance (Goal 2 Ask A9).
     pub(crate) hovered: CompactMap<u64, crate::input::HoveredTarget>,
     /// Tracked `(offset_x, offset_y)` per `(page_bottom, scroll_constraint_engine_id)` (Goal 2 Ask A9).
-    pub(crate) scroll_offsets: CompactMap<(u64, u64), (f32, f32)>,
+    pub(crate) scroll_offsets: EncodedMap<(u64, u64), (f32, f32)>,
     /// Attached secondary displays (e.g. Duo fold peer) sharing this running session (Goal 2 Ask A3a).
     pub(crate) peers: EncodedMap<crate::peer::DisplayId, crate::peer::PeerDisplay>,
     /// Monotonic counter for allocating [`crate::peer::DisplayId`]s (`>= 1`).
@@ -2567,7 +2567,7 @@ impl Session {
             keyframes_holds: CompactMap::new(),
             scrub_defs: CompactMap::new(),
             hovered: CompactMap::new(),
-            scroll_offsets: CompactMap::new(),
+            scroll_offsets: EncodedMap::new(),
             peers: EncodedMap::new(),
             next_peer_display_id: 1,
             standalone,
@@ -3785,7 +3785,7 @@ impl Session {
             presented.iter().any(|p| p.instance.0 == *page)
                 && presented.iter().any(|p| p.instance.0 == h.instance)
         });
-        self.scroll_offsets.retain(|(page, _), _| presented.iter().any(|p| p.instance.0 == *page));
+        self.scroll_offsets.retain(|(page, _), _| presented.iter().any(|p| p.instance.0 == page));
         self.open_selects.retain(|entry| presented.iter().any(|p| p.instance.0 == entry.instance));
         self.select_displays.retain_instances(|inst| presented.iter().any(|p| p.instance.0 == inst));
         self.arrived.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));

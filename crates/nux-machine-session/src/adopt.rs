@@ -662,16 +662,19 @@ fn types_compatible(old_t: &Tables, old_ty: TypeId, new_t: &Tables, new_ty: Type
             types_compatible(old_t, *a, new_t, *b, depth.saturating_add(1))
         }
         (TypeKind::Enum { values: old_vals }, TypeKind::Enum { values: new_vals }) => {
-            let new_names: CompactSet<&str> = new_vals
-                .iter()
-                .filter_map(|id| new_t.enum_values.get(id.index()).and_then(|r| new_t.string(r.name)))
-                .collect();
+            let new_names: SortedVecMap<&str, u32> = SortedVecMap::from_unsorted_vec(
+                new_vals
+                    .iter()
+                    .filter_map(|id| new_t.enum_values.get(id.index()).and_then(|r| new_t.string(r.name)))
+                    .map(|name| (name, 0u32))
+                    .collect(),
+            );
             old_vals.iter().all(|id| {
                 old_t
                     .enum_values
                     .get(id.index())
                     .and_then(|r| old_t.string(r.name))
-                    .is_some_and(|name| new_names.contains(name))
+                    .is_some_and(|name| new_names.contains_key(name))
             })
         }
         (TypeKind::Shape { .. }, TypeKind::Shape { .. }) => {
@@ -696,95 +699,67 @@ fn types_compatible(old_t: &Tables, old_ty: TypeId, new_t: &Tables, new_ty: Type
     }
 }
 
+/// Typed view over a single shared `SortedVecMap<&'a str, u32>` monomorphization,
+/// eliminating `BTreeMap<&str, u32>` and avoiding per-ID `SortedVecMap` copies.
+struct NameMap<'a, Id> {
+    inner: SortedVecMap<&'a str, u32>,
+    _id: core::marker::PhantomData<Id>,
+}
+
+impl<'a, Id: RowId> NameMap<'a, Id> {
+    fn from_rows<T>(rows: &'a [T], name_of: impl Fn(&T) -> Option<&'a str>) -> Self {
+        let mut entries = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            if let (Some(name), Ok(idx)) = (name_of(row), u32::try_from(i)) {
+                entries.push((name, idx));
+            }
+        }
+        Self {
+            inner: SortedVecMap::from_unsorted_vec(entries),
+            _id: core::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    fn get(&self, name: &str) -> Option<Id> {
+        self.inner.get(name).copied().map(Id::from_number)
+    }
+
+    #[inline]
+    fn contains_key(&self, name: &str) -> bool {
+        self.inner.contains_key(name)
+    }
+}
+
 /// Name-indexed lookup tables into `new_plan` for migration.
 struct NewIndex<'a> {
     t: &'a Tables,
-    components: CompactMap<&'a str, ComponentId>,
-    slots: CompactMap<&'a str, SlotId>,
-    routes: CompactMap<&'a str, RouteId>,
-    stack_routes: CompactMap<&'a str, StackRouteId>,
-    mutations: CompactMap<&'a str, MutationId>,
-    reads: CompactMap<&'a str, ReadId>,
-    tasks: CompactMap<&'a str, TaskId>,
-    externs: CompactMap<&'a str, ExternId>,
-    resources: CompactMap<&'a str, ResourceId>,
-    facts: CompactMap<&'a str, FactId>,
+    components: NameMap<'a, ComponentId>,
+    slots: NameMap<'a, SlotId>,
+    routes: NameMap<'a, RouteId>,
+    stack_routes: NameMap<'a, StackRouteId>,
+    mutations: NameMap<'a, MutationId>,
+    reads: NameMap<'a, ReadId>,
+    tasks: NameMap<'a, TaskId>,
+    externs: NameMap<'a, ExternId>,
+    resources: NameMap<'a, ResourceId>,
+    facts: NameMap<'a, FactId>,
 }
 
 impl<'a> NewIndex<'a> {
     fn build(t: &'a Tables) -> Self {
-        let mut components = CompactMap::new();
-        for (i, row) in t.components.iter().enumerate() {
-            if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
-                components.insert(name, ComponentId(idx));
-            }
-        }
-        let mut slots = CompactMap::new();
-        for (i, row) in t.slots.iter().enumerate() {
-            if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
-                slots.insert(name, SlotId(idx));
-            }
-        }
-        let mut routes = CompactMap::new();
-        for (i, row) in t.routes.iter().enumerate() {
-            if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
-                routes.insert(name, RouteId(idx));
-            }
-        }
-        let mut stack_routes = CompactMap::new();
-        for (i, row) in t.stack_routes.iter().enumerate() {
-            if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
-                stack_routes.insert(name, StackRouteId(idx));
-            }
-        }
-        let mut mutations = CompactMap::new();
-        for (i, row) in t.mutations.iter().enumerate() {
-            if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
-                mutations.insert(name, MutationId(idx));
-            }
-        }
-        let mut reads = CompactMap::new();
-        for (i, row) in t.reads.iter().enumerate() {
-            if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
-                reads.insert(name, ReadId(idx));
-            }
-        }
-        let mut tasks = CompactMap::new();
-        for (i, row) in t.tasks.iter().enumerate() {
-            if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
-                tasks.insert(name, TaskId(idx));
-            }
-        }
-        let mut externs = CompactMap::new();
-        for (i, row) in t.externs.iter().enumerate() {
-            if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
-                externs.insert(name, ExternId(idx));
-            }
-        }
-        let mut resources = CompactMap::new();
-        for (i, row) in t.resources.iter().enumerate() {
-            if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
-                resources.insert(name, ResourceId(idx));
-            }
-        }
-        let mut facts = CompactMap::new();
-        for (i, row) in t.facts.iter().enumerate() {
-            if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
-                facts.insert(name, FactId(idx));
-            }
-        }
         Self {
             t,
-            components,
-            slots,
-            routes,
-            stack_routes,
-            mutations,
-            reads,
-            tasks,
-            externs,
-            resources,
-            facts,
+            components: NameMap::from_rows(&t.components, |r| t.string(r.name)),
+            slots: NameMap::from_rows(&t.slots, |r| t.string(r.name)),
+            routes: NameMap::from_rows(&t.routes, |r| t.string(r.name)),
+            stack_routes: NameMap::from_rows(&t.stack_routes, |r| t.string(r.name)),
+            mutations: NameMap::from_rows(&t.mutations, |r| t.string(r.name)),
+            reads: NameMap::from_rows(&t.reads, |r| t.string(r.name)),
+            tasks: NameMap::from_rows(&t.tasks, |r| t.string(r.name)),
+            externs: NameMap::from_rows(&t.externs, |r| t.string(r.name)),
+            resources: NameMap::from_rows(&t.resources, |r| t.string(r.name)),
+            facts: NameMap::from_rows(&t.facts, |r| t.string(r.name)),
         }
     }
 }
@@ -837,7 +812,7 @@ fn remap_router_entry_value(
     let route_name = old_t
         .string(old_row.name)
         .ok_or_else(|| AdoptRefused::IncompatibleState("old stack route unnamed".to_owned()))?;
-    let new_route = *new_idx
+    let new_route = new_idx
         .stack_routes
         .get(route_name)
         .ok_or_else(|| AdoptRefused::MissingComponent(format!("route `{route_name}` removed from new plan")))?;
@@ -918,7 +893,7 @@ fn remap_kept_value(
             .get(old_route.index())
             .and_then(|r| old_t.string(r.name))
             .ok_or_else(|| AdoptRefused::IncompatibleState("old location route missing".to_owned()))?;
-        let new_route = *new_idx
+        let new_route = new_idx
             .stack_routes
             .get(route_name)
             .ok_or_else(|| AdoptRefused::MissingComponent(format!("route `{route_name}` removed from new plan")))?;
@@ -975,7 +950,7 @@ fn migrate_known(old_t: &Tables, old_known: &Known, new_idx: &NewIndex<'_>) -> R
     new_known.clear = old_known.clear.clone();
     for (i, old_res) in old_t.resources.iter().enumerate() {
         let Some(name) = old_t.string(old_res.name) else { continue };
-        let Some(&new_id) = new_idx.resources.get(name) else { continue };
+        let Some(new_id) = new_idx.resources.get(name) else { continue };
         let Some(new_res) = new_idx.t.resources.get(new_id.index()) else { continue };
         if !types_compatible(old_t, old_res.ty, new_idx.t, new_res.ty, 0) {
             return Err(AdoptRefused::IncompatibleState(format!("resource `{name}` type changed")));
@@ -986,7 +961,7 @@ fn migrate_known(old_t: &Tables, old_known: &Known, new_idx: &NewIndex<'_>) -> R
     }
     for (i, old_fact) in old_t.facts.iter().enumerate() {
         let Some(name) = old_t.string(old_fact.name) else { continue };
-        let Some(&new_id) = new_idx.facts.get(name) else { continue };
+        let Some(new_id) = new_idx.facts.get(name) else { continue };
         let Some(new_fact) = new_idx.t.facts.get(new_id.index()) else { continue };
         if !types_compatible(old_t, old_fact.ty, new_idx.t, new_fact.ty, 0) {
             return Err(AdoptRefused::IncompatibleState(format!("fact `{name}` type changed")));
@@ -1017,7 +992,7 @@ fn migrate_marks(old_t: &Tables, old_marks: &Marks, new_plan: &Plan, new_idx: &N
     let mut new_marks = Marks::new(new_plan);
     for (i, &mark) in old_marks.held.iter().enumerate() {
         let Some(name) = old_t.tasks.get(i).and_then(|r| old_t.string(r.name)) else { continue };
-        if let Some(&new_task) = new_idx.tasks.get(name)
+        if let Some(new_task) = new_idx.tasks.get(name)
             && let Some(slot) = new_marks.held.get_mut(new_task.index())
         {
             *slot = mark;
@@ -1032,7 +1007,7 @@ fn migrate_held_answers(old_t: &Tables, old_held: &MachineHeld, new_idx: &NewInd
         let Some(name) = old_t.reads.get(ans.read.index()).and_then(|r| old_t.string(r.name)) else {
             continue;
         };
-        if let Some(&new_read) = new_idx.reads.get(name)
+        if let Some(new_read) = new_idx.reads.get(name)
             && new_idx.t.read_answer(new_read).is_some_and(|ty| new_idx.t.fits(&ans.value, ty))
         {
             answers.push(HeldAnswer {
@@ -1136,19 +1111,20 @@ fn migrate_record(
 
     // Root slots: every old root slot must still exist with a compatible type;
     // newly added root slots start at their declared initial values.
-    let mut old_slots_by_name: CompactMap<&str, (usize, SlotId)> = CompactMap::new();
+    let mut old_slots_entries: Vec<(&str, u32)> = Vec::with_capacity(old_t.slots.len());
     for (i, row) in old_t.slots.iter().enumerate() {
         let name = old_t
             .string(row.name)
             .ok_or_else(|| AdoptRefused::IncompatibleState("unnamed old root slot".to_owned()))?;
-        let slot_id = SlotId(u32::try_from(i).map_err(|_| AdoptRefused::IncompatibleState("slot index overflow".to_owned()))?);
-        old_slots_by_name.insert(name, (i, slot_id));
+        let slot_num = u32::try_from(i).map_err(|_| AdoptRefused::IncompatibleState("slot index overflow".to_owned()))?;
+        old_slots_entries.push((name, slot_num));
         if !new_idx.slots.contains_key(name) {
             return Err(AdoptRefused::IncompatibleState(format!(
                 "root state slot `{name}` was removed in the new plan"
             )));
         }
     }
+    let old_slots_by_name: SortedVecMap<&str, u32> = SortedVecMap::from_unsorted_vec(old_slots_entries);
 
     let mut new_slots: Vec<Value> = Vec::with_capacity(new_t.slots.len());
     for (i, new_row) in new_t.slots.iter().enumerate() {
@@ -1156,7 +1132,9 @@ fn migrate_record(
             .string(new_row.name)
             .ok_or_else(|| AdoptRefused::IncompatibleState("unnamed new root slot".to_owned()))?;
         let new_slot_id = SlotId(u32::try_from(i).map_err(|_| AdoptRefused::IncompatibleState("slot index overflow".to_owned()))?);
-        if let Some(&(old_pos, old_slot_id)) = old_slots_by_name.get(name) {
+        if let Some(&old_num) = old_slots_by_name.get(name) {
+            let old_pos = old_num as usize;
+            let old_slot_id = SlotId(old_num);
             let old_row = old_t
                 .slots
                 .get(old_pos)
@@ -1220,7 +1198,7 @@ fn migrate_record(
         let route_name = old_t
             .string(old_row.name)
             .ok_or_else(|| AdoptRefused::IncompatibleState("old route unnamed".to_owned()))?;
-        let new_route = *new_idx
+        let new_route = new_idx
             .routes
             .get(route_name)
             .ok_or_else(|| AdoptRefused::MissingComponent(format!("route `{route_name}` removed from new plan")))?;
@@ -1247,10 +1225,10 @@ fn migrate_record(
     }
 
     // Mutations.
-    let mut old_muts_by_name: CompactMap<&str, usize> = CompactMap::new();
+    let mut old_mut_entries: Vec<(&str, u32)> = Vec::with_capacity(old_t.mutations.len());
     for (i, row) in old_t.mutations.iter().enumerate() {
-        if let Some(name) = old_t.string(row.name) {
-            old_muts_by_name.insert(name, i);
+        if let (Some(name), Ok(idx)) = (old_t.string(row.name), u32::try_from(i)) {
+            old_mut_entries.push((name, idx));
             let active = old_saved.mutations.get(i).is_some_and(|m| {
                 m.value.is_some() || m.failure.is_some() || !m.out.is_empty() || !m.waiting.is_empty()
             });
@@ -1261,10 +1239,12 @@ fn migrate_record(
             }
         }
     }
+    let old_muts_by_name: SortedVecMap<&str, u32> = SortedVecMap::from_unsorted_vec(old_mut_entries);
     let mut new_mutations = Vec::with_capacity(new_t.mutations.len());
     for new_row in &new_t.mutations {
         let name = new_t.string(new_row.name).unwrap_or_default();
-        if let Some(&old_pos) = old_muts_by_name.get(name) {
+        if let Some(&old_pos_u32) = old_muts_by_name.get(name) {
+            let old_pos = old_pos_u32 as usize;
             let old_row = old_t
                 .mutations
                 .get(old_pos)
@@ -1283,7 +1263,7 @@ fn migrate_record(
                     .get(out.ext.index())
                     .and_then(|e| old_t.string(e.name))
                     .ok_or_else(|| AdoptRefused::IncompatibleState("missing old extern".to_owned()))?;
-                let new_ext = *new_idx
+                let new_ext = new_idx
                     .externs
                     .get(ext_name)
                     .ok_or_else(|| AdoptRefused::IncompatibleState(format!("extern `{ext_name}` removed")))?;
@@ -1296,7 +1276,7 @@ fn migrate_record(
                     .get(w.ext.index())
                     .and_then(|e| old_t.string(e.name))
                     .ok_or_else(|| AdoptRefused::IncompatibleState("missing old extern".to_owned()))?;
-                let new_ext = *new_idx
+                let new_ext = new_idx
                     .externs
                     .get(ext_name)
                     .ok_or_else(|| AdoptRefused::IncompatibleState(format!("extern `{ext_name}` removed")))?;
@@ -1317,18 +1297,21 @@ fn migrate_record(
     }
 
     // Reads.
-    let mut old_reads_by_name: CompactMap<&str, usize> = CompactMap::new();
-    for (i, row) in old_t.reads.iter().enumerate() {
-        if let Some(name) = old_t.string(row.name) {
-            old_reads_by_name.insert(name, i);
-        }
-    }
+    let old_reads_by_name: SortedVecMap<&str, u32> = SortedVecMap::from_unsorted_vec(
+        old_t
+            .reads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| Some((old_t.string(row.name)?, u32::try_from(i).ok()?)))
+            .collect(),
+    );
     let mut new_reads = Vec::with_capacity(new_t.reads.len());
     for (i, new_row) in new_t.reads.iter().enumerate() {
         let name = new_t.string(new_row.name).unwrap_or_default();
         let new_read_id = ReadId(u32::try_from(i).map_err(|_| AdoptRefused::IncompatibleState("read index overflow".to_owned()))?);
-        if let Some(&old_pos) = old_reads_by_name.get(name) {
-            let old_read_id = ReadId(u32::try_from(old_pos).map_err(|_| AdoptRefused::IncompatibleState("read index overflow".to_owned()))?);
+        if let Some(&old_pos_u32) = old_reads_by_name.get(name) {
+            let old_pos = old_pos_u32 as usize;
+            let old_read_id = ReadId(old_pos_u32);
             let old_rec = old_saved
                 .reads
                 .get(old_pos)
@@ -1347,37 +1330,41 @@ fn migrate_record(
     }
 
     // Derives / stamps.
-    let mut old_derives_by_name: CompactMap<&str, usize> = CompactMap::new();
-    for (i, row) in old_t.derives.iter().enumerate() {
-        if let Some(name) = old_t.string(row.name) {
-            old_derives_by_name.insert(name, i);
-        }
-    }
+    let old_derives_by_name: SortedVecMap<&str, u32> = SortedVecMap::from_unsorted_vec(
+        old_t
+            .derives
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| Some((old_t.string(row.name)?, u32::try_from(i).ok()?)))
+            .collect(),
+    );
     let mut new_stamps = Vec::with_capacity(new_t.derives.len());
     for new_row in &new_t.derives {
         let name = new_t.string(new_row.name).unwrap_or_default();
         if new_row.fact
-            && let Some(&old_pos) = old_derives_by_name.get(name)
-            && old_t.derives.get(old_pos).is_some_and(|r| r.fact)
+            && let Some(&old_pos_u32) = old_derives_by_name.get(name)
+            && old_t.derives.get(old_pos_u32 as usize).is_some_and(|r| r.fact)
         {
-            new_stamps.push(old_saved.stamps.get(old_pos).copied().flatten());
+            new_stamps.push(old_saved.stamps.get(old_pos_u32 as usize).copied().flatten());
         } else {
             new_stamps.push(None);
         }
     }
 
     // Tasks.
-    let mut old_tasks_by_name: CompactMap<&str, usize> = CompactMap::new();
-    for (i, row) in old_t.tasks.iter().enumerate() {
-        if let Some(name) = old_t.string(row.name) {
-            old_tasks_by_name.insert(name, i);
-        }
-    }
+    let old_tasks_by_name: SortedVecMap<&str, u32> = SortedVecMap::from_unsorted_vec(
+        old_t
+            .tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| Some((old_t.string(row.name)?, u32::try_from(i).ok()?)))
+            .collect(),
+    );
     let mut new_tasks = Vec::with_capacity(new_t.tasks.len());
     for new_row in &new_t.tasks {
         let name = new_t.string(new_row.name).unwrap_or_default();
-        if let Some(&old_pos) = old_tasks_by_name.get(name)
-            && let Some(old_task) = old_saved.tasks.get(old_pos)
+        if let Some(&old_pos_u32) = old_tasks_by_name.get(name)
+            && let Some(old_task) = old_saved.tasks.get(old_pos_u32 as usize)
         {
             new_tasks.push(old_task.clone());
         } else {
@@ -1393,7 +1380,7 @@ fn migrate_record(
             .get(c.task.index())
             .and_then(|r| old_t.string(r.name))
             .ok_or_else(|| AdoptRefused::IncompatibleState("send cause task missing".to_owned()))?;
-        let new_task = *new_idx
+        let new_task = new_idx
             .tasks
             .get(task_name)
             .ok_or_else(|| AdoptRefused::IncompatibleState(format!("task `{task_name}` removed")))?;
@@ -1406,7 +1393,7 @@ fn migrate_record(
             .get(s.send.index())
             .and_then(|e| old_t.string(e.name))
             .ok_or_else(|| AdoptRefused::IncompatibleState("send extern missing".to_owned()))?;
-        let new_ext = *new_idx
+        let new_ext = new_idx
             .externs
             .get(ext_name)
             .ok_or_else(|| AdoptRefused::IncompatibleState(format!("extern `{ext_name}` removed")))?;
@@ -1429,11 +1416,11 @@ fn migrate_record(
             .get(h.send.index())
             .and_then(|e| old_t.string(e.name))
             .ok_or_else(|| AdoptRefused::IncompatibleState("held exposure extern missing".to_owned()))?;
-        let new_read = *new_idx
+        let new_read = new_idx
             .reads
             .get(read_name)
             .ok_or_else(|| AdoptRefused::IncompatibleState(format!("read `{read_name}` removed")))?;
-        let new_ext = *new_idx
+        let new_ext = new_idx
             .externs
             .get(ext_name)
             .ok_or_else(|| AdoptRefused::IncompatibleState(format!("extern `{ext_name}` removed")))?;
@@ -2269,22 +2256,25 @@ fn migrate_component_slots_and_props(
     }
 
     // Index new props & slots by name.
-    let mut new_props_by_name: CompactMap<&str, usize> = CompactMap::new();
-    for (i, p) in new_props.iter().enumerate() {
-        if let Some(name) = new_t.string(p.name) {
-            new_props_by_name.insert(name, i);
-        }
-    }
-    let mut old_props_by_name: CompactMap<&str, usize> = CompactMap::new();
+    let new_props_by_name: SortedVecMap<&str, u32> = SortedVecMap::from_unsorted_vec(
+        new_props
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| Some((new_t.string(p.name)?, u32::try_from(i).ok()?)))
+            .collect(),
+    );
+    let mut old_props_entries: Vec<(&str, u32)> = Vec::with_capacity(old_props.len());
     for (i, p) in old_props.iter().enumerate() {
         let name = old_t.string(p.name).unwrap_or_default();
-        old_props_by_name.insert(name, i);
-        let Some(&new_i) = new_props_by_name.get(name) else {
+        if let Ok(idx) = u32::try_from(i) {
+            old_props_entries.push((name, idx));
+        }
+        let Some(&new_i_u32) = new_props_by_name.get(name) else {
             return Err(AdoptRefused::IncompatibleState(format!(
                 "prop `{name}` on live component `{comp_name}` was removed"
             )));
         };
-        let Some(new_p) = new_props.get(new_i) else {
+        let Some(new_p) = new_props.get(new_i_u32 as usize) else {
             return Err(AdoptRefused::IncompatibleState(format!("prop `{name}` missing")));
         };
         let Some(old_val) = old_state.props.get(i) else {
@@ -2312,23 +2302,27 @@ fn migrate_component_slots_and_props(
             }
         }
     }
+    let old_props_by_name: SortedVecMap<&str, u32> = SortedVecMap::from_unsorted_vec(old_props_entries);
 
-    let mut new_slots_by_name: CompactMap<&str, usize> = CompactMap::new();
-    for (i, s) in new_slots.iter().enumerate() {
-        if let Some(name) = new_t.string(s.name) {
-            new_slots_by_name.insert(name, i);
-        }
-    }
-    let mut old_slots_by_name: CompactMap<&str, usize> = CompactMap::new();
+    let new_slots_by_name: SortedVecMap<&str, u32> = SortedVecMap::from_unsorted_vec(
+        new_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((new_t.string(s.name)?, u32::try_from(i).ok()?)))
+            .collect(),
+    );
+    let mut old_slots_entries: Vec<(&str, u32)> = Vec::with_capacity(old_slots.len());
     for (i, s) in old_slots.iter().enumerate() {
         let name = old_t.string(s.name).unwrap_or_default();
-        old_slots_by_name.insert(name, i);
-        let Some(&new_i) = new_slots_by_name.get(name) else {
+        if let Ok(idx) = u32::try_from(i) {
+            old_slots_entries.push((name, idx));
+        }
+        let Some(&new_i_u32) = new_slots_by_name.get(name) else {
             return Err(AdoptRefused::IncompatibleState(format!(
                 "state field `{name}` on live component `{comp_name}` was removed"
             )));
         };
-        let Some(new_s) = new_slots.get(new_i) else {
+        let Some(new_s) = new_slots.get(new_i_u32 as usize) else {
             return Err(AdoptRefused::IncompatibleState(format!("state field `{name}` missing")));
         };
         let Some(old_val) = old_state.slots.get(i) else {
@@ -2340,6 +2334,7 @@ fn migrate_component_slots_and_props(
             )));
         }
     }
+    let old_slots_by_name: SortedVecMap<&str, u32> = SortedVecMap::from_unsorted_vec(old_slots_entries);
 
     // Build effective prop values (applying `prop_overrides` on top of migrated
     // old props so any newly added state slot initializes from the updated props).
@@ -2351,8 +2346,8 @@ fn migrate_component_slots_and_props(
             if let Ok(pos) = u32::try_from(new_i) {
                 given_props.push((pos, val.clone()));
             }
-        } else if let Some(&old_i) = old_props_by_name.get(name)
-            && let Some(val) = old_state.props.get(old_i)
+        } else if let Some(&old_i_u32) = old_props_by_name.get(name)
+            && let Some(val) = old_state.props.get(old_i_u32 as usize)
         {
             if let Ok(pos) = u32::try_from(new_i) {
                 given_props.push((pos, val.clone()));
@@ -2382,8 +2377,8 @@ fn migrate_component_slots_and_props(
         let name = new_t.string(new_p.name).unwrap_or_default();
         if let Some(val) = override_by_idx.get(&new_i) {
             migrated_props.push(val.clone());
-        } else if let Some(&old_i) = old_props_by_name.get(name)
-            && let Some(val) = old_state.props.get(old_i)
+        } else if let Some(&old_i_u32) = old_props_by_name.get(name)
+            && let Some(val) = old_state.props.get(old_i_u32 as usize)
         {
             migrated_props.push(val.clone());
         } else if let Some(val) = defaults.as_ref().and_then(|(_, props)| props.get(new_i)) {
@@ -2396,8 +2391,8 @@ fn migrate_component_slots_and_props(
     let mut migrated_slots = Vec::with_capacity(new_slots.len());
     for (new_i, new_s) in new_slots.iter().enumerate() {
         let name = new_t.string(new_s.name).unwrap_or_default();
-        if let Some(&old_i) = old_slots_by_name.get(name)
-            && let Some(val) = old_state.slots.get(old_i)
+        if let Some(&old_i_u32) = old_slots_by_name.get(name)
+            && let Some(val) = old_state.slots.get(old_i_u32 as usize)
         {
             migrated_slots.push(val.clone());
         } else if let Some(val) = defaults.as_ref().and_then(|(slots, _)| slots.get(new_i)) {
@@ -7643,7 +7638,7 @@ pub(crate) fn adopt_session(
     for (idx, comp) in old_t.components.iter().enumerate() {
         if let Ok(idx_u32) = u32::try_from(idx)
             && let Some(name) = old_t.string(comp.name)
-            && let Some(&new_comp) = new_idx.components.get(name)
+            && let Some(new_comp) = new_idx.components.get(name)
         {
             old_to_new_comp.insert(ComponentId(idx_u32), new_comp);
         }
@@ -7764,7 +7759,7 @@ pub(crate) fn adopt_session(
                 nux_scene_driver::PressTarget::Loaded(_) => true,
             }
     });
-    session.scroll_offsets.retain(|&(page, eid), _| {
+    session.scroll_offsets.retain(|(page, eid), _| {
         new_stack.iter().any(|e| e.instance.0 == page)
             && !dropped_engine_ids.get(&page).is_some_and(|s| s.contains(&eid))
     });

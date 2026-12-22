@@ -1,27 +1,25 @@
 //! Slim non-legacy asset owner registries (replaces `host_assets` when
 //! `legacy-runtime` is disabled in shipping `nux-capi` builds).
 
-use std::{collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 
 use crate::source::text_engine::FontRef;
 use nux_render_api::{Factory, ImageDecodeError, RenderImage};
 
 #[derive(Clone, Default)]
-pub struct RuntimeImageAssetOwners {
-    assets: BTreeMap<u32, Rc<dyn RenderImage>>,
-}
+pub struct RuntimeImageAssetOwners {}
 
 impl std::fmt::Debug for RuntimeImageAssetOwners {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeImageAssetOwners")
-            .field("count", &self.assets.len())
+            .field("count", &0usize)
             .finish()
     }
 }
 
 impl RuntimeImageAssetOwners {
-    pub fn get(&self, id: u32) -> Option<Rc<dyn RenderImage>> {
-        self.assets.get(&id).cloned()
+    pub fn get(&self, _id: u32) -> Option<Rc<dyn RenderImage>> {
+        None
     }
 
     pub fn insert(&self, _id: u32, _image: Box<dyn RenderImage>) {}
@@ -38,25 +36,23 @@ impl RuntimeImageAssetOwners {
 }
 
 #[derive(Clone, Default)]
-pub struct RuntimeFontAssetOwners {
-    assets: BTreeMap<u32, (Arc<[u8]>, FontRef)>,
-}
+pub struct RuntimeFontAssetOwners {}
 
 impl std::fmt::Debug for RuntimeFontAssetOwners {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeFontAssetOwners")
-            .field("count", &self.assets.len())
+            .field("count", &0usize)
             .finish()
     }
 }
 
 impl RuntimeFontAssetOwners {
-    pub fn get(&self, id: u32) -> Option<Arc<[u8]>> {
-        self.assets.get(&id).map(|(bytes, _)| Arc::clone(bytes))
+    pub fn get(&self, _id: u32) -> Option<Arc<[u8]>> {
+        None
     }
 
-    pub fn native_font(&self, id: u32) -> Option<FontRef> {
-        self.assets.get(&id).map(|(_, font)| font.clone())
+    pub fn native_font(&self, _id: u32) -> Option<FontRef> {
+        None
     }
 
     pub fn decode(&self, _id: u32, _bytes: &[u8], _factory: &mut dyn Factory) -> bool {

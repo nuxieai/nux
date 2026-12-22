@@ -454,7 +454,7 @@ fn referenced_image_assets_with_predicate<'a>(
     writes: &'a [Write],
     is_known_video: &dyn Fn(u64) -> bool,
 ) -> Vec<&'a str> {
-    let mut seen: CompactSet<&str> = CompactSet::new();
+    let mut seen: CompactSet<String> = CompactSet::new();
     let mut out: Vec<&str> = Vec::new();
     for write in writes {
         if let Write::SetId { id, property, value: CommandValue::Asset(name), .. } = write
@@ -462,7 +462,8 @@ fn referenced_image_assets_with_predicate<'a>(
         {
             let is_image = *property == VIDEO_POSTER_ASSET_ID_PROPERTY
                 || (*property == IMAGE_ASSET_ID_PROPERTY && !is_known_video(*id));
-            if is_image && seen.insert(name.as_str()) {
+            if is_image && !seen.contains(name.as_str()) {
+                seen.insert(name.clone());
                 out.push(name.as_str());
             }
         }
@@ -492,15 +493,16 @@ fn referenced_video_assets_with_predicate<'a>(
     writes: &'a [Write],
     is_known_video: &dyn Fn(u64) -> bool,
 ) -> Vec<&'a str> {
-    let mut seen: CompactSet<&str> = CompactSet::new();
+    let mut seen: CompactSet<String> = CompactSet::new();
     let mut out: Vec<&str> = Vec::new();
     for write in writes {
         if let Write::SetId { id, property, value: CommandValue::Asset(name), .. } = write
             && *property == IMAGE_ASSET_ID_PROPERTY
             && is_known_video(*id)
             && !name.is_empty()
-            && seen.insert(name.as_str())
+            && !seen.contains(name.as_str())
         {
+            seen.insert(name.clone());
             out.push(name.as_str());
         }
     }

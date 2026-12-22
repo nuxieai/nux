@@ -19,8 +19,10 @@ crc32fast = "1"
 ed25519-dalek = "2"
 flate2 = "1"
 getrandom = { version = "0.2", optional = true }
-serde_json = "1"
 sha2 = "0.10"
+
+[dev-dependencies]
+serde_json = "1"
 
 [package.metadata.bazel]
 test-compile-memory-gib = 2
