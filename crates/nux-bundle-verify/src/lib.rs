@@ -46,6 +46,11 @@ pub use crypto::{
     default_key_id, sha256_bytes, sha256_hex, verify_ed25519_strict,
 };
 pub use json_strict::{MAX_JSON_DEPTH, MAX_SAFE_JSON_INTEGER, validate_strict_json};
+
+#[doc(hidden)]
+pub mod __wasm_json {
+    pub use crate::json_strict::{JsonObject, JsonValue, json_escape_string, parse_strict_json};
+}
 pub use manifest::{
     BUNDLE_MANIFEST_SCHEMA_V2, DEFAULT_CLOCK_SKEW_SECS, LEGACY_PUBLICATION_SCHEMA_V1,
     MAX_CLOUD_MEDIA_BYTES, MAX_MANIFEST_BYTES, MAX_STANDALONE_FILE_BYTES,

@@ -14,32 +14,33 @@ pub const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 /// Lightweight JSON object preserving source key order with O(1) lookup via
 /// the shared `HashMap<String, u32>` index.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct JsonObject {
+pub struct JsonObject {
     index: HashMap<String, u32>,
     entries: Vec<(String, JsonValue)>,
 }
 
 impl JsonObject {
-    pub(crate) fn get(&self, key: &str) -> Option<&JsonValue> {
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
         let &slot = self.index.get(key)?;
         self.entries.get(slot as usize).map(|(_, value)| value)
     }
 
-    pub(crate) fn contains_key(&self, key: &str) -> bool {
+    pub fn contains_key(&self, key: &str) -> bool {
         self.index.contains_key(key)
     }
 
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.entries.iter().map(|(key, _)| key)
     }
 }
 
 /// Lightweight JSON value parsed by [`parse_strict_json`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum JsonValue {
+pub enum JsonValue {
     Null,
     Bool(bool),
     U64(u64),
+    I64(i64),
     NumberOther,
     String(String),
     Array(Vec<JsonValue>),
@@ -47,30 +48,45 @@ pub(crate) enum JsonValue {
 }
 
 impl JsonValue {
-    pub(crate) fn as_object(&self) -> Option<&JsonObject> {
+    pub fn as_object(&self) -> Option<&JsonObject> {
         match self {
             Self::Object(obj) => Some(obj),
             _ => None,
         }
     }
 
-    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             Self::Array(arr) => Some(arr),
             _ => None,
         }
     }
 
-    pub(crate) fn as_str(&self) -> Option<&str> {
+    pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(text) => Some(text.as_str()),
             _ => None,
         }
     }
 
-    pub(crate) fn as_u64(&self) -> Option<u64> {
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::U64(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::I64(n) => Some(*n),
+            Self::U64(n) => i64::try_from(*n).ok(),
             _ => None,
         }
     }
@@ -146,7 +162,7 @@ pub fn validate_strict_json(
 
 /// Strictly validates and parses UTF-8 JSON bytes into a [`JsonValue`] in a
 /// single iterative pass.
-pub(crate) fn parse_strict_json(
+pub fn parse_strict_json(
     bytes: &[u8],
     check_top_level_version: bool,
 ) -> Result<JsonValue, String> {
@@ -593,8 +609,8 @@ fn parse_json_number(bytes: &[u8], pos: &mut usize) -> Result<JsonValue, String>
     if !is_neg && !is_float && let Ok(n) = text.parse::<u64>() {
         return Ok(JsonValue::U64(n));
     }
-    if !is_float && text.parse::<i64>().is_ok() {
-        return Ok(JsonValue::NumberOther);
+    if !is_float && text != "-0" && let Ok(n) = text.parse::<i64>() {
+        return Ok(JsonValue::I64(n));
     }
     if text.parse::<f64>().is_ok_and(f64::is_finite) {
         return Ok(JsonValue::NumberOther);
@@ -676,7 +692,7 @@ fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
 
 /// Escapes `text` as a double-quoted RFC 8259 JSON string literal, matching
 /// `serde_json::to_string(&str)` byte-for-byte.
-pub(crate) fn json_escape_string(text: &str) -> String {
+pub fn json_escape_string(text: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(text.len().saturating_add(2));
     out.push('"');
@@ -744,4 +760,36 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
 
 fn peek(bytes: &[u8], pos: usize) -> Option<u8> {
     bytes.get(pos).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_strict_json_integer_and_bool_accessors_match_serde_json() {
+        let cases: &[(&str, Option<u64>, Option<i64>, Option<bool>)] = &[
+            ("0", Some(0), Some(0), None),
+            ("-0", None, None, None),
+            ("-1", None, Some(-1), None),
+            ("-9223372036854775808", None, Some(i64::MIN), None),
+            ("9223372036854775807", Some(i64::MAX as u64), Some(i64::MAX), None),
+            ("9223372036854775808", Some(9_223_372_036_854_775_808), None, None),
+            ("18446744073709551615", Some(u64::MAX), None, None),
+            ("1.0", None, None, None),
+            ("1e2", None, None, None),
+            ("true", None, None, Some(true)),
+            ("false", None, None, Some(false)),
+            ("null", None, None, None),
+        ];
+        for &(input, expect_u64, expect_i64, expect_bool) in cases {
+            let parsed = parse_strict_json(input.as_bytes(), false);
+            assert!(parsed.is_ok(), "failed to parse {input}: {parsed:?}");
+            if let Ok(val) = parsed {
+                assert_eq!(val.as_u64(), expect_u64, "as_u64 mismatch for {input}");
+                assert_eq!(val.as_i64(), expect_i64, "as_i64 mismatch for {input}");
+                assert_eq!(val.as_bool(), expect_bool, "as_bool mismatch for {input}");
+            }
+        }
+    }
 }
