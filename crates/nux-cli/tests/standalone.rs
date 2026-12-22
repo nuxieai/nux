@@ -237,7 +237,7 @@ fn check_and_build_report_all_four_standalone_refusals() {
 fn platform_precedence_cli_overrides_nux_toml_and_bundle_always_gates() {
     let dir = TempDir::new("precedence");
     dir.write("main.pr", CLOUD_LIB_MAIN);
-    dir.write("nux.toml", "[experience]\nplatform = \"standalone\"\n");
+    dir.write("nux.toml", "[app]\nplatform = \"standalone\"\n");
     let dir_s = dir.path.to_str().unwrap();
 
     // 1. `nux.toml` `platform = "standalone"` gates `nux check` by default.
@@ -354,7 +354,7 @@ fn platform_precedence_cli_overrides_nux_toml_and_bundle_always_gates() {
     );
 
     // 6. `--format bundle` / `--archive` ALWAYS enforce standalone even when `nux.toml` sets `platform = "nuxie"`.
-    dir.write("nux.toml", "[experience]\nplatform = \"nuxie\"\n");
+    dir.write("nux.toml", "[app]\nplatform = \"nuxie\"\n");
     let bundle_out = out_root.path.join("bundle");
     let (code, out) = call(&[
         "build",
@@ -374,8 +374,9 @@ fn clean_standalone_project_checks_and_builds_bundle_and_archive() {
     let dir = TempDir::new("clean");
     dir.write(
         "nux.toml",
-        "[experience]\nplatform = \"standalone\"\nbundle_id = \"com.acme.offline\"\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n",
+        "[app]\nplatform = \"standalone\"\nbundle_id = \"com.acme.offline\"\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n",
     );
+    dir.write("libs/acme/nux.toml", "[lib]\nname = \"acme\"\nversion = \"1.0.0\"\n");
     dir.write("libs/acme/account.pr", ACME_ACCOUNT_LIB);
     dir.write("main.pr", CLEAN_STANDALONE_MAIN);
     dir.write("main.test.pr", CLEAN_STANDALONE_TEST);
@@ -450,7 +451,7 @@ fn editor_panel_catalog_checks_builds_web_dom_and_enforces_budgets_and_delivery(
     let dir = TempDir::new("editor-panel");
     dir.write(
         "nux.toml",
-        r#"[experience]
+        r#"[app]
 root = "main"
 bundle_id = "ai.nuxie.editor.slice"
 platform = "standalone"
@@ -460,12 +461,16 @@ budget = "desktop"
 [host]
 hatches = true
 
-[libraries]
+[dependencies]
 "nuxie-kit" = "./libs/nuxie-kit"
 
 [modules]
 "nuxie-canvas" = { web = "./modules/canvas.ts", apple = "NuxieCanvasModule" }
 "#,
+    );
+    dir.write(
+        "libs/nuxie-kit/nux.toml",
+        "[lib]\nname = \"nuxie-kit\"\nversion = \"1.0.0\"\n",
     );
     dir.write(
         "libs/nuxie-kit/theme.pr",
@@ -546,7 +551,7 @@ component Home
     // 4. UI-kit `[libraries]` work universally even under default standalone-client / customer-cloud catalogs.
     dir.write(
         "nux.toml",
-        "[experience]\nplatform = \"standalone\"\n\n[libraries]\n\"nuxie-kit\" = \"./libs/nuxie-kit\"\n",
+        "[app]\nplatform = \"standalone\"\n\n[dependencies]\n\"nuxie-kit\" = \"./libs/nuxie-kit\"\n",
     );
     let (code, out) = call(&["check", dir_s]);
     assert_eq!(
@@ -555,7 +560,7 @@ component Home
     );
 
     // 5. Legacy `profile = "app"` is rejected as an unknown key.
-    dir.write("nux.toml", "[experience]\nprofile = \"app\"\n");
+    dir.write("nux.toml", "[app]\nprofile = \"app\"\n");
     let (code, out) = call(&["check", dir_s]);
     assert_eq!(
         code, WRONG,
@@ -576,7 +581,7 @@ component Home
     deep_dir.write("main.pr", &deep_src);
     deep_dir.write(
         "nux.toml",
-        "[experience]\ncatalog = \"standalone\"\nbudget = \"desktop\"\n",
+        "[app]\ncatalog = \"standalone\"\nbudget = \"desktop\"\n",
     );
     let deep_s = deep_dir.path.to_str().unwrap();
 
@@ -589,7 +594,7 @@ component Home
     assert!(deep_out.join("web-dom/bundle.mjs").is_file());
 
     // Under default mobile budget, the same 9-level tree is refused (`limit.plan`).
-    deep_dir.write("nux.toml", "[experience]\nplatform = \"standalone\"\n");
+    deep_dir.write("nux.toml", "[app]\nplatform = \"standalone\"\n");
     let (code, out) = call(&["check", deep_s]);
     assert_eq!(code, REFUSED, "9-level deep tree must still be refused under mobile budget:\n{out}");
 }
@@ -597,6 +602,10 @@ component Home
 #[test]
 fn sandboxed_catalog_enforces_capabilities_required_in_nux_toml_and_manifest() {
     let dir = TempDir::new("sandboxed-caps");
+    dir.write(
+        "libs/ops/nux.toml",
+        "[lib]\nname = \"ops\"\nversion = \"1.0.0\"\n",
+    );
     dir.write(
         "libs/ops/tools.pr",
         r#"shape Result
@@ -623,10 +632,10 @@ component App
     // 1. Omitted `[capabilities]` under `catalog = "sandboxed"` fails closed with `capability.undeclared`.
     dir.write(
         "nux.toml",
-        r#"[experience]
+        r#"[app]
 catalog = "sandboxed"
 
-[libraries]
+[dependencies]
 ops = "./libs/ops"
 "#,
     );
@@ -638,14 +647,14 @@ ops = "./libs/ops"
     // 2. Declaring `ops.read` in `[capabilities].required` passes `nux check` and writes `requiredCapabilities` into `nux.bundle.v2`.
     dir.write(
         "nux.toml",
-        r#"[experience]
+        r#"[app]
 bundle_id = "com.acme.sandboxed"
 catalog = "sandboxed"
 
 [capabilities]
 required = ["ops.read"]
 
-[libraries]
+[dependencies]
 ops = "./libs/ops"
 "#,
     );
@@ -685,7 +694,7 @@ fn init_nuxie_scaffolds_cloud_experience_and_check_accepts_targets_and_strict_me
     assert_eq!(code, CLEAN, "{out}");
     fs::write(
         exp_dir.join("nux.toml"),
-        "[experience]\nroot = \"main\"\nplatform = \"nuxie\"\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n",
+        "[app]\nroot = \"main\"\nplatform = \"nuxie\"\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n",
     )
     .unwrap();
     let (code, out) = call(&["check", exp_s]);
@@ -694,7 +703,7 @@ fn init_nuxie_scaffolds_cloud_experience_and_check_accepts_targets_and_strict_me
     // Invalid target pair in `nux.toml` fails `nux check` cleanly.
     fs::write(
         exp_dir.join("nux.toml"),
-        "[experience]\nroot = \"main\"\nplatform = \"nuxie\"\ntargets = [\"ios:google_play\"]\n",
+        "[app]\nroot = \"main\"\nplatform = \"nuxie\"\ntargets = [\"ios:google_play\"]\n",
     )
     .unwrap();
     let (code, out) = call(&["check", exp_s]);
@@ -703,7 +712,7 @@ fn init_nuxie_scaffolds_cloud_experience_and_check_accepts_targets_and_strict_me
     // 3. `nux check` passes by default with unresolved `nuxie/media`, while
     //    `nux check --strict-media` fails with exit 1 and reports `missing_media`.
     let media_dir = TempDir::new("strict-media-check");
-    media_dir.write("nux.toml", "[experience]\nplatform = \"nuxie\"\n");
+    media_dir.write("nux.toml", "[app]\nplatform = \"nuxie\"\n");
     media_dir.write(
         "main.pr",
         r#"use picture from "nuxie/media"
@@ -786,7 +795,7 @@ component Home
     column
       video clip poster=poster width=320 height=180
 "#;
-    video_dir.write("nux.toml", "[experience]\nplatform = \"nuxie\"\n");
+    video_dir.write("nux.toml", "[app]\nplatform = \"nuxie\"\n");
     video_dir.write("main.pr", video_src);
 
     // Derive the exact compiler recipe hash for `clip`.
@@ -864,7 +873,7 @@ fn check_warns_on_web_only_constructs_for_native_only_targets() {
     let dir = TempDir::new("native-target-warnings");
     dir.write(
         "nux.toml",
-        "[experience]\ntargets = [\"ios:apple_app_store\"]\n",
+        "[app]\ntargets = [\"ios:apple_app_store\"]\n",
     );
     dir.write(
         "main.pr",
@@ -911,7 +920,7 @@ component Home
     // Adding web:web silences target.web_only warnings.
     dir.write(
         "nux.toml",
-        "[experience]\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n",
+        "[app]\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n",
     );
     let (code, out_mixed) = call(&["check", folder, "--json"]);
     assert_eq!(code, CLEAN, "{out_mixed}");

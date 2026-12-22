@@ -6,8 +6,8 @@ use std::io::Read as _;
 use std::path::Path;
 
 pub(crate) use primer_folder::project_config::{
-    MANIFEST_FILE_NAME, MAX_BUNDLE_VERSION, MAX_CONFIG_BYTES, ProjectConfig, TargetPlatform,
-    parse_project_config,
+    DependencySpec, MANIFEST_FILE_NAME, MAX_BUNDLE_VERSION, MAX_CONFIG_BYTES, ProjectConfig,
+    ProjectKind, TargetPlatform, parse_project_config,
 };
 
 use crate::said::{self, Said};

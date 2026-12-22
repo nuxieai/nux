@@ -1,8 +1,8 @@
-[experience]
+[app]
 root = "main"
 bundle_id = "com.acme.standalone.reference"
 platform = "standalone"
 version = 1
 
-[libraries]
+[dependencies]
 "acme" = "./libs/acme"

@@ -551,8 +551,9 @@ fn term_text(term: &Term) -> String {
 fn refusal_text(kind: &Kind) -> String {
     let mut text = format!("{}: a refusal of the compiler\n  rule: {}\n  fix: {}\n\n", kind.id, kind.rule, kind.fix);
     text.push_str(&assets_text(kind.wrong.assets));
-    if kind.wrong.standalone {
-        text.push_str("  Refused (with `--standalone`), at the place marked:\n");
+    let mode_label = refusal_mode_label(kind);
+    if let Some(label) = &mode_label {
+        text.push_str(&format!("  Refused ({label}), at the place marked:\n"));
     } else {
         text.push_str("  Refused, at the place marked:\n");
     }
@@ -562,13 +563,31 @@ fn refusal_text(kind: &Kind) -> String {
         let all: Vec<File> = kind.wrong.files.iter().chain(kind.wrong.libraries.iter()).copied().collect();
         text.push_str(&marked_text(&all, &kind.wrong.at, kind.wrong.padding));
     }
-    if kind.wrong.standalone {
-        text.push_str("\n  Compiles (with `--standalone`), once fixed:\n");
+    if let Some(label) = &mode_label {
+        text.push_str(&format!("\n  Compiles ({label}), once fixed:\n"));
     } else {
         text.push_str("\n  Compiles, once fixed:\n");
     }
     text.push_str(&files_text(kind.right));
     text
+}
+
+fn refusal_mode_label(kind: &Kind) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(catalog) = kind.wrong.catalog {
+        parts.push(format!("with `catalog = \"{}\"`", catalog.as_str()));
+    } else if kind.wrong.standalone {
+        parts.push("with `--standalone`".to_owned());
+    }
+    if let Some(caps) = kind.wrong.declared_capabilities {
+        let rendered: Vec<String> = caps.iter().map(|c| json_string(c)).collect();
+        parts.push(format!("[capabilities].required = [{}]", rendered.join(", ")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
 }
 
 fn warning_text(kind: &warnings::Kind) -> String {
@@ -577,7 +596,7 @@ fn warning_text(kind: &warnings::Kind) -> String {
     text.push_str(&assets_text(kind.warned.assets));
     if !kind.warned.targets.is_empty() {
         let joined: Vec<String> = kind.warned.targets.iter().map(|t| json_string(t)).collect();
-        text.push_str(&format!("  With `nux.toml` `[experience].targets = [{}]`:\n", joined.join(", ")));
+        text.push_str(&format!("  With `nux.toml` `[app].targets = [{}]`:\n", joined.join(", ")));
     }
     text.push_str(&format!("  Gets the {word}, at the place marked:\n"));
     text.push_str(&marked_text(kind.warned.files, &kind.warned.at, 0));
@@ -1094,9 +1113,23 @@ fn refusal_json(kind: &Kind) -> String {
     let at = mark_json(&all_wrong, &kind.wrong.at);
     // The right program is checked beside the same files as the wrong one.
     let assets = assets_json(kind.wrong.assets);
-    let platform = if kind.wrong.standalone { "standalone" } else { "nuxie" };
+    let catalog = kind.wrong.catalog.unwrap_or_else(|| {
+        if kind.wrong.standalone {
+            primer_compile::CatalogSpec::STANDALONE
+        } else {
+            primer_compile::CatalogSpec::HOSTED
+        }
+    });
+    let platform = if catalog.is_standalone() { "standalone" } else { "nuxie" };
+    let caps_field = match kind.wrong.declared_capabilities {
+        Some(caps) => {
+            let items: Vec<String> = caps.iter().map(|c| json_string(c)).collect();
+            format!(",\"declaredCapabilities\":[{}]", items.join(","))
+        }
+        None => String::new(),
+    };
     format!(
-        "{{\"kind\":\"refusal\",\"id\":{},\"rule\":{},\"fix\":{},\"wrong\":{{\"root\":{},\"files\":{},\"assets\":{assets},\"at\":{at},\"padding\":{},\"platform\":{}}},\"right\":{{\"root\":{},\"files\":{},\"assets\":{assets},\"platform\":{}}}}}",
+        "{{\"kind\":\"refusal\",\"id\":{},\"rule\":{},\"fix\":{},\"wrong\":{{\"root\":{},\"files\":{},\"assets\":{assets},\"at\":{at},\"padding\":{},\"platform\":{},\"catalog\":{}{caps_field}}},\"right\":{{\"root\":{},\"files\":{},\"assets\":{assets},\"platform\":{},\"catalog\":{}{caps_field}}}}}",
         json_string(kind.id),
         json_string(kind.rule),
         json_string(kind.fix),
@@ -1104,9 +1137,11 @@ fn refusal_json(kind: &Kind) -> String {
         files_json(&all_wrong),
         kind.wrong.padding,
         json_string(platform),
+        json_string(catalog.as_str()),
         json_string(kind.wrong.root),
         files_json(kind.right),
-        json_string(platform)
+        json_string(platform),
+        json_string(catalog.as_str()),
     )
 }
 

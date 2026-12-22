@@ -138,8 +138,9 @@ pub use capabilities::{
     MAX_CAPABILITY_SEGMENT_BYTES, is_valid_capability_id, is_valid_capability_segment,
 };
 pub use library::{
-    CatalogSpec, ExternalPackages, HostFeatures, PORTABLE_NUX_APP_ITEMS, ShippedAdmission, library,
-    with_libraries,
+    CatalogSpec, ExternalModule, ExternalPackages, HostFeatures, PORTABLE_NUX_APP_ITEMS,
+    ShippedAdmission, is_reserved_package_name, is_valid_host_contract, is_valid_package_name,
+    library, with_libraries,
 };
 pub use read::read;
 pub use symbols::symbols_named;

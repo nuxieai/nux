@@ -34,7 +34,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use primer_compile::refusals::Refused;
-use primer_compile::{Asset, ExternalPackages, ResolvedMedia, json_string};
+use primer_compile::{Asset, ResolvedMedia, json_string};
 use primer_folder::{
     AdmissionBudget, BundleManifestOptions, CompileOptions, Compiled, DrawnKind, Folder,
     CatalogSpec, HostFeatures, MEDIA_ASSET_PREFIX, Publication, ROOT, Role, RstbTargetProfile,
@@ -45,7 +45,7 @@ use crate::check::{
     self, LIB_FLAG, PLATFORM_FLAG, ROOT_FLAG, STANDALONE_FLAG, STUCK, is_flag,
     load_external_libraries, parse_lib_arg, parse_platform_arg, resolve_cli_platform, twice,
 };
-use crate::manifest_config::{MAX_BUNDLE_VERSION, TargetPlatform, load_project_config};
+use crate::manifest_config::{MAX_BUNDLE_VERSION, ProjectKind, TargetPlatform, load_project_config};
 use crate::note::not_written;
 use crate::said::{self, Said};
 use crate::signing::{
@@ -322,6 +322,16 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         Ok(cfg) => cfg,
         Err(said) => return said::say(out, asked.json, &[said]),
     };
+    if project_config.as_ref().is_some_and(|c| c.kind == ProjectKind::Lib) {
+        return said::say(
+            out,
+            asked.json,
+            &[Said::about_line(
+                &said::BAD_VALUE,
+                "`nux build` cannot build a `[lib]` package directly; consume it from an `[app]` via `[dependencies]`".to_owned(),
+            )],
+        );
+    }
     let libraries = match load_external_libraries(&asked.folder, project_config.as_ref(), &asked.libs) {
         Ok(libraries) => libraries,
         Err(said) => return said::say(out, asked.json, &said),
@@ -438,7 +448,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
             asked.json,
             &[Said::about_line(
                 &said::BAD_VALUE,
-                "`--format bundle` cannot be combined with `[experience].catalog = \"hosted\"` in `nux.toml`".to_owned(),
+                "`--format bundle` cannot be combined with `[app].catalog = \"hosted\"` in `nux.toml`".to_owned(),
             )],
         );
     }
@@ -502,12 +512,9 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         OutputFormat::Bundle => resolved_bundle_id.clone().unwrap_or_else(|| check::label(&asked.folder)),
     };
     let header = primer_folder::header(&experience);
-    let lib_prefixes: Vec<&str> = libraries.prefixes.iter().map(String::as_str).collect();
-    let lib_modules: Vec<(&str, &str)> = libraries
-        .modules
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
+    let pkg_buffers = libraries.graph.buffers();
+    let borrowed_pkgs = pkg_buffers.build(&libraries.graph);
+    let external = borrowed_pkgs.as_external_packages();
     let host_modules: Vec<&str> = project_config
         .as_ref()
         .map(|c| c.modules.keys().map(String::as_str).collect())
@@ -526,7 +533,6 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         allow_host_modules: !host_modules.is_empty(),
         host_modules: &host_modules,
     };
-    let external = ExternalPackages { prefixes: &lib_prefixes, modules: &lib_modules };
     let built = match primer_folder::compile_with_options(
         &Folder { root: &root_name, header, files: &handed, assets: &rows, drawings: &drawings },
         CompileOptions {
@@ -541,8 +547,12 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     ) {
         Compiled::Built(built) => built,
         Compiled::Refused(refused) => {
-            let all_texts: Vec<(&str, &str)> =
-                handed.iter().copied().chain(lib_modules.iter().copied()).collect();
+            let lib_texts = libraries.module_texts();
+            let all_texts: Vec<(&str, &str)> = handed
+                .iter()
+                .copied()
+                .chain(lib_texts.iter().map(|(p, t)| (p.as_str(), t.as_str())))
+                .collect();
             return refused_said(out, &refused, &all_texts, asked.json);
         }
     };
@@ -664,11 +674,13 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
                     bundle_id: resolved_bundle_id.as_deref(),
                     version: resolved_version,
                     mode: "standalone",
+                    host: project_config.as_ref().and_then(|c| c.host.as_deref()),
                     created_at: &created_at_str,
                     expires_at: expires_at.as_deref(),
                     compiler_version: env!("CARGO_PKG_VERSION"),
                     compiler_commit: None,
                     web_dom: &web_dom_files,
+                    package_lock: &libraries.graph.packages,
                 },
             );
             if let Err(error) = nux_bundle_verify::parse_manifest_with_size_policy(

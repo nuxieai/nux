@@ -14,6 +14,7 @@ use primer_compile::json_string;
 use primer_plan::{AnsweredBy, PLAN_FORMAT_VERSION, Place, SceneAsset, TypeKind};
 use sha2::{Digest, Sha256};
 
+use crate::package_graph::LockedPackage;
 use crate::{Built, suffix};
 
 /// The schema the Cloud Delivery manifest names, so a phone refuses a shape
@@ -37,16 +38,18 @@ pub struct WebDomFile {
 
 /// Metadata options for emitting a canonical `nux.bundle.v2` manifest via
 /// [`Publication::bundle_manifest_v2`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BundleManifestOptions<'a> {
     pub bundle_id: Option<&'a str>,
     pub version: Option<u64>,
     pub mode: &'a str,
+    pub host: Option<&'a str>,
     pub created_at: &'a str,
     pub expires_at: Option<&'a str>,
     pub compiler_version: &'a str,
     pub compiler_commit: Option<&'a str>,
     pub web_dom: &'a [WebDomFile],
+    pub package_lock: &'a [LockedPackage],
 }
 
 /// One file a host stores: its bytes, and the SHA-256 of them as lower
@@ -600,15 +603,46 @@ impl Publication {
         };
         fields.push(format!("\"expiresAt\":{expires_json}"));
 
-        // 7. "minRuntime"
+        // 7. "host" (optional)
+        if let Some(host) = opts.host {
+            fields.push(format!("\"host\":{}", json_string(host)));
+        }
+
+        // 8. "minRuntime"
         fields.push(format!(
             "\"minRuntime\":{{\"engineApi\":{ENGINE_API_VERSION},\"planFormat\":{PLAN_FORMAT_VERSION}}}"
         ));
 
-        // 8. "mode"
+        // 9. "mode"
         fields.push(format!("\"mode\":{}", json_string(opts.mode)));
 
-        // 9. "program"
+        // 10. "packageLock" (optional; sorted by package name)
+        if !opts.package_lock.is_empty() {
+            let mut sorted_lock: Vec<&LockedPackage> = opts.package_lock.iter().collect();
+            sorted_lock.sort_by(|a, b| a.name.cmp(&b.name));
+            let lock_entries: Vec<String> = sorted_lock
+                .into_iter()
+                .map(|pkg| {
+                    let mut deps: Vec<&str> = pkg.dependencies.iter().map(String::as_str).collect();
+                    deps.sort_unstable();
+                    let deps_json: Vec<String> = deps.into_iter().map(json_string).collect();
+                    let host_field = match &pkg.host {
+                        Some(host) => format!("\"host\":{},", json_string(host)),
+                        None => String::new(),
+                    };
+                    format!(
+                        "{{\"dependencies\":[{}],{host_field}\"name\":{},\"sha256\":{},\"version\":{}}}",
+                        deps_json.join(","),
+                        json_string(&pkg.name),
+                        json_string(&pkg.sha256),
+                        json_string(&pkg.version),
+                    )
+                })
+                .collect();
+            fields.push(format!("\"packageLock\":[{}]", lock_entries.join(",")));
+        }
+
+        // 11. "program"
         let plan_key = key(Role::Plan, &self.plan);
         fields.push(format!(
             "\"program\":{{\"contentType\":\"application/octet-stream\",\"key\":{},\"sha256\":{},\"sizeBytes\":{}}}",

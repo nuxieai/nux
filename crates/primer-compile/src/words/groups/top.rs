@@ -11,6 +11,10 @@ pub(crate) const ORDER: u32 = 0;
 
 pub(crate) const USE: &str = "use";
 
+pub(crate) const AS: &str = "as";
+
+pub(crate) const EXPORT: &str = "export";
+
 pub(crate) const FROM: &str = "from";
 
 /// `goal "$purchase_completed" within 14d` at the top of the root file.
@@ -99,6 +103,8 @@ pub(crate) const DARK: &str = "dark";
 
 pub(crate) const WORDS: &[Word] = &[
     word(USE, Place::Top, "Brings names another file declares into this file: `use Welcome from \"welcome\"`.", HELLO),
+    word(AS, Place::Top, "Renames an imported declaration locally inside a `use` line: `use get as exp_get from \"workspace/experiences\"`.", EXPORTS_AND_ALIASES),
+    word(EXPORT, Place::Top, "Marks a top-level declaration or `use` re-export as public to other files; when a file writes `export`, unexported declarations stay private to that file.", EXPORTS_AND_ALIASES),
     word(FROM, Place::Top, "Ends a `use` with the quoted path its names come from, or, after a `style`'s name, names the style it starts from.", HELLO),
     word(COMPONENT, Place::Top, "Declares a component, whose members are the lines indented beneath it; one with a `view` can be shown by a route.", HELLO),
     word(

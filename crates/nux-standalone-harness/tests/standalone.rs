@@ -49,6 +49,7 @@ fn standalone_reference_tests_pass_and_report_live_properties() {
             packages: ExternalPackages {
                 prefixes: &["acme"],
                 modules: &lib_modules,
+                ..Default::default()
             },
             ..CompileOptions::default()
         },

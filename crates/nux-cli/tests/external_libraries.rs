@@ -83,7 +83,12 @@ fn check_and_build_resolve_nux_toml_libraries_and_surface_bundle_capabilities() 
     fs::write(exp.join("main.pr"), MAIN_USING_ACME).unwrap();
     fs::write(
         exp.join("nux.toml"),
-        "[experience]\nplatform = \"standalone\"\nbundle_id = \"com.acme.ext\"\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n",
+        "[app]\nplatform = \"standalone\"\nbundle_id = \"com.acme.ext\"\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n",
+    )
+    .unwrap();
+    fs::write(
+        lib_dir.join("nux.toml"),
+        "[lib]\nname = \"acme\"\nversion = \"1.0.0\"\n",
     )
     .unwrap();
     fs::write(lib_dir.join("account.pr"), ACME_ACCOUNT).unwrap();
@@ -104,6 +109,9 @@ fn check_and_build_resolve_nux_toml_libraries_and_surface_bundle_capabilities() 
     let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
     assert_eq!(manifest["schema"], "nux.bundle.v2");
     assert_eq!(manifest["capabilities"]["libraries"], serde_json::json!(["acme/account"]));
+    assert_eq!(manifest["packageLock"][0]["name"], "acme");
+    assert_eq!(manifest["packageLock"][0]["version"], "1.0.0");
+    assert_eq!(manifest["packageLock"][0]["sha256"].as_str().map(str::len), Some(64));
     assert_eq!(
         manifest["capabilities"]["clientExterns"],
         serde_json::json!([
@@ -126,7 +134,8 @@ fn in_folder_prefix_named_library_dir_is_not_rejected_as_local_shadow() {
     let lib_dir = exp.join("acme");
     fs::create_dir_all(&lib_dir).unwrap();
     fs::write(exp.join("main.pr"), MAIN_USING_ACME).unwrap();
-    fs::write(exp.join("nux.toml"), "[libraries]\n\"acme\" = \"./acme\"\n").unwrap();
+    fs::write(exp.join("nux.toml"), "[dependencies]\n\"acme\" = \"./acme\"\n").unwrap();
+    fs::write(lib_dir.join("nux.toml"), "[lib]\nname = \"acme\"\nversion = \"1.0.0\"\n").unwrap();
     fs::write(lib_dir.join("account.pr"), ACME_ACCOUNT).unwrap();
 
     let (code, out) = call(&["check", exp.to_str().unwrap()]);
@@ -137,6 +146,7 @@ fn in_folder_prefix_named_library_dir_is_not_rejected_as_local_shadow() {
     // not trip `file.library_path`.
     let alt_lib = tmp.path.join("alt_acme");
     fs::create_dir_all(&alt_lib).unwrap();
+    fs::write(alt_lib.join("nux.toml"), "[lib]\nname = \"acme\"\nversion = \"1.0.0\"\n").unwrap();
     fs::write(alt_lib.join("account.pr"), ACME_ACCOUNT).unwrap();
     let alt_flag = format!("acme={}", alt_lib.display());
     let (override_code, override_out) = call(&["check", exp.to_str().unwrap(), "--lib", &alt_flag]);
@@ -172,8 +182,10 @@ fn cli_lib_flag_overrides_nux_toml_and_validates_errors() {
     fs::create_dir_all(&old_lib).unwrap();
     fs::create_dir_all(&new_lib).unwrap();
     fs::write(exp.join("main.pr"), MAIN_USING_ACME).unwrap();
-    fs::write(exp.join("nux.toml"), "[libraries]\n\"acme\" = \"./libs/old\"\n").unwrap();
+    fs::write(exp.join("nux.toml"), "[dependencies]\n\"acme\" = \"./libs/old\"\n").unwrap();
+    fs::write(old_lib.join("nux.toml"), "[lib]\nname = \"acme\"\nversion = \"1.0.0\"\n").unwrap();
     // `old_lib` lacks `account.pr`, while `--lib acme=<new_lib>` supplies it.
+    fs::write(new_lib.join("nux.toml"), "[lib]\nname = \"acme\"\nversion = \"1.0.0\"\n").unwrap();
     fs::write(new_lib.join("account.pr"), ACME_ACCOUNT).unwrap();
 
     let (fail_code, _) = call(&["check", exp.to_str().unwrap()]);
@@ -183,8 +195,8 @@ fn cli_lib_flag_overrides_nux_toml_and_validates_errors() {
     let (ok_code, ok_out) = call(&["check", exp.to_str().unwrap(), "--lib", &lib_flag]);
     assert_eq!(ok_code, CLEAN, "--lib override should succeed:\n{ok_out}");
 
-    // Reserved prefixes & duplicate `--lib` for same prefix exit with code 2 (`WRONG`).
-    for bad in ["nux=./x", "nuxie=./x", "bad/prefix=./x", "missing_equals"] {
+    // Reserved package names, >2-segment names, and missing `=` exit with code 2 (`WRONG`).
+    for bad in ["nux=./x", "nuxie=./x", "nux/store=./x", "a/b/c=./x", "missing_equals"] {
         let (code, _) = call(&["check", exp.to_str().unwrap(), "--lib", bad]);
         assert_eq!(code, WRONG, "expected WRONG for --lib {bad}");
     }
@@ -201,6 +213,7 @@ fn cli_lib_flag_overrides_nux_toml_and_validates_errors() {
     // Invalid server declaration inside external library renders source snippet cleanly.
     let bad_lib = tmp.path.join("bad_acme");
     fs::create_dir_all(&bad_lib).unwrap();
+    fs::write(bad_lib.join("nux.toml"), "[lib]\nname = \"acme\"\nversion = \"1.0.0\"\n").unwrap();
     fs::write(bad_lib.join("account.pr"), "send server sync_badge(count: number)\n").unwrap();
     let bad_flag = format!("acme={}", bad_lib.display());
     let (refused_code, refused_out) = call(&["check", exp.to_str().unwrap(), "--lib", &bad_flag]);
@@ -209,4 +222,126 @@ fn cli_lib_flag_overrides_nux_toml_and_validates_errors() {
         refused_out.contains("library.declaration") && refused_out.contains("send server sync_badge"),
         "expected refusal with external library source line:\n{refused_out}"
     );
+}
+
+#[test]
+fn transitive_packages_exports_aliases_host_contracts_and_package_lock_work_end_to_end() {
+    let tmp = TempDir::new("pkg-graph-e2e");
+    let math_dir = tmp.path.join("packages/math");
+    let ui_dir = tmp.path.join("packages/ui");
+    let app_dir = tmp.path.join("app");
+    let out_dir = tmp.path.join("dist.nux");
+    fs::create_dir_all(&math_dir).unwrap();
+    fs::create_dir_all(&ui_dir).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+
+    fs::write(
+        math_dir.join("nux.toml"),
+        "[lib]\nname = \"acme/math\"\nversion = \"1.2.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        math_dir.join("main.pr"),
+        "export fn double(n: number): number = n * 2\nfn secret(n: number): number = n + 99\n",
+    )
+    .unwrap();
+
+    fs::write(
+        ui_dir.join("nux.toml"),
+        "[lib]\nname = \"workspace/ui\"\nversion = \"1.0.0\"\nhost = \"nuxie/workspace@1\"\n\
+         [dependencies]\n\"acme/math\" = { path = \"../math\", version = \"^1.0.0\" }\n\
+         [exports]\n\".\" = \"main.pr\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ui_dir.join("internal.pr"),
+        "export fn pad_count(n: number): number = n + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        ui_dir.join("main.pr"),
+        "use pad_count from \"./internal\"\n\
+         export use double from \"acme/math\"\n\
+         export fn padded_double(n: number): number = double(pad_count(n))\n",
+    )
+    .unwrap();
+
+    fs::write(
+        app_dir.join("nux.toml"),
+        "[app]\nname = \"review-tool\"\nversion = \"1.0.0\"\nbundle_version = 3\n\
+         host = \"nuxie/workspace@1\"\ncatalog = \"sandboxed\"\nbudget = \"workspace-tool\"\n\
+         [capabilities]\nrequired = []\n\
+         [dependencies]\n\"workspace/ui\" = { path = \"../packages/ui\", version = \"^1.0.0\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("main.pr"),
+        concat!(
+            "use double as scale2, padded_double from \"workspace/ui\"\n",
+            "event client opened()\n",
+            "component App\n",
+            "  derive a = scale2(3)\n",
+            "  derive b = padded_double(3)\n",
+            "  on opened\n",
+            "    done\n",
+            "  action done\n",
+            "    exit\n",
+        ),
+    )
+    .unwrap();
+
+    let (code, out) = call(&["check", app_dir.to_str().unwrap()]);
+    assert_eq!(code, CLEAN, "transitive package check failed:\n{out}");
+
+    let (build_code, build_out) = call(&[
+        "build",
+        app_dir.to_str().unwrap(),
+        out_dir.to_str().unwrap(),
+        "--created-at",
+        "2026-12-22T00:00:00Z",
+    ]);
+    assert_eq!(build_code, CLEAN, "transitive package build failed:\n{build_out}");
+
+    let manifest_bytes = fs::read(out_dir.join("manifest.json")).unwrap();
+    let parsed = nux_bundle_verify::parse_manifest(&manifest_bytes).expect("parse manifest");
+    assert_eq!(parsed.host.as_deref(), Some("nuxie/workspace@1"));
+    assert_eq!(parsed.version, Some(3));
+    assert_eq!(parsed.package_lock.len(), 2);
+    assert_eq!(parsed.package_lock[0].name, "acme/math");
+    assert_eq!(parsed.package_lock[0].version, "1.2.0");
+    assert_eq!(parsed.package_lock[0].host, None);
+    assert_eq!(parsed.package_lock[1].name, "workspace/ui");
+    assert_eq!(parsed.package_lock[1].host.as_deref(), Some("nuxie/workspace@1"));
+    assert_eq!(parsed.package_lock[1].dependencies, vec!["acme/math"]);
+
+    // VerifyPolicy::expected_host enforces host contract fail-closed.
+    let ok_policy = nux_bundle_verify::VerifyPolicy {
+        expected_host: Some("nuxie/workspace@1".to_owned()),
+        ..Default::default()
+    };
+    assert!(nux_bundle_verify::enforce_policy(&parsed, &ok_policy).is_ok());
+    let wrong_host_policy = nux_bundle_verify::VerifyPolicy {
+        expected_host: Some("nux/device@1".to_owned()),
+        ..Default::default()
+    };
+    assert!(nux_bundle_verify::enforce_policy(&parsed, &wrong_host_policy).is_err());
+
+    // Importing a private module (`workspace/ui/internal`) or non-direct transitive dep (`acme/math`) from the app is refused.
+    fs::write(
+        app_dir.join("main.pr"),
+        "use pad_count from \"workspace/ui/internal\"\ncomponent App\n",
+    )
+    .unwrap();
+    let (priv_code, priv_out) = call(&["check", app_dir.to_str().unwrap()]);
+    assert_eq!(priv_code, REFUSED);
+    assert!(priv_out.contains("private module"), "{priv_out}");
+
+    fs::write(
+        app_dir.join("main.pr"),
+        "use double from \"acme/math\"\ncomponent App\n",
+    )
+    .unwrap();
+    let (phantom_code, phantom_out) = call(&["check", app_dir.to_str().unwrap()]);
+    assert_eq!(phantom_code, REFUSED);
+    assert!(phantom_out.contains("not a direct dependency"), "{phantom_out}");
 }

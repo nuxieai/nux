@@ -27,7 +27,7 @@ use crate::syntax::{
     Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element,
     Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Node, Nodes, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
      Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
-    StepCase, ThenAt, Typed, Unit, Use, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
+    StepCase, ThenAt, Typed, Unit, Use, UseName, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
 };
 use crate::take_clock::SwipeDirection;
 use crate::words::{self, StepWord};
@@ -139,7 +139,14 @@ fn read_file(source: &str, spaced: Spaced) -> Parsed {
         }
         match item {
             Ok(Top::Use(used)) => file.uses.push(used),
-            Ok(Top::Declared(declaration)) => file.declarations.push(declaration),
+            Ok(Top::Declared(declaration)) => {
+                file.declarations.push(declaration);
+                file.exported_declarations.push(false);
+            }
+            Ok(Top::Exported(declaration)) => {
+                file.declarations.push(declaration);
+                file.exported_declarations.push(true);
+            }
             Ok(Top::Test(test)) => file.tests.push(test),
             Ok(Top::Take(take)) => file.takes.push(take),
             Ok(Top::Preview(preview)) => file.previews.push(preview),
@@ -1422,6 +1429,7 @@ fn gives_value(case: &Line) -> Option<Given> {
 enum Top {
     Use(Use),
     Declared(Declaration),
+    Exported(Declaration),
     /// A test beneath no component.
     Test(Test),
     /// A take beneath no component.
@@ -1473,8 +1481,8 @@ impl Beneath for Top {
             Top::Use(_) | Top::Setting(_) | Top::Goal(_) => true,
             // A test's steps, a take's, a preview's use, a person's givens, and a send's, are each a line of their own.
             Top::Test(_) | Top::Take(_) | Top::Preview(_) | Top::Person(_) | Top::Table(_) => false,
-            Top::Declared(Declaration::Send(send)) => send.body.is_none(),
-            Top::Declared(declaration) => !matches!(
+            Top::Declared(Declaration::Send(send)) | Top::Exported(Declaration::Send(send)) => send.body.is_none(),
+            Top::Declared(declaration) | Top::Exported(declaration) => !matches!(
                 declaration,
                 Declaration::Component(_)
                     | Declaration::Shape(_)
@@ -1717,14 +1725,51 @@ impl Reader<'_> {
             return test_step(line).map(Top::Setting);
         }
         let mut cursor = start(line).map_err(|refused| foreign::declaration(line, refused))?;
-        let word = cursor.first_name().unwrap_or_default().to_string();
+        let mut word = cursor.first_name().unwrap_or_default().to_string();
+        let exported = if word == words::EXPORT {
+            cursor.expect_word(words::EXPORT)?;
+            word = cursor.first_name().unwrap_or_default().to_string();
+            if word.is_empty() {
+                return Err(cursor.expected(
+                    SYNTAX_EXPECTED,
+                    "a declaration or `use` after `export`",
+                ));
+            }
+            true
+        } else {
+            false
+        };
         let span = line.block();
+        if exported
+            && matches!(
+                word.as_str(),
+                words::TEST
+                    | words::TAKE
+                    | words::PREVIEW
+                    | words::PERSON
+                    | words::ROUTES
+                    | words::GOAL
+                    | words::FONT
+            )
+        {
+            let message = format!("`{}` cannot be placed on `{word}`", words::EXPORT);
+            return Err(Refused::new(SYNTAX_EXPECTED, line.own(), message));
+        }
         let declaration = match word.as_str() {
             words::USE => {
                 cursor.expect_word(words::USE)?;
-                let mut names = vec![cursor.name("a name to bring in")?];
-                while cursor.eat(words::COMMA) {
-                    names.push(cursor.name("a name to bring in")?);
+                let mut names = Vec::new();
+                loop {
+                    let name = cursor.name("a name to bring in")?;
+                    let alias = if cursor.eat_word(words::AS) {
+                        Some(cursor.name("an alias name after `as`")?)
+                    } else {
+                        None
+                    };
+                    names.push(UseName { name, alias });
+                    if !cursor.eat(words::COMMA) {
+                        break;
+                    }
                 }
                 cursor.expect_word(words::FROM)?;
                 let from = cursor.text("a quoted path")?;
@@ -1734,7 +1779,7 @@ impl Reader<'_> {
                 }
                 cursor.finish()?;
                 childless(line, &format!("a `{}`", words::USE))?;
-                return Ok(Top::Use(Use { span, names, from, comments: noted(line) }));
+                return Ok(Top::Use(Use { span, exported, names, from, comments: noted(line) }));
             }
             words::COMPONENT => {
                 cursor.expect_word(words::COMPONENT)?;
@@ -1845,7 +1890,7 @@ impl Reader<'_> {
                 }
             },
         };
-        Ok(Top::Declared(declaration))
+        Ok(if exported { Top::Exported(declaration) } else { Top::Declared(declaration) })
     }
 
     /// `resource`, `send` and `source`, at the top of a file or in a
@@ -3437,7 +3482,12 @@ fn table_named(line: &Line) -> bool {
 /// language's component, may be a component as well.
 fn broken(line: &Line, id: &str) -> Broken {
     let mut salvage = Salvage::new(line);
-    let first = salvage.name();
+    let mut first = salvage.name();
+    if first.as_ref().is_some_and(|name| name.text == words::EXPORT) {
+        if let Some(next) = salvage.name() {
+            first = Some(next);
+        }
+    }
     let word = first.as_ref().map(|name| name.text.as_str());
     let known = word.is_some_and(|word| TOP.contains(&word) || member_word(word));
     // A refused line with lines beneath it may have been a component that
@@ -3453,10 +3503,22 @@ fn broken(line: &Line, id: &str) -> Broken {
     let (names, sure) = match word {
         // A refused `use` may list more names than are read back from it.
         words::USE => {
-            let mut names: Vec<Name> = salvage.name().into_iter().collect();
-            while salvage.eat(words::COMMA) {
-                let Some(name) = salvage.name() else { break };
+            let mut names: Vec<Name> = Vec::new();
+            while let Some(mut name) = salvage.name() {
+                if let Some(next) = salvage.name() {
+                    if next.text == words::AS {
+                        if let Some(alias) = salvage.name() {
+                            name = alias;
+                        }
+                    } else {
+                        names.push(name);
+                        break;
+                    }
+                }
                 names.push(name);
+                if !salvage.eat(words::COMMA) {
+                    break;
+                }
             }
             (names, false)
         }
@@ -3854,7 +3916,7 @@ fn sends_into(line: &Line) -> bool {
 /// Whether a line's first word starts what may stand at the top of a
 /// file: a declaration of the top ([`TOP`]) or a test.
 fn starts_top(word: &str) -> bool {
-    TOP.contains(&word) || word == words::TEST
+    TOP.contains(&word) || word == words::TEST || word == words::EXPORT
 }
 
 /// Whether a line is written as a field, `name: …`: a name, then `:`,
@@ -3879,7 +3941,12 @@ fn deeper_top(lines: &[Line], start: usize, end: usize, id: &str) -> Option<Brok
 /// Whether `text`, past what the tokens skip, starts a declaration: of
 /// the language, or of another.
 fn declares(text: &str) -> bool {
-    let word = leading_name(past_skipped(text));
+    let rest = past_skipped(text);
+    let word = leading_name(rest);
+    if word == words::EXPORT {
+        let after = past_skipped(rest.get(word.len()..).unwrap_or_default());
+        return declares(after);
+    }
     if word == words::EVENT {
         return declares_event(text);
     }
@@ -4022,7 +4089,13 @@ fn holds_component(line: &Line) -> bool {
 /// Whether `text`, past what the tokens skip, starts `component`, or a
 /// form of another language's component.
 fn starts_component(text: &str) -> bool {
-    leading_name(past_skipped(text)) == words::COMPONENT || foreign::names_component(text)
+    let rest = past_skipped(text);
+    let word = leading_name(rest);
+    if word == words::EXPORT {
+        let after = past_skipped(rest.get(word.len()..).unwrap_or_default());
+        return leading_name(after) == words::COMPONENT;
+    }
+    word == words::COMPONENT || foreign::names_component(text)
 }
 
 /// The name a line of `props` (`field`) or of `routes` starts with, and

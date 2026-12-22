@@ -124,33 +124,40 @@ impl<'a> WalkCtx<'a> {
             by_path.insert(normalized, other);
         }
 
-        let mut needed_from: HashMap<&'a str, HashSet<&'a str>> = HashMap::new();
+        let mut needed_from: HashMap<&'a str, Vec<(&'a str, &'a str)>> = HashMap::new();
         for used in &file.uses {
             let from = used.from.text.as_str();
-            for name in &used.names {
-                let name = name.text.as_str();
-                if local_decls.contains(name) {
+            for item in &used.names {
+                let target_name = item.name.text.as_str();
+                let local_name = item.local().text.as_str();
+                if local_decls.contains(local_name) {
                     continue;
                 }
-                if is_shipped_library_tag(from, name) {
-                    tags.insert(name);
+                if is_shipped_library_tag(from, target_name) {
+                    tags.insert(local_name);
                 } else if by_path.contains_key(from) {
-                    needed_from.entry(from).or_default().insert(name);
+                    needed_from.entry(from).or_default().push((target_name, local_name));
                 }
             }
         }
 
-        for (from, names) in needed_from {
+        for (from, pairs) in needed_from {
             if let Some(target_file) = by_path.get(from) {
                 for declaration in &target_file.declarations {
                     match declaration {
-                        Declaration::Tag(tag) if names.contains(tag.name.text.as_str()) => {
-                            tags.insert(tag.name.text.as_str());
+                        Declaration::Tag(tag) => {
+                            for &(target_name, local_name) in &pairs {
+                                if target_name == tag.name.text.as_str() {
+                                    tags.insert(local_name);
+                                }
+                            }
                         }
-                        Declaration::Component(component)
-                            if names.contains(component.name.text.as_str()) && component_has_id_prop(component) =>
-                        {
-                            id_prop_components.insert(component.name.text.as_str());
+                        Declaration::Component(component) if component_has_id_prop(component) => {
+                            for &(target_name, local_name) in &pairs {
+                                if target_name == component.name.text.as_str() {
+                                    id_prop_components.insert(local_name);
+                                }
+                            }
                         }
                         _ => {}
                     }

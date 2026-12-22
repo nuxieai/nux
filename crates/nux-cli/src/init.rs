@@ -202,7 +202,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
 
     let resolved_bundle_id = bundle_id.unwrap_or_else(|| default_bundle_id(&target));
     let nux_toml = format!(
-        "[experience]\nroot = \"main\"\nbundle_id = {}\nplatform = \"{platform_word}\"\n",
+        "[app]\nroot = \"main\"\nbundle_id = {}\nplatform = \"{platform_word}\"\n",
         json_string(&resolved_bundle_id),
     );
 

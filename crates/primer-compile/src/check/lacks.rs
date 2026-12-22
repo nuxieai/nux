@@ -160,11 +160,15 @@ impl<'a> Checker<'a> {
             {
                 continue;
             }
-            if info.external && !self.catalog.admits_external_library(info.path) {
+            if info.external && (info.private_module || !self.catalog.admits_external_library(info.path)) {
                 continue;
             }
+            let explicit_exports = info.syntax.has_explicit_exports();
             order.push(file);
-            for declaration in self.meter.each(&info.syntax.declarations) {
+            for (decl_idx, declaration) in self.meter.each(info.syntax.declarations.iter().enumerate()) {
+                if explicit_exports && !info.syntax.is_declaration_exported(decl_idx) {
+                    continue;
+                }
                 let Some(name) = near::declared_name(declaration) else { continue };
                 let name = name.text.as_str();
                 if info.shipped && !self.catalog.admits_shipped_item(info.path, name) {
@@ -620,7 +624,11 @@ impl<'a> Checker<'a> {
         // The files read, each in the order its declarations are written.
         for (rank, &file) in self.meter.each(self.tops.order.iter().enumerate()) {
             let Some(info) = self.files.get(file) else { continue };
-            for declaration in self.meter.each(&info.syntax.declarations) {
+            let explicit_exports = info.syntax.has_explicit_exports();
+            for (decl_idx, declaration) in self.meter.each(info.syntax.declarations.iter().enumerate()) {
+                if explicit_exports && !info.syntax.is_declaration_exported(decl_idx) {
+                    continue;
+                }
                 let Some(name) = near::declared_name(declaration) else { continue };
                 // A name declared twice in a file is its first declaration.
                 let Some(&item) = info.declared.get(name.text.as_str()) else { continue };

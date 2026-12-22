@@ -40,16 +40,84 @@ pub fn is_reserved_package_prefix(prefix: &str) -> bool {
     matches!(prefix, "nux" | "nuxie")
 }
 
+/// Whether `name` occupies a reserved built-in namespace (`"nux"`, `"nuxie"`,
+/// `"nux/..."`, or `"nuxie/..."`).
+pub fn is_reserved_package_name(name: &str) -> bool {
+    is_reserved_package_prefix(name)
+        || name.starts_with(NUX_NAMESPACE_PREFIX)
+        || name.starts_with(NUXIE_NAMESPACE_PREFIX)
+}
+
+/// Whether `segment` is a valid non-empty ASCII path segment inside a package
+/// name (up to 64 bytes, `[A-Za-z0-9_.-]`, neither `.` nor `..`).
+fn is_valid_package_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 64
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 /// Whether `prefix` is a valid external library package prefix (non-empty
 /// ASCII `[A-Za-z0-9_.-]` and not reserved `"nux"` or `"nuxie"`).
 pub fn is_valid_package_prefix(prefix: &str) -> bool {
-    !prefix.is_empty()
-        && !is_reserved_package_prefix(prefix)
-        && prefix != "."
-        && prefix != ".."
-        && prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    !is_reserved_package_prefix(prefix) && is_valid_package_segment(prefix)
+}
+
+/// Whether `name` is a valid first-class Primer package name: either a single
+/// segment (`"panelkit"`) or a two-segment scoped name (`"workspace/drafts"`),
+/// at most 128 bytes and never in the reserved `nux` / `nuxie` namespaces.
+pub fn is_valid_package_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || is_reserved_package_name(name) {
+        return false;
+    }
+    match name.split_once('/') {
+        None => is_valid_package_prefix(name),
+        Some((scope, pkg)) => {
+            !pkg.contains('/')
+                && is_valid_package_prefix(scope)
+                && is_valid_package_segment(pkg)
+        }
+    }
+}
+
+/// Validates an open-ended host contract identifier of the form
+/// `<namespace>/<contract>@<major>` (for example `"nuxie/workspace@1"` or
+/// `"nux/device@1"`): lowercase ASCII segments separated by `/`, followed by
+/// `@` and a positive base-10 major version without leading zeros.
+pub fn is_valid_host_contract(host: &str) -> bool {
+    if host.is_empty() || host.len() > 128 {
+        return false;
+    }
+    let Some((path, version)) = host.split_once('@') else {
+        return false;
+    };
+    if version.is_empty()
+        || version.len() > 10
+        || version.starts_with('0')
+        || !version.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Some((ns, contract)) = path.split_once('/') else {
+        return false;
+    };
+    if contract.contains('/') {
+        return false;
+    }
+    let is_slug = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 64
+            && seg.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && !seg.ends_with('-')
+            && !seg.ends_with('_')
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    };
+    is_slug(ns) && is_slug(contract)
 }
 
 /// Hyphenated tags already owned by shipped `nux/*` libraries, which host
@@ -293,16 +361,18 @@ impl<'a> CatalogSpec<'a> {
         }
     }
 
-    /// Whether an external package module `path` (e.g. `"workspace/drafts"`)
-    /// is admitted by [`Self::allowed_external_prefixes`].
+    /// Whether an external package module `path` (e.g. `"workspace/drafts"` or
+    /// `"panelkit"`) is admitted by [`Self::allowed_external_prefixes`].
     pub fn admits_external_library(&self, path: &str) -> bool {
         let Some(allowed_prefixes) = self.allowed_external_prefixes else {
             return true;
         };
-        let Some((prefix, _)) = path.split_once('/') else {
-            return false;
-        };
-        allowed_prefixes.contains(&prefix)
+        allowed_prefixes.iter().any(|prefix| {
+            path == *prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 }
 
@@ -321,16 +391,50 @@ pub struct HostFeatures<'a> {
     pub host_modules: &'a [&'a str],
 }
 
-/// External pure-Primer declaration packages supplied beside an Experience's
-/// own files (from `nux.toml`'s `[libraries]` table and/or `--lib <pkg>=<dir>`).
+/// One external `.pr` module belonging to a resolved Primer `[lib]` package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalModule<'a> {
+    /// Canonical primary module specifier without `.pr` (for example
+    /// `"workspace/drafts"`, `"panelkit/easing"`, or `"panelkit/internal/math"`).
+    pub specifier: &'a str,
+    /// Additional public specifiers that alias this exact same module (for
+    /// example `"workspace/drafts/main"` when `"workspace/drafts"` is primary).
+    pub aliases: &'a [&'a str],
+    /// Owning package name from `[lib].name` (for example `"workspace/drafts"`
+    /// or `"panelkit"`).
+    pub package: &'a str,
+    /// Normalized relative `.pr` stem inside the owning package (for example
+    /// `"main"` or `"src/easing"`), used to resolve intra-package relative
+    /// `"./..."` and `"../..."` imports.
+    pub internal_path: &'a str,
+    /// Whether consumers outside `package` may import this module via its
+    /// public specifiers. When `false`, only modules inside `package` can
+    /// import it.
+    pub public: bool,
+    /// Primer `.pr` source text.
+    pub text: &'a str,
+}
+
+/// External pure-Primer packages supplied beside an app's own files (resolved
+/// from `nux.toml`'s `[dependencies]` table and/or `--lib <pkg>=<dir>`).
 ///
-/// Each configured prefix reserves `<prefix>/*` so local Experience files can
-/// never shadow it. Each module entry is `(specifier, source_text)` where
-/// `specifier` has no `.pr` suffix (for example `"acme/account"`).
+/// Each configured prefix reserves `<prefix>` and `<prefix>/*` so local app
+/// files can never shadow it. Callers may supply either flat `(specifier, text)`
+/// entries in `modules` (for lightweight tests) or package-scoped
+/// [`ExternalModule`] entries in `package_modules` plus per-package direct
+/// dependency allowlists in `direct_dependencies`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExternalPackages<'a> {
     pub prefixes: &'a [&'a str],
     pub modules: &'a [(&'a str, &'a str)],
+    /// Package-owned modules with explicit package ownership, intra-package
+    /// relative-import paths, and public/private visibility.
+    pub package_modules: &'a [ExternalModule<'a>],
+    /// Direct dependency allowlists: `(importer_package, allowed_dep_packages)`,
+    /// using `""` for the root app. When non-empty, each importer can only
+    /// import external modules from its own package or its listed direct
+    /// dependencies (preventing phantom transitive imports).
+    pub direct_dependencies: &'a [(&'a str, &'a [&'a str])],
 }
 
 /// Whether `path` falls in a reserved shipped library namespace (`nux/*` or

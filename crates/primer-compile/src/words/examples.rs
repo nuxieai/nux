@@ -4,6 +4,44 @@ use crate::refusals::File;
 
 use super::Program;
 
+/// Explicit `export`, `export use`, and `use ... as ...` aliases across files.
+pub(super) const EXPORTS_AND_ALIASES: Program = Program {
+    files: &[
+        File {
+            path: "main.pr",
+            text: "\
+use double as scale_two from \"helpers\"
+
+event client opened()
+
+component App
+  derive value = scale_two(2)
+  on opened
+    done
+  action done
+    exit
+",
+        },
+        File {
+            path: "helpers.pr",
+            text: "\
+export use double from \"math\"
+",
+        },
+        File {
+            path: "math.pr",
+            text: "\
+export fn double(n: number): number = n * 2
+
+fn internal_helper(n: number): number = n + 1
+",
+        },
+    ],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};
+
 /// A hosted web entry event (`event web`) paired with a `surface="web"` route.
 pub(super) const WEB_SURFACE: Program = Program {
     files: &[File {

@@ -310,6 +310,9 @@ pub struct Parsed {
 pub struct File {
     pub uses: Vec<Use>,
     pub declarations: Vec<Declaration>,
+    /// Parallel to [`Self::declarations`]: `true` when the declaration at the
+    /// same index was written with a leading `export` keyword.
+    pub exported_declarations: Vec<bool>,
     /// The comments after the last line of code: nothing is below them.
     pub comments_after: Vec<Comment>,
     /// What every refusal at the top of the file leaves, in file order
@@ -351,6 +354,22 @@ pub struct File {
     /// it is read: its text is past the longest the reader reads, or a
     /// line of it nests past the deepest, which it cannot place.
     pub unread: bool,
+}
+
+impl File {
+    /// Whether the declaration at `index` in [`Self::declarations`] carries an
+    /// explicit `export` modifier.
+    pub fn is_declaration_exported(&self, index: usize) -> bool {
+        self.exported_declarations.get(index).copied().unwrap_or(false)
+    }
+
+    /// Whether this file writes at least one explicit `export` declaration or
+    /// `export use` re-export, activating file-level privacy for unexported
+    /// declarations.
+    pub fn has_explicit_exports(&self) -> bool {
+        self.exported_declarations.iter().any(|&exported| exported)
+            || self.uses.iter().any(|used| used.exported)
+    }
 }
 
 /// What a refusal leaves, at the top of a file ([`File::broken`]) or in a
@@ -445,11 +464,30 @@ pub struct Text {
     pub span: Span,
 }
 
-/// `use a, b from "path"`.
+/// One imported name inside a `use` statement: `Name` or `Name as Alias`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UseName {
+    /// Name exported by the target module.
+    pub name: Name,
+    /// Optional local alias bound in the importing file (`as <alias>`).
+    pub alias: Option<Name>,
+}
+
+impl UseName {
+    /// Local name bound in the importing file (`alias` when present, else `name`).
+    pub fn local(&self) -> &Name {
+        self.alias.as_ref().unwrap_or(&self.name)
+    }
+}
+
+/// `use a, b as c from "path"` or `export use a, b from "path"`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Use {
     pub span: Span,
-    pub names: Vec<Name>,
+    /// Whether this statement starts with `export use`, re-exporting each
+    /// locally bound name from this file.
+    pub exported: bool,
+    pub names: Vec<UseName>,
     pub from: Text,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,

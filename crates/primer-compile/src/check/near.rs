@@ -1083,7 +1083,7 @@ impl<'a> Checker<'a> {
         // Each declaration once, however many `use` lines name it.
         let mut seen: HashSet<Item> = HashSet::new();
         let declared = file.syntax.declarations.iter().filter_map(declared_name); // unmetered: walked through `each` below
-        let brought = file.syntax.uses.iter().flat_map(|used| used.names.iter()); // unmetered: walked through `each` below
+        let brought = file.syntax.uses.iter().flat_map(|used| used.names.iter().map(syn::UseName::local)); // unmetered: walked through `each` below
         for name in self.meter.each(declared.chain(brought)) {
             let Some(&item) = file.scope.get(name.text.as_str()) else { continue };
             let Some(class) = self.class(item) else { continue };
@@ -1192,7 +1192,7 @@ impl<'a> Checker<'a> {
         // Each declaration once, however many `use` lines name it.
         let mut seen: HashSet<Item> = HashSet::new();
         let declared = file.syntax.declarations.iter().filter_map(declared_name); // unmetered: walked through `each` below
-        let brought = file.syntax.uses.iter().flat_map(|used| used.names.iter()); // unmetered: walked through `each` below
+        let brought = file.syntax.uses.iter().flat_map(|used| used.names.iter().map(syn::UseName::local)); // unmetered: walked through `each` below
         for name in self.meter.each(declared.chain(brought)) {
             if let Some(&item @ Item::Shape(_)) = file.scope.get(name.text.as_str()) {
                 if seen.insert(item) {

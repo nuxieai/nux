@@ -30,12 +30,12 @@ use nux_bundle_verify::__wasm_json::{
 };
 use nux_bundle_verify::{
     DEFAULT_CLOCK_SKEW_SECS, MAX_PINNED_KEYS, MAX_SAFE_JSON_INTEGER, ManifestAsset, ManifestFile,
-    ManifestSizePolicy, ParsedManifest, PinnedKey, PublicKey, VerifiedSignature, VerifyError,
-    VerifyPolicy, decode_signature_base64_strict, parse_manifest, parse_manifest_with_size_policy,
-    parse_rfc3339_utc_secs, sha256_hex, validate_relative_path, validate_strict_json,
-    verify_and_extract_archive_bundle, verify_and_extract_unsigned_archive_bundle,
-    verify_ed25519_strict, verify_file_bytes, verify_manifest_signature, verify_shader_bytes,
-    verify_signed_manifest,
+    ManifestLockedPackage, ManifestSizePolicy, ParsedManifest, PinnedKey, PublicKey,
+    VerifiedSignature, VerifyError, VerifyPolicy, decode_signature_base64_strict, parse_manifest,
+    parse_manifest_with_size_policy, parse_rfc3339_utc_secs, sha256_hex, validate_relative_path,
+    validate_strict_json, verify_and_extract_archive_bundle,
+    verify_and_extract_unsigned_archive_bundle, verify_ed25519_strict, verify_file_bytes,
+    verify_manifest_signature, verify_shader_bytes, verify_signed_manifest,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -438,6 +438,7 @@ fn parse_policy_json(bytes: &[u8]) -> Result<VerifyPolicy, VerifyError> {
             field.as_str(),
             "expectedBundleId"
                 | "bundleId"
+                | "expectedHost"
                 | "minimumVersion"
                 | "nowUnixSecs"
                 | "enforceExpiration"
@@ -466,6 +467,20 @@ fn parse_policy_json(bytes: &[u8]) -> Result<VerifyPolicy, VerifyError> {
             if s.is_empty() {
                 return Err(VerifyError::PolicyRejected(
                     "`expectedBundleId` must be non-empty".to_owned(),
+                ));
+            }
+            Some(s.to_owned())
+        }
+    };
+    let expected_host = match obj.get("expectedHost") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                VerifyError::PolicyRejected("`expectedHost` must be a string".to_owned())
+            })?;
+            if s.is_empty() {
+                return Err(VerifyError::PolicyRejected(
+                    "`expectedHost` must be non-empty".to_owned(),
                 ));
             }
             Some(s.to_owned())
@@ -535,6 +550,7 @@ fn parse_policy_json(bytes: &[u8]) -> Result<VerifyPolicy, VerifyError> {
 
     Ok(VerifyPolicy {
         expected_bundle_id,
+        expected_host,
         minimum_version,
         now_unix_secs,
         enforce_expiration,
@@ -577,6 +593,23 @@ fn serialize_manifest_asset(asset: &ManifestAsset) -> OutValue {
     }
 }
 
+fn serialize_locked_package(pkg: &ManifestLockedPackage) -> OutValue {
+    let mut obj = OutMap::new();
+    obj.insert("name".to_owned(), OutValue::String(pkg.name.clone()));
+    obj.insert("version".to_owned(), OutValue::String(pkg.version.clone()));
+    if let Some(host) = &pkg.host {
+        obj.insert("host".to_owned(), OutValue::String(host.clone()));
+    }
+    obj.insert("sha256".to_owned(), OutValue::String(pkg.sha256.clone()));
+    let deps: Vec<OutValue> = pkg
+        .dependencies
+        .iter()
+        .map(|d| OutValue::String(d.clone()))
+        .collect();
+    obj.insert("dependencies".to_owned(), OutValue::Array(deps));
+    OutValue::Object(obj)
+}
+
 fn serialize_manifest(manifest: &ParsedManifest) -> OutValue {
     let assets: Vec<OutValue> = manifest.assets.iter().map(serialize_manifest_asset).collect();
     let web_dom_files: Vec<OutValue> = manifest
@@ -594,6 +627,9 @@ fn serialize_manifest(manifest: &ParsedManifest) -> OutValue {
     }
     if let Some(mode) = &manifest.mode {
         obj.insert("mode".to_owned(), OutValue::String(mode.clone()));
+    }
+    if let Some(host) = &manifest.host {
+        obj.insert("host".to_owned(), OutValue::String(host.clone()));
     }
     if let Some(created_at) = &manifest.created_at {
         obj.insert("createdAt".to_owned(), OutValue::String(created_at.clone()));
@@ -664,6 +700,14 @@ fn serialize_manifest(manifest: &ParsedManifest) -> OutValue {
             .map(|l| OutValue::String(l.clone()))
             .collect();
         obj.insert("libraries".to_owned(), OutValue::Array(libs));
+    }
+    if !manifest.package_lock.is_empty() {
+        let locked: Vec<OutValue> = manifest
+            .package_lock
+            .iter()
+            .map(serialize_locked_package)
+            .collect();
+        obj.insert("packageLock".to_owned(), OutValue::Array(locked));
     }
     OutValue::Object(obj)
 }

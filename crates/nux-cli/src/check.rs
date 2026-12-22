@@ -42,18 +42,21 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use nux_bundle_verify::sha256_hex;
-use primer_compile::library::{is_reserved_package_prefix, is_valid_package_prefix};
+use primer_compile::library::{is_reserved_package_name, is_valid_package_name};
 use primer_compile::refusals::Refused;
 use primer_compile::warnings::Warnings;
-use primer_compile::{Asset, AssetKind, ExternalPackages, Header, MediaSummaryRow, ResolvedMedia, ResolvedPoster};
+use primer_compile::{Asset, AssetKind, Header, MediaSummaryRow, ResolvedMedia, ResolvedPoster};
 use primer_folder::{
     AdmissionBudget, CatalogSpec, CompileOptions, Compiled, Folder, HEADER_BYTES, HostFeatures,
-    MEDIA_LOCK_PATH, ROOT, SCRIPT, SHADER, SOURCE, TestRunner, Tested, asset_kind,
-    asset_kind_from_offset, media_asset_hash, media_asset_path, media_video_poster_hash,
-    reads_header, video_tail_offset,
+    MEDIA_LOCK_PATH, PackageResolver, PackageSnapshot, ROOT, ResolvedPackageGraph, SCRIPT, SHADER,
+    SOURCE, TestRunner, Tested, asset_kind, asset_kind_from_offset, media_asset_hash,
+    media_asset_path, media_video_poster_hash, reads_header, resolve_package_graph,
+    video_tail_offset,
 };
 
-use crate::manifest_config::TargetPlatform;
+use crate::manifest_config::{
+    DependencySpec, MANIFEST_FILE_NAME, MAX_CONFIG_BYTES, ProjectKind, TargetPlatform,
+};
 use crate::said::{self, Said};
 use crate::tested;
 use crate::{CLEAN, JSON, REFUSED, asks_help, json_asked, lossy, usage};
@@ -72,9 +75,9 @@ pub(crate) const USAGE: &str = concat!(
       fail when any nuxie/media step lacks resolved local media under
       .nuxie/media/. Symbolic links are not followed. The root is the file
       --root names, by its path in the folder without .pr, or main. External
-      pure-Primer declaration libraries configured in nux.toml `[libraries]`
-      or passed via repeatable `--lib <pkg>=<dir>` resolve `<pkg>/<module>`
-      imports.
+      Primer `[lib]` packages configured in nux.toml `[dependencies]`
+      or passed via repeatable `--lib <pkg>=<dir>` resolve `<pkg>` and
+      `<pkg>/<module>` imports.
       With --standalone or --platform standalone (or `platform = \"standalone\"`
       in nux.toml), enforces the standalone compile-time gate (refusing `nuxie/*`
       cloud libraries, `server` declarations, `goal`, and away tasks).
@@ -150,170 +153,245 @@ pub(crate) fn resolve_cli_platform(
     }
 }
 
-/// External `.pr` declaration packages loaded from `nux.toml` `[libraries]`
+/// External Primer `[lib]` packages resolved from `nux.toml` `[dependencies]`
 /// and/or `--lib <pkg>=<dir>` overrides.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LoadedLibraries {
-    pub(crate) prefixes: Vec<String>,
-    pub(crate) modules: Vec<(String, String)>,
-    /// Canonical paths of library roots residing inside the Experience folder
-    /// so Experience file scanning does not double-load them as local files.
+    pub(crate) graph: ResolvedPackageGraph,
+    /// Canonical paths of dependency roots residing inside the app folder
+    /// so local app file scanning does not double-load them as local files.
     pub(crate) excluded_dirs: Vec<PathBuf>,
 }
 
+impl LoadedLibraries {
+    pub(crate) fn module_texts(&self) -> Vec<(String, String)> {
+        self.graph
+            .modules
+            .iter()
+            .map(|m| (m.specifier.clone(), m.text.clone()))
+            .collect()
+    }
+}
+
 /// Parses one `--lib <pkg>=<dir>` flag value, rejecting reserved or malformed
-/// prefixes and empty directory paths.
+/// package names and empty directory paths.
 pub(crate) fn parse_lib_arg(raw: &str) -> Result<(String, PathBuf), Said> {
-    let Some((prefix, dir)) = raw.split_once('=') else {
+    let Some((pkg, dir)) = raw.split_once('=') else {
         return Err(Said::about_line(
             &said::BAD_VALUE,
             format!("`{LIB_FLAG}` expects `<pkg>=<dir>`, not `{raw}`"),
         ));
     };
-    if is_reserved_package_prefix(prefix) {
+    if is_reserved_package_name(pkg) {
         return Err(Said::about_line(
             &said::BAD_VALUE,
-            format!("`{LIB_FLAG}`: library prefix `{prefix}` is reserved"),
+            format!("`{LIB_FLAG}`: package name `{pkg}` is reserved"),
         ));
     }
-    if !is_valid_package_prefix(prefix) {
+    if !is_valid_package_name(pkg) {
         return Err(Said::about_line(
             &said::BAD_VALUE,
-            format!("`{LIB_FLAG}`: invalid library prefix `{prefix}`"),
+            format!("`{LIB_FLAG}`: invalid package name `{pkg}`"),
         ));
     }
     if dir.trim().is_empty() {
         return Err(Said::about_line(
             &said::BAD_VALUE,
-            format!("`{LIB_FLAG}`: library `{prefix}` path must not be empty"),
+            format!("`{LIB_FLAG}`: package `{pkg}` path must not be empty"),
         ));
     }
-    Ok((prefix.to_owned(), PathBuf::from(dir)))
+    Ok((pkg.to_owned(), PathBuf::from(dir)))
 }
 
-/// Loads external `.pr` declaration libraries configured in `nux.toml`
-/// `[libraries]` (resolved relative to `folder`) and CLI `--lib` overrides
+struct DiskPackageResolver {
+    root_id: String,
+    canon_folder: PathBuf,
+    cli_overrides: BTreeMap<String, PathBuf>,
+    seen_roots: BTreeMap<String, PathBuf>,
+    excluded_dirs: Vec<PathBuf>,
+}
+
+impl DiskPackageResolver {
+    fn resolve_dir(&self, requester_id: &str, pkg: &str, spec: &DependencySpec) -> Result<PathBuf, String> {
+        if requester_id == self.root_id
+            && let Some(override_dir) = self.cli_overrides.get(pkg)
+        {
+            return Ok(override_dir.clone());
+        }
+        if let Some(rel) = &spec.path {
+            return Ok(Path::new(requester_id).join(rel));
+        }
+        if let Some(override_dir) = self.cli_overrides.get(pkg) {
+            return Ok(override_dir.clone());
+        }
+        Err(format!(
+            "no `path` declared for `{pkg}` in `nux.toml` and no `{LIB_FLAG} {pkg}=<dir>` override was provided"
+        ))
+    }
+
+    fn read_package_manifest(dir: &Path, pkg: &str) -> Result<String, String> {
+        let manifest_path = dir.join(MANIFEST_FILE_NAME);
+        let meta = fs::symlink_metadata(&manifest_path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "package `{pkg}` directory `{}` is missing `{MANIFEST_FILE_NAME}` with a `[lib]` manifest",
+                    lossy(dir.as_os_str())
+                )
+            } else {
+                format!("cannot stat `{}`: {error}", lossy(manifest_path.as_os_str()))
+            }
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "`{}` must be a regular file (not a symlink or directory)",
+                lossy(manifest_path.as_os_str())
+            ));
+        }
+        if meta.len() > MAX_CONFIG_BYTES as u64 {
+            return Err(format!(
+                "`{}` exceeds {MAX_CONFIG_BYTES} bytes",
+                lossy(manifest_path.as_os_str())
+            ));
+        }
+        let bytes = fs::read(&manifest_path)
+            .map_err(|error| format!("cannot read `{}`: {error}", lossy(manifest_path.as_os_str())))?;
+        if bytes.len() > MAX_CONFIG_BYTES {
+            return Err(format!(
+                "`{}` exceeds {MAX_CONFIG_BYTES} bytes",
+                lossy(manifest_path.as_os_str())
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| format!("`{}` is not valid UTF-8", lossy(manifest_path.as_os_str())))
+    }
+}
+
+impl PackageResolver for DiskPackageResolver {
+    fn resolve(
+        &mut self,
+        requester_id: &str,
+        package_name: &str,
+        spec: &DependencySpec,
+    ) -> Result<PackageSnapshot, String> {
+        let dir = self.resolve_dir(requester_id, package_name, spec)?;
+        let shown = lossy(dir.as_os_str());
+        let meta = fs::symlink_metadata(&dir).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!("package `{package_name}` directory `{shown}` does not exist")
+            } else {
+                format!("cannot read `{shown}`: {error}")
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "package `{package_name}` directory `{shown}` must not be a symbolic link"
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "package `{package_name}` path `{shown}` is a file, not a folder"
+            ));
+        }
+        let canon_dir = fs::canonicalize(&dir)
+            .map_err(|error| format!("cannot canonicalize `{shown}`: {error}"))?;
+        if self.canon_folder.starts_with(&canon_dir) {
+            return Err(format!(
+                "package `{package_name}` directory `{shown}` must not be or contain the app folder"
+            ));
+        }
+        if let Some((other_pkg, _)) = self.seen_roots.iter().find(|(other_pkg, other_dir)| {
+            other_pkg.as_str() != package_name
+                && (canon_dir.starts_with(other_dir) || other_dir.starts_with(&canon_dir))
+        }) {
+            return Err(format!(
+                "package `{package_name}` directory `{shown}` overlaps package `{other_pkg}`"
+            ));
+        }
+        if canon_dir.starts_with(&self.canon_folder) && !self.excluded_dirs.contains(&canon_dir) {
+            self.excluded_dirs.push(canon_dir.clone());
+        }
+        self.seen_roots
+            .insert(package_name.to_owned(), canon_dir.clone());
+
+        let manifest_toml = Self::read_package_manifest(&canon_dir, package_name)?;
+        let mut found = Vec::new();
+        let mut read_errors = Vec::new();
+        walk_library(&canon_dir, &mut Vec::new(), &mut found, &mut read_errors);
+        if let Some(first) = read_errors.first() {
+            return Err(first.message().to_owned());
+        }
+        let mut files = Vec::with_capacity(found.len());
+        for parts in found {
+            match read(&canon_dir, &parts) {
+                Ok((rel_path, text)) => files.push((rel_path, text)),
+                Err(said) => return Err(said.message().to_owned()),
+            }
+        }
+        Ok(PackageSnapshot {
+            canonical_id: lossy(canon_dir.as_os_str()),
+            manifest_toml,
+            files,
+        })
+    }
+}
+
+/// Resolves external Primer `[lib]` packages configured in `nux.toml`
+/// `[dependencies]` (resolved relative to `folder`) and CLI `--lib` overrides
 /// (resolved relative to the current working directory).
 pub(crate) fn load_external_libraries(
     folder: &Path,
     config: Option<&crate::manifest_config::ProjectConfig>,
     cli_libs: &[(String, PathBuf)],
 ) -> Result<LoadedLibraries, Vec<Said>> {
-    let mut dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut config_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(cfg) = config {
-        for (prefix, raw_dir) in &cfg.libraries {
-            let dir = folder.join(raw_dir);
-            config_dirs.push(dir.clone());
-            dirs.insert(prefix.clone(), dir);
-        }
+    let mut root_deps: BTreeMap<String, DependencySpec> = config
+        .map(|cfg| cfg.dependencies.clone())
+        .unwrap_or_default();
+    let mut cli_overrides: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (pkg, dir) in cli_libs {
+        cli_overrides.insert(pkg.clone(), dir.clone());
+        root_deps.entry(pkg.clone()).or_insert_with(|| DependencySpec {
+            path: Some(lossy(dir.as_os_str())),
+            version: None,
+            sha256: None,
+        });
     }
-    for (prefix, dir) in cli_libs {
-        dirs.insert(prefix.clone(), dir.clone());
-    }
-    if dirs.is_empty() {
+    if root_deps.is_empty() {
         return Ok(LoadedLibraries::default());
     }
     let canon_folder = fs::canonicalize(folder).map_err(|error| {
         vec![unreadable(lossy(folder.as_os_str()), &error.to_string())]
     })?;
-    let mut canonical_roots: Vec<(String, PathBuf)> = Vec::new();
-    let mut loaded = LoadedLibraries::default();
-    // Keep any vendored in-folder `nux.toml` library directories excluded from
-    // local Experience scanning even when `--lib` overrides that prefix.
-    for raw in config_dirs {
-        if let Ok(canon) = fs::canonicalize(&raw)
-            && canon != canon_folder
-            && canon.starts_with(&canon_folder)
-            && !loaded.excluded_dirs.contains(&canon)
-        {
-            loaded.excluded_dirs.push(canon);
-        }
-    }
-    let mut refused = Vec::new();
-    for (prefix, dir) in dirs {
-        let shown = lossy(dir.as_os_str());
-        let meta = match fs::symlink_metadata(&dir) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                refused.push(Said::about(
-                    &said::NOT_FOUND,
-                    shown.clone(),
-                    format!("library `{prefix}` directory `{shown}` does not exist"),
-                ));
-                continue;
-            }
-            Err(error) => {
-                refused.push(unreadable(shown, &error.to_string()));
-                continue;
-            }
-            Ok(meta) => meta,
-        };
-        if meta.file_type().is_symlink() {
-            refused.push(Said::about(
-                &said::UNREADABLE,
-                shown.clone(),
-                format!("library `{prefix}` directory `{shown}` must not be a symbolic link"),
-            ));
-            continue;
-        }
-        if !meta.file_type().is_dir() {
-            refused.push(Said::about(
-                &said::NOT_FOLDER,
-                shown.clone(),
-                format!("library `{prefix}` path `{shown}` is a file, not a folder"),
-            ));
-            continue;
-        }
-        let canon_dir = match fs::canonicalize(&dir) {
-            Ok(path) => path,
-            Err(error) => {
-                refused.push(unreadable(shown, &error.to_string()));
-                continue;
-            }
-        };
-        if canon_folder.starts_with(&canon_dir) {
-            refused.push(Said::about(
-                &said::BAD_VALUE,
-                shown.clone(),
-                format!("library `{prefix}` directory `{shown}` must not be or contain the Experience folder"),
-            ));
-            continue;
-        }
-        if let Some((other_prefix, _)) = canonical_roots
-            .iter()
-            .find(|(_, other)| canon_dir.starts_with(other) || other.starts_with(&canon_dir))
-        {
-            refused.push(Said::about(
-                &said::BAD_VALUE,
-                shown.clone(),
-                format!("library `{prefix}` directory `{shown}` overlaps library `{other_prefix}`"),
-            ));
-            continue;
-        }
-        if canon_dir.starts_with(&canon_folder) {
-            loaded.excluded_dirs.push(canon_dir.clone());
-        }
-        canonical_roots.push((prefix.clone(), canon_dir));
-        loaded.prefixes.push(prefix.clone());
-
-        let mut found = Vec::new();
-        walk_library(&dir, &mut Vec::new(), &mut found, &mut refused);
-        for parts in found {
-            match read(&dir, &parts) {
-                Ok((rel_path, text)) => {
-                    let stem = rel_path.strip_suffix(SOURCE).unwrap_or(&rel_path);
-                    loaded.modules.push((format!("{prefix}/{stem}"), text));
-                }
-                Err(said) => refused.push(said),
+    let mut excluded_dirs: Vec<PathBuf> = Vec::new();
+    // Keep any vendored in-folder `nux.toml` dependency directories excluded from
+    // local app scanning even when `--lib` overrides that package.
+    if let Some(cfg) = config {
+        for spec in cfg.dependencies.values() {
+            if let Some(rel) = &spec.path
+                && let Ok(canon) = fs::canonicalize(folder.join(rel))
+                && canon != canon_folder
+                && canon.starts_with(&canon_folder)
+                && !excluded_dirs.contains(&canon)
+            {
+                excluded_dirs.push(canon);
             }
         }
     }
-    if !refused.is_empty() {
-        refused.sort_by(|a, b| a.path().cmp(b.path()));
-        return Err(refused);
-    }
-    loaded.modules.sort();
-    Ok(loaded)
+    let root_id = lossy(canon_folder.as_os_str());
+    let root_host = config.and_then(|c| c.host.as_deref());
+    let mut resolver = DiskPackageResolver {
+        root_id: root_id.clone(),
+        canon_folder,
+        cli_overrides,
+        seen_roots: BTreeMap::new(),
+        excluded_dirs,
+    };
+    let graph = resolve_package_graph(&root_id, root_host, &root_deps, &mut resolver).map_err(
+        |err| vec![Said::about_line(&said::BAD_VALUE, err.to_string())],
+    )?;
+    Ok(LoadedLibraries {
+        graph,
+        excluded_dirs: resolver.excluded_dirs,
+    })
 }
 
 /// Walks an external library directory recursively without following symlinks,
@@ -403,6 +481,16 @@ fn run_command_with_runner(
         Ok(cfg) => cfg,
         Err(said) => return said::say(out, asked.json, &[said]),
     };
+    if config.as_ref().is_some_and(|c| c.kind == ProjectKind::Lib) {
+        return said::say(
+            out,
+            asked.json,
+            &[Said::about_line(
+                &said::BAD_VALUE,
+                "`nux check` runs on an `[app]` folder; `[lib]` packages are checked when imported via `[dependencies]`".to_owned(),
+            )],
+        );
+    }
     let catalog = match &config {
         Some(cfg) => match cfg.resolve_catalog(asked.platform) {
             Ok(catalog) => catalog,
@@ -927,8 +1015,9 @@ pub(crate) fn compiled_with_libraries_and_runner(
     let owned_media = load_resolved_media(folder, &assets);
     let resolved_media: Vec<ResolvedMedia<'_>> = owned_media.iter().map(OwnedResolvedMedia::as_resolved).collect();
     let drawings = crate::symbols::symbol_drawings();
-    let lib_prefixes: Vec<&str> = libraries.prefixes.iter().map(String::as_str).collect();
-    let lib_modules: Vec<(&str, &str)> = libraries.modules.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    let pkg_buffers = libraries.graph.buffers();
+    let borrowed_pkgs = pkg_buffers.build(&libraries.graph);
+    let external = borrowed_pkgs.as_external_packages();
     let module_tags: Vec<&str> = host_modules.iter().map(String::as_str).collect();
     let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
     let cap_refs_storage: Option<Vec<&str>> = declared_capabilities
@@ -939,7 +1028,6 @@ pub(crate) fn compiled_with_libraries_and_runner(
         allow_host_modules: !module_tags.is_empty(),
         host_modules: &module_tags,
     };
-    let external = ExternalPackages { prefixes: &lib_prefixes, modules: &lib_modules };
     let folder_input = Folder { root: root_name, header: HEADER, files: &handed, assets: &rows, drawings: &drawings };
     let outcome = match primer_folder::compile_with_options(
         &folder_input,
@@ -1074,7 +1162,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
         }
         Compiled::Refused(refused) => Outcome::Refused(refused),
     };
-    Checked { files, library_files: libraries.modules, outcome }
+    Checked { files, library_files: libraries.module_texts(), outcome }
 }
 
 /// Validates every referenced `.glb` 3D model in `built` (both shipped views

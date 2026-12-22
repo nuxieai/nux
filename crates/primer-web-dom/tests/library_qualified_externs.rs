@@ -37,6 +37,7 @@ component App
     let external = ExternalPackages {
         prefixes: &["acme"],
         modules: &[("acme/billing", acme)],
+        ..Default::default()
     };
     let checked = check_in_with_packages(
         &[("main.pr", main)],
