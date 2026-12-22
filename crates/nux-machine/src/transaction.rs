@@ -180,7 +180,7 @@ pub(crate) struct Transaction<'a> {
     /// this step, each with the value it held before that write. Their
     /// comparison for `save` is already paid for, so a later write to one
     /// is not charged for it again. `None` outside a step.
-    pub saved: Option<&'a std::collections::BTreeMap<SlotId, Value>>,
+    pub saved: Option<&'a primer_plan::compact_map::EncodedMap<SlotId, Value>>,
 }
 
 /// Run an action as one transaction, with nothing presented and no exit

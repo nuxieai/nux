@@ -1510,7 +1510,8 @@ pub(crate) fn check_motions(
     let mut next_input: u32 = 0;
     let mut next_trigger: u32 = 0;
     let mut by_input: Vec<Option<(MotionId, u32)>> = vec![None; t.inputs.len()];
-    let mut seen_triggers: std::collections::BTreeSet<(u32, u32, u32)> = std::collections::BTreeSet::new();
+    let mut seen_triggers: crate::compact_map::EncodedSet<(u32, u32, u32)> =
+        crate::compact_map::EncodedSet::new();
     for (row, motion) in t.motions.iter().enumerate() {
         meter.charge(1, Table::Motions, row)?;
         if motion.component.index() >= t.components.len() {

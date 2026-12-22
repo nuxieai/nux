@@ -28,7 +28,7 @@
 
 use core::ffi::c_void;
 use core::panic::AssertUnwindSafe;
-use std::collections::BTreeMap;
+use primer_plan::compact_map::EncodedMap;
 use std::panic::catch_unwind;
 use std::sync::{Mutex, PoisonError};
 
@@ -359,9 +359,9 @@ pub(crate) struct Driving {
 /// Every driver handed out and not yet released or forgotten with its
 /// session, by number, and the next number. Numbers start at 1, so no
 /// context is NULL, and are never reused.
-static DRIVERS: Mutex<(usize, BTreeMap<usize, Driving>)> = Mutex::new((1, BTreeMap::new()));
+static DRIVERS: Mutex<(usize, EncodedMap<usize, Driving>)> = Mutex::new((1, EncodedMap::new()));
 
-fn drivers() -> std::sync::MutexGuard<'static, (usize, BTreeMap<usize, Driving>)> {
+fn drivers() -> std::sync::MutexGuard<'static, (usize, EncodedMap<usize, Driving>)> {
     DRIVERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

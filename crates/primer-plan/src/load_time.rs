@@ -39,7 +39,7 @@
 //! once per round, and every instruction and every copy of the stack bits
 //! is charged to the loader's work meter.
 
-use std::collections::BTreeMap;
+use crate::compact_map::EncodedMap;
 
 use crate::ids::RowId;
 use crate::instr::Instr;
@@ -70,7 +70,7 @@ impl TimeUse {
 /// Run after every body has passed its own checks, so jumps, regions,
 /// locals, derive reads and stack depths are known to be in order.
 pub(crate) fn check_time(t: &Tables, bodies: &[Reference], meter: &mut Meter) -> Result<(), Malformed> {
-    let mut found: BTreeMap<(u32, u32, u16), TimeUse> = BTreeMap::new();
+    let mut found: EncodedMap<(u32, u32, u16), TimeUse> = EncodedMap::new();
     // The derives first, in row order (the list holds them so), since each
     // reads only earlier ones.
     let derives = bodies.iter().filter(|r| matches!(r.owner, Owner::Worked(Among::Derive(_))));
@@ -89,7 +89,7 @@ fn check(
     t: &Tables,
     reference: &Reference,
     derive_marks: &[bool],
-    found: &mut BTreeMap<(u32, u32, u16), TimeUse>,
+    found: &mut EncodedMap<(u32, u32, u16), TimeUse>,
     meter: &mut Meter,
 ) -> Result<TimeUse, Malformed> {
     let fail = |at: usize, problem: Problem| Malformed {
@@ -172,7 +172,7 @@ impl Walker<'_, '_> {
     /// ends with may be marked. `None` once the meter runs out.
     fn block(&mut self, lo: usize, hi: usize, entry: Vec<bool>) -> Option<bool> {
         let mut current = Some(entry);
-        let mut pending: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
+        let mut pending: EncodedMap<usize, Vec<bool>> = EncodedMap::new();
         let mut ends = false;
         let mut pc = lo;
         while pc < hi {
@@ -229,7 +229,7 @@ impl Walker<'_, '_> {
         Some(ends)
     }
 
-    fn reach(&mut self, pending: &mut BTreeMap<usize, Vec<bool>>, target: usize, stack: Vec<bool>) -> Option<()> {
+    fn reach(&mut self, pending: &mut EncodedMap<usize, Vec<bool>>, target: usize, stack: Vec<bool>) -> Option<()> {
         if !self.meter.take(stack.len()) {
             return None;
         }

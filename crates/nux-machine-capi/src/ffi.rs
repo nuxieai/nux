@@ -15,7 +15,7 @@
 #![allow(unsafe_code)]
 
 use core::panic::AssertUnwindSafe;
-use std::collections::BTreeMap;
+use primer_plan::compact_map::EncodedMap;
 use std::panic::catch_unwind;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -820,7 +820,7 @@ struct Live {
 }
 
 /// Every live session, by address.
-static SESSIONS: Mutex<BTreeMap<usize, Live>> = Mutex::new(BTreeMap::new());
+static SESSIONS: Mutex<EncodedMap<usize, Live>> = Mutex::new(EncodedMap::new());
 
 /// An immutable decoded plan handle shared across sessions (`nux_machine_plan_open`).
 pub struct NuxMachinePlan {
@@ -828,9 +828,9 @@ pub struct NuxMachinePlan {
 }
 
 /// Every live shared plan handle, by address -> active reader count.
-static PLANS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+static PLANS: Mutex<EncodedMap<usize, usize>> = Mutex::new(EncodedMap::new());
 
-fn plans() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+fn plans() -> std::sync::MutexGuard<'static, EncodedMap<usize, usize>> {
     PLANS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -868,7 +868,7 @@ fn reading_plan(plan: *const NuxMachinePlan, body: impl FnOnce(&OpenedPlan) -> u
 /// The next session's number.
 static NEXT_NUMBER: Mutex<u64> = Mutex::new(1);
 
-fn sessions() -> std::sync::MutexGuard<'static, BTreeMap<usize, Live>> {
+fn sessions() -> std::sync::MutexGuard<'static, EncodedMap<usize, Live>> {
     SESSIONS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -901,7 +901,7 @@ impl Drop for Entered {
 /// by address and number, and checking it in the same lock that marks the
 /// session taken means no free and no new session at the same address can
 /// come between the check and the call.
-fn take(list: &mut BTreeMap<usize, Live>, address: usize, number: Option<u64>) -> Result<Entered, u32> {
+fn take(list: &mut EncodedMap<usize, Live>, address: usize, number: Option<u64>) -> Result<Entered, u32> {
     let live = list.get_mut(&address).ok_or(NUX_MACHINE_NOT_A_SESSION)?;
     if number.is_some_and(|number| number != live.number) {
         return Err(NUX_MACHINE_NOT_A_SESSION);

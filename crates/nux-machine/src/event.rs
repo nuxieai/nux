@@ -43,6 +43,18 @@ impl Side {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Instance(pub u64);
 
+impl primer_plan::compact_map::EncodedKey for Instance {
+    type Raw = u64;
+    #[inline]
+    fn to_raw(self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
 /// One step of a path naming an instance under a presented one: a region
 /// of the instance above it, and which of the region's arms (by position)
 /// or which row of a `for` (by its key).

@@ -23,14 +23,16 @@
 //! the running session completely untouched on its previous plan.
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 use nux_machine::{
     CommandValue, ComponentView, Counts, DropExit, Effect, Environment, Event, EventKind, Held as MachineHeld, HeldAnswer,
     HeldExposure, InstanceView, Key, Known, LiveMotion, Marks, MutationRecord, Nested, ObjectRef, OnStack, Place, Presented,
     ReadRecord, Record, RecordId, RowItem, Saved, Sent, Shown as MachineShown, Side, Step, TaskRecord, View, Write,
-    component_initial_slots_and_props, find_for_row, follow_component_view, for_region_rows, nested_placement_props, region_target_arm, route_prop_values, settle, step,
+    component_initial_slots_and_props, find_for_row, follow_component_view, for_region_rows, nested_placement_props_compact,
+    region_target_arm, route_prop_values, settle, step,
 };
+use primer_plan::compact_map::{CompactMap, CompactSet, EncodedKey, EncodedMap, EncodedSet, SortedVecMap};
 use primer_plan::{
     ArmId, BindingId, ComponentId, ConstantRow, ElementAt, ElementId, ElementObjectId, EngineValue, EntryId, ExitAnimationId,
     ExternId, FactId, FollowId, FollowPartId, FollowRef, MotionId, MotionPartId, MotionTarget, MutationId, Number, ObjectId, On,
@@ -62,6 +64,23 @@ impl From<(ComponentId, u32)> for ElementKey {
 impl From<ElementKey> for (ComponentId, u32) {
     fn from(key: ElementKey) -> Self {
         (key.component, key.element)
+    }
+}
+
+impl EncodedKey for ElementKey {
+    type Raw = u64;
+
+    #[inline]
+    fn to_raw(self) -> u64 {
+        u64::from(self.component.0).wrapping_shl(32) | u64::from(self.element)
+    }
+
+    #[inline]
+    fn from_raw(raw: u64) -> Self {
+        Self {
+            component: ComponentId(raw.wrapping_shr(32) as u32),
+            element: raw as u32,
+        }
     }
 }
 
@@ -132,8 +151,8 @@ pub enum SlotAdoptionPolicy<'a> {
 /// IDs absent from the map pass through unchanged (`id -> id`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IdRemap {
-    machine_to_engine: BTreeMap<u64, u64>,
-    engine_to_machine: BTreeMap<u64, u64>,
+    machine_to_engine: CompactMap<u64, u64>,
+    engine_to_machine: CompactMap<u64, u64>,
 }
 
 impl IdRemap {
@@ -558,7 +577,7 @@ impl IdRemap {
 
 /// Validated mapping between old and new `ElementId`s.
 struct PairIndex {
-    old_to_new: BTreeMap<ElementId, ElementId>,
+    old_to_new: EncodedMap<ElementId, ElementId>,
 }
 
 fn element_id_of_key(t: &Tables, key: ElementKey) -> Option<ElementId> {
@@ -577,9 +596,9 @@ fn element_id_of_key(t: &Tables, key: ElementKey) -> Option<ElementId> {
 }
 
 fn validate_pairs(old_t: &Tables, new_t: &Tables, pairs: &[(ElementKey, ElementKey)]) -> Result<PairIndex, AdoptRefused> {
-    let mut seen_old: BTreeSet<ElementKey> = BTreeSet::new();
-    let mut seen_new: BTreeSet<ElementKey> = BTreeSet::new();
-    let mut old_to_new: BTreeMap<ElementId, ElementId> = BTreeMap::new();
+    let mut seen_old: EncodedSet<ElementKey> = EncodedSet::new();
+    let mut seen_new: EncodedSet<ElementKey> = EncodedSet::new();
+    let mut old_to_new: EncodedMap<ElementId, ElementId> = EncodedMap::new();
     for &(old_key, new_key) in pairs {
         if !seen_old.insert(old_key) {
             return Err(AdoptRefused::MalformedPairs(format!(
@@ -643,7 +662,7 @@ fn types_compatible(old_t: &Tables, old_ty: TypeId, new_t: &Tables, new_ty: Type
             types_compatible(old_t, *a, new_t, *b, depth.saturating_add(1))
         }
         (TypeKind::Enum { values: old_vals }, TypeKind::Enum { values: new_vals }) => {
-            let new_names: BTreeSet<&str> = new_vals
+            let new_names: CompactSet<&str> = new_vals
                 .iter()
                 .filter_map(|id| new_t.enum_values.get(id.index()).and_then(|r| new_t.string(r.name)))
                 .collect();
@@ -680,75 +699,75 @@ fn types_compatible(old_t: &Tables, old_ty: TypeId, new_t: &Tables, new_ty: Type
 /// Name-indexed lookup tables into `new_plan` for migration.
 struct NewIndex<'a> {
     t: &'a Tables,
-    components: BTreeMap<&'a str, ComponentId>,
-    slots: BTreeMap<&'a str, SlotId>,
-    routes: BTreeMap<&'a str, RouteId>,
-    stack_routes: BTreeMap<&'a str, StackRouteId>,
-    mutations: BTreeMap<&'a str, MutationId>,
-    reads: BTreeMap<&'a str, ReadId>,
-    tasks: BTreeMap<&'a str, TaskId>,
-    externs: BTreeMap<&'a str, ExternId>,
-    resources: BTreeMap<&'a str, ResourceId>,
-    facts: BTreeMap<&'a str, FactId>,
+    components: CompactMap<&'a str, ComponentId>,
+    slots: CompactMap<&'a str, SlotId>,
+    routes: CompactMap<&'a str, RouteId>,
+    stack_routes: CompactMap<&'a str, StackRouteId>,
+    mutations: CompactMap<&'a str, MutationId>,
+    reads: CompactMap<&'a str, ReadId>,
+    tasks: CompactMap<&'a str, TaskId>,
+    externs: CompactMap<&'a str, ExternId>,
+    resources: CompactMap<&'a str, ResourceId>,
+    facts: CompactMap<&'a str, FactId>,
 }
 
 impl<'a> NewIndex<'a> {
     fn build(t: &'a Tables) -> Self {
-        let mut components = BTreeMap::new();
+        let mut components = CompactMap::new();
         for (i, row) in t.components.iter().enumerate() {
             if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
                 components.insert(name, ComponentId(idx));
             }
         }
-        let mut slots = BTreeMap::new();
+        let mut slots = CompactMap::new();
         for (i, row) in t.slots.iter().enumerate() {
             if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
                 slots.insert(name, SlotId(idx));
             }
         }
-        let mut routes = BTreeMap::new();
+        let mut routes = CompactMap::new();
         for (i, row) in t.routes.iter().enumerate() {
             if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
                 routes.insert(name, RouteId(idx));
             }
         }
-        let mut stack_routes = BTreeMap::new();
+        let mut stack_routes = CompactMap::new();
         for (i, row) in t.stack_routes.iter().enumerate() {
             if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
                 stack_routes.insert(name, StackRouteId(idx));
             }
         }
-        let mut mutations = BTreeMap::new();
+        let mut mutations = CompactMap::new();
         for (i, row) in t.mutations.iter().enumerate() {
             if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
                 mutations.insert(name, MutationId(idx));
             }
         }
-        let mut reads = BTreeMap::new();
+        let mut reads = CompactMap::new();
         for (i, row) in t.reads.iter().enumerate() {
             if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
                 reads.insert(name, ReadId(idx));
             }
         }
-        let mut tasks = BTreeMap::new();
+        let mut tasks = CompactMap::new();
         for (i, row) in t.tasks.iter().enumerate() {
             if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
                 tasks.insert(name, TaskId(idx));
             }
         }
-        let mut externs = BTreeMap::new();
+        let mut externs = CompactMap::new();
         for (i, row) in t.externs.iter().enumerate() {
             if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
                 externs.insert(name, ExternId(idx));
             }
         }
-        let mut resources = BTreeMap::new();
+        let mut resources = CompactMap::new();
         for (i, row) in t.resources.iter().enumerate() {
             if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
                 resources.insert(name, ResourceId(idx));
             }
         }
-        let mut facts = BTreeMap::new();
+        let mut facts = CompactMap::new();
         for (i, row) in t.facts.iter().enumerate() {
             if let (Some(name), Ok(idx)) = (t.string(row.name), u32::try_from(i)) {
                 facts.insert(name, FactId(idx));
@@ -1117,7 +1136,7 @@ fn migrate_record(
 
     // Root slots: every old root slot must still exist with a compatible type;
     // newly added root slots start at their declared initial values.
-    let mut old_slots_by_name: BTreeMap<&str, (usize, SlotId)> = BTreeMap::new();
+    let mut old_slots_by_name: CompactMap<&str, (usize, SlotId)> = CompactMap::new();
     for (i, row) in old_t.slots.iter().enumerate() {
         let name = old_t
             .string(row.name)
@@ -1228,7 +1247,7 @@ fn migrate_record(
     }
 
     // Mutations.
-    let mut old_muts_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut old_muts_by_name: CompactMap<&str, usize> = CompactMap::new();
     for (i, row) in old_t.mutations.iter().enumerate() {
         if let Some(name) = old_t.string(row.name) {
             old_muts_by_name.insert(name, i);
@@ -1298,7 +1317,7 @@ fn migrate_record(
     }
 
     // Reads.
-    let mut old_reads_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut old_reads_by_name: CompactMap<&str, usize> = CompactMap::new();
     for (i, row) in old_t.reads.iter().enumerate() {
         if let Some(name) = old_t.string(row.name) {
             old_reads_by_name.insert(name, i);
@@ -1328,7 +1347,7 @@ fn migrate_record(
     }
 
     // Derives / stamps.
-    let mut old_derives_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut old_derives_by_name: CompactMap<&str, usize> = CompactMap::new();
     for (i, row) in old_t.derives.iter().enumerate() {
         if let Some(name) = old_t.string(row.name) {
             old_derives_by_name.insert(name, i);
@@ -1348,7 +1367,7 @@ fn migrate_record(
     }
 
     // Tasks.
-    let mut old_tasks_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut old_tasks_by_name: CompactMap<&str, usize> = CompactMap::new();
     for (i, row) in old_t.tasks.iter().enumerate() {
         if let Some(name) = old_t.string(row.name) {
             old_tasks_by_name.insert(name, i);
@@ -1512,7 +1531,7 @@ fn region_inside_unmounted_arm(plan: &Plan, comp: ComponentId, state: &Component
 fn region_inside_hiding_arm(
     plan: &Plan,
     comp: ComponentId,
-    hiding_regions: &BTreeSet<usize>,
+    hiding_regions: &EncodedSet<usize>,
     region_id: RegionId,
 ) -> bool {
     if hiding_regions.is_empty() {
@@ -1729,7 +1748,7 @@ fn effective_constants(
     pos: u32,
     placing_arms: &[ArmId],
     obj_ids: &[u64],
-) -> Result<BTreeMap<u16, CommandValue>, AdoptRefused> {
+) -> Result<EncodedMap<u16, CommandValue>, AdoptRefused> {
     let t = plan.tables();
     let row = t
         .elements
@@ -1739,7 +1758,7 @@ fn effective_constants(
     let constants = t
         .constants_of(row_number)
         .ok_or_else(|| AdoptRefused::MachineRejected("missing element constants".to_owned()))?;
-    let mut map: BTreeMap<u16, CommandValue> = BTreeMap::new();
+    let mut map: EncodedMap<u16, CommandValue> = EncodedMap::new();
     for ConstantRow { property, value } in constants {
         map.insert(*property, engine_command_value(t, value, obj_ids)?);
     }
@@ -1766,7 +1785,7 @@ fn constant_property_keys(
     el: ElementId,
     pos: u32,
     placing_arms: &[ArmId],
-) -> Result<BTreeSet<u16>, AdoptRefused> {
+) -> Result<EncodedSet<u16>, AdoptRefused> {
     let t = plan.tables();
     let row = t
         .elements
@@ -1776,7 +1795,7 @@ fn constant_property_keys(
     let constants = t
         .constants_of(row_number)
         .ok_or_else(|| AdoptRefused::MachineRejected("missing element constants".to_owned()))?;
-    let mut keys: BTreeSet<u16> = constants.iter().map(|c| c.property).collect();
+    let mut keys: EncodedSet<u16> = constants.iter().map(|c| c.property).collect();
     if !placing_arms.is_empty()
         && let Some(root_idx) = plan.instance_root_index(el)
     {
@@ -1802,9 +1821,9 @@ fn bound_properties_in_component_with(
     component: ComponentId,
     placing_arms: &[ArmId],
     include_every_frame: bool,
-) -> BTreeSet<(ElementId, u32, u16)> {
+) -> EncodedSet<(ElementId, u32, u16)> {
     let t = plan.tables();
-    let mut set = BTreeSet::new();
+    let mut set = EncodedSet::new();
     if let Some(comp_row) = t.components.get(component.index())
         && let Some(bindings) = t.bindings_of(component)
     {
@@ -1837,7 +1856,7 @@ fn bound_properties_in_component(
     plan: &Plan,
     component: ComponentId,
     placing_arms: &[ArmId],
-) -> BTreeSet<(ElementId, u32, u16)> {
+) -> EncodedSet<(ElementId, u32, u16)> {
     bound_properties_in_component_with(plan, component, placing_arms, false)
 }
 
@@ -1849,9 +1868,9 @@ fn collect_old_element_ids(
     old_state: &ComponentView,
     old_ab_shared_defs: &[(ElementObjectId, u64)],
     old_remap: &IdRemap,
-) -> BTreeMap<ElementId, Vec<u64>> {
+) -> EncodedMap<ElementId, Vec<u64>> {
     let old_t = old_plan.tables();
-    let mut out = BTreeMap::new();
+    let mut out = EncodedMap::new();
     let mut record_element = |el: ElementId, first_machine: u64| {
         let Some(row) = old_t.elements.get(el.index()) else { return };
         let Some(objs) = old_t.element_objects_of(el) else { return };
@@ -1919,14 +1938,14 @@ fn match_regions(
     new_plan: &Plan,
     new_comp: ComponentId,
     pairs: &PairIndex,
-) -> BTreeMap<usize, usize> {
+) -> EncodedMap<usize, usize> {
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
     let (Some(old_regions), Some(new_regions)) = (old_t.regions_of(old_comp), new_t.regions_of(new_comp)) else {
-        return BTreeMap::new();
+        return EncodedMap::new();
     };
-    let mut map: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut used_new: BTreeSet<usize> = BTreeSet::new();
+    let mut map: EncodedMap<usize, usize> = EncodedMap::new();
+    let mut used_new: EncodedSet<usize> = EncodedSet::new();
 
     // Pass 1: exact pairing via paired inline elements (`ElementAt::Arm`).
     for (old_k, old_region) in old_regions.iter().enumerate() {
@@ -2003,9 +2022,9 @@ fn match_regions(
 fn match_element_sub_objects(
     old_objs: &[primer_plan::ElementObjectRow],
     new_objs: &[primer_plan::ElementObjectRow],
-) -> (BTreeMap<u32, u32>, BTreeSet<u32>) {
-    let mut new_to_old: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut old_matched: BTreeSet<u32> = BTreeSet::new();
+) -> (EncodedMap<u32, u32>, EncodedSet<u32>) {
+    let mut new_to_old: EncodedMap<u32, u32> = EncodedMap::new();
+    let mut old_matched: EncodedSet<u32> = EncodedSet::new();
     if old_objs.is_empty() || new_objs.is_empty() {
         return (new_to_old, old_matched);
     }
@@ -2013,11 +2032,13 @@ fn match_element_sub_objects(
     old_matched.insert(0);
 
     // Group old sub-objects by (parent, kind) in order.
-    let mut old_buckets: BTreeMap<(Option<u32>, u16), Vec<u32>> = BTreeMap::new();
+    let mut old_buckets: EncodedMap<(Option<u32>, u16), Vec<u32>> = EncodedMap::new();
     for (pos, obj) in (0u32..).zip(old_objs).skip(1) {
-        old_buckets.entry((obj.parent, obj.kind)).or_default().push(pos);
+        if let Some(bucket) = old_buckets.get_or_default((obj.parent, obj.kind)) {
+            bucket.push(pos);
+        }
     }
-    let mut bucket_cursor: BTreeMap<(Option<u32>, u16), usize> = BTreeMap::new();
+    let mut bucket_cursor: EncodedMap<(Option<u32>, u16), usize> = EncodedMap::new();
 
     for (new_pos, new_obj) in (0u32..).zip(new_objs).skip(1) {
         let mapped_parent = match new_obj.parent {
@@ -2028,8 +2049,9 @@ fn match_element_sub_objects(
             continue;
         };
         let key = (old_parent, new_obj.kind);
-        let cursor = bucket_cursor.entry(key).or_insert(0);
-        if let Some(old_pos) = old_buckets.get(&key).and_then(|v| v.get(*cursor)).copied() {
+        if let Some(cursor) = bucket_cursor.get_or_insert(key, 0)
+            && let Some(old_pos) = old_buckets.get(&key).and_then(|v| v.get(*cursor)).copied()
+        {
             *cursor = cursor.saturating_add(1);
             new_to_old.insert(new_pos, old_pos);
             old_matched.insert(old_pos);
@@ -2040,9 +2062,9 @@ fn match_element_sub_objects(
 
 /// Compute the Longest Increasing Subsequence indices of `seq` (returns the set
 /// of elements in `seq` that belong to one LIS).
-fn lis_elements(seq: &[usize]) -> BTreeSet<usize> {
+fn lis_elements(seq: &[usize]) -> EncodedSet<usize> {
     if seq.is_empty() {
-        return BTreeSet::new();
+        return EncodedSet::new();
     }
     let n = seq.len();
     let mut tails: Vec<usize> = Vec::with_capacity(n);
@@ -2068,7 +2090,7 @@ fn lis_elements(seq: &[usize]) -> BTreeSet<usize> {
             }
         }
     }
-    let mut kept = BTreeSet::new();
+    let mut kept = EncodedSet::new();
     let mut cur = tail_idx.last().copied();
     while let Some(i) = cur {
         if let Some(&val) = seq.get(i) {
@@ -2090,6 +2112,38 @@ enum AbOwnerKey {
     /// Non-empty `.riv` surface: each non-placed component node owns its own
     /// artboard.
     Node(u64, Option<u32>),
+}
+
+impl EncodedKey for AbOwnerKey {
+    type Raw = (u64, u64);
+
+    #[inline]
+    fn to_raw(self) -> (u64, u64) {
+        match self {
+            Self::Page(p) => (p.wrapping_shr(1), (p & 1).wrapping_shl(63)),
+            Self::Node(n, opt) => {
+                let opt_raw = match opt {
+                    None => 0u64,
+                    Some(v) => u64::from(v).saturating_add(1),
+                };
+                let hi = 1u64.wrapping_shl(63) | n.wrapping_shr(1);
+                let lo = (n & 1).wrapping_shl(63) | opt_raw.wrapping_shl(30);
+                (hi, lo)
+            }
+        }
+    }
+
+    #[inline]
+    fn from_raw((hi, lo): (u64, u64)) -> Self {
+        let val = (hi & 0x7FFF_FFFF_FFFF_FFFF).wrapping_shl(1) | lo.wrapping_shr(63);
+        if hi.wrapping_shr(63) == 0 {
+            Self::Page(val)
+        } else {
+            let opt_raw = lo.wrapping_shr(30) & 0x1_FFFF_FFFF;
+            let opt = opt_raw.checked_sub(1).map(|v| v as u32);
+            Self::Node(val, opt)
+        }
+    }
 }
 
 /// Staged writes for one `InstanceView` during adoption, assembled in safe
@@ -2195,7 +2249,7 @@ fn migrate_component_slots_and_props(
 
     // Validate caller-supplied prop overrides upfront so newly added slot
     // initializers observe the updated props.
-    let mut override_by_idx: BTreeMap<usize, Value> = BTreeMap::new();
+    let mut override_by_idx: EncodedMap<usize, Value> = EncodedMap::new();
     for &(pos, ref val) in prop_overrides {
         let idx = usize::try_from(pos)
             .map_err(|_| AdoptRefused::IncompatibleState("root prop index out of range".to_owned()))?;
@@ -2215,13 +2269,13 @@ fn migrate_component_slots_and_props(
     }
 
     // Index new props & slots by name.
-    let mut new_props_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut new_props_by_name: CompactMap<&str, usize> = CompactMap::new();
     for (i, p) in new_props.iter().enumerate() {
         if let Some(name) = new_t.string(p.name) {
             new_props_by_name.insert(name, i);
         }
     }
-    let mut old_props_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut old_props_by_name: CompactMap<&str, usize> = CompactMap::new();
     for (i, p) in old_props.iter().enumerate() {
         let name = old_t.string(p.name).unwrap_or_default();
         old_props_by_name.insert(name, i);
@@ -2259,13 +2313,13 @@ fn migrate_component_slots_and_props(
         }
     }
 
-    let mut new_slots_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut new_slots_by_name: CompactMap<&str, usize> = CompactMap::new();
     for (i, s) in new_slots.iter().enumerate() {
         if let Some(name) = new_t.string(s.name) {
             new_slots_by_name.insert(name, i);
         }
     }
-    let mut old_slots_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut old_slots_by_name: CompactMap<&str, usize> = CompactMap::new();
     for (i, s) in old_slots.iter().enumerate() {
         let name = old_t.string(s.name).unwrap_or_default();
         old_slots_by_name.insert(name, i);
@@ -2383,12 +2437,33 @@ impl From<ParentKey> for ObjectRef {
     }
 }
 
+impl EncodedKey for ParentKey {
+    type Raw = (u64, u64);
+
+    #[inline]
+    fn to_raw(self) -> (u64, u64) {
+        match self {
+            Self::File(o) => (0, u64::from(o)),
+            Self::Id(id) => (1, id),
+        }
+    }
+
+    #[inline]
+    fn from_raw((tag, val): (u64, u64)) -> Self {
+        if tag == 0 {
+            Self::File(val as u32)
+        } else {
+            Self::Id(val)
+        }
+    }
+}
+
 /// Resolve an element's parent [`ParentKey`] in live engine IDs.
 fn resolve_element_parent(
     plan: &Plan,
     el: ElementId,
-    node_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
-    holder_resolver: &dyn Fn(ObjectId, &BTreeMap<ElementId, Vec<u64>>) -> Option<ObjectRef>,
+    node_elem_ids: &EncodedMap<ElementId, Vec<u64>>,
+    holder_resolver: &dyn Fn(ObjectId, &EncodedMap<ElementId, Vec<u64>>) -> Option<ObjectRef>,
 ) -> Option<ParentKey> {
     let t = plan.tables();
     let row = t.elements.get(el.index())?;
@@ -2415,15 +2490,15 @@ fn object_has_removed_property(
     old_el: ElementId,
     old_pos: u32,
     old_placing_arms: &[ArmId],
-    old_bound_all: &BTreeSet<(ElementId, u32, u16)>,
+    old_bound_all: &EncodedSet<(ElementId, u32, u16)>,
     new_plan: &Plan,
     new_el: ElementId,
     new_pos: u32,
     new_placing_arms: &[ArmId],
-    new_bound_all: &BTreeSet<(ElementId, u32, u16)>,
+    new_bound_all: &EncodedSet<(ElementId, u32, u16)>,
 ) -> Result<bool, AdoptRefused> {
     let mut old_props = constant_property_keys(old_plan, old_el, old_pos, old_placing_arms)?;
-    for &(el, pos, prop) in old_bound_all {
+    for (el, pos, prop) in old_bound_all.iter() {
         if el == old_el && pos == old_pos {
             old_props.insert(prop);
         }
@@ -2432,12 +2507,12 @@ fn object_has_removed_property(
         return Ok(false);
     }
     let mut new_props = constant_property_keys(new_plan, new_el, new_pos, new_placing_arms)?;
-    for &(el, pos, prop) in new_bound_all {
+    for (el, pos, prop) in new_bound_all.iter() {
         if el == new_el && pos == new_pos {
             new_props.insert(prop);
         }
     }
-    Ok(old_props.iter().any(|prop| !new_props.contains(prop)))
+    Ok(old_props.iter().any(|prop| !new_props.contains(&prop)))
 }
 
 /// Schema type key for `LayoutComponent` (`NodeKind::Box`).
@@ -2488,19 +2563,19 @@ fn is_creatable_under_retained_kind(kind: u16) -> bool {
 /// Otherwise returns `Ok(None)` so the caller falls back cleanly to recreating the
 /// owning layout box, rescuing paired child elements via `MoveId`, and dropping
 /// the old layout box.
-type InPlaceSubObjectMatch = (BTreeMap<u32, u32>, BTreeSet<u32>);
+type InPlaceSubObjectMatch = (EncodedMap<u32, u32>, EncodedSet<u32>);
 
 #[allow(clippy::too_many_arguments)]
 fn match_element_in_place(
     old_plan: &Plan,
     old_el: ElementId,
-    old_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    old_elem_ids: &EncodedMap<ElementId, Vec<u64>>,
     old_placing_arms: &[ArmId],
-    old_bound_all: &BTreeSet<(ElementId, u32, u16)>,
+    old_bound_all: &EncodedSet<(ElementId, u32, u16)>,
     new_plan: &Plan,
     new_el: ElementId,
     new_placing_arms: &[ArmId],
-    new_bound_all: &BTreeSet<(ElementId, u32, u16)>,
+    new_bound_all: &EncodedSet<(ElementId, u32, u16)>,
     old_parent_dropped: bool,
 ) -> Result<Option<InPlaceSubObjectMatch>, AdoptRefused> {
     let old_t = old_plan.tables();
@@ -2561,7 +2636,7 @@ fn match_element_in_place(
     // Verify every unmatched parented old sub-object is independently droppable
     // (and does not trigger `DropInsideDrop` when this element's old ancestor
     // is being dropped in the same batch).
-    let mut dropped_sub: BTreeSet<u32> = BTreeSet::new();
+    let mut dropped_sub: EncodedSet<u32> = EncodedSet::new();
     for (old_pos, old_obj) in (0u32..).zip(old_objs).skip(1) {
         if old_matched.contains(&old_pos) {
             continue;
@@ -2615,7 +2690,7 @@ fn reconcile_content_elements(
     old_plan: &Plan,
     old_comp: ComponentId,
     old_elements: &[ElementId],
-    old_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    old_elem_ids: &EncodedMap<ElementId, Vec<u64>>,
     old_placing_arms: &[ArmId],
     new_plan: &Plan,
     new_comp: ComponentId,
@@ -2623,23 +2698,23 @@ fn reconcile_content_elements(
     new_placing_arms: &[ArmId],
     new_holder_ref: HolderResolver<'_>,
     pairs: &PairIndex,
-    ended_motion_elements: &BTreeSet<ElementId>,
+    ended_motion_elements: &EncodedSet<ElementId>,
     engine_path: &[Step],
     engine_next_id: &mut u64,
-    preseeded_shared_defs: &BTreeMap<ElementObjectId, u64>,
-    pooled_shared_defs: &mut BTreeMap<ElementObjectId, u64>,
-    kept_old_out: &mut BTreeSet<ElementId>,
-    new_elem_ids_out: &mut BTreeMap<ElementId, Vec<u64>>,
-    pooled_skip_out: &mut BTreeSet<(ElementId, u32)>,
-    new_obj_was_created: &mut BTreeSet<u64>,
-    created_root_ids_out: &mut BTreeSet<u64>,
+    preseeded_shared_defs: &EncodedMap<ElementObjectId, u64>,
+    pooled_shared_defs: &mut EncodedMap<ElementObjectId, u64>,
+    kept_old_out: &mut EncodedSet<ElementId>,
+    new_elem_ids_out: &mut EncodedMap<ElementId, Vec<u64>>,
+    pooled_skip_out: &mut EncodedSet<(ElementId, u32)>,
+    new_obj_was_created: &mut CompactSet<u64>,
+    created_root_ids_out: &mut CompactSet<u64>,
     shared_defs_out: &mut Vec<(ElementObjectId, u64)>,
     writes_out: &mut AdoptWrites,
 ) -> Result<(), AdoptRefused> {
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
 
-    let new_set: BTreeSet<ElementId> = new_elements.iter().copied().collect();
+    let new_set: EncodedSet<ElementId> = new_elements.iter().copied().collect();
     let old_bound = bound_properties_in_component(old_plan, old_comp, old_placing_arms);
     let new_bound = bound_properties_in_component(new_plan, new_comp, new_placing_arms);
     let old_bound_all = bound_properties_in_component_with(old_plan, old_comp, old_placing_arms, true);
@@ -2654,9 +2729,9 @@ fn reconcile_content_elements(
     // Cross-group holder drops are NOT suppressed here: `finalize_drops_with_moves`
     // prunes redundant drops and stratifies post-move drops once every content
     // group and move is known.
-    let mut paired_old_to_new: BTreeMap<ElementId, ElementId> = BTreeMap::new();
-    let mut paired_new_to_old: BTreeMap<ElementId, ElementId> = BTreeMap::new();
-    let mut prematched_subs: BTreeMap<ElementId, (BTreeMap<u32, u32>, BTreeSet<u32>)> = BTreeMap::new();
+    let mut paired_old_to_new: EncodedMap<ElementId, ElementId> = EncodedMap::new();
+    let mut paired_new_to_old: EncodedMap<ElementId, ElementId> = EncodedMap::new();
+    let mut prematched_subs: EncodedMap<ElementId, InPlaceSubObjectMatch> = EncodedMap::new();
     for &old_el in old_elements {
         if ended_motion_elements.contains(&old_el) {
             continue;
@@ -2690,7 +2765,7 @@ fn reconcile_content_elements(
     // 1. Collect dropped old elements (skipping elements whose ancestor in this
     // group is already dropped; cross-group ancestor drops are pruned later in
     // `finalize_drops_with_moves` after all retained arms and moves are known).
-    let mut dropped_old: BTreeSet<ElementId> = BTreeSet::new();
+    let mut dropped_old: EncodedSet<ElementId> = EncodedSet::new();
     let mut drops: Vec<Write> = Vec::new();
     for &old_el in old_elements {
         if paired_old_to_new.contains_key(&old_el) {
@@ -2714,9 +2789,9 @@ fn reconcile_content_elements(
 
     // 2. Assign live engine IDs for every element in `new_elements` (in tree order:
     // parents before children).
-    let mut sub_matches: BTreeMap<ElementId, BTreeMap<u32, u32>> = BTreeMap::new();
-    let mut created_elements: BTreeSet<ElementId> = BTreeSet::new();
-    let mut created_sub_objects: BTreeMap<ElementId, BTreeSet<u32>> = BTreeMap::new();
+    let mut sub_matches: EncodedMap<ElementId, EncodedMap<u32, u32>> = EncodedMap::new();
+    let mut created_elements: EncodedSet<ElementId> = EncodedSet::new();
+    let mut created_sub_objects: EncodedMap<ElementId, EncodedSet<u32>> = EncodedMap::new();
     for &new_el in new_elements {
         let new_objs = new_t
             .element_objects_of(new_el)
@@ -2738,7 +2813,7 @@ fn reconcile_content_elements(
 
             // Drop unmatched old sub-objects (guaranteed independently droppable
             // by `match_element_in_place`; skip descendants of dropped sub-objects).
-            let mut dropped_sub: BTreeSet<u32> = BTreeSet::new();
+            let mut dropped_sub: EncodedSet<u32> = EncodedSet::new();
             for (old_pos, old_obj) in (0u32..).zip(old_objs).skip(1) {
                 if old_matched.contains(&old_pos) {
                     continue;
@@ -2760,7 +2835,7 @@ fn reconcile_content_elements(
             // Assign engine IDs for new_el's objects: parentless defs pool once
             // per artboard owner; matched objects keep old ID; new get fresh ID.
             let mut ids = Vec::with_capacity(new_objs.len());
-            let mut fresh_subs = BTreeSet::new();
+            let mut fresh_subs = EncodedSet::new();
             for (new_pos, new_obj) in (0u32..).zip(new_objs) {
                 if new_pos > 0 && new_obj.parent.is_none() {
                     let def_key = ElementObjectId(new_row.objects.start.saturating_add(new_pos));
@@ -2850,7 +2925,7 @@ fn reconcile_content_elements(
     }
 
     // Resolve target parent for newly created element roots in `new_elements`.
-    let mut desired_parent: BTreeMap<u64, ParentKey> = BTreeMap::new();
+    let mut desired_parent: CompactMap<u64, ParentKey> = CompactMap::new();
     for &new_el in new_elements {
         if !created_elements.contains(&new_el) {
             continue;
@@ -2887,7 +2962,7 @@ fn reconcile_content_elements(
                 .ok_or_else(|| AdoptRefused::MachineRejected("new element parent unresolved".to_owned()))?;
             created_root_ids_out.insert(root_id);
 
-            let mut sub_last: BTreeMap<u32, u64> = BTreeMap::new();
+            let mut sub_last: EncodedMap<u32, u64> = EncodedMap::new();
             for (pos, obj) in (0u32..).zip(new_objs) {
                 if pooled_skip_out.contains(&(new_el, pos)) {
                     continue;
@@ -2929,7 +3004,7 @@ fn reconcile_content_elements(
                 .ok_or_else(|| AdoptRefused::MachineRejected("missing old live element IDs".to_owned()))?;
             let pos_map = sub_matches.get(&new_el);
             let fresh_subs = created_sub_objects.get(&new_el);
-            let mut sub_last: BTreeMap<u32, u64> = BTreeMap::new();
+            let mut sub_last: EncodedMap<u32, u64> = EncodedMap::new();
 
             for (new_pos, obj) in (0u32..).zip(new_objs) {
                 if pooled_skip_out.contains(&(new_el, new_pos)) {
@@ -3011,11 +3086,16 @@ fn reconcile_content_elements(
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct StepPathKey(Vec<(u32, String)>);
+type StepPathKey = String;
 
 fn step_path_key(ep: &[Step]) -> StepPathKey {
-    StepPathKey(ep.iter().map(|s| (s.region.0, format!("{:?}", s.key))).collect())
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    for s in ep {
+        let key_str = format!("{:?}", s.key);
+        let _ = write!(out, "{}:{}:{};", s.region.0, key_str.len(), key_str);
+    }
+    out
 }
 
 /// Complete engine parent -> ordered child root IDs map for one mounted
@@ -3026,8 +3106,8 @@ struct TreeChildOrder {
     /// Parents discovered in strict parent-before-child order so reparenting
     /// moves never introduce transient cycles.
     parent_keys: Vec<(StepPathKey, Vec<Step>, ParentKey)>,
-    children: BTreeMap<(StepPathKey, ParentKey), Vec<u64>>,
-    parent_of: BTreeMap<(StepPathKey, u64), ParentKey>,
+    children: CompactMap<StepPathKey, EncodedMap<ParentKey, Vec<u64>>>,
+    parent_of: CompactMap<StepPathKey, CompactMap<u64, ParentKey>>,
 }
 
 enum SeatedOrderItem {
@@ -3036,10 +3116,10 @@ enum SeatedOrderItem {
     PlacedNode(u32),
 }
 
-type TreeNodeInfo<'a> = (ComponentId, &'a ComponentView, &'a BTreeMap<ElementId, Vec<u64>>);
-type SeatedElementsByHolder = BTreeMap<(Option<u32>, ObjectId), Vec<(Option<ObjectId>, u32, ElementId)>>;
-type SeatedRegionsByHolder = BTreeMap<(Option<u32>, ObjectId), Vec<(usize, RegionId, Seat)>>;
-type HolderResolver<'a> = &'a dyn Fn(ObjectId, &BTreeMap<ElementId, Vec<u64>>) -> Option<ObjectRef>;
+type TreeNodeInfo<'a> = (ComponentId, &'a ComponentView, &'a EncodedMap<ElementId, Vec<u64>>);
+type SeatedElementsByHolder = EncodedMap<(Option<u32>, ObjectId), Vec<(Option<ObjectId>, u32, ElementId)>>;
+type SeatedRegionsByHolder = EncodedMap<(Option<u32>, ObjectId), Vec<(usize, RegionId, Seat)>>;
+type HolderResolver<'a> = &'a dyn Fn(ObjectId, &EncodedMap<ElementId, Vec<u64>>) -> Option<ObjectRef>;
 
 struct TreeOrderCtx<'a> {
     plan: &'a Plan,
@@ -3047,13 +3127,13 @@ struct TreeOrderCtx<'a> {
     root_state: &'a ComponentView,
     nested: &'a [Nested],
     node_comps: &'a [Option<ComponentId>],
-    root_elem_ids: &'a BTreeMap<ElementId, Vec<u64>>,
-    node_elem_ids: &'a [BTreeMap<ElementId, Vec<u64>>],
+    root_elem_ids: &'a EncodedMap<ElementId, Vec<u64>>,
+    node_elem_ids: &'a [EncodedMap<ElementId, Vec<u64>>],
     /// Direct children grouped by `(parent_node, region_id)` in `nested` order.
-    region_children: BTreeMap<(Option<u32>, RegionId), Vec<u32>>,
+    region_children: EncodedMap<(Option<u32>, RegionId), Vec<u32>>,
     /// Static `ElementAt::Under { element, position }` children of each made
     /// element sub-object, scoped to its owning node.
-    under_children: BTreeMap<(Option<u32>, ElementId, u32), Vec<ElementId>>,
+    under_children: EncodedMap<(Option<u32>, ElementId, u32), Vec<ElementId>>,
     /// Seated `ElementAt::Instance { holder, seat }` elements indexed once by
     /// `(node, holder)` so holder traversal stays O(N log N) on flat trees.
     seated_elements_by_holder: SeatedElementsByHolder,
@@ -3068,40 +3148,36 @@ impl<'a> TreeOrderCtx<'a> {
         root_state: &'a ComponentView,
         nested: &'a [Nested],
         node_comps: &'a [Option<ComponentId>],
-        root_elem_ids: &'a BTreeMap<ElementId, Vec<u64>>,
-        node_elem_ids: &'a [BTreeMap<ElementId, Vec<u64>>],
+        root_elem_ids: &'a EncodedMap<ElementId, Vec<u64>>,
+        node_elem_ids: &'a [EncodedMap<ElementId, Vec<u64>>],
     ) -> Self {
         let t = plan.tables();
-        let mut region_children: BTreeMap<(Option<u32>, RegionId), Vec<u32>> = BTreeMap::new();
+        let mut region_children: EncodedMap<(Option<u32>, RegionId), Vec<u32>> = EncodedMap::new();
         for (idx, node) in nested.iter().enumerate() {
-            if let Ok(idx_u32) = u32::try_from(idx) {
-                region_children
-                    .entry((node.parent, node.step.region))
-                    .or_default()
-                    .push(idx_u32);
+            if let Ok(idx_u32) = u32::try_from(idx)
+                && let Some(children) = region_children.get_or_default((node.parent, node.step.region))
+            {
+                children.push(idx_u32);
             }
         }
-        let mut under_children: BTreeMap<(Option<u32>, ElementId, u32), Vec<ElementId>> = BTreeMap::new();
-        let mut seated_elements_by_holder: SeatedElementsByHolder = BTreeMap::new();
-        let mut seated_regions_by_holder: SeatedRegionsByHolder = BTreeMap::new();
+        let mut under_children: EncodedMap<(Option<u32>, ElementId, u32), Vec<ElementId>> = EncodedMap::new();
+        let mut seated_elements_by_holder: SeatedElementsByHolder = EncodedMap::new();
+        let mut seated_regions_by_holder: SeatedRegionsByHolder = EncodedMap::new();
 
-        let mut index_node = |node_opt: Option<u32>, comp: ComponentId, elem_ids: &BTreeMap<ElementId, Vec<u64>>| {
-            for &el in elem_ids.keys() {
-                if let Some(ElementAt::Under { element, position }) = t.elements.get(el.index()).map(|r| r.at) {
-                    under_children
-                        .entry((node_opt, element, position))
-                        .or_default()
-                        .push(el);
+        let mut index_node = |node_opt: Option<u32>, comp: ComponentId, elem_ids: &EncodedMap<ElementId, Vec<u64>>| {
+            for el in elem_ids.keys() {
+                if let Some(ElementAt::Under { element, position }) = t.elements.get(el.index()).map(|r| r.at)
+                    && let Some(list) = under_children.get_or_default((node_opt, element, position))
+                {
+                    list.push(el);
                 }
             }
             for &el in plan.instance_content(comp) {
                 if elem_ids.contains_key(&el)
                     && let Some(ElementAt::Instance { holder, seat }) = t.elements.get(el.index()).map(|r| r.at)
+                    && let Some(list) = seated_elements_by_holder.get_or_default((node_opt, holder))
                 {
-                    seated_elements_by_holder
-                        .entry((node_opt, holder))
-                        .or_default()
-                        .push((seat.after, seat.order, el));
+                    list.push((seat.after, seat.order, el));
                 }
             }
             if let Some(comp_row) = t.components.get(comp.index())
@@ -3111,10 +3187,9 @@ impl<'a> TreeOrderCtx<'a> {
                     let Some(seat) = region.seat else { continue };
                     let Ok(k_u32) = u32::try_from(k) else { continue };
                     let region_id = RegionId(comp_row.regions.start.saturating_add(k_u32));
-                    seated_regions_by_holder
-                        .entry((node_opt, region.object))
-                        .or_default()
-                        .push((k, region_id, seat));
+                    if let Some(list) = seated_regions_by_holder.get_or_default((node_opt, region.object)) {
+                        list.push((k, region_id, seat));
+                    }
                 }
             }
         };
@@ -3160,7 +3235,7 @@ impl<'a> TreeOrderCtx<'a> {
         };
         let t = self.plan.tables();
         let ep_key = step_path_key(ep);
-        let mut holders: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut holders: EncodedSet<ObjectId> = EncodedSet::new();
         holders.insert(ObjectId(0));
         for &el in self.plan.instance_content(comp) {
             if let Some(ElementAt::Instance { holder, .. }) = t.elements.get(el.index()).map(|r| r.at)
@@ -3195,7 +3270,7 @@ impl<'a> TreeOrderCtx<'a> {
         }
 
         let mut queue: VecDeque<OrderTask> = VecDeque::new();
-        let mut visited_holders: BTreeSet<(Option<u32>, ObjectId, ParentKey)> = BTreeSet::new();
+        let mut visited_holders: EncodedMap<(Option<u32>, ObjectId), EncodedSet<ParentKey>> = EncodedMap::new();
         for holder in holders {
             queue.push_back(OrderTask::Holder {
                 node,
@@ -3211,7 +3286,10 @@ impl<'a> TreeOrderCtx<'a> {
                     holder: root_holder,
                     parent_key,
                 } => {
-                    if !visited_holders.insert((root_node, root_holder, parent_key)) {
+                    let is_new_holder = visited_holders
+                        .get_or_default((root_node, root_holder))
+                        .is_some_and(|seen| seen.insert(parent_key));
+                    if !is_new_holder {
                         continue;
                     }
                     let mut inline_stack: Vec<InlineStep> = vec![InlineStep::Holder {
@@ -3219,7 +3297,7 @@ impl<'a> TreeOrderCtx<'a> {
                         holder: root_holder,
                     }];
                     let mut emitted_elements: Vec<(Option<u32>, ElementId)> = Vec::new();
-                    let mut visited_inline: BTreeSet<(Option<u32>, ObjectId)> = BTreeSet::new();
+                    let mut visited_inline: EncodedSet<(Option<u32>, ObjectId)> = EncodedSet::new();
 
                     while let Some(step) = inline_stack.pop() {
                         match step {
@@ -3230,12 +3308,22 @@ impl<'a> TreeOrderCtx<'a> {
                                 let Some(&root_id) = elem_ids.get(&el).and_then(|ids| ids.first()) else {
                                     continue;
                                 };
-                                let key = (ep_key.clone(), parent_key);
-                                if !out.children.contains_key(&key) {
+                                let is_new_parent = out
+                                    .children
+                                    .get(ep_key.as_str())
+                                    .and_then(|by_parent| by_parent.get(&parent_key))
+                                    .is_none();
+                                if is_new_parent {
                                     out.parent_keys.push((ep_key.clone(), ep.to_vec(), parent_key));
                                 }
-                                out.children.entry(key).or_default().push(root_id);
-                                out.parent_of.insert((ep_key.clone(), root_id), parent_key);
+                                if let Some(by_parent) = out.children.get_or_default(ep_key.clone())
+                                    && let Some(kids) = by_parent.get_or_default(parent_key)
+                                {
+                                    kids.push(root_id);
+                                }
+                                if let Some(by_id) = out.parent_of.get_or_default(ep_key.clone()) {
+                                    by_id.insert(root_id, parent_key);
+                                }
                                 emitted_elements.push((n, el));
                             }
                             InlineStep::InlineArm { node: n, arm_id } => {
@@ -3246,12 +3334,22 @@ impl<'a> TreeOrderCtx<'a> {
                                     if matches!(t.elements.get(arm_el.index()).map(|r| r.at), Some(ElementAt::Arm(_)))
                                         && let Some(&root_id) = elem_ids.get(&arm_el).and_then(|ids| ids.first())
                                     {
-                                        let key = (ep_key.clone(), parent_key);
-                                        if !out.children.contains_key(&key) {
+                                        let is_new_parent = out
+                                            .children
+                                            .get(ep_key.as_str())
+                                            .and_then(|by_parent| by_parent.get(&parent_key))
+                                            .is_none();
+                                        if is_new_parent {
                                             out.parent_keys.push((ep_key.clone(), ep.to_vec(), parent_key));
                                         }
-                                        out.children.entry(key).or_default().push(root_id);
-                                        out.parent_of.insert((ep_key.clone(), root_id), parent_key);
+                                        if let Some(by_parent) = out.children.get_or_default(ep_key.clone())
+                                            && let Some(kids) = by_parent.get_or_default(parent_key)
+                                        {
+                                            kids.push(root_id);
+                                        }
+                                        if let Some(by_id) = out.parent_of.get_or_default(ep_key.clone()) {
+                                            by_id.insert(root_id, parent_key);
+                                        }
                                         emitted_elements.push((n, arm_el));
                                     }
                                 }
@@ -3269,14 +3367,13 @@ impl<'a> TreeOrderCtx<'a> {
                                     .and_then(|(h_el, h_pos)| self.under_children.get(&(n, h_el, h_pos)))
                                     .map_or(&[], Vec::as_slice);
 
-                                let mut seated_by_after: BTreeMap<Option<ObjectId>, Vec<(u32, SeatedOrderItem)>> =
-                                    BTreeMap::new();
+                                let mut seated_by_after: EncodedMap<Option<ObjectId>, Vec<(u32, SeatedOrderItem)>> =
+                                    EncodedMap::new();
                                 if let Some(seated_els) = self.seated_elements_by_holder.get(&(n, h)) {
                                     for &(after, order, el) in seated_els {
-                                        seated_by_after
-                                            .entry(after)
-                                            .or_default()
-                                            .push((order, SeatedOrderItem::Element(el)));
+                                        if let Some(bucket) = seated_by_after.get_or_default(after) {
+                                            bucket.push((order, SeatedOrderItem::Element(el)));
+                                        }
                                     }
                                 }
                                 if let Some(seated_regs) = self.seated_regions_by_holder.get(&(n, h))
@@ -3293,10 +3390,9 @@ impl<'a> TreeOrderCtx<'a> {
                                                 && let Some(rows) = self.region_children.get(&(n, region_id))
                                             {
                                                 for &row_idx in rows {
-                                                    seated_by_after
-                                                        .entry(seat.after)
-                                                        .or_default()
-                                                        .push((seat.order, SeatedOrderItem::PlacedNode(row_idx)));
+                                                    if let Some(bucket) = seated_by_after.get_or_default(seat.after) {
+                                                        bucket.push((seat.order, SeatedOrderItem::PlacedNode(row_idx)));
+                                                    }
                                                 }
                                             }
                                             continue;
@@ -3311,11 +3407,9 @@ impl<'a> TreeOrderCtx<'a> {
                                                         .nested
                                                         .get(child_idx as usize)
                                                         .is_some_and(|cn| cn.step.key == Key::Arm(arm_pos))
+                                                        && let Some(bucket) = seated_by_after.get_or_default(seat.after)
                                                     {
-                                                        seated_by_after
-                                                            .entry(seat.after)
-                                                            .or_default()
-                                                            .push((seat.order, SeatedOrderItem::PlacedNode(child_idx)));
+                                                        bucket.push((seat.order, SeatedOrderItem::PlacedNode(child_idx)));
                                                     }
                                                 }
                                             }
@@ -3324,10 +3418,9 @@ impl<'a> TreeOrderCtx<'a> {
                                         let Some(arm_id) = region.arms.nth(arm_pos) else { continue };
                                         let Some(arm_row) = t.arms.get(arm_id.index()) else { continue };
                                         if arm_row.is_created_object() {
-                                            seated_by_after
-                                                .entry(seat.after)
-                                                .or_default()
-                                                .push((seat.order, SeatedOrderItem::InlineArm(arm_id)));
+                                            if let Some(bucket) = seated_by_after.get_or_default(seat.after) {
+                                                bucket.push((seat.order, SeatedOrderItem::InlineArm(arm_id)));
+                                            }
                                         } else if arm_row.is_placed()
                                             && let Some(children) = self.region_children.get(&(n, region_id))
                                         {
@@ -3336,19 +3429,17 @@ impl<'a> TreeOrderCtx<'a> {
                                                     .nested
                                                     .get(child_idx as usize)
                                                     .is_some_and(|cn| cn.step.key == Key::Arm(arm_pos))
+                                                    && let Some(bucket) = seated_by_after.get_or_default(seat.after)
                                                 {
-                                                    seated_by_after
-                                                        .entry(seat.after)
-                                                        .or_default()
-                                                        .push((seat.order, SeatedOrderItem::PlacedNode(child_idx)));
+                                                    bucket.push((seat.order, SeatedOrderItem::PlacedNode(child_idx)));
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                for items in seated_by_after.values_mut() {
+                                seated_by_after.for_each_mut(|_, items| {
                                     items.sort_by_key(|(order, _)| *order);
-                                }
+                                });
 
                                 // Build ordered sequence of inline steps left-to-right, then push
                                 // in reverse onto the LIFO stack so they pop in exact left-to-right order.
@@ -3416,14 +3507,25 @@ impl<'a> TreeOrderCtx<'a> {
                                 parent_key: ParentKey::Id(obj_id),
                             });
                         } else if let Some(under) = self.under_children.get(&(n, el, pos)) {
-                            let sub_key = (ep_key.clone(), ParentKey::Id(obj_id));
+                            let sub_parent = ParentKey::Id(obj_id);
                             for &child_el in under {
                                 if let Some(&root_id) = elem_ids.get(&child_el).and_then(|cids| cids.first()) {
-                                    if !out.children.contains_key(&sub_key) {
-                                        out.parent_keys.push((ep_key.clone(), ep.to_vec(), ParentKey::Id(obj_id)));
+                                    let is_new_parent = out
+                                        .children
+                                        .get(ep_key.as_str())
+                                        .and_then(|by_parent| by_parent.get(&sub_parent))
+                                        .is_none();
+                                    if is_new_parent {
+                                        out.parent_keys.push((ep_key.clone(), ep.to_vec(), sub_parent));
                                     }
-                                    out.children.entry(sub_key.clone()).or_default().push(root_id);
-                                    out.parent_of.insert((ep_key.clone(), root_id), ParentKey::Id(obj_id));
+                                    if let Some(by_parent) = out.children.get_or_default(ep_key.clone())
+                                        && let Some(kids) = by_parent.get_or_default(sub_parent)
+                                    {
+                                        kids.push(root_id);
+                                    }
+                                    if let Some(by_id) = out.parent_of.get_or_default(ep_key.clone()) {
+                                        by_id.insert(root_id, sub_parent);
+                                    }
                                     queue.push_back(OrderTask::ElementSubObjects { node: n, el: child_el });
                                 }
                             }
@@ -3443,7 +3545,7 @@ impl<'a> TreeOrderCtx<'a> {
 /// `DropInsideDrop` or `DropTwice` and never leaks deleted descendants.
 fn finalize_drops_with_moves(
     old_order: &TreeChildOrder,
-    old_sub_object_root: &BTreeMap<(StepPathKey, u64), u64>,
+    old_sub_object_root: &CompactMap<StepPathKey, CompactMap<u64, u64>>,
     inst_writes: &mut AdoptWrites,
 ) {
     if inst_writes.drops.is_empty() {
@@ -3453,11 +3555,11 @@ fn finalize_drops_with_moves(
     // 1. Deduplicate drops by `(engine_path, id)`, keeping the first entry
     //    (or preferring an exit-animated drop if both appear).
     let mut deduped: Vec<Write> = Vec::with_capacity(inst_writes.drops.len());
-    let mut seen_idx: BTreeMap<(StepPathKey, u64), usize> = BTreeMap::new();
+    let mut seen_idx: CompactMap<StepPathKey, CompactMap<u64, usize>> = CompactMap::new();
     for w in core::mem::take(&mut inst_writes.drops) {
         if let Write::Drop { ref at, id, ref exit } = w {
-            let key = (step_path_key(at), id);
-            if let Some(&pos) = seen_idx.get(&key) {
+            let ep_key = step_path_key(at);
+            if let Some(&pos) = seen_idx.get(ep_key.as_str()).and_then(|m| m.get(&id)) {
                 if exit.is_some()
                     && let Some(slot) = deduped.get_mut(pos)
                 {
@@ -3465,7 +3567,9 @@ fn finalize_drops_with_moves(
                 }
                 continue;
             }
-            seen_idx.insert(key, deduped.len());
+            if let Some(by_id) = seen_idx.get_or_default(ep_key) {
+                by_id.insert(id, deduped.len());
+            }
         }
         deduped.push(w);
     }
@@ -3474,39 +3578,49 @@ fn finalize_drops_with_moves(
     //    `old_order.parent_of`.
     let mut post_move_parent = old_order.parent_of.clone();
     for w in &inst_writes.moves {
-        if let Write::MoveId { at, id, parent, .. } = w {
-            post_move_parent.insert((step_path_key(at), *id), ParentKey::from(*parent));
+        if let Write::MoveId { at, id, parent, .. } = w
+            && let Some(by_id) = post_move_parent.get_or_default(step_path_key(at))
+        {
+            by_id.insert(*id, ParentKey::from(*parent));
         }
     }
 
-    let mut dropped_roots: BTreeSet<(StepPathKey, u64)> = BTreeSet::new();
+    let mut dropped_roots: CompactMap<StepPathKey, CompactSet<u64>> = CompactMap::new();
     for w in &deduped {
-        if let Write::Drop { at, id, .. } = w {
-            dropped_roots.insert((step_path_key(at), *id));
+        if let Write::Drop { at, id, .. } = w
+            && let Some(set) = dropped_roots.get_or_default(step_path_key(at))
+        {
+            set.insert(*id);
         }
     }
 
-    let has_ancestor_in = |parent_map: &BTreeMap<(StepPathKey, u64), ParentKey>,
-                           roots: &BTreeSet<(StepPathKey, u64)>,
-                           ep_key: &StepPathKey,
+    let has_ancestor_in = |parent_map: &CompactMap<StepPathKey, CompactMap<u64, ParentKey>>,
+                           roots: &CompactMap<StepPathKey, CompactSet<u64>>,
+                           ep_key: &str,
                            id: u64|
      -> bool {
+        let Some(ep_roots) = roots.get(ep_key) else {
+            return false;
+        };
         let mut cur = id;
-        if let Some(&owner_root) = old_sub_object_root.get(&(ep_key.clone(), cur)) {
-            if roots.contains(&(ep_key.clone(), owner_root)) {
+        if let Some(&owner_root) = old_sub_object_root.get(ep_key).and_then(|m| m.get(&cur)) {
+            if ep_roots.contains(&owner_root) {
                 return true;
             }
             cur = owner_root;
         }
-        let mut visited: BTreeSet<u64> = BTreeSet::new();
+        let Some(ep_parents) = parent_map.get(ep_key) else {
+            return false;
+        };
+        let mut visited: CompactSet<u64> = CompactSet::new();
         while visited.insert(cur) {
-            let Some(&parent_key) = parent_map.get(&(ep_key.clone(), cur)) else {
+            let Some(&parent_key) = ep_parents.get(&cur) else {
                 break;
             };
             let ParentKey::Id(pid) = parent_key else {
                 break;
             };
-            if roots.contains(&(ep_key.clone(), pid)) {
+            if ep_roots.contains(&pid) {
                 return true;
             }
             cur = pid;
@@ -3519,7 +3633,7 @@ fn finalize_drops_with_moves(
     for w in deduped {
         if let Write::Drop { ref at, id, .. } = w {
             let ep_key = step_path_key(at);
-            if has_ancestor_in(&post_move_parent, &dropped_roots, &ep_key, id) {
+            if has_ancestor_in(&post_move_parent, &dropped_roots, ep_key.as_str(), id) {
                 continue;
             }
         }
@@ -3533,10 +3647,12 @@ fn finalize_drops_with_moves(
     let mut remaining = surviving;
     let mut first_wave = true;
     while !remaining.is_empty() {
-        let mut rem_roots: BTreeSet<(StepPathKey, u64)> = BTreeSet::new();
+        let mut rem_roots: CompactMap<StepPathKey, CompactSet<u64>> = CompactMap::new();
         for w in &remaining {
-            if let Write::Drop { at, id, .. } = w {
-                rem_roots.insert((step_path_key(at), *id));
+            if let Write::Drop { at, id, .. } = w
+                && let Some(set) = rem_roots.get_or_default(step_path_key(at))
+            {
+                set.insert(*id);
             }
         }
         let mut wave: Vec<Write> = Vec::new();
@@ -3544,7 +3660,7 @@ fn finalize_drops_with_moves(
         for w in remaining {
             if let Write::Drop { ref at, id, .. } = w {
                 let ep_key = step_path_key(at);
-                if has_ancestor_in(&old_order.parent_of, &rem_roots, &ep_key, id) {
+                if has_ancestor_in(&old_order.parent_of, &rem_roots, ep_key.as_str(), id) {
                     deferred.push(w);
                     continue;
                 }
@@ -3572,7 +3688,7 @@ fn finalize_drops_with_moves(
 fn drop_exit_for_old_element(
     old_plan: &Plan,
     old_el: ElementId,
-    old_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    old_elem_ids: &EncodedMap<ElementId, Vec<u64>>,
     old_exit_defs: &[(ExitAnimationId, u64)],
     old_remap: &IdRemap,
 ) -> Option<DropExit> {
@@ -3612,22 +3728,22 @@ fn inline_arm_has_live_continuity(
     old_comp: ComponentId,
     old_state: &ComponentView,
     old_arm_els: &[ElementId],
-    old_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    old_elem_ids: &EncodedMap<ElementId, Vec<u64>>,
     old_placing_arms: &[ArmId],
     new_plan: &Plan,
     new_comp: ComponentId,
     new_arm_els: &[ElementId],
     new_placing_arms: &[ArmId],
-    region_map: &BTreeMap<usize, usize>,
+    region_map: &EncodedMap<usize, usize>,
     pairs: &PairIndex,
-    ended_motion_elements: &BTreeSet<ElementId>,
+    ended_motion_elements: &EncodedSet<ElementId>,
 ) -> Result<bool, AdoptRefused> {
     let old_t = old_plan.tables();
-    let new_set: BTreeSet<ElementId> = new_arm_els.iter().copied().collect();
+    let new_set: EncodedSet<ElementId> = new_arm_els.iter().copied().collect();
     let old_bound_all = bound_properties_in_component_with(old_plan, old_comp, old_placing_arms, true);
     let new_bound_all = bound_properties_in_component_with(new_plan, new_comp, new_placing_arms, true);
 
-    let mut paired_in_arm: BTreeSet<ElementId> = BTreeSet::new();
+    let mut paired_in_arm: EncodedSet<ElementId> = EncodedSet::new();
     for &old_el in old_arm_els {
         if ended_motion_elements.contains(&old_el) {
             continue;
@@ -3659,7 +3775,7 @@ fn inline_arm_has_live_continuity(
 
     // Also preserve continuity when a migrated sub-region (nested `if`/component)
     // is hosted under one of `old_arm_els`.
-    let old_arm_set: BTreeSet<ElementId> = old_arm_els.iter().copied().collect();
+    let old_arm_set: EncodedSet<ElementId> = old_arm_els.iter().copied().collect();
     if let Some(old_regions) = old_t.regions_of(old_comp) {
         for (other_k, other_reg) in old_regions.iter().enumerate() {
             if !region_map.contains_key(&other_k) {
@@ -3684,8 +3800,8 @@ fn collect_tree_child_orders(
     root_state: &ComponentView,
     nested: &[Nested],
     node_comps: &[Option<ComponentId>],
-    root_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
-    node_elem_ids: &[BTreeMap<ElementId, Vec<u64>>],
+    root_elem_ids: &EncodedMap<ElementId, Vec<u64>>,
+    node_elem_ids: &[EncodedMap<ElementId, Vec<u64>>],
 ) -> TreeChildOrder {
     let ctx = TreeOrderCtx::build(
         plan,
@@ -3698,8 +3814,8 @@ fn collect_tree_child_orders(
     );
     let mut out = TreeChildOrder {
         parent_keys: Vec::new(),
-        children: BTreeMap::new(),
-        parent_of: BTreeMap::new(),
+        children: CompactMap::new(),
+        parent_of: CompactMap::new(),
     };
     ctx.walk_artboard_node(None, &[], &mut out);
     for idx in 0..nested.len() {
@@ -3725,36 +3841,47 @@ fn collect_tree_child_orders(
 fn reconcile_tree_sibling_order(
     old_order: &TreeChildOrder,
     new_order: &TreeChildOrder,
-    created_root_ids: &BTreeSet<u64>,
+    created_root_ids: &CompactSet<u64>,
     writes_out: &mut AdoptWrites,
 ) {
-    let mut stationary_by_parent: BTreeMap<(StepPathKey, ParentKey), BTreeSet<u64>> = BTreeMap::new();
-    let mut eligible_anchors: BTreeMap<(StepPathKey, ParentKey), BTreeSet<u64>> = BTreeMap::new();
+    let mut stationary_by_parent: CompactMap<StepPathKey, EncodedMap<ParentKey, CompactSet<u64>>> = CompactMap::new();
+    let mut eligible_anchors: CompactMap<StepPathKey, EncodedMap<ParentKey, CompactSet<u64>>> = CompactMap::new();
 
     for (ep_key, _, parent_key) in &new_order.parent_keys {
-        let map_key = (ep_key.clone(), *parent_key);
-        let Some(desired) = new_order.children.get(&map_key) else { continue };
-        let desired_pos: BTreeMap<u64, usize> = desired.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-        let old_kids = old_order.children.get(&map_key).map_or(&[][..], Vec::as_slice);
+        let Some(desired) = new_order.children.get(ep_key.as_str()).and_then(|m| m.get(parent_key)) else {
+            continue;
+        };
+        let desired_pos: CompactMap<u64, usize> = desired.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let old_kids = old_order
+            .children
+            .get(ep_key.as_str())
+            .and_then(|m| m.get(parent_key))
+            .map_or(&[][..], Vec::as_slice);
+        let old_parents = old_order.parent_of.get(ep_key.as_str());
+        let new_parents = new_order.parent_of.get(ep_key.as_str());
         let mut kept_staying_positions: Vec<usize> = Vec::new();
         for &id in old_kids {
             if !created_root_ids.contains(&id)
-                && old_order.parent_of.get(&(ep_key.clone(), id)) == Some(parent_key)
-                && new_order.parent_of.get(&(ep_key.clone(), id)) == Some(parent_key)
+                && old_parents.and_then(|m| m.get(&id)) == Some(parent_key)
+                && new_parents.and_then(|m| m.get(&id)) == Some(parent_key)
                 && let Some(&pos) = desired_pos.get(&id)
             {
                 kept_staying_positions.push(pos);
             }
         }
         let stationary_pos = lis_elements(&kept_staying_positions);
-        let mut stationary_ids = BTreeSet::new();
+        let mut stationary_ids = CompactSet::new();
         for pos in stationary_pos {
             if let Some(&id) = desired.get(pos) {
                 stationary_ids.insert(id);
             }
         }
-        eligible_anchors.insert(map_key.clone(), stationary_ids.clone());
-        stationary_by_parent.insert(map_key, stationary_ids);
+        if let Some(by_parent) = eligible_anchors.get_or_default(ep_key.clone()) {
+            by_parent.insert(*parent_key, stationary_ids.clone());
+        }
+        if let Some(by_parent) = stationary_by_parent.get_or_default(ep_key.clone()) {
+            by_parent.insert(*parent_key, stationary_ids);
+        }
     }
 
     // Patch `after` on every newly created element root in batch create order.
@@ -3768,11 +3895,13 @@ fn reconcile_tree_sibling_order(
         } = write
             && created_root_ids.contains(id)
         {
-            let map_key = (step_path_key(at), ParentKey::from(*parent_ref));
-            if let Some(desired) = new_order.children.get(&map_key)
+            let ep_key = step_path_key(at);
+            let parent_key = ParentKey::from(*parent_ref);
+            if let Some(desired) = new_order.children.get(ep_key.as_str()).and_then(|m| m.get(&parent_key))
                 && let Some(pos) = desired.iter().position(|&x| x == *id)
+                && let Some(by_parent) = eligible_anchors.get_or_default(ep_key)
+                && let Some(eligible) = by_parent.get_or_default(parent_key)
             {
-                let eligible = eligible_anchors.entry(map_key).or_default();
                 let anchor = desired
                     .get(..pos)
                     .and_then(|prefix| prefix.iter().rev().find(|&&sib| eligible.contains(&sib)).copied());
@@ -3785,10 +3914,14 @@ fn reconcile_tree_sibling_order(
     // Emit `MoveId` in strict parent-before-child order ONLY for kept
     // non-stationary or reparented element roots.
     for (ep_key, ep, parent_key) in &new_order.parent_keys {
-        let map_key = (ep_key.clone(), *parent_key);
-        let Some(desired) = new_order.children.get(&map_key) else { continue };
-        let empty = BTreeSet::new();
-        let stationary = stationary_by_parent.get(&map_key).unwrap_or(&empty);
+        let Some(desired) = new_order.children.get(ep_key.as_str()).and_then(|m| m.get(parent_key)) else {
+            continue;
+        };
+        let empty = CompactSet::new();
+        let stationary = stationary_by_parent
+            .get(ep_key.as_str())
+            .and_then(|m| m.get(parent_key))
+            .unwrap_or(&empty);
         for (pos, &id) in desired.iter().enumerate() {
             if created_root_ids.contains(&id) || stationary.contains(&id) {
                 continue;
@@ -3855,13 +3988,13 @@ fn preserve_written_bindings(
     old_plan: &Plan,
     old_comp: ComponentId,
     old_state: &ComponentView,
-    old_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    old_elem_ids: &EncodedMap<ElementId, Vec<u64>>,
     old_placing_arms: &[ArmId],
     new_plan: &Plan,
     new_comp: ComponentId,
-    new_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    new_elem_ids: &EncodedMap<ElementId, Vec<u64>>,
     new_placing_arms: &[ArmId],
-    new_obj_was_created: &BTreeSet<u64>,
+    new_obj_was_created: &CompactSet<u64>,
 ) -> Vec<Option<Value>> {
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
@@ -3882,8 +4015,8 @@ fn preserve_written_bindings(
 
     // Index old bindings by their resolved live engine `(id, property)` target signature,
     // along with each target's old use-site override state.
-    let mut old_by_targets: BTreeMap<Vec<(u64, u16)>, &Value> = BTreeMap::new();
-    let mut old_site_overrides: BTreeMap<(u64, u16), SiteOverrideState> = BTreeMap::new();
+    let mut old_by_targets_entries: Vec<(Vec<(u64, u16)>, &Value)> = Vec::new();
+    let mut old_site_overrides: EncodedMap<(u64, u16), SiteOverrideState> = EncodedMap::new();
     for (offset, old_b) in (0u32..).zip(old_bindings) {
         if old_b.when != When::Changes {
             continue;
@@ -3906,7 +4039,7 @@ fn preserve_written_bindings(
                 sig = None;
                 break;
             };
-            old_site_overrides.entry((id, target.property)).or_insert_with(|| {
+            let _ = old_site_overrides.get_or_insert_with((id, target.property), || {
                 site_override_state(old_plan, old_placing_arms, target.element, target.position, target.property)
             });
             if let Some(vec) = sig.as_mut() {
@@ -3915,9 +4048,13 @@ fn preserve_written_bindings(
         }
         if let Some(mut sig) = sig {
             sig.sort_unstable();
-            old_by_targets.entry(sig).or_insert(val);
+            old_by_targets_entries.push((sig, val));
         }
     }
+    // Reverse before `from_unsorted_vec` (which keeps the last duplicate) so
+    // the first binding for each signature wins, matching `entry().or_insert`.
+    old_by_targets_entries.reverse();
+    let old_by_targets = SortedVecMap::from_unsorted_vec(old_by_targets_entries);
 
     for (offset, new_b) in (0u32..).zip(new_bindings) {
         if new_b.when != When::Changes {
@@ -3977,7 +4114,7 @@ fn drop_old_subtree_elements(
     old_plan: &Plan,
     old_comp: ComponentId,
     old_state: &ComponentView,
-    old_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    old_elem_ids: &EncodedMap<ElementId, Vec<u64>>,
     engine_path: &[Step],
     exit_ctx: Option<(&[(ExitAnimationId, u64)], &IdRemap)>,
     writes_out: &mut Vec<Write>,
@@ -4047,7 +4184,7 @@ fn reconcile_inline_arms(
     old_plan: &Plan,
     old_comp: ComponentId,
     old_state: &ComponentView,
-    old_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    old_elem_ids: &EncodedMap<ElementId, Vec<u64>>,
     old_placing: &[ArmId],
     old_exits: &[(ExitAnimationId, u64)],
     old_remap: &IdRemap,
@@ -4060,9 +4197,9 @@ fn reconcile_inline_arms(
     new_placing: &[ArmId],
     new_ep: &[Step],
     new_holder_fn: HolderResolver<'_>,
-    region_map: &BTreeMap<usize, usize>,
+    region_map: &EncodedMap<usize, usize>,
     pair_index: &PairIndex,
-    ended_motion_elements: &BTreeSet<ElementId>,
+    ended_motion_elements: &EncodedSet<ElementId>,
     props_known: bool,
     env: &Environment,
     place: Place,
@@ -4070,17 +4207,17 @@ fn reconcile_inline_arms(
     ab_owner_node: Option<u32>,
     is_empty_surface: bool,
     engine_next: &mut u64,
-    preseeded_shared_defs: &BTreeMap<ElementObjectId, u64>,
-    pooled_shared_defs: &mut BTreeMap<AbOwnerKey, BTreeMap<ElementObjectId, u64>>,
+    preseeded_shared_defs: &EncodedMap<ElementObjectId, u64>,
+    pooled_shared_defs: &mut EncodedMap<AbOwnerKey, EncodedMap<ElementObjectId, u64>>,
     comp_showing: &mut [Option<u32>],
-    comp_kept_old: &mut BTreeSet<ElementId>,
-    new_comp_elem_ids: &mut BTreeMap<ElementId, Vec<u64>>,
-    comp_created_objs: &mut BTreeSet<u64>,
-    all_created_root_ids: &mut BTreeSet<u64>,
-    live_exit_ids_by_ab: &mut BTreeMap<(AbOwnerKey, Option<u32>), BTreeSet<ExitAnimationId>>,
+    comp_kept_old: &mut EncodedSet<ElementId>,
+    new_comp_elem_ids: &mut EncodedMap<ElementId, Vec<u64>>,
+    comp_created_objs: &mut CompactSet<u64>,
+    all_created_root_ids: &mut CompactSet<u64>,
+    live_exit_ids_by_ab: &mut EncodedMap<AbOwnerKey, EncodedMap<Option<u32>, EncodedSet<ExitAnimationId>>>,
     groups_for_inst: &mut Vec<AssignedContentGroup>,
     inst_writes: &mut AdoptWrites,
-) -> Result<BTreeSet<usize>, AdoptRefused> {
+) -> Result<EncodedSet<usize>, AdoptRefused> {
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
     let old_regions = old_t.regions_of(old_comp).unwrap_or(&[]);
@@ -4104,8 +4241,8 @@ fn reconcile_inline_arms(
         (depth, old_k)
     });
 
-    let mut hiding_old_regions: BTreeSet<usize> = BTreeSet::new();
-    let mut hiding_new_regions: BTreeSet<usize> = BTreeSet::new();
+    let mut hiding_old_regions: EncodedSet<usize> = EncodedSet::new();
+    let mut hiding_new_regions: EncodedSet<usize> = EncodedSet::new();
 
     for old_k in order {
         let Some(old_reg) = old_regions.get(old_k) else { continue };
@@ -4231,8 +4368,10 @@ fn reconcile_inline_arms(
             }
             let new_arm_els = new_plan.arm_content(new_arm_id);
             let mut arm_shared_defs = Vec::new();
-            let mut arm_pooled_skip = BTreeSet::new();
-            let ab_pool = pooled_shared_defs.entry(ab_key).or_default();
+            let mut arm_pooled_skip = EncodedSet::new();
+            let Some(ab_pool) = pooled_shared_defs.get_or_default(ab_key) else {
+                return Err(AdoptRefused::MachineRejected("shared def pool capacity exceeded".to_owned()));
+            };
             reconcile_content_elements(
                 old_plan,
                 old_comp,
@@ -4258,12 +4397,14 @@ fn reconcile_inline_arms(
                 &mut arm_shared_defs,
                 inst_writes,
             )?;
-            let ab_exits = live_exit_ids_by_ab
-                .entry((ab_key, if is_empty_surface { None } else { ab_owner_node }))
-                .or_default();
-            for &el in new_arm_els {
-                if let Some(exit_id) = new_plan.element_exit(el) {
-                    ab_exits.insert(exit_id);
+            let exit_node = if is_empty_surface { None } else { ab_owner_node };
+            if let Some(by_node) = live_exit_ids_by_ab.get_or_default(ab_key)
+                && let Some(ab_exits) = by_node.get_or_default(exit_node)
+            {
+                for &el in new_arm_els {
+                    if let Some(exit_id) = new_plan.element_exit(el) {
+                        ab_exits.insert(exit_id);
+                    }
                 }
             }
             groups_for_inst.push(AssignedContentGroup {
@@ -4311,15 +4452,15 @@ fn collect_ended_motion_elements(
     old_plan: &Plan,
     old_comp: ComponentId,
     old_state: &ComponentView,
-    old_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    old_elem_ids: &EncodedMap<ElementId, Vec<u64>>,
     old_remap: &IdRemap,
     new_plan: &Plan,
     new_comp: ComponentId,
     pair_index: &PairIndex,
-) -> BTreeSet<ElementId> {
+) -> EncodedSet<ElementId> {
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
-    let mut dirty: BTreeSet<ElementId> = BTreeSet::new();
+    let mut dirty: EncodedSet<ElementId> = EncodedSet::new();
 
     let old_first_motion = old_t.motions.partition_point(|row| row.component < old_comp);
     let new_first_motion = new_t.motions.partition_point(|row| row.component < new_comp);
@@ -4446,12 +4587,12 @@ fn collect_ended_motion_elements(
     if let Some(ce) = &old_state.carry_easing
         && ce.motion != 0
     {
-        let carry_targets: BTreeSet<u64> = ce
+        let carry_targets: CompactSet<u64> = ce
             .tracks
             .iter()
             .map(|tr| old_remap.to_engine(tr.target))
             .collect();
-        for (&el, ids) in old_elem_ids {
+        for (el, ids) in old_elem_ids.iter() {
             if ids.iter().any(|id| carry_targets.contains(id)) {
                 dirty.insert(el);
             }
@@ -4497,8 +4638,8 @@ fn stop_old_motions(old_state: &ComponentView, old_remap: &IdRemap, engine_path:
 /// ID to at most one canonical machine ID.
 fn build_group_live_ids(
     elements: &[ElementId],
-    elem_ids: &BTreeMap<ElementId, Vec<u64>>,
-    pooled_skip: &BTreeSet<(ElementId, u32)>,
+    elem_ids: &EncodedMap<ElementId, Vec<u64>>,
+    pooled_skip: &EncodedSet<(ElementId, u32)>,
 ) -> Vec<Option<u64>> {
     let mut live_ids = Vec::new();
     for &el in elements {
@@ -4997,16 +5138,16 @@ fn match_compatible_shared_defs(
     old_shared_defs: &[(ElementObjectId, u64)],
     pair_index: &PairIndex,
     upper: u64,
-) -> BTreeMap<ElementObjectId, u64> {
-    let mut matched: BTreeMap<ElementObjectId, u64> = BTreeMap::new();
+) -> EncodedMap<ElementObjectId, u64> {
+    let mut matched: EncodedMap<ElementObjectId, u64> = EncodedMap::new();
     if old_shared_defs.is_empty() {
         return matched;
     }
-    let mut old_shared_set: BTreeSet<ElementObjectId> = BTreeSet::new();
+    let mut old_shared_set: EncodedSet<ElementObjectId> = EncodedSet::new();
     for &(old_def, _) in old_shared_defs {
         old_shared_set.insert(old_def);
     }
-    let mut old_def_owners: BTreeMap<ElementObjectId, (ComponentId, ElementId)> = BTreeMap::new();
+    let mut old_def_owners: EncodedMap<ElementObjectId, (ComponentId, ElementId)> = EncodedMap::new();
     for (el_idx, el_row) in old_t.elements.iter().enumerate() {
         let Ok(el_u32) = u32::try_from(el_idx) else { continue };
         let el_id = ElementId(el_u32);
@@ -5042,7 +5183,7 @@ fn match_compatible_shared_defs(
             candidates.push((new_el, new_comp_name, new_def));
         }
     }
-    let mut used_old_shared_ids: BTreeSet<u64> = BTreeSet::new();
+    let mut used_old_shared_ids: CompactSet<u64> = CompactSet::new();
     for pass in 0u8..3 {
         if pass == 1 {
             // Reserve every old shared def owned by a paired element before
@@ -5113,10 +5254,10 @@ fn retain_and_ensure_ab_defs(
     shared_surface: bool,
     ab_owner_node: Option<u32>,
     engine_path: &[Step],
-    live_exit_ids: &BTreeSet<ExitAnimationId>,
+    live_exit_ids: &EncodedSet<ExitAnimationId>,
     engine_next: &mut u64,
-    preseeded_shared_defs: &BTreeMap<ElementObjectId, u64>,
-    pooled_exit_defs: &mut BTreeMap<ExitAnimationId, (u64, u64, u64)>,
+    preseeded_shared_defs: &EncodedMap<ElementObjectId, u64>,
+    pooled_exit_defs: &mut EncodedMap<ExitAnimationId, (u64, u64, u64)>,
     writes_out: &mut AdoptWrites,
 ) -> Result<RetainedAbDefs, AdoptRefused> {
     let old_t = old_plan.tables();
@@ -5131,7 +5272,7 @@ fn retain_and_ensure_ab_defs(
     //    `retained.shared_defs`; `assign_page_groups` skips entries already
     //    owned by a mounted content group and reserves standalone identity
     //    slots for reused-on-recreate and unmounted/hidden defs.
-    for (&new_def, &e_id) in preseeded_shared_defs {
+    for (new_def, &e_id) in preseeded_shared_defs.iter() {
         if e_id > 0 && e_id < upper {
             retained.shared_defs.push((new_def, e_id));
         }
@@ -5139,7 +5280,7 @@ fn retain_and_ensure_ab_defs(
 
     // 1. Retain compatible `exit_defs` (preferring paired element ownership first,
     //    then falling back to any structurally identical cached exit definition).
-    let mut retained_exit_map: BTreeMap<ExitAnimationId, (u64, u64, u64)> = BTreeMap::new();
+    let mut retained_exit_map: EncodedMap<ExitAnimationId, (u64, u64, u64)> = EncodedMap::new();
     for (idx, new_row) in new_t.exit_animations.iter().enumerate() {
         let Ok(idx_u32) = u32::try_from(idx) else { continue };
         let new_exit = ExitAnimationId(idx_u32);
@@ -5183,7 +5324,7 @@ fn retain_and_ensure_ab_defs(
     // Ensure every reconciled mounted element/arm that declares an exit
     // animation has a live exit definition on this artboard owner (because
     // Step 4 does not re-run `made::start`/`made::show` for already-made roots).
-    for &exit_id in live_exit_ids {
+    for exit_id in live_exit_ids.iter() {
         if retained_exit_map.contains_key(&exit_id) {
             continue;
         }
@@ -5200,7 +5341,7 @@ fn retain_and_ensure_ab_defs(
     }
 
     // 2. Retain compatible `follow_defs`.
-    let mut used_old_follow_bases: BTreeSet<u64> = BTreeSet::new();
+    let mut used_old_follow_bases: CompactSet<u64> = CompactSet::new();
     for (idx, new_row) in new_t.follows.iter().enumerate() {
         let Ok(idx_u32) = u32::try_from(idx) else { continue };
         let new_follow = FollowId(idx_u32);
@@ -5254,7 +5395,7 @@ fn retain_and_ensure_ab_defs(
 
     // 3. Retain compatible `motion_defs` (preserving all pooled per-instance
     //    bases for event-bearing motions when `per_instance` matches).
-    let mut used_old_motion_bases: BTreeSet<u64> = BTreeSet::new();
+    let mut used_old_motion_bases: CompactSet<u64> = CompactSet::new();
     for (idx, new_row) in new_t.motions.iter().enumerate() {
         let Ok(idx_u32) = u32::try_from(idx) else { continue };
         let new_motion = MotionId(idx_u32);
@@ -5406,7 +5547,7 @@ fn max_live_engine_id(
                 max_id = max_id.max(remap.to_engine(m_id));
             }
             for (key, m_anim_id) in &carry_defs.animations {
-                let mut slots: BTreeSet<u32> = BTreeSet::new();
+                let mut slots: EncodedSet<u32> = EncodedSet::new();
                 for track in &key.tracks {
                     slots.insert(track.slot);
                 }
@@ -5482,35 +5623,37 @@ fn reconcile_component_tree(
     bottom_page_id: u64,
     keyframes_hold: Option<&crate::scrub::KeyframesHold>,
     engine_next: &mut u64,
-    pooled_shared_defs: &mut BTreeMap<AbOwnerKey, BTreeMap<ElementObjectId, u64>>,
-    pooled_exit_defs: &mut BTreeMap<AbOwnerKey, BTreeMap<ExitAnimationId, (u64, u64, u64)>>,
+    pooled_shared_defs: &mut EncodedMap<AbOwnerKey, EncodedMap<ElementObjectId, u64>>,
+    pooled_exit_defs: &mut EncodedMap<AbOwnerKey, EncodedMap<ExitAnimationId, (u64, u64, u64)>>,
 ) -> Result<ReconciledComponentTree, AdoptRefused> {
     validate_nested_parent_order(old_nested)?;
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
     let mut inst_writes = AdoptWrites::default();
     let mut groups_for_inst: Vec<AssignedContentGroup> = Vec::new();
-    let mut all_created_root_ids: BTreeSet<u64> = BTreeSet::new();
-    let mut live_exit_ids_by_ab: BTreeMap<(AbOwnerKey, Option<u32>), BTreeSet<ExitAnimationId>> =
-        BTreeMap::new();
+    let mut all_created_root_ids: CompactSet<u64> = CompactSet::new();
+    let mut live_exit_ids_by_ab: EncodedMap<AbOwnerKey, EncodedMap<Option<u32>, EncodedSet<ExitAnimationId>>> =
+        EncodedMap::new();
 
     // Collect live element IDs for every node in `old_nested` first so parent
     // holder resolution works across placed child components.
     let mut old_node_comps: Vec<Option<ComponentId>> = Vec::with_capacity(old_nested.len());
-    let mut old_node_elem_ids: Vec<BTreeMap<ElementId, Vec<u64>>> = Vec::with_capacity(old_nested.len());
+    let mut old_node_elem_ids: Vec<EncodedMap<ElementId, Vec<u64>>> = Vec::with_capacity(old_nested.len());
     let root_old_shared = if is_empty_surface {
         page_old_defs.shared_defs.as_slice()
     } else {
         old_root_state.shared_defs.as_slice()
     };
     let old_root_elem_ids = collect_old_element_ids(old_plan, old_root_comp, old_root_state, root_old_shared, old_remap);
-    let mut old_sub_object_root: BTreeMap<(StepPathKey, u64), u64> = BTreeMap::new();
+    let mut old_sub_object_root: CompactMap<StepPathKey, CompactMap<u64, u64>> = CompactMap::new();
     let root_ep_key = step_path_key(&[]);
     for ids in old_root_elem_ids.values() {
         if let Some(&root_id) = ids.first() {
             for &sub_id in ids.iter().skip(1) {
-                if sub_id != 0 {
-                    old_sub_object_root.insert((root_ep_key.clone(), sub_id), root_id);
+                if sub_id != 0
+                    && let Some(by_id) = old_sub_object_root.get_or_default(root_ep_key.clone())
+                {
+                    by_id.insert(sub_id, root_id);
                 }
             }
         }
@@ -5533,15 +5676,17 @@ fn reconcile_component_tree(
             };
             collect_old_element_ids(old_plan, c, &nested.state, ab_shared, old_remap)
         } else {
-            BTreeMap::new()
+            EncodedMap::new()
         };
         if let Ok(idx_u32) = u32::try_from(idx) {
             let ep_key = step_path_key(&engine_path_in(old_plan, old_nested, Some(idx_u32)));
             for el_ids in ids.values() {
                 if let Some(&root_id) = el_ids.first() {
                     for &sub_id in el_ids.iter().skip(1) {
-                        if sub_id != 0 {
-                            old_sub_object_root.insert((ep_key.clone(), sub_id), root_id);
+                        if sub_id != 0
+                            && let Some(by_id) = old_sub_object_root.get_or_default(ep_key.clone())
+                        {
+                            by_id.insert(sub_id, root_id);
                         }
                     }
                 }
@@ -5567,12 +5712,12 @@ fn reconcile_component_tree(
     // Track migrated new tree nodes, their element IDs, and mounted status.
     let mut new_nested: Vec<Nested> = Vec::new();
     let mut new_node_comps: Vec<ComponentId> = Vec::new();
-    let mut new_node_elem_ids: Vec<BTreeMap<ElementId, Vec<u64>>> = Vec::new();
+    let mut new_node_elem_ids: Vec<EncodedMap<ElementId, Vec<u64>>> = Vec::new();
     let mut new_node_mounted: Vec<bool> = Vec::new();
-    let mut new_root_elem_ids: BTreeMap<ElementId, Vec<u64>> = BTreeMap::new();
-    let mut old_to_new_nested: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut old_to_new_region_by_node: BTreeMap<Option<u32>, BTreeMap<usize, usize>> = BTreeMap::new();
-    let mut adopted_row_items: BTreeMap<u32, RowItem> = BTreeMap::new();
+    let mut new_root_elem_ids: EncodedMap<ElementId, Vec<u64>> = EncodedMap::new();
+    let mut old_to_new_nested: EncodedMap<u32, u32> = EncodedMap::new();
+    let mut old_to_new_region_by_node: EncodedMap<Option<u32>, EncodedMap<usize, usize>> = EncodedMap::new();
+    let mut adopted_row_items: EncodedMap<u32, RowItem> = EncodedMap::new();
 
     // Migrate root node (`node = None`), applying `new_root_props` BEFORE
     // evaluating newly added state slot initializers under `PreserveLive`.
@@ -5595,7 +5740,7 @@ fn reconcile_component_tree(
         }
     };
 
-    let paused_motions: Option<BTreeSet<u64>> = keyframes_hold.map(|h| h.paused_motion_ids());
+    let paused_motions: Option<CompactSet<u64>> = keyframes_hold.map(|h| h.paused_motion_ids());
     let root_ended_motion_elements = collect_ended_motion_elements(
         old_plan,
         old_root_comp,
@@ -5622,17 +5767,17 @@ fn reconcile_component_tree(
     } else {
         AbOwnerKey::Node(instance_id, None)
     };
-    let mut preseeded_shared_by_ab: BTreeMap<AbOwnerKey, BTreeMap<ElementObjectId, u64>> = BTreeMap::new();
+    let mut preseeded_shared_by_ab: EncodedMap<AbOwnerKey, EncodedMap<ElementObjectId, u64>> = EncodedMap::new();
     preseeded_shared_by_ab.insert(
         root_ab_key,
         match_compatible_shared_defs(old_t, new_t, old_remap, root_old_shared, pair_index, *engine_next),
     );
-    let empty_preseeded_shared: BTreeMap<ElementObjectId, u64> = BTreeMap::new();
-    let mut root_created_objs: BTreeSet<u64> = BTreeSet::new();
+    let empty_preseeded_shared: EncodedMap<ElementObjectId, u64> = EncodedMap::new();
+    let mut root_created_objs: CompactSet<u64> = CompactSet::new();
     let mut root_shared_defs: Vec<(ElementObjectId, u64)> = Vec::new();
-    let mut root_kept_old: BTreeSet<ElementId> = BTreeSet::new();
-    let mut root_pooled_skip: BTreeSet<(ElementId, u32)> = BTreeSet::new();
-    let new_root_holder_fn = |holder: ObjectId, cur_elem_ids: &BTreeMap<ElementId, Vec<u64>>| -> Option<ObjectRef> {
+    let mut root_kept_old: EncodedSet<ElementId> = EncodedSet::new();
+    let mut root_pooled_skip: EncodedSet<(ElementId, u32)> = EncodedSet::new();
+    let new_root_holder_fn = |holder: ObjectId, cur_elem_ids: &EncodedMap<ElementId, Vec<u64>>| -> Option<ObjectRef> {
         if let Some((el, pos)) = new_plan.made_object(new_root_comp, holder) {
             return cur_elem_ids
                 .get(&el)
@@ -5654,7 +5799,9 @@ fn reconcile_component_tree(
         let ab_preseeded = preseeded_shared_by_ab
             .get(&root_ab_key)
             .unwrap_or(&empty_preseeded_shared);
-        let ab_pool = pooled_shared_defs.entry(root_ab_key).or_default();
+        let Some(ab_pool) = pooled_shared_defs.get_or_default(root_ab_key) else {
+            return Err(AdoptRefused::MachineRejected("shared def pool capacity exceeded".to_owned()));
+        };
         reconcile_content_elements(
             old_plan,
             old_root_comp,
@@ -5682,12 +5829,13 @@ fn reconcile_component_tree(
         )?;
     }
     if !new_root_ic.is_empty() {
-        let ab_exits = live_exit_ids_by_ab
-            .entry((root_ab_key, None))
-            .or_default();
-        for &el in new_root_ic {
-            if let Some(exit_id) = new_plan.element_exit(el) {
-                ab_exits.insert(exit_id);
+        if let Some(by_node) = live_exit_ids_by_ab.get_or_default(root_ab_key)
+            && let Some(ab_exits) = by_node.get_or_default(None)
+        {
+            for &el in new_root_ic {
+                if let Some(exit_id) = new_plan.element_exit(el) {
+                    ab_exits.insert(exit_id);
+                }
             }
         }
         groups_for_inst.push(AssignedContentGroup {
@@ -5791,10 +5939,10 @@ fn reconcile_component_tree(
     // branches and transparent/placed component wrappers. Cache evaluated `for`
     // lists per `(parent_node, region_k)` so row lookup stays O(N log N).
     type SortedForRows = Vec<(Value, RowItem)>;
-    let mut for_rows_cache: BTreeMap<(Option<u32>, usize), Option<SortedForRows>> = BTreeMap::new();
+    let mut for_rows_cache: EncodedMap<(Option<u32>, usize), Option<SortedForRows>> = EncodedMap::new();
     let mut old_node_was_live: Vec<bool> = vec![false; old_nested.len()];
     let mut old_node_hiding: Vec<bool> = vec![false; old_nested.len()];
-    let mut hiding_regions_by_new_node: BTreeMap<Option<u32>, BTreeSet<usize>> = BTreeMap::new();
+    let mut hiding_regions_by_new_node: EncodedMap<Option<u32>, EncodedSet<usize>> = EncodedMap::new();
     hiding_regions_by_new_node.insert(None, root_hiding_regions);
 
     for (old_idx, old_node) in old_nested.iter().enumerate() {
@@ -5993,7 +6141,7 @@ fn reconcile_component_tree(
                 .map(|n| &n.state)
                 .ok_or_else(|| AdoptRefused::MachineRejected("migrated parent state missing".to_owned()))?,
         };
-        let empty_elem_ids = BTreeMap::new();
+        let empty_elem_ids = EncodedMap::new();
         let holder_mounted = if !parent_mounted {
             false
         } else if let Some((holder_el, _)) = new_plan.made_object(new_parent_comp, new_reg_row.object) {
@@ -6040,7 +6188,7 @@ fn reconcile_component_tree(
             if let Key::Row(ref row_key) = new_step.key {
                 if root_props_known && parent_mounted && !enclosing_hidden && holder_mounted {
                     let cache_key = (new_parent, new_parent_reg_k);
-                    let rows_opt = for_rows_cache.entry(cache_key).or_insert_with(|| {
+                    let rows_opt = for_rows_cache.get_or_insert_with(cache_key, || {
                         for_region_rows(
                             new_plan,
                             new_parent_comp,
@@ -6051,7 +6199,7 @@ fn reconcile_component_tree(
                             place,
                         )
                     });
-                    match rows_opt.as_deref() {
+                    match rows_opt.as_deref().and_then(Option::as_deref) {
                         Some(sorted) => match find_for_row(sorted, row_key) {
                             Some(found) => (false, Some(found.clone())),
                             None => (true, None),
@@ -6191,7 +6339,7 @@ fn reconcile_component_tree(
                     fresh: true,
                 },
             });
-            let resolved = nested_placement_props(
+            let resolved = nested_placement_props_compact(
                 new_plan,
                 new_root_comp,
                 &new_root_state,
@@ -6257,7 +6405,7 @@ fn reconcile_component_tree(
             state: placeholder_state,
         });
         new_node_comps.push(new_comp);
-        new_node_elem_ids.push(BTreeMap::new());
+        new_node_elem_ids.push(EncodedMap::new());
         new_node_mounted.push(is_mounted);
         old_to_new_nested.insert(old_idx_u32, new_nested_idx);
 
@@ -6292,15 +6440,15 @@ fn reconcile_component_tree(
             AbOwnerKey::Node(instance_id, child_ab_owner_node)
         };
 
-        let empty_map = BTreeMap::new();
+        let empty_map = EncodedMap::new();
         let old_ids_for_node = old_node_elem_ids.get(old_idx).unwrap_or(&empty_map);
-        let mut child_elem_ids: BTreeMap<ElementId, Vec<u64>> = BTreeMap::new();
-        let mut child_created_objs: BTreeSet<u64> = BTreeSet::new();
+        let mut child_elem_ids: EncodedMap<ElementId, Vec<u64>> = EncodedMap::new();
+        let mut child_created_objs: CompactSet<u64> = CompactSet::new();
         let mut child_shared_defs: Vec<(ElementObjectId, u64)> = Vec::new();
-        let mut child_kept_old: BTreeSet<ElementId> = BTreeSet::new();
-        let mut child_pooled_skip: BTreeSet<(ElementId, u32)> = BTreeSet::new();
+        let mut child_kept_old: EncodedSet<ElementId> = EncodedSet::new();
+        let mut child_pooled_skip: EncodedSet<(ElementId, u32)> = EncodedSet::new();
 
-        let resolve_new_holder_for_child = |holder: ObjectId, cur_child_ids: &BTreeMap<ElementId, Vec<u64>>| -> Option<ObjectRef> {
+        let resolve_new_holder_for_child = |holder: ObjectId, cur_child_ids: &EncodedMap<ElementId, Vec<u64>>| -> Option<ObjectRef> {
             if let Some((el, pos)) = new_plan.made_object(new_comp, holder) {
                 return cur_child_ids
                     .get(&el)
@@ -6373,7 +6521,9 @@ fn reconcile_component_tree(
                 .get(&child_ab_key)
                 .unwrap_or(&empty_preseeded_shared);
             if !old_ic.is_empty() || !new_ic.is_empty() {
-                let ab_pool = pooled_shared_defs.entry(child_ab_key).or_default();
+                let Some(ab_pool) = pooled_shared_defs.get_or_default(child_ab_key) else {
+                    return Err(AdoptRefused::MachineRejected("shared def pool capacity exceeded".to_owned()));
+                };
                 reconcile_content_elements(
                     old_plan,
                     old_comp,
@@ -6401,15 +6551,14 @@ fn reconcile_component_tree(
                 )?;
             }
             if !new_ic.is_empty() {
-                let ab_exits = live_exit_ids_by_ab
-                    .entry((
-                        child_ab_key,
-                        if is_empty_surface { None } else { child_ab_owner_node },
-                    ))
-                    .or_default();
-                for &el in new_ic {
-                    if let Some(exit_id) = new_plan.element_exit(el) {
-                        ab_exits.insert(exit_id);
+                let exit_node = if is_empty_surface { None } else { child_ab_owner_node };
+                if let Some(by_node) = live_exit_ids_by_ab.get_or_default(child_ab_key)
+                    && let Some(ab_exits) = by_node.get_or_default(exit_node)
+                {
+                    for &el in new_ic {
+                        if let Some(exit_id) = new_plan.element_exit(el) {
+                            ab_exits.insert(exit_id);
+                        }
                     }
                 }
                 groups_for_inst.push(AssignedContentGroup {
@@ -6496,12 +6645,12 @@ fn reconcile_component_tree(
     // when rows are prepended (`[a, b] -> [c, a, b]`). Newly added child slots
     // already read the exact adopted `(item, index)` during `nested_placement_props`
     // above, and Step 4 reactive follow updates rows to their final indices.
-    let mut migrated_row_counts: BTreeMap<(Option<u32>, RegionId), u32> = BTreeMap::new();
+    let mut migrated_row_counts: EncodedMap<(Option<u32>, RegionId), u32> = EncodedMap::new();
     for node in &mut new_nested {
         if matches!(node.step.key, Key::Row(_))
             && let Some(row_item) = node.state.item.as_mut()
+            && let Some(next_idx) = migrated_row_counts.get_or_insert((node.parent, node.step.region), 0)
         {
-            let next_idx = migrated_row_counts.entry((node.parent, node.step.region)).or_insert(0);
             row_item.index = *next_idx;
             *next_idx = next_idx.saturating_add(1);
         }
@@ -6532,15 +6681,18 @@ fn reconcile_component_tree(
     // live reconciled elements with exit animations have definitions created
     // before Step 4.
     let mut retained_defs: Vec<RetainedAbDefs> = Vec::new();
-    let empty_exits = BTreeSet::new();
+    let empty_exits = EncodedSet::new();
     if is_empty_surface {
         let live_exits = live_exit_ids_by_ab
-            .get(&(root_ab_key, None))
+            .get(&root_ab_key)
+            .and_then(|by_node| by_node.get(&None))
             .unwrap_or(&empty_exits);
         let preseeded = preseeded_shared_by_ab
             .get(&root_ab_key)
             .unwrap_or(&empty_preseeded_shared);
-        let pool = pooled_exit_defs.entry(root_ab_key).or_default();
+        let Some(pool) = pooled_exit_defs.get_or_default(root_ab_key) else {
+            return Err(AdoptRefused::MachineRejected("exit def pool capacity exceeded".to_owned()));
+        };
         let retained = retain_and_ensure_ab_defs(
             old_plan,
             old_root_comp,
@@ -6567,12 +6719,15 @@ fn reconcile_component_tree(
             motion_defs: old_root_state.motion_defs.clone(),
         };
         let live_exits = live_exit_ids_by_ab
-            .get(&(root_ab_key, None))
+            .get(&root_ab_key)
+            .and_then(|by_node| by_node.get(&None))
             .unwrap_or(&empty_exits);
         let preseeded = preseeded_shared_by_ab
             .get(&root_ab_key)
             .unwrap_or(&empty_preseeded_shared);
-        let pool = pooled_exit_defs.entry(root_ab_key).or_default();
+        let Some(pool) = pooled_exit_defs.get_or_default(root_ab_key) else {
+            return Err(AdoptRefused::MachineRejected("exit def pool capacity exceeded".to_owned()));
+        };
         let retained = retain_and_ensure_ab_defs(
             old_plan,
             old_root_comp,
@@ -6591,7 +6746,7 @@ fn reconcile_component_tree(
             &mut inst_writes,
         )?;
         retained_defs.push(retained);
-        for (&old_idx_u32, &new_idx_u32) in &old_to_new_nested {
+        for (old_idx_u32, &new_idx_u32) in old_to_new_nested.iter() {
             if is_placed_node(new_plan, &new_nested, Some(new_idx_u32)) {
                 continue;
             }
@@ -6613,7 +6768,8 @@ fn reconcile_component_tree(
                 motion_defs: old_node.state.motion_defs.clone(),
             };
             let live_exits = live_exit_ids_by_ab
-                .get(&(ab_key, Some(new_idx_u32)))
+                .get(&ab_key)
+                .and_then(|by_node| by_node.get(&Some(new_idx_u32)))
                 .unwrap_or(&empty_exits);
             let preseeded_owned = if preseeded_shared_by_ab.contains_key(&ab_key) {
                 None
@@ -6631,7 +6787,9 @@ fn reconcile_component_tree(
                 .as_ref()
                 .or_else(|| preseeded_shared_by_ab.get(&ab_key))
                 .unwrap_or(&empty_preseeded_shared);
-            let pool = pooled_exit_defs.entry(ab_key).or_default();
+            let Some(pool) = pooled_exit_defs.get_or_default(ab_key) else {
+                return Err(AdoptRefused::MachineRejected("exit def pool capacity exceeded".to_owned()));
+            };
             let retained = retain_and_ensure_ab_defs(
                 old_plan,
                 old_ab_comp,
@@ -6681,8 +6839,8 @@ fn assign_page_groups(
     // Track `shared_defs` already owned by mounted content groups so we only
     // reserve standalone single-ID ranges for unmounted/hidden retained
     // `shared_defs` (keeping mounted elements' contiguous ranges un-split!).
-    let mut group_owned_shared_keys: BTreeSet<ElementObjectId> = BTreeSet::new();
-    let mut group_owned_shared_ids: BTreeSet<u64> = BTreeSet::new();
+    let mut group_owned_shared_keys: EncodedSet<ElementObjectId> = EncodedSet::new();
+    let mut group_owned_shared_ids: CompactSet<u64> = CompactSet::new();
     for (_, group) in groups {
         for &(def_key, e_id) in &group.shared_defs {
             group_owned_shared_keys.insert(def_key);
@@ -6975,8 +7133,8 @@ pub fn adopt_component_view(
         follow_defs: old_view.follow_defs.clone(),
         motion_defs: old_view.motion_defs.clone(),
     };
-    let mut pooled_shared_defs: BTreeMap<AbOwnerKey, BTreeMap<ElementObjectId, u64>> = BTreeMap::new();
-    let mut pooled_exit_defs: BTreeMap<AbOwnerKey, BTreeMap<ExitAnimationId, (u64, u64, u64)>> = BTreeMap::new();
+    let mut pooled_shared_defs: EncodedMap<AbOwnerKey, EncodedMap<ElementObjectId, u64>> = EncodedMap::new();
+    let mut pooled_exit_defs: EncodedMap<AbOwnerKey, EncodedMap<ExitAnimationId, (u64, u64, u64)>> = EncodedMap::new();
     let reconciled = reconcile_component_tree(
         old_plan,
         old_component,
@@ -7188,8 +7346,8 @@ pub(crate) fn adopt_session(
     let old_view = &session.device.alive.view;
     let env = old_view.environment.clone();
 
-    let mut page_of_instance: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut page_engine_next: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut page_of_instance: CompactMap<u64, u64> = CompactMap::new();
+    let mut page_engine_next: CompactMap<u64, u64> = CompactMap::new();
     for entry in &old_stack {
         let bottom = native_page(old_t, &old_stack, entry.instance).unwrap_or(entry.instance).0;
         page_of_instance.insert(entry.instance.0, bottom);
@@ -7211,17 +7369,19 @@ pub(crate) fn adopt_session(
             }),
             _ => 0,
         };
-        let cur = page_engine_next.entry(bottom).or_insert(1);
-        *cur = (*cur).max(iv_next).max(flight_next).max(remap_max).max(live_max).max(1);
+        if let Some(cur) = page_engine_next.get_or_insert(bottom, 1) {
+            *cur = (*cur).max(iv_next).max(flight_next).max(remap_max).max(live_max).max(1);
+        }
     }
 
     let is_empty_surface = true;
-    let mut old_page_defs: BTreeMap<u64, OldAbDefs> = BTreeMap::new();
+    let mut old_page_defs: CompactMap<u64, OldAbDefs> = CompactMap::new();
     if is_empty_surface {
         for entry in &old_stack {
             let bottom = page_of_instance.get(&entry.instance.0).copied().unwrap_or(entry.instance.0);
-            if let Some(st) = old_view.of(entry.instance).and_then(|iv| iv.state.as_ref()) {
-                let merged = old_page_defs.entry(bottom).or_default();
+            if let Some(st) = old_view.of(entry.instance).and_then(|iv| iv.state.as_ref())
+                && let Some(merged) = old_page_defs.get_or_default(bottom)
+            {
                 for &(k, id) in &st.shared_defs {
                     if let Err(pos) = merged.shared_defs.binary_search_by_key(&k, |(ek, _)| *ek) {
                         merged.shared_defs.insert(pos, (k, id));
@@ -7247,11 +7407,11 @@ pub(crate) fn adopt_session(
     }
 
     let mut new_instances: Vec<InstanceView> = Vec::with_capacity(new_stack.len());
-    let mut per_instance_step3_batches: BTreeMap<u64, Vec<Vec<Write>>> = BTreeMap::new();
-    let mut page_groups: BTreeMap<u64, Vec<(usize, AssignedContentGroup)>> = BTreeMap::new();
-    let mut page_retained_defs: BTreeMap<u64, Vec<(usize, RetainedAbDefs)>> = BTreeMap::new();
-    let mut pooled_shared_defs: BTreeMap<AbOwnerKey, BTreeMap<ElementObjectId, u64>> = BTreeMap::new();
-    let mut pooled_exit_defs: BTreeMap<AbOwnerKey, BTreeMap<ExitAnimationId, (u64, u64, u64)>> = BTreeMap::new();
+    let mut per_instance_step3_batches: CompactMap<u64, Vec<Vec<Write>>> = CompactMap::new();
+    let mut page_groups: CompactMap<u64, Vec<(usize, AssignedContentGroup)>> = CompactMap::new();
+    let mut page_retained_defs: CompactMap<u64, Vec<(usize, RetainedAbDefs)>> = CompactMap::new();
+    let mut pooled_shared_defs: EncodedMap<AbOwnerKey, EncodedMap<ElementObjectId, u64>> = EncodedMap::new();
+    let mut pooled_exit_defs: EncodedMap<AbOwnerKey, EncodedMap<ExitAnimationId, (u64, u64, u64)>> = EncodedMap::new();
     let empty_old_defs = OldAbDefs::default();
 
     for (stack_idx, (old_entry, new_entry)) in old_stack.iter().zip(&new_stack).enumerate() {
@@ -7298,7 +7458,9 @@ pub(crate) fn adopt_session(
             Some(p) => (p, true),
             None => (&[], false),
         };
-        let engine_next = page_engine_next.entry(bottom).or_insert(1);
+        let Some(engine_next) = page_engine_next.get_or_insert(bottom, 1) else {
+            return Err(AdoptRefused::MachineRejected("page counter capacity exceeded".to_owned()));
+        };
         let page_defs = old_page_defs.get(&bottom).unwrap_or(&empty_old_defs);
         let reconciled = reconcile_component_tree(
             old_plan,
@@ -7346,17 +7508,21 @@ pub(crate) fn adopt_session(
             asleep: old_iv.asleep && !has_new_surface_root,
         });
         for group in reconciled.groups {
-            page_groups.entry(bottom).or_default().push((stack_idx, group));
+            if let Some(list) = page_groups.get_or_default(bottom) {
+                list.push((stack_idx, group));
+            }
         }
         for defs in reconciled.retained_defs {
-            page_retained_defs.entry(bottom).or_default().push((stack_idx, defs));
+            if let Some(list) = page_retained_defs.get_or_default(bottom) {
+                list.push((stack_idx, defs));
+            }
         }
     }
 
     // 5. Assign contiguous machine IDs (`made_with`, `made[k]`) and build each
     // native page's `IdRemap`.
-    let mut new_remaps: BTreeMap<u64, IdRemap> = BTreeMap::new();
-    let mut page_final_next: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut new_remaps: CompactMap<u64, IdRemap> = CompactMap::new();
+    let mut page_final_next: CompactMap<u64, u64> = CompactMap::new();
 
     for (&bottom, &after_creates) in &page_engine_next {
         let bottom_iv_idx = new_instances
@@ -7473,7 +7639,7 @@ pub(crate) fn adopt_session(
 
     // Build old ComponentId -> new ComponentId map before consuming `plan` so
     // `session.steps` remaps any recorded `Played::Move`/`Played::Carry`.
-    let mut old_to_new_comp: BTreeMap<ComponentId, ComponentId> = BTreeMap::new();
+    let mut old_to_new_comp: EncodedMap<ComponentId, ComponentId> = EncodedMap::new();
     for (idx, comp) in old_t.components.iter().enumerate() {
         if let Ok(idx_u32) = u32::try_from(idx)
             && let Some(name) = old_t.string(comp.name)
@@ -7497,7 +7663,7 @@ pub(crate) fn adopt_session(
     // reactive Step 4 batches in exact `step4_effects` emission order, so both
     // `all_writes` and `surface_held_seq` preserve strict page-wide monotonic
     // ID allocation order!
-    let mut per_instance_writes: BTreeMap<u64, Vec<Write>> = BTreeMap::new();
+    let mut per_instance_writes: CompactMap<u64, Vec<Write>> = CompactMap::new();
     let mut lowered_step3: Vec<(u64, Vec<Operation>)> = Vec::new();
     let mut lowered_step4: Vec<(u64, Vec<Operation>)> = Vec::new();
     let mut all_writes: Vec<Write> = Vec::new();
@@ -7521,7 +7687,9 @@ pub(crate) fn adopt_session(
                     .map_err(|_| AdoptRefused::MachineRejected("failed to lower structural operations".to_owned()))?,
             );
             all_writes.extend(batch.iter().cloned());
-            per_instance_writes.entry(inst_id).or_default().extend(batch.iter().cloned());
+            if let Some(list) = per_instance_writes.get_or_default(inst_id) {
+                list.extend(batch.iter().cloned());
+            }
         }
         if !ops.is_empty() {
             lowered_step3.push((inst_id, ops));
@@ -7533,7 +7701,9 @@ pub(crate) fn adopt_session(
         let ops = surface_row_operations_with_roots(step4, overlay_z, &existing_boxes, &existing_styles)
             .map_err(|_| AdoptRefused::MachineRejected("failed to lower reactive operations".to_owned()))?;
         all_writes.extend(step4.iter().cloned());
-        per_instance_writes.entry(*inst_id).or_default().extend(step4.iter().cloned());
+        if let Some(list) = per_instance_writes.get_or_default(*inst_id) {
+            list.extend(step4.iter().cloned());
+        }
         if !ops.is_empty() {
             lowered_step4.push((*inst_id, ops));
         }
@@ -7565,12 +7735,13 @@ pub(crate) fn adopt_session(
     session.static_videos = static_videos;
     // Collect dropped engine IDs per page so we preserve scroll/hover state
     // for paired objects that survived `adopt`, while dropping stale entries.
-    let mut dropped_engine_ids: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut dropped_engine_ids: CompactMap<u64, CompactSet<u64>> = CompactMap::new();
     for entry in &new_stack {
         let inst_id = entry.instance.0;
         let bottom = native_page(session.plan.tables(), &new_stack, entry.instance).map_or(inst_id, |b| b.0);
-        if let Some(writes) = per_instance_writes.get(&inst_id) {
-            let set = dropped_engine_ids.entry(bottom).or_default();
+        if let Some(writes) = per_instance_writes.get(&inst_id)
+            && let Some(set) = dropped_engine_ids.get_or_default(bottom)
+        {
             for w in writes {
                 if let Write::Drop { id, .. } = w {
                     set.insert(*id);
@@ -7600,8 +7771,9 @@ pub(crate) fn adopt_session(
     session.remap_steps(|c| old_to_new_comp.get(&c).copied());
 
     for (&bottom, &final_next) in &page_final_next {
-        let entry = session.surface_flight_next_ids.entry(bottom).or_insert(1);
-        *entry = (*entry).max(final_next);
+        if let Some(entry) = session.surface_flight_next_ids.get_or_insert(bottom, 1) {
+            *entry = (*entry).max(final_next);
+        }
     }
     for entry in &new_stack {
         let inst_id = entry.instance.0;
@@ -7617,9 +7789,12 @@ pub(crate) fn adopt_session(
     // exact page-wide ID allocation order.
     for (inst_id, ops) in lowered_step3.into_iter().chain(lowered_step4) {
         let count = ops.len();
-        session.held.entry(inst_id).or_default().extend(ops);
-        if session.is_empty_surface() {
-            let seqs = session.surface_held_seq.entry(inst_id).or_default();
+        if let Some(held) = session.held.get_or_default(inst_id) {
+            held.extend(ops);
+        }
+        if session.is_empty_surface()
+            && let Some(seqs) = session.surface_held_seq.get_or_default(inst_id)
+        {
             for _ in 0..count {
                 session.surface_seq = session.surface_seq.saturating_add(1);
                 seqs.push(session.surface_seq);
@@ -13864,7 +14039,7 @@ component Card
             let obj = built.names.object(comp, elem_id).expect("object id");
             let (el, _pos) = built.plan.made_object(comp, obj).expect("made object");
             let ids = super::collect_old_element_ids(&built.plan, comp, view, &view.shared_defs, remap);
-            ids[&el][0]
+            ids.get(&el).expect("element ids")[0]
         };
         let anim_id1 = elem_root_id(&v1, card1, &view1, &IdRemap::identity(), "anim_box");
         let child_id1 = elem_root_id(&v1, card1, &view1, &IdRemap::identity(), "child_txt");
@@ -14528,7 +14703,7 @@ component Card
             let obj = built.names.object(comp, elem_id).expect("object id");
             let (el, _pos) = built.plan.made_object(comp, obj).expect("made object");
             let ids = super::collect_old_element_ids(&built.plan, comp, view, &view.shared_defs, remap);
-            ids[&el][0]
+            ids.get(&el).expect("element ids")[0]
         };
         let old_inner_col_id = elem_root_id(&v1, card1, &view1, &IdRemap::identity(), "inner_col");
         let old_outer_col_id = elem_root_id(&v1, card1, &view1, &IdRemap::identity(), "outer_col");
@@ -14762,7 +14937,7 @@ component Card
             let obj = built.names.object(comp, "badge_box").expect("badge_box obj");
             let (el, _pos) = built.plan.made_object(comp, obj).expect("badge_box made");
             let ids = super::collect_old_element_ids(&built.plan, comp, state, &state.shared_defs, remap);
-            ids[&el][0]
+            ids.get(&el).expect("element ids")[0]
         };
         let box_id1 = badge_box_id(&v1, badge1, &nested1[0].state, &IdRemap::identity());
         let node1 = live_scene
@@ -15161,7 +15336,7 @@ component Card
             let obj = built.names.object(comp, "badge_box").expect("badge_box obj");
             let (el, _pos) = built.plan.made_object(comp, obj).expect("badge_box made");
             let ids = super::collect_old_element_ids(&built.plan, comp, state, &state.shared_defs, remap);
-            ids[&el][0]
+            ids.get(&el).expect("element ids")[0]
         };
         let box_id1 = badge_box_id(&v1, badge1, &nested1[0].state, &IdRemap::identity());
         let node1 = live_scene
@@ -15486,5 +15661,75 @@ component Home
         assert_eq!(live_session.start_event(1), Some(Start { place: Place::Client, event: "first" }));
         assert_eq!(live_session.start_event(2), Some(Start { place: Place::Client, event: "third" }));
         assert_eq!(live_session.start_event(3), None);
+    }
+
+    #[test]
+    fn encoded_keys_preserve_order_and_round_trip() {
+        use nux_machine::{Key, Step};
+        use primer_plan::{RegionId, compact_map::EncodedKey};
+
+        use super::{AbOwnerKey, ParentKey, step_path_key};
+
+        let element_keys = [
+            ElementKey { component: ComponentId(0), element: 0 },
+            ElementKey { component: ComponentId(0), element: 1 },
+            ElementKey { component: ComponentId(0), element: u32::MAX },
+            ElementKey { component: ComponentId(1), element: 0 },
+            ElementKey { component: ComponentId(u32::MAX), element: u32::MAX },
+        ];
+        for &a in &element_keys {
+            assert_eq!(ElementKey::from_raw(a.to_raw()), a);
+            for &b in &element_keys {
+                assert_eq!(a.cmp(&b), a.to_raw().cmp(&b.to_raw()));
+            }
+        }
+
+        let parent_keys = [
+            ParentKey::File(0),
+            ParentKey::File(1),
+            ParentKey::File(u32::MAX),
+            ParentKey::Id(0),
+            ParentKey::Id(1),
+            ParentKey::Id(u64::MAX),
+        ];
+        for &a in &parent_keys {
+            assert_eq!(ParentKey::from_raw(a.to_raw()), a);
+            for &b in &parent_keys {
+                assert_eq!(a.cmp(&b), a.to_raw().cmp(&b.to_raw()));
+            }
+        }
+
+        let ab_keys = [
+            AbOwnerKey::Page(0),
+            AbOwnerKey::Page(1),
+            AbOwnerKey::Page(2),
+            AbOwnerKey::Page(u64::MAX - 1),
+            AbOwnerKey::Page(u64::MAX),
+            AbOwnerKey::Node(0, None),
+            AbOwnerKey::Node(0, Some(0)),
+            AbOwnerKey::Node(0, Some(1)),
+            AbOwnerKey::Node(0, Some(u32::MAX)),
+            AbOwnerKey::Node(1, None),
+            AbOwnerKey::Node(1, Some(0)),
+            AbOwnerKey::Node(u64::MAX - 1, Some(u32::MAX)),
+            AbOwnerKey::Node(u64::MAX, None),
+            AbOwnerKey::Node(u64::MAX, Some(0)),
+            AbOwnerKey::Node(u64::MAX, Some(u32::MAX)),
+        ];
+        for &a in &ab_keys {
+            assert_eq!(AbOwnerKey::from_raw(a.to_raw()), a);
+            for &b in &ab_keys {
+                assert_eq!(a.cmp(&b), a.to_raw().cmp(&b.to_raw()));
+            }
+        }
+
+        // Verify step_path_key injectivity across edge cases with separators in row keys.
+        let s1 = vec![Step { region: RegionId(1), key: Key::Row(Value::Text("a:1;2:b".to_owned())) }];
+        let s2 = vec![
+            Step { region: RegionId(1), key: Key::Row(Value::Text("a".to_owned())) },
+            Step { region: RegionId(2), key: Key::Row(Value::Text("b".to_owned())) },
+        ];
+        assert_ne!(step_path_key(&s1), step_path_key(&s2));
+        assert_eq!(step_path_key(&[]), "");
     }
 }

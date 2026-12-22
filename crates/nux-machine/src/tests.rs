@@ -1967,8 +1967,6 @@ mod given_values {
     /// Oracle: `Budget::left`.
     #[test]
     fn a_saved_slot_already_written_in_the_step_is_not_charged_its_old_value_again() {
-        use std::collections::BTreeMap;
-
         use primer_plan::RowId;
 
         use crate::eval::Room;
@@ -1997,7 +1995,8 @@ mod given_values {
         let t = plan.tables();
 
         let mut state = start(t, t.name()).unwrap();
-        let mut saved: BTreeMap<SlotId, Value> = BTreeMap::new();
+        let mut saved: primer_plan::compact_map::EncodedMap<SlotId, Value> =
+            primer_plan::compact_map::EncodedMap::new();
 
         let mut first_budget = Budget::new();
         let committed = transact(
@@ -2019,7 +2018,7 @@ mod given_values {
         )
         .unwrap();
         for (id, old) in committed.saved_before {
-            saved.entry(id).or_insert(old);
+            let _ = saved.get_or_insert(id, old);
         }
         assert_eq!(saved.get(&slot), Some(&Value::text(init)));
 

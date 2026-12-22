@@ -178,7 +178,7 @@
 //! loading a record uses, so a record a step returns asks, once loaded, for
 //! the wake the step asked for.
 
-use std::collections::BTreeMap;
+use primer_plan::compact_map::{EncodedMap, EncodedSet};
 
 use primer_plan::limits::{MAX_EVENT_SIZE, MAX_GENERATION, MAX_KNOWN_SIZE, MAX_OPEN_COUNTER, MAX_PRESENTED, MAX_STATE_SIZE, MAX_STEPS, MAX_STEP_NUMBERS, MAX_VALUE_SIZE};
 use primer_plan::{
@@ -316,7 +316,7 @@ fn run(
         stored: None,
         carried_placed: None,
         view_tripped: None,
-        saved: BTreeMap::new(),
+        saved: EncodedMap::new(),
         arriving: matches!(event.kind, EventKind::Arrive { .. }),
         starting: matches!(event.kind, EventKind::Start { .. }),
         restoring_local,
@@ -333,7 +333,7 @@ fn run(
         presented,
         has_web_surface,
         pending_web_open: false,
-        step_writes: BTreeMap::new(),
+        step_writes: EncodedMap::new(),
     };
     stepping.before = if restoring_local {
         Vec::new()
@@ -376,7 +376,7 @@ fn run(
         // The freshly launched host began with zero mounted views: strip any
         // `Pop`/`Scene` effects targeting instances that were never presented
         // in this restore step (e.g., closed by an exit or replaced before draw).
-        let presented_in_step: std::collections::BTreeSet<Instance> = stepping
+        let presented_in_step: EncodedSet<Instance> = stepping
             .effects
             .iter()
             .filter_map(|effect| match effect {
@@ -1377,7 +1377,7 @@ struct Stepping<'p, 'o> {
     /// On a client, each saved slot written by an action in this step with
     /// the value it held before its first write (recorded in `run_settling`),
     /// kept in slot order for `save`.
-    saved: BTreeMap<SlotId, Value>,
+    saved: EncodedMap<SlotId, Value>,
     /// Whether this step's event is `arrive`.
     arriving: bool,
     /// Whether this step's event is a `start`: step 10 may end it
@@ -1436,7 +1436,7 @@ struct Stepping<'p, 'o> {
     /// non-router slot written during this step, captured so `WebSurfaceCancel`
     /// rolls back every write from the full handoff step (including same-step
     /// settlement tasks).
-    step_writes: BTreeMap<SlotId, Value>,
+    step_writes: EncodedMap<SlotId, Value>,
 }
 
 /// An entry's `do` come up, for run or owe: its arguments, the moment its
@@ -1478,7 +1478,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
             stored: None,
             carried_placed: None,
             view_tripped: None,
-            saved: BTreeMap::new(),
+            saved: EncodedMap::new(),
             arriving: false,
             starting: false,
             restoring_local: false,
@@ -1491,7 +1491,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
             presented: Vec::new(),
             has_web_surface: plan.tables().has_web_surface(),
             pending_web_open: false,
-            step_writes: BTreeMap::new(),
+            step_writes: EncodedMap::new(),
             observe_server_reads: false,
             watch_active_reads: &[],
             watch_armed_tasks: &[],
@@ -1916,7 +1916,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         // `Present` effects for surviving pre-existing `record.presented` entries
         // before step 11 lowers their initial scene writes.
         if self.restoring_local && self.plan.router_slot().is_none() && self.record.ended.is_none() {
-            let mut already: std::collections::BTreeSet<Instance> = self
+            let mut already: EncodedSet<Instance> = self
                 .effects
                 .iter()
                 .filter_map(|effect| match effect {
@@ -2409,7 +2409,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                         && old != value
                     {
                         if self.t.slots.get(slot.index()).is_some_and(|row| row.saved) {
-                            self.saved.entry(slot).or_insert(old);
+                            let _ = self.saved.get_or_insert(slot, old);
                         }
                         self.record.state.set_slot(slot, value, measure);
                         if let Some(mark) = self.changed.slots.get_mut(slot.index()) {
@@ -2446,7 +2446,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                             && let Some(measure) = entry.before.measure()
                         {
                             if self.t.slots.get(idx).is_some_and(|row| row.saved) {
-                                self.saved.entry(entry.slot).or_insert(current);
+                                let _ = self.saved.get_or_insert(entry.slot, current);
                             }
                             self.record.state.set_slot(entry.slot, entry.before, measure);
                             if let Some(mark) = self.changed.slots.get_mut(idx) {
@@ -2994,13 +2994,13 @@ impl<'p, 'o> Stepping<'p, 'o> {
                     }
                     for (slot, old, _) in before_writes {
                         if slot != router_slot {
-                            self.step_writes.entry(slot).or_insert(old);
+                            let _ = self.step_writes.get_or_insert(slot, old);
                         }
                     }
                     self.acted();
                     self.leave_owed(settling);
                     for (slot, old) in saved_before {
-                        self.saved.entry(slot).or_insert(old);
+                        let _ = self.saved.get_or_insert(slot, old);
                     }
                     for (slot, _) in &writes {
                         if *slot != router_slot
@@ -3072,14 +3072,14 @@ impl<'p, 'o> Stepping<'p, 'o> {
             let router_slot = self.record.router;
             for (slot, old, _) in before_writes {
                 if Some(slot) != router_slot {
-                    self.step_writes.entry(slot).or_insert(old);
+                    let _ = self.step_writes.get_or_insert(slot, old);
                 }
             }
         }
         self.acted();
         self.leave_owed(settling);
         for (slot, old) in saved_before {
-            self.saved.entry(slot).or_insert(old);
+            let _ = self.saved.get_or_insert(slot, old);
         }
         for (slot, _) in &writes {
             if restored_held_router && Some(*slot) == self.record.router {

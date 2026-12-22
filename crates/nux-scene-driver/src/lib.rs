@@ -54,6 +54,7 @@
 
 pub mod commands;
 
+use primer_plan::compact_map::{CompactMap, CompactSet, EncodedMap, EncodedSet, SortedVecMap};
 use primer_plan::property::{ValueKind, Written, words};
 use primer_plan::{FlightSizeMode, SceneAsset, SharedElementKey, SharedElementTarget, field};
 use nux_machine::{CommandValue, ComponentView, EventKind, Heard, Instance, InstanceView, Key, ObjectRef, OnStack, Presented, Shown, Step, View, Write};
@@ -245,12 +246,10 @@ pub fn parse_component_artboard_name(name: &str) -> Option<ComponentId> {
 /// deterministic topological dependency order (nested component inputs before
 /// the components whose `canvas` or placed children reference them).
 pub fn referenced_component_artboards(plan: &Plan) -> Vec<(ComponentId, String)> {
-    use std::collections::{BTreeMap, BTreeSet};
-
     let t = plan.tables();
     let mut roots: Vec<ComponentId> = Vec::new();
-    let mut referenced: BTreeSet<ComponentId> = BTreeSet::new();
-    let mut deps: BTreeMap<ComponentId, Vec<ComponentId>> = BTreeMap::new();
+    let mut referenced: EncodedSet<ComponentId> = EncodedSet::new();
+    let mut deps: EncodedMap<ComponentId, Vec<ComponentId>> = EncodedMap::new();
 
     for element in &t.elements {
         let start = element.objects.start as usize;
@@ -286,7 +285,9 @@ pub fn referenced_component_artboards(plan: &Plan) -> Vec<(ComponentId, String)>
                 if referenced.insert(target) {
                     roots.push(target);
                 }
-                deps.entry(element.component).or_default().push(target);
+                if let Some(list) = deps.get_or_default(element.component) {
+                    list.push(target);
+                }
             }
         }
     }
@@ -305,16 +306,20 @@ pub fn referenced_component_artboards(plan: &Plan) -> Vec<(ComponentId, String)>
             continue;
         };
         for arm in arms {
-            if let Shows::Component { component: child, .. } = arm.shows {
-                deps.entry(region.component).or_default().push(child);
+            if let Shows::Component { component: child, .. } = arm.shows
+                && let Some(list) = deps.get_or_default(region.component)
+            {
+                list.push(child);
             }
-            if let Some(SlotFill { component: slot_comp, .. }) = arm.slot {
-                deps.entry(region.component).or_default().push(slot_comp);
+            if let Some(SlotFill { component: slot_comp, .. }) = arm.slot
+                && let Some(list) = deps.get_or_default(region.component)
+            {
+                list.push(slot_comp);
             }
         }
     }
 
-    let mut visited: BTreeSet<ComponentId> = BTreeSet::new();
+    let mut visited: EncodedSet<ComponentId> = EncodedSet::new();
     let mut out: Vec<(ComponentId, String)> = Vec::new();
     for root in roots {
         if visited.contains(&root) {
@@ -407,7 +412,7 @@ pub fn component_artboard_size(plan: &Plan, component: ComponentId, fallback_wid
 
 pub use commands::{
     CommandBufferMediaAssets, command_buffer_image_assets, command_buffer_media_assets,
-    command_buffer_video_assets,
+    command_buffer_media_assets_compact, command_buffer_video_assets,
 };
 
 /// Distinct non-empty image asset names referenced by `Image.assetId`
@@ -415,7 +420,7 @@ pub use commands::{
 /// `writes`) or `Video.posterAssetId` (`VIDEO_POSTER_ASSET_ID_PROPERTY`) writes
 /// in `writes`, in deterministic first-seen order.
 pub fn referenced_image_assets(writes: &[Write]) -> Vec<&str> {
-    let mut created_videos: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut created_videos: CompactSet<u64> = CompactSet::new();
     for write in writes {
         if let Write::Create { id, kind, .. } = write
             && *kind == VIDEO_TYPE_KEY
@@ -423,7 +428,7 @@ pub fn referenced_image_assets(writes: &[Write]) -> Vec<&str> {
             created_videos.insert(*id);
         }
     }
-    referenced_image_assets_with_videos(writes, &created_videos)
+    referenced_image_assets_with_videos_compact(writes, &created_videos)
 }
 
 /// Distinct non-empty image asset names referenced in `writes`, given the set
@@ -434,14 +439,29 @@ pub fn referenced_image_assets_with_videos<'a>(
     writes: &'a [Write],
     known_video_ids: &std::collections::BTreeSet<u64>,
 ) -> Vec<&'a str> {
-    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    referenced_image_assets_with_predicate(writes, &|id| known_video_ids.contains(&id))
+}
+
+/// Companion to [`referenced_image_assets_with_videos`] backed by [`CompactSet<u64>`].
+pub fn referenced_image_assets_with_videos_compact<'a>(
+    writes: &'a [Write],
+    known_video_ids: &CompactSet<u64>,
+) -> Vec<&'a str> {
+    referenced_image_assets_with_predicate(writes, &|id| known_video_ids.contains(&id))
+}
+
+fn referenced_image_assets_with_predicate<'a>(
+    writes: &'a [Write],
+    is_known_video: &dyn Fn(u64) -> bool,
+) -> Vec<&'a str> {
+    let mut seen: CompactSet<&str> = CompactSet::new();
     let mut out: Vec<&str> = Vec::new();
     for write in writes {
         if let Write::SetId { id, property, value: CommandValue::Asset(name), .. } = write
             && !name.is_empty()
         {
             let is_image = *property == VIDEO_POSTER_ASSET_ID_PROPERTY
-                || (*property == IMAGE_ASSET_ID_PROPERTY && !known_video_ids.contains(id));
+                || (*property == IMAGE_ASSET_ID_PROPERTY && !is_known_video(*id));
             if is_image && seen.insert(name.as_str()) {
                 out.push(name.as_str());
             }
@@ -457,12 +477,27 @@ pub fn referenced_video_assets<'a>(
     writes: &'a [Write],
     known_video_ids: &std::collections::BTreeSet<u64>,
 ) -> Vec<&'a str> {
-    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    referenced_video_assets_with_predicate(writes, &|id| known_video_ids.contains(&id))
+}
+
+/// Companion to [`referenced_video_assets`] backed by [`CompactSet<u64>`].
+pub fn referenced_video_assets_compact<'a>(
+    writes: &'a [Write],
+    known_video_ids: &CompactSet<u64>,
+) -> Vec<&'a str> {
+    referenced_video_assets_with_predicate(writes, &|id| known_video_ids.contains(&id))
+}
+
+fn referenced_video_assets_with_predicate<'a>(
+    writes: &'a [Write],
+    is_known_video: &dyn Fn(u64) -> bool,
+) -> Vec<&'a str> {
+    let mut seen: CompactSet<&str> = CompactSet::new();
     let mut out: Vec<&str> = Vec::new();
     for write in writes {
         if let Write::SetId { id, property, value: CommandValue::Asset(name), .. } = write
             && *property == IMAGE_ASSET_ID_PROPERTY
-            && known_video_ids.contains(id)
+            && is_known_video(*id)
             && !name.is_empty()
             && seen.insert(name.as_str())
         {
@@ -686,12 +721,12 @@ pub fn surface_row_operations_with_roots(
     if writes.is_empty() {
         return Ok(Vec::new());
     }
-    let mut overlay_root_boxes: std::collections::BTreeSet<u64> = existing_root_boxes.iter().copied().collect();
+    let mut overlay_root_boxes: CompactSet<u64> = existing_root_boxes.iter().copied().collect();
     let mut overlay_root_styles: Vec<(u64, u64)> = Vec::new();
-    let mut known_overlay_styles: std::collections::BTreeSet<u64> = existing_root_styles.iter().copied().collect();
-    let mut final_position: std::collections::BTreeMap<u64, Option<u32>> = std::collections::BTreeMap::new();
-    let mut explicit_z_index: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    let mut dropped_ids: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut known_overlay_styles: CompactSet<u64> = existing_root_styles.iter().copied().collect();
+    let mut final_position: CompactMap<u64, Option<u32>> = CompactMap::new();
+    let mut explicit_z_index: CompactSet<u64> = CompactSet::new();
+    let mut dropped_ids: CompactSet<u64> = CompactSet::new();
     if overlay_z.is_some() {
         for write in writes {
             match write {
@@ -725,7 +760,7 @@ pub fn surface_row_operations_with_roots(
     let mut carried = Vec::with_capacity(writes.len());
     let mut batch: Vec<commands::Command> = Vec::with_capacity(writes.len());
     let mut batch_at: Option<usize> = None;
-    let mut created_in_batch: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut created_in_batch: CompactSet<u64> = CompactSet::new();
     for write in writes {
         if !write.at().is_empty() {
             return Err(Uncarried::Path);
@@ -1073,7 +1108,7 @@ fn push_own_surface_roots(
     plan: &Plan,
     comp: ComponentId,
     state: &ComponentView,
-    keep_bases: Option<&std::collections::BTreeSet<u64>>,
+    keep_bases: Option<&CompactSet<u64>>,
     out: &mut Vec<u64>,
 ) {
     let t = plan.tables();
@@ -1128,8 +1163,8 @@ fn surface_drop_operations_with_live<'a>(
     surviving: impl IntoIterator<Item = &'a InstanceView>,
 ) -> Result<Vec<Operation>, Uncarried> {
     let t = plan.tables();
-    let mut keep_bases: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    let mut keep_motions: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut keep_bases: CompactSet<u64> = CompactSet::new();
+    let mut keep_motions: CompactSet<u64> = CompactSet::new();
     let mut record_state = |state: &ComponentView| {
         if let Some(base) = state.made_with {
             keep_bases.insert(base);
@@ -1475,7 +1510,7 @@ fn push_own_surface_roots_with_opacity(
     comp: ComponentId,
     state: &ComponentView,
     site: Option<(ComponentId, &ComponentView, primer_plan::ArmId)>,
-    keep_bases: Option<&std::collections::BTreeSet<u64>>,
+    keep_bases: Option<&CompactSet<u64>>,
     out: &mut Vec<SurfaceRootOpacity>,
 ) {
     let t = plan.tables();
@@ -1562,8 +1597,8 @@ fn push_own_surface_roots_with_opacity(
 fn live_owned_bases_from<'a>(
     surviving: impl IntoIterator<Item = &'a InstanceView>,
     exclude_instance: Instance,
-) -> std::collections::BTreeSet<u64> {
-    let mut keep_bases = std::collections::BTreeSet::new();
+) -> CompactSet<u64> {
+    let mut keep_bases = CompactSet::new();
     let mut record = |state: &ComponentView| {
         if let Some(base) = state.made_with {
             keep_bases.insert(base);
@@ -1590,7 +1625,7 @@ fn collect_surface_roots_and_motions(
     plan: &Plan,
     component: ComponentId,
     instance_view: &InstanceView,
-    keep_bases: Option<&std::collections::BTreeSet<u64>>,
+    keep_bases: Option<&CompactSet<u64>>,
 ) -> (Vec<SurfaceRootOpacity>, Vec<u64>) {
     let t = plan.tables();
     let mut roots: Vec<SurfaceRootOpacity> = Vec::new();
@@ -1755,7 +1790,7 @@ fn surface_opacity_operations_with_keep(
     plan: &Plan,
     component: ComponentId,
     instance_view: &InstanceView,
-    keep_bases: Option<&std::collections::BTreeSet<u64>>,
+    keep_bases: Option<&CompactSet<u64>>,
     factor: f32,
 ) -> Result<Vec<Operation>, Uncarried> {
     let (roots, _) = collect_surface_roots_and_motions(plan, component, instance_view, keep_bases);
@@ -3137,6 +3172,20 @@ pub fn surface_row_root_opacities(
         .collect()
 }
 
+/// Companion to [`surface_row_root_opacities`] returning a [`CompactMap<u64, f32>`]
+/// to avoid monomorphizing `BTreeMap<u64, f32>` in internal callers.
+pub fn surface_row_root_opacities_compact(
+    plan: &Plan,
+    component: ComponentId,
+    instance_view: &InstanceView,
+) -> CompactMap<u64, f32> {
+    let (roots, _) = collect_surface_roots_and_motions(plan, component, instance_view, None);
+    roots
+        .into_iter()
+        .map(|root| (root.id, root.base_opacity.clamp(0.0, 1.0)))
+        .collect()
+}
+
 /// Return the live resting opacity of a specific top-level root box `root_id`
 /// on `(component, instance_view)`. Unlike [`surface_row_root`], this stays
 /// valid if a second top-level conditional sibling mounts on the row
@@ -3147,7 +3196,12 @@ pub fn surface_row_root_opacity(
     instance_view: &InstanceView,
     root_id: u64,
 ) -> Option<f32> {
-    surface_row_root_opacities(plan, component, instance_view).get(&root_id).copied()
+    let (roots, _) = collect_surface_roots_and_motions(plan, component, instance_view, None);
+    roots
+        .into_iter()
+        .rev()
+        .find(|root| root.id == root_id)
+        .map(|root| root.base_opacity.clamp(0.0, 1.0))
 }
 
 /// One lifted copy driven by a command-created `LiveFlight` (62003) during
@@ -4251,7 +4305,7 @@ struct CreatedFieldIds {
 /// Per-component index mapping `(object, element)` to the element-local record
 /// position of `SEMANTIC_VALUE_PROPERTY_KEY` for `words::VALUE` bindings, built
 /// at most once per visited component during [`CreatedFieldIndex::build`].
-type ComponentSemanticTargets = std::collections::BTreeMap<(ObjectId, primer_plan::ElementId), u32>;
+type ComponentSemanticTargets = EncodedMap<(ObjectId, primer_plan::ElementId), u32>;
 
 fn semantic_targets_for_component(plan: &Plan, component: ComponentId) -> ComponentSemanticTargets {
     let t = plan.tables();
@@ -4271,7 +4325,7 @@ fn semantic_targets_for_component(plan: &Plan, component: ComponentId) -> Compon
         let binding_id = primer_plan::BindingId(binding_idx);
         for target in t.binding_targets_of(binding_id) {
             if target.property == SEMANTIC_VALUE_PROPERTY_KEY {
-                targets.entry((binding.object, target.element)).or_insert(target.position);
+                let _ = targets.get_or_insert((binding.object, target.element), target.position);
             }
         }
     }
@@ -4285,7 +4339,7 @@ fn created_field_for_element(
     component: ComponentId,
     element: primer_plan::ElementId,
     first: u64,
-    semantic_cache: &mut std::collections::BTreeMap<ComponentId, ComponentSemanticTargets>,
+    semantic_cache: &mut EncodedMap<ComponentId, ComponentSemanticTargets>,
 ) -> Option<(ObjectId, CreatedFieldIds)> {
     let t = plan.tables();
     let objects = t.element_objects_of(element)?;
@@ -4296,8 +4350,10 @@ fn created_field_for_element(
         .iter()
         .position(|one| one.kind == TEXT_TYPE_KEY)
         .and_then(|pos| u64::try_from(pos).ok().and_then(|pos| first.checked_add(pos)));
-    let targets = semantic_cache.entry(component).or_insert_with(|| semantic_targets_for_component(plan, component));
-    let semantic_value = targets.get(&(object, element)).and_then(|&pos| first.checked_add(u64::from(pos)));
+    let targets = semantic_cache.get_or_insert_with(component, || semantic_targets_for_component(plan, component));
+    let semantic_value = targets
+        .and_then(|t| t.get(&(object, element)))
+        .and_then(|&pos| first.checked_add(u64::from(pos)));
     Some((object, CreatedFieldIds { r#box: first, field: field_id, placeholder, semantic_value }))
 }
 
@@ -4307,7 +4363,7 @@ fn collect_created_fields_in_state(
     plan: &Plan,
     component: ComponentId,
     state: &ComponentView,
-    semantic_cache: &mut std::collections::BTreeMap<ComponentId, ComponentSemanticTargets>,
+    semantic_cache: &mut EncodedMap<ComponentId, ComponentSemanticTargets>,
     out: &mut Vec<(ObjectId, CreatedFieldIds)>,
 ) {
     let t = plan.tables();
@@ -4385,6 +4441,32 @@ fn step_keys(steps: &[Step]) -> Vec<StepKey> {
         .collect()
 }
 
+fn step_path_token(steps: &[Step]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    for step in steps {
+        match &step.key {
+            Key::Arm(arm) => {
+                let _ = write!(out, "{}:A:{arm};", step.region.0);
+            }
+            Key::Row(value) => match key_bytes(value) {
+                Ok(bytes) => {
+                    let _ = write!(out, "{}:R:{}:", step.region.0, bytes.len());
+                    for byte in bytes {
+                        let _ = write!(out, "{byte:02x}");
+                    }
+                    out.push(';');
+                }
+                Err(_) => {
+                    let text = format!("{value:?}");
+                    let _ = write!(out, "{}:O:{}:{text};", step.region.0, text.len());
+                }
+            },
+        }
+    }
+    out
+}
+
 /// Single-pass `O(N)` index of every live command-created `input` inside one
 /// `InstanceView` (including `input` elements inside `RegionKind::Children`
 /// slot fills and on empty command-built surfaces where `drawn` is `None`),
@@ -4393,22 +4475,34 @@ fn step_keys(steps: &[Step]) -> Vec<StepKey> {
 #[derive(Debug, Default)]
 struct CreatedFieldIndex {
     entries: Vec<LiveCreatedField>,
-    by_object: std::collections::BTreeMap<(Vec<StepKey>, ObjectId), usize>,
-    by_field_id: std::collections::BTreeMap<(Vec<StepKey>, u64), usize>,
+    by_object: SortedVecMap<(Vec<StepKey>, u64), usize>,
+    by_field_id: SortedVecMap<(Vec<StepKey>, u64), usize>,
 }
 
 impl CreatedFieldIndex {
     fn build(plan: &Plan, view: &View, root_component: ComponentId, instance: Instance) -> Self {
-        let mut index = Self::default();
+        let mut entries = Vec::new();
+        let mut by_object_raw: Vec<((Vec<StepKey>, u64), usize)> = Vec::new();
+        let mut by_field_id_raw: Vec<((Vec<StepKey>, u64), usize)> = Vec::new();
         let Some(instance_view) = view.instances.iter().find(|one| one.instance == instance) else {
-            return index;
+            return Self::default();
         };
-        let mut semantic_cache = std::collections::BTreeMap::new();
+        let mut semantic_cache: EncodedMap<ComponentId, ComponentSemanticTargets> = EncodedMap::new();
         let mut scratch = Vec::new();
+        let mut push_entry = |machine_path: Vec<Step>,
+                              engine_path: Vec<Step>,
+                              component: ComponentId,
+                              object: ObjectId,
+                              ids: CreatedFieldIds| {
+            let entry_idx = entries.len();
+            by_object_raw.push(((step_keys(&machine_path), u64::from(object.0)), entry_idx));
+            by_field_id_raw.push(((step_keys(&engine_path), ids.field), entry_idx));
+            entries.push(LiveCreatedField { machine_path, engine_path, component, object, ids });
+        };
         if let Some(state) = instance_view.state.as_ref() {
             collect_created_fields_in_state(plan, root_component, state, &mut semantic_cache, &mut scratch);
             for (object, ids) in scratch.drain(..) {
-                index.insert(Vec::new(), Vec::new(), root_component, object, ids);
+                push_entry(Vec::new(), Vec::new(), root_component, object, ids);
             }
         }
         struct NodeMeta<'a> {
@@ -4480,29 +4574,19 @@ impl CreatedFieldIndex {
             if !scratch.is_empty() {
                 let (machine_path, engine_path) = build_paths(&nodes, my_idx);
                 for (object, ids) in scratch.drain(..) {
-                    index.insert(machine_path.clone(), engine_path.clone(), component, object, ids);
+                    push_entry(machine_path.clone(), engine_path.clone(), component, object, ids);
                 }
             }
         }
-        index
-    }
-
-    fn insert(
-        &mut self,
-        machine_path: Vec<Step>,
-        engine_path: Vec<Step>,
-        component: ComponentId,
-        object: ObjectId,
-        ids: CreatedFieldIds,
-    ) {
-        let entry_idx = self.entries.len();
-        self.by_object.insert((step_keys(&machine_path), object), entry_idx);
-        self.by_field_id.insert((step_keys(&engine_path), ids.field), entry_idx);
-        self.entries.push(LiveCreatedField { machine_path, engine_path, component, object, ids });
+        Self {
+            entries,
+            by_object: SortedVecMap::from_unsorted_vec(by_object_raw),
+            by_field_id: SortedVecMap::from_unsorted_vec(by_field_id_raw),
+        }
     }
 
     fn by_object(&self, machine_path: &[Step], object: ObjectId) -> Option<&LiveCreatedField> {
-        let &idx = self.by_object.get(&(step_keys(machine_path), object))?;
+        let &idx = self.by_object.get(&(step_keys(machine_path), u64::from(object.0)))?;
         self.entries.get(idx).filter(|entry| entry.machine_path == machine_path)
     }
 
@@ -5130,28 +5214,103 @@ enum SelectDisplayKeyInner {
     File(Vec<StepKey>, ObjectId),
 }
 
-/// Computes `Write::SetId` / `Write::Set` updates for any live `select` in
-/// `instance` that holds `for`-generated `option` children, keeping its engine
-/// trigger text run and semantic value synchronized with the chosen `for`
-/// option's label (or `placeholder` when unmatched).
-pub fn sync_dynamic_select_displays(
+/// Monomorphization-collapsed cache for [`sync_dynamic_select_displays_cached`].
+#[derive(Clone, Debug, Default)]
+pub struct SelectDisplayCache(CompactMap<u64, SortedVecMap<SelectDisplayKey, (String, String)>>);
+
+impl SelectDisplayCache {
+    pub const fn new() -> Self {
+        Self(CompactMap::new())
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn remove_instance(&mut self, instance: u64) {
+        self.0.remove(&instance);
+    }
+
+    pub fn retain_instances(&mut self, mut keep: impl FnMut(u64) -> bool) {
+        self.0.retain(|&inst, _| keep(inst));
+    }
+}
+
+fn push_select_display_writes(
+    t: &Tables,
+    component: ComponentId,
+    object: ObjectId,
+    select_el: Option<primer_plan::ElementId>,
+    box_id: Option<u64>,
+    machine_path: &[Step],
+    engine_path: &[Step],
+    wanted: &str,
+    writes: &mut Vec<Write>,
+) {
+    let Some(comp_row) = t.components.get(component.index()) else {
+        return;
+    };
+    let Some(bindings) = t.bindings_of(component) else {
+        return;
+    };
+    let Some(offset) = bindings
+        .iter()
+        .position(|b| b.object == object && t.string(b.key) == Some(words::CONTROL_SELECT_DISPLAY))
+    else {
+        return;
+    };
+    let Ok(offset_u32) = u32::try_from(offset) else {
+        return;
+    };
+    let binding_id = primer_plan::BindingId(comp_row.bindings.start.saturating_add(offset_u32));
+    let targets = t.binding_targets_of(binding_id);
+    if !targets.is_empty() {
+        if let (Some(sel_el), Some(base_id)) = (select_el, box_id) {
+            for target in targets {
+                if target.element == sel_el
+                    && let Some(target_id) = base_id.checked_add(u64::from(target.position))
+                {
+                    writes.push(Write::SetId {
+                        at: engine_path.to_vec(),
+                        id: target_id,
+                        property: target.property,
+                        value: nux_machine::CommandValue::Text(wanted.to_owned()),
+                    });
+                }
+            }
+        }
+    } else if let Some(b_row) = bindings.get(offset) {
+        writes.push(Write::Set {
+            at: machine_path.to_vec(),
+            object,
+            key: b_row.key,
+            value: Value::text(wanted.to_owned()),
+        });
+    }
+}
+
+/// Companion to [`sync_dynamic_select_displays`] using [`SelectDisplayCache`]
+/// so internal callers avoid monomorphizing `BTreeMap<(u64, SelectDisplayKey), _>`
+/// and `BTreeSet<SelectDisplayKey>` while preserving O(S log S) batch sync.
+pub fn sync_dynamic_select_displays_cached(
     plan: &Plan,
     view: &View,
     root_component: ComponentId,
     instance: Instance,
-    synced: &mut std::collections::BTreeMap<(u64, SelectDisplayKey), (String, String)>,
+    cache: &mut SelectDisplayCache,
 ) -> Vec<Write> {
     let t = plan.tables();
     if !t.islands.iter().any(|r| r.control_kind == IslandRow::CONTROL_SELECT) {
-        synced.retain(|(inst, _), _| *inst != instance.0);
+        cache.0.remove(&instance.0);
         return Vec::new();
     }
     let Some(instance_view) = view.instances.iter().find(|one| one.instance == instance) else {
-        synced.retain(|(inst, _), _| *inst != instance.0);
+        cache.0.remove(&instance.0);
         return Vec::new();
     };
+    let prev_for_instance = cache.0.get(&instance.0);
     let mut writes = Vec::new();
-    let mut live_keys = std::collections::BTreeSet::new();
+    let mut next_entries: Vec<(SelectDisplayKey, (String, String))> = Vec::new();
     let _ = visit_component_states(plan, root_component, instance_view, |component, machine_path, engine_path, state| {
         for row in t.islands.iter().filter(|r| r.component == component && r.control_kind == IslandRow::CONTROL_SELECT) {
             let (select_el, holder_objs) = select_holder_objects(plan, component, row.object);
@@ -5179,7 +5338,92 @@ pub fn sync_dynamic_select_displays(
                 Some(id) => SelectDisplayKey(SelectDisplayKeyInner::Created(id)),
                 None => SelectDisplayKey(SelectDisplayKeyInner::File(step_keys(machine_path), row.object)),
             };
-            live_keys.insert(key.clone());
+            let currently_shown = match prev_for_instance.and_then(|map| map.get(&key)) {
+                None => machine_written.to_owned(),
+                Some((prev_machine, prev_shown)) => {
+                    if prev_machine != machine_written {
+                        machine_written.to_owned()
+                    } else {
+                        prev_shown.clone()
+                    }
+                }
+            };
+            next_entries.push((key, (machine_written.to_owned(), wanted.to_owned())));
+            if wanted == currently_shown {
+                continue;
+            }
+            push_select_display_writes(
+                t,
+                component,
+                row.object,
+                select_el,
+                box_id,
+                machine_path,
+                engine_path,
+                wanted,
+                &mut writes,
+            );
+        }
+        Ok(())
+    });
+    if next_entries.is_empty() {
+        cache.0.remove(&instance.0);
+    } else {
+        cache.0.insert(instance.0, SortedVecMap::from_unsorted_vec(next_entries));
+    }
+    writes
+}
+
+/// Computes `Write::SetId` / `Write::Set` updates for any live `select` in
+/// `instance` that holds `for`-generated `option` children, keeping its engine
+/// trigger text run and semantic value synchronized with the chosen `for`
+/// option's label (or `placeholder` when unmatched).
+pub fn sync_dynamic_select_displays(
+    plan: &Plan,
+    view: &View,
+    root_component: ComponentId,
+    instance: Instance,
+    synced: &mut std::collections::BTreeMap<(u64, SelectDisplayKey), (String, String)>,
+) -> Vec<Write> {
+    let t = plan.tables();
+    if !t.islands.iter().any(|r| r.control_kind == IslandRow::CONTROL_SELECT) {
+        synced.retain(|(inst, _), _| *inst != instance.0);
+        return Vec::new();
+    }
+    let Some(instance_view) = view.instances.iter().find(|one| one.instance == instance) else {
+        synced.retain(|(inst, _), _| *inst != instance.0);
+        return Vec::new();
+    };
+    let mut writes = Vec::new();
+    let mut live_keys = Vec::new();
+    let _ = visit_component_states(plan, root_component, instance_view, |component, machine_path, engine_path, state| {
+        for row in t.islands.iter().filter(|r| r.component == component && r.control_kind == IslandRow::CONTROL_SELECT) {
+            let (select_el, holder_objs) = select_holder_objects(plan, component, row.object);
+            let has_for_options = t
+                .regions_of(component)
+                .is_some_and(|regions| regions.iter().any(|r| r.kind == RegionKind::For && holder_objs.contains(&r.object)));
+            if !has_for_options {
+                continue;
+            }
+            let Some(ctrl_state) = live_control_state(plan, view, root_component, instance, machine_path, row.object) else {
+                continue;
+            };
+            let wanted = ctrl_state
+                .options
+                .iter()
+                .find(|opt| opt.value == ctrl_state.select_value)
+                .map(|opt| opt.label.as_str())
+                .unwrap_or(ctrl_state.placeholder.as_str());
+            let machine_written = match written_binding(t, component, state, row.object, words::CONTROL_SELECT_DISPLAY) {
+                Some(Value::Text(s)) => s.as_str(),
+                _ => "",
+            };
+            let box_id = created_box_id_in_state(plan, component, state, row.object);
+            let key = match box_id {
+                Some(id) => SelectDisplayKey(SelectDisplayKeyInner::Created(id)),
+                None => SelectDisplayKey(SelectDisplayKeyInner::File(step_keys(machine_path), row.object)),
+            };
+            live_keys.push(key.clone());
             let currently_shown = match synced.get(&(instance.0, key.clone())) {
                 None => machine_written.to_owned(),
                 Some((prev_machine, prev_shown)) => {
@@ -5194,49 +5438,21 @@ pub fn sync_dynamic_select_displays(
             if wanted == currently_shown {
                 continue;
             }
-            let Some(comp_row) = t.components.get(component.index()) else {
-                continue;
-            };
-            let Some(bindings) = t.bindings_of(component) else {
-                continue;
-            };
-            let Some(offset) = bindings
-                .iter()
-                .position(|b| b.object == row.object && t.string(b.key) == Some(words::CONTROL_SELECT_DISPLAY))
-            else {
-                continue;
-            };
-            let Ok(offset_u32) = u32::try_from(offset) else {
-                continue;
-            };
-            let binding_id = primer_plan::BindingId(comp_row.bindings.start.saturating_add(offset_u32));
-            let targets = t.binding_targets_of(binding_id);
-            if !targets.is_empty() {
-                if let (Some(sel_el), Some(base_id)) = (select_el, box_id) {
-                    for target in targets {
-                        if target.element == sel_el
-                            && let Some(target_id) = base_id.checked_add(u64::from(target.position))
-                        {
-                            writes.push(Write::SetId {
-                                at: engine_path.to_vec(),
-                                id: target_id,
-                                property: target.property,
-                                value: nux_machine::CommandValue::Text(wanted.to_owned()),
-                            });
-                        }
-                    }
-                }
-            } else if let Some(b_row) = bindings.get(offset) {
-                writes.push(Write::Set {
-                    at: machine_path.to_vec(),
-                    object: row.object,
-                    key: b_row.key,
-                    value: Value::text(wanted.to_owned()),
-                });
-            }
+            push_select_display_writes(
+                t,
+                component,
+                row.object,
+                select_el,
+                box_id,
+                machine_path,
+                engine_path,
+                wanted,
+                &mut writes,
+            );
         }
         Ok(())
     });
+    let live_keys = primer_plan::compact_map::SortedVecSet::from_unsorted_vec(live_keys);
     synced.retain(|(inst, key), _| *inst != instance.0 || live_keys.contains(key));
     writes
 }
@@ -5692,13 +5908,15 @@ impl Fields {
             .and_then(|pos| u32::try_from(pos).ok())
             .map(StrId)
             .unwrap_or(StrId(0));
-        let mut tracked: Option<std::collections::BTreeMap<(Vec<StepKey>, ObjectId), usize>> = None;
-        let ensure_tracked = |fields: &[Field], tracked: &mut Option<std::collections::BTreeMap<(Vec<StepKey>, ObjectId), usize>>| {
+        let mut tracked: Option<CompactMap<String, CompactMap<u64, usize>>> = None;
+        let ensure_tracked = |fields: &[Field], tracked: &mut Option<CompactMap<String, CompactMap<u64, usize>>>| {
             tracked.get_or_insert_with(|| {
-                let mut map = std::collections::BTreeMap::new();
+                let mut map: CompactMap<String, CompactMap<u64, usize>> = CompactMap::new();
                 for (idx, field) in fields.iter().enumerate() {
-                    if field.instance == instance {
-                        map.entry((step_keys(&field.at), field.object)).or_insert(idx);
+                    if field.instance == instance
+                        && let Some(by_obj) = map.get_or_default(step_path_token(&field.at))
+                    {
+                        let _ = by_obj.get_or_insert(u64::from(field.object.0), idx);
                     }
                 }
                 map
@@ -5708,10 +5926,12 @@ impl Fields {
             match write {
                 Write::Set { at, object, key, value } if t.string(*key) == Some(words::VALUE) => {
                     ensure_tracked(&self.0, &mut tracked);
-                    let lookup = (step_keys(at), *object);
+                    let path_key = step_path_token(at);
+                    let obj_key = u64::from(object.0);
                     let existing = tracked
                         .as_ref()
-                        .and_then(|map| map.get(&lookup).copied())
+                        .and_then(|map| map.get(path_key.as_str()))
+                        .and_then(|by_obj| by_obj.get(&obj_key).copied())
                         .filter(|&idx| self.0.get(idx).is_some_and(|f| f.instance == instance && f.at == *at && f.object == *object));
                     if let Some(field) = existing.and_then(|idx| self.0.get_mut(idx)) {
                         field.value = Some((*key, value.clone()));
@@ -5728,8 +5948,10 @@ impl Fields {
                             written: true,
                             made: None,
                         });
-                        if let Some(map) = tracked.as_mut() {
-                            map.insert(lookup, idx);
+                        if let Some(map) = tracked.as_mut()
+                            && let Some(by_obj) = map.get_or_default(path_key)
+                        {
+                            by_obj.insert(obj_key, idx);
                         }
                     }
                 }
@@ -5744,10 +5966,12 @@ impl Fields {
                             semantic_value_id: ids.semantic_value,
                         });
                         ensure_tracked(&self.0, &mut tracked);
-                        let lookup = (step_keys(&machine_at), object);
+                        let path_key = step_path_token(&machine_at);
+                        let obj_key = u64::from(object.0);
                         let existing = tracked
                             .as_ref()
-                            .and_then(|map| map.get(&lookup).copied())
+                            .and_then(|map| map.get(path_key.as_str()))
+                            .and_then(|by_obj| by_obj.get(&obj_key).copied())
                             .filter(|&idx| self.0.get(idx).is_some_and(|f| f.instance == instance && f.at == machine_at && f.object == object));
                         if let Some(field) = existing.and_then(|idx| self.0.get_mut(idx)) {
                             field.value = Some((value_key_id, Value::text(text.clone())));
@@ -5764,8 +5988,10 @@ impl Fields {
                                 written: true,
                                 made,
                             });
-                            if let Some(map) = tracked.as_mut() {
-                                map.insert(lookup, idx);
+                            if let Some(map) = tracked.as_mut()
+                                && let Some(by_obj) = map.get_or_default(path_key)
+                            {
+                                by_obj.insert(obj_key, idx);
                             }
                         }
                     }

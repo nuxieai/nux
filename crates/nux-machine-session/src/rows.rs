@@ -7,7 +7,7 @@
 //! are kept and the reason is returned, and the session ends in
 //! `engine.failed` (`session`). Nothing is dropped without that.
 
-use std::collections::BTreeMap;
+use primer_plan::compact_map::CompactMap;
 
 use nux_machine::{CallId, Effect, Ending, NoteKind, OnStack, View};
 use primer_plan::{AnsweredBy, ExternId, Place, Plan, Presentation, RowId, SlotId, Tables, TypeId, TypeKind, Value};
@@ -204,7 +204,7 @@ pub(crate) enum Uncarried {
 
 /// The engine operations each presented instance's driver has yet to
 /// apply, by instance, in the machine's order.
-pub(crate) type Held = BTreeMap<u64, Vec<Operation>>;
+pub(crate) type Held = CompactMap<u64, Vec<Operation>>;
 
 /// Each effect as rows, in order, its `scene` writes held as engine
 /// operations for the instance's driver: all of them, or the rows before
@@ -217,9 +217,9 @@ pub(crate) fn carry(
     plan: &Plan,
     surface_order: (
         &mut u64,
-        &mut BTreeMap<u64, Vec<u64>>,
+        &mut CompactMap<u64, Vec<u64>>,
         &View,
-        &BTreeMap<u64, crate::adopt::IdRemap>,
+        &CompactMap<u64, crate::adopt::IdRemap>,
     ),
     held: &mut Held,
     before: &[OnStack],
@@ -241,11 +241,14 @@ pub(crate) fn carry(
                 surface_row_operations_with_roots(writes, overlay_z, &existing_boxes, &existing_styles)
                     .map(|carried| {
                         let count = carried.len();
-                        held.entry(instance.0).or_default().extend(carried);
-                        let seqs = held_seq.entry(instance.0).or_default();
-                        for _ in 0..count {
-                            *seq = seq.saturating_add(1);
-                            seqs.push(*seq);
+                        if let Some(list) = held.get_or_default(instance.0) {
+                            list.extend(carried);
+                        }
+                        if let Some(seqs) = held_seq.get_or_default(instance.0) {
+                            for _ in 0..count {
+                                *seq = seq.saturating_add(1);
+                                seqs.push(*seq);
+                            }
                         }
                     })
                     .map_err(Uncarried::Scene)
@@ -345,7 +348,8 @@ mod tests {
 
     use primer_compile::{Header, compile_with_scene};
     use nux_machine::{Effect, Ending, FaultCode, Instance};
-    use primer_plan::{RowId, SlotId, Value};
+    use primer_plan::compact_map::CompactMap;
+    use primer_plan::{SlotId, Value};
 
     use super::{Argument, ArgumentValue, Held, Row, carry};
 
@@ -367,9 +371,9 @@ mod tests {
         ];
         let mut held = Held::new();
         let mut seq = 0u64;
-        let mut held_seq = std::collections::BTreeMap::new();
+        let mut held_seq = CompactMap::new();
         let view = nux_machine::View::default();
-        let remaps = std::collections::BTreeMap::new();
+        let remaps = CompactMap::new();
         let rows = carry(&plan, (&mut seq, &mut held_seq, &view, &remaps), &mut held, &[], &[], &effects).expect("carried");
         assert_eq!(
             rows,
@@ -422,9 +426,9 @@ mod tests {
             awaited: true,
         }];
         let mut seq = 0u64;
-        let mut held_seq = std::collections::BTreeMap::new();
+        let mut held_seq = CompactMap::new();
         let view = nux_machine::View::default();
-        let remaps = std::collections::BTreeMap::new();
+        let remaps = CompactMap::new();
         let rows = carry(&plan, (&mut seq, &mut held_seq, &view, &remaps), &mut Held::new(), &[], &[], &effects).expect("carried");
         let node = |name: &str, value| Argument { name: name.to_owned(), value };
         assert_eq!(
@@ -479,9 +483,9 @@ mod tests {
         ];
         let mut held = Held::new();
         let mut seq = 0u64;
-        let mut held_seq = std::collections::BTreeMap::new();
+        let mut held_seq = CompactMap::new();
         let view = nux_machine::View::default();
-        let remaps = std::collections::BTreeMap::new();
+        let remaps = CompactMap::new();
         let rows = carry(&plan, (&mut seq, &mut held_seq, &view, &remaps), &mut held, &[], &[], &effects).expect("carried");
         let values = vec![
             Argument {

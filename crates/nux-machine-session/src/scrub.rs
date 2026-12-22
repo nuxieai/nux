@@ -10,8 +10,9 @@
 //! translated through the page's [`IdRemap`] when the session has previously
 //! run [`Session::adopt`].
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+use primer_plan::compact_map::{CompactMap, CompactSet, EncodedMap, EncodedSet, SortedVecMap};
 
 use nux_machine::{CommandValue, ComponentView, Instance, InstanceView, ObjectRef, Step, Write};
 use primer_plan::{
@@ -408,7 +409,7 @@ impl KeyframesHold {
             .collect()
     }
 
-    pub(crate) fn paused_motion_ids(&self) -> BTreeSet<u64> {
+    pub(crate) fn paused_motion_ids(&self) -> CompactSet<u64> {
         self.paused_motions.iter().map(|m| m.engine_motion_id).collect()
     }
 }
@@ -625,7 +626,7 @@ impl ParsedTimeline {
 }
 
 struct ParsedPartStream {
-    interpolators: BTreeMap<u32, CubicCurve>,
+    interpolators: EncodedMap<u32, CubicCurve>,
     timelines: Vec<ParsedTimeline>,
     state_machine_name: Option<String>,
 }
@@ -634,7 +635,7 @@ fn parse_part_stream<'a, I>(t: &Tables, parts: I) -> ParsedPartStream
 where
     I: IntoIterator<Item = (u32, u16, &'a [primer_plan::ConstantRow])>,
 {
-    let mut interpolators: BTreeMap<u32, CubicCurve> = BTreeMap::new();
+    let mut interpolators: EncodedMap<u32, CubicCurve> = EncodedMap::new();
     let mut timelines: Vec<ParsedTimeline> = Vec::new();
     let mut state_machine_name: Option<String> = None;
     let mut cur_anim: Option<usize> = None;
@@ -987,7 +988,7 @@ fn evaluate_property(
     prop: &ParsedKeyedProperty,
     fps: u32,
     eval_secs: f32,
-    interpolators: &BTreeMap<u32, CubicCurve>,
+    interpolators: &EncodedMap<u32, CubicCurve>,
 ) -> Option<CommandValue> {
     if prop.is_haptic() {
         return None;
@@ -1172,7 +1173,7 @@ fn slot_matches_target(
 struct MatchedTimeline {
     info: MotionTimelineInfo,
     parsed: ParsedTimeline,
-    interpolators: BTreeMap<u32, CubicCurve>,
+    interpolators: EncodedMap<u32, CubicCurve>,
     engine_path: Vec<Step>,
     slots: Vec<ResolvedTargetSlot>,
     live_motion_ref: Option<(PausedKind, u64)>,
@@ -1628,7 +1629,7 @@ pub(crate) fn evaluate_and_resume_peer_scrub(
     query: &TimelineQuery<'_>,
     time_secs: f32,
     paused: bool,
-    page_cache: Option<&BTreeMap<ScrubDefKey, u64>>,
+    page_cache: Option<&SortedVecMap<ScrubDefKey, u64>>,
     mut alloc_ids: impl FnMut(u64) -> Option<u64>,
 ) -> Result<(Vec<Write>, Vec<(Vec<Step>, u64)>, Vec<(ScrubDefKey, u64)>), ScrubError> {
     let t = plan.tables();
@@ -1788,7 +1789,7 @@ pub(crate) fn evaluate_and_resume_peer_scrub(
     let mut resumed_motions: Vec<(Vec<Step>, u64)> = Vec::new();
     let mut newly_cached_defs: Vec<(ScrubDefKey, u64)> = Vec::new();
     if !paused {
-        let mut working_cache: BTreeMap<ScrubDefKey, u64> = page_cache.cloned().unwrap_or_default();
+        let mut working_cache: SortedVecMap<ScrubDefKey, u64> = page_cache.cloned().unwrap_or_default();
         for (item, &(local_t, reverse_half)) in matched_list.iter().zip(eval_times.iter()) {
             if let Some((resumed, cached)) = emit_resume_playback_with_alloc(
                 plan,
@@ -1827,7 +1828,7 @@ fn emit_linear_animation_parts(
     at: &[Step],
     parsed: &ParsedTimeline,
     active_keyed: &[(&ParsedKeyedObject, u32)],
-    interp_ids: &BTreeMap<u32, u64>,
+    interp_ids: &EncodedMap<u32, u64>,
     speed: f32,
     loop_raw: u32,
     work_area: Option<(u32, u32)>,
@@ -2018,7 +2019,7 @@ fn emit_resume_playback_with_alloc(
     query_target: TimelineTarget,
     eval_secs: f32,
     reverse_half: bool,
-    page_cache: Option<&BTreeMap<ScrubDefKey, u64>>,
+    page_cache: Option<&SortedVecMap<ScrubDefKey, u64>>,
     mut alloc_ids: impl FnMut(u64) -> Option<u64>,
     writes: &mut Vec<Write>,
 ) -> Result<Option<(ResumeMotion, Option<(ScrubDefKey, u64)>)>, ScrubError> {
@@ -2046,7 +2047,7 @@ fn emit_resume_playback_with_alloc(
     // Collect matching keyed objects and compact target slots.
     let mut active_keyed: Vec<(&ParsedKeyedObject, u32)> = Vec::new();
     let mut play_targets: Vec<Option<ObjectRef>> = Vec::new();
-    let mut engine_to_slot: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut engine_to_slot: CompactMap<u64, u32> = CompactMap::new();
     for ko in &parsed.keyed_objects {
         let Some(slot_info) = matched.slots.get(ko.slot as usize) else { continue };
         if !slot_matches_target(plan, matched.info.component, slot_info, query_target) {
@@ -2132,7 +2133,7 @@ fn emit_resume_playback_with_alloc(
     // Bounded cache guard: if this page already hit `MAX_SCRUB_DEFS_PER_PAGE`,
     // fall back to playing the existing full-range definition (if available)
     // instead of leaking unbounded parentless definition objects.
-    let cached_count = page_cache.map_or(0, BTreeMap::len);
+    let cached_count = page_cache.map_or(0, SortedVecMap::len);
     if cached_count >= MAX_SCRUB_DEFS_PER_PAGE {
         if let Some(existing_def_id) = matched.info.definition_id {
             let full_targets: Vec<Option<ObjectRef>> = matched
@@ -2175,7 +2176,7 @@ fn emit_resume_playback_with_alloc(
         && (ws != start_frame || we != end_frame || reverse_half);
 
     // Collect referenced interpolators.
-    let mut used_interps: BTreeSet<u32> = BTreeSet::new();
+    let mut used_interps: EncodedSet<u32> = EncodedSet::new();
     for (ko, _) in &active_keyed {
         for kp in &ko.properties {
             for kf in &kp.frames {
@@ -2224,7 +2225,7 @@ fn emit_resume_playback_with_alloc(
     let mut sets: Vec<Write> = Vec::new();
 
     // 1. Shared interpolators.
-    let mut interp_ids: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut interp_ids: EncodedMap<u32, u64> = EncodedMap::new();
     for ip in used_interps {
         let Some(curve) = matched.interpolators.get(&ip).copied() else { continue };
         let id = next_id()?;
@@ -2571,8 +2572,9 @@ pub(crate) fn seek_keyframes(
         .map_err(|()| ScrubError::DriverFailed)?;
 
     // Commit state only after queuing succeeds.
-    if !new_cached_defs.is_empty() {
-        let page_cache = session.scrub_defs.entry(bottom).or_default();
+    if !new_cached_defs.is_empty()
+        && let Some(page_cache) = session.scrub_defs.get_or_default(bottom)
+    {
         for (k, def_id) in new_cached_defs {
             page_cache.insert(k, def_id);
         }
