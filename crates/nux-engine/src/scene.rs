@@ -602,6 +602,15 @@ fn validate_property_value(
             Err(BatchProblem::ValueDoesNotFit { property })
         };
     }
+    if tk == crate::scroll::TYPE_SCROLL_CONSTRAINT
+        && property == crate::scroll::PROP_SCROLL_FOLLOWS_VIEWPORT_OVERFLOW
+    {
+        return if matches!(value, BorrowedValue::Bool(_)) {
+            Ok(())
+        } else {
+            Err(BatchProblem::ValueDoesNotFit { property })
+        };
+    }
     if matches!(tk, 1 | TYPE_LAYOUT_COMPONENT) {
         if matches!(
             property,
@@ -33916,6 +33925,135 @@ mod tests {
                 3,
                 "glyphs, composition underline, and caret must use distinct RenderPaths"
             );
+        }
+    }
+
+    #[test]
+    fn css_overflow_scroller_preserves_hidden_offset_single_axis_gate_and_standalone_scrollers() {
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_SCROLL_FOLLOWS_VIEWPORT_OVERFLOW, ScrollPlatform,
+            TYPE_SCROLL_CONSTRAINT,
+        };
+
+        // 1. Standalone CSS box with ScrollConstraint (visible overflow) nested under a plain
+        //    CSS parent (visible overflow) must continue measuring children and scrolling.
+        {
+            let mut scene = Scene::with_size(200.0, 200.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+                // Standalone scroller child with default visible overflow:
+                .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::FLEX_DIRECTION, 2)
+                .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 120.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 80.0)
+                .create(12, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(12), PROP_DRAG_DIRECTION, 1)
+                // Tall child inside standalone scroller:
+                .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+                .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+                .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 240.0)
+                .set_number(ObjectRef::Id(21), css_keys::FLEX_SHRINK, 0.0);
+            scene.apply_command_buffer(&b.finish()).expect("standalone scroller");
+            scene.advance(0.016);
+            assert!(
+                scene.scroll_wheel(50.0, 40.0, 0.0, 40.0),
+                "standalone scroller nested under plain CSS box must remain scrollable"
+            );
+            let owner = scene.resolve_ref(ObjectRef::Id(10)).unwrap();
+            let sid = scene.scrolls.scroll_for_node(owner).unwrap();
+            assert!(
+                (scene.scrolls.scroll(sid).unwrap().offset_y - 40.0).abs() < 1.0,
+                "standalone scroller offset should advance to 40"
+            );
+        }
+
+        // 2. Primer CSS overflow wrapper (`PROP_SCROLL_FOLLOWS_VIEWPORT_OVERFLOW = true`):
+        //    (a) retains iOS single-axis angle gate when only Y overflows even though X computes to auto;
+        //    (b) preserves its scroll offset when `overflow-y` switches from `auto` to `hidden`,
+        //        blocks wheel input while `hidden`, and resumes scrolling when switched back to `auto`.
+        {
+            let mut scene = Scene::with_size(200.0, 200.0);
+            scene.set_scroll_platform(ScrollPlatform::Ios);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 120.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 80.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 4) // auto (X visible -> computed auto)
+                .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::FLEX_DIRECTION, 2)
+                .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 7)
+                .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 2, 100.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 7)
+                .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 2, 100.0)
+                .create(12, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(12), PROP_DRAG_DIRECTION, 2) // Both
+                .set_bool(ObjectRef::Id(12), PROP_SCROLL_FOLLOWS_VIEWPORT_OVERFLOW, true)
+                .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+                .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+                .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 240.0)
+                .set_number(ObjectRef::Id(21), css_keys::FLEX_SHRINK, 0.0);
+            scene.apply_command_buffer(&b.finish()).expect("css overflow scroller");
+            scene.advance(0.016);
+
+            let content = scene.resolve_ref(ObjectRef::Id(10)).unwrap();
+            let sid = scene.scrolls.scroll_for_node(content).unwrap();
+
+            // Predominantly horizontal drag (dx=30, dy=12) on iOS must NOT latch vertical-only column.
+            scene.pointer_down(40.0, 40.0);
+            let drag = scene.pointer_move(70.0, 52.0, 0.016);
+            assert!(
+                drag.scroll_active.is_none(),
+                "predominantly horizontal drag (30, 12) must not latch vertical-only overflow-y=auto column: {drag:?}"
+            );
+            scene.pointer_up(70.0, 52.0);
+
+            // Scroll vertically to offset 45, then switch both axes to `hidden`.
+            assert!(scene.scroll_wheel(50.0, 40.0, 0.0, 45.0));
+            scene.advance(0.016);
+            assert!((scene.scrolls.scroll(sid).unwrap().offset_y - 45.0).abs() < 1.0);
+
+            let mut lock = NxcbBuilder::new();
+            lock.set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2);
+            scene.apply_command_buffer(&lock.finish()).expect("lock hidden");
+            scene.advance(0.016);
+            assert!(
+                (scene.scrolls.scroll(sid).unwrap().offset_y - 45.0).abs() < 1.0,
+                "switching overflow to hidden must preserve existing scroll offset (got {})",
+                scene.scrolls.scroll(sid).unwrap().offset_y
+            );
+            assert!(
+                !scene.scroll_wheel(50.0, 40.0, 0.0, 20.0),
+                "wheel input must be blocked while overflow is hidden"
+            );
+
+            // Unlock back to `auto` and confirm offset stayed at 45 and scrolls further.
+            let mut unlock = NxcbBuilder::new();
+            unlock.set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 4);
+            scene.apply_command_buffer(&unlock.finish()).expect("unlock auto");
+            scene.advance(0.016);
+            assert!((scene.scrolls.scroll(sid).unwrap().offset_y - 45.0).abs() < 1.0);
+            assert!(scene.scroll_wheel(50.0, 40.0, 0.0, 25.0));
+            scene.advance(0.016);
+            assert!((scene.scrolls.scroll(sid).unwrap().offset_y - 70.0).abs() < 1.0);
         }
     }
 }

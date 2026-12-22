@@ -32,6 +32,10 @@ pub const PROP_BOX_SHADOW_INSET: u16 = 64023;
 pub const PROP_FLEX_WRAP: u16 = 64024;
 /// CSS `align-content` keyword on `LayoutCssStyle`.
 pub const PROP_ALIGN_CONTENT: u16 = 64025;
+/// Boolean marker on `ScrollConstraint` indicating a compiler-generated CSS
+/// overflow scroll-content wrapper whose active scroll axes and interactivity
+/// follow its parent viewport's computed CSS `overflow-x`/`overflow-y`.
+pub const PROP_CSS_OVERFLOW_SCROLLER: u16 = 64026;
 
 /// `:hover` `background-color` (ARGB `Color`) on `LayoutCssStyle`.
 pub const PROP_HOVER_BACKGROUND_COLOR: u16 = 64030;

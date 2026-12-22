@@ -40,6 +40,10 @@ pub const PROP_SCROLL_VELOCITY_X: u16 = 1023;
 pub const PROP_SCROLL_VELOCITY_Y: u16 = 1024;
 pub const PROP_SCROLL_DRAG_MULTIPLIER: u16 = 1029;
 pub const PROP_SCROLL_WHEEL_INTERACTIVE: u16 = 467;
+/// Boolean marker matching `primer_plan::property::app_keys::PROP_CSS_OVERFLOW_SCROLLER`
+/// for compiler-generated CSS overflow scroll-content wrappers whose active scroll
+/// axes and interactivity track their parent viewport's computed CSS overflow.
+pub const PROP_SCROLL_FOLLOWS_VIEWPORT_OVERFLOW: u16 = 64026;
 
 /// `DragSource` (60007) property keys.
 pub const PROP_DRAG_SOURCE_AXIS: u16 = 60044;
@@ -1499,6 +1503,7 @@ pub struct ScrollEntry {
     pub wheel_interactive: bool,
     authored_interactive: bool,
     authored_wheel_interactive: bool,
+    follows_viewport_overflow: bool,
     pub snap: bool,
     pub physics: ScrollPhysicsKind,
     pub snap_target_x: Option<f32>,
@@ -1570,6 +1575,7 @@ impl ScrollEntry {
             wheel_interactive: true,
             authored_interactive: true,
             authored_wheel_interactive: true,
+            follows_viewport_overflow: false,
             snap: false,
             physics: ScrollPhysicsKind::Clamped,
             snap_target_x: None,
@@ -2996,6 +3002,10 @@ impl ScrollTable {
                 entry.wheel_interactive = b;
                 true
             }
+            (PROP_SCROLL_FOLLOWS_VIEWPORT_OVERFLOW, BorrowedValue::Bool(b)) => {
+                entry.follows_viewport_overflow = b;
+                true
+            }
             (PROP_SCROLL_SNAP, BorrowedValue::Bool(b)) => {
                 entry.snap = b;
                 true
@@ -3229,45 +3239,6 @@ impl ScrollTable {
             .then(|| BoxId(tree.payload(vp_parent)))
             .filter(|&vp_box| layout.has_css_style(vp_box));
 
-            // For Primer's CSS scroll container pattern (`viewport (CssStyle)` ->
-            // `content (CssStyle without overflow + ScrollConstraint)`), derive live
-            // scroll eligibility and active axes from the viewport's current computed
-            // CSS `overflow-x`/`overflow-y` so dynamic transitions between `scroll`/`auto`
-            // and `hidden`/`clip`/`visible` enable and disable user scrolling accurately.
-            let is_css_scroll_child = css_viewport_parent.is_some()
-                && layout.has_css_style(s.owner_box)
-                && !layout.box_clips_overflow(s.owner_box);
-            let (allow_x, allow_y) = if let Some(vp_box) = css_viewport_parent.filter(|_| is_css_scroll_child) {
-                let (ov_x, ov_y) = layout.box_scroll_axes(vp_box);
-                let eff_x = s.authored_direction.allows_x() && ov_x;
-                let eff_y = s.authored_direction.allows_y() && ov_y;
-                match (eff_x, eff_y) {
-                    (true, true) => {
-                        s.direction = ScrollDirection::Both;
-                        s.interactive = s.authored_interactive;
-                        s.wheel_interactive = s.authored_wheel_interactive;
-                    }
-                    (true, false) => {
-                        s.direction = ScrollDirection::Horizontal;
-                        s.interactive = s.authored_interactive;
-                        s.wheel_interactive = s.authored_wheel_interactive;
-                    }
-                    (false, true) => {
-                        s.direction = ScrollDirection::Vertical;
-                        s.interactive = s.authored_interactive;
-                        s.wheel_interactive = s.authored_wheel_interactive;
-                    }
-                    (false, false) => {
-                        s.direction = s.authored_direction;
-                        s.interactive = false;
-                        s.wheel_interactive = false;
-                    }
-                }
-                (eff_x, eff_y)
-            } else {
-                (s.direction.allows_x(), s.direction.allows_y())
-            };
-
             let css_viewport =
                 css_viewport_parent.filter(|&vp_box| layout.box_clips_overflow(vp_box));
 
@@ -3277,9 +3248,11 @@ impl ScrollTable {
                 s.viewport_width = (vp.width - bl - br).max(0.0);
                 s.viewport_height = (vp.height - bt - bb).max(0.0);
                 let (sw, sh) = layout.solved_scroll_range(vp_box);
-                s.content_width = s.viewport_width + if allow_x { sw.max(0.0) } else { 0.0 };
-                s.content_height = s.viewport_height + if allow_y { sh.max(0.0) } else { 0.0 };
-            } else if is_css_scroll_child {
+                s.content_width = s.viewport_width + sw.max(0.0);
+                s.content_height = s.viewport_height + sh.max(0.0);
+            } else if s.follows_viewport_overflow {
+                // Viewport currently computes `overflow: visible` on both axes, so no
+                // CSS scroll container is established.
                 let vp = layout.solved_rect(s.owner_box);
                 s.viewport_width = vp.width;
                 s.viewport_height = vp.height;
@@ -3311,6 +3284,66 @@ impl ScrollTable {
                 }
                 s.content_width = max_right;
                 s.content_height = max_bottom;
+            }
+
+            // For Primer's CSS overflow scroll-content wrappers (`PROP_SCROLL_FOLLOWS_VIEWPORT_OVERFLOW`),
+            // derive live user-scrollable axes and interactivity from the viewport's computed CSS
+            // `overflow-x`/`overflow-y` while keeping the solved scroll range intact for `hidden`
+            // (preserving existing scroll offsets) and preserving single-axis gesture arbitration
+            // when only one computed `auto` axis has scroll room.
+            if s.follows_viewport_overflow {
+                let (ov_x, ov_y) = css_viewport_parent
+                    .map(|vp_box| layout.box_scroll_axes(vp_box))
+                    .unwrap_or((false, false));
+                let eff_x = s.authored_direction.allows_x() && ov_x;
+                let eff_y = s.authored_direction.allows_y() && ov_y;
+                if !eff_x {
+                    s.vel_ms_x = 0.0;
+                    s.velocity_x = 0.0;
+                    s.android_fling_x.abort();
+                    s.pending_android_vel_x = None;
+                }
+                if !eff_y {
+                    s.vel_ms_y = 0.0;
+                    s.velocity_y = 0.0;
+                    s.android_fling_y.abort();
+                    s.pending_android_vel_y = None;
+                }
+                match (eff_x, eff_y) {
+                    (true, true) => {
+                        let room_x = f64::from(s.max_scroll_x()) > IOS_CAN_SCROLL_EPSILON
+                            || s.precise_offset_x < -IOS_CAN_SCROLL_EPSILON
+                            || s.precise_offset_x
+                                > f64::from(s.max_scroll_x()) + IOS_CAN_SCROLL_EPSILON;
+                        let room_y = f64::from(s.max_scroll_y()) > IOS_CAN_SCROLL_EPSILON
+                            || s.precise_offset_y < -IOS_CAN_SCROLL_EPSILON
+                            || s.precise_offset_y
+                                > f64::from(s.max_scroll_y()) + IOS_CAN_SCROLL_EPSILON;
+                        s.direction = match (room_x, room_y) {
+                            (true, false) => ScrollDirection::Horizontal,
+                            (false, true) => ScrollDirection::Vertical,
+                            _ => ScrollDirection::Both,
+                        };
+                        s.interactive = s.authored_interactive;
+                        s.wheel_interactive = s.authored_wheel_interactive;
+                    }
+                    (true, false) => {
+                        s.direction = ScrollDirection::Horizontal;
+                        s.interactive = s.authored_interactive;
+                        s.wheel_interactive = s.authored_wheel_interactive;
+                    }
+                    (false, true) => {
+                        s.direction = ScrollDirection::Vertical;
+                        s.interactive = s.authored_interactive;
+                        s.wheel_interactive = s.authored_wheel_interactive;
+                    }
+                    (false, false) => {
+                        s.direction = s.authored_direction;
+                        s.interactive = false;
+                        s.wheel_interactive = false;
+                        s.is_decelerating = false;
+                    }
+                }
             }
 
             // If a dismiss return reveal was interrupted (by a drag, property write,

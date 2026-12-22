@@ -5935,6 +5935,7 @@ impl<'p> Emit<'p> {
                 property(keys.get("DraggableConstraintBase::directionValuePropertyKey"), V::Uint(direction)),
                 property(keys.get("ScrollConstraintBase::thresholdPropertyKey"), V::Double(look::SCROLL_THRESHOLD)),
                 property(physics_key, V::Uint(physics)),
+                property(keys.get("App::cssOverflowScroller"), V::Bool(true)),
             ],
         );
         if made {
