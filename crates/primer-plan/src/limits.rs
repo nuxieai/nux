@@ -365,6 +365,11 @@ pub const DESKTOP_MAX_ENGINE_EVENTS: u32 = 512;
 pub const DESKTOP_MAX_VIEW_DEPTH: u32 = 16;
 pub const DESKTOP_MAX_INSTANCES: u32 = 16_384;
 
+/// Raised runtime execution bounds for sandboxed Workspace Tools.
+pub const WORKSPACE_TOOL_MAX_ROWS: u32 = 1024;
+pub const WORKSPACE_TOOL_MAX_READS: u32 = 64;
+pub const WORKSPACE_TOOL_MAX_VALUE_SIZE: u32 = 262_144;
+
 /// Named host/target admission budget governing structural plan limits.
 ///
 /// Primer is a single unified language; admission limits are chosen by the
@@ -377,7 +382,7 @@ pub enum AdmissionBudget {
     Mobile,
     /// Raised structural limits for desktop applications and first-party panels.
     Desktop,
-    /// Raised structural limits for sandboxed Workspace Tools.
+    /// Raised structural and runtime limits for sandboxed Workspace Tools.
     WorkspaceTool,
 }
 
@@ -402,11 +407,11 @@ impl AdmissionBudget {
     }
 }
 
-/// Structural loader limits parameterized by [`AdmissionBudget`].
+/// Structural loader and runtime execution limits parameterized by [`AdmissionBudget`].
 ///
 /// Mobile SDKs always load with [`PlanLimits::mobile`], keeping every mobile
 /// safety cap unchanged. Desktop apps and Workspace Tools opt into raised
-/// structural limits via [`PlanLimits::for_budget`].
+/// limits via [`PlanLimits::for_budget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanLimits {
     pub budget: AdmissionBudget,
@@ -420,6 +425,9 @@ pub struct PlanLimits {
     pub max_engine_events: u32,
     pub max_view_depth: u32,
     pub max_instances: u32,
+    pub max_rows: u32,
+    pub max_reads: u32,
+    pub max_value_size: u32,
 }
 
 impl PlanLimits {
@@ -437,6 +445,9 @@ impl PlanLimits {
             max_engine_events: MAX_ENGINE_EVENTS,
             max_view_depth: MAX_VIEW_DEPTH,
             max_instances: MAX_INSTANCES,
+            max_rows: MAX_ROWS,
+            max_reads: MAX_READS,
+            max_value_size: MAX_VALUE_SIZE,
         }
     }
 
@@ -454,18 +465,24 @@ impl PlanLimits {
             max_engine_events: DESKTOP_MAX_ENGINE_EVENTS,
             max_view_depth: DESKTOP_MAX_VIEW_DEPTH,
             max_instances: DESKTOP_MAX_INSTANCES,
+            max_rows: MAX_ROWS,
+            max_reads: MAX_READS,
+            max_value_size: MAX_VALUE_SIZE,
         }
     }
 
-    /// Structural limits for sandboxed Workspace Tools.
+    /// Tuned structural and runtime limits for sandboxed Workspace Tools.
     pub const fn workspace_tool() -> Self {
         Self {
             budget: AdmissionBudget::WorkspaceTool,
+            max_rows: WORKSPACE_TOOL_MAX_ROWS,
+            max_reads: WORKSPACE_TOOL_MAX_READS,
+            max_value_size: WORKSPACE_TOOL_MAX_VALUE_SIZE,
             ..Self::desktop()
         }
     }
 
-    /// Returns the structural [`PlanLimits`] for `budget`.
+    /// Returns the [`PlanLimits`] for `budget`.
     pub const fn for_budget(budget: AdmissionBudget) -> Self {
         match budget {
             AdmissionBudget::Mobile => Self::mobile(),
@@ -477,6 +494,55 @@ impl PlanLimits {
     /// Returns the explicit [`AdmissionBudget`] tier for these limits.
     pub const fn budget(&self) -> AdmissionBudget {
         self.budget
+    }
+
+    /// Derived ceiling on effects returned by a single machine step.
+    pub const fn max_effects(self) -> u32 {
+        7u32.saturating_add(3u32.saturating_mul(MAX_REQUESTS).saturating_mul(MAX_STEP_ACTIONS))
+            .saturating_add(2u32.saturating_mul(MAX_PRESENTED))
+            .saturating_add(self.max_reads)
+    }
+
+    /// Derived ceiling on a saved record's total measured size.
+    pub const fn max_record_size(self) -> u32 {
+        let one_val = 1u32.saturating_add(self.max_value_size);
+        let two_vals = 1u32.saturating_add(2u32.saturating_mul(self.max_value_size));
+        let five_vals = 1u32.saturating_add(5u32.saturating_mul(self.max_value_size));
+        MAX_STATE_SIZE
+            .saturating_add(MAX_PRESENTED)
+            .saturating_add(MAX_SENDS)
+            .saturating_add(MAX_SENDS_SIZE)
+            .saturating_add(MAX_KNOWN_SIZE)
+            .saturating_add(MAX_TASKS.saturating_mul(one_val))
+            .saturating_add(1)
+            .saturating_add(MAX_EVENT_SIZE)
+            .saturating_add(MAX_MUTATIONS.saturating_mul(two_vals))
+            .saturating_add(MAX_OUT.saturating_mul(one_val))
+            .saturating_add(self.max_reads.saturating_mul(five_vals))
+            .saturating_add(1)
+            .saturating_add(self.max_value_size)
+    }
+
+    /// Derived ceiling on work performed while settling a handed-in view.
+    pub const fn max_settle_work(self) -> u32 {
+        let sort_factor = u32::BITS.saturating_sub(self.max_instances.leading_zeros()).saturating_add(1);
+        MAX_VIEW_STEPS
+            .saturating_add(2u32.saturating_mul(MAX_VIEW_SIZE))
+            .saturating_add(
+                sort_factor.saturating_mul(
+                    MAX_PRESENTED
+                        .saturating_mul(self.max_instances)
+                        .saturating_add(MAX_VIEW_SIZE),
+                ),
+            )
+            .saturating_add(MAX_PRESENTED.saturating_mul(MAX_PRESENTED))
+    }
+
+    /// Derived ceiling on counter IDs consumed by a single machine step.
+    pub const fn max_step_numbers(self) -> u64 {
+        2u64.saturating_add(2u64.saturating_mul(MAX_REQUESTS as u64).saturating_mul(MAX_STEP_ACTIONS as u64))
+            .saturating_add(self.max_reads as u64)
+            .saturating_add(MAX_SENDS as u64)
     }
 }
 
@@ -504,5 +570,27 @@ mod tests {
             PlanLimits::for_budget(AdmissionBudget::WorkspaceTool),
             PlanLimits::for_budget(AdmissionBudget::Desktop)
         );
+    }
+
+    #[test]
+    fn mobile_derived_limits_match_constants_and_workspace_tool_raises_runtime_bounds() {
+        let mobile = PlanLimits::mobile();
+        assert_eq!(mobile.max_rows, MAX_ROWS);
+        assert_eq!(mobile.max_reads, MAX_READS);
+        assert_eq!(mobile.max_value_size, MAX_VALUE_SIZE);
+        assert_eq!(mobile.max_effects(), MAX_EFFECTS);
+        assert_eq!(mobile.max_record_size(), MAX_RECORD_SIZE);
+        assert_eq!(mobile.max_settle_work(), MAX_SETTLE_WORK);
+        assert_eq!(mobile.max_step_numbers(), MAX_STEP_NUMBERS);
+
+        let tool = PlanLimits::workspace_tool();
+        assert_eq!(tool.max_rows, WORKSPACE_TOOL_MAX_ROWS);
+        assert_eq!(tool.max_reads, WORKSPACE_TOOL_MAX_READS);
+        assert_eq!(tool.max_value_size, WORKSPACE_TOOL_MAX_VALUE_SIZE);
+        assert!(tool.max_rows > mobile.max_rows);
+        assert!(tool.max_reads > mobile.max_reads);
+        assert!(tool.max_value_size > mobile.max_value_size);
+        assert!(tool.max_record_size() < u32::MAX / 4);
+        assert!(tool.max_settle_work() < u32::MAX / 4);
     }
 }

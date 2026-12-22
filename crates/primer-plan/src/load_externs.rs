@@ -15,7 +15,7 @@
 //! compiler's rule; the loader does not look at a listed read's arguments.
 
 use crate::ids::{ReadId, RowId};
-use crate::limits::{MAX_MUTATIONS, MAX_READS};
+use crate::limits::{MAX_MUTATIONS, PlanLimits};
 use crate::load::{LoadError, LoadResult, Meter, Needs, Problem, Provides, Table, malformed, sort_work};
 use crate::tables::{AnsweredBy, Mode, Place, PlanKind, Tables, TypeKind};
 
@@ -133,7 +133,7 @@ fn shape_len(t: &Tables, ty: crate::ids::TypeId) -> Option<u32> {
 /// are checked with every other body (`load::bodies`). A `prepared` row
 /// names a read with no `when` that asks a `server` source, strictly
 /// ascending by read, at most one for each read.
-pub(crate) fn check_extern_rows(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
+pub(crate) fn check_extern_rows(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> LoadResult<()> {
     let strings = t.strings.len();
     let types = t.types.len();
 
@@ -164,8 +164,8 @@ pub(crate) fn check_extern_rows(t: &Tables, meter: &mut Meter) -> LoadResult<()>
         }
     }
     check_steps_rows(t, meter)?;
-    if t.reads.len() > MAX_READS as usize {
-        return meter.fail(Table::Reads, MAX_READS as usize, "size", Problem::TooLarge);
+    if t.reads.len() > limits.max_reads as usize {
+        return meter.fail(Table::Reads, limits.max_reads as usize, "size", Problem::TooLarge);
     }
     let mut before = 0u32;
     for (row, read) in t.reads.iter().enumerate() {
@@ -188,8 +188,8 @@ pub(crate) fn check_extern_rows(t: &Tables, meter: &mut Meter) -> LoadResult<()>
         }
         before = read.position;
     }
-    if t.prepared.len() > MAX_READS as usize {
-        return meter.fail(Table::Prepared, MAX_READS as usize, "size", Problem::TooLarge);
+    if t.prepared.len() > limits.max_reads as usize {
+        return meter.fail(Table::Prepared, limits.max_reads as usize, "size", Problem::TooLarge);
     }
     let mut last: Option<ReadId> = None;
     for (row, prepared) in t.prepared.iter().enumerate() {

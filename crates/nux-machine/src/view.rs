@@ -161,9 +161,11 @@ use std::collections::BTreeMap;
 use primer_plan::compact_map::{CompactSet, EncodedMap, EncodedSet};
 
 use primer_plan::limits::{
-    ADMISSION_BYTES_PER_UNIT, MAX_EVENT_SIZE, MAX_PRESENTED, MAX_ROWS, MAX_SCENE_WRITES, MAX_SETTLE_WORK, MAX_STEP_WRITES,
-    MAX_VALUE_DEPTH, MAX_VALUE_SIZE, MAX_VIEW_SIZE, MAX_VIEW_STEPS,
+    ADMISSION_BYTES_PER_UNIT, MAX_EVENT_SIZE, MAX_PRESENTED, MAX_SCENE_WRITES, MAX_STEP_WRITES,
+    MAX_VALUE_DEPTH, MAX_VIEW_SIZE, MAX_VIEW_STEPS,
 };
+#[cfg(test)]
+use primer_plan::limits::MAX_SETTLE_WORK;
 use primer_plan::{
     ActionId, ArmAt, ArmId, ArmPropFill, ArmPropId, ComponentId, Does, ElementId, ElementObjectId, EngineValue, EnvField, EventArgumentId,
     ExitAnimationId, Fill, FollowId, InputId, Measure, MotionId, Number, ObjectId, OwnSlotId, OwnSlotRow, Plan, Presentation, PresentationTiming, PropRow, PropType,
@@ -1073,7 +1075,7 @@ impl RowItem {
     /// with their measures: the item is measured and charged by its size
     /// before it is copied.
     fn params(&self, budget: &mut Budget) -> RunResult<([Value; 2], [Measure; 2])> {
-        let measure = self.item.measure().ok_or_else(|| budget.fail_view(TripKind::ValueLimit))?;
+        let measure = self.item.measure_with(budget.max_value_size()).ok_or_else(|| budget.fail_view(TripKind::ValueLimit))?;
         budget.spend_view(measure.size)?;
         let index = Value::number(f64::from(self.index)).unwrap_or(Value::None);
         Ok(([self.item.clone(), index], [measure, Measure::LEAF]))
@@ -1378,7 +1380,8 @@ fn made_sets(
     budget: &mut Budget,
 ) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let each = path_cost.saturating_add(1).saturating_add(value.measure().map_or(u32::MAX, |measure| measure.size));
+    let max_val = budget.max_value_size();
+    let each = path_cost.saturating_add(1).saturating_add(value.measure_with(max_val).map_or(u32::MAX, |measure| measure.size));
     let mut writes = Vec::with_capacity(targets.len());
     for target in targets {
         budget.spend_view(each)?;
@@ -1422,7 +1425,8 @@ fn site_sets(
     budget: &mut Budget,
 ) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let each = path_cost.saturating_add(1).saturating_add(value.measure().map_or(u32::MAX, |measure| measure.size));
+    let max_val = budget.max_value_size();
+    let each = path_cost.saturating_add(1).saturating_add(value.measure_with(max_val).map_or(u32::MAX, |measure| measure.size));
     let mut writes = Vec::with_capacity(targets.len());
     for target in targets {
         budget.spend_view(each)?;
@@ -1499,10 +1503,10 @@ fn outlives(t: &Tables, step: &Step) -> bool {
     }
 }
 
-fn key_size(key: &Key) -> u32 {
+fn key_size(key: &Key, max_value_size: u32) -> u32 {
     match key {
         Key::Arm(_) => 1,
-        Key::Row(value) => value.size().unwrap_or(u32::MAX),
+        Key::Row(value) => value.size_with(max_value_size).unwrap_or(u32::MAX),
     }
 }
 
@@ -1575,36 +1579,37 @@ fn fits(
     if size > room {
         return None;
     }
+    let max_val = plan.limits().max_value_size;
     // A row's item of its `for`'s item type and its index (one unit), and
     // none on anything else.
     match (&state.item, rows) {
         (None, None) => {}
         (Some(row), Some((count, ty))) if row.index < count => {
-            let measured = row.item.measure()?.size.saturating_add(Measure::LEAF.size);
+            let measured = row.item.measure_with(max_val)?.size.saturating_add(Measure::LEAF.size);
             work.spend(measured.saturating_mul(2))?;
             size = size.saturating_add(measured);
-            if size > room || !t.fits(&row.item, ty) {
+            if size > room || !t.fits_with(&row.item, ty, max_val) {
                 return None;
             }
         }
         _ => return None,
     }
     let mut add = |value: &Value| -> Option<()> {
-        let measured = value.measure()?.size;
+        let measured = value.measure_with(max_val)?.size;
         work.spend(measured.saturating_mul(2))?;
         size = size.saturating_add(measured);
         (size <= room).then_some(())
     };
     for (value, row) in state.slots.iter().zip(slots) {
         add(value)?;
-        if !t.fits(value, row.ty) {
+        if !t.fits_with(value, row.ty, max_val) {
             return None;
         }
     }
     for (value, row) in state.props.iter().zip(props) {
         add(value)?;
         let fits = match row.ty {
-            PropType::Value(ty) => t.fits(value, ty),
+            PropType::Value(ty) => t.fits_with(value, ty, max_val),
             PropType::Action(_) => *value == Value::None,
         };
         if !fits {
@@ -1621,7 +1626,7 @@ fn fits(
     for (written, row) in state.inputs.iter().zip(inputs) {
         if let Some(value) = written {
             add(value)?;
-            if !t.fits(value, row.ty) {
+            if !t.fits_with(value, row.ty, max_val) {
                 return None;
             }
         }
@@ -1863,7 +1868,7 @@ fn fits(
         match (showing, row.kind) {
             (None, RegionKind::For) => return None,
             (Some(rows), RegionKind::For) => {
-                if *rows > MAX_ROWS {
+                if *rows > plan.limits().max_rows {
                     return None;
                 }
                 under = under.saturating_add(*rows);
@@ -1938,7 +1943,7 @@ pub fn settle(plan: &Plan, record: &Record, view: View) -> View {
 /// [`settle`], and the work it charged against `MAX_SETTLE_WORK`, for tests
 /// that bound it.
 pub fn settle_work(plan: &Plan, record: &Record, mut view: View) -> (View, u32) {
-    let mut work = Work { done: 0 };
+    let mut work = Work { done: 0, limit: plan.limits().max_settle_work() };
     let t = plan.tables();
     let held = core::mem::take(&mut view.instances);
     let mut handed: Vec<Option<InstanceView>> = if held.len() <= MAX_PRESENTED as usize {
@@ -2052,16 +2057,17 @@ pub fn settle_work(plan: &Plan, record: &Record, mut view: View) -> (View, u32) 
     (settled, work.done)
 }
 
-/// Settling's work so far, against `MAX_SETTLE_WORK` (the module note).
+/// Settling's work so far, against `plan.limits().max_settle_work()` (the module note).
 struct Work {
     done: u32,
+    limit: u32,
 }
 
 impl Work {
     /// Charge `units`; `None` once the total passes the bound.
     fn spend(&mut self, units: u32) -> Option<()> {
         self.done = self.done.saturating_add(units);
-        (self.done <= MAX_SETTLE_WORK).then_some(())
+        (self.done <= self.limit).then_some(())
     }
 }
 
@@ -2121,7 +2127,7 @@ fn settle_tree(
         // `for` has mounted and its item type.
         let (child, child_slot, is_placed, required, rows) = match (&node.step.key, region.kind) {
             (Key::Row(key), RegionKind::For) => {
-                let measured = key.measure()?.size;
+                let measured = key.measure_with(limits.max_value_size)?.size;
                 work.spend(measured.saturating_mul(2))?;
                 keys = keys.saturating_add(measured);
                 size = size.saturating_add(measured);
@@ -2238,7 +2244,7 @@ fn settle_tree(
             end = end.saturating_add(1);
         }
         let run = end.saturating_sub(first);
-        if run > MAX_ROWS as usize {
+        if run > limits.max_rows as usize {
             return None;
         }
         let (above, above_state) = match head.parent {
@@ -2564,8 +2570,9 @@ pub(crate) fn carry_found(
                         .saturating_add(node.state.showing.len());
                 }
                 budget.take_opt(u32::try_from(node_cost).unwrap_or(u32::MAX))?;
+                let max_val = budget.max_value_size();
                 for value in node.state.written.iter().flatten() {
-                    let size = value.size().unwrap_or(u32::MAX);
+                    let size = value.size_with(max_val).unwrap_or(u32::MAX);
                     budget.take_opt(size)?;
                 }
             }
@@ -2592,7 +2599,8 @@ pub(crate) fn carry_found(
         },
     };
     let props = &from_view.nested.get(from_node)?.state.props;
-    let size = props.iter().map(|value| value.measure().map_or(u32::MAX, |measure| measure.size)).fold(0u32, u32::saturating_add);
+    let max_val = budget.max_value_size();
+    let size = props.iter().map(|value| value.measure_with(max_val).map_or(u32::MAX, |measure| measure.size)).fold(0u32, u32::saturating_add);
     budget.take_opt(size)?;
     let fresh = start_from(t, from_component, props.clone(), &[], Some((&view.environment, &from_view.place)), budget).ok()?;
     Some(Carry { into: (at, into_node), from: (holder, from_node), fresh, placed, timing })
@@ -3025,7 +3033,7 @@ fn prop_value(t: &Tables, on: OnStack, position: usize, root: &Root<'_>, budget:
     };
     budget.spend_body(1, fail_body)?;
     let out = evaluate_body_and_spend(t, code, &root.reads(), fail_body, budget)?;
-    if !t.fits(&out.value, ty) {
+    if !t.fits_with(&out.value, ty, budget.max_value_size()) {
         return Err(budget.fail_body(fail_body, end_of(code.len), TripKind::DoesNotFit));
     }
     Ok(out.value)
@@ -3076,7 +3084,8 @@ fn row_value(
         ]),
         None => return Err(budget.fail_mismatch()),
     };
-    let measure = entry.measure().ok_or_else(|| budget.fail_mismatch())?;
+    let max_val = budget.max_value_size();
+    let measure = entry.measure_with(max_val).ok_or_else(|| budget.fail_mismatch())?;
     budget.spend_body_at(measure.size, 0, fail_body)?;
     let params = [entry];
     let measures = [measure];
@@ -3086,7 +3095,7 @@ fn row_value(
         ..root.reads()
     };
     let out = evaluate_body_and_spend(t, code, &reads, fail_body, budget)?;
-    if !t.fits(&out.value, ty) {
+    if !t.fits_with(&out.value, ty, max_val) {
         return Err(budget.fail_body(fail_body, end_of(code.len), TripKind::DoesNotFit));
     }
     Ok(out.value)
@@ -3130,7 +3139,7 @@ fn eval_above_prop(
         ..Reads::NOTHING
     };
     let out = evaluate_body_and_spend(t, code, &reads, fail_body, budget)?;
-    if !t.fits(&out.value, ty) {
+    if !t.fits_with(&out.value, ty, budget.max_value_size()) {
         return Err(budget.fail_body(fail_body, end_of(code.len), TripKind::DoesNotFit));
     }
     Ok(out.value)
@@ -3176,7 +3185,7 @@ impl Given<'_> {
 /// its size before it is copied.
 fn given_prop_value(values: &[Value], position: usize, budget: &mut Budget) -> RunResult<Value> {
     let value = values.get(position).ok_or_else(|| budget.fail_mismatch())?;
-    let size = value.size().unwrap_or(u32::MAX);
+    let size = value.size_with(budget.max_value_size()).unwrap_or(u32::MAX);
     budget.spend_view(size.saturating_add(1))?;
     Ok(value.clone())
 }
@@ -3223,7 +3232,7 @@ fn start_from(
     let mut own = Vec::with_capacity(slots.len());
     for (offset, slot) in (0u32..).zip(slots) {
         if let Some(Some(value)) = given_own.get(offset as usize) {
-            let size = value.size().unwrap_or(u32::MAX);
+            let size = value.size_with(budget.max_value_size()).unwrap_or(u32::MAX);
             budget.spend_view(size.saturating_add(1))?;
             own.push(value.clone());
             continue;
@@ -3237,7 +3246,7 @@ fn start_from(
             ..Reads::NOTHING
         };
         let out = evaluate_body_and_spend(t, slot.start, &reads, fail_body, budget)?;
-        if !t.fits(&out.value, slot.ty) {
+        if !t.fits_with(&out.value, slot.ty, budget.max_value_size()) {
             return Err(budget.fail_body(fail_body, end_of(slot.start.len), TripKind::DoesNotFit));
         }
         own.push(out.value);
@@ -3600,10 +3609,11 @@ fn reach_inner(
                 evaluate_own(t, action.body, &reads, &mut own, budget).map_err(|t| budget.fail_check(fail_body, t))?;
                 // Each store must fit its slot before any lands.
                 let end = end_of(action.body.len);
+                let max_val = budget.max_value_size();
                 let mut stores = Vec::with_capacity(own.stores.len());
                 for (position, value, measure) in own.stores {
                     budget.spend_body_at(measure.size, end, fail_body)?;
-                    let fits = slots.get(position as usize).is_some_and(|slot| t.fits(&value, slot.ty));
+                    let fits = slots.get(position as usize).is_some_and(|slot| t.fits_with(&value, slot.ty, max_val));
                     if !fits {
                         return Err(budget.fail_body(fail_body, end, TripKind::DoesNotFit));
                     }
@@ -3640,9 +3650,10 @@ fn reach_inner(
                     let (action, leading) = fill.ok_or_else(|| budget.fail_mismatch())?;
                     // Each leading value is charged by its size before it is
                     // copied.
+                    let max_val = budget.max_value_size();
                     let mut all = Vec::with_capacity(leading.len().saturating_add(args.len()));
                     for value in leading {
-                        budget.spend_view(value.size().unwrap_or(u32::MAX))?;
+                        budget.spend_view(value.size_with(max_val).unwrap_or(u32::MAX))?;
                         all.push(value.clone());
                     }
                     all.extend(args);
@@ -3745,7 +3756,8 @@ pub(crate) fn find(
     for step in path {
         let position = region_position(t, component, step.region)?;
         let region = t.regions.get(step.region.index())?;
-        let wanted = key_size(&step.key);
+        let max_val = budget.max_value_size();
+        let wanted = key_size(&step.key, max_val);
         let next_kind = match (&step.key, region.kind) {
             (Key::Row(_), RegionKind::For) => {
                 let arm = region.arms.nth(0)?;
@@ -3777,7 +3789,7 @@ pub(crate) fn find(
             if node.parent != at || node.step.region != step.region {
                 continue;
             }
-            budget.take_opt(wanted.min(key_size(&node.step.key)).saturating_add(1))?;
+            budget.take_opt(wanted.min(key_size(&node.step.key, max_val)).saturating_add(1))?;
             if step_key_order(&node.step.key, &step.key) == Ordering::Equal {
                 found = Some((i, node));
                 break;
@@ -3813,11 +3825,12 @@ pub(crate) fn path_size(plan: &Plan, path: &[Step], budget: &mut Budget) -> Opti
     if path.len() > plan.limits().max_view_depth as usize {
         return None;
     }
+    let max_val = plan.limits().max_value_size;
     let mut size: u32 = 0;
     for step in path {
         let measure = match &step.key {
             Key::Arm(_) => Measure::LEAF,
-            Key::Row(value) => value.measure()?,
+            Key::Row(value) => value.measure_with(max_val)?,
         };
         size = size.saturating_add(measure.size);
         if size > MAX_EVENT_SIZE {
@@ -5193,8 +5206,9 @@ impl Bindings<'_> {
         // What one copy of the path costs, charged before each write that
         // holds one is made: one unit a step and its key's size.
         let mut path_cost: u32 = 0;
+        let max_val = budget.max_value_size();
         for step in above_path.iter().chain(task.step.as_ref()) {
-            let cost = key_size(&step.key).saturating_add(1);
+            let cost = key_size(&step.key, max_val).saturating_add(1);
             budget.spend_view(cost)?;
             path_cost = path_cost.saturating_add(cost);
             path.push(step.clone());
@@ -5321,7 +5335,7 @@ impl Bindings<'_> {
                     for position in 0..props.len() {
                         match slot_above_inherited(position) {
                             Some((SlotAbove::Ref(above_val), _)) if !matches!(above_val, Value::None) => {
-                                let size = above_val.measure().map_or(u32::MAX, |m| m.size);
+                                let size = above_val.measure_with(budget.max_value_size()).map_or(u32::MAX, |m| m.size);
                                 budget.spend_view(size.saturating_add(1))?;
                                 values.push(above_val.clone());
                             }
@@ -5392,7 +5406,7 @@ impl Bindings<'_> {
                         }
                         let value = match above_inherited {
                             Some((SlotAbove::Ref(above_val), _)) if !matches!(above_val, Value::None) => {
-                                let size = above_val.measure().map_or(u32::MAX, |m| m.size);
+                                let size = above_val.measure_with(budget.max_value_size()).map_or(u32::MAX, |m| m.size);
                                 budget.spend_view(size.saturating_add(1))?;
                                 above_val.clone()
                             }
@@ -6642,7 +6656,7 @@ impl Bindings<'_> {
                     };
                     evaluate_body_and_spend(t, input.value, &reads, fail_body, budget)?
                 };
-                if !t.fits(&out_value.value, input.ty) {
+                if !t.fits_with(&out_value.value, input.ty, budget.max_value_size()) {
                     return Err(budget.fail_body(fail_body, end_of(input.value.len), TripKind::DoesNotFit));
                 }
                 if let Some(last) = last {
@@ -6745,7 +6759,7 @@ impl Bindings<'_> {
             let is_placed_node = matches!(filled, Filled::Arm(arm_id) if made::placed(t, arm_id))
                 || matches!(filled, Filled::Slot { .. });
             if !is_placed_node {
-                let step_cost = key_size(&one.step.key).saturating_add(1);
+                let step_cost = key_size(&one.step.key, budget.max_value_size()).saturating_add(1);
                 cost = cost.saturating_add(step_cost);
                 budget.spend_view(step_cost)?;
                 at.push(one.step.clone());
@@ -6951,7 +6965,7 @@ impl Bindings<'_> {
                 let mut child_at = at.clone();
                 let mut child_cost = cost;
                 if !child_placed {
-                    let step_cost = key_size(&step.key).saturating_add(1);
+                    let step_cost = key_size(&step.key, budget.max_value_size()).saturating_add(1);
                     child_cost = child_cost.saturating_add(step_cost);
                     budget.spend_view(step_cost)?;
                     child_at.push(step.clone());
@@ -6991,7 +7005,8 @@ impl Bindings<'_> {
                 },
             ));
         };
-        if items.len() > MAX_ROWS as usize {
+        let limits = self.plan.limits();
+        if items.len() > limits.max_rows as usize {
             return Err(budget.fail_body(subject_body, end, TripKind::ViewLimit));
         }
         let items = core::mem::take(items);
@@ -7000,10 +7015,10 @@ impl Bindings<'_> {
         let key_end = end_of(key_code.len);
         let mut keys = Vec::with_capacity(items.len());
         for item in &items {
-            let measure = item.measure().ok_or_else(|| budget.fail_body(subject_body, end, TripKind::ValueLimit))?;
+            let measure = item.measure_with(limits.max_value_size).ok_or_else(|| budget.fail_body(subject_body, end, TripKind::ValueLimit))?;
             // Type checking it walks it.
             budget.spend_body_at(measure.size, end, subject_body)?;
-            if !t.fits(item, item_ty) {
+            if !t.fits_with(item, item_ty, limits.max_value_size) {
                 return Err(budget.fail_body(subject_body, end, TripKind::DoesNotFit));
             }
             budget.spend_body(1, key_body)?;
@@ -7020,8 +7035,9 @@ impl Bindings<'_> {
             }
             keys.push(out.value);
         }
+        let max_val = budget.max_value_size();
         let count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
-        let sizes: u32 = keys.iter().map(|key| key.size().unwrap_or(u32::MAX)).fold(0, u32::saturating_add);
+        let sizes: u32 = keys.iter().map(|key| key.size_with(max_val).unwrap_or(u32::MAX)).fold(0, u32::saturating_add);
         let log = u32::BITS.saturating_sub(count.leading_zeros()).saturating_add(1);
         budget.spend_body(count.saturating_mul(log).saturating_add(sizes.saturating_mul(log)), key_body)?;
         let mut sorted: Vec<u32> = (0..count).collect();
@@ -7055,6 +7071,7 @@ impl Bindings<'_> {
         budget: &mut Budget,
     ) -> RunResult<Vec<(Value, u32, Value, Option<u32>)>> {
         let (items, keys, sorted, count, log) = self.for_keys_sorted(region, id, list, budget)?;
+        let max_val = budget.max_value_size();
         // Each old row's new place, by binary search.
         let mut taken = vec![None; keys.len()];
         let mut staying: Vec<u32> = Vec::with_capacity(old_children.len());
@@ -7062,7 +7079,7 @@ impl Bindings<'_> {
             let Some(Key::Row(old_key)) = view.nested.get(i as usize).map(|node| &node.step.key) else {
                 continue;
             };
-            budget.spend_view(log.saturating_mul(old_key.size().unwrap_or(u32::MAX).saturating_add(1)))?;
+            budget.spend_view(log.saturating_mul(old_key.size_with(max_val).unwrap_or(u32::MAX).saturating_add(1)))?;
             let place = sorted
                 .binary_search_by(|probe| keys.get(*probe as usize).map_or(Ordering::Less, |key| key_order(key, old_key)))
                 .ok()
@@ -7075,7 +7092,7 @@ impl Bindings<'_> {
                     staying.push(place);
                 }
                 None => {
-                    let cost = old_key.size().unwrap_or(u32::MAX).saturating_add(path_cost);
+                    let cost = old_key.size_with(max_val).unwrap_or(u32::MAX).saturating_add(path_cost);
                     budget.spend_view(cost)?;
                     structure.push(Write::Remove {
                         at: path.to_vec(),
@@ -7090,7 +7107,7 @@ impl Bindings<'_> {
         for (place, old) in (0u32..).zip(&taken) {
             if old.is_none() {
                 let key = keys.get(place as usize).ok_or_else(|| budget.fail_mismatch())?;
-                budget.spend_view(key.size().unwrap_or(u32::MAX).saturating_add(path_cost))?;
+                budget.spend_view(key.size_with(max_val).unwrap_or(u32::MAX).saturating_add(path_cost))?;
                 let key = key.clone();
                 structure.push(Write::Mount {
                     at: path.to_vec(),
@@ -7121,7 +7138,7 @@ impl Bindings<'_> {
                 continue;
             }
             let key = keys.get(place as usize).ok_or_else(|| budget.fail_mismatch())?;
-            budget.spend_view(key.size().unwrap_or(u32::MAX).saturating_add(path_cost))?;
+            budget.spend_view(key.size_with(max_val).unwrap_or(u32::MAX).saturating_add(path_cost))?;
             let key = key.clone();
             structure.push(Write::Move {
                 at: path.to_vec(),
@@ -7159,13 +7176,14 @@ impl Bindings<'_> {
         budget: &mut Budget,
     ) -> RunResult<(Vec<(Value, u32, Value, Option<u32>)>, Vec<bool>, bool)> {
         let (items, keys, sorted, _count, log) = self.for_keys_sorted(region, id, list, budget)?;
+        let max_val = budget.max_value_size();
         let mut taken = vec![None; keys.len()];
         let mut staying: Vec<usize> = Vec::with_capacity(old_children.len());
         for &i in old_children {
             let Some(Key::Row(old_key)) = view.nested.get(i as usize).map(|node| &node.step.key) else {
                 continue;
             };
-            budget.spend_view(log.saturating_mul(old_key.size().unwrap_or(u32::MAX).saturating_add(1)))?;
+            budget.spend_view(log.saturating_mul(old_key.size_with(max_val).unwrap_or(u32::MAX).saturating_add(1)))?;
             let place = sorted
                 .binary_search_by(|probe| keys.get(*probe as usize).map_or(Ordering::Less, |key| key_order(key, old_key)))
                 .ok()
@@ -7740,8 +7758,9 @@ fn measured<'a>(trees: impl IntoIterator<Item = (&'a ComponentView, &'a [Nested]
         }
         Ok(())
     };
+    let max_val = budget.max_value_size();
     let measure = |value: &Value| {
-        value.measure().unwrap_or(Measure {
+        value.measure_with(max_val).unwrap_or(Measure {
             size: u32::MAX,
             depth: u32::MAX,
         })
@@ -7822,12 +7841,13 @@ impl ComponentView {
             .chain(&self.props)
             .chain(self.written.iter().flatten())
             .chain(self.inputs.iter().flatten());
+        let max_val = budget.max_value_size();
         for value in values {
-            let size = value.size().unwrap_or(u32::MAX);
+            let size = value.size_with(max_val).unwrap_or(u32::MAX);
             budget.spend_view(size)?;
         }
         if let Some(row) = &self.item {
-            let size = row.item.size().unwrap_or(u32::MAX).saturating_add(1);
+            let size = row.item.size_with(max_val).unwrap_or(u32::MAX).saturating_add(1);
             budget.spend_view(size)?;
         }
         let live_motion_targets: usize = self
@@ -8270,7 +8290,11 @@ fn restored_transition_property_key(
 
 /// Comparing two values walks both.
 fn compare_charged(a: &Value, b: &Value, budget: &mut Budget, body: Body) -> RunResult<()> {
-    let size = a.size().unwrap_or(u32::MAX).saturating_add(b.size().unwrap_or(u32::MAX));
+    let max_val = budget.max_value_size();
+    let size = a
+        .size_with(max_val)
+        .unwrap_or(u32::MAX)
+        .saturating_add(b.size_with(max_val).unwrap_or(u32::MAX));
     budget.spend_body(size, body)
 }
 
@@ -8353,7 +8377,7 @@ pub fn initial_view(
         next_id: 1,
         asleep: false,
     };
-    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let mut budget = Budget::with_limits(MAX_VIEW_STEPS, plan.limits());
     let (state, nested, writes, _) = bindings.instance(&view, route, 1, false, None, None, &mut budget).map_err(|Failed| budget.take_fault())?;
     Ok((state, nested, writes))
 }
@@ -8414,10 +8438,11 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> RunResult<Value> 
             depth: u32,
         },
     }
+    let max_val = budget.max_value_size();
     let mut size: u32 = 0;
     let charge = |parts: u32, size: &mut u32, budget: &mut Budget| -> RunResult<()> {
         *size = size.saturating_add(parts);
-        if *size > MAX_VALUE_SIZE {
+        if *size > max_val {
             return Err(budget.fail_view(TripKind::ValueLimit));
         }
         budget.spend_view(parts)?;
@@ -8568,6 +8593,7 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> RunResult<Value> 
 fn resolve_given_props(t: &Tables, prop_rows: &[PropRow], props: &[(u32, Value)], budget: &mut Budget) -> RunResult<Vec<Value>> {
     let count = u32::try_from(props.len().saturating_add(prop_rows.len()).saturating_add(1)).unwrap_or(u32::MAX);
     budget.spend_view(count)?;
+    let max_val = budget.max_value_size();
     let mut slots: Vec<Option<Value>> = vec![None; prop_rows.len()];
     for (position, value) in props {
         let Some(index) = usize::try_from(*position).ok() else {
@@ -8576,10 +8602,10 @@ fn resolve_given_props(t: &Tables, prop_rows: &[PropRow], props: &[(u32, Value)]
         let Some(prop_row) = prop_rows.get(index) else {
             return Err(budget.fail_view(TripKind::BadIndex { table: "props" }));
         };
-        let measure = value.measure().ok_or_else(|| budget.fail_view(TripKind::ValueLimit))?;
+        let measure = value.measure_with(max_val).ok_or_else(|| budget.fail_view(TripKind::ValueLimit))?;
         budget.spend_view(measure.size)?;
         let fits = match prop_row.ty {
-            PropType::Value(ty) => t.fits(value, ty),
+            PropType::Value(ty) => t.fits_with(value, ty, max_val),
             PropType::Action(_) => *value == Value::None,
         };
         if !fits {
@@ -8595,7 +8621,7 @@ fn resolve_given_props(t: &Tables, prop_rows: &[PropRow], props: &[(u32, Value)]
             None => match prop_row.ty {
                 PropType::Value(ty) => {
                     let value = empty_value(t, ty, budget)?;
-                    if !t.fits(&value, ty) {
+                    if !t.fits_with(&value, ty, max_val) {
                         return Err(budget.fail_view(TripKind::DoesNotFit));
                     }
                     value
@@ -8619,6 +8645,7 @@ fn resolve_given_own(
 ) -> RunResult<Vec<Option<Value>>> {
     let count = u32::try_from(own.len().saturating_add(slot_rows.len()).saturating_add(1)).unwrap_or(u32::MAX);
     budget.spend_view(count)?;
+    let max_val = budget.max_value_size();
     let mut slots: Vec<Option<Value>> = vec![None; slot_rows.len()];
     for (position, value) in own {
         let Some(index) = usize::try_from(*position).ok() else {
@@ -8627,9 +8654,9 @@ fn resolve_given_own(
         let Some(slot_row) = slot_rows.get(index) else {
             return Err(budget.fail_view(TripKind::BadIndex { table: "component_slots" }));
         };
-        let measure = value.measure().ok_or_else(|| budget.fail_view(TripKind::ValueLimit))?;
+        let measure = value.measure_with(max_val).ok_or_else(|| budget.fail_view(TripKind::ValueLimit))?;
         budget.spend_view(measure.size)?;
-        if !t.fits(value, slot_row.ty) {
+        if !t.fits_with(value, slot_row.ty, max_val) {
             return Err(budget.fail_view(TripKind::DoesNotFit));
         }
         let slot = slots.get_mut(index).ok_or_else(|| budget.fail_mismatch())?;
@@ -8660,7 +8687,7 @@ pub fn component_view(
     let t = plan.tables();
     let prop_rows = t.props_of(component).ok_or_else(Fault::mismatch)?;
     let slot_rows = t.component_slots_of(component).ok_or_else(Fault::mismatch)?;
-    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let mut budget = Budget::with_limits(MAX_VIEW_STEPS, plan.limits());
     let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget).map_err(|Failed| budget.take_fault())?;
     let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget).map_err(|Failed| budget.take_fault())?;
     let record = Record::new(plan, RecordId(0))?;
@@ -8711,7 +8738,7 @@ pub fn component_initial_slots_and_props(
     let t = plan.tables();
     let prop_rows = t.props_of(component).ok_or_else(Fault::mismatch)?;
     let slot_rows = t.component_slots_of(component).ok_or_else(Fault::mismatch)?;
-    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let mut budget = Budget::with_limits(MAX_VIEW_STEPS, plan.limits());
     let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget).map_err(|Failed| budget.take_fault())?;
     let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget).map_err(|Failed| budget.take_fault())?;
     let cv = start_from(t, component, resolved_props, &resolved_own, Some((&environment, &place)), &mut budget).map_err(|Failed| budget.take_fault())?;
@@ -8788,7 +8815,7 @@ fn nested_placement_props_with<'a>(
     environment: &Environment,
     place: Place,
 ) -> Result<Vec<(u32, Value)>, Fault> {
-    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let mut budget = Budget::with_limits(MAX_VIEW_STEPS, plan.limits());
     nested_placement_props_inner(plan, root_component, root_state, nested, adopted_row, target, environment, place, &mut budget)
         .map_err(|Failed| budget.take_fault())
 }
@@ -8945,7 +8972,7 @@ pub fn region_target_arm(
         return None;
     }
     let subject_code = region.subject?;
-    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let mut budget = Budget::with_limits(MAX_VIEW_STEPS, plan.limits());
     let reads = Reads {
         own: slots,
         props,
@@ -8990,7 +9017,8 @@ pub fn for_region_rows(
     let subject_code = region.subject?;
     let key_code = region.key?;
     let item_ty = region.item?;
-    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let limits = plan.limits();
+    let mut budget = Budget::with_limits(MAX_VIEW_STEPS, limits);
     let reads = Reads {
         own: slots,
         props,
@@ -9001,15 +9029,15 @@ pub fn for_region_rows(
     let Value::List(items) = &mut out_value else {
         return None;
     };
-    if items.len() > MAX_ROWS as usize {
+    if items.len() > limits.max_rows as usize {
         return None;
     }
     let items = core::mem::take(items);
     let mut rows: Vec<(Value, RowItem)> = Vec::with_capacity(items.len());
     for (idx, item) in items.into_iter().enumerate() {
         let index = u32::try_from(idx).ok()?;
-        let measure = item.measure()?;
-        if !t.fits(&item, item_ty) {
+        let measure = item.measure_with(limits.max_value_size)?;
+        if !t.fits_with(&item, item_ty, limits.max_value_size) {
             return None;
         }
         let params = core::slice::from_ref(&item);
@@ -9073,11 +9101,11 @@ pub fn follow_component_view(
     let t = plan.tables();
     let prop_rows = t.props_of(component).ok_or_else(Fault::mismatch)?;
     let slot_rows = t.component_slots_of(component).ok_or_else(Fault::mismatch)?;
-    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let mut budget = Budget::with_limits(MAX_VIEW_STEPS, plan.limits());
     let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget).map_err(|Failed| budget.take_fault())?;
     let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget).map_err(|Failed| budget.take_fault())?;
     let next_id = next_id.max(1);
-    let mut work = Work { done: 0 };
+    let mut work = Work { done: 0, limit: plan.limits().max_settle_work() };
     let (_, settled_nested) = settle_tree(plan, component, &state, nested, None, MAX_VIEW_SIZE, next_id, &mut work)
         .ok_or_else(Fault::mismatch)?;
     let record = Record::new(plan, RecordId(0))?;
@@ -9126,7 +9154,7 @@ pub fn route_prop_values(plan: &Plan, record: &Record, on: OnStack) -> Option<Ve
         record,
         now: Record::clock_of(record.now),
     };
-    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let mut budget = Budget::with_limits(MAX_VIEW_STEPS, plan.limits());
     let mut out = Vec::with_capacity(props.len());
     for (pos, prop) in props.iter().enumerate() {
         if matches!(prop.ty, PropType::Value(_)) {
@@ -9221,11 +9249,11 @@ mod tests {
 
         // Exact size is: 1 (instance) + 1 (bool slot) + 25 (follow_motions) + 1 (region) = 28.
         let expected_size = 28u32;
-        let mut work = Work { done: 0 };
+        let mut work = Work { done: 0, limit: MAX_SETTLE_WORK };
         assert_eq!(fits(&plan, page, &state, None, &[], &[], None, false, expected_size, 1, &mut work), Some((expected_size, 0)));
         assert!(work.done > follows_len as u32, "fits must charge work for follow_motions: {}", work.done);
 
-        let mut work_tight = Work { done: 0 };
+        let mut work_tight = Work { done: 0, limit: MAX_SETTLE_WORK };
         assert_eq!(fits(&plan, page, &state, None, &[], &[], None, false, expected_size - 1, 1, &mut work_tight), None);
 
         // `measured` must count `follow_motions.len()` against both `budget` and `MAX_VIEW_SIZE`.
@@ -9311,11 +9339,11 @@ mod tests {
 
         // Exact size is: 1 (instance) + 1 (bool slot) + 25 (live_motions) + 1 (region) = 28.
         let expected_size = 28u32;
-        let mut work = Work { done: 0 };
+        let mut work = Work { done: 0, limit: MAX_SETTLE_WORK };
         assert_eq!(fits(&plan, page, &state, None, &[], &[], None, false, expected_size, 1, &mut work), Some((expected_size, 0)));
         assert!(work.done > motions_len as u32, "fits must charge work for live_motions: {}", work.done);
 
-        let mut work_tight = Work { done: 0 };
+        let mut work_tight = Work { done: 0, limit: MAX_SETTLE_WORK };
         assert_eq!(fits(&plan, page, &state, None, &[], &[], None, false, expected_size - 1, 1, &mut work_tight), None);
 
         let no_nested: &[Nested] = &[];
@@ -9726,5 +9754,395 @@ mod tests {
         );
         let settled = settle(&plan, &replaced.record, replaced.view.clone());
         assert_eq!(settled, replaced.view, "settle must preserve the replaced entry-0 leaving tree");
+    }
+
+    #[test]
+    fn workspace_tool_limits_raise_reads_rows_and_value_size_while_mobile_stays_strict() {
+        use crate::{Event, EventKind, Side, load_plan_with_limits, step};
+        use primer_plan::limits::{MAX_READS, MAX_ROWS, MAX_VALUE_SIZE, PlanLimits};
+
+        // 1. Reads: 40 reads rejected under Mobile (32), accepted under WorkspaceTool (64).
+        let build_reads_plan = |read_count: usize| {
+            let mut b = Builder::new("app", "reads-budget", 1);
+            let num = b.number();
+            let src = b.declare_source("fetch_metric", &[], Place::Client, num);
+            for i in 0..read_count {
+                b.read(&format!("r_{i}"), src, 0, |_| {});
+            }
+            let page = b.component("Page");
+            let route = b.route("home", page, Presentation::Push);
+            let open = b.action("open", &[], &[], |e| {
+                e.go(route, false);
+            });
+            let entry = b.entry(open, &[]);
+            b.entry_on_event(entry, Place::Client, "go");
+            b.finish()
+        };
+        let provides = Provides::nothing().performing([("fetch_metric", Place::Client)]);
+        let tables_40 = build_reads_plan(MAX_READS as usize + 8);
+        assert!(
+            load_plan_with_limits(tables_40.clone(), &provides, PlanLimits::mobile()).is_err(),
+            "40 reads must be rejected under Mobile budget"
+        );
+        assert!(
+            load_plan_with_limits(tables_40, &provides, PlanLimits::workspace_tool()).is_ok(),
+            "40 reads must be admitted under WorkspaceTool budget"
+        );
+        let tables_65 = build_reads_plan(PlanLimits::workspace_tool().max_reads as usize + 1);
+        assert!(
+            load_plan_with_limits(tables_65, &provides, PlanLimits::workspace_tool()).is_err(),
+            "65 reads must exceed WorkspaceTool max_reads (64)"
+        );
+
+        // 2. Runtime value size: 120_000-byte string rejected under Mobile (65_536),
+        //    accepted under WorkspaceTool (262_144), and 270_000-byte string rejected under WorkspaceTool.
+        let mut vb = Builder::new("app", "value-budget", 1);
+        let text = vb.text();
+        let slot = vb.slot("payload", text, |e| {
+            e.text("");
+        });
+        let set = vb.action("set_payload", &[("v", text)], &[slot], |e| {
+            e.param(0);
+            e.store(slot);
+        });
+        let entry = vb.entry(set, &[]);
+        vb.entry_on_event(entry, Place::Client, "load");
+        let val_tables = vb.finish();
+
+        let mobile_plan = load_plan_with_limits(val_tables.clone(), &Provides::nothing(), PlanLimits::mobile()).unwrap();
+        let tool_plan = load_plan_with_limits(val_tables, &Provides::nothing(), PlanLimits::workspace_tool()).unwrap();
+
+        let mid_str = "x".repeat((MAX_VALUE_SIZE as usize) + 40_000);
+        let huge_str = "y".repeat((PlanLimits::workspace_tool().max_value_size as usize) + 1024);
+
+        let mobile_rec = Record::new(&mobile_plan, RecordId(1)).unwrap();
+        let mobile_res = step(
+            &mobile_plan,
+            mobile_rec,
+            View::default(),
+            Event {
+                now: Moment(1),
+                side: Side::Client,
+                plan: mobile_plan.name(),
+                generation: 0,
+                kind: EventKind::Start { entry, fields: vec![Value::Text(mid_str.clone())] },
+            },
+        );
+        assert!(
+            mobile_res.record.entry().is_none(),
+            "105KB value must be rejected by Mobile step admission"
+        );
+        assert_eq!(mobile_res.record.slot(slot), Some(&Value::Text(String::new())));
+
+        let tool_rec = Record::new(&tool_plan, RecordId(1)).unwrap();
+        let tool_res = step(
+            &tool_plan,
+            tool_rec,
+            View::default(),
+            Event {
+                now: Moment(1),
+                side: Side::Client,
+                plan: tool_plan.name(),
+                generation: 0,
+                kind: EventKind::Start { entry, fields: vec![Value::Text(mid_str.clone())] },
+            },
+        );
+        assert_eq!(tool_res.record.entry(), Some(entry));
+        assert_eq!(tool_res.record.ended(), Some(crate::Ending::Finished));
+        assert_eq!(tool_res.record.slot(slot), Some(&Value::Text(mid_str)));
+
+        let tool_rec2 = Record::new(&tool_plan, RecordId(2)).unwrap();
+        let over_res = step(
+            &tool_plan,
+            tool_rec2,
+            View::default(),
+            Event {
+                now: Moment(1),
+                side: Side::Client,
+                plan: tool_plan.name(),
+                generation: 0,
+                kind: EventKind::Start { entry, fields: vec![Value::Text(huge_str)] },
+            },
+        );
+        assert!(
+            over_res.record.entry().is_none(),
+            "value exceeding WorkspaceTool max_value_size must still be rejected"
+        );
+
+        // 3. Dynamic `for` rows: 300 items trips ViewLimit on Mobile (256), mounts cleanly on WorkspaceTool (1024).
+        let mut fb = Builder::new("app", "rows-budget", 1);
+        let num = fb.number();
+        let list_num = fb.list(num);
+        let rows_slot = fb.slot("items", list_num, |e| {
+            e.list(0);
+        });
+        let row_comp = fb.component("Row");
+        let page_comp = fb.component("Page");
+        let items_prop = fb.value_prop(page_comp, "items", list_num);
+        let holder = fb.object(page_comp, "list");
+        let _r0 = fb.for_each(
+            page_comp,
+            holder,
+            num,
+            move |e| {
+                e.prop(items_prop);
+            },
+            |e| {
+                e.param(0);
+            },
+            Arm::Component(row_comp, &[]),
+        );
+        let route = fb.route("home", page_comp, Presentation::Push);
+        fb.fill_value(route, items_prop, move |e| {
+            e.slot(rows_slot);
+        });
+        let open = fb.action("open", &[("xs", list_num)], &[rows_slot], |e| {
+            e.param(0);
+            e.store(rows_slot);
+            e.go(route, false);
+        });
+        let f_entry = fb.entry(open, &[]);
+        fb.entry_on_event(f_entry, Place::Client, "go");
+        let for_tables = fb.finish();
+
+        let items_300: Vec<Value> = (0..(MAX_ROWS + 44))
+            .map(|i| Value::number(f64::from(i)).unwrap())
+            .collect();
+
+        let m_plan = load_plan_with_limits(for_tables.clone(), &Provides::nothing(), PlanLimits::mobile()).unwrap();
+        let m_rec = Record::new(&m_plan, RecordId(1)).unwrap();
+        let m_res = step(
+            &m_plan,
+            m_rec,
+            View::default(),
+            Event {
+                now: Moment(1),
+                side: Side::Client,
+                plan: m_plan.name(),
+                generation: 0,
+                kind: EventKind::Start { entry: f_entry, fields: vec![Value::List(items_300.clone())] },
+            },
+        );
+        assert!(
+            m_res.record.ended().is_some(),
+            "300 rows in `for` must fault under Mobile MAX_ROWS (256)"
+        );
+
+        let t_plan = load_plan_with_limits(for_tables, &Provides::nothing(), PlanLimits::workspace_tool()).unwrap();
+        let t_rec = Record::new(&t_plan, RecordId(1)).unwrap();
+        let t_res = step(
+            &t_plan,
+            t_rec,
+            View::default(),
+            Event {
+                now: Moment(1),
+                side: Side::Client,
+                plan: t_plan.name(),
+                generation: 0,
+                kind: EventKind::Start { entry: f_entry, fields: vec![Value::List(items_300)] },
+            },
+        );
+        assert_eq!(t_res.record.ended(), None, "300 rows in `for` must succeed under WorkspaceTool budget");
+        assert_eq!(t_res.view.instances[0].nested.len(), (MAX_ROWS + 44) as usize);
+    }
+
+    #[test]
+    fn workspace_tool_value_limit_covers_component_view_run_action_sends_structured_and_move_version() {
+        use primer_plan::limits::PlanLimits;
+        use primer_plan::{Builder, Place as PlanPlace, Provides, Value};
+
+        use crate::event::{Event, EventKind, Side};
+        use crate::known::{FactKnown, KnownFact, KnownItem};
+        use crate::move_version::move_record;
+        use crate::record::{Record, RecordId};
+        use crate::state::State;
+        use crate::step::step;
+        use crate::transaction::run_action;
+        use crate::load_plan_with_limits;
+
+        let big_str = "z".repeat(100_000);
+
+        // 1. `component_view` accepts a 100KB string prop under WorkspaceTool.
+        let mut cvb = Builder::new("app", "cv-budget", 1);
+        let text = cvb.text();
+        let comp = cvb.component("Card");
+        let label_prop = cvb.value_prop(comp, "label", text);
+        let obj = cvb.object(comp, "lbl");
+        cvb.bind(comp, obj, "text", move |e| {
+            e.prop(label_prop);
+        });
+        let cv_plan = load_plan_with_limits(cvb.finish(), &Provides::nothing(), PlanLimits::workspace_tool()).unwrap();
+        let (cv_state, _, _) = component_view(
+            &cv_plan,
+            comp,
+            &[(0, Value::Text(big_str.clone()))],
+            &[],
+            Environment::default(),
+            super::Place::default(),
+        )
+        .expect("100KB string prop must succeed in component_view under WorkspaceTool");
+        assert_eq!(cv_state.props[0], Value::Text(big_str.clone()));
+
+        // 2. `run_action` + structured list of 70,000 empty strings + told send with 100KB payload.
+        let mut ab = Builder::new("app", "action-send-budget", 1);
+        let t_text = ab.text();
+        let t_list_text = ab.list(t_text);
+        let list_slot = ab.slot("items", t_list_text, |e| {
+            e.list(0);
+        });
+        let text_slot = ab.slot("note", t_text, |e| {
+            e.text("");
+        });
+        let emit_ext = ab.declare_told("emit_big", &[("body", t_text)], PlanPlace::Client);
+        let store_list = ab.action("store_list", &[("xs", t_list_text)], &[list_slot], |e| {
+            e.param(0);
+            e.store(list_slot);
+        });
+        let store_and_send = ab.action("store_and_send", &[("s", t_text)], &[text_slot], move |e| {
+            e.param(0);
+            e.store(text_slot);
+            e.param(0);
+            e.send(emit_ext, 1);
+        });
+        let e_list = ab.entry(store_list, &[]);
+        ab.entry_on_event(e_list, PlanPlace::Client, "load_list");
+        let e_send = ab.entry(store_and_send, &[]);
+        ab.entry_on_event(e_send, PlanPlace::Client, "send_big");
+        let ab_tables = ab.finish();
+        let ab_provides = Provides::nothing().performing([("emit_big", PlanPlace::Client)]);
+        let ab_plan = load_plan_with_limits(ab_tables, &ab_provides, PlanLimits::workspace_tool()).unwrap();
+
+        let mut st = State::new(&ab_plan).unwrap();
+        let outcome = run_action(&ab_plan, &mut st, store_and_send, vec![Value::Text(big_str.clone())])
+            .expect("run_action with 100KB arg + told send must succeed under WorkspaceTool");
+        assert_eq!(outcome.writes.len(), 1);
+        assert_eq!(outcome.requests.len(), 1);
+
+        let list_70k = Value::List(vec![Value::Text(String::new()); 70_000]);
+        let list_rec = Record::new(&ab_plan, RecordId(10)).unwrap();
+        let list_res = step(
+            &ab_plan,
+            list_rec,
+            View::default(),
+            Event {
+                now: Moment(1),
+                side: Side::Client,
+                plan: ab_plan.name(),
+                generation: 0,
+                kind: EventKind::Start { entry: e_list, fields: vec![list_70k.clone()] },
+            },
+        );
+        assert_eq!(list_res.record.ended(), Some(crate::Ending::Finished));
+        assert_eq!(list_res.record.slot(list_slot), Some(&list_70k));
+
+        // 3. Large 100KB facts survive `move_record` AND `Arrive` (`given_back`/`resized`) under WorkspaceTool.
+        let mut fb = Builder::new("app", "fact-move-budget", 1);
+        let f_text = fb.text();
+        let f_bool = fb.boolean();
+        let non_holder_fact = fb.fact("big_note", f_text, Value::Text(String::new()));
+        let holder_fact = fb.fact("device_blob", f_text, Value::Text(String::new()));
+        fb.fact_holder(holder_fact);
+        let ready_slot = fb.slot("ready", f_bool, |e| {
+            e.boolean(false);
+        });
+        let start_act = fb.action("start", &[], &[ready_slot], |e| {
+            e.boolean(true);
+            e.store(ready_slot);
+        });
+        let noop_act = fb.action("noop", &[], &[], |_| {});
+        fb.task(
+            "wait_later",
+            move |e| {
+                e.slot(ready_slot);
+            },
+            primer_plan::TaskSchedule::After(60_000),
+            noop_act,
+        );
+        let f_entry = fb.entry(start_act, &[]);
+        fb.entry_on_event(f_entry, PlanPlace::Server, "open");
+        let f_tables = fb.finish();
+        let f_plan = load_plan_with_limits(f_tables, &Provides::nothing(), PlanLimits::workspace_tool()).unwrap();
+
+        let rec = Record::new(&f_plan, RecordId(20)).unwrap();
+        let started = step(
+            &f_plan,
+            rec,
+            View::default(),
+            Event {
+                now: Moment(1),
+                side: Side::Server,
+                plan: f_plan.name(),
+                generation: 0,
+                kind: EventKind::Start { entry: f_entry, fields: vec![] },
+            },
+        );
+        assert!(started.record.entry().is_some());
+        assert_eq!(started.record.ended(), None);
+        let started = step(
+            &f_plan,
+            started.record,
+            started.view,
+            Event {
+                now: Moment(2),
+                side: Side::Server,
+                plan: f_plan.name(),
+                generation: 0,
+                kind: EventKind::Known {
+                    items: vec![
+                        KnownItem::Fact {
+                            fact: KnownFact::Fact(non_holder_fact),
+                            value: Value::Text(big_str.clone()),
+                            changed: Moment(2),
+                            became_true: None,
+                        },
+                        KnownItem::Fact {
+                            fact: KnownFact::Fact(holder_fact),
+                            value: Value::Text(big_str.clone()),
+                            changed: Moment(2),
+                            became_true: None,
+                        },
+                    ],
+                },
+            },
+        );
+        assert_eq!(
+            started.record.known().fact(KnownFact::Fact(non_holder_fact)).map(|f| &f.value),
+            Some(&Value::Text(big_str.clone())),
+            "100KB fact must be recorded by Known event under WorkspaceTool"
+        );
+        let moved = move_record(&f_plan, &f_plan, &started.record, Moment(4))
+            .expect("move_record must preserve 100KB facts under WorkspaceTool");
+        assert_eq!(
+            moved.record.known().fact(KnownFact::Fact(non_holder_fact)),
+            Some(&FactKnown {
+                value: Value::Text(big_str.clone()),
+                changed: Some(Moment(2)),
+                became_true: None,
+            }),
+            "100KB non-holder fact must survive version move under WorkspaceTool"
+        );
+        // `Arrive` on server gives back client-held `holder_fact` (100KB) via `Known::given_back`/`resized`.
+        let arrived = step(
+            &f_plan,
+            moved.record,
+            View::default(),
+            Event {
+                now: Moment(5),
+                side: Side::Server,
+                plan: f_plan.name(),
+                generation: 1,
+                kind: EventKind::Arrive { items: vec![], given: vec![] },
+            },
+        );
+        assert_eq!(
+            arrived.record.known().fact(KnownFact::Fact(non_holder_fact)).map(|f| &f.value),
+            Some(&Value::Text(big_str)),
+            "Arrive must resize 100KB holder-owned fact cleanly under WorkspaceTool"
+        );
+        assert_eq!(
+            arrived.record.known().fact(KnownFact::Fact(holder_fact)).map(|f| &f.value),
+            Some(&Value::Text(String::new())),
+            "Arrive on server must reset holder-owned fact back to its starting value"
+        );
     }
 }

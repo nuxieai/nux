@@ -27,6 +27,13 @@ pub const MAX_MANIFEST_CAPABILITIES: usize = 256;
 /// Maximum byte length of a single capability identifier inside a manifest.
 pub const MAX_MANIFEST_CAPABILITY_BYTES: usize = 128;
 
+/// Maximum number of typed host widget tags accepted in a single
+/// `nux.bundle.v2` manifest `capabilities.requiredWidgets` list.
+pub const MAX_MANIFEST_WIDGETS: usize = 256;
+
+/// Maximum byte length of a single widget tag inside `capabilities.requiredWidgets`.
+pub const MAX_MANIFEST_WIDGET_BYTES: usize = 64;
+
 /// Maximum number of library module paths accepted in `capabilities.libraries`.
 pub const MAX_MANIFEST_LIBRARIES: usize = 1024;
 
@@ -156,6 +163,7 @@ pub struct ParsedManifest {
     pub assets: Vec<ManifestAsset>,
     pub web_dom_files: Vec<ManifestFile>,
     pub required_capabilities: Vec<String>,
+    pub required_widgets: Vec<String>,
     pub libraries: Vec<String>,
     pub package_lock: Vec<ManifestLockedPackage>,
 }
@@ -180,6 +188,10 @@ pub struct VerifyPolicy {
     /// any capability in `manifest.required_capabilities` outside this list is
     /// rejected fail-closed.
     pub allowed_capabilities: Option<Vec<String>>,
+    /// Optional allowlist of typed host widget tags permitted by the host;
+    /// when `Some`, any widget tag in `manifest.required_widgets` outside this
+    /// list is rejected fail-closed.
+    pub allowed_widgets: Option<Vec<String>>,
 }
 
 impl Default for VerifyPolicy {
@@ -195,6 +207,7 @@ impl Default for VerifyPolicy {
             supported_engine_api: None,
             size_policy: None,
             allowed_capabilities: None,
+            allowed_widgets: None,
         }
     }
 }
@@ -476,6 +489,7 @@ fn parse_v1(
         assets,
         web_dom_files,
         required_capabilities: Vec::new(),
+        required_widgets: Vec::new(),
         libraries: Vec::new(),
         package_lock: Vec::new(),
     })
@@ -721,7 +735,7 @@ fn parse_v2(
             parsed
         }
     };
-    let (required_capabilities, libraries) = parse_v2_capabilities(obj.get("capabilities"))?;
+    let (required_capabilities, required_widgets, libraries) = parse_v2_capabilities(obj.get("capabilities"))?;
     let package_lock = parse_v2_package_lock(obj.get("packageLock"), host.as_deref())?;
     Ok(ParsedManifest {
         schema: schema.to_owned(),
@@ -743,6 +757,7 @@ fn parse_v2(
         assets,
         web_dom_files,
         required_capabilities,
+        required_widgets,
         libraries,
         package_lock,
     })
@@ -1092,14 +1107,41 @@ fn is_valid_manifest_capability_id(id: &str) -> bool {
     has_dot
 }
 
+fn is_valid_manifest_widget_tag(tag: &str) -> bool {
+    if tag.is_empty() || tag.len() > MAX_MANIFEST_WIDGET_BYTES || tag.contains("--") {
+        return false;
+    }
+    let Some((prefix, rest)) = tag.split_once('-') else {
+        return false;
+    };
+    let Some(&first) = prefix.as_bytes().first() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    if !prefix
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    !rest.is_empty()
+        && !rest.starts_with('-')
+        && !rest.ends_with('-')
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 fn parse_v2_capabilities(
     value: Option<&JsonValue>,
-) -> Result<(Vec<String>, Vec<String>), VerifyError> {
+) -> Result<(Vec<String>, Vec<String>, Vec<String>), VerifyError> {
     let Some(value) = value else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
     if matches!(value, JsonValue::Null) {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let caps = value.as_object().ok_or_else(|| {
         VerifyError::InvalidManifest("`capabilities` must be an object".to_owned())
@@ -1178,7 +1220,45 @@ fn parse_v2_capabilities(
             out
         }
     };
-    Ok((required_capabilities, libraries))
+    let required_widgets = match caps.get("requiredWidgets") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(raw) => {
+            let arr = raw.as_array().ok_or_else(|| {
+                VerifyError::InvalidManifest(
+                    "`capabilities.requiredWidgets` must be an array".to_owned(),
+                )
+            })?;
+            if arr.len() > MAX_MANIFEST_WIDGETS {
+                return Err(VerifyError::LimitExceeded {
+                    what: "capabilities.requiredWidgets",
+                    limit: MAX_MANIFEST_WIDGETS as u64,
+                    actual: arr.len() as u64,
+                });
+            }
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let tag = item.as_str().ok_or_else(|| {
+                    VerifyError::InvalidManifest(
+                        "`capabilities.requiredWidgets[]` entries must be strings".to_owned(),
+                    )
+                })?;
+                if !is_valid_manifest_widget_tag(tag) {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "invalid widget tag `{tag}` in `capabilities.requiredWidgets`"
+                    )));
+                }
+                if !seen.insert(tag.to_owned()) {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "duplicate widget tag `{tag}` in `capabilities.requiredWidgets`"
+                    )));
+                }
+                out.push(tag.to_owned());
+            }
+            out
+        }
+    };
+    Ok((required_capabilities, required_widgets, libraries))
 }
 
 fn optional_non_empty_string(
@@ -1413,6 +1493,16 @@ pub fn enforce_policy(manifest: &ParsedManifest, policy: &VerifyPolicy) -> Resul
             if !allowed_set.contains(cap.as_str()) {
                 return Err(VerifyError::PolicyRejected(format!(
                     "bundle requires disallowed capability `{cap}`"
+                )));
+            }
+        }
+    }
+    if let Some(allowed) = &policy.allowed_widgets {
+        let allowed_set: BTreeSet<&str> = allowed.iter().map(String::as_str).collect();
+        for widget in &manifest.required_widgets {
+            if !allowed_set.contains(widget.as_str()) {
+                return Err(VerifyError::PolicyRejected(format!(
+                    "bundle requires disallowed widget `{widget}`"
                 )));
             }
         }

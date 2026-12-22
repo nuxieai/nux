@@ -19,7 +19,6 @@
 //! reads it behind the values, and one pass is enough.
 
 use primer_plan::limits::MAX_STATE_SIZE;
-use primer_plan::limits::MAX_VALUE_SIZE;
 use primer_plan::{Code, DeriveId, ExternId, Measure, Mode, Plan, PlanName, ReadId, RowId, SlotId, Tables, Value};
 
 use crate::effect::CallId;
@@ -212,6 +211,7 @@ impl Held {
             return false;
         }
         let mut named = vec![false; t.reads.len()];
+        let max_val = budget.max_value_size();
         for answer in &self.answers {
             let Some(seen) = named.get_mut(answer.read.index()) else {
                 return false;
@@ -219,7 +219,11 @@ impl Held {
             if core::mem::replace(seen, true) {
                 return false;
             }
-            let Some(measure) = answer.value.measure().filter(|measure| measure.admitted_inside_some()) else {
+            let Some(measure) = answer
+                .value
+                .measure_with(max_val)
+                .filter(|measure| measure.admitted_inside_some_with(max_val))
+            else {
                 return false;
             };
             if !budget.take_steps(measure.size) {
@@ -242,10 +246,10 @@ impl<'a> Landing<'a> {
     /// The held answers of a record that holds `held` and `reads`, by read
     /// row. `None` when a value is past the size rule, which [`Held::holds`]
     /// refused already.
-    fn new(t: &Tables, held: &'a Held, reads: &'a mut [ReadRecord]) -> Option<Landing<'a>> {
+    fn new(t: &Tables, held: &'a Held, reads: &'a mut [ReadRecord], max_value_size: u32) -> Option<Landing<'a>> {
         let mut by_read = vec![None; t.reads.len()];
         for answer in &held.answers {
-            let measure = answer.value.measure()?;
+            let measure = answer.value.measure_with(max_value_size)?;
             *by_read.get_mut(answer.read.index())? = Some((&answer.value, measure));
         }
         Some(Landing { held: by_read, reads })
@@ -265,7 +269,15 @@ impl<'a> Landing<'a> {
         };
         let cost = measure.size.saturating_mul(2).saturating_add(arguments.1.size);
         budget.spend_body(cost, Body::Read(id))?;
-        record.landed(held_verdict(t, id, value).cloned(), Some(arguments.0.clone()));
+        let verdict = if t
+            .read_answer(id)
+            .is_some_and(|ty| t.fits_with(value, ty, budget.max_value_size()))
+        {
+            Ok(value)
+        } else {
+            Err(Failure::shape())
+        };
+        record.landed(verdict.cloned(), Some(arguments.0.clone()));
         Ok(())
     }
 }
@@ -465,7 +477,7 @@ impl State {
     /// State at the start: each slot's starting value, in row order, then
     /// every derive.
     pub fn new(plan: &Plan) -> Result<State, Fault> {
-        start(plan.tables(), plan.name())
+        start_with_limits(plan.tables(), plan.name(), plan.limits())
     }
 
     /// The plan this state belongs to.
@@ -492,16 +504,16 @@ impl State {
     /// record leaves it, and the slots' size with it. The derives are not
     /// worked out again: an ended record keeps none.
     pub(crate) fn empty_router(&mut self, slot: SlotId) {
-        self.change_router(slot, crate::router::emptied);
+        self.change_router(slot, primer_plan::limits::MAX_VALUE_SIZE, crate::router::emptied);
     }
 
     /// The router's slot stored with what `change` gives of its value, and
     /// the slots' size with it. The derives are the caller's to work out
     /// again.
-    pub(crate) fn change_router(&mut self, slot: SlotId, change: impl FnOnce(&Value) -> Value) {
+    pub(crate) fn change_router(&mut self, slot: SlotId, max_value_size: u32, change: impl FnOnce(&Value) -> Value) {
         if let Some(value) = self.slots.get(slot.index()) {
             let changed = change(value);
-            if let Some(measure) = changed.measure() {
+            if let Some(measure) = changed.measure_with(max_value_size) {
                 self.set_slot(slot, changed, measure);
             }
         }
@@ -661,9 +673,14 @@ impl Total {
 
 /// A state at the start with no world: a read of `now` or of what is known
 /// trips. A record's start (`Record::new`) gives one.
+#[allow(dead_code)]
 pub(crate) fn start(t: &Tables, name: PlanName) -> Result<State, Fault> {
+    start_with_limits(t, name, primer_plan::limits::PlanLimits::mobile())
+}
+
+pub(crate) fn start_with_limits(t: &Tables, name: PlanName, limits: primer_plan::limits::PlanLimits) -> Result<State, Fault> {
     // The budget comes first; everything after charges it.
-    let mut budget = Budget::new();
+    let mut budget = Budget::for_limits(limits);
     let res = build(t, name, None, None, None, &Held::default(), true, None, vec![None; t.derives.len()], &mut budget);
     budget.finish(res)
 }
@@ -705,7 +722,7 @@ pub(crate) fn starting_value(t: &Tables, row: usize, budget: &mut Budget) -> Run
     let slot = budget.need(t.slots.get(row))?;
     let out = evaluate_body_and_spend(t, slot.start, &Reads::NOTHING, body, budget)?;
     let (value, measure) = (out.value, out.measure);
-    if !t.fits(&value, slot.ty) {
+    if !t.fits_with(&value, slot.ty, budget.max_value_size()) {
         return Err(budget.fail_body(body, end_of(slot.start.len), TripKind::DoesNotFit));
     }
     Ok((value, measure))
@@ -726,7 +743,7 @@ pub(crate) fn starting_value(t: &Tables, row: usize, budget: &mut Budget) -> Run
 pub fn constant_arguments(plan: &Plan, read: ReadId) -> Option<Vec<Value>> {
     let t = plan.tables();
     let row = t.reads.get(read.index())?;
-    let out = evaluate(t, row.arguments, &Reads::NOTHING, None, &mut Budget::new()).ok()?;
+    let out = evaluate(t, row.arguments, &Reads::NOTHING, None, &mut Budget::for_limits(plan.limits())).ok()?;
     match &out.value {
         Value::Record(values) => Some(values.clone()),
         _ => None,
@@ -801,7 +818,7 @@ pub(crate) fn build(
         state.rework(t, env, false, budget)?;
     } else if derives {
         let mut reads = core::mem::take(&mut state.reads);
-        let landing = budget.need(Landing::new(t, held, &mut reads))?;
+        let landing = budget.need(Landing::new(t, held, &mut reads, budget.max_value_size()))?;
         let worked = recompute_rows(t, &state, Total(state.slot_size), env, false, false, Some(landing), budget);
         state.reads = reads;
         let (derived, _) = worked?;
@@ -935,7 +952,7 @@ fn recompute_rows(
                 ..Reads::NOTHING
             };
             let out = evaluate_body_and_spend(t, derive.body, &reads, body, budget)?;
-            if !t.fits(&out.value, derive.ty) {
+            if !t.fits_with(&out.value, derive.ty, budget.max_value_size()) {
                 return Err(budget.fail_body(body, end_of(derive.body.len), TripKind::DoesNotFit));
             }
             total.add(out.measure, body, derive.body.len, budget)?;
@@ -1005,7 +1022,7 @@ fn recompute_rows(
 /// the only reader of what is not known: every step's body reads none.
 pub fn true_at_start(plan: &Plan, condition: Code) -> bool {
     let t = plan.tables();
-    let mut budget = Budget::new();
+    let mut budget = Budget::for_limits(plan.limits());
     let Ok(mut state) = build(t, plan.name(), None, None, None, &Held::default(), false, None, vec![None; t.derives.len()], &mut budget) else {
         return false;
     };
@@ -1033,7 +1050,7 @@ pub fn true_at_start(plan: &Plan, condition: Code) -> bool {
 /// The compiler asks it for each frame value of a `keyframes` block, which
 /// its checker lets read nothing that changes.
 pub fn value_at_start(plan: &Plan, code: Code) -> Result<Value, Trip> {
-    evaluate(plan.tables(), code, &Reads::NOTHING, None, &mut Budget::new()).map(|out| out.value)
+    evaluate(plan.tables(), code, &Reads::NOTHING, None, &mut Budget::for_limits(plan.limits())).map(|out| out.value)
 }
 
 /// One read's `when` and, while it holds, its arguments, over `reads`: the
@@ -1068,11 +1085,12 @@ fn arguments(
     horizon = earliest(horizon, out.horizon);
     let seen = seen.join(out.seen);
     let end = end_of(read.arguments.len);
+    let max_val = budget.max_value_size();
     let fits = match &out.value {
-        Value::Record(fields) => t.read_source(id).is_some_and(|source| t.fits_fields(fields, source.params)),
+        Value::Record(fields) => t.read_source(id).is_some_and(|source| t.fits_fields_with(fields, source.params, max_val)),
         _ => false,
     };
-    if !fits || out.measure.size > MAX_VALUE_SIZE {
+    if !fits || out.measure.size > max_val {
         return Err(budget.fail_body(body, end, TripKind::DoesNotFit));
     }
     Ok((Some((out.value, out.measure)), horizon, seen))

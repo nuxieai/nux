@@ -41,7 +41,7 @@ use super::{Checker, Cx, Item, Member, Site};
 use crate::checked::{self as out, AttributeDecl, AttributeFrom, Canvas, CanvasInput, CanvasInputKind, CanvasInputValue, Chosen, ComponentId, Content, ElementDecl, EnumId, ForDecl, ImageFit, InputDecl, Model3d, OptionDecl, Picture, PictureChoice, PictureChoices, Press, ProgressDecl, RuntimePicture, Scene3d, Scene3dEnvironment, Scene3dEvent, Scene3dEventKind, Scene3dInput, Scene3dInputKind, Scene3dInputValue, Scheme, SelectDecl, Shader, ShaderEffect, ShaderGeometry, ShaderInput, ShaderInputKind, ShaderInputValue, ShaderPaint, Shown, SliderDecl, StyleLines, ToggleDecl, Ty, UseDecl, Video, VideoAsset, VideoAudioPolicy, VideoPoster, VideoSource, ViewNode};
 use primer_plan::field::{Appearance, InputKind};
 use primer_plan::limits::MAX_ARMS;
-use crate::limits::{MAX_ASSET_BYTES, MAX_ASSET_MB, MAX_ASSETS_BYTES, MAX_ASSETS_MB, MAX_PICTURE_PIXELS, MAX_PICTURE_SIDE, MAX_ROWS};
+use crate::limits::{MAX_ASSET_BYTES, MAX_ASSET_MB, MAX_ASSETS_BYTES, MAX_ASSETS_MB, MAX_PICTURE_PIXELS, MAX_PICTURE_SIDE};
 use crate::refusals::{self as ids, Edit, Raised, Remedy, Seen, Written};
 use crate::syntax::{self as syn, Span, along, count};
 use crate::words;
@@ -6878,7 +6878,9 @@ impl<'a> Checker<'a> {
             let mut only: Option<&syn::Node> = None;
             for node in self.meter.each(nodes) {
                 if let syn::Node::Element(element) = node
-                    && self.library_tag_of(current, element).is_some()
+                    && self
+                        .library_tag_of(current, element)
+                        .is_some_and(|declared| !self.is_library_widget_tag(declared))
                 {
                     continue;
                 }
@@ -6893,7 +6895,12 @@ impl<'a> Checker<'a> {
             if element.tag.text == words::CHILDREN {
                 return false;
             }
-            if words::TAGS.contains(&element.tag.text.as_str()) {
+            if words::TAGS.contains(&element.tag.text.as_str())
+                || self
+                    .library_tag_of(current, element)
+                    .is_some_and(|declared| self.is_library_widget_tag(declared))
+                || (self.allow_host_modules && self.host_modules.contains(element.tag.text.as_str()))
+            {
                 return true;
             }
             let cx = self.cx(Site::Component(current));
@@ -7007,10 +7014,11 @@ impl<'a> Checker<'a> {
     /// written (`type.mismatch`, `optional.unguarded`).
     fn row_list(&mut self, component: usize, list: &'a syn::Expr) -> Option<(out::Expr, Ty)> {
         let file = self.site_file(Site::Component(component));
+        let max_rows = primer_plan::PlanLimits::for_budget(self.budget).max_rows as usize;
         if let syn::ExprKind::List(items) = &list.kind
-            && let Some(past) = items.get(MAX_ROWS)
+            && let Some(past) = items.get(max_rows)
         {
-            let message = format!("a `{}` shows at most {MAX_ROWS} rows, and this list holds {} items", words::FOR, items.len());
+            let message = format!("a `{}` shows at most {max_rows} rows, and this list holds {} items", words::FOR, items.len());
             self.refuse(file, past.span, ids::LIMIT_ROWS, message, ids::LIMIT_ROWS.remedy());
             return None;
         }

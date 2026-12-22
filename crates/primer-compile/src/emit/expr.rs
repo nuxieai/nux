@@ -296,11 +296,18 @@ impl<'p> Emit<'p> {
                 let Ty::List(element) = &expr.ty else {
                     return Err(self.fault("a list whose type is not a list"));
                 };
-                let count = self.within(Code::count(items.len()))?;
-                for item in self.m().each(items) {
-                    self.expr_as(code, cx, item, element)?;
+                if items.len() > primer_plan::limits::MAX_STACK
+                    && let Some(fixed) = self.fixed(expr, &expr.ty)?
+                    && fixed.measure().is_some()
+                {
+                    code.constant(fixed, &expr.ty);
+                } else {
+                    let count = self.within(Code::count(items.len()))?;
+                    for item in self.m().each(items) {
+                        self.expr_as(code, cx, item, element)?;
+                    }
+                    code.of(Instr::List(count), &expr.ty);
                 }
-                code.of(Instr::List(count), &expr.ty);
             }
             ExprKind::Read(read) => self.read(code, cx, read, &expr.ty)?,
             ExprKind::Field { of, field } => self.field(code, cx, of, field, &expr.ty)?,

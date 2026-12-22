@@ -65,7 +65,7 @@
 use primer_plan::limits::{
     MAX_ADMISSION_WORK, MAX_COUNTER, MAX_GENERATION, MAX_OPEN_COUNTER, MAX_OUT, MAX_PRESENTED,
     MAX_REQUESTS, MAX_ROUTE_PARAMS, MAX_SENDS, MAX_SENDS_SIZE, MAX_STATE_SIZE, MAX_STEPS,
-    MAX_VALUE_SIZE, MAX_VIEW_STEPS,
+    MAX_VIEW_STEPS,
 };
 use primer_plan::{
     ActionId, DeriveId, EntryId, ExternId, LoadError, Malformed, Measure, Mode, MutationId, Plan, PlanKind, PlanName,
@@ -456,7 +456,7 @@ fn within<T, E>(
 ) -> Result<T, Part<E>> {
     let left = admission.left();
     let cut = left < cap;
-    let mut budget = Budget::with(left.min(cap));
+    let mut budget = admission.sub(left.min(cap));
     let out = part(&mut budget);
     let used = left.min(cap).saturating_sub(budget.left());
     // Never more than admission has left.
@@ -473,7 +473,7 @@ fn within<T, E>(
 /// Admit a loaded plan on a budget of `work` (the module note on
 /// `load_plan`); the work it took.
 pub(crate) fn admit_plan(plan: &Plan, work: u32) -> Result<u32, LoadError> {
-    let mut admission = Budget::with(work);
+    let mut admission = Budget::with_limits(work, plan.limits());
     admitting(plan, &mut admission)?;
     Ok(work.saturating_sub(admission.left()))
 }
@@ -482,7 +482,7 @@ pub(crate) fn admit_plan(plan: &Plan, work: u32) -> Result<u32, LoadError> {
 /// [`Plan::load`]: the work it did, at most `MAX_ADMISSION_WORK`, and
 /// whether the plan is admitted. The work is counted when it is refused too.
 pub fn admission_work(plan: &Plan) -> (u32, Result<(), LoadError>) {
-    let mut admission = Budget::with(MAX_ADMISSION_WORK);
+    let mut admission = Budget::with_limits(MAX_ADMISSION_WORK, plan.limits());
     let admitted = admitting(plan, &mut admission);
     (MAX_ADMISSION_WORK.saturating_sub(admission.left()), admitted)
 }
@@ -508,7 +508,7 @@ fn admitting(plan: &Plan, admission: &mut Budget) -> Result<(), LoadError> {
     // cut budget is admission's.
     let known_size = match within(
         admission,
-        Budget::for_load().left(),
+        Budget::for_load_with_limits(plan.limits()).left(),
         |budget| known.holds(t, None, budget).ok_or(()),
         |_| true,
     ) {
@@ -637,13 +637,14 @@ impl Record {
     /// (`derives` false) without them.
     fn made(plan: &Plan, id: RecordId, known: &Known, held: &Held, now: Option<Moment>, derives: bool) -> Result<Record, Fault> {
         let t = plan.tables();
+        let limits = plan.limits();
         // Checked as loading a record checks it, under loading's budget.
-        let mut budget = Budget::for_load();
+        let mut budget = Budget::for_load_with_limits(limits);
         let known_size = known.holds(t, now, &mut budget).ok_or_else(Fault::mismatch)?;
         if !held.holds(t, &mut budget) {
             return Err(Fault::mismatch());
         }
-        Record::built(plan, id, known.clone(), known_size, held, now, derives, &mut Budget::new())
+        Record::built(plan, id, known.clone(), known_size, held, now, derives, &mut Budget::for_limits(limits))
     }
 
     /// A record made from what is known, already checked (`known_size` its
@@ -723,7 +724,7 @@ impl Record {
     /// Everything that comes from the saved record is measured and bounded
     /// before it is type checked or kept, and the budget comes first.
     pub fn load(plan: &Plan, saved: Saved) -> Result<Record, Fault> {
-        let mut budget = Budget::for_load();
+        let mut budget = Budget::for_load_with_limits(plan.limits());
         Self::load_inner(plan, saved, &mut budget).map_err(|Failed| budget.take_fault())
     }
 
@@ -771,11 +772,12 @@ impl Record {
         if saved.first_shown.is_some_and(|m| !by_now(m)) {
             return Err(budget.fail_mismatch());
         }
+        let max_val = budget.max_value_size();
         // Each task, its key measured and charged before it is looked at.
         budget.spend_mismatch(u32::try_from(saved.tasks.len()).unwrap_or(u32::MAX))?;
         for (task, row) in saved.tasks.iter().zip(&t.tasks) {
             if let Some(key) = &task.key {
-                let measure = budget.need(key.measure().filter(|m| m.size <= MAX_VALUE_SIZE))?;
+                let measure = budget.need(key.measure_with(max_val))?;
                 budget.spend_mismatch(measure.size)?;
             }
             let needs_client = t.actions.get(row.action.index()).is_some_and(primer_plan::ActionRow::needs_client);
@@ -822,14 +824,14 @@ impl Record {
         let mut kept: Vec<(Value, Measure)> = Vec::with_capacity(saved.slots.len());
         let mut total: u32 = 0;
         for (value, row) in saved.slots.into_iter().zip(&t.slots) {
-            let measure = budget.need(value.measure())?;
+            let measure = budget.need(value.measure_with(max_val))?;
             total = total.saturating_add(measure.size);
             if total > MAX_STATE_SIZE {
                 return Err(budget.fail_mismatch());
             }
             budget.spend_mismatch(measure.size)?;
             budget.spend_mismatch(measure.size)?;
-            if !t.fits(&value, row.ty) {
+            if !t.fits_with(&value, row.ty, max_val) {
                 return Err(budget.fail_mismatch());
             }
             // The router's stack is one a step could have left. Its size
@@ -859,7 +861,7 @@ impl Record {
                     return Err(budget.fail_mismatch());
                 };
                 budget.spend_mismatch(measure.size)?;
-                if !t.largest_kept(value, row.ty).is_some_and(|largest| largest < next) {
+                if !t.largest_kept_with(value, row.ty, max_val).is_some_and(|largest| largest < next) {
                     return Err(budget.fail_mismatch());
                 }
             }
@@ -871,11 +873,11 @@ impl Record {
                     let Some(row) = t.slots.get(entry.slot.index()) else {
                         return Err(budget.fail_mismatch());
                     };
-                    let before_m = budget.need(entry.before.measure())?;
-                    let after_m = budget.need(entry.after.measure())?;
+                    let before_m = budget.need(entry.before.measure_with(max_val))?;
+                    let after_m = budget.need(entry.after.measure_with(max_val))?;
                     budget.spend_mismatch(before_m.size.saturating_add(after_m.size))?;
-                    if !t.largest_kept(&entry.before, row.ty).is_some_and(|largest| largest < next)
-                        || !t.largest_kept(&entry.after, row.ty).is_some_and(|largest| largest < next)
+                    if !t.largest_kept_with(&entry.before, row.ty, max_val).is_some_and(|largest| largest < next)
+                        || !t.largest_kept_with(&entry.after, row.ty, max_val).is_some_and(|largest| largest < next)
                     {
                         return Err(budget.fail_mismatch());
                     }
@@ -938,7 +940,7 @@ impl Record {
                     &saved.tasks,
                     &saved.owed,
                     saved.open,
-                    &mut Budget::new(),
+                    &mut Budget::for_limits(plan.limits()),
                 )
                 .map_err(|_| budget.fail_mismatch())?;
                 if !worked.settled {
@@ -1370,7 +1372,9 @@ impl Record {
         self.sends.retain(|sent| {
             let leave = marks.next().unwrap_or(false);
             if leave {
-                removed = removed.saturating_add(send_size(&sent.fields).unwrap_or(0));
+                removed = removed.saturating_add(
+                    send_size_with(&sent.fields, primer_plan::limits::WORKSPACE_TOOL_MAX_VALUE_SIZE).unwrap_or(0),
+                );
             }
             !leave
         });
@@ -1412,10 +1416,16 @@ fn awaits(mutations: &[MutationRecord], reads: &[ReadRecord]) -> bool {
 
 /// The size a send's fields count for: as the record holding them would
 /// measure. `None` past the size rule.
+#[allow(dead_code)]
 pub(crate) fn send_size(fields: &[Value]) -> Option<u32> {
+    send_size_with(fields, primer_plan::limits::MAX_VALUE_SIZE)
+}
+
+/// Like [`send_size`], enforcing an explicit per-field `max_value_size` cap.
+pub(crate) fn send_size_with(fields: &[Value], max_value_size: u32) -> Option<u32> {
     let mut size: u32 = 1;
     for field in fields {
-        size = size.saturating_add(field.measure()?.size);
+        size = size.saturating_add(field.measure_with(max_value_size)?.size);
     }
     Some(size)
 }
@@ -1444,9 +1454,10 @@ fn send_entry_fit(
     if cause.is_some_and(|c| c.task.index() >= t.tasks.len() || c.due < c.armed || c.index >= MAX_REQUESTS) {
         return None;
     }
+    let max_val = budget.max_value_size();
     let mut size: u32 = 1;
     for field in fields {
-        let measure = field.measure()?;
+        let measure = field.measure_with(max_val)?;
         size = size.saturating_add(measure.size);
         *total = total.saturating_add(measure.size);
         if *total > MAX_SENDS_SIZE || !budget.take_steps(measure.size) {
@@ -1454,7 +1465,7 @@ fn send_entry_fit(
         }
     }
     *total = total.saturating_add(1);
-    if *total > MAX_SENDS_SIZE || !budget.take_steps(size) || !t.fits_fields(fields, row.params) {
+    if *total > MAX_SENDS_SIZE || !budget.take_steps(size) || !t.fits_fields_with(fields, row.params, max_val) {
         return None;
     }
     Some(size)
@@ -1490,6 +1501,7 @@ fn mutations_hold(plan: &Plan, mutations: &[MutationRecord], budget: &mut Budget
     if !budget.take_steps(u32::try_from(mutations.len()).unwrap_or(u32::MAX)) {
         return false;
     }
+    let max_val = budget.max_value_size();
     let mut held: usize = 0;
     for (at, (record, row)) in mutations.iter().zip(&t.mutations).enumerate() {
         let mutation = MutationId(u32::try_from(at).unwrap_or(u32::MAX));
@@ -1498,10 +1510,13 @@ fn mutations_hold(plan: &Plan, mutations: &[MutationRecord], budget: &mut Budget
             return false;
         }
         if let Some(value) = &record.value {
-            let Some(measure) = value.measure().filter(|measure| measure.admitted_inside_some()) else {
+            let Some(measure) = value
+                .measure_with(max_val)
+                .filter(|measure| measure.admitted_inside_some_with(max_val))
+            else {
                 return false;
             };
-            if !budget.take_steps(measure.size) || !budget.take_steps(measure.size) || !t.fits(value, row.ty) {
+            if !budget.take_steps(measure.size) || !budget.take_steps(measure.size) || !t.fits_with(value, row.ty, max_val) {
                 return false;
             }
         }
@@ -1520,7 +1535,7 @@ fn mutations_hold(plan: &Plan, mutations: &[MutationRecord], budget: &mut Budget
         for waiting in &record.waiting {
             let mut size: u32 = 1;
             for argument in &waiting.arguments {
-                let Some(measure) = argument.measure() else {
+                let Some(measure) = argument.measure_with(max_val) else {
                     return false;
                 };
                 size = size.saturating_add(measure.size);
@@ -1531,8 +1546,8 @@ fn mutations_hold(plan: &Plan, mutations: &[MutationRecord], budget: &mut Budget
             if !budget.take_steps(size) {
                 return false;
             }
-            let fits = t.externs.get(waiting.ext.index()).is_some_and(|ext| t.fits_fields(&waiting.arguments, ext.params));
-            if size > primer_plan::limits::MAX_VALUE_SIZE || !fits {
+            let fits = t.externs.get(waiting.ext.index()).is_some_and(|ext| t.fits_fields_with(&waiting.arguments, ext.params, max_val));
+            if size > max_val || !fits {
                 return false;
             }
         }
@@ -1544,6 +1559,7 @@ fn reads_hold(t: &Tables, reads: &[ReadRecord], budget: &mut Budget) -> bool {
     if !budget.take_steps(u32::try_from(reads.len()).unwrap_or(u32::MAX)) {
         return false;
     }
+    let max_val = budget.max_value_size();
     for (at, record) in reads.iter().enumerate() {
         let read = ReadId(u32::try_from(at).unwrap_or(u32::MAX));
         let (Some(source), Some(answer)) = (t.read_source(read), t.read_answer(read)) else {
@@ -1556,22 +1572,25 @@ fn reads_hold(t: &Tables, reads: &[ReadRecord], budget: &mut Budget) -> bool {
             return false;
         }
         if let Some(value) = &record.value {
-            let Some(measure) = value.measure().filter(|measure| measure.admitted_inside_some()) else {
+            let Some(measure) = value
+                .measure_with(max_val)
+                .filter(|measure| measure.admitted_inside_some_with(max_val))
+            else {
                 return false;
             };
-            if !budget.take_steps(measure.size) || !budget.take_steps(measure.size) || !t.fits(value, answer) {
+            if !budget.take_steps(measure.size) || !budget.take_steps(measure.size) || !t.fits_with(value, answer, max_val) {
                 return false;
             }
         }
         for arguments in [&record.answers, &record.failed_for, &record.out_for].into_iter().flatten() {
-            let Some(measure) = arguments.measure() else {
+            let Some(measure) = arguments.measure_with(max_val) else {
                 return false;
             };
             if !budget.take_steps(measure.size) || !budget.take_steps(measure.size) {
                 return false;
             }
             let fits = match arguments {
-                Value::Record(fields) => t.fits_fields(fields, source.params),
+                Value::Record(fields) => t.fits_fields_with(fields, source.params, max_val),
                 _ => false,
             };
             if !fits {
@@ -1744,8 +1763,9 @@ fn web_wait_holds(
     if route_row.surface != RouteSurface::Web {
         return false;
     }
+    let max_val = budget.max_value_size();
     if wait.params.len() > MAX_ROUTE_PARAMS as usize
-        || wait.query.len() > MAX_VALUE_SIZE as usize
+        || wait.query.len() > max_val as usize
         || wait.rollback_slots.len() > t.slots.len()
     {
         return false;
@@ -1754,7 +1774,7 @@ fn web_wait_holds(
         return false;
     }
     for (name, value) in &wait.params {
-        if name.len() > MAX_VALUE_SIZE as usize || value.len() > MAX_VALUE_SIZE as usize {
+        if name.len() > max_val as usize || value.len() > max_val as usize {
             return false;
         }
         let cost = u32::try_from(name.len().saturating_add(value.len()).saturating_add(1)).unwrap_or(u32::MAX);
@@ -1778,10 +1798,10 @@ fn web_wait_holds(
             return false;
         }
         *flag = true;
-        let Some(before_m) = entry.before.measure() else {
+        let Some(before_m) = entry.before.measure_with(max_val) else {
             return false;
         };
-        let Some(after_m) = entry.after.measure() else {
+        let Some(after_m) = entry.after.measure_with(max_val) else {
             return false;
         };
         rollback_total = rollback_total
@@ -1789,8 +1809,8 @@ fn web_wait_holds(
             .saturating_add(after_m.size);
         if rollback_total > MAX_STATE_SIZE.saturating_mul(2)
             || !budget.take_steps(before_m.size.saturating_add(after_m.size).saturating_add(1))
-            || !t.fits(&entry.before, row.ty)
-            || !t.fits(&entry.after, row.ty)
+            || !t.fits_with(&entry.before, row.ty, max_val)
+            || !t.fits_with(&entry.after, row.ty, max_val)
         {
             return false;
         }
@@ -2024,7 +2044,7 @@ pub enum Taken {
 pub fn reset_unsaved(plan: &Plan, mut record: Record) -> Result<Record, Fault> {
     let t = plan.tables();
     let router = plan.router_slot();
-    let mut budget = Budget::new();
+    let mut budget = Budget::for_limits(plan.limits());
     for (index, row) in t.slots.iter().enumerate() {
         let slot = SlotId(u32::try_from(index).unwrap_or(u32::MAX));
         if row.saved || router == Some(slot) {

@@ -52,7 +52,7 @@ use crate::eval::{Budget, Env, Failed, Held, HeldStores, Request, Room, RunResul
 use crate::event::{Moment, Side};
 use crate::record::RecordId;
 use crate::fault::{Body, Fault};
-use crate::record::send_size;
+use crate::record::send_size_with;
 use crate::state::{MutationRecord, ReadRecord, State, Total, Undo, end_of, recompute, restore};
 use crate::time::earliest;
 
@@ -186,9 +186,10 @@ pub(crate) struct Transaction<'a> {
 /// Run an action as one transaction, with nothing presented and no exit
 /// conditions to check. On a fault the state is unchanged.
 pub fn run_action(plan: &Plan, state: &mut State, action: ActionId, args: Vec<Value>) -> Result<Outcome, Fault> {
-    run(plan.tables(), plan.name(), plan.kept_slots(), state, action, args)
+    run_with_limits(plan.tables(), plan.name(), plan.kept_slots(), plan.limits(), state, action, args)
 }
 
+#[allow(dead_code)]
 pub(crate) fn run(
     t: &Tables,
     name: PlanName,
@@ -197,7 +198,19 @@ pub(crate) fn run(
     action: ActionId,
     args: Vec<Value>,
 ) -> Result<Outcome, Fault> {
-    let mut budget = Budget::new();
+    run_with_limits(t, name, kept, primer_plan::limits::PlanLimits::mobile(), state, action, args)
+}
+
+pub(crate) fn run_with_limits(
+    t: &Tables,
+    name: PlanName,
+    kept: &[SlotId],
+    limits: primer_plan::limits::PlanLimits,
+    state: &mut State,
+    action: ActionId,
+    args: Vec<Value>,
+) -> Result<Outcome, Fault> {
+    let mut budget = Budget::for_limits(limits);
     let transaction = Transaction {
         action,
         args: Args::Values(args),
@@ -233,8 +246,9 @@ fn admit_types(t: &Tables, values: &[Value], types: impl ExactSizeIterator<Item 
     }
     let mut measures = Vec::with_capacity(values.len());
     let mut total: u32 = 0;
+    let max_val = budget.max_value_size();
     for (value, ty) in values.iter().zip(types) {
-        let measure = value.measure().ok_or_else(bad)?;
+        let measure = value.measure_with(max_val).ok_or_else(bad)?;
         total = total.saturating_add(measure.size);
         if total > MAX_EVENT_SIZE {
             return Err(bad());
@@ -242,7 +256,7 @@ fn admit_types(t: &Tables, values: &[Value], types: impl ExactSizeIterator<Item 
         // Once for measuring it, once for fitting it.
         budget.spend_value(measure, 0)?;
         budget.spend_value(measure, 0)?;
-        if !t.fits(value, ty) {
+        if !t.fits_with(value, ty, max_val) {
             return Err(bad());
         }
         measures.push(measure);
@@ -264,7 +278,7 @@ pub(crate) fn admit_reply(t: &Tables, parts: &[Value], answer: TypeId, budget: &
         AnswerParts::Fields(fields) => Measure::holding(admit(t, parts, fields, budget)?),
         AnswerParts::One(ty) => admit_types(t, parts, core::iter::once(ty), budget)?.pop().ok_or_else(bad)?,
     };
-    if held.admitted_inside_some() { Ok(()) } else { Err(bad()) }
+    if held.admitted_inside_some_with(budget.max_value_size()) { Ok(()) } else { Err(bad()) }
 }
 
 /// The action's arguments and their measures, checked against its
@@ -383,10 +397,11 @@ fn prepare(
                 Ready::Answer { value, fields }
             }
             Request::Send { send, fields } => {
+                let max_val = budget.max_value_size();
                 let row = t
                     .externs
                     .get(send.index())
-                    .filter(|row| row.answer.is_none() && t.fits_fields(&fields, row.params))
+                    .filter(|row| row.answer.is_none() && t.fits_fields_with(&fields, row.params, max_val))
                     .ok_or_else(does_not_fit)?;
                 if server && row.place == Place::Client {
                     return Err(trip(end, TripKind::NeedsClient));
@@ -394,7 +409,7 @@ fn prepare(
                 if crate::events::is_empty_customer_unset(t, send, &fields) {
                     continue;
                 }
-                let size = send_size(&fields).ok_or_else(does_not_fit)?;
+                let size = send_size_with(&fields, max_val).ok_or_else(does_not_fit)?;
                 // Measuring it again for the record's total.
                 budget.spend(size, end)?;
                 sends = sends.saturating_add(1);
@@ -415,7 +430,7 @@ fn prepare(
                 let row = t
                     .externs
                     .get(ext.index())
-                    .filter(|row| t.sent_answer(ext, mutation).is_some() && t.fits_fields(&arguments, row.params))
+                    .filter(|row| t.sent_answer(ext, mutation).is_some() && t.fits_fields_with(&arguments, row.params, budget.max_value_size()))
                     .ok_or_else(does_not_fit)?;
                 if server && row.place == Place::Client {
                     return Err(trip(end, TripKind::NeedsClient));
@@ -587,11 +602,12 @@ fn transact_inner(
         evaluate(t, row.body, &reads, Some(&mut held), budget).map_err(|t| budget.fail_check(body, t))?;
     }
 
+    let max_val = budget.max_value_size();
     let mut writes = Vec::with_capacity(held.stores.len());
     for Held { at, slot, value, measure } in &mut held.stores {
         let at = *at as usize;
         budget.spend_body_at(measure.size, at, body)?;
-        let fits = t.slots.get(slot.index()).is_some_and(|row| t.fits(value, row.ty));
+        let fits = t.slots.get(slot.index()).is_some_and(|row| t.fits_with(value, row.ty, max_val));
         if !fits || slot.index() >= state.slots.len() {
             return Err(budget.fail_body(body, at, TripKind::DoesNotFit));
         }
@@ -636,7 +652,7 @@ fn transact_inner(
                 let at = *at as usize;
                 budget.spend_body_at(measure.size, at, body)?;
                 let ty = t.slots.get(slot.index()).map(|row| row.ty);
-                match (ty.and_then(|ty| t.largest_kept(value, ty)), given) {
+                match (ty.and_then(|ty| t.largest_kept_with(value, ty, max_val)), given) {
                     (Some(largest), Some(next)) => {
                         if largest >= next {
                             given = Some(largest.saturating_add(1));
