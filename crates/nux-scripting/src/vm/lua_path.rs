@@ -1162,19 +1162,14 @@ pub(super) fn call_path_effect_update(
     result
 }
 
+pub(super) fn install_vm(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    ensure_path_tags(vm)?;
+    super::userdata_tags::install_global_table(vm, "Path", &[("new", path_new)], true, false)
+}
+
+#[cfg(test)]
 pub(super) fn install_path_global(lua: &Lua) -> Result<()> {
-    lua.with_vm(|vm| {
-        let mut install = || -> std::result::Result<(), vm::Error> {
-            ensure_path_tags(vm)?;
-            let table = vm.create_table()?;
-            let new_fn = vm.create_fn("new", path_new)?;
-            table.set(vm, "new", new_fn)?;
-            table.set_readonly(vm, true)?;
-            let globals = vm.globals()?;
-            globals.set(vm, "Path", table)
-        };
-        install().map_err(Error::from)
-    })
+    lua.with_vm(|vm| install_vm(vm).map_err(Error::from))
 }
 
 #[cfg(all(test, feature = "compiler"))]

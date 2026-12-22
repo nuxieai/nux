@@ -3,18 +3,21 @@
 //! callback trampoline.
 
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::{Error, Lua, Result};
+use crate::luau::Error;
+#[cfg(test)]
+use crate::luau::{Lua, Result};
 use nux_render_api::ColorInt;
 use nux_runtime::source::shapes::paint::color::color_lerp;
 
+#[cfg(test)]
 pub(super) fn install_color_global(lua: &Lua) -> Result<()> {
-    lua.with_vm(|vm| install(vm).map_err(Error::from))
+    lua.with_vm(|vm| install_vm(vm).map_err(Error::from))
 }
 
-fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
-    let table = vm.create_table()?;
-    vm.register_fns(
-        &table,
+pub(super) fn install_vm(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    super::userdata_tags::install_global_table(
+        vm,
+        "Color",
         &[
             ("red", color_red),
             ("green", color_green),
@@ -26,10 +29,9 @@ fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
             ("rgba", color_rgba),
             ("toFloat", color_to_float),
         ],
-    )?;
-    table.set_readonly(vm, true)?;
-    let globals = vm.globals()?;
-    globals.set(vm, "Color", table)
+        true,
+        false,
+    )
 }
 
 fn ctx_required_unsigned(

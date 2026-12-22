@@ -1,6 +1,6 @@
 //! The rows of `known.rs`: resources, facts and tasks.
 
-use super::{BytesError, R, TagTable, W, codes, read_code, read_id, read_rows, write_code, write_id, write_rows};
+use super::{BytesError, R, ReadResult, TagTable, W, codes, read_code, read_id, read_rows, write_code, write_id, write_rows};
 use crate::known::{FactCall, FactRow, ResourceRow, Schedule, TaskRow};
 
 pub(super) fn write_resource(w: &mut W, row: &ResourceRow) -> Result<(), BytesError> {
@@ -20,10 +20,10 @@ pub(super) fn write_resource(w: &mut W, row: &ResourceRow) -> Result<(), BytesEr
     Ok(())
 }
 
-pub(super) fn read_resource(r: &mut R<'_>) -> Result<ResourceRow, BytesError> {
+pub(super) fn read_resource(r: &mut R<'_>) -> ReadResult<ResourceRow> {
     let name = read_id(r)?;
     let ty = read_id(r)?;
-    let from = codes::place_of(r.u8()?)?;
+    let from = r.tag(TagTable::Place, codes::place_of)?;
     let host_sets = r.flag()?;
     let holder = r.flag()?;
     Ok(ResourceRow {
@@ -52,7 +52,7 @@ pub(super) fn write_fact(w: &mut W, row: &FactRow) -> Result<(), BytesError> {
     Ok(())
 }
 
-pub(super) fn read_fact(r: &mut R<'_>) -> Result<FactRow, BytesError> {
+pub(super) fn read_fact(r: &mut R<'_>) -> ReadResult<FactRow> {
     let name = read_id(r)?;
     let ty = read_id(r)?;
     let start = read_id(r)?;
@@ -61,7 +61,7 @@ pub(super) fn read_fact(r: &mut R<'_>) -> Result<FactRow, BytesError> {
     Ok(FactRow { name, ty, start, holder, call })
 }
 
-fn read_call(r: &mut R<'_>) -> Result<FactCall, BytesError> {
+fn read_call(r: &mut R<'_>) -> ReadResult<FactCall> {
     let library = read_id(r)?;
     let function = read_id(r)?;
     let params = read_id(r)?;
@@ -113,7 +113,7 @@ pub(super) fn write_task(w: &mut W, row: &TaskRow) -> Result<(), BytesError> {
     Ok(())
 }
 
-pub(super) fn read_task(r: &mut R<'_>) -> Result<TaskRow, BytesError> {
+pub(super) fn read_task(r: &mut R<'_>) -> ReadResult<TaskRow> {
     let name = read_id(r)?;
     let when = read_code(r)?;
     let key = r.optional(read_code)?;
@@ -122,7 +122,7 @@ pub(super) fn read_task(r: &mut R<'_>) -> Result<TaskRow, BytesError> {
         codes::schedule::AFTER_MOMENT => Schedule::AfterMoment(read_code(r)?),
         codes::schedule::EVERY => Schedule::Every(r.i64()?),
         codes::schedule::CHANGE => Schedule::Change,
-        found => return Err(codes::unknown(TagTable::Schedule, found)),
+        found => return r.unknown(TagTable::Schedule, found),
     };
     let action = read_id(r)?;
     let phone = r.flag()?;

@@ -300,15 +300,22 @@ fn ore_pass_set_bind_group(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
     Ok(0)
 }
 
+#[inline(never)]
+fn read_4_f32_args(ctx: &mut HostCtx<'_>) -> std::result::Result<[f32; 4], HostError> {
+    Ok([
+        get_arg::<f32>(ctx, 2)?,
+        get_arg::<f32>(ctx, 3)?,
+        get_arg::<f32>(ctx, 4)?,
+        get_arg::<f32>(ctx, 5)?,
+    ])
+}
+
 fn ore_pass_set_viewport(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_pass(ctx)?;
     let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
         return Ok(0);
     };
-    let x = get_arg::<f32>(ctx, 2)?;
-    let y = get_arg::<f32>(ctx, 3)?;
-    let w = get_arg::<f32>(ctx, 4)?;
-    let h = get_arg::<f32>(ctx, 5)?;
+    let [x, y, w, h] = read_4_f32_args(ctx)?;
     if let Some(pass) = this.pass() {
         pass.setViewport(x, y, w, h, 0.0, 1.0);
     }
@@ -347,17 +354,18 @@ fn ore_pass_set_blend_color(ctx: &mut HostCtx<'_>) -> std::result::Result<usize,
     let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
         return Ok(0);
     };
-    let r = get_arg::<f32>(ctx, 2)?;
-    let g = get_arg::<f32>(ctx, 3)?;
-    let b = get_arg::<f32>(ctx, 4)?;
-    let a = get_arg::<f32>(ctx, 5)?;
+    let [r, g, b, a] = read_4_f32_args(ctx)?;
     if let Some(pass) = this.pass() {
         pass.setBlendColor(r, g, b, a);
     }
     Ok(0)
 }
 
-fn ore_pass_draw(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+#[inline(never)]
+fn ore_pass_draw_common(
+    ctx: &mut HostCtx<'_>,
+    indexed: bool,
+) -> std::result::Result<usize, HostError> {
     let cell = check_pass(ctx)?;
     let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
         return Ok(0);
@@ -366,51 +374,46 @@ fn ore_pass_draw(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
     let count = get_arg::<u32>(ctx, 2)?;
     let instances = userdata_tags::coerce_num_default_ctx(ctx, 3, 1.0)? as u32;
     let first = userdata_tags::coerce_num_default_ctx(ctx, 4, 0.0)? as u32;
-    let first_instance = userdata_tags::coerce_num_default_ctx(ctx, 5, 0.0)? as u32;
+    let (base, first_instance) = if indexed {
+        (
+            userdata_tags::coerce_num_default_ctx(ctx, 5, 0.0)? as i32,
+            userdata_tags::coerce_num_default_ctx(ctx, 6, 0.0)? as u32,
+        )
+    } else {
+        (
+            0,
+            userdata_tags::coerce_num_default_ctx(ctx, 5, 0.0)? as u32,
+        )
+    };
     let context = context_vm(ctx)?;
     let ctx_ref = crate::SafeRefCell::safe_borrow(&*context).map_err(Error::into_host)?;
-    if first_instance > 0 && ctx_ref.featuresKnown() && !ctx_ref.features().drawBaseInstance {
-        return Err(Error::runtime(first_instance_message("draw", first_instance)).into_host());
+    if ctx_ref.featuresKnown() && !ctx_ref.features().drawBaseInstance {
+        let name = if indexed { "drawIndexed" } else { "draw" };
+        if indexed && base != 0 {
+            return Err(Error::runtime(base_vertex_message(name, base)).into_host());
+        }
+        if first_instance > 0 {
+            return Err(Error::runtime(first_instance_message(name, first_instance)).into_host());
+        }
     }
     drop(ctx_ref);
     if let Some(pass) = this.pass() {
-        pass.draw(count, instances, first, first_instance);
+        if indexed {
+            pass.drawIndexed(count, instances, first, base, first_instance);
+        } else {
+            pass.draw(count, instances, first, first_instance);
+        }
     }
     this.draw_call_count = this.draw_call_count.wrapping_add(1);
     Ok(0)
 }
 
+fn ore_pass_draw(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    ore_pass_draw_common(ctx, false)
+}
+
 fn ore_pass_draw_indexed(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_pass(ctx)?;
-    let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
-        return Ok(0);
-    };
-    this.require_pipeline().map_err(Error::into_host)?;
-    let count = get_arg::<u32>(ctx, 2)?;
-    let instances = userdata_tags::coerce_num_default_ctx(ctx, 3, 1.0)? as u32;
-    let first = userdata_tags::coerce_num_default_ctx(ctx, 4, 0.0)? as u32;
-    let base = userdata_tags::coerce_num_default_ctx(ctx, 5, 0.0)? as i32;
-    let first_instance = userdata_tags::coerce_num_default_ctx(ctx, 6, 0.0)? as u32;
-    let context = context_vm(ctx)?;
-    let ctx_ref = crate::SafeRefCell::safe_borrow(&*context).map_err(Error::into_host)?;
-    if ctx_ref.featuresKnown() && !ctx_ref.features().drawBaseInstance {
-        if base != 0 {
-            return Err(Error::runtime(base_vertex_message("drawIndexed", base)).into_host());
-        }
-        if first_instance > 0 {
-            return Err(Error::runtime(first_instance_message(
-                "drawIndexed",
-                first_instance,
-            ))
-            .into_host());
-        }
-    }
-    drop(ctx_ref);
-    if let Some(pass) = this.pass() {
-        pass.drawIndexed(count, instances, first, base, first_instance);
-    }
-    this.draw_call_count = this.draw_call_count.wrapping_add(1);
-    Ok(0)
+    ore_pass_draw_common(ctx, true)
 }
 
 fn ore_pass_finish(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

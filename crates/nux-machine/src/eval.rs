@@ -163,9 +163,10 @@ pub struct TripSentence<'k>(&'k TripKind);
 
 impl core::fmt::Display for TripSentence<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let fault_in_nux = |f: &mut core::fmt::Formatter<'_>, kind: &str| {
+        #[inline(never)]
+        fn fault_in_nux(f: &mut core::fmt::Formatter<'_>, kind: &str) -> core::fmt::Result {
             write!(f, "the machine stopped a plan the compiler should not have written (`{kind}`). This is a fault in Nux, not in your program.")
-        };
+        }
         match self.0 {
             TripKind::DuplicateKey => f.write_str("a `for` gave two rows the same key; key each row by something no other row has"),
             TripKind::UnwrapNone => f.write_str("a value read as present was `none`; take it apart with `match` and read it in `case some(v)`"),
@@ -340,6 +341,17 @@ impl Budget {
     /// past what was left and stopped.
     pub(crate) fn drain(&mut self) {
         self.steps = 0;
+    }
+
+    #[inline]
+    fn take_steps(&mut self, units: u32) -> bool {
+        match self.steps.checked_sub(units) {
+            Some(left) => {
+                self.steps = left;
+                true
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn spend(&mut self, units: u32, pc: usize) -> Result<(), Trip> {
@@ -566,12 +578,12 @@ impl HeldStores {
     }
 
     /// Hold a request, with the size of what it carries.
-    fn request(&mut self, request: Request, carried: u32, pc: usize) -> Result<(), Trip> {
+    fn request(&mut self, request: Request, carried: u32) -> Result<(), TripKind> {
         if self.action.is_none() {
-            return Err(trip(pc, TripKind::RequestNotAllowed));
+            return Err(TripKind::RequestNotAllowed);
         }
         if self.requests.len() >= MAX_REQUESTS as usize {
-            return Err(trip(pc, TripKind::RequestLimit));
+            return Err(TripKind::RequestLimit);
         }
         let depth = match request {
             Request::Go { replace: false, .. } => self.depth.saturating_add(1),
@@ -586,19 +598,19 @@ impl HeldStores {
             | Request::Refresh { .. } => self.depth,
         };
         if depth > MAX_PRESENTED {
-            return Err(trip(pc, TripKind::PresentedLimit));
+            return Err(TripKind::PresentedLimit);
         }
         let mut room = self.room;
         if let Request::Send { .. } = request {
             room.sends = room.sends.saturating_add(1);
             room.sends_size = room.sends_size.saturating_add(carried);
             if room.sends > MAX_SENDS || room.sends_size > MAX_SENDS_SIZE {
-                return Err(trip(pc, TripKind::SendLimit));
+                return Err(TripKind::SendLimit);
             }
         }
         let size = self.size.saturating_add(carried);
         if size > MAX_STATE_SIZE {
-            return Err(trip(pc, TripKind::StateLimit));
+            return Err(TripKind::StateLimit);
         }
         self.depth = depth;
         self.size = size;
@@ -672,8 +684,12 @@ fn run_body(
         live: 0,
         horizon: None,
         seen: Seen::default(),
+        trip: None,
     };
-    let entry = machine.block(0, body.len(), 0)?;
+    let entry = match machine.block(0, body.len(), 0) {
+        Ok(entry) => entry,
+        Err(()) => return Err(machine.trip.unwrap_or_else(|| trip(0, TripKind::StepLimit))),
+    };
     Ok(Evaluated {
         value: entry.value,
         measure: entry.measure,
@@ -707,6 +723,8 @@ enum Flow {
     Done(Entry),
 }
 
+type EvalResult<T> = Result<T, ()>;
+
 struct Machine<'m, 'r> {
     t: &'m Tables,
     body: &'m [Instr],
@@ -725,6 +743,9 @@ struct Machine<'m, 'r> {
     horizon: Option<Moment>,
     /// What it has read of what is known so far.
     seen: Seen,
+    /// Out-of-line trip storage so internal evaluator helpers return
+    /// `Result<T, ()>` rather than copying a 28-byte `Trip` across every `?`.
+    trip: Option<Trip>,
 }
 
 /// A mutation's place, as a body reads it.
@@ -796,17 +817,84 @@ fn take_inner(value: &mut Value) -> Option<Value> {
 }
 
 impl Machine<'_, '_> {
+    #[cold]
+    #[inline(never)]
+    fn fail<T>(&mut self, pc: usize, kind: TripKind) -> EvalResult<T> {
+        self.trip = Some(trip(pc, kind));
+        Err(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_wrong<T>(&mut self, pc: usize, expected: &'static str, found: &Value) -> EvalResult<T> {
+        self.fail(pc, wrong(expected, found))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_bad_index<T>(&mut self, pc: usize, table: &'static str) -> EvalResult<T> {
+        self.fail(pc, TripKind::BadIndex { table })
+    }
+
+    #[inline(never)]
+    fn spend(&mut self, units: u32, pc: usize) -> EvalResult<()> {
+        if self.budget.take_steps(units) {
+            Ok(())
+        } else {
+            self.fail(pc, TripKind::StepLimit)
+        }
+    }
+
+    #[inline(never)]
+    fn push_some_measured(&mut self, value: Value, pc: usize) -> EvalResult<()> {
+        let Some(measure) = value.measure() else {
+            return self.fail(pc, TripKind::ValueLimit);
+        };
+        self.spend(measure.size, pc)?;
+        self.push(Value::some(value), Measure::holding([measure]), pc)
+    }
+
+    #[inline(never)]
+    fn push_opt_cloned(&mut self, value: Option<&Value>, pc: usize) -> EvalResult<()> {
+        match value {
+            Some(v) => self.push_some_measured(v.clone(), pc),
+            None => self.push_leaf(Value::None, pc),
+        }
+    }
+
+    #[inline(never)]
+    fn check_and_spend_text(&mut self, len: usize, pc: usize) -> EvalResult<Measure> {
+        let measure = Measure::text(len);
+        if !measure.admitted() {
+            return self.fail(pc, TripKind::ValueLimit);
+        }
+        self.spend(measure.size, pc)?;
+        Ok(measure)
+    }
+
+    #[inline(never)]
+    fn pop_record(&mut self, pc: usize, floor: usize) -> EvalResult<(Vec<Value>, Measure)> {
+        let entry = self.pop(pc, floor)?;
+        let mut value = entry.value;
+        let Value::Record(_) = value else {
+            return self.fail_wrong(pc, "record", &value);
+        };
+        Ok((take_items(&mut value).unwrap_or_default(), entry.measure))
+    }
+
     /// Run `lo..hi` (the body, or one pass of a region) until it ends.
     /// Recursion happens only for regions and is bounded by `MAX_NESTING`.
-    fn block(&mut self, lo: usize, hi: usize, nesting: u32) -> Result<Entry, Trip> {
+    fn block(&mut self, lo: usize, hi: usize, nesting: u32) -> EvalResult<Entry> {
         let floor = self.stack.len();
         let mut pc = lo;
         loop {
             if pc >= hi {
-                return Err(trip(pc, TripKind::BadEnd));
+                return self.fail(pc, TripKind::BadEnd);
             }
-            self.budget.spend(1, pc)?;
-            let instr = *self.body.get(pc).ok_or(trip(pc, TripKind::BadJump))?;
+            self.spend(1, pc)?;
+            let Some(&instr) = self.body.get(pc) else {
+                return self.fail(pc, TripKind::BadJump);
+            };
             match self.exec(instr, pc, hi, nesting, floor)? {
                 Flow::Next => pc = pc.saturating_add(1),
                 Flow::Goto(target) => pc = target,
@@ -828,10 +916,11 @@ impl Machine<'_, '_> {
     }
 
     /// Count `size` more units held at once.
-    fn charge(&mut self, size: u32, pc: usize) -> Result<(), Trip> {
+    #[inline(never)]
+    fn charge(&mut self, size: u32, pc: usize) -> EvalResult<()> {
         let live = self.live.saturating_add(size);
         if live > MAX_EVAL_SIZE {
-            return Err(trip(pc, TripKind::MemoryLimit));
+            return self.fail(pc, TripKind::MemoryLimit);
         }
         self.live = live;
         Ok(())
@@ -843,16 +932,17 @@ impl Machine<'_, '_> {
 
     /// Push an unmarked value with its measure, after the one size rule
     /// admits it.
-    fn push(&mut self, value: Value, measure: Measure, pc: usize) -> Result<(), Trip> {
+    fn push(&mut self, value: Value, measure: Measure, pc: usize) -> EvalResult<()> {
         self.push_marked(value, measure, None, pc)
     }
 
-    fn push_marked(&mut self, value: Value, measure: Measure, mark: Option<Mark>, pc: usize) -> Result<(), Trip> {
+    #[inline(never)]
+    fn push_marked(&mut self, value: Value, measure: Measure, mark: Option<Mark>, pc: usize) -> EvalResult<()> {
         if !measure.admitted() {
-            return Err(trip(pc, TripKind::ValueLimit));
+            return self.fail(pc, TripKind::ValueLimit);
         }
         if self.stack.len() >= MAX_STACK {
-            return Err(trip(pc, TripKind::StackOverflow));
+            return self.fail(pc, TripKind::StackOverflow);
         }
         self.charge(measure.size, pc)?;
         self.stack.push(Entry { value, measure, mark });
@@ -865,17 +955,22 @@ impl Machine<'_, '_> {
         self.reads.world.map_or(Moment(0), |world| world.env.now)
     }
 
-    fn push_leaf(&mut self, value: Value, pc: usize) -> Result<(), Trip> {
+    #[inline(never)]
+    fn push_leaf(&mut self, value: Value, pc: usize) -> EvalResult<()> {
         self.push(value, Measure::LEAF, pc)
     }
 
     /// What a read is now, from its facts and its arguments as the pass
     /// worked them out. Comparing the arguments with the answer's and the
     /// failure's walks them twice, and is charged.
-    fn status(&mut self, reads: &Reads<'_>, read: ReadId, pc: usize) -> Result<ReadStatus, Trip> {
-        let (record, asking) = asked_of(reads, read).map_err(|kind| trip(pc, kind))?;
+    #[inline(never)]
+    fn status(&mut self, reads: &Reads<'_>, read: ReadId, pc: usize) -> EvalResult<ReadStatus> {
+        let (record, asking) = match asked_of(reads, read) {
+            Ok(v) => v,
+            Err(kind) => return self.fail(pc, kind),
+        };
         let size = asking.map_or(0, |(_, measure)| measure.size);
-        self.budget.spend(size.saturating_mul(2), pc)?;
+        self.spend(size.saturating_mul(2), pc)?;
         // What it is turns on its arguments, so what they read of what is
         // known is read too, their openness with it.
         if let Some(seen) = reads.asking_seen.get(read.index()) {
@@ -886,41 +981,55 @@ impl Machine<'_, '_> {
 
     /// Push a copy of a value read from state, a parameter, a local or a
     /// constant. Copying costs work in proportion to its size.
-    fn push_copy(&mut self, value: &Value, known: Option<Measure>, pc: usize) -> Result<(), Trip> {
+    #[inline(never)]
+    fn push_copy(&mut self, value: &Value, known: Option<Measure>, pc: usize) -> EvalResult<()> {
         let measure = match known {
             Some(measure) => measure,
-            None => value.measure().ok_or(trip(pc, TripKind::ValueLimit))?,
+            None => match value.measure() {
+                Some(measure) => measure,
+                None => return self.fail(pc, TripKind::ValueLimit),
+            },
         };
-        self.budget.spend(measure.size, pc)?;
+        self.spend(measure.size, pc)?;
         self.push(value.clone(), measure, pc)
     }
 
     /// Push a value taken out of one being taken apart, measuring it.
-    fn push_part(&mut self, value: Value, pc: usize) -> Result<(), Trip> {
-        let measure = value.measure().ok_or(trip(pc, TripKind::ValueLimit))?;
-        self.budget.spend(measure.size, pc)?;
+    #[inline(never)]
+    fn push_part(&mut self, value: Value, pc: usize) -> EvalResult<()> {
+        let Some(measure) = value.measure() else {
+            return self.fail(pc, TripKind::ValueLimit);
+        };
+        self.spend(measure.size, pc)?;
         self.push(value, measure, pc)
     }
 
-    fn pop(&mut self, pc: usize, floor: usize) -> Result<Entry, Trip> {
+    #[inline(never)]
+    fn pop(&mut self, pc: usize, floor: usize) -> EvalResult<Entry> {
         if self.stack.len() <= floor {
-            return Err(trip(pc, TripKind::StackUnderflow));
+            return self.fail(pc, TripKind::StackUnderflow);
         }
-        let entry = self.stack.pop().ok_or(trip(pc, TripKind::StackUnderflow))?;
+        let Some(entry) = self.stack.pop() else {
+            return self.fail(pc, TripKind::StackUnderflow);
+        };
         self.release(entry.measure.size);
         Ok(entry)
     }
 
-    fn pop_value(&mut self, pc: usize, floor: usize) -> Result<Value, Trip> {
+    #[inline(never)]
+    fn pop_value(&mut self, pc: usize, floor: usize) -> EvalResult<Value> {
         Ok(self.pop(pc, floor)?.value)
     }
 
-    fn pop_many(&mut self, count: usize, pc: usize, floor: usize) -> Result<Vec<Entry>, Trip> {
+    #[inline(never)]
+    fn pop_many(&mut self, count: usize, pc: usize, floor: usize) -> EvalResult<Vec<Entry>> {
         let available = self.stack.len().saturating_sub(floor);
         if count > available {
-            return Err(trip(pc, TripKind::StackUnderflow));
+            return self.fail(pc, TripKind::StackUnderflow);
         }
-        let from = self.stack.len().checked_sub(count).ok_or(trip(pc, TripKind::StackUnderflow))?;
+        let Some(from) = self.stack.len().checked_sub(count) else {
+            return self.fail(pc, TripKind::StackUnderflow);
+        };
         let entries = self.stack.split_off(from);
         for entry in &entries {
             self.release(entry.measure.size);
@@ -928,14 +1037,15 @@ impl Machine<'_, '_> {
         Ok(entries)
     }
 
-    fn target(&self, target: u32, pc: usize, hi: usize) -> Result<usize, Trip> {
+    fn target(&mut self, target: u32, pc: usize, hi: usize) -> EvalResult<usize> {
         let target = target as usize;
         if target <= pc || target >= hi {
-            return Err(trip(pc, TripKind::BadJump));
+            return self.fail(pc, TripKind::BadJump);
         }
         Ok(target)
     }
 
+    #[inline(never)]
     fn read(
         &mut self,
         values: &[Value],
@@ -943,26 +1053,35 @@ impl Machine<'_, '_> {
         index: usize,
         table: &'static str,
         pc: usize,
-    ) -> Result<(), Trip> {
-        let value = values.get(index).ok_or(trip(pc, TripKind::BadIndex { table }))?;
+    ) -> EvalResult<()> {
+        let Some(value) = values.get(index) else {
+            return self.fail_bad_index(pc, table);
+        };
         self.push_copy(value, measures.get(index).copied(), pc)
     }
 
     /// A binary operation: the value, then what `marks` says of its marks.
+    #[inline(never)]
     fn binary(
         &mut self,
         pc: usize,
         floor: usize,
         time: TimeOp,
         op: fn(Value, Value) -> Result<Value, TripKind>,
-    ) -> Result<(), Trip> {
+    ) -> EvalResult<()> {
         let b = self.pop(pc, floor)?;
         let a = self.pop(pc, floor)?;
         // What `marks` says is worked out before the operands are taken, and
         // its trip comes after the operation's own.
         let mark = marks(time, (&a.value, a.mark), (&b.value, b.mark));
-        let value = op(a.value, b.value).map_err(|kind| trip(pc, kind))?;
-        let mark = mark.map_err(|kind| trip(pc, kind))?;
+        let value = match op(a.value, b.value) {
+            Ok(v) => v,
+            Err(kind) => return self.fail(pc, kind),
+        };
+        let mark = match mark {
+            Ok(m) => m,
+            Err(kind) => return self.fail(pc, kind),
+        };
         // The value is plain arithmetic's; its mark says what that is at
         // every `now`.
         self.push_marked(value, Measure::LEAF, mark, pc)
@@ -970,50 +1089,61 @@ impl Machine<'_, '_> {
 
     /// A comparison: an unmarked boolean, and when one operand is marked the
     /// moment its answer changes, kept in the horizon.
-    fn compare(&mut self, pc: usize, floor: usize, cmp: Cmp) -> Result<(), Trip> {
+    #[inline(never)]
+    fn compare(&mut self, pc: usize, floor: usize, cmp: Cmp) -> EvalResult<()> {
         let b = self.pop(pc, floor)?;
         let a = self.pop(pc, floor)?;
         // Comparing walks both.
-        self.budget.spend(a.measure.size.saturating_add(b.measure.size), pc)?;
-        let order = |a: &Value, b: &Value| arith::compare(a, b).map_err(|kind| trip(pc, kind));
+        self.spend(a.measure.size.saturating_add(b.measure.size), pc)?;
         let answer = match cmp {
             Cmp::Eq => a.value == b.value,
             Cmp::Ne => a.value != b.value,
-            Cmp::Lt => order(&a.value, &b.value)?.is_lt(),
-            Cmp::Le => order(&a.value, &b.value)?.is_le(),
-            Cmp::Gt => order(&a.value, &b.value)?.is_gt(),
-            Cmp::Ge => order(&a.value, &b.value)?.is_ge(),
+            Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge => {
+                let ord = match arith::compare(&a.value, &b.value) {
+                    Ok(o) => o,
+                    Err(kind) => return self.fail(pc, kind),
+                };
+                match cmp {
+                    Cmp::Lt => ord.is_lt(),
+                    Cmp::Le => ord.is_le(),
+                    Cmp::Gt => ord.is_gt(),
+                    Cmp::Ge => ord.is_ge(),
+                    Cmp::Eq | Cmp::Ne => false,
+                }
+            }
         };
-        marks(TimeOp::Compare, (&a.value, a.mark), (&b.value, b.mark)).map_err(|kind| trip(pc, kind))?;
+        if let Err(kind) = marks(TimeOp::Compare, (&a.value, a.mark), (&b.value, b.mark)) {
+            return self.fail(pc, kind);
+        }
         let flips = flip_of(cmp, self.now(), (&a.value, a.mark), (&b.value, b.mark));
         self.horizon = earliest(self.horizon, flips);
         self.push_leaf(Value::Bool(answer), pc)
     }
 
-    fn exec(&mut self, instr: Instr, pc: usize, hi: usize, nesting: u32, floor: usize) -> Result<Flow, Trip> {
-        let at = |kind| trip(pc, kind);
+    fn exec(&mut self, instr: Instr, pc: usize, hi: usize, nesting: u32, floor: usize) -> EvalResult<Flow> {
         let reads = self.reads;
         match instr {
             Instr::Number(n) => {
-                let n = Number::new(n).ok_or(at(TripKind::NotFinite))?;
+                let Some(n) = Number::new(n) else {
+                    return self.fail(pc, TripKind::NotFinite);
+                };
                 self.push_leaf(Value::Number(n), pc)?;
             }
             Instr::Bool(b) => self.push_leaf(Value::Bool(b), pc)?,
             Instr::Text(id) => {
-                let text = self.t.string(id).ok_or(at(TripKind::BadIndex { table: "strings" }))?;
-                let measure = Measure::text(text.len());
-                if !measure.admitted() {
-                    return Err(at(TripKind::ValueLimit));
-                }
-                self.budget.spend(measure.size, pc)?;
+                let Some(text) = self.t.string(id) else {
+                    return self.fail_bad_index(pc, "strings");
+                };
+                let measure = self.check_and_spend_text(text.len(), pc)?;
                 self.push(Value::Text(text.to_owned()), measure, pc)?;
             }
             Instr::None => self.push_leaf(Value::None, pc)?,
             Instr::Duration(ms) => self.push_leaf(Value::Duration(ms), pc)?,
             Instr::Moment(ms) => self.push_leaf(Value::Moment(ms), pc)?,
             Instr::Const(id) => {
-                let t = self.t;
-                let value = t.data.get(id.index()).ok_or(at(TripKind::BadIndex { table: "data" }))?;
+                let Some(value) = self.t.data.get(id.index()) else {
+                    return self.fail_bad_index(pc, "data");
+                };
                 self.push_copy(value, None, pc)?;
             }
             Instr::Some => {
@@ -1034,7 +1164,10 @@ impl Machine<'_, '_> {
             }
             Instr::Slot(slot) => self.read(reads.slots, reads.slot_measures, slot.index(), "slots", pc)?,
             Instr::Derive(derive) => {
-                let seen = derive_of(reads, derive).map_err(at)?;
+                let seen = match derive_of(reads, derive) {
+                    Ok(v) => v,
+                    Err(kind) => return self.fail(pc, kind),
+                };
                 self.read(reads.derives, reads.derive_measures, derive.index(), "derives", pc)?;
                 // A derive's value keeps its mark, and what it read of what
                 // is known is read too.
@@ -1047,39 +1180,49 @@ impl Machine<'_, '_> {
                     self.seen = self.seen.join(*seen);
                 }
             }
-            Instr::Mutation(mutation) => match &mutation_of(reads, mutation).map_err(at)?.value {
-                Some(value) => {
-                    let measure = value.measure().ok_or(at(TripKind::ValueLimit))?;
-                    self.budget.spend(measure.size, pc)?;
-                    self.push(Value::some(value.clone()), Measure::holding([measure]), pc)?;
-                }
-                None => self.push_leaf(Value::None, pc)?,
-            },
+            Instr::Mutation(mutation) => {
+                let rec = match mutation_of(reads, mutation) {
+                    Ok(r) => r,
+                    Err(kind) => return self.fail(pc, kind),
+                };
+                self.push_opt_cloned(rec.value.as_ref(), pc)?;
+            }
             Instr::MutationPending(mutation) => {
-                let pending = mutation_of(reads, mutation).map_err(at)?.pending();
+                let pending = match mutation_of(reads, mutation) {
+                    Ok(r) => r.pending(),
+                    Err(kind) => return self.fail(pc, kind),
+                };
                 self.push_leaf(Value::Bool(pending), pc)?;
             }
             Instr::MutationFailed(mutation) => {
-                let failed = mutation_of(reads, mutation).map_err(at)?.failure.is_some();
+                let failed = match mutation_of(reads, mutation) {
+                    Ok(r) => r.failure.is_some(),
+                    Err(kind) => return self.fail(pc, kind),
+                };
                 self.push_leaf(Value::Bool(failed), pc)?;
             }
-            Instr::MutationFailure { mutation, ty } => match &mutation_of(reads, mutation).map_err(at)?.failure {
-                Some(failure) => {
-                    let value = failure.value(self.t, ty).ok_or(at(TripKind::BadIndex { table: "types" }))?;
-                    let measure = value.measure().ok_or(at(TripKind::ValueLimit))?;
-                    self.budget.spend(measure.size, pc)?;
-                    self.push(Value::some(value), Measure::holding([measure]), pc)?;
+            Instr::MutationFailure { mutation, ty } => {
+                let rec = match mutation_of(reads, mutation) {
+                    Ok(r) => r,
+                    Err(kind) => return self.fail(pc, kind),
+                };
+                match &rec.failure {
+                    Some(failure) => {
+                        let Some(value) = failure.value(self.t, ty) else {
+                            return self.fail_bad_index(pc, "types");
+                        };
+                        self.push_some_measured(value, pc)?;
+                    }
+                    None => self.push_leaf(Value::None, pc)?,
                 }
-                None => self.push_leaf(Value::None, pc)?,
-            },
-            Instr::ReadValue(read) => match &read_of(reads, read).map_err(at)?.value {
-                Some(value) => {
-                    let measure = value.measure().ok_or(at(TripKind::ValueLimit))?;
-                    self.budget.spend(measure.size, pc)?;
-                    self.push(Value::some(value.clone()), Measure::holding([measure]), pc)?;
-                }
-                None => self.push_leaf(Value::None, pc)?,
-            },
+            }
+            Instr::ReadValue(read) => {
+                let rec = match read_of(reads, read) {
+                    Ok(r) => r,
+                    Err(kind) => return self.fail(pc, kind),
+                };
+                self.push_opt_cloned(rec.value.as_ref(), pc)?;
+            }
             Instr::ReadPending(read) => {
                 let pending = self.status(reads, read, pc)?.pending;
                 self.push_leaf(Value::Bool(pending), pc)?;
@@ -1092,15 +1235,22 @@ impl Machine<'_, '_> {
                 let current = self.status(reads, read, pc)?.current;
                 self.push_leaf(Value::Bool(current), pc)?;
             }
-            Instr::ReadFailure { read, ty } => match (self.status(reads, read, pc)?.failed, &read_of(reads, read).map_err(at)?.failure) {
-                (true, Some(failure)) => {
-                    let value = failure.value(self.t, ty).ok_or(at(TripKind::BadIndex { table: "types" }))?;
-                    let measure = value.measure().ok_or(at(TripKind::ValueLimit))?;
-                    self.budget.spend(measure.size, pc)?;
-                    self.push(Value::some(value), Measure::holding([measure]), pc)?;
+            Instr::ReadFailure { read, ty } => {
+                let failed = self.status(reads, read, pc)?.failed;
+                let rec = match read_of(reads, read) {
+                    Ok(r) => r,
+                    Err(kind) => return self.fail(pc, kind),
+                };
+                match (failed, &rec.failure) {
+                    (true, Some(failure)) => {
+                        let Some(value) = failure.value(self.t, ty) else {
+                            return self.fail_bad_index(pc, "types");
+                        };
+                        self.push_some_measured(value, pc)?;
+                    }
+                    _ => self.push_leaf(Value::None, pc)?,
                 }
-                _ => self.push_leaf(Value::None, pc)?,
-            },
+            }
             Instr::Param(index) => {
                 self.read(reads.params, reads.param_measures, index as usize, "params", pc)?;
             }
@@ -1109,18 +1259,18 @@ impl Machine<'_, '_> {
             Instr::StoreOwn(index) => {
                 let entry = self.pop(pc, floor)?;
                 let Some(own) = self.own.as_deref_mut() else {
-                    return Err(at(TripKind::StoreNotAllowed));
+                    return self.fail(pc, TripKind::StoreNotAllowed);
                 };
                 let Some(mark) = own.stored.get_mut(index as usize) else {
-                    return Err(at(TripKind::NotOwnSlot(index)));
+                    return self.fail(pc, TripKind::NotOwnSlot(index));
                 };
                 if *mark {
-                    return Err(at(TripKind::NotOwnSlot(index)));
+                    return self.fail(pc, TripKind::NotOwnSlot(index));
                 }
                 *mark = true;
                 let size = own.size.saturating_add(entry.measure.size);
                 if size > MAX_STATE_SIZE {
-                    return Err(at(TripKind::StateLimit));
+                    return self.fail(pc, TripKind::StateLimit);
                 }
                 own.size = size;
                 own.stores.push((index, entry.value, entry.measure));
@@ -1128,22 +1278,22 @@ impl Machine<'_, '_> {
             Instr::CallProp(index) => {
                 let entry = self.pop(pc, floor)?;
                 if nesting > 0 {
-                    return Err(at(TripKind::RequestNotAllowed));
+                    return self.fail(pc, TripKind::RequestNotAllowed);
                 }
-                self.budget.spend(1, pc)?;
-                let Some(own) = self.own.as_deref_mut() else {
-                    return Err(at(TripKind::RequestNotAllowed));
-                };
-                if own.call.is_some() {
-                    return Err(at(TripKind::RequestNotAllowed));
+                self.spend(1, pc)?;
+                if self.own.as_deref().is_none_or(|own| own.call.is_some()) {
+                    return self.fail(pc, TripKind::RequestNotAllowed);
                 }
                 let mut value = entry.value;
                 let Value::Record(_) = value else {
-                    return Err(at(wrong("record", &value)));
+                    return self.fail_wrong(pc, "record", &value);
+                };
+                let Some(own) = self.own.as_deref_mut() else {
+                    return self.fail(pc, TripKind::RequestNotAllowed);
                 };
                 let size = own.size.saturating_add(entry.measure.size);
                 if size > MAX_STATE_SIZE {
-                    return Err(at(TripKind::StateLimit));
+                    return self.fail(pc, TripKind::StateLimit);
                 }
                 own.size = size;
                 let arguments = take_items(&mut value).unwrap_or_default();
@@ -1151,26 +1301,26 @@ impl Machine<'_, '_> {
             }
             Instr::Fire { object, trigger } => {
                 if nesting > 0 {
-                    return Err(at(TripKind::RequestNotAllowed));
+                    return self.fail(pc, TripKind::RequestNotAllowed);
                 }
-                self.budget.spend(1, pc)?;
+                self.spend(1, pc)?;
                 let Some(own) = self.own.as_deref_mut() else {
-                    return Err(at(TripKind::RequestNotAllowed));
+                    return self.fail(pc, TripKind::RequestNotAllowed);
                 };
                 if own.fires.len() >= MAX_REQUESTS as usize {
-                    return Err(at(TripKind::RequestLimit));
+                    return self.fail(pc, TripKind::RequestLimit);
                 }
                 own.fires.push((object, trigger));
             }
             Instr::Haptic { has_intensity } => {
                 if nesting > 0 {
-                    return Err(at(TripKind::RequestNotAllowed));
+                    return self.fail(pc, TripKind::RequestNotAllowed);
                 }
-                self.budget.spend(1, pc)?;
+                self.spend(1, pc)?;
                 let raw_intensity = if has_intensity {
                     let value = self.pop_value(pc, floor)?;
                     let Value::Number(n) = value else {
-                        return Err(at(wrong("number", &value)));
+                        return self.fail_wrong(pc, "number", &value);
                     };
                     n.get()
                 } else {
@@ -1178,17 +1328,17 @@ impl Machine<'_, '_> {
                 };
                 let preset_val = self.pop_value(pc, floor)?;
                 let Value::Text(ref preset_name) = preset_val else {
-                    return Err(at(wrong("text", &preset_val)));
+                    return self.fail_wrong(pc, "text", &preset_val);
                 };
                 let target = if let Some(own) = self.own.as_deref_mut() {
                     &mut own.haptics
                 } else if let Some(stores) = self.stores.as_deref_mut() {
                     if stores.action.is_none() {
-                        return Err(at(TripKind::RequestNotAllowed));
+                        return self.fail(pc, TripKind::RequestNotAllowed);
                     }
                     &mut stores.haptics
                 } else {
-                    return Err(at(TripKind::RequestNotAllowed));
+                    return self.fail(pc, TripKind::RequestNotAllowed);
                 };
                 if raw_intensity.is_finite() && raw_intensity > 0.0 {
                     let intensity = (raw_intensity as f32).clamp(0.0, 1.0);
@@ -1203,10 +1353,10 @@ impl Machine<'_, '_> {
             Instr::Local(index) => {
                 let (value, measure, mark) = match self.locals.get(index as usize) {
                     Some(Some((entry, _))) => (entry.value.clone(), entry.measure, entry.mark),
-                    Some(None) => return Err(at(TripKind::LocalUnset)),
-                    None => return Err(at(TripKind::BadIndex { table: "locals" })),
+                    Some(None) => return self.fail(pc, TripKind::LocalUnset),
+                    None => return self.fail_bad_index(pc, "locals"),
                 };
-                self.budget.spend(measure.size, pc)?;
+                self.spend(measure.size, pc)?;
                 self.push_marked(value, measure, mark, pc)?;
             }
             Instr::SetLocal(index) => {
@@ -1214,33 +1364,24 @@ impl Machine<'_, '_> {
                 self.set_local(index, entry, true, pc)?;
             }
             Instr::Field(index) => {
-                let mut value = self.pop_value(pc, floor)?;
-                let Value::Record(_) = value else {
-                    return Err(at(wrong("record", &value)));
+                let (items, _) = self.pop_record(pc, floor)?;
+                let Some(field) = items.into_iter().nth(index as usize) else {
+                    return self.fail_bad_index(pc, "fields");
                 };
-                let field = take_items(&mut value)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .nth(index as usize)
-                    .ok_or(at(TripKind::BadIndex { table: "fields" }))?;
                 self.push_part(field, pc)?;
             }
             Instr::Item => {
                 let index = self.pop_value(pc, floor)?;
                 let mut list = self.pop_value(pc, floor)?;
                 let Value::List(_) = list else {
-                    return Err(at(wrong("list", &list)));
+                    return self.fail_wrong(pc, "list", &list);
                 };
                 let Value::Number(n) = index else {
-                    return Err(at(wrong("number", &index)));
+                    return self.fail_wrong(pc, "number", &index);
                 };
                 let items = take_items(&mut list).unwrap_or_default();
                 match position(n, items.len()).and_then(|i| items.into_iter().nth(i)) {
-                    Some(item) => {
-                        let measure = item.measure().ok_or(at(TripKind::ValueLimit))?;
-                        self.budget.spend(measure.size, pc)?;
-                        self.push(Value::some(item), Measure::holding([measure]), pc)?;
-                    }
+                    Some(item) => self.push_some_measured(item, pc)?,
                     None => self.push_leaf(Value::None, pc)?,
                 }
             }
@@ -1250,14 +1391,14 @@ impl Machine<'_, '_> {
             Instr::Valid(shape) => {
                 let entry = self.pop(pc, floor)?;
                 let rules = u32::try_from(self.t.rules.len()).unwrap_or(u32::MAX);
-                self.budget.spend(entry.measure.size.saturating_mul(rules.saturating_add(1)), pc)?;
+                self.spend(entry.measure.size.saturating_mul(rules.saturating_add(1)), pc)?;
                 let passes = primer_plan::rules::passes(self.t, shape, &entry.value);
                 self.push_leaf(Value::Bool(passes), pc)?;
             }
             Instr::Problem(field) => {
                 let entry = self.pop(pc, floor)?;
                 let rules = u32::try_from(self.t.rules.len()).unwrap_or(u32::MAX);
-                self.budget.spend(entry.measure.size.saturating_add(rules), pc)?;
+                self.spend(entry.measure.size.saturating_add(rules), pc)?;
                 match primer_plan::rules::broken(self.t, field, &entry.value) {
                     Some(broken) => {
                         let text = Measure::text(broken.word().len());
@@ -1273,8 +1414,13 @@ impl Machine<'_, '_> {
             Instr::Remainder => self.binary(pc, floor, TimeOp::Other, arith::remainder_values)?,
             Instr::Negate => {
                 let entry = self.pop(pc, floor)?;
-                let value = arith::negate(entry.value).map_err(at)?;
-                marks(TimeOp::Other, (&Value::None, entry.mark), (&Value::None, None)).map_err(at)?;
+                let value = match arith::negate(entry.value) {
+                    Ok(v) => v,
+                    Err(kind) => return self.fail(pc, kind),
+                };
+                if let Err(kind) = marks(TimeOp::Other, (&Value::None, entry.mark), (&Value::None, None)) {
+                    return self.fail(pc, kind);
+                }
                 self.push_leaf(value, pc)?;
             }
             Instr::Equal => self.compare(pc, floor, Cmp::Eq)?,
@@ -1285,23 +1431,19 @@ impl Machine<'_, '_> {
             Instr::GreaterOrEqual => self.compare(pc, floor, Cmp::Ge)?,
             Instr::Not => match self.pop_value(pc, floor)? {
                 Value::Bool(b) => self.push_leaf(Value::Bool(!b), pc)?,
-                other => return Err(at(wrong("boolean", &other))),
+                other => return self.fail_wrong(pc, "boolean", &other),
             },
             Instr::Concat => {
                 let mut b = self.pop_value(pc, floor)?;
                 let mut a = self.pop_value(pc, floor)?;
                 match (&mut a, &mut b) {
                     (Value::Text(left), Value::Text(right)) => {
-                        let measure = Measure::text(left.len().saturating_add(right.len()));
-                        if !measure.admitted() {
-                            return Err(at(TripKind::ValueLimit));
-                        }
-                        self.budget.spend(measure.size, pc)?;
+                        let measure = self.check_and_spend_text(left.len().saturating_add(right.len()), pc)?;
                         let mut text = core::mem::take(left);
                         text.push_str(right);
                         self.push(Value::Text(text), measure, pc)?;
                     }
-                    (Value::Text(_), other) | (other, _) => return Err(at(wrong("text", other))),
+                    (Value::Text(_), other) | (other, _) => return self.fail_wrong(pc, "text", other),
                 }
             }
             Instr::Jump(target) => return Ok(Flow::Goto(self.target(target, pc, hi)?)),
@@ -1310,7 +1452,7 @@ impl Machine<'_, '_> {
                 match self.pop_value(pc, floor)? {
                     Value::Bool(false) => return Ok(Flow::Goto(target)),
                     Value::Bool(true) => {}
-                    other => return Err(at(wrong("boolean", &other))),
+                    other => return self.fail_wrong(pc, "boolean", &other),
                 }
             }
             Instr::JumpIfNone(_) | Instr::Unwrap => {
@@ -1322,25 +1464,27 @@ impl Machine<'_, '_> {
                 let mut value = entry.value;
                 match (&value, jump) {
                     (Value::None, Some(target)) => return Ok(Flow::Goto(target)),
-                    (Value::None, None) => return Err(at(TripKind::UnwrapNone)),
+                    (Value::None, None) => return self.fail(pc, TripKind::UnwrapNone),
                     (Value::Some(_), _) => {
                         let inner = take_inner(&mut value).unwrap_or(Value::None);
                         self.push_marked(inner, entry.measure.inside(), entry.mark, pc)?;
                     }
-                    (other, _) => return Err(at(wrong("optional", other))),
+                    (other, _) => return self.fail_wrong(pc, "optional", other),
                 }
             }
             Instr::Return | Instr::EndRegion => {
                 let region = nesting > 0;
                 if matches!(instr, Instr::Return) == region {
-                    return Err(at(TripKind::BadEnd));
+                    return self.fail(pc, TripKind::BadEnd);
                 }
                 return Ok(Flow::Done(self.pop(pc, floor)?));
             }
             Instr::Map { item, len } => return self.region(false, item, len, pc, hi, nesting, floor),
             Instr::Filter { item, len } => return self.region(true, item, len, pc, hi, nesting, floor),
             Instr::Call(number) => {
-                let builtin = Builtin::from_number(number).ok_or(at(TripKind::BadIndex { table: "functions" }))?;
+                let Some(builtin) = Builtin::from_number(number) else {
+                    return self.fail_bad_index(pc, "functions");
+                };
                 let argument = self.pop_value(pc, floor)?;
                 match (builtin, &argument) {
                     (Builtin::Length, Value::List(items)) => {
@@ -1354,36 +1498,32 @@ impl Machine<'_, '_> {
                     // number makes is a few hundred bytes.
                     (Builtin::NumberText, Value::Number(n)) => {
                         let text = n.text();
-                        let measure = Measure::text(text.len());
-                        if !measure.admitted() {
-                            return Err(at(TripKind::ValueLimit));
-                        }
-                        self.budget.spend(measure.size, pc)?;
+                        let measure = self.check_and_spend_text(text.len(), pc)?;
                         self.push(Value::Text(text), measure, pc)?;
                     }
-                    (Builtin::Length, other) => return Err(at(wrong("list", other))),
-                    (Builtin::Abs | Builtin::NumberText, other) => return Err(at(wrong("number", other))),
+                    (Builtin::Length, other) => return self.fail_wrong(pc, "list", other),
+                    (Builtin::Abs | Builtin::NumberText, other) => return self.fail_wrong(pc, "number", other),
                 }
             }
             Instr::StoreSlot(slot) => {
                 let entry = self.pop(pc, floor)?;
                 let t = self.t;
                 let Some(held) = self.stores.as_deref_mut() else {
-                    return Err(at(TripKind::StoreNotAllowed));
+                    return self.fail(pc, TripKind::StoreNotAllowed);
                 };
                 let position = held.action.and_then(|action| t.write_position(action, slot));
                 let Some(mark) = position.and_then(|position| held.stored.get_mut(position)) else {
-                    return Err(at(TripKind::NotInWrites(slot)));
+                    return self.fail(pc, TripKind::NotInWrites(slot));
                 };
                 // Caught when it happens, so the held list never grows past
                 // the number of declared writes.
                 if *mark {
-                    return Err(at(TripKind::StoredTwice(slot)));
+                    return self.fail(pc, TripKind::StoredTwice(slot));
                 }
                 *mark = true;
                 let size = held.size.saturating_add(entry.measure.size);
                 if size > MAX_STATE_SIZE {
-                    return Err(at(TripKind::StateLimit));
+                    return self.fail(pc, TripKind::StateLimit);
                 }
                 held.size = size;
                 held.stores.push(Held {
@@ -1395,7 +1535,7 @@ impl Machine<'_, '_> {
             }
             Instr::Go { route, replace } => {
                 if route.index() >= self.t.routes.len() {
-                    return Err(at(TripKind::BadIndex { table: "routes" }));
+                    return self.fail_bad_index(pc, "routes");
                 }
                 self.request(Request::Go { route, replace }, 0, nesting, pc)?;
             }
@@ -1413,124 +1553,129 @@ impl Machine<'_, '_> {
                     Value::None => None,
                     Value::Some(inner) => match &mut **inner {
                         Value::Text(text) => Some(core::mem::take(text)),
-                        other => return Err(at(wrong("text", other))),
+                        other => return self.fail_wrong(pc, "text", other),
                     },
-                    other => return Err(at(wrong("optional", other))),
+                    other => return self.fail_wrong(pc, "optional", other),
                 };
                 self.request(Request::Dismiss { reason }, entry.measure.size, nesting, pc)?;
             }
             Instr::Send(send) => {
-                let entry = self.pop(pc, floor)?;
-                let mut value = entry.value;
-                let Value::Record(_) = value else {
-                    return Err(at(wrong("record", &value)));
-                };
+                let (fields, measure) = self.pop_record(pc, floor)?;
                 if send.index() >= self.t.externs.len() {
-                    return Err(at(TripKind::BadIndex { table: "externs" }));
+                    return self.fail_bad_index(pc, "externs");
                 }
-                let fields = take_items(&mut value).unwrap_or_default();
-                self.request(Request::Send { send, fields }, entry.measure.size, nesting, pc)?;
+                self.request(Request::Send { send, fields }, measure.size, nesting, pc)?;
             }
             Instr::SendInto { ext, mutation } => {
-                let entry = self.pop(pc, floor)?;
-                let mut value = entry.value;
-                let Value::Record(_) = value else {
-                    return Err(at(wrong("record", &value)));
-                };
+                let (arguments, measure) = self.pop_record(pc, floor)?;
                 if ext.index() >= self.t.externs.len() {
-                    return Err(at(TripKind::BadIndex { table: "externs" }));
+                    return self.fail_bad_index(pc, "externs");
                 }
                 if mutation.index() >= self.t.mutations.len() {
-                    return Err(at(TripKind::BadIndex { table: "mutations" }));
+                    return self.fail_bad_index(pc, "mutations");
                 }
-                let arguments = take_items(&mut value).unwrap_or_default();
                 let request = Request::SendInto {
                     ext,
                     mutation,
                     arguments,
                 };
-                self.request(request, entry.measure.size, nesting, pc)?;
+                self.request(request, measure.size, nesting, pc)?;
             }
             Instr::ClearMutation(mutation) => {
                 if mutation.index() >= self.t.mutations.len() {
-                    return Err(at(TripKind::BadIndex { table: "mutations" }));
+                    return self.fail_bad_index(pc, "mutations");
                 }
                 self.request(Request::Clear { mutation }, 0, nesting, pc)?;
             }
             Instr::Refresh(read) => {
                 if read.index() >= self.t.reads.len() {
-                    return Err(at(TripKind::BadIndex { table: "reads" }));
+                    return self.fail_bad_index(pc, "reads");
                 }
                 self.request(Request::Refresh { read }, 0, nesting, pc)?;
             }
             Instr::Env(field) => {
-                let (environment, place) = reads.environment.ok_or(at(TripKind::KnownNotAllowed))?;
+                let Some((environment, place)) = reads.environment else {
+                    return self.fail(pc, TripKind::KnownNotAllowed);
+                };
                 let value = environment.read(place, field);
-                let measure = value.measure().ok_or(at(TripKind::ValueLimit))?;
-                self.budget.spend(measure.size, pc)?;
-                self.push(value, measure, pc)?;
+                self.push_part(value, pc)?;
             }
             Instr::Now => {
-                let now = reads.world.ok_or(at(TripKind::KnownNotAllowed))?.env.now;
+                let Some(world) = reads.world else {
+                    return self.fail(pc, TripKind::KnownNotAllowed);
+                };
+                let now = world.env.now;
                 self.push_marked(Value::Moment(now.0), Measure::LEAF, Some(Mark::NOW), pc)?;
             }
             Instr::Here | Instr::Clear => {
-                let known = reads.world.ok_or(at(TripKind::KnownNotAllowed))?.env.known;
+                let Some(world) = reads.world else {
+                    return self.fail(pc, TripKind::KnownNotAllowed);
+                };
+                let known = world.env.known;
                 let fact = if matches!(instr, Instr::Here) { &known.here } else { &known.clear };
                 self.seen.row(fact.changed);
                 self.push_copy(&fact.value, None, pc)?;
             }
             Instr::Resource(resource) => {
-                let known = reads.world.ok_or(at(TripKind::KnownNotAllowed))?.env.known;
-                let entry = known
-                    .resources
-                    .get(resource.index())
-                    .ok_or(at(TripKind::BadIndex { table: "resources" }))?;
+                let Some(world) = reads.world else {
+                    return self.fail(pc, TripKind::KnownNotAllowed);
+                };
+                let Some(entry) = world.env.known.resources.get(resource.index()) else {
+                    return self.fail_bad_index(pc, "resources");
+                };
                 self.saw(entry);
                 match &entry.state {
-                    ResourceState::Ready(value) => {
-                        let measure = value.measure().ok_or(at(TripKind::ValueLimit))?;
-                        self.budget.spend(measure.size, pc)?;
-                        self.push(Value::some(value.clone()), Measure::holding([measure]), pc)?;
-                    }
+                    ResourceState::Ready(value) => self.push_some_measured(value.clone(), pc)?,
                     ResourceState::Loading | ResourceState::Failed | ResourceState::Open => self.push_leaf(Value::None, pc)?,
                 }
             }
             Instr::ResourceState { resource, ty } => {
-                let known = reads.world.ok_or(at(TripKind::KnownNotAllowed))?.env.known;
+                let Some(world) = reads.world else {
+                    return self.fail(pc, TripKind::KnownNotAllowed);
+                };
                 if !self.t.holds_exactly(ty, &primer_plan::RESOURCE_STATES) {
-                    return Err(at(TripKind::BadIndex { table: "types" }));
+                    return self.fail_bad_index(pc, "types");
                 }
-                let entry = known
-                    .resources
-                    .get(resource.index())
-                    .ok_or(at(TripKind::BadIndex { table: "resources" }))?;
+                let Some(entry) = world.env.known.resources.get(resource.index()) else {
+                    return self.fail_bad_index(pc, "resources");
+                };
                 self.saw(entry);
                 let word = entry.state.word();
                 let measure = Measure::text(word.len());
-                self.budget.spend(measure.size, pc)?;
+                self.spend(measure.size, pc)?;
                 self.push(Value::text(word), measure, pc)?;
             }
             Instr::Fact(fact) => {
-                let known = reads.world.ok_or(at(TripKind::KnownNotAllowed))?.env.known;
-                let entry = known.facts.get(fact.index()).ok_or(at(TripKind::BadIndex { table: "facts" }))?;
+                let Some(world) = reads.world else {
+                    return self.fail(pc, TripKind::KnownNotAllowed);
+                };
+                let Some(entry) = world.env.known.facts.get(fact.index()) else {
+                    return self.fail_bad_index(pc, "facts");
+                };
                 self.seen.row(entry.changed);
                 self.push_copy(&entry.value, None, pc)?;
             }
             Instr::Since => {
-                let now = reads.world.ok_or(at(TripKind::KnownNotAllowed))?.env.now;
+                let Some(world) = reads.world else {
+                    return self.fail(pc, TripKind::KnownNotAllowed);
+                };
+                let now = world.env.now;
                 let entry = self.pop(pc, floor)?;
-                marks(TimeOp::Other, (&Value::None, entry.mark), (&Value::None, None)).map_err(at)?;
+                if let Err(kind) = marks(TimeOp::Other, (&Value::None, entry.mark), (&Value::None, None)) {
+                    return self.fail(pc, kind);
+                }
                 match entry.value {
                     Value::Moment(moment) => {
                         let since = Value::Duration(now.0.saturating_sub(moment));
                         self.push_marked(since, Measure::LEAF, Some(Mark::since(moment)), pc)?;
                     }
-                    ref other => return Err(at(wrong("moment", other))),
+                    ref other => return self.fail_wrong(pc, "moment", other),
                 }
             }
             Instr::SinceFact(of) => {
-                let world = reads.world.ok_or(at(TripKind::KnownNotAllowed))?;
+                let Some(world) = reads.world else {
+                    return self.fail(pc, TripKind::KnownNotAllowed);
+                };
                 // A fact of what is known is a row read. A derive's stamp is
                 // not, but what that derive read of what is known is read
                 // too, its openness with it, as a read of its value reads it.
@@ -1538,12 +1683,19 @@ impl Machine<'_, '_> {
                     FactRef::Here => (world.env.known.here.became_true, world.env.known.here.changed),
                     FactRef::Clear => (world.env.known.clear.became_true, world.env.known.clear.changed),
                     FactRef::Host(fact) => {
-                        let known = world.env.known.facts.get(fact.index()).ok_or(at(TripKind::BadIndex { table: "facts" }))?;
+                        let Some(known) = world.env.known.facts.get(fact.index()) else {
+                            return self.fail_bad_index(pc, "facts");
+                        };
                         (known.became_true, known.changed)
                     }
                     FactRef::Derive(derive) => {
-                        let seen = derive_of(reads, derive).map_err(at)?;
-                        let stamp = *world.stamps.get(derive.index()).ok_or(at(TripKind::BadIndex { table: "derives" }))?;
+                        let seen = match derive_of(reads, derive) {
+                            Ok(v) => v,
+                            Err(kind) => return self.fail(pc, kind),
+                        };
+                        let Some(&stamp) = world.stamps.get(derive.index()) else {
+                            return self.fail_bad_index(pc, "derives");
+                        };
                         if let Some(seen) = seen {
                             self.seen = self.seen.join(*seen);
                         }
@@ -1570,64 +1722,75 @@ impl Machine<'_, '_> {
     /// place or entry and pushes what it gives. Each walks what it pops,
     /// charged by its size: `go`'s walk down the stack and every copy of
     /// the entries included.
-    fn router(&mut self, op: RouterOp, pc: usize, floor: usize) -> Result<(), Trip> {
-        let at = |kind| trip(pc, kind);
+    #[inline(never)]
+    fn router(&mut self, op: RouterOp, pc: usize, floor: usize) -> EvalResult<()> {
         let value = match op {
             RouterOp::New => router::empty(),
             RouterOp::Path { route, count } => {
                 let params = self.pop_many(count as usize, pc, floor)?;
                 let size = params.iter().fold(0_u32, |size, entry| size.saturating_add(entry.measure.size));
-                self.budget.spend(size, pc)?;
-                router::path(self.t, route, params.into_iter().map(|entry| entry.value).collect()).map_err(at)?
+                self.spend(size, pc)?;
+                match router::path(self.t, route, params.into_iter().map(|entry| entry.value).collect()) {
+                    Ok(v) => v,
+                    Err(kind) => return self.fail(pc, kind),
+                }
             }
             RouterOp::Push | RouterOp::Replace | RouterOp::Go => {
                 let place = self.pop(pc, floor)?;
                 let stack = self.pop(pc, floor)?;
-                self.budget.spend(stack.measure.size.saturating_add(place.measure.size), pc)?;
-                router::change(op, stack.value, Some(&place.value)).map_err(at)?
+                self.spend(stack.measure.size.saturating_add(place.measure.size), pc)?;
+                match router::change(op, stack.value, Some(&place.value)) {
+                    Ok(v) => v,
+                    Err(kind) => return self.fail(pc, kind),
+                }
             }
-            // As `go` is charged, then the chain's length, then what it
-            // gives before it is made. The arithmetic, with S the stack's
-            // size, P the place's, L the chain's length (at most
-            // `MAX_PRESENTED`) and R `MAX_ROUTE_PARAMS`:
-            // - `chain` reads one row and, per parent, at most R positions,
-            //   and the place's own positions are one per value: at most
-            //   (1 + R) * L + P, and no name or text;
-            // - `open_measure` compares and measures the kept entries, at
-            //   most 2 * S, and measures each new page by R text lengths at
-            //   most, R * L;
-            // - `open` copies exactly the measure it gave, spent first.
-            // So the work is within a fixed multiple of S + P + L plus the
-            // result's size, which is what is spent here.
             RouterOp::Open => {
                 let place = self.pop(pc, floor)?;
                 let stack = self.pop(pc, floor)?;
-                self.budget.spend(stack.measure.size.saturating_add(place.measure.size), pc)?;
-                let chain = router::chain(self.t, &place.value).map_err(at)?;
-                self.budget.spend(u32::try_from(chain.len()).unwrap_or(u32::MAX), pc)?;
-                let (shared, measure) = router::open_measure(&stack.value, &place.value, &chain).map_err(at)?;
-                self.budget.spend(measure.size, pc)?;
-                let opened = router::open(stack.value, &place.value, chain, shared).map_err(at)?;
+                self.spend(stack.measure.size.saturating_add(place.measure.size), pc)?;
+                let chain = match router::chain(self.t, &place.value) {
+                    Ok(c) => c,
+                    Err(kind) => return self.fail(pc, kind),
+                };
+                self.spend(u32::try_from(chain.len()).unwrap_or(u32::MAX), pc)?;
+                let (shared, measure) = match router::open_measure(&stack.value, &place.value, &chain) {
+                    Ok(v) => v,
+                    Err(kind) => return self.fail(pc, kind),
+                };
+                self.spend(measure.size, pc)?;
+                let opened = match router::open(stack.value, &place.value, chain, shared) {
+                    Ok(v) => v,
+                    Err(kind) => return self.fail(pc, kind),
+                };
                 return self.push(opened, measure, pc);
             }
             RouterOp::Back | RouterOp::Empty => {
                 let stack = self.pop(pc, floor)?;
-                self.budget.spend(stack.measure.size, pc)?;
-                router::change(op, stack.value, None).map_err(at)?
+                self.spend(stack.measure.size, pc)?;
+                match router::change(op, stack.value, None) {
+                    Ok(v) => v,
+                    Err(kind) => return self.fail(pc, kind),
+                }
             }
             RouterOp::Top | RouterOp::Depth => {
                 let stack = self.pop(pc, floor)?;
-                self.budget.spend(stack.measure.size, pc)?;
-                match op {
+                self.spend(stack.measure.size, pc)?;
+                let res = match op {
                     RouterOp::Top => router::top(&stack.value),
                     _ => router::depth(&stack.value),
+                };
+                match res {
+                    Ok(v) => v,
+                    Err(kind) => return self.fail(pc, kind),
                 }
-                .map_err(at)?
             }
             RouterOp::EntryId | RouterOp::EntryRoute | RouterOp::EntryParam(_) => {
                 let entry = self.pop(pc, floor)?;
-                self.budget.spend(entry.measure.size, pc)?;
-                router::read(self.t, op, &entry.value).map_err(at)?
+                self.spend(entry.measure.size, pc)?;
+                match router::read(self.t, op, &entry.value) {
+                    Ok(v) => v,
+                    Err(kind) => return self.fail(pc, kind),
+                }
             }
             // Charged by the bytes it reads: the entry, its query among
             // them, and the name, each once. Decoding reads the query once
@@ -1636,31 +1799,39 @@ impl Machine<'_, '_> {
                 let entry = self.pop(pc, floor)?;
                 let name = self.t.string(name).map_or(0, str::len);
                 let read = u32::try_from(name).unwrap_or(u32::MAX).saturating_mul(2);
-                self.budget.spend(entry.measure.size.saturating_mul(2).saturating_add(read), pc)?;
-                router::read(self.t, op, &entry.value).map_err(at)?
+                self.spend(entry.measure.size.saturating_mul(2).saturating_add(read), pc)?;
+                match router::read(self.t, op, &entry.value) {
+                    Ok(v) => v,
+                    Err(kind) => return self.fail(pc, kind),
+                }
             }
         };
         self.push_part(value, pc)
     }
 
-    fn request(&mut self, request: Request, carried: u32, nesting: u32, pc: usize) -> Result<(), Trip> {
+    #[inline(never)]
+    fn request(&mut self, request: Request, carried: u32, nesting: u32, pc: usize) -> EvalResult<()> {
         if nesting > 0 {
-            return Err(trip(pc, TripKind::RequestNotAllowed));
+            return self.fail(pc, TripKind::RequestNotAllowed);
         }
-        self.budget.spend(1, pc)?;
+        self.spend(1, pc)?;
         let Some(held) = self.stores.as_deref_mut() else {
-            return Err(trip(pc, TripKind::RequestNotAllowed));
+            return self.fail(pc, TripKind::RequestNotAllowed);
         };
-        held.request(request, carried, pc)
+        if let Err(kind) = held.request(request, carried) {
+            return self.fail(pc, kind);
+        }
+        Ok(())
     }
 
     /// Put a value in a local, releasing what it held. `charged` is whether
     /// the value counts against `live` on its own.
-    fn set_local(&mut self, index: u16, entry: Entry, charged: bool, pc: usize) -> Result<(), Trip> {
+    #[inline(never)]
+    fn set_local(&mut self, index: u16, entry: Entry, charged: bool, pc: usize) -> EvalResult<()> {
         let cost = if charged { entry.measure.size } else { 0 };
         let previous = match self.locals.get_mut(index as usize) {
             Some(local) => local.take().map_or(0, |(_, cost)| cost),
-            None => return Err(trip(pc, TripKind::BadIndex { table: "locals" })),
+            None => return self.fail_bad_index(pc, "locals"),
         };
         self.release(previous);
         self.charge(cost, pc)?;
@@ -1671,6 +1842,7 @@ impl Machine<'_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn region(
         &mut self,
         filter: bool,
@@ -1680,24 +1852,24 @@ impl Machine<'_, '_> {
         hi: usize,
         nesting: u32,
         floor: usize,
-    ) -> Result<Flow, Trip> {
-        let at = |kind| trip(pc, kind);
-        let lo = pc.checked_add(1).ok_or(at(TripKind::BadRegion))?;
-        let end = lo
-            .checked_add(len as usize)
-            .filter(|end| len > 0 && *end < hi)
-            .ok_or(at(TripKind::BadRegion))?;
+    ) -> EvalResult<Flow> {
+        let Some(lo) = pc.checked_add(1) else {
+            return self.fail(pc, TripKind::BadRegion);
+        };
+        let Some(end) = lo.checked_add(len as usize).filter(|end| len > 0 && *end < hi) else {
+            return self.fail(pc, TripKind::BadRegion);
+        };
         let inner = nesting.saturating_add(1);
         if inner > MAX_NESTING {
-            return Err(at(TripKind::NestingLimit));
+            return self.fail(pc, TripKind::NestingLimit);
         }
         if item as usize >= self.locals.len() {
-            return Err(at(TripKind::BadIndex { table: "locals" }));
+            return self.fail_bad_index(pc, "locals");
         }
         let source = self.pop(pc, floor)?;
         let mut list = source.value;
         let Value::List(_) = list else {
-            return Err(at(wrong("list", &list)));
+            return self.fail_wrong(pc, "list", &list);
         };
         // The list being read stays charged while the region runs, and so
         // do the values it has made so far.
@@ -1709,7 +1881,7 @@ impl Machine<'_, '_> {
         let mut size: u32 = 1;
         let mut depth: u32 = 0;
         let mut held: u32 = 0;
-        let mut result = Ok(());
+        let mut result: EvalResult<()> = Ok(());
         for value in items {
             match self.pass(filter, item, value, lo, end, inner, pc) {
                 Ok(None) => {}
@@ -1721,18 +1893,18 @@ impl Machine<'_, '_> {
                         depth: depth.saturating_add(1),
                     };
                     if !made.admitted() {
-                        result = Err(at(TripKind::ValueLimit));
+                        result = self.fail(pc, TripKind::ValueLimit);
                         break;
                     }
-                    if let Err(trip) = self.charge(entry.measure.size, pc) {
-                        result = Err(trip);
+                    if self.charge(entry.measure.size, pc).is_err() {
+                        result = Err(());
                         break;
                     }
                     held = held.saturating_add(entry.measure.size);
                     out.push(entry.value);
                 }
-                Err(trip) => {
-                    result = Err(trip);
+                Err(()) => {
+                    result = Err(());
                     break;
                 }
             }
@@ -1765,9 +1937,11 @@ impl Machine<'_, '_> {
         end: usize,
         inner: u32,
         pc: usize,
-    ) -> Result<Option<Entry>, Trip> {
-        let measure = value.measure().ok_or(trip(pc, TripKind::ValueLimit))?;
-        self.budget.spend(measure.size, pc)?;
+    ) -> EvalResult<Option<Entry>> {
+        let Some(measure) = value.measure() else {
+            return self.fail(pc, TripKind::ValueLimit);
+        };
+        self.spend(measure.size, pc)?;
         let kept = filter.then(|| value.clone());
         self.set_local(
             item,
@@ -1789,7 +1963,7 @@ impl Machine<'_, '_> {
                     mark: None,
                 })),
                 Value::Bool(false) => Ok(None),
-                ref other => Err(trip(pc, wrong("boolean", other))),
+                ref other => self.fail_wrong(pc, "boolean", other),
             },
         }
     }

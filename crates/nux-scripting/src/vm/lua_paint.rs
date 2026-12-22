@@ -107,21 +107,16 @@ pub(super) fn create_scripted_paint_data_vm(
 }
 
 impl RendererBindings {
-    pub(super) fn install_paint_global(&self, lua: &Lua) -> Result<()> {
-        let bindings = self.clone();
-        lua.with_vm(|vm| {
-            let install = || -> std::result::Result<(), vm::Error> {
-                ensure_paint_tag(vm)?;
-                vm.set_app_data(bindings);
-
-                let table = vm.create_table()?;
-                vm.register_fns(&table, &[("new", paint_new), ("with", paint_with)])?;
-                table.set_readonly(vm, true)?;
-                let globals = vm.globals()?;
-                globals.set(vm, "Paint", table)
-            };
-            install().map_err(Error::from)
-        })
+    pub(super) fn install_paint_vm(&self, vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+        ensure_paint_tag(vm)?;
+        vm.set_app_data(self.clone());
+        super::userdata_tags::install_global_table(
+            vm,
+            "Paint",
+            &[("new", paint_new), ("with", paint_with)],
+            true,
+            false,
+        )
     }
 }
 
@@ -255,6 +250,34 @@ fn apply_paint_gradient(
     })
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_paint_common_field(
+    ctx: &mut HostCtx<'_>,
+    field: PaintField,
+    style: RenderPaintStyle,
+    join: StrokeJoin,
+    cap: StrokeCap,
+    thickness: f32,
+    blend_mode: BlendMode,
+    feather: f32,
+    color: ColorInt,
+) -> std::result::Result<usize, HostError> {
+    match field {
+        PaintField::Style => ctx.push(style_name(style))?,
+        PaintField::Join => ctx.push(join_name(join))?,
+        PaintField::Cap => ctx.push(cap_name(cap))?,
+        PaintField::Thickness => ctx.push(f64::from(thickness))?,
+        PaintField::BlendMode => ctx.push(blend_mode_name(blend_mode))?,
+        PaintField::Feather => ctx.push(f64::from(feather))?,
+        PaintField::Color => ctx.push(f64::from(color))?,
+        PaintField::Gradient | PaintField::GradientTransform | PaintField::Copy => {
+            ctx.push(vm::Value::Nil)?;
+        }
+    }
+    Ok(1)
+}
+
 fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let Some(cell) = ctx.to_userdata_tagged::<ScriptedPaintData>(1, PAINT_DATA_USERDATA_TAG) else {
         return Err(ctx.type_error(1, "PaintData"));
@@ -264,8 +287,7 @@ fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
         ctx.push(vm::Value::Nil)?;
         return Ok(1);
     };
-    let field = s.with_bytes(ctx, match_paint_field)?;
-    let Some(field) = field else {
+    let Some(field) = s.with_bytes(ctx, match_paint_field)? else {
         ctx.push(vm::Value::Nil)?;
         return Ok(1);
     };
@@ -273,54 +295,22 @@ fn paint_data_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
         push_mat2d(ctx, Mat2D::IDENTITY)?;
         return Ok(1);
     }
-    if matches!(field, PaintField::Gradient | PaintField::Copy) {
-        ctx.push(vm::Value::Nil)?;
-        return Ok(1);
-    }
-    let data = cell.try_borrow().map_err(|_| paint_data_in_use_err())?;
-    let p = &data.0;
-    match field {
-        PaintField::Style => {
-            let v = style_name(p.style);
-            drop(data);
-            ctx.push(v)?;
-        }
-        PaintField::Join => {
-            let v = join_name(p.join);
-            drop(data);
-            ctx.push(v)?;
-        }
-        PaintField::Cap => {
-            let v = cap_name(p.cap);
-            drop(data);
-            ctx.push(v)?;
-        }
-        PaintField::Thickness => {
-            let v = f64::from(p.thickness);
-            drop(data);
-            ctx.push(v)?;
-        }
-        PaintField::BlendMode => {
-            let v = blend_mode_name(p.blend_mode());
-            drop(data);
-            ctx.push(v)?;
-        }
-        PaintField::Feather => {
-            let v = f64::from(p.feather);
-            drop(data);
-            ctx.push(v)?;
-        }
-        PaintField::Color => {
-            let v = f64::from(p.color);
-            drop(data);
-            ctx.push(v)?;
-        }
-        PaintField::Gradient | PaintField::GradientTransform | PaintField::Copy => {
-            drop(data);
-            ctx.push(vm::Value::Nil)?;
-        }
-    }
-    Ok(1)
+    let (style, join, cap, thickness, blend_mode, feather, color) = {
+        let data = cell.try_borrow().map_err(|_| paint_data_in_use_err())?;
+        let p = &data.0;
+        (
+            p.style,
+            p.join,
+            p.cap,
+            p.thickness,
+            p.blend_mode(),
+            p.feather,
+            p.color,
+        )
+    };
+    push_paint_common_field(
+        ctx, field, style, join, cap, thickness, blend_mode, feather, color,
+    )
 }
 
 /// The gradient a paint draws with, shared with what keeps the paint's
@@ -430,20 +420,37 @@ impl ScriptedPaint {
     }
 
     fn from_render_paint_and_snapshot(
-        render_paint: Box<dyn RenderPaintTrait>,
+        mut render_paint: Box<dyn RenderPaintTrait>,
         snapshot: PaintSnapshot,
     ) -> Self {
-        let mut copy = Self::from_render_paint(render_paint).with_context(snapshot.context);
-        copy.set_style(snapshot.style);
-        copy.set_color(snapshot.color);
-        copy.set_thickness(snapshot.thickness);
-        copy.set_join(snapshot.join);
-        copy.set_cap(snapshot.cap);
-        copy.set_feather(snapshot.feather);
-        copy.set_blend_mode(snapshot.blend_mode);
-        copy.set_gradient(snapshot.gradient);
-        copy.set_gradient_transform(snapshot.gradient_transform);
-        copy
+        render_paint.style(snapshot.style);
+        render_paint.color(snapshot.color);
+        render_paint.thickness(snapshot.thickness);
+        render_paint.join(snapshot.join);
+        render_paint.cap(snapshot.cap);
+        render_paint.feather(snapshot.feather);
+        render_paint.blend_mode(snapshot.blend_mode);
+        render_paint.additiveness(
+            nux_runtime::source::shapes::paint::blend_mode::additiveness_for(
+                snapshot.blend_mode,
+                255,
+            ),
+        );
+        render_paint.shader(snapshot.gradient.as_ref().map(|gradient| &*gradient.shader));
+        render_paint.shader_transform(snapshot.gradient_transform);
+        Self {
+            context: snapshot.context,
+            render_paint: Rc::new(RefCell::new(render_paint)),
+            style: snapshot.style,
+            color: snapshot.color,
+            thickness: snapshot.thickness,
+            join: snapshot.join,
+            cap: snapshot.cap,
+            feather: snapshot.feather,
+            blend_mode: snapshot.blend_mode,
+            gradient: Rc::new(RefCell::new(snapshot.gradient)),
+            gradient_transform: snapshot.gradient_transform,
+        }
     }
 
     #[cfg(test)]
@@ -495,48 +502,7 @@ impl ScriptedPaint {
         Ok(())
     }
 
-    fn set_style(&mut self, style: RenderPaintStyle) {
-        self.style = style;
-        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
-            paint.style(style);
-        }
-    }
-
-    fn set_color(&mut self, color: ColorInt) {
-        self.color = color;
-        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
-            paint.color(color);
-        }
-    }
-
-    fn set_thickness(&mut self, thickness: f32) {
-        self.thickness = thickness;
-        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
-            paint.thickness(thickness);
-        }
-    }
-
-    fn set_join(&mut self, join: StrokeJoin) {
-        self.join = join;
-        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
-            paint.join(join);
-        }
-    }
-
-    fn set_cap(&mut self, cap: StrokeCap) {
-        self.cap = cap;
-        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
-            paint.cap(cap);
-        }
-    }
-
-    fn set_feather(&mut self, feather: f32) {
-        self.feather = feather;
-        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
-            paint.feather(feather);
-        }
-    }
-
+    #[cfg(test)]
     fn set_blend_mode(&mut self, blend_mode: BlendMode) {
         self.blend_mode = blend_mode;
         if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
@@ -544,24 +510,6 @@ impl ScriptedPaint {
             paint.additiveness(
                 nux_runtime::source::shapes::paint::blend_mode::additiveness_for(blend_mode, 255),
             );
-        }
-    }
-
-    /// Sets the gradient; the gradient's slot keeps its charge for as long
-    /// as the render paint draws with its shader.
-    fn set_gradient(&mut self, gradient: Option<ScriptedGradient>) {
-        if let Ok(mut slot) = self.gradient.try_borrow_mut() {
-            *slot = gradient.clone();
-        }
-        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
-            paint.shader(gradient.as_ref().map(|gradient| &*gradient.shader));
-        }
-    }
-
-    fn set_gradient_transform(&mut self, transform: Mat2D) {
-        self.gradient_transform = transform;
-        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
-            paint.shader_transform(transform);
         }
     }
 }
@@ -736,47 +684,47 @@ fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         ctx.push(vm::Value::Nil)?;
         return Ok(1);
     };
-    enum PaintIndexVal {
-        Str(&'static str),
-        Num(f64),
-        Gradient(Option<ScriptedGradient>),
-        Mat2D(Mat2D),
+    if matches!(field, PaintField::Copy) {
+        return super::userdata_tags::push_cached_method(ctx, PAINT_METHODS_KEY, key);
     }
-    let out = {
-        if matches!(field, PaintField::Copy) {
-            return super::userdata_tags::push_cached_method(ctx, PAINT_METHODS_KEY, key);
+    if matches!(field, PaintField::Gradient) {
+        let gradient = {
+            let this = cell.try_borrow().map_err(|_| paint_in_use_err())?;
+            let slot = this
+                .gradient
+                .try_borrow()
+                .map_err(|_| HostError::new("Gradient is in use"))?;
+            slot.clone()
+        };
+        match gradient {
+            Some(gradient) => push_gradient(ctx, gradient)?,
+            None => ctx.push(vm::Value::Nil)?,
         }
+        return Ok(1);
+    }
+    if matches!(field, PaintField::GradientTransform) {
+        let transform = cell
+            .try_borrow()
+            .map_err(|_| paint_in_use_err())?
+            .gradient_transform;
+        push_mat2d(ctx, transform)?;
+        return Ok(1);
+    }
+    let (style, join, cap, thickness, blend_mode, feather, color) = {
         let this = cell.try_borrow().map_err(|_| paint_in_use_err())?;
-        match field {
-            PaintField::Style => PaintIndexVal::Str(style_name(this.style)),
-            PaintField::Join => PaintIndexVal::Str(join_name(this.join)),
-            PaintField::Cap => PaintIndexVal::Str(cap_name(this.cap)),
-            PaintField::Thickness => PaintIndexVal::Num(f64::from(this.thickness)),
-            PaintField::BlendMode => PaintIndexVal::Str(blend_mode_name(this.blend_mode)),
-            PaintField::Feather => PaintIndexVal::Num(f64::from(this.feather)),
-            PaintField::Color => PaintIndexVal::Num(f64::from(this.color)),
-            PaintField::Gradient => {
-                let slot = this
-                    .gradient
-                    .try_borrow()
-                    .map_err(|_| HostError::new("Gradient is in use"))?;
-                PaintIndexVal::Gradient(slot.clone())
-            }
-            PaintField::GradientTransform => PaintIndexVal::Mat2D(this.gradient_transform),
-            PaintField::Copy => {
-                drop(this);
-                return super::userdata_tags::push_cached_method(ctx, PAINT_METHODS_KEY, key);
-            }
-        }
+        (
+            this.style,
+            this.join,
+            this.cap,
+            this.thickness,
+            this.blend_mode,
+            this.feather,
+            this.color,
+        )
     };
-    match out {
-        PaintIndexVal::Str(s) => ctx.push(s)?,
-        PaintIndexVal::Num(n) => ctx.push(n)?,
-        PaintIndexVal::Gradient(Some(gradient)) => push_gradient(ctx, gradient)?,
-        PaintIndexVal::Gradient(None) => ctx.push(vm::Value::Nil)?,
-        PaintIndexVal::Mat2D(transform) => push_mat2d(ctx, transform)?,
-    }
-    Ok(1)
+    push_paint_common_field(
+        ctx, field, style, join, cap, thickness, blend_mode, feather, color,
+    )
 }
 
 #[inline(never)]
@@ -878,16 +826,27 @@ fn color_value_vm(value: &vm::Value) -> std::result::Result<ColorInt, HostError>
     }
 }
 
-fn with_string_value_vm<R>(
+#[cold]
+#[inline(never)]
+fn invalid_paint_enum(kind: &str, other: &str) -> HostError {
+    HostError::raw(format!("'{other}' is not a valid {kind}"))
+}
+
+#[inline(never)]
+fn parse_paint_enum_vm(
     ctx: &vm::Vm,
     value: &vm::Value,
-    f: impl FnOnce(&str) -> std::result::Result<R, HostError>,
-) -> std::result::Result<R, HostError> {
+    kind: &str,
+    names: &[&str],
+) -> std::result::Result<usize, HostError> {
     match value {
         vm::Value::String(s) => s.with_bytes(ctx, |bytes| {
             let text =
                 std::str::from_utf8(bytes).map_err(|_| HostError::raw("expected UTF-8 string"))?;
-            f(text)
+            names
+                .iter()
+                .position(|candidate| *candidate == text)
+                .ok_or_else(|| invalid_paint_enum(kind, text))
         })?,
         _ => Err(HostError::raw("expected string")),
     }
@@ -897,13 +856,12 @@ fn parse_style_vm(
     ctx: &vm::Vm,
     value: &vm::Value,
 ) -> std::result::Result<RenderPaintStyle, HostError> {
-    with_string_value_vm(ctx, value, |text| match text {
-        "stroke" => Ok(RenderPaintStyle::Stroke),
-        "fill" => Ok(RenderPaintStyle::Fill),
-        other => Err(HostError::raw(format!(
-            "'{other}' is not a valid PaintStyle"
-        ))),
-    })
+    const VALUES: &[RenderPaintStyle] = &[RenderPaintStyle::Stroke, RenderPaintStyle::Fill];
+    let idx = parse_paint_enum_vm(ctx, value, "PaintStyle", &["stroke", "fill"])?;
+    VALUES
+        .get(idx)
+        .copied()
+        .ok_or_else(|| HostError::raw("invalid PaintStyle"))
 }
 
 pub(super) fn style_name(style: RenderPaintStyle) -> &'static str {
@@ -914,14 +872,12 @@ pub(super) fn style_name(style: RenderPaintStyle) -> &'static str {
 }
 
 fn parse_join_vm(ctx: &vm::Vm, value: &vm::Value) -> std::result::Result<StrokeJoin, HostError> {
-    with_string_value_vm(ctx, value, |text| match text {
-        "miter" => Ok(StrokeJoin::Miter),
-        "round" => Ok(StrokeJoin::Round),
-        "bevel" => Ok(StrokeJoin::Bevel),
-        other => Err(HostError::raw(format!(
-            "'{other}' is not a valid StrokeJoin"
-        ))),
-    })
+    const VALUES: &[StrokeJoin] = &[StrokeJoin::Miter, StrokeJoin::Round, StrokeJoin::Bevel];
+    let idx = parse_paint_enum_vm(ctx, value, "StrokeJoin", &["miter", "round", "bevel"])?;
+    VALUES
+        .get(idx)
+        .copied()
+        .ok_or_else(|| HostError::raw("invalid StrokeJoin"))
 }
 
 pub(super) fn join_name(join: StrokeJoin) -> &'static str {
@@ -933,14 +889,12 @@ pub(super) fn join_name(join: StrokeJoin) -> &'static str {
 }
 
 fn parse_cap_vm(ctx: &vm::Vm, value: &vm::Value) -> std::result::Result<StrokeCap, HostError> {
-    with_string_value_vm(ctx, value, |text| match text {
-        "butt" => Ok(StrokeCap::Butt),
-        "round" => Ok(StrokeCap::Round),
-        "square" => Ok(StrokeCap::Square),
-        other => Err(HostError::raw(format!(
-            "'{other}' is not a valid StrokeCap"
-        ))),
-    })
+    const VALUES: &[StrokeCap] = &[StrokeCap::Butt, StrokeCap::Round, StrokeCap::Square];
+    let idx = parse_paint_enum_vm(ctx, value, "StrokeCap", &["butt", "round", "square"])?;
+    VALUES
+        .get(idx)
+        .copied()
+        .ok_or_else(|| HostError::raw("invalid StrokeCap"))
 }
 
 pub(super) fn cap_name(cap: StrokeCap) -> &'static str {
@@ -951,38 +905,67 @@ pub(super) fn cap_name(cap: StrokeCap) -> &'static str {
     }
 }
 
+const BLEND_MODE_NAMES: &[&str] = &[
+    "srcOver",
+    "additive",
+    "screen",
+    "overlay",
+    "darken",
+    "lighten",
+    "colorDodge",
+    "colorBurn",
+    "hardLight",
+    "softLight",
+    "difference",
+    "exclusion",
+    "multiply",
+    "hue",
+    "saturation",
+    "color",
+    "luminosity",
+];
+
+const BLEND_MODE_VALUES: &[BlendMode] = &[
+    BlendMode::SrcOver,
+    BlendMode::Additive,
+    BlendMode::Screen,
+    BlendMode::Overlay,
+    BlendMode::Darken,
+    BlendMode::Lighten,
+    BlendMode::ColorDodge,
+    BlendMode::ColorBurn,
+    BlendMode::HardLight,
+    BlendMode::SoftLight,
+    BlendMode::Difference,
+    BlendMode::Exclusion,
+    BlendMode::Multiply,
+    BlendMode::Hue,
+    BlendMode::Saturation,
+    BlendMode::Color,
+    BlendMode::Luminosity,
+];
+
 fn parse_blend_mode_vm(
     ctx: &vm::Vm,
     value: &vm::Value,
 ) -> std::result::Result<BlendMode, HostError> {
-    with_string_value_vm(ctx, value, |text| {
-        parse_blend_mode_name(text).map_err(|e| HostError::raw(e.to_string()))
-    })
+    let idx = parse_paint_enum_vm(ctx, value, "BlendMode", BLEND_MODE_NAMES)?;
+    BLEND_MODE_VALUES
+        .get(idx)
+        .copied()
+        .ok_or_else(|| HostError::raw("invalid BlendMode"))
 }
 
+#[inline(never)]
 pub(super) fn parse_blend_mode_name(value: &str) -> Result<BlendMode> {
-    match value {
-        "srcOver" => Ok(BlendMode::SrcOver),
-        "additive" => Ok(BlendMode::Additive),
-        "screen" => Ok(BlendMode::Screen),
-        "overlay" => Ok(BlendMode::Overlay),
-        "darken" => Ok(BlendMode::Darken),
-        "lighten" => Ok(BlendMode::Lighten),
-        "colorDodge" => Ok(BlendMode::ColorDodge),
-        "colorBurn" => Ok(BlendMode::ColorBurn),
-        "hardLight" => Ok(BlendMode::HardLight),
-        "softLight" => Ok(BlendMode::SoftLight),
-        "difference" => Ok(BlendMode::Difference),
-        "exclusion" => Ok(BlendMode::Exclusion),
-        "multiply" => Ok(BlendMode::Multiply),
-        "hue" => Ok(BlendMode::Hue),
-        "saturation" => Ok(BlendMode::Saturation),
-        "color" => Ok(BlendMode::Color),
-        "luminosity" => Ok(BlendMode::Luminosity),
-        other => Err(Error::runtime(format!(
-            "'{other}' is not a valid BlendMode"
-        ))),
-    }
+    let idx = BLEND_MODE_NAMES
+        .iter()
+        .position(|candidate| *candidate == value)
+        .ok_or_else(|| Error::runtime(format!("'{value}' is not a valid BlendMode")))?;
+    BLEND_MODE_VALUES
+        .get(idx)
+        .copied()
+        .ok_or_else(|| Error::runtime(format!("'{value}' is not a valid BlendMode")))
 }
 
 pub(super) fn blend_mode_name(blend_mode: BlendMode) -> &'static str {

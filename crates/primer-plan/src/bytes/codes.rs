@@ -13,20 +13,12 @@
 //! A number no case has reads as [`BytesError::UnknownTag`], naming the
 //! table.
 
-use super::{BytesError, TagTable};
 use crate::flow::{
     ArmRoute, EntrySurface, HomeBarAppearance, Presentation, RegionKind, RootColorScheme, RouteSurface,
     StatusBarAppearance, SwipeMode, When,
 };
 use crate::property::{FilterPart, Keywords, ShadowPart};
 use crate::tables::{Format, Home, Mode, PlanKind, Place};
-
-/// The error for a number `table` has no case for.
-#[cold]
-#[inline(never)]
-pub(super) fn unknown(table: TagTable, found: u8) -> BytesError {
-    BytesError::UnknownTag { table, found }
-}
 
 /// A plan's kind.
 pub(super) fn plan_kind(kind: PlanKind) -> u8 {
@@ -37,11 +29,11 @@ pub(super) fn plan_kind(kind: PlanKind) -> u8 {
     }
 }
 
-pub(super) fn plan_kind_of(number: u8) -> Result<PlanKind, BytesError> {
+pub(super) fn plan_kind_of(number: u8) -> Option<PlanKind> {
     match number {
-        1 => Ok(PlanKind::Experience),
-        2 => Ok(PlanKind::Server),
-        found => Err(unknown(TagTable::PlanKind, found)),
+        1 => Some(PlanKind::Experience),
+        2 => Some(PlanKind::Server),
+        _ => None,
     }
 }
 
@@ -55,12 +47,12 @@ pub(super) fn format(format: Format) -> u8 {
     }
 }
 
-pub(super) fn format_of(number: u8) -> Result<Format, BytesError> {
+pub(super) fn format_of(number: u8) -> Option<Format> {
     match number {
-        1 => Ok(Format::Email),
-        2 => Ok(Format::Url),
-        3 => Ok(Format::Tel),
-        found => Err(unknown(TagTable::Format, found)),
+        1 => Some(Format::Email),
+        2 => Some(Format::Url),
+        3 => Some(Format::Tel),
+        _ => None,
     }
 }
 
@@ -74,12 +66,12 @@ pub(super) fn home(home: Home) -> u8 {
     }
 }
 
-pub(super) fn home_of(number: u8) -> Result<Home, BytesError> {
+pub(super) fn home_of(number: u8) -> Option<Home> {
     match number {
-        1 => Ok(Home::Client),
-        2 => Ok(Home::Server),
-        3 => Ok(Home::Either),
-        found => Err(unknown(TagTable::Home, found)),
+        1 => Some(Home::Client),
+        2 => Some(Home::Server),
+        3 => Some(Home::Either),
+        _ => None,
     }
 }
 
@@ -93,11 +85,11 @@ pub(super) fn place(place: Place) -> u8 {
     }
 }
 
-pub(super) fn place_of(number: u8) -> Result<Place, BytesError> {
+pub(super) fn place_of(number: u8) -> Option<Place> {
     match number {
-        1 => Ok(Place::Client),
-        2 => Ok(Place::Server),
-        found => Err(unknown(TagTable::Place, found)),
+        1 => Some(Place::Client),
+        2 => Some(Place::Server),
+        _ => None,
     }
 }
 
@@ -111,12 +103,12 @@ pub(super) fn mode(mode: Mode) -> u8 {
     }
 }
 
-pub(super) fn mode_of(number: u8) -> Result<Mode, BytesError> {
+pub(super) fn mode_of(number: u8) -> Option<Mode> {
     match number {
-        1 => Ok(Mode::Newest),
-        2 => Ok(Mode::Queue),
-        3 => Ok(Mode::Parallel),
-        found => Err(unknown(TagTable::Mode, found)),
+        1 => Some(Mode::Newest),
+        2 => Some(Mode::Queue),
+        3 => Some(Mode::Parallel),
+        _ => None,
     }
 }
 
@@ -129,11 +121,11 @@ pub(super) fn when(when: When) -> u8 {
     }
 }
 
-pub(super) fn when_of(number: u8) -> Result<When, BytesError> {
+pub(super) fn when_of(number: u8) -> Option<When> {
     match number {
-        1 => Ok(When::Changes),
-        2 => Ok(When::EveryFrame),
-        found => Err(unknown(TagTable::When, found)),
+        1 => Some(When::Changes),
+        2 => Some(When::EveryFrame),
+        _ => None,
     }
 }
 
@@ -150,15 +142,15 @@ pub(super) fn region_kind(kind: RegionKind) -> u8 {
     }
 }
 
-pub(super) fn region_kind_of(number: u8) -> Result<RegionKind, BytesError> {
+pub(super) fn region_kind_of(number: u8) -> Option<RegionKind> {
     match number {
-        1 => Ok(RegionKind::If),
-        2 => Ok(RegionKind::Hidden),
-        3 => Ok(RegionKind::Match),
-        4 => Ok(RegionKind::For),
-        5 => Ok(RegionKind::Use),
-        6 => Ok(RegionKind::Children),
-        found => Err(unknown(TagTable::RegionKind, found)),
+        1 => Some(RegionKind::If),
+        2 => Some(RegionKind::Hidden),
+        3 => Some(RegionKind::Match),
+        4 => Some(RegionKind::For),
+        5 => Some(RegionKind::Use),
+        6 => Some(RegionKind::Children),
+        _ => None,
     }
 }
 
@@ -171,11 +163,11 @@ pub(super) fn arm_route(route: ArmRoute) -> u8 {
     }
 }
 
-pub(super) fn arm_route_of(number: u8) -> Result<ArmRoute, BytesError> {
+pub(super) fn arm_route_of(number: u8) -> Option<ArmRoute> {
     match number {
-        1 => Ok(ArmRoute::File),
-        2 => Ok(ArmRoute::Created),
-        found => Err(unknown(TagTable::ArmRoute, found)),
+        1 => Some(ArmRoute::File),
+        2 => Some(ArmRoute::Created),
+        _ => None,
     }
 }
 
@@ -199,22 +191,22 @@ pub(super) fn keywords(words: Keywords) -> u8 {
     }
 }
 
-pub(super) fn keywords_of(number: u8) -> Result<Keywords, BytesError> {
+pub(super) fn keywords_of(number: u8) -> Option<Keywords> {
     match number {
-        1 => Ok(Keywords::Direction),
-        2 => Ok(Keywords::Justify),
-        3 => Ok(Keywords::Align),
-        4 => Ok(Keywords::AlignSelf),
-        5 => Ok(Keywords::TextAlign),
-        6 => Ok(Keywords::Visibility),
-        7 => Ok(Keywords::BorderStyle),
-        8 => Ok(Keywords::Overflow),
-        9 => Ok(Keywords::TextDecoration),
-        10 => Ok(Keywords::TextOverflow),
-        11 => Ok(Keywords::WhiteSpaceWrap),
-        12 => Ok(Keywords::WhiteSpace),
-        13 => Ok(Keywords::TextTransform),
-        found => Err(unknown(TagTable::Keywords, found)),
+        1 => Some(Keywords::Direction),
+        2 => Some(Keywords::Justify),
+        3 => Some(Keywords::Align),
+        4 => Some(Keywords::AlignSelf),
+        5 => Some(Keywords::TextAlign),
+        6 => Some(Keywords::Visibility),
+        7 => Some(Keywords::BorderStyle),
+        8 => Some(Keywords::Overflow),
+        9 => Some(Keywords::TextDecoration),
+        10 => Some(Keywords::TextOverflow),
+        11 => Some(Keywords::WhiteSpaceWrap),
+        12 => Some(Keywords::WhiteSpace),
+        13 => Some(Keywords::TextTransform),
+        _ => None,
     }
 }
 
@@ -230,14 +222,14 @@ pub(super) fn shadow_part(part: ShadowPart) -> u8 {
     }
 }
 
-pub(super) fn shadow_part_of(number: u8) -> Result<ShadowPart, BytesError> {
+pub(super) fn shadow_part_of(number: u8) -> Option<ShadowPart> {
     match number {
-        1 => Ok(ShadowPart::Color),
-        2 => Ok(ShadowPart::OffsetX),
-        3 => Ok(ShadowPart::OffsetY),
-        4 => Ok(ShadowPart::Blur),
-        5 => Ok(ShadowPart::Spread),
-        found => Err(unknown(TagTable::ShadowPart, found)),
+        1 => Some(ShadowPart::Color),
+        2 => Some(ShadowPart::OffsetX),
+        3 => Some(ShadowPart::OffsetY),
+        4 => Some(ShadowPart::Blur),
+        5 => Some(ShadowPart::Spread),
+        _ => None,
     }
 }
 
@@ -263,25 +255,25 @@ pub(super) fn filter_part(part: FilterPart) -> u8 {
     }
 }
 
-pub(super) fn filter_part_of(number: u8) -> Result<FilterPart, BytesError> {
+pub(super) fn filter_part_of(number: u8) -> Option<FilterPart> {
     match number {
-        1 => Ok(FilterPart::Blur),
-        2 => Ok(FilterPart::Brightness),
-        3 => Ok(FilterPart::Contrast),
-        4 => Ok(FilterPart::Saturate),
-        5 => Ok(FilterPart::Grayscale),
-        6 => Ok(FilterPart::HueRotate),
-        7 => Ok(FilterPart::Sepia),
-        8 => Ok(FilterPart::Invert),
-        9 => Ok(FilterPart::DropShadowOffsetX),
-        10 => Ok(FilterPart::DropShadowOffsetY),
-        11 => Ok(FilterPart::DropShadowBlur),
-        12 => Ok(FilterPart::DropShadowColor),
-        13 => Ok(FilterPart::BackdropBlur),
-        14 => Ok(FilterPart::BackdropBrightness),
-        15 => Ok(FilterPart::BackdropContrast),
-        16 => Ok(FilterPart::BackdropSaturate),
-        found => Err(unknown(TagTable::FilterPart, found)),
+        1 => Some(FilterPart::Blur),
+        2 => Some(FilterPart::Brightness),
+        3 => Some(FilterPart::Contrast),
+        4 => Some(FilterPart::Saturate),
+        5 => Some(FilterPart::Grayscale),
+        6 => Some(FilterPart::HueRotate),
+        7 => Some(FilterPart::Sepia),
+        8 => Some(FilterPart::Invert),
+        9 => Some(FilterPart::DropShadowOffsetX),
+        10 => Some(FilterPart::DropShadowOffsetY),
+        11 => Some(FilterPart::DropShadowBlur),
+        12 => Some(FilterPart::DropShadowColor),
+        13 => Some(FilterPart::BackdropBlur),
+        14 => Some(FilterPart::BackdropBrightness),
+        15 => Some(FilterPart::BackdropContrast),
+        16 => Some(FilterPart::BackdropSaturate),
+        _ => None,
     }
 }
 
@@ -298,15 +290,15 @@ pub(super) fn presentation(presentation: Presentation) -> u8 {
     }
 }
 
-pub(super) fn presentation_of(number: u8) -> Result<Presentation, BytesError> {
+pub(super) fn presentation_of(number: u8) -> Option<Presentation> {
     match number {
-        1 => Ok(Presentation::Push),
-        2 => Ok(Presentation::Sheet),
-        3 => Ok(Presentation::Cover),
-        4 => Ok(Presentation::Fade),
-        5 => Ok(Presentation::None),
-        6 => Ok(Presentation::Custom),
-        found => Err(unknown(TagTable::Presentation, found)),
+        1 => Some(Presentation::Push),
+        2 => Some(Presentation::Sheet),
+        3 => Some(Presentation::Cover),
+        4 => Some(Presentation::Fade),
+        5 => Some(Presentation::None),
+        6 => Some(Presentation::Custom),
+        _ => None,
     }
 }
 
@@ -319,12 +311,12 @@ pub(super) fn swipe_mode(mode: SwipeMode) -> u8 {
     }
 }
 
-pub(super) fn swipe_mode_of(number: u8) -> Result<SwipeMode, BytesError> {
+pub(super) fn swipe_mode_of(number: u8) -> Option<SwipeMode> {
     match number {
-        1 => Ok(SwipeMode::ContentLeft),
-        2 => Ok(SwipeMode::EdgeLeft),
-        3 => Ok(SwipeMode::Down),
-        found => Err(unknown(TagTable::SwipeMode, found)),
+        1 => Some(SwipeMode::ContentLeft),
+        2 => Some(SwipeMode::EdgeLeft),
+        3 => Some(SwipeMode::Down),
+        _ => None,
     }
 }
 
@@ -337,11 +329,11 @@ pub(super) fn route_surface(surface: RouteSurface) -> u8 {
     }
 }
 
-pub(super) fn route_surface_of(number: u8) -> Result<RouteSurface, BytesError> {
+pub(super) fn route_surface_of(number: u8) -> Option<RouteSurface> {
     match number {
-        1 => Ok(RouteSurface::Default),
-        2 => Ok(RouteSurface::Web),
-        found => Err(unknown(TagTable::RouteSurface, found)),
+        1 => Some(RouteSurface::Default),
+        2 => Some(RouteSurface::Web),
+        _ => None,
     }
 }
 
@@ -355,12 +347,12 @@ pub(super) fn entry_surface(surface: EntrySurface) -> u8 {
     }
 }
 
-pub(super) fn entry_surface_of(number: u8) -> Result<EntrySurface, BytesError> {
+pub(super) fn entry_surface_of(number: u8) -> Option<EntrySurface> {
     match number {
-        1 => Ok(EntrySurface::Client),
-        2 => Ok(EntrySurface::Server),
-        3 => Ok(EntrySurface::Web),
-        found => Err(unknown(TagTable::EntrySurface, found)),
+        1 => Some(EntrySurface::Client),
+        2 => Some(EntrySurface::Server),
+        3 => Some(EntrySurface::Web),
+        _ => None,
     }
 }
 
@@ -528,13 +520,13 @@ pub(super) fn status_bar_appearance(value: StatusBarAppearance) -> u8 {
     }
 }
 
-pub(super) fn status_bar_appearance_of(number: u8) -> Result<StatusBarAppearance, BytesError> {
+pub(super) fn status_bar_appearance_of(number: u8) -> Option<StatusBarAppearance> {
     match number {
-        1 => Ok(StatusBarAppearance::Auto),
-        2 => Ok(StatusBarAppearance::LightContent),
-        3 => Ok(StatusBarAppearance::DarkContent),
-        4 => Ok(StatusBarAppearance::Hidden),
-        found => Err(unknown(TagTable::StatusBarAppearance, found)),
+        1 => Some(StatusBarAppearance::Auto),
+        2 => Some(StatusBarAppearance::LightContent),
+        3 => Some(StatusBarAppearance::DarkContent),
+        4 => Some(StatusBarAppearance::Hidden),
+        _ => None,
     }
 }
 
@@ -549,13 +541,13 @@ pub(super) fn home_bar_appearance(value: HomeBarAppearance) -> u8 {
     }
 }
 
-pub(super) fn home_bar_appearance_of(number: u8) -> Result<HomeBarAppearance, BytesError> {
+pub(super) fn home_bar_appearance_of(number: u8) -> Option<HomeBarAppearance> {
     match number {
-        1 => Ok(HomeBarAppearance::Auto),
-        2 => Ok(HomeBarAppearance::LightContent),
-        3 => Ok(HomeBarAppearance::DarkContent),
-        4 => Ok(HomeBarAppearance::AutoHide),
-        found => Err(unknown(TagTable::HomeBarAppearance, found)),
+        1 => Some(HomeBarAppearance::Auto),
+        2 => Some(HomeBarAppearance::LightContent),
+        3 => Some(HomeBarAppearance::DarkContent),
+        4 => Some(HomeBarAppearance::AutoHide),
+        _ => None,
     }
 }
 
@@ -569,12 +561,12 @@ pub(super) fn root_color_scheme(value: RootColorScheme) -> u8 {
     }
 }
 
-pub(super) fn root_color_scheme_of(number: u8) -> Result<RootColorScheme, BytesError> {
+pub(super) fn root_color_scheme_of(number: u8) -> Option<RootColorScheme> {
     match number {
-        1 => Ok(RootColorScheme::None),
-        2 => Ok(RootColorScheme::Light),
-        3 => Ok(RootColorScheme::Dark),
-        found => Err(unknown(TagTable::RootColorScheme, found)),
+        1 => Some(RootColorScheme::None),
+        2 => Some(RootColorScheme::Light),
+        3 => Some(RootColorScheme::Dark),
+        _ => None,
     }
 }
 
@@ -621,13 +613,13 @@ mod tests {
 
     /// Each case's number reads back as that case, no two cases share a
     /// number, and every other number reads as no case.
-    fn both_ways<T: Copy + PartialEq + core::fmt::Debug>(cases: &[T], number: fn(T) -> u8, of: fn(u8) -> Result<T, BytesError>) {
+    fn both_ways<T: Copy + PartialEq + core::fmt::Debug>(cases: &[T], number: fn(T) -> u8, of: fn(u8) -> Option<T>) {
         for case in cases {
-            assert_eq!(of(number(*case)).ok(), Some(*case), "{case:?}");
+            assert_eq!(of(number(*case)), Some(*case), "{case:?}");
         }
-        let known = (0..=u8::MAX).filter(|n| of(*n).is_ok()).count();
+        let known = (0..=u8::MAX).filter(|n| of(*n).is_some()).count();
         assert_eq!(known, cases.len(), "one number for each case, and no more");
-        assert!(of(0).is_err(), "0 is no case");
+        assert!(of(0).is_none(), "0 is no case");
     }
 
     #[test]

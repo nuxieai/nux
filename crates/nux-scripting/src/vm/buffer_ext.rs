@@ -1,8 +1,8 @@
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::{Error, Lua, Result};
-use crate::vm::userdata_tags::{
-    HostFn, create_guarded_host_function, get_arg, get_string_arg,
-};
+#[cfg(test)]
+use crate::luau::Lua;
+use crate::luau::{Error, Result};
+use crate::vm::userdata_tags::{HostFn, get_arg, get_string_arg};
 
 const OUT_OF_BOUNDS: &str = "buffer access out of bounds";
 
@@ -60,15 +60,16 @@ const BUFFER_EXT_FNS: &[(&str, HostFn)] = &[
     ("convert", buffer_convert),
 ];
 
+pub(super) fn install_buffer_extensions_vm(
+    vm: &mut vm::Vm,
+) -> std::result::Result<(), vm::Error> {
+    let buffer: vm::Table = vm.globals()?.get(vm, "buffer")?;
+    crate::vm::userdata_tags::register_guarded_fns(vm, &buffer, BUFFER_EXT_FNS)
+}
+
+#[cfg(test)]
 pub(super) fn install_buffer_extensions(lua: &Lua) -> Result<()> {
-    lua.with_vm(|vm| {
-        let buffer: vm::Table = vm.globals()?.get(vm, "buffer")?;
-        for &(name, function) in BUFFER_EXT_FNS {
-            let f = create_guarded_host_function(vm, name, function)?;
-            buffer.set(vm, name, f)?;
-        }
-        Ok(())
-    })
+    lua.with_vm(|vm| install_buffer_extensions_vm(vm).map_err(Error::from))
 }
 
 fn buffer_readf16(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

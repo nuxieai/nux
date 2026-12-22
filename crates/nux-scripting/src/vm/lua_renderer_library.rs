@@ -142,19 +142,21 @@ impl RendererBindings {
 
     pub(crate) fn install(&self, lua: &Lua) -> Result<()> {
         lua.set_app_data(self.clone());
+        super::lua_image::install_image_app_data(lua);
         lua.with_vm(|vm| {
-            vm.set_app_data(self.clone());
-            Ok(())
-        })?;
-        super::lua_color::install_color_global(lua)?;
-        super::lua_mat2d::install_mat2d_global(lua)?;
-        super::lua_path::install_path_global(lua)?;
-        super::lua_image::install_image_globals(lua)?;
-        super::lua_mesh::install_mesh_globals(lua)?;
-        self.install_gradient_global(lua)?;
-        self.install_paint_global(lua)?;
-        super::lua_font::register(lua)?;
-        Ok(())
+            let mut install = || -> std::result::Result<(), crate::luau::vm::Error> {
+                vm.set_app_data(self.clone());
+                super::lua_color::install_vm(vm)?;
+                super::lua_mat2d::install_vm(vm)?;
+                super::lua_path::install_vm(vm)?;
+                super::lua_image::install_vm(vm)?;
+                super::lua_mesh::install_vm(vm)?;
+                self.install_gradient_vm(vm)?;
+                self.install_paint_vm(vm)?;
+                super::lua_font::register_vm(vm)
+            };
+            install().map_err(crate::luau::Error::from)
+        })
     }
 
     pub(crate) fn for_vm(vm: &crate::luau::vm::Vm) -> Option<Self> {

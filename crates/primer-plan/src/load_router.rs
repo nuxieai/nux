@@ -21,7 +21,7 @@ use crate::flow::{DISABLED_KEY, Detent, Fill, On, PropType, RegionKind, Swipe, S
 use crate::ids::{ActionId, ComponentId, ReadId, RowId, SlotId, TypeId};
 use crate::instr::{Builtin, Instr, RouterOp};
 use crate::limits::{MAX_DETENTS, MAX_PRESENTED, MAX_ROUTE_PARAMS, MAX_VALUE_DEPTH};
-use crate::load::{Malformed, Meter, Problem, Table, inside, malformed};
+use crate::load::{LoadResult, Meter, Problem, Table, inside};
 use crate::load_flow::check_fill;
 use crate::tables::{FieldRow, Place, Tables, TypeKind};
 use crate::value::Value;
@@ -35,7 +35,7 @@ use std::cell::Cell;
 /// props are in range, owned and within their limits; each parent is as [`check_parents`] says; and each control a
 /// swipe presses is one of its component's, as [`check_swipe_controls`]
 /// says. Charged one unit per row looked at.
-pub(crate) fn check_router_rows(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+pub(crate) fn check_router_rows(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     let Some(router) = t.router else {
         let held = [
             (Table::StackRoutes, t.stack_routes.len()),
@@ -47,109 +47,102 @@ pub(crate) fn check_router_rows(t: &Tables, meter: &mut Meter) -> Result<(), Mal
         ];
         meter.charge(held.len(), Table::Router, 0)?;
         if let Some((table, _)) = held.iter().find(|(_, len)| *len > 0) {
-            return Err(malformed(*table, 0, "router", Problem::NoRouter));
+            return meter.fail(*table, 0, "router", Problem::NoRouter);
         }
         return Ok(());
     };
-    let need = |ok: bool, table: Table, row: usize, field: &'static str| {
-        if ok {
-            Ok(())
-        } else {
-            Err(malformed(table, row, field, Problem::OutOfRange))
-        }
-    };
     meter.charge(1, Table::Router, 0)?;
     if !t.routes.is_empty() || !t.route_props.is_empty() {
-        return Err(malformed(Table::Router, 0, "routes", Problem::BothRouteForms));
+        return meter.fail(Table::Router, 0, "routes", Problem::BothRouteForms);
     }
     let Some(slot) = t.slots.get(router.slot.index()) else {
-        return Err(malformed(Table::Router, 0, "slot", Problem::OutOfRange));
+        return meter.fail(Table::Router, 0, "slot", Problem::OutOfRange);
     };
     if !slot.in_record {
-        return Err(malformed(Table::Router, 0, "slot", Problem::RouterOutsideRecord));
+        return meter.fail(Table::Router, 0, "slot", Problem::RouterOutsideRecord);
     }
     if slot.saved {
-        return Err(malformed(Table::Router, 0, "slot", Problem::RouterSaved));
+        return meter.fail(Table::Router, 0, "slot", Problem::RouterSaved);
     }
     if !router_shape(t, slot.ty, meter)? {
-        return Err(malformed(Table::Router, 0, "slot", Problem::WrongKind));
+        return meter.fail(Table::Router, 0, "slot", Problem::WrongKind);
     }
     check_address_rows(t, router, meter)?;
     if t.body(slot.start) != Some(&[Instr::Router(RouterOp::New), Instr::Return][..]) {
-        return Err(malformed(Table::Router, 0, "slot", Problem::RouterMisused));
+        return meter.fail(Table::Router, 0, "slot", Problem::RouterMisused);
     }
     let strings = t.strings.len();
     for (row, route) in t.stack_routes.iter().enumerate() {
         meter.charge(1, Table::StackRoutes, row)?;
-        need(route.name.index() < strings, Table::StackRoutes, row, "name")?;
-        need(route.path.index() < strings, Table::StackRoutes, row, "path")?;
-        need(route.component.index() < t.components.len(), Table::StackRoutes, row, "component")?;
-        need(route.params.within(t.path_params.len()), Table::StackRoutes, row, "params")?;
+        meter.need(route.name.index() < strings, Table::StackRoutes, row, "name")?;
+        meter.need(route.path.index() < strings, Table::StackRoutes, row, "path")?;
+        meter.need(route.component.index() < t.components.len(), Table::StackRoutes, row, "component")?;
+        meter.need(route.params.within(t.path_params.len()), Table::StackRoutes, row, "params")?;
         if route.params.len > MAX_ROUTE_PARAMS {
-            return Err(malformed(Table::StackRoutes, row, "params", Problem::TooLarge));
+            return meter.fail(Table::StackRoutes, row, "params", Problem::TooLarge);
         }
         meter.charge(route.params.len as usize, Table::StackRoutes, row)?;
         if !route.params.iter().all(|p| t.path_params.get(p.index()).is_some_and(|r| r.route.index() == row)) {
-            return Err(malformed(Table::StackRoutes, row, "params", Problem::NotOwned));
+            return meter.fail(Table::StackRoutes, row, "params", Problem::NotOwned);
         }
-        need(route.detents.within(t.detents.len()), Table::StackRoutes, row, "detents")?;
+        meter.need(route.detents.within(t.detents.len()), Table::StackRoutes, row, "detents")?;
         if route.detents.len > MAX_DETENTS {
-            return Err(malformed(Table::StackRoutes, row, "detents", Problem::TooLarge));
+            return meter.fail(Table::StackRoutes, row, "detents", Problem::TooLarge);
         }
         meter.charge(route.detents.len as usize, Table::StackRoutes, row)?;
         if !route.detents.iter().all(|d| t.detents.get(d.index()).is_some_and(|r| r.route.index() == row)) {
-            return Err(malformed(Table::StackRoutes, row, "detents", Problem::NotOwned));
+            return meter.fail(Table::StackRoutes, row, "detents", Problem::NotOwned);
         }
         if let Swipe::Control { id, .. } = route.swipe {
-            need(id.index() < strings, Table::StackRoutes, row, "swipe")?;
+            meter.need(id.index() < strings, Table::StackRoutes, row, "swipe")?;
         }
-        need(route.props.within(t.stack_props.len()), Table::StackRoutes, row, "props")?;
+        meter.need(route.props.within(t.stack_props.len()), Table::StackRoutes, row, "props")?;
         let props = t.components.get(route.component.index()).map_or(0, |c| c.props.len);
         if route.props.len != props {
-            return Err(malformed(Table::StackRoutes, row, "props", Problem::WrongCount));
+            return meter.fail(Table::StackRoutes, row, "props", Problem::WrongCount);
         }
         meter.charge(route.props.len as usize, Table::StackRoutes, row)?;
         if !route.props.iter().all(|p| t.stack_props.get(p.index()).is_some_and(|r| r.route.index() == row)) {
-            return Err(malformed(Table::StackRoutes, row, "props", Problem::NotOwned));
+            return meter.fail(Table::StackRoutes, row, "props", Problem::NotOwned);
         }
         if let Some(presentationend) = route.presentationend {
-            need(presentationend.index() < t.actions.len(), Table::StackRoutes, row, "presentationend")?;
+            meter.need(presentationend.index() < t.actions.len(), Table::StackRoutes, row, "presentationend")?;
             if t.params(presentationend).is_none_or(|params| !params.is_empty()) {
-                return Err(malformed(Table::StackRoutes, row, "presentationend", Problem::WrongCount));
+                return meter.fail(Table::StackRoutes, row, "presentationend", Problem::WrongCount);
             }
         }
         if let Some(timing) = route.timing {
-            crate::load::check_presentation_timing(timing, Table::StackRoutes, row, "timing")?;
+            crate::load::check_presentation_timing(timing, Table::StackRoutes, row, "timing", meter)?;
         }
     }
     for (row, param) in t.path_params.iter().enumerate() {
         meter.charge(1, Table::PathParams, row)?;
-        need(param.name.index() < strings, Table::PathParams, row, "name")?;
+        meter.need(param.name.index() < strings, Table::PathParams, row, "name")?;
         let Some(route) = t.stack_routes.get(param.route.index()) else {
-            return Err(malformed(Table::PathParams, row, "route", Problem::OutOfRange));
+            return meter.fail(Table::PathParams, row, "route", Problem::OutOfRange);
         };
         if !inside(row, route.params.start, route.params.len) {
-            return Err(malformed(Table::PathParams, row, "route", Problem::NotOwned));
+            return meter.fail(Table::PathParams, row, "route", Problem::NotOwned);
         }
     }
     check_parents(t, meter)?;
     for (row, detent) in t.detents.iter().enumerate() {
         meter.charge(1, Table::Detents, row)?;
         let Some(route) = t.stack_routes.get(detent.route.index()) else {
-            return Err(malformed(Table::Detents, row, "route", Problem::OutOfRange));
+            return meter.fail(Table::Detents, row, "route", Problem::OutOfRange);
         };
         if !inside(row, route.detents.start, route.detents.len) {
-            return Err(malformed(Table::Detents, row, "route", Problem::NotOwned));
+            return meter.fail(Table::Detents, row, "route", Problem::NotOwned);
         }
         match detent.detent {
             Detent::Points(n) | Detent::Percent(n) if !n.is_finite() => {
-                return Err(malformed(Table::Detents, row, "detent", Problem::NotFinite));
+                return meter.fail(Table::Detents, row, "detent", Problem::NotFinite);
             }
             Detent::Points(n) if n <= 0.0 => {
-                return Err(malformed(Table::Detents, row, "detent", Problem::OutOfRange));
+                return meter.fail(Table::Detents, row, "detent", Problem::OutOfRange);
             }
             Detent::Percent(n) if n <= 0.0 || n > 100.0 => {
-                return Err(malformed(Table::Detents, row, "detent", Problem::OutOfRange));
+                return meter.fail(Table::Detents, row, "detent", Problem::OutOfRange);
             }
             _ => {}
         }
@@ -157,16 +150,16 @@ pub(crate) fn check_router_rows(t: &Tables, meter: &mut Meter) -> Result<(), Mal
     for (row, fill) in t.stack_props.iter().enumerate() {
         meter.charge(1, Table::StackProps, row)?;
         let Some(route) = t.stack_routes.get(fill.route.index()) else {
-            return Err(malformed(Table::StackProps, row, "route", Problem::OutOfRange));
+            return meter.fail(Table::StackProps, row, "route", Problem::OutOfRange);
         };
         if !inside(row, route.props.start, route.props.len) {
-            return Err(malformed(Table::StackProps, row, "route", Problem::NotOwned));
+            return meter.fail(Table::StackProps, row, "route", Problem::NotOwned);
         }
         // The fill for the prop at this row's position among the route's
         // rows. The routes' loop checked the counts match.
         let position = row.saturating_sub(route.props.start as usize);
         let Some(prop) = t.props_of(route.component).and_then(|props| props.get(position)) else {
-            return Err(malformed(Table::StackProps, row, "route", Problem::OutOfRange));
+            return meter.fail(Table::StackProps, row, "route", Problem::OutOfRange);
         };
         check_fill(t, fill.fill, prop.ty, Table::StackProps, row, meter)?;
     }
@@ -183,13 +176,13 @@ pub(crate) fn check_router_rows(t: &Tables, meter: &mut Meter) -> Result<(), Mal
 /// stack may hold. No name is compared: that a nested row's path holds its
 /// parent's names is the compiler's to say. Charged one unit per row, and
 /// one per position read.
-fn check_parents(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+fn check_parents(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     let mut chains: Vec<u32> = Vec::with_capacity(t.stack_routes.len());
     for (row, route) in t.stack_routes.iter().enumerate() {
         meter.charge(1, Table::StackRoutes, row)?;
         let Some(parent) = route.parent else {
             if !route.fills.is_empty() {
-                return Err(malformed(Table::StackRoutes, row, "fills", Problem::FillsWithoutParent));
+                return meter.fail(Table::StackRoutes, row, "fills", Problem::FillsWithoutParent);
             }
             chains.push(1);
             continue;
@@ -198,23 +191,23 @@ fn check_parents(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
         // one past the table, has none.
         let (Some(above), Some(chain)) = (t.stack_routes.get(parent.index()), chains.get(parent.index()))
         else {
-            return Err(malformed(Table::StackRoutes, row, "parent", Problem::ParentNotEarlier));
+            return meter.fail(Table::StackRoutes, row, "parent", Problem::ParentNotEarlier);
         };
         if route.surface != above.surface {
-            return Err(malformed(Table::StackRoutes, row, "surface", Problem::SurfaceMismatch));
+            return meter.fail(Table::StackRoutes, row, "surface", Problem::SurfaceMismatch);
         }
         if route.fills.len() != above.params.len as usize {
-            return Err(malformed(Table::StackRoutes, row, "fills", Problem::ParentParamMissing));
+            return meter.fail(Table::StackRoutes, row, "fills", Problem::ParentParamMissing);
         }
         for position in &route.fills {
             meter.charge(1, Table::StackRoutes, row)?;
             if u32::from(*position) >= route.params.len {
-                return Err(malformed(Table::StackRoutes, row, "fills", Problem::ParentParamMissing));
+                return meter.fail(Table::StackRoutes, row, "fills", Problem::ParentParamMissing);
             }
         }
         let chain = chain.saturating_add(1);
         if chain > MAX_PRESENTED {
-            return Err(malformed(Table::StackRoutes, row, "parent", Problem::ChainTooLong));
+            return meter.fail(Table::StackRoutes, row, "parent", Problem::ChainTooLong);
         }
         chains.push(chain);
     }
@@ -231,46 +224,39 @@ fn check_parents(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
 /// control's component that shows one of its arms (an `if`, its hidden
 /// form or a `match`, never a `for` or a use), and an arm of it. Charged
 /// one unit per row looked at, and the rows again for the pairs.
-fn check_swipe_controls(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
-    let need = |ok: bool, row: usize, field: &'static str| {
-        if ok {
-            Ok(())
-        } else {
-            Err(malformed(Table::SwipeControls, row, field, Problem::OutOfRange))
-        }
-    };
+fn check_swipe_controls(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     let strings = t.strings.len();
     for (row, control) in t.swipe_controls.iter().enumerate() {
         meter.charge(1, Table::SwipeControls, row)?;
         let Some(component) = t.components.get(control.component.index()) else {
-            return Err(malformed(Table::SwipeControls, row, "component", Problem::OutOfRange));
+            return meter.fail(Table::SwipeControls, row, "component", Problem::OutOfRange);
         };
-        need(control.id.index() < strings, row, "id")?;
-        need(control.object.0 < component.objects, row, "object")?;
+        meter.need(control.id.index() < strings, Table::SwipeControls, row, "id")?;
+        meter.need(control.object.0 < component.objects, Table::SwipeControls, row, "object")?;
         let Some(handler) = t.handlers.get(control.handler.index()) else {
-            return Err(malformed(Table::SwipeControls, row, "handler", Problem::OutOfRange));
+            return meter.fail(Table::SwipeControls, row, "handler", Problem::OutOfRange);
         };
         let taps = handler.component == control.component
             && handler.object == control.object
             && t.string(handler.event) == Some(TAP_EVENT)
             && t.event_values(control.handler).is_some_and(<[_]>::is_empty);
         if !taps {
-            return Err(malformed(Table::SwipeControls, row, "handler", Problem::WrongKind));
+            return meter.fail(Table::SwipeControls, row, "handler", Problem::WrongKind);
         }
-        need(control.sides.within(t.swipe_sides.len()), row, "sides")?;
+        meter.need(control.sides.within(t.swipe_sides.len()), Table::SwipeControls, row, "sides")?;
         meter.charge(control.sides.len as usize, Table::SwipeControls, row)?;
         if !control.sides.iter().all(|side| t.swipe_sides.get(side.index()).is_some_and(|r| r.control.index() == row)) {
-            return Err(malformed(Table::SwipeControls, row, "sides", Problem::NotOwned));
+            return meter.fail(Table::SwipeControls, row, "sides", Problem::NotOwned);
         }
         if let SwipeDisabled::Bound(binding) = control.disabled {
             let Some(bound) = t.bindings.get(binding.index()) else {
-                return Err(malformed(Table::SwipeControls, row, "disabled", Problem::OutOfRange));
+                return meter.fail(Table::SwipeControls, row, "disabled", Problem::OutOfRange);
             };
             if bound.component != control.component || bound.object != control.object {
-                return Err(malformed(Table::SwipeControls, row, "disabled", Problem::NotOwned));
+                return meter.fail(Table::SwipeControls, row, "disabled", Problem::NotOwned);
             }
             if t.string(bound.key) != Some(DISABLED_KEY) {
-                return Err(malformed(Table::SwipeControls, row, "disabled", Problem::WrongKind));
+                return meter.fail(Table::SwipeControls, row, "disabled", Problem::WrongKind);
             }
         }
     }
@@ -285,27 +271,27 @@ fn check_swipe_controls(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> 
     crate::compact_sort::sort_unstable(&mut pairs);
     if let Some(pair) = pairs.windows(2).find(|pair| matches!(pair, [one, two] if one.0 == two.0 && one.1 == two.1)) {
         let row = pair.iter().map(|(_, _, row)| *row).max().unwrap_or(0);
-        return Err(malformed(Table::SwipeControls, row, "id", Problem::Duplicate));
+        return meter.fail(Table::SwipeControls, row, "id", Problem::Duplicate);
     }
     for (row, side) in t.swipe_sides.iter().enumerate() {
         meter.charge(1, Table::SwipeSides, row)?;
         let Some(control) = t.swipe_controls.get(side.control.index()) else {
-            return Err(malformed(Table::SwipeSides, row, "control", Problem::OutOfRange));
+            return meter.fail(Table::SwipeSides, row, "control", Problem::OutOfRange);
         };
         if !inside(row, control.sides.start, control.sides.len) {
-            return Err(malformed(Table::SwipeSides, row, "control", Problem::NotOwned));
+            return meter.fail(Table::SwipeSides, row, "control", Problem::NotOwned);
         }
         let Some(region) = t.regions.get(side.region.index()) else {
-            return Err(malformed(Table::SwipeSides, row, "region", Problem::OutOfRange));
+            return meter.fail(Table::SwipeSides, row, "region", Problem::OutOfRange);
         };
         if region.component != control.component {
-            return Err(malformed(Table::SwipeSides, row, "region", Problem::NotOwned));
+            return meter.fail(Table::SwipeSides, row, "region", Problem::NotOwned);
         }
         if matches!(region.kind, RegionKind::For | RegionKind::Use | RegionKind::Children) {
-            return Err(malformed(Table::SwipeSides, row, "region", Problem::WrongKind));
+            return meter.fail(Table::SwipeSides, row, "region", Problem::WrongKind);
         }
         if side.arm >= region.arms.len {
-            return Err(malformed(Table::SwipeSides, row, "arm", Problem::OutOfRange));
+            return meter.fail(Table::SwipeSides, row, "arm", Problem::OutOfRange);
         }
     }
     Ok(())
@@ -321,42 +307,42 @@ fn check_swipe_controls(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> 
 /// `location` names: the `on` line that hears the event an address raises.
 /// Charged one unit for each, and the location's shape as
 /// [`location_shape`] charges it.
-fn check_address_rows(t: &Tables, router: crate::flow::Router, meter: &mut Meter) -> Result<(), Malformed> {
+fn check_address_rows(t: &Tables, router: crate::flow::Router, meter: &mut Meter) -> LoadResult<()> {
     meter.charge(3, Table::Router, 0)?;
     if let Some(ty) = router.location {
         if ty.index() >= t.types.len() {
-            return Err(malformed(Table::Router, 0, "location", Problem::OutOfRange));
+            return meter.fail(Table::Router, 0, "location", Problem::OutOfRange);
         }
         if !location_shape(t, ty, meter)? {
-            return Err(malformed(Table::Router, 0, "location", Problem::WrongKind));
+            return meter.fail(Table::Router, 0, "location", Problem::WrongKind);
         }
     }
     if let Some(row) = router.notfound {
         let Some(route) = t.stack_routes.get(row.index()) else {
-            return Err(malformed(Table::Router, 0, "notfound", Problem::OutOfRange));
+            return meter.fail(Table::Router, 0, "notfound", Problem::OutOfRange);
         };
         if route.params.len != 0 {
-            return Err(malformed(Table::Router, 0, "notfound", Problem::WrongKind));
+            return meter.fail(Table::Router, 0, "notfound", Problem::WrongKind);
         }
     }
     if let Some(entry) = router.navigate {
         let Some(row) = t.entries.get(entry.index()) else {
-            return Err(malformed(Table::Router, 0, "navigate", Problem::OutOfRange));
+            return meter.fail(Table::Router, 0, "navigate", Problem::OutOfRange);
         };
         // The event an address raises is a client's.
         if !matches!(row.on, On::Event(_)) || row.starts != Place::Client {
-            return Err(malformed(Table::Router, 0, "navigate", Problem::WrongKind));
+            return meter.fail(Table::Router, 0, "navigate", Problem::WrongKind);
         }
         let Some(params) = t.params(row.action) else {
-            return Err(malformed(Table::Router, 0, "navigate", Problem::OutOfRange));
+            return meter.fail(Table::Router, 0, "navigate", Problem::OutOfRange);
         };
         let [location] = params else {
-            return Err(malformed(Table::Router, 0, "navigate", Problem::WrongCount));
+            return meter.fail(Table::Router, 0, "navigate", Problem::WrongCount);
         };
         // The location's own type, the one the row names: a plan that names
         // none has no location for the line to take.
         if router.location != Some(location.ty) {
-            return Err(malformed(Table::Router, 0, "navigate", Problem::WrongKind));
+            return meter.fail(Table::Router, 0, "navigate", Problem::WrongKind);
         }
     }
     Ok(())
@@ -365,7 +351,7 @@ fn check_address_rows(t: &Tables, router: crate::flow::Router, meter: &mut Meter
 /// Whether `ty` is a location's shape: a record of a route (a number), the
 /// parameter values (a list of texts) and the query as the address handed
 /// it (a text).
-fn location_shape(t: &Tables, ty: TypeId, meter: &mut Meter) -> Result<bool, Malformed> {
+fn location_shape(t: &Tables, ty: TypeId, meter: &mut Meter) -> LoadResult<bool> {
     meter.charge(5, Table::Router, 0)?;
     let Some(TypeKind::Shape { .. }) = t.type_kind(ty) else {
         return Ok(false);
@@ -383,7 +369,7 @@ fn location_shape(t: &Tables, ty: TypeId, meter: &mut Meter) -> Result<bool, Mal
 /// Whether `ty` is the router's shape: a record of the entries, a list of
 /// records of an id (a number), a route (a number), the parameter values
 /// (a list of texts) and the query (a text), and the next id (a number).
-fn router_shape(t: &Tables, ty: TypeId, meter: &mut Meter) -> Result<bool, Malformed> {
+fn router_shape(t: &Tables, ty: TypeId, meter: &mut Meter) -> LoadResult<bool> {
     meter.charge(9, Table::Router, 0)?;
     let kinds = |ty| t.type_kind(ty);
     let fields = |ty| match kinds(ty) {
@@ -458,7 +444,7 @@ impl Holds {
 /// is marked from the types it holds, back from the router's two types, so
 /// a cycle of types ends and the work is the rows'. Charged one unit per
 /// type and per field.
-pub(crate) fn router_holds(t: &Tables, meter: &mut Meter) -> Result<Option<Holds>, Malformed> {
+pub(crate) fn router_holds(t: &Tables, meter: &mut Meter) -> LoadResult<Option<Holds>> {
     let Some(types) = router_types(t) else {
         return Ok(None);
     };
@@ -564,7 +550,7 @@ fn kept_types(t: &Tables, types: RouterTypes) -> Vec<bool> {
 /// plan loads, so nothing is stored in the plan; empty for a plan with no
 /// router. In slot order. Charged one unit per type, per field and per
 /// slot.
-pub(crate) fn kept_slots(t: &Tables, meter: &mut Meter) -> Result<Vec<SlotId>, Malformed> {
+pub(crate) fn kept_slots(t: &Tables, meter: &mut Meter) -> LoadResult<Vec<SlotId>> {
     let Some(types) = router_types(t) else {
         return Ok(Vec::new());
     };
@@ -1402,7 +1388,7 @@ pub(crate) fn stores_handed(t: &Tables, action: ActionId, instrs: &[Instr]) -> O
 /// either, so no value a host gives, and nothing saved, has an entry or a
 /// router in it. Charged one unit per row looked at, per type and field
 /// marked, per parameter and per value of a constant walked.
-pub(crate) fn check_router_handing(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+pub(crate) fn check_router_handing(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     let Some(holds) = router_holds(t, meter)? else {
         return Ok(());
     };
@@ -1410,30 +1396,30 @@ pub(crate) fn check_router_handing(t: &Tables, meter: &mut Meter) -> Result<(), 
     let kept = kept_types(t, holds.types);
     let marked = |ty: TypeId| kept.get(ty.index()).copied().unwrap_or(false);
     let holds = Some(&holds);
-    let takes = |action: ActionId, from: usize, meter: &mut Meter, table: Table, row: usize| -> Result<bool, Malformed> {
+    let takes = |action: ActionId, from: usize, meter: &mut Meter, table: Table, row: usize| -> LoadResult<bool> {
         let params = t.params(action).unwrap_or_default();
         meter.charge(params.len().saturating_add(1), table, row)?;
         Ok(params.iter().skip(from).any(|field| marked(field.ty)))
     };
     for (row, entry) in t.entries.iter().enumerate() {
         if takes(entry.action, 0, meter, Table::Entries, row)? {
-            return Err(malformed(Table::Entries, row, "action", Problem::RouterMisused));
+            return meter.fail(Table::Entries, row, "action", Problem::RouterMisused);
         }
         if let Some(action) = entry.else_ {
             if takes(action, 0, meter, Table::Entries, row)? {
-                return Err(malformed(Table::Entries, row, "else", Problem::RouterMisused));
+                return meter.fail(Table::Entries, row, "else", Problem::RouterMisused);
             }
         }
     }
     for (row, task) in t.tasks.iter().enumerate() {
         if takes(task.action, 0, meter, Table::Tasks, row)? {
-            return Err(malformed(Table::Tasks, row, "action", Problem::RouterMisused));
+            return meter.fail(Table::Tasks, row, "action", Problem::RouterMisused);
         }
     }
     for (row, mutation) in t.mutations.iter().enumerate() {
         if let Some(action) = mutation.then {
             if takes(action, 0, meter, Table::Mutations, row)? {
-                return Err(malformed(Table::Mutations, row, "then", Problem::RouterMisused));
+                return meter.fail(Table::Mutations, row, "then", Problem::RouterMisused);
             }
         }
     }
@@ -1449,32 +1435,32 @@ pub(crate) fn check_router_handing(t: &Tables, meter: &mut Meter) -> Result<(), 
             });
             meter.charge(look.work.take(), Table::StackProps, row)?;
             if !fits || values.len() != leading.len as usize {
-                return Err(malformed(Table::StackProps, row, "leading", Problem::RouterMisused));
+                return meter.fail(Table::StackProps, row, "leading", Problem::RouterMisused);
             }
         }
     }
     for (row, slot) in t.slots.iter().enumerate() {
         meter.charge(1, Table::Slots, row)?;
         if slot.saved && marked(slot.ty) {
-            return Err(malformed(Table::Slots, row, "saved", Problem::RouterMisused));
+            return meter.fail(Table::Slots, row, "saved", Problem::RouterMisused);
         }
     }
     for (row, resource) in t.resources.iter().enumerate() {
         meter.charge(1, Table::Resources, row)?;
         if marked(resource.ty) {
-            return Err(malformed(Table::Resources, row, "type", Problem::RouterMisused));
+            return meter.fail(Table::Resources, row, "type", Problem::RouterMisused);
         }
     }
     for (row, fact) in t.facts.iter().enumerate() {
         meter.charge(1, Table::Facts, row)?;
         if marked(fact.ty) {
-            return Err(malformed(Table::Facts, row, "type", Problem::RouterMisused));
+            return meter.fail(Table::Facts, row, "type", Problem::RouterMisused);
         }
     }
     for (row, ext) in t.externs.iter().enumerate() {
         meter.charge(1, Table::Externs, row)?;
         if ext.answer.is_some_and(&marked) {
-            return Err(malformed(Table::Externs, row, "answer", Problem::RouterMisused));
+            return meter.fail(Table::Externs, row, "answer", Problem::RouterMisused);
         }
     }
     // A read of a source with no answer type states its own, which a host
@@ -1482,7 +1468,7 @@ pub(crate) fn check_router_handing(t: &Tables, meter: &mut Meter) -> Result<(), 
     for row in 0..t.reads.len() {
         meter.charge(1, Table::Reads, row)?;
         if t.read_answer(ReadId(u32::try_from(row).unwrap_or(u32::MAX))).is_some_and(&marked) {
-            return Err(malformed(Table::Reads, row, "answer", Problem::RouterMisused));
+            return meter.fail(Table::Reads, row, "answer", Problem::RouterMisused);
         }
     }
     Ok(())

@@ -1,6 +1,6 @@
 //! Scene metadata (`hearings`, `assets`, `transitions`, `shared_elements`) in a plan's bytes.
 
-use super::{BytesError, MOST_ROWS, R, TEXT_BYTES, TagTable, W, read_id, write_id};
+use super::{BytesError, MOST_ROWS, R, ReadResult, TEXT_BYTES, TagTable, W, read_id, write_id};
 use crate::limits::MAX_VALUE_SIZE;
 use crate::scene::{
     ComponentTransition, FlightSizeMode, Hearing, PresentationTiming, SceneAsset, SharedElementKey, SharedElementRow,
@@ -18,7 +18,7 @@ pub(super) fn write_hearing(w: &mut W, hearing: &Hearing) -> Result<(), BytesErr
     w.list("values", values, MOST_ROWS, |w, value| w.text("value", value, MAX_VALUE_SIZE))
 }
 
-pub(super) fn read_hearing(r: &mut R<'_>) -> Result<Hearing, BytesError> {
+pub(super) fn read_hearing(r: &mut R<'_>) -> ReadResult<Hearing> {
     let event = r.text("event", MAX_VALUE_SIZE)?;
     let values = r.list("values", MOST_ROWS, TEXT_BYTES, |r| r.text("value", MAX_VALUE_SIZE))?;
     Ok(Hearing { event, values })
@@ -66,7 +66,7 @@ pub(super) fn write_asset(w: &mut W, asset: &SceneAsset) -> Result<(), BytesErro
     Ok(())
 }
 
-pub(super) fn read_asset(r: &mut R<'_>) -> Result<SceneAsset, BytesError> {
+pub(super) fn read_asset(r: &mut R<'_>) -> ReadResult<SceneAsset> {
     Ok(match r.u8()? {
         1 => SceneAsset::PlatformFont { italic: r.flag()? },
         2 => SceneAsset::Font { path: r.text("path", MAX_VALUE_SIZE)? },
@@ -84,7 +84,7 @@ pub(super) fn read_asset(r: &mut R<'_>) -> Result<SceneAsset, BytesError> {
         6 => SceneAsset::Shader { path: r.text("path", MAX_VALUE_SIZE)? },
         7 => SceneAsset::Model3d { path: r.text("path", MAX_VALUE_SIZE)? },
         8 => SceneAsset::Audio { path: r.text("path", MAX_VALUE_SIZE)? },
-        found => return Err(BytesError::UnknownTag { table: TagTable::SceneAsset, found }),
+        found => return r.unknown(TagTable::SceneAsset, found),
     })
 }
 
@@ -113,7 +113,7 @@ fn write_timing_half(w: &mut W, half: TimingHalf) {
     }
 }
 
-fn read_timing_half(r: &mut R<'_>) -> Result<TimingHalf, BytesError> {
+fn read_timing_half(r: &mut R<'_>) -> ReadResult<TimingHalf> {
     let duration_ms = r.u32()?;
     let curve = match r.u8()? {
         1 => TimingCurve::CubicBezier([
@@ -131,7 +131,7 @@ fn read_timing_half(r: &mut R<'_>) -> Result<TimingHalf, BytesError> {
             damping: f32::from_bits(r.u32()?),
             mass: f32::from_bits(r.u32()?),
         },
-        found => return Err(BytesError::UnknownTag { table: TagTable::TimingCurve, found }),
+        found => return r.unknown(TagTable::TimingCurve, found),
     };
     Ok(TimingHalf { duration_ms, curve })
 }
@@ -142,7 +142,7 @@ pub(super) fn write_presentation_timing(w: &mut W, timing: PresentationTiming) {
     write_timing_half(w, exit);
 }
 
-pub(super) fn read_presentation_timing(r: &mut R<'_>) -> Result<PresentationTiming, BytesError> {
+pub(super) fn read_presentation_timing(r: &mut R<'_>) -> ReadResult<PresentationTiming> {
     let enter = read_timing_half(r)?;
     let exit = read_timing_half(r)?;
     Ok(PresentationTiming { enter, exit })
@@ -155,7 +155,7 @@ pub(super) fn write_transition(w: &mut W, row: &ComponentTransition) -> Result<(
     Ok(())
 }
 
-pub(super) fn read_transition(r: &mut R<'_>) -> Result<ComponentTransition, BytesError> {
+pub(super) fn read_transition(r: &mut R<'_>) -> ReadResult<ComponentTransition> {
     let component = read_id(r)?;
     let timing = read_presentation_timing(r)?;
     Ok(ComponentTransition { component, timing })
@@ -212,17 +212,17 @@ pub(super) fn write_shared_element(w: &mut W, row: &SharedElementRow) -> Result<
     Ok(())
 }
 
-pub(super) fn read_shared_element(r: &mut R<'_>) -> Result<SharedElementRow, BytesError> {
+pub(super) fn read_shared_element(r: &mut R<'_>) -> ReadResult<SharedElementRow> {
     let component = read_id(r)?;
     let target = match r.u8()? {
         1 => SharedElementTarget::Element(read_id(r)?),
         2 => SharedElementTarget::Use(read_id(r)?),
-        found => return Err(BytesError::UnknownTag { table: TagTable::SharedElementTarget, found }),
+        found => return r.unknown(TagTable::SharedElementTarget, found),
     };
     let key = match r.u8()? {
         1 => SharedElementKey::Static(read_id(r)?),
         2 => SharedElementKey::Binding(read_id(r)?),
-        found => return Err(BytesError::UnknownTag { table: TagTable::SharedElementKey, found }),
+        found => return r.unknown(TagTable::SharedElementKey, found),
     };
     let size_mode = read_flight_size_mode(r)?;
     let solid = r.flag()?;
@@ -261,10 +261,10 @@ fn flight_size_mode_tag(mode: FlightSizeMode) -> u8 {
     }
 }
 
-fn read_flight_size_mode(r: &mut R<'_>) -> Result<FlightSizeMode, BytesError> {
+fn read_flight_size_mode(r: &mut R<'_>) -> ReadResult<FlightSizeMode> {
     match r.u8()? {
         0 => Ok(FlightSizeMode::Scale),
         1 => Ok(FlightSizeMode::Layout),
-        found => Err(BytesError::UnknownTag { table: TagTable::FlightSizeMode, found }),
+        found => r.unknown(TagTable::FlightSizeMode, found),
     }
 }

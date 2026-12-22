@@ -1,7 +1,7 @@
 //! The rows of `flow.rs`: components and what they hold, routes, the
 //! router and its rows, handlers, entries, exits and goals.
 
-use super::{BytesError, R, TagTable, W, codes, read_code, read_id, read_rows, write_code, write_id, write_rows};
+use super::{BytesError, R, ReadResult, TagTable, W, codes, read_code, read_id, read_opt_id, read_rows, write_code, write_id, write_rows};
 use crate::flow::{
     Answers, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, ComponentSystemBars, Detent, DetentRow,
     Does, EngineEventRow, EntryRow, EntryWaitReadRow, EventArgumentRow, ExitAnimationRow, ExitObjectRow, ExitRow, ExitTargetRow, Fill, Frequency, HandedRow, HandlerRow, InputRow, On,
@@ -55,7 +55,7 @@ pub(super) fn write_component(w: &mut W, row: &ComponentRow) -> Result<(), Bytes
     Ok(())
 }
 
-pub(super) fn read_component(r: &mut R<'_>) -> Result<ComponentRow, BytesError> {
+pub(super) fn read_component(r: &mut R<'_>) -> ReadResult<ComponentRow> {
     let name = read_id(r)?;
     let props = read_rows(r)?;
     let slots = read_rows(r)?;
@@ -67,9 +67,9 @@ pub(super) fn read_component(r: &mut R<'_>) -> Result<ComponentRow, BytesError> 
     let objects = r.u32()?;
     let root = read_id(r)?;
     let canvas = r.u32()?;
-    let status_bar = codes::status_bar_appearance_of(r.u8()?)?;
-    let home_bar = codes::home_bar_appearance_of(r.u8()?)?;
-    let root_color_scheme = codes::root_color_scheme_of(r.u8()?)?;
+    let status_bar = r.tag(TagTable::StatusBarAppearance, codes::status_bar_appearance_of)?;
+    let home_bar = r.tag(TagTable::HomeBarAppearance, codes::home_bar_appearance_of)?;
+    let root_color_scheme = r.tag(TagTable::RootColorScheme, codes::root_color_scheme_of)?;
     let root_backdrop_light = r.u32()?;
     let root_backdrop_dark = r.u32()?;
     Ok(ComponentRow {
@@ -113,13 +113,13 @@ pub(super) fn write_prop(w: &mut W, row: &PropRow) -> Result<(), BytesError> {
     Ok(())
 }
 
-pub(super) fn read_prop(r: &mut R<'_>) -> Result<PropRow, BytesError> {
+pub(super) fn read_prop(r: &mut R<'_>) -> ReadResult<PropRow> {
     let component = read_id(r)?;
     let name = read_id(r)?;
     let ty = match r.u8()? {
         codes::prop_type::VALUE => PropType::Value(read_id(r)?),
         codes::prop_type::ACTION => PropType::Action(read_id(r)?),
-        found => return Err(codes::unknown(TagTable::PropType, found)),
+        found => return r.unknown(TagTable::PropType, found),
     };
     Ok(PropRow { component, name, ty })
 }
@@ -139,7 +139,7 @@ pub(super) fn write_own_slot(w: &mut W, row: &OwnSlotRow) -> Result<(), BytesErr
     Ok(())
 }
 
-pub(super) fn read_own_slot(r: &mut R<'_>) -> Result<OwnSlotRow, BytesError> {
+pub(super) fn read_own_slot(r: &mut R<'_>) -> ReadResult<OwnSlotRow> {
     let component = read_id(r)?;
     let name = read_id(r)?;
     let ty = read_id(r)?;
@@ -167,7 +167,7 @@ pub(super) fn write_component_action(w: &mut W, row: &ComponentActionRow) -> Res
     Ok(())
 }
 
-pub(super) fn read_component_action(r: &mut R<'_>) -> Result<ComponentActionRow, BytesError> {
+pub(super) fn read_component_action(r: &mut R<'_>) -> ReadResult<ComponentActionRow> {
     let component = read_id(r)?;
     let name = read_id(r)?;
     let params = read_id(r)?;
@@ -197,12 +197,12 @@ pub(super) fn write_binding(w: &mut W, row: &BindingRow) -> Result<(), BytesErro
     Ok(())
 }
 
-pub(super) fn read_binding(r: &mut R<'_>) -> Result<BindingRow, BytesError> {
+pub(super) fn read_binding(r: &mut R<'_>) -> ReadResult<BindingRow> {
     let component = read_id(r)?;
     let object = read_id(r)?;
     let key = read_id(r)?;
     let value = read_code(r)?;
-    let when = codes::when_of(r.u8()?)?;
+    let when = r.tag(TagTable::When, codes::when_of)?;
     Ok(BindingRow {
         component,
         object,
@@ -245,12 +245,12 @@ pub(super) fn write_region(w: &mut W, row: &RegionRow) -> Result<(), BytesError>
     Ok(())
 }
 
-pub(super) fn read_region(r: &mut R<'_>) -> Result<RegionRow, BytesError> {
+pub(super) fn read_region(r: &mut R<'_>) -> ReadResult<RegionRow> {
     let component = read_id(r)?;
-    let kind = codes::region_kind_of(r.u8()?)?;
+    let kind = r.tag(TagTable::RegionKind, codes::region_kind_of)?;
     let subject = r.optional(read_code)?;
     let key = r.optional(read_code)?;
-    let item = r.optional(read_id)?;
+    let item = read_opt_id(r)?;
     let object = read_id(r)?;
     let reset = r.flag()?;
     let arms = read_rows(r)?;
@@ -293,9 +293,9 @@ pub(super) fn write_arm(w: &mut W, row: &ArmRow) -> Result<(), BytesError> {
     Ok(())
 }
 
-pub(super) fn read_arm(r: &mut R<'_>) -> Result<ArmRow, BytesError> {
+pub(super) fn read_arm(r: &mut R<'_>) -> ReadResult<ArmRow> {
     let region = read_id(r)?;
-    let route = codes::arm_route_of(r.u8()?)?;
+    let route = r.tag(TagTable::ArmRoute, codes::arm_route_of)?;
     let shows = match r.u8()? {
         codes::shows::OBJECT => Shows::Object(read_id(r)?),
         codes::shows::COMPONENT => {
@@ -303,7 +303,7 @@ pub(super) fn read_arm(r: &mut R<'_>) -> Result<ArmRow, BytesError> {
             let props = read_rows(r)?;
             Shows::Component { component, props }
         }
-        found => return Err(codes::unknown(TagTable::Shows, found)),
+        found => return r.unknown(TagTable::Shows, found),
     };
     let site = read_rows(r)?;
     let slot = r.optional(|r| {
@@ -323,7 +323,7 @@ pub(super) fn write_object_arm(w: &mut W, row: &ObjectArmRow) -> Result<(), Byte
     Ok(())
 }
 
-pub(super) fn read_object_arm(r: &mut R<'_>) -> Result<ObjectArmRow, BytesError> {
+pub(super) fn read_object_arm(r: &mut R<'_>) -> ReadResult<ObjectArmRow> {
     let component = read_id(r)?;
     let object = read_id(r)?;
     let arm = read_id(r)?;
@@ -355,7 +355,7 @@ pub(super) fn write_element(w: &mut W, row: &ElementRow) -> Result<(), BytesErro
     Ok(())
 }
 
-pub(super) fn read_element(r: &mut R<'_>) -> Result<ElementRow, BytesError> {
+pub(super) fn read_element(r: &mut R<'_>) -> ReadResult<ElementRow> {
     let component = read_id(r)?;
     let at = match r.u8()? {
         codes::element_at::ARM => ElementAt::Arm(read_id(r)?),
@@ -369,7 +369,7 @@ pub(super) fn read_element(r: &mut R<'_>) -> Result<ElementRow, BytesError> {
             let position = r.u32()?;
             ElementAt::Under { element, position }
         }
-        found => return Err(codes::unknown(TagTable::ElementAt, found)),
+        found => return r.unknown(TagTable::ElementAt, found),
     };
     let objects = read_rows(r)?;
     Ok(ElementRow { component, at, objects })
@@ -386,8 +386,8 @@ fn write_seat(w: &mut W, seat: Seat) {
     w.u32(order);
 }
 
-fn read_seat(r: &mut R<'_>) -> Result<Seat, BytesError> {
-    let after = r.optional(read_id)?;
+fn read_seat(r: &mut R<'_>) -> ReadResult<Seat> {
+    let after = read_opt_id(r)?;
     let order = r.u32()?;
     Ok(Seat { after, order })
 }
@@ -406,11 +406,11 @@ pub(super) fn write_element_object(w: &mut W, row: &ElementObjectRow) -> Result<
     Ok(())
 }
 
-pub(super) fn read_element_object(r: &mut R<'_>) -> Result<ElementObjectRow, BytesError> {
+pub(super) fn read_element_object(r: &mut R<'_>) -> ReadResult<ElementObjectRow> {
     let kind = r.u16()?;
-    let parent = r.optional(|r| r.u32())?;
+    let parent = r.optional_u32()?;
     let constants = read_rows(r)?;
-    let object = r.optional(read_id)?;
+    let object = read_opt_id(r)?;
     Ok(ElementObjectRow { kind, parent, constants, object })
 }
 
@@ -454,7 +454,7 @@ fn write_engine_value(w: &mut W, value: &EngineValue) -> Result<(), BytesError> 
     Ok(())
 }
 
-fn read_engine_value(r: &mut R<'_>) -> Result<EngineValue, BytesError> {
+fn read_engine_value(r: &mut R<'_>) -> ReadResult<EngineValue> {
     Ok(match r.u8()? {
         codes::engine_value::NUMBER => EngineValue::Number(f32::from_bits(r.u32()?)),
         codes::engine_value::UNSIGNED => EngineValue::Unsigned(r.u32()?),
@@ -464,7 +464,7 @@ fn read_engine_value(r: &mut R<'_>) -> Result<EngineValue, BytesError> {
         codes::engine_value::BYTES => EngineValue::Bytes(r.bytes("bytes", MAX_VALUE_SIZE)?),
         codes::engine_value::OBJECT => EngineValue::Object(r.u32()?),
         codes::engine_value::ASSET => EngineValue::Asset(read_id(r)?),
-        found => return Err(codes::unknown(TagTable::EngineValue, found)),
+        found => return r.unknown(TagTable::EngineValue, found),
     })
 }
 
@@ -475,7 +475,7 @@ pub(super) fn write_constant(w: &mut W, row: &ConstantRow) -> Result<(), BytesEr
     write_engine_value(w, value)
 }
 
-pub(super) fn read_constant(r: &mut R<'_>) -> Result<ConstantRow, BytesError> {
+pub(super) fn read_constant(r: &mut R<'_>) -> ReadResult<ConstantRow> {
     let property = r.u16()?;
     let value = read_engine_value(r)?;
     Ok(ConstantRow { property, value })
@@ -492,7 +492,7 @@ pub(super) fn write_binding_target(w: &mut W, row: &BindingTargetRow) -> Result<
     Ok(())
 }
 
-pub(super) fn read_binding_target(r: &mut R<'_>) -> Result<BindingTargetRow, BytesError> {
+pub(super) fn read_binding_target(r: &mut R<'_>) -> ReadResult<BindingTargetRow> {
     let binding = read_id(r)?;
     let element = read_id(r)?;
     let position = r.u32()?;
@@ -510,7 +510,7 @@ pub(super) fn write_site_constant(w: &mut W, row: &SiteConstantRow) -> Result<()
     write_engine_value(w, value)
 }
 
-pub(super) fn read_site_constant(r: &mut R<'_>) -> Result<SiteConstantRow, BytesError> {
+pub(super) fn read_site_constant(r: &mut R<'_>) -> ReadResult<SiteConstantRow> {
     let root = r.u32()?;
     let position = r.u32()?;
     let property = r.u16()?;
@@ -530,7 +530,7 @@ pub(super) fn write_site_target(w: &mut W, row: &SiteTargetRow) -> Result<(), By
     Ok(())
 }
 
-pub(super) fn read_site_target(r: &mut R<'_>) -> Result<SiteTargetRow, BytesError> {
+pub(super) fn read_site_target(r: &mut R<'_>) -> ReadResult<SiteTargetRow> {
     let binding = read_id(r)?;
     let arm = read_id(r)?;
     let root = r.u32()?;
@@ -550,7 +550,7 @@ pub(super) fn write_exit_animation(w: &mut W, row: &ExitAnimationRow) -> Result<
     Ok(())
 }
 
-pub(super) fn read_exit_animation(r: &mut R<'_>) -> Result<ExitAnimationRow, BytesError> {
+pub(super) fn read_exit_animation(r: &mut R<'_>) -> ReadResult<ExitAnimationRow> {
     let element = read_id(r)?;
     let definition = r.u32()?;
     let objects = read_rows(r)?;
@@ -583,7 +583,7 @@ fn write_follow_ref(w: &mut W, target: FollowRef) {
     }
 }
 
-fn read_follow_ref(r: &mut R<'_>) -> Result<FollowRef, BytesError> {
+fn read_follow_ref(r: &mut R<'_>) -> ReadResult<FollowRef> {
     match r.u8()? {
         codes::follow_ref::FILE => Ok(FollowRef::File(read_id(r)?)),
         codes::follow_ref::MADE => {
@@ -592,7 +592,7 @@ fn read_follow_ref(r: &mut R<'_>) -> Result<FollowRef, BytesError> {
             Ok(FollowRef::Made { element, position })
         }
         codes::follow_ref::PRESENTATION => Ok(FollowRef::Presentation),
-        found => Err(codes::unknown(TagTable::FollowRef, found)),
+        found => r.unknown(TagTable::FollowRef, found),
     }
 }
 
@@ -609,9 +609,9 @@ pub(super) fn write_follow(w: &mut W, row: &FollowRow) -> Result<(), BytesError>
     Ok(())
 }
 
-pub(super) fn read_follow(r: &mut R<'_>) -> Result<FollowRow, BytesError> {
+pub(super) fn read_follow(r: &mut R<'_>) -> ReadResult<FollowRow> {
     let component = read_id(r)?;
-    let arm = r.optional(read_id)?;
+    let arm = read_opt_id(r)?;
     let parts = read_rows(r)?;
     let animation = r.u32()?;
     let targets = read_rows(r)?;
@@ -644,7 +644,7 @@ fn write_motion_target_value(w: &mut W, target: MotionTarget) {
     }
 }
 
-fn read_motion_target_value(r: &mut R<'_>) -> Result<MotionTarget, BytesError> {
+fn read_motion_target_value(r: &mut R<'_>) -> ReadResult<MotionTarget> {
     match r.u8()? {
         codes::motion_target::FILE => Ok(MotionTarget::File(read_id(r)?)),
         codes::motion_target::MADE => {
@@ -653,7 +653,7 @@ fn read_motion_target_value(r: &mut R<'_>) -> Result<MotionTarget, BytesError> {
             Ok(MotionTarget::Made { element, position })
         }
         codes::motion_target::PART => Ok(MotionTarget::Part(r.u32()?)),
-        found => Err(codes::unknown(TagTable::MotionTarget, found)),
+        found => r.unknown(TagTable::MotionTarget, found),
     }
 }
 
@@ -672,9 +672,9 @@ pub(super) fn write_motion(w: &mut W, row: &MotionRow) -> Result<(), BytesError>
     Ok(())
 }
 
-pub(super) fn read_motion(r: &mut R<'_>) -> Result<MotionRow, BytesError> {
+pub(super) fn read_motion(r: &mut R<'_>) -> ReadResult<MotionRow> {
     let component = read_id(r)?;
-    let arm = r.optional(read_id)?;
+    let arm = read_opt_id(r)?;
     let parts = read_rows(r)?;
     let definition = r.u32()?;
     let targets = read_rows(r)?;
@@ -691,7 +691,7 @@ pub(super) fn write_motion_part(w: &mut W, row: &MotionPartRow) -> Result<(), By
     Ok(())
 }
 
-pub(super) fn read_motion_part(r: &mut R<'_>) -> Result<MotionPartRow, BytesError> {
+pub(super) fn read_motion_part(r: &mut R<'_>) -> ReadResult<MotionPartRow> {
     let kind = r.u16()?;
     let constants = read_rows(r)?;
     Ok(MotionPartRow { kind, constants })
@@ -702,7 +702,7 @@ pub(super) fn write_motion_target(w: &mut W, row: &MotionTargetRow) -> Result<()
     Ok(())
 }
 
-pub(super) fn read_motion_target(r: &mut R<'_>) -> Result<MotionTargetRow, BytesError> {
+pub(super) fn read_motion_target(r: &mut R<'_>) -> ReadResult<MotionTargetRow> {
     Ok(MotionTargetRow { target: read_motion_target_value(r)? })
 }
 
@@ -713,7 +713,7 @@ pub(super) fn write_motion_input(w: &mut W, row: &MotionInputRow) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn read_motion_input(r: &mut R<'_>) -> Result<MotionInputRow, BytesError> {
+pub(super) fn read_motion_input(r: &mut R<'_>) -> ReadResult<MotionInputRow> {
     let input = read_id(r)?;
     let part = r.u32()?;
     Ok(MotionInputRow { input, part })
@@ -727,14 +727,14 @@ pub(super) fn write_motion_trigger(w: &mut W, row: &MotionTriggerRow) -> Result<
     Ok(())
 }
 
-pub(super) fn read_motion_trigger(r: &mut R<'_>) -> Result<MotionTriggerRow, BytesError> {
+pub(super) fn read_motion_trigger(r: &mut R<'_>) -> ReadResult<MotionTriggerRow> {
     let object = read_id(r)?;
     let trigger = read_id(r)?;
     let part = r.u32()?;
     Ok(MotionTriggerRow { object, trigger, part })
 }
 
-pub(super) fn read_exit_object(r: &mut R<'_>) -> Result<ExitObjectRow, BytesError> {
+pub(super) fn read_exit_object(r: &mut R<'_>) -> ReadResult<ExitObjectRow> {
     let kind = r.u16()?;
     let constants = read_rows(r)?;
     Ok(ExitObjectRow { kind, constants })
@@ -748,7 +748,7 @@ pub(super) fn write_exit_target(w: &mut W, row: &ExitTargetRow) -> Result<(), By
     Ok(())
 }
 
-pub(super) fn read_exit_target(r: &mut R<'_>) -> Result<ExitTargetRow, BytesError> {
+pub(super) fn read_exit_target(r: &mut R<'_>) -> ReadResult<ExitTargetRow> {
     let element = read_id(r)?;
     let position = r.u32()?;
     Ok(ExitTargetRow { element, position })
@@ -761,7 +761,7 @@ pub(super) fn write_face(w: &mut W, row: &FaceRow) -> Result<(), BytesError> {
     Ok(())
 }
 
-pub(super) fn read_face(r: &mut R<'_>) -> Result<FaceRow, BytesError> {
+pub(super) fn read_face(r: &mut R<'_>) -> ReadResult<FaceRow> {
     let slots = read_rows(r)?;
     Ok(FaceRow { slots })
 }
@@ -776,15 +776,15 @@ pub(super) fn write_face_slot(w: &mut W, row: &FaceSlotRow) -> Result<(), BytesE
     Ok(())
 }
 
-pub(super) fn read_face_slot(r: &mut R<'_>) -> Result<FaceSlotRow, BytesError> {
-    let min = f64::from_bits(r.u64()?);
-    let max = f64::from_bits(r.u64()?);
+pub(super) fn read_face_slot(r: &mut R<'_>) -> ReadResult<FaceSlotRow> {
+    let min = r.float()?;
+    let max = r.float()?;
     let italic = r.flag()?;
     let asset = read_id(r)?;
     Ok(FaceSlotRow { weights: (min, max), italic, asset })
 }
 
-pub(super) fn read_follow_part(r: &mut R<'_>) -> Result<FollowPartRow, BytesError> {
+pub(super) fn read_follow_part(r: &mut R<'_>) -> ReadResult<FollowPartRow> {
     let kind = r.u16()?;
     let constants = read_rows(r)?;
     Ok(FollowPartRow { kind, constants })
@@ -796,7 +796,7 @@ pub(super) fn write_follow_target(w: &mut W, row: &FollowTargetRow) -> Result<()
     Ok(())
 }
 
-pub(super) fn read_follow_target(r: &mut R<'_>) -> Result<FollowTargetRow, BytesError> {
+pub(super) fn read_follow_target(r: &mut R<'_>) -> ReadResult<FollowTargetRow> {
     let target = read_follow_ref(r)?;
     Ok(FollowTargetRow { target })
 }
@@ -866,7 +866,7 @@ fn write_value_kind(w: &mut W, kind: ValueKind) {
     }
 }
 
-fn read_value_kind(r: &mut R<'_>) -> Result<ValueKind, BytesError> {
+fn read_value_kind(r: &mut R<'_>) -> ReadResult<ValueKind> {
     use codes::value_kind as k;
     Ok(match r.u8()? {
         k::NUMBER => ValueKind::Number,
@@ -894,17 +894,17 @@ fn read_value_kind(r: &mut R<'_>) -> Result<ValueKind, BytesError> {
         k::INSET_KIND => ValueKind::InsetKind,
         k::POINTS => ValueKind::Points(read_measure(r)?),
         k::PERCENT => ValueKind::Percent(read_measure(r)?),
-        k::KEYWORD => ValueKind::Keyword(codes::keywords_of(r.u8()?)?),
+        k::KEYWORD => ValueKind::Keyword(r.tag(TagTable::Keywords, codes::keywords_of)?),
         k::FACE => ValueKind::Face(r.u32()?),
         k::FRACTION => ValueKind::Fraction,
         k::GRADIENT_STOP => ValueKind::GradientStop { stop: r.u32()?, after: r.flag()? },
-        k::SHADOW => ValueKind::Shadow(codes::shadow_part_of(r.u8()?)?),
-        k::FILTER => ValueKind::Filter(codes::filter_part_of(r.u8()?)?),
+        k::SHADOW => ValueKind::Shadow(r.tag(TagTable::ShadowPart, codes::shadow_part_of)?),
+        k::FILTER => ValueKind::Filter(r.tag(TagTable::FilterPart, codes::filter_part_of)?),
         k::IMAGE_ASSET => ValueKind::ImageAsset,
         k::VIDEO_ASSET => ValueKind::VideoAsset,
         k::PLAYBACK_RATE => ValueKind::PlaybackRate,
         k::FLIGHT_KEY => ValueKind::FlightKey,
-        found => return Err(codes::unknown(TagTable::ValueKind, found)),
+        found => return r.unknown(TagTable::ValueKind, found),
     })
 }
 
@@ -917,7 +917,7 @@ fn write_measure(w: &mut W, measure: Measure) {
     w.flag(floor);
 }
 
-fn read_measure(r: &mut R<'_>) -> Result<Measure, BytesError> {
+fn read_measure(r: &mut R<'_>) -> ReadResult<Measure> {
     let side = r.u8()?;
     let floor = r.flag()?;
     Ok(Measure { side, floor })
@@ -942,7 +942,7 @@ pub(super) fn write_arm_prop(w: &mut W, row: &ArmPropRow) -> Result<(), BytesErr
     Ok(())
 }
 
-pub(super) fn read_arm_prop(r: &mut R<'_>) -> Result<ArmPropRow, BytesError> {
+pub(super) fn read_arm_prop(r: &mut R<'_>) -> ReadResult<ArmPropRow> {
     let arm = read_id(r)?;
     let fill = match r.u8()? {
         codes::arm_prop_fill::VALUE => ArmPropFill::Value(read_code(r)?),
@@ -951,7 +951,7 @@ pub(super) fn read_arm_prop(r: &mut R<'_>) -> Result<ArmPropRow, BytesError> {
             let values = read_rows(r)?;
             ArmPropFill::Action { does, values }
         }
-        found => return Err(codes::unknown(TagTable::ArmPropFill, found)),
+        found => return r.unknown(TagTable::ArmPropFill, found),
     };
     Ok(ArmPropRow { arm, fill })
 }
@@ -964,7 +964,7 @@ pub(super) fn write_handed(w: &mut W, row: &HandedRow) -> Result<(), BytesError>
     Ok(())
 }
 
-pub(super) fn read_handed(r: &mut R<'_>) -> Result<HandedRow, BytesError> {
+pub(super) fn read_handed(r: &mut R<'_>) -> ReadResult<HandedRow> {
     let fill = read_id(r)?;
     let body = read_code(r)?;
     Ok(HandedRow { fill, body })
@@ -987,7 +987,7 @@ pub(super) fn write_input(w: &mut W, row: &InputRow) -> Result<(), BytesError> {
     Ok(())
 }
 
-pub(super) fn read_input(r: &mut R<'_>) -> Result<InputRow, BytesError> {
+pub(super) fn read_input(r: &mut R<'_>) -> ReadResult<InputRow> {
     let component = read_id(r)?;
     let object = read_id(r)?;
     let input = read_id(r)?;
@@ -1021,7 +1021,7 @@ pub(super) fn write_engine_event(w: &mut W, row: &EngineEventRow) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn read_engine_event(r: &mut R<'_>) -> Result<EngineEventRow, BytesError> {
+pub(super) fn read_engine_event(r: &mut R<'_>) -> ReadResult<EngineEventRow> {
     let component = read_id(r)?;
     let object = read_id(r)?;
     let event = read_id(r)?;
@@ -1046,7 +1046,7 @@ pub(super) fn write_event_argument(w: &mut W, row: &EventArgumentRow) -> Result<
     Ok(())
 }
 
-pub(super) fn read_event_argument(r: &mut R<'_>) -> Result<EventArgumentRow, BytesError> {
+pub(super) fn read_event_argument(r: &mut R<'_>) -> ReadResult<EventArgumentRow> {
     let event = read_id(r)?;
     let body = read_code(r)?;
     Ok(EventArgumentRow { event, body })
@@ -1071,11 +1071,11 @@ pub(super) fn write_route(w: &mut W, row: &RouteRow) -> Result<(), BytesError> {
     Ok(())
 }
 
-pub(super) fn read_route(r: &mut R<'_>) -> Result<RouteRow, BytesError> {
+pub(super) fn read_route(r: &mut R<'_>) -> ReadResult<RouteRow> {
     let name = read_id(r)?;
     let component = read_id(r)?;
-    let presentation = codes::presentation_of(r.u8()?)?;
-    let close = r.optional(read_id)?;
+    let presentation = r.tag(TagTable::Presentation, codes::presentation_of)?;
+    let close = read_opt_id(r)?;
     let props = read_rows(r)?;
     Ok(RouteRow {
         name,
@@ -1094,7 +1094,7 @@ pub(super) fn write_route_prop(w: &mut W, row: &RoutePropRow) -> Result<(), Byte
     Ok(())
 }
 
-pub(super) fn read_route_prop(r: &mut R<'_>) -> Result<RoutePropRow, BytesError> {
+pub(super) fn read_route_prop(r: &mut R<'_>) -> ReadResult<RoutePropRow> {
     let route = read_id(r)?;
     let fill = read_fill(r)?;
     Ok(RoutePropRow { route, fill })
@@ -1116,11 +1116,11 @@ pub(super) fn write_router(w: &mut W, router: &Router) {
     }
 }
 
-pub(super) fn read_router(r: &mut R<'_>) -> Result<Router, BytesError> {
+pub(super) fn read_router(r: &mut R<'_>) -> ReadResult<Router> {
     let slot = read_id(r)?;
-    let location = r.optional(read_id)?;
-    let notfound = r.optional(read_id)?;
-    let navigate = r.optional(read_id)?;
+    let location = read_opt_id(r)?;
+    let notfound = read_opt_id(r)?;
+    let navigate = read_opt_id(r)?;
     Ok(Router { slot, location, notfound, navigate })
 }
 
@@ -1175,29 +1175,29 @@ pub(super) fn write_stack_route(w: &mut W, row: &StackRouteRow) -> Result<(), By
     Ok(())
 }
 
-pub(super) fn read_stack_route(r: &mut R<'_>) -> Result<StackRouteRow, BytesError> {
+pub(super) fn read_stack_route(r: &mut R<'_>) -> ReadResult<StackRouteRow> {
     let name = read_id(r)?;
     let path = read_id(r)?;
     let params = read_rows(r)?;
     let component = read_id(r)?;
-    let presentation = codes::presentation_of(r.u8()?)?;
+    let presentation = r.tag(TagTable::Presentation, codes::presentation_of)?;
     let detents = read_rows(r)?;
     let swipe = match r.u8()? {
         codes::swipe::UNSAID => Swipe::Unsaid,
         codes::swipe::NONE => Swipe::None,
         codes::swipe::CONTROL => {
             let id = read_id(r)?;
-            let mode = codes::swipe_mode_of(r.u8()?)?;
+            let mode = r.tag(TagTable::SwipeMode, codes::swipe_mode_of)?;
             Swipe::Control { id, mode }
         }
-        found => return Err(codes::unknown(TagTable::Swipe, found)),
+        found => return r.unknown(TagTable::Swipe, found),
     };
     let props = read_rows(r)?;
-    let parent = r.optional(read_id)?;
-    let fills = r.list("fills", MAX_ROUTE_PARAMS, 1, |r| r.u8())?;
-    let presentationend = r.optional(read_id)?;
+    let parent = read_opt_id(r)?;
+    let fills = r.list("fills", MAX_ROUTE_PARAMS, 1, R::u8)?;
+    let presentationend = read_opt_id(r)?;
     let timing = r.optional(super::scene::read_presentation_timing)?;
-    let surface = codes::route_surface_of(r.u8()?)?;
+    let surface = r.tag(TagTable::RouteSurface, codes::route_surface_of)?;
     Ok(StackRouteRow {
         name,
         path,
@@ -1223,7 +1223,7 @@ pub(super) fn write_path_param(w: &mut W, row: &PathParamRow) -> Result<(), Byte
     Ok(())
 }
 
-pub(super) fn read_path_param(r: &mut R<'_>) -> Result<PathParamRow, BytesError> {
+pub(super) fn read_path_param(r: &mut R<'_>) -> ReadResult<PathParamRow> {
     let route = read_id(r)?;
     let name = read_id(r)?;
     Ok(PathParamRow { route, name })
@@ -1250,7 +1250,7 @@ pub(super) fn write_detent_row(w: &mut W, row: &DetentRow) -> Result<(), BytesEr
     Ok(())
 }
 
-pub(super) fn read_detent_row(r: &mut R<'_>) -> Result<DetentRow, BytesError> {
+pub(super) fn read_detent_row(r: &mut R<'_>) -> ReadResult<DetentRow> {
     let route = read_id(r)?;
     let detent = match r.u8()? {
         codes::detent::MEDIUM => Detent::Medium,
@@ -1258,7 +1258,7 @@ pub(super) fn read_detent_row(r: &mut R<'_>) -> Result<DetentRow, BytesError> {
         codes::detent::POINTS => Detent::Points(r.float()?),
         codes::detent::PERCENT => Detent::Percent(r.float()?),
         codes::detent::FIT_CONTENT => Detent::FitContent,
-        found => return Err(codes::unknown(TagTable::Detent, found)),
+        found => return r.unknown(TagTable::Detent, found),
     };
     Ok(DetentRow { route, detent })
 }
@@ -1271,7 +1271,7 @@ pub(super) fn write_stack_prop(w: &mut W, row: &StackPropRow) -> Result<(), Byte
     Ok(())
 }
 
-pub(super) fn read_stack_prop(r: &mut R<'_>) -> Result<StackPropRow, BytesError> {
+pub(super) fn read_stack_prop(r: &mut R<'_>) -> ReadResult<StackPropRow> {
     let route = read_id(r)?;
     let fill = read_fill(r)?;
     Ok(StackPropRow { route, fill })
@@ -1304,7 +1304,7 @@ pub(super) fn write_swipe_control(w: &mut W, row: &SwipeControlRow) -> Result<()
     Ok(())
 }
 
-pub(super) fn read_swipe_control(r: &mut R<'_>) -> Result<SwipeControlRow, BytesError> {
+pub(super) fn read_swipe_control(r: &mut R<'_>) -> ReadResult<SwipeControlRow> {
     let component = read_id(r)?;
     let id = read_id(r)?;
     let object = read_id(r)?;
@@ -1314,7 +1314,7 @@ pub(super) fn read_swipe_control(r: &mut R<'_>) -> Result<SwipeControlRow, Bytes
         codes::swipe_disabled::NEVER => SwipeDisabled::Never,
         codes::swipe_disabled::ALWAYS => SwipeDisabled::Always,
         codes::swipe_disabled::BOUND => SwipeDisabled::Bound(read_id(r)?),
-        found => return Err(codes::unknown(TagTable::SwipeDisabled, found)),
+        found => return r.unknown(TagTable::SwipeDisabled, found),
     };
     Ok(SwipeControlRow {
         component,
@@ -1335,7 +1335,7 @@ pub(super) fn write_swipe_side(w: &mut W, row: &SwipeSideRow) -> Result<(), Byte
     Ok(())
 }
 
-pub(super) fn read_swipe_side(r: &mut R<'_>) -> Result<SwipeSideRow, BytesError> {
+pub(super) fn read_swipe_side(r: &mut R<'_>) -> ReadResult<SwipeSideRow> {
     let control = read_id(r)?;
     let region = read_id(r)?;
     let arm = r.u32()?;
@@ -1357,7 +1357,7 @@ pub(super) fn write_island(w: &mut W, row: &IslandRow) -> Result<(), BytesError>
     Ok(())
 }
 
-pub(super) fn read_island(r: &mut R<'_>) -> Result<IslandRow, BytesError> {
+pub(super) fn read_island(r: &mut R<'_>) -> ReadResult<IslandRow> {
     let component = read_id(r)?;
     let object = read_id(r)?;
     let control_kind = r.u8()?;
@@ -1389,7 +1389,7 @@ pub(super) fn write_handler(w: &mut W, row: &HandlerRow) -> Result<(), BytesErro
     Ok(())
 }
 
-pub(super) fn read_handler(r: &mut R<'_>) -> Result<HandlerRow, BytesError> {
+pub(super) fn read_handler(r: &mut R<'_>) -> ReadResult<HandlerRow> {
     let component = read_id(r)?;
     let object = read_id(r)?;
     let event = read_id(r)?;
@@ -1414,7 +1414,7 @@ pub(super) fn write_argument(w: &mut W, row: &ArgumentRow) -> Result<(), BytesEr
     Ok(())
 }
 
-pub(super) fn read_argument(r: &mut R<'_>) -> Result<ArgumentRow, BytesError> {
+pub(super) fn read_argument(r: &mut R<'_>) -> ReadResult<ArgumentRow> {
     let handler = read_id(r)?;
     let body = read_code(r)?;
     Ok(ArgumentRow { handler, body })
@@ -1491,34 +1491,34 @@ pub(super) fn write_entry(w: &mut W, row: &EntryRow) -> Result<(), BytesError> {
     Ok(())
 }
 
-pub(super) fn read_entry(r: &mut R<'_>) -> Result<EntryRow, BytesError> {
-    let starts = codes::place_of(r.u8()?)?;
+pub(super) fn read_entry(r: &mut R<'_>) -> ReadResult<EntryRow> {
+    let starts = r.tag(TagTable::Place, codes::place_of)?;
     let on = match r.u8()? {
         codes::on::EVENT => On::Event(read_id(r)?),
         codes::on::BECOMES => On::Becomes(read_id(r)?),
         codes::on::BECOMES_NOT => On::BecomesNot(read_id(r)?),
         codes::on::API => On::Api,
-        codes::on::REST => On::Rest(r.optional(read_id)?),
-        found => return Err(codes::unknown(TagTable::On, found)),
+        codes::on::REST => On::Rest(read_opt_id(r)?),
+        found => return r.unknown(TagTable::On, found),
     };
     let if_ = r.optional(read_code)?;
     let frequency = match r.u8()? {
         codes::frequency::ALWAYS => Frequency::Always,
         codes::frequency::ONCE => Frequency::Once,
         codes::frequency::EVERY => Frequency::Every(r.i64()?),
-        found => return Err(codes::unknown(TagTable::Frequency, found)),
+        found => return r.unknown(TagTable::Frequency, found),
     };
     let action = read_id(r)?;
     let exits = read_rows(r)?;
-    let within = r.optional(|r| r.i64())?;
-    let else_ = r.optional(read_id)?;
+    let within = r.optional(R::i64)?;
+    let else_ = read_opt_id(r)?;
     let answers = r.optional(|r| {
         let send = read_id(r)?;
-        let answer = r.optional(read_id)?;
+        let answer = read_opt_id(r)?;
         Ok(Answers { send, answer })
     })?;
     let wait_reads = read_rows(r)?;
-    let entry_surface = codes::entry_surface_of(r.u8()?)?;
+    let entry_surface = r.tag(TagTable::EntrySurface, codes::entry_surface_of)?;
     Ok(EntryRow {
         starts,
         on,
@@ -1541,7 +1541,7 @@ pub(super) fn write_entry_wait_read(w: &mut W, row: &EntryWaitReadRow) -> Result
     Ok(())
 }
 
-pub(super) fn read_entry_wait_read(r: &mut R<'_>) -> Result<EntryWaitReadRow, BytesError> {
+pub(super) fn read_entry_wait_read(r: &mut R<'_>) -> ReadResult<EntryWaitReadRow> {
     let entry = read_id(r)?;
     let read = read_id(r)?;
     Ok(EntryWaitReadRow { entry, read })
@@ -1554,7 +1554,7 @@ pub(super) fn write_goal(w: &mut W, goal: &PlanGoal) {
     w.i64(*within_ms);
 }
 
-pub(super) fn read_goal(r: &mut R<'_>) -> Result<PlanGoal, BytesError> {
+pub(super) fn read_goal(r: &mut R<'_>) -> ReadResult<PlanGoal> {
     let event = read_id(r)?;
     let within_ms = r.i64()?;
     Ok(PlanGoal { event, within_ms })
@@ -1568,7 +1568,7 @@ pub(super) fn write_exit(w: &mut W, row: &ExitRow) -> Result<(), BytesError> {
     Ok(())
 }
 
-pub(super) fn read_exit(r: &mut R<'_>) -> Result<ExitRow, BytesError> {
+pub(super) fn read_exit(r: &mut R<'_>) -> ReadResult<ExitRow> {
     let entry = read_id(r)?;
     let condition = read_code(r)?;
     Ok(ExitRow { entry, condition })
@@ -1590,11 +1590,11 @@ fn write_does(w: &mut W, does: Does) {
     }
 }
 
-fn read_does(r: &mut R<'_>) -> Result<Does, BytesError> {
+fn read_does(r: &mut R<'_>) -> ReadResult<Does> {
     Ok(match r.u8()? {
         codes::does::ACTION => Does::Action(r.u16()?),
         codes::does::PROP => Does::Prop(r.u16()?),
-        found => return Err(codes::unknown(TagTable::Does, found)),
+        found => return r.unknown(TagTable::Does, found),
     })
 }
 
@@ -1615,7 +1615,7 @@ fn write_fill(w: &mut W, fill: Fill) {
     }
 }
 
-fn read_fill(r: &mut R<'_>) -> Result<Fill, BytesError> {
+fn read_fill(r: &mut R<'_>) -> ReadResult<Fill> {
     Ok(match r.u8()? {
         codes::fill::VALUE => Fill::Value(read_code(r)?),
         codes::fill::ACTION => {
@@ -1623,6 +1623,6 @@ fn read_fill(r: &mut R<'_>) -> Result<Fill, BytesError> {
             let leading = read_rows(r)?;
             Fill::Action { action, leading }
         }
-        found => return Err(codes::unknown(TagTable::Fill, found)),
+        found => return r.unknown(TagTable::Fill, found),
     })
 }

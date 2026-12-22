@@ -11,31 +11,24 @@
 use crate::ids::RowId;
 use crate::known::{FactCall, Schedule};
 use crate::limits::{MAX_KNOWN_SIZE, MAX_TASKS};
-use crate::load::{Malformed, Meter, Problem, Table, malformed};
+use crate::load::{LoadResult, Meter, Problem, Table};
 use crate::tables::{Tables, TypeKind};
 use crate::value::Value;
 
-pub(crate) fn check_known_rows(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+pub(crate) fn check_known_rows(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     let strings = t.strings.len();
     let types = t.types.len();
-    let need = |ok: bool, table: Table, row: usize, field: &'static str| {
-        if ok {
-            Ok(())
-        } else {
-            Err(malformed(table, row, field, Problem::OutOfRange))
-        }
-    };
 
     for (row, derive) in t.derives.iter().enumerate() {
         meter.charge(1, Table::Derives, row)?;
         if derive.fact && !matches!(t.type_kind(derive.ty), Some(TypeKind::Boolean)) {
-            return Err(malformed(Table::Derives, row, "fact", Problem::WrongKind));
+            return meter.fail(Table::Derives, row, "fact", Problem::WrongKind);
         }
     }
     for (row, resource) in t.resources.iter().enumerate() {
         meter.charge(1, Table::Resources, row)?;
-        need(resource.name.index() < strings, Table::Resources, row, "name")?;
-        need(resource.ty.index() < types, Table::Resources, row, "type")?;
+        meter.need(resource.name.index() < strings, Table::Resources, row, "name")?;
+        meter.need(resource.ty.index() < types, Table::Resources, row, "type")?;
     }
     // A new record knows `here`, `clear`, each resource loading and each
     // fact at its starting value.
@@ -44,14 +37,14 @@ pub(crate) fn check_known_rows(t: &Tables, meter: &mut Meter) -> Result<(), Malf
     let mut known: u64 = 2u64.saturating_add(t.resources.len() as u64);
     if known > u64::from(MAX_KNOWN_SIZE) {
         let row = (MAX_KNOWN_SIZE as usize).saturating_sub(2);
-        return Err(malformed(Table::Resources, row, "size", Problem::TooLarge));
+        return meter.fail(Table::Resources, row, "size", Problem::TooLarge);
     }
     for (row, fact) in t.facts.iter().enumerate() {
         meter.charge(1, Table::Facts, row)?;
-        need(fact.name.index() < strings, Table::Facts, row, "name")?;
-        need(fact.ty.index() < types, Table::Facts, row, "type")?;
+        meter.need(fact.name.index() < strings, Table::Facts, row, "name")?;
+        meter.need(fact.ty.index() < types, Table::Facts, row, "type")?;
         let Some(start) = t.data.get(fact.start.index()) else {
-            return Err(malformed(Table::Facts, row, "start", Problem::OutOfRange));
+            return meter.fail(Table::Facts, row, "start", Problem::OutOfRange);
         };
         // Measuring stops at the size limit, and every constant was
         // admitted by `check_size`, so this is bounded by the constant's
@@ -59,33 +52,33 @@ pub(crate) fn check_known_rows(t: &Tables, meter: &mut Meter) -> Result<(), Malf
         let size = start.measure().map_or(u32::MAX, |m| m.size);
         meter.charge((size as usize).saturating_mul(2), Table::Facts, row)?;
         if !t.fits(start, fact.ty) {
-            return Err(malformed(Table::Facts, row, "start", Problem::WrongKind));
+            return meter.fail(Table::Facts, row, "start", Problem::WrongKind);
         }
         known = known.saturating_add(1).saturating_add(u64::from(size));
         if known > u64::from(MAX_KNOWN_SIZE) {
-            return Err(malformed(Table::Facts, row, "start", Problem::TooLarge));
+            return meter.fail(Table::Facts, row, "start", Problem::TooLarge);
         }
         if let Some(call) = &fact.call {
             check_call(t, call, row, meter)?;
         }
     }
     if t.tasks.len() > MAX_TASKS as usize {
-        return Err(malformed(Table::Tasks, MAX_TASKS as usize, "size", Problem::TooLarge));
+        return meter.fail(Table::Tasks, MAX_TASKS as usize, "size", Problem::TooLarge);
     }
     for (row, task) in t.tasks.iter().enumerate() {
         meter.charge(1, Table::Tasks, row)?;
-        need(task.name.index() < strings, Table::Tasks, row, "name")?;
+        meter.need(task.name.index() < strings, Table::Tasks, row, "name")?;
         // A length is more than zero: `every` of none could never move on,
         // and an `after` of none is `change`.
         if let Schedule::After(ms) | Schedule::Every(ms) = task.schedule
             && ms <= 0
         {
-            return Err(malformed(Table::Tasks, row, "schedule", Problem::OutOfRange));
+            return meter.fail(Table::Tasks, row, "schedule", Problem::OutOfRange);
         }
-        need(task.action.index() < t.actions.len(), Table::Tasks, row, "action")?;
+        meter.need(task.action.index() < t.actions.len(), Table::Tasks, row, "action")?;
         // A task hands its action nothing.
         if t.params(task.action).is_none_or(|params| !params.is_empty()) {
-            return Err(malformed(Table::Tasks, row, "action", Problem::WrongCount));
+            return meter.fail(Table::Tasks, row, "action", Problem::WrongCount);
         }
     }
     Ok(())
@@ -95,25 +88,24 @@ pub(crate) fn check_known_rows(t: &Tables, meter: &mut Meter) -> Result<(), Malf
 /// and its arguments a range of the data pool with one value for each
 /// parameter, each of the parameter's type, where a parameter of type
 /// `option<T>` is given a value of `T` or `none`.
-fn check_call(t: &Tables, call: &FactCall, row: usize, meter: &mut Meter) -> Result<(), Malformed> {
-    let refused = |field: &'static str, problem: Problem| Err(malformed(Table::Facts, row, field, problem));
+fn check_call(t: &Tables, call: &FactCall, row: usize, meter: &mut Meter) -> LoadResult<()> {
     if call.library.index() >= t.strings.len() {
-        return refused("call.library", Problem::OutOfRange);
+        return meter.fail(Table::Facts, row, "call.library", Problem::OutOfRange);
     }
     if call.function.index() >= t.strings.len() {
-        return refused("call.function", Problem::OutOfRange);
+        return meter.fail(Table::Facts, row, "call.function", Problem::OutOfRange);
     }
     if call.params.index() >= t.types.len() {
-        return refused("call.params", Problem::OutOfRange);
+        return meter.fail(Table::Facts, row, "call.params", Problem::OutOfRange);
     }
     let Some(params) = t.fields_of(call.params) else {
-        return refused("call.params", Problem::WrongKind);
+        return meter.fail(Table::Facts, row, "call.params", Problem::WrongKind);
     };
     let Some(arguments) = t.leading(call.arguments) else {
-        return refused("call.arguments", Problem::OutOfRange);
+        return meter.fail(Table::Facts, row, "call.arguments", Problem::OutOfRange);
     };
     if arguments.len() != params.len() {
-        return refused("call.arguments", Problem::WrongCount);
+        return meter.fail(Table::Facts, row, "call.arguments", Problem::WrongCount);
     }
     for (argument, param) in arguments.iter().zip(params) {
         // Every constant was measured by `check_size`, so fitting walks no
@@ -126,7 +118,7 @@ fn check_call(t: &Tables, call: &FactCall, row: usize, meter: &mut Meter) -> Res
             (_, argument) => t.fits(argument, param.ty),
         };
         if !fits {
-            return refused("call.arguments", Problem::WrongKind);
+            return meter.fail(Table::Facts, row, "call.arguments", Problem::WrongKind);
         }
     }
     Ok(())

@@ -365,6 +365,15 @@ fn parse_luau_pulse_table(
     parse_luau_pulse_fields(at_val, dur_val, int_val)
 }
 
+#[cfg(feature = "scripting-luau")]
+#[cold]
+#[inline(never)]
+fn haptic_max_pulses_err() -> nux_luau_vm::HostError {
+    haptic_host_err(format!(
+        "haptic() accepts at most {MAX_SCRIPT_HAPTIC_PULSES_PER_CALL} pulses per call"
+    ))
+}
+
 /// Shared Luau argument parser for built-in `<canvas>` `context:haptic(...)`
 /// and `<scene3d>` `scene:haptic(...)`.
 ///
@@ -413,18 +422,14 @@ pub(crate) fn parse_luau_haptic_args(
             let first_elem: Value = tbl.get(ctx, 1i64).map_err(HostError::from)?;
             if !first_elem.is_nil() {
                 if tbl.raw_len(ctx).map_err(HostError::from)? > MAX_SCRIPT_HAPTIC_PULSES_PER_CALL {
-                    return Err(haptic_host_err(format!(
-                        "haptic() accepts at most {MAX_SCRIPT_HAPTIC_PULSES_PER_CALL} pulses per call"
-                    )));
+                    return Err(haptic_max_pulses_err());
                 }
                 let mut pulses = Vec::new();
                 let mut idx: i64 = 1;
                 let mut cur = first_elem;
                 while !cur.is_nil() {
                     if (idx as usize) > MAX_SCRIPT_HAPTIC_PULSES_PER_CALL {
-                        return Err(haptic_host_err(format!(
-                            "haptic() accepts at most {MAX_SCRIPT_HAPTIC_PULSES_PER_CALL} pulses per call"
-                        )));
+                        return Err(haptic_max_pulses_err());
                     }
                     let Value::Table(pulse_tbl) = cur else {
                         return Err(haptic_host_err(format!(

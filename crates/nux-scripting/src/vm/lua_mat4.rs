@@ -4,7 +4,7 @@
 
 #[path = "lua_mat4_safe.rs"]
 mod safe;
-pub(super) use safe::install_mat4_global;
+pub(super) use safe::install_mat4_vm;
 
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, // column 0

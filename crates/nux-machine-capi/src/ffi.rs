@@ -805,6 +805,7 @@ fn row_kind(row: &Row) -> u32 {
 }
 
 /// Catch a panic in `body`: the call returns `NUX_MACHINE_PANICKED`.
+#[inline(always)]
 pub fn ffi_guard(body: impl FnOnce() -> u32) -> u32 {
     catch_unwind(AssertUnwindSafe(body)).unwrap_or(NUX_MACHINE_PANICKED)
 }
@@ -861,6 +862,7 @@ fn enter_plan(plan: *const NuxMachinePlan) -> Result<PlanEntered, u32> {
     Ok(PlanEntered { address })
 }
 
+#[inline(always)]
 fn reading_plan(plan: *const NuxMachinePlan, body: impl FnOnce(&OpenedPlan) -> u32) -> u32 {
     let _entered = match enter_plan(plan) {
         Ok(entered) => entered,
@@ -936,6 +938,7 @@ fn enter(session: *const NuxMachineSession) -> Result<Entered, u32> {
 }
 
 /// Run `body` on the session at `session` as C holds it, entered.
+#[inline(always)]
 fn with_held(session: *mut NuxMachineSession, body: impl FnOnce(&mut NuxMachineSession) -> u32) -> u32 {
     let entered = match enter(session) {
         Ok(entered) => entered,
@@ -951,8 +954,14 @@ fn with_held(session: *mut NuxMachineSession, body: impl FnOnce(&mut NuxMachineS
 }
 
 /// Run `body` on the session at `session`, entered.
+#[inline(always)]
 fn with_session(session: *mut NuxMachineSession, body: impl FnOnce(&mut Session) -> u32) -> u32 {
     with_held(session, |held| body(&mut held.session))
+}
+
+#[inline(never)]
+fn begin_delivery(s: &mut Session) -> Result<Delivery<'_>, u32> {
+    s.delivery().map_err(status)
 }
 
 /// Run `body` as a call that delivers something to the session at
@@ -962,10 +971,11 @@ fn with_session(session: *mut NuxMachineSession, body: impl FnOnce(&mut Session)
 /// to this, and it is the only way an export reaches a [`Delivery`], whose
 /// every way of delivering leaves what a delivery leaves and gives its
 /// fault itself ([`Delivery`]'s gate).
+#[inline(always)]
 fn delivering(session: *mut NuxMachineSession, body: impl FnOnce(Delivery<'_>) -> u32) -> u32 {
-    with_session(session, |s| match s.delivery() {
+    with_session(session, |s| match begin_delivery(s) {
         Ok(delivery) => body(delivery),
-        Err(found) => status(found),
+        Err(code) => code,
     })
 }
 
@@ -1005,6 +1015,7 @@ fn number_of(session: *const NuxMachineSession) -> Option<u64> {
 }
 
 /// Run `body` on the session at `session`, entered, to read it.
+#[inline(always)]
 fn reading(session: *const NuxMachineSession, body: impl FnOnce(&Session) -> u32) -> u32 {
     let entered = match enter(session) {
         Ok(entered) => entered,

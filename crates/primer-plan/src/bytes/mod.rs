@@ -553,8 +553,222 @@ const TYPE_BYTES: usize = 1;
 const TEXT_BYTES: usize = 4;
 
 /// The reader and writer of a plan's bytes.
-type R<'a> = Reader<'a, BytesError>;
+type R<'a> = PlanReader<'a>;
+type ReadResult<T> = Result<T, ()>;
 type W = Writer<BytesError>;
+
+/// Internal compact-error plan decoder storing any [`BytesError`] out-of-line
+/// so every internal `read_*` helper returns `Result<T, ()>` in registers
+/// rather than copying a 24-byte `BytesError` across ~700 `?` sites.
+pub(super) struct PlanReader<'a> {
+    bytes: &'a [u8],
+    err: Option<BytesError>,
+}
+
+impl<'a> PlanReader<'a> {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, err: None }
+    }
+
+    pub(super) fn left(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn fail<T>(&mut self, err: BytesError) -> ReadResult<T> {
+        self.err = Some(err);
+        Err(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_form<T>(&mut self, err: FormError) -> ReadResult<T> {
+        self.err = Some(err.into());
+        Err(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unknown<T>(&mut self, table: TagTable, found: u8) -> ReadResult<T> {
+        self.fail(BytesError::UnknownTag { table, found })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn take_err(self) -> BytesError {
+        self.err.unwrap_or(BytesError::NotPlan)
+    }
+
+    #[inline(never)]
+    pub(super) fn finish(mut self) -> Result<(), BytesError> {
+        match read::raw_finish(self.bytes) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.err = Some(e.into());
+                Err(self.take_err())
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn array4(&mut self) -> ReadResult<[u8; 4]> {
+        let taken = match read::raw_take(&mut self.bytes, 4) {
+            Ok(taken) => taken,
+            Err(e) => return self.fail_form(e),
+        };
+        match <[u8; 4]>::try_from(taken) {
+            Ok(arr) => Ok(arr),
+            Err(_) => self.fail(BytesError::Truncated { needed: 4, left: 0 }),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn u8(&mut self) -> ReadResult<u8> {
+        match read::raw_u8(&mut self.bytes) {
+            Ok(v) => Ok(v),
+            Err(e) => self.fail_form(e),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn u16(&mut self) -> ReadResult<u16> {
+        match read::raw_u16(&mut self.bytes) {
+            Ok(v) => Ok(v),
+            Err(e) => self.fail_form(e),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn u32(&mut self) -> ReadResult<u32> {
+        match read::raw_u32(&mut self.bytes) {
+            Ok(v) => Ok(v),
+            Err(e) => self.fail_form(e),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn i64(&mut self) -> ReadResult<i64> {
+        match read::raw_i64(&mut self.bytes) {
+            Ok(v) => Ok(v),
+            Err(e) => self.fail_form(e),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn float(&mut self) -> ReadResult<f64> {
+        match read::raw_u64(&mut self.bytes) {
+            Ok(bits) => Ok(f64::from_bits(bits)),
+            Err(e) => self.fail_form(e),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn flag(&mut self) -> ReadResult<bool> {
+        match read::raw_flag(&mut self.bytes) {
+            Ok(v) => Ok(v),
+            Err(e) => self.fail_form(e),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn len(&mut self, field: &'static str, most: u32, each: usize) -> ReadResult<usize> {
+        match read::raw_len(&mut self.bytes, field, most, each) {
+            Ok(v) => Ok(v),
+            Err(e) => self.fail_form(e),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn text(&mut self, field: &'static str, most: u32) -> ReadResult<String> {
+        match read::raw_text(&mut self.bytes, field, most) {
+            Ok(v) => Ok(v),
+            Err(e) => self.fail_form(e),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn bytes(&mut self, field: &'static str, most: u32) -> ReadResult<Vec<u8>> {
+        match read::raw_bytes(&mut self.bytes, field, most) {
+            Ok(v) => Ok(v),
+            Err(e) => self.fail_form(e),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn value(&mut self) -> ReadResult<crate::value::Value> {
+        match value::read_at_form(&mut self.bytes, 1) {
+            Ok(v) => Ok(v),
+            Err(e) => self.fail_form(e),
+        }
+    }
+
+    #[inline]
+    pub(super) fn tag<T>(&mut self, table: TagTable, parse: fn(u8) -> Option<T>) -> ReadResult<T> {
+        let found = self.u8()?;
+        match parse(found) {
+            Some(v) => Ok(v),
+            None => self.unknown(table, found),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn optional_u32(&mut self) -> ReadResult<Option<u32>> {
+        if self.flag()? {
+            Ok(Some(self.u32()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn optional<T>(
+        &mut self,
+        inside: impl FnOnce(&mut Self) -> ReadResult<T>,
+    ) -> ReadResult<Option<T>> {
+        if self.flag()? {
+            inside(self).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn list<T>(
+        &mut self,
+        field: &'static str,
+        most: u32,
+        each: usize,
+        mut item: impl FnMut(&mut Self) -> ReadResult<T>,
+    ) -> ReadResult<Vec<T>> {
+        let mut items = Vec::new();
+        self.list_into(field, most, each, &mut items, |r| item(r))?;
+        Ok(items)
+    }
+
+    pub(super) fn list_into<T>(
+        &mut self,
+        field: &'static str,
+        most: u32,
+        each: usize,
+        out: &mut Vec<T>,
+        mut item: impl FnMut(&mut Self) -> ReadResult<T>,
+    ) -> ReadResult<()> {
+        let length = self.len(field, most, each)?;
+        out.reserve_exact(length.min(read::FIRST_ROOM));
+        for _ in 0..length {
+            out.push(item(self)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn rows_into<T>(
+        &mut self,
+        field: &'static str,
+        out: &mut Vec<T>,
+        item: fn(&mut Self) -> ReadResult<T>,
+    ) -> ReadResult<()> {
+        self.list_into(field, MOST_ROWS, ROW_BYTES, out, item)
+    }
+}
 
 /// Why a part of the form did not read, or would not write: what the
 /// reader, the writer and the value form give, before a format built on
@@ -712,10 +926,11 @@ pub fn encode_plan(tables: &Tables) -> Result<Vec<u8>, BytesError> {
 /// A plan's tables, from bytes. Load them with [`crate::Plan::load`] before
 /// using them.
 pub fn decode_plan(bytes: &[u8]) -> Result<Tables, BytesError> {
-    let mut r = R::new(bytes);
-    let tables = tables::read_plan(&mut r)?;
-    r.finish()?;
-    Ok(tables)
+    let mut r = PlanReader::new(bytes);
+    match tables::read_plan(&mut r) {
+        Ok(tables) => r.finish().map(|()| tables),
+        Err(()) => Err(r.take_err()),
+    }
 }
 
 /// A row number: a `u32`.
@@ -723,14 +938,14 @@ fn write_id<I: RowId>(w: &mut W, id: I) {
     w.u32(id.number());
 }
 
-#[inline(never)]
-fn read_id_raw(r: &mut R<'_>) -> Result<u32, BytesError> {
-    r.u32()
+#[inline]
+fn read_id<I: RowId>(r: &mut R<'_>) -> ReadResult<I> {
+    Ok(I::from_number(r.u32()?))
 }
 
 #[inline]
-fn read_id<I: RowId>(r: &mut R<'_>) -> Result<I, BytesError> {
-    Ok(I::from_number(read_id_raw(r)?))
+fn read_opt_id<I: RowId>(r: &mut R<'_>) -> ReadResult<Option<I>> {
+    Ok(r.optional_u32()?.map(I::from_number))
 }
 
 /// A range of rows: its first row, then how many.
@@ -746,14 +961,14 @@ fn write_rows<I: RowId>(w: &mut W, rows: Rows<I>) {
 }
 
 #[inline(never)]
-fn read_rows_raw(r: &mut R<'_>) -> Result<(u32, u32), BytesError> {
+fn read_rows_raw(r: &mut R<'_>) -> ReadResult<(u32, u32)> {
     let start = r.u32()?;
     let len = r.u32()?;
     Ok((start, len))
 }
 
 #[inline]
-fn read_rows<I: RowId>(r: &mut R<'_>) -> Result<Rows<I>, BytesError> {
+fn read_rows<I: RowId>(r: &mut R<'_>) -> ReadResult<Rows<I>> {
     let (start, len) = read_rows_raw(r)?;
     Ok(Rows::new(start, len))
 }
@@ -769,7 +984,7 @@ fn write_code(w: &mut W, code: Code) {
 }
 
 #[inline(never)]
-fn read_code(r: &mut R<'_>) -> Result<Code, BytesError> {
+fn read_code(r: &mut R<'_>) -> ReadResult<Code> {
     let start = r.u32()?;
     let len = r.u32()?;
     let locals = r.u16()?;

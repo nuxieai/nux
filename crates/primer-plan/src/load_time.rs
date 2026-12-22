@@ -43,7 +43,7 @@ use crate::compact_map::EncodedMap;
 
 use crate::ids::RowId;
 use crate::instr::Instr;
-use crate::load::{Among, Malformed, Meter, Owner, Problem, Reference, Time};
+use crate::load::{Among, LoadResult, Meter, Owner, Problem, Reference, Time};
 use crate::tables::Tables;
 
 /// What following one body found.
@@ -69,7 +69,7 @@ impl TimeUse {
 
 /// Run after every body has passed its own checks, so jumps, regions,
 /// locals, derive reads and stack depths are known to be in order.
-pub(crate) fn check_time(t: &Tables, bodies: &[Reference], meter: &mut Meter) -> Result<(), Malformed> {
+pub(crate) fn check_time(t: &Tables, bodies: &[Reference], meter: &mut Meter) -> LoadResult<()> {
     let mut found: EncodedMap<(u32, u32, u16), TimeUse> = EncodedMap::new();
     // The derives first, in row order (the list holds them so), since each
     // reads only earlier ones.
@@ -91,31 +91,26 @@ fn check(
     derive_marks: &[bool],
     found: &mut EncodedMap<(u32, u32, u16), TimeUse>,
     meter: &mut Meter,
-) -> Result<TimeUse, Malformed> {
-    let fail = |at: usize, problem: Problem| Malformed {
-        table: reference.table,
-        row: u32::try_from(reference.row).unwrap_or(u32::MAX),
-        field: reference.field,
-        at: Some(u32::try_from(at).unwrap_or(u32::MAX)),
-        problem,
-    };
+) -> LoadResult<TimeUse> {
     let code = reference.code;
     let key = (code.start, code.len, code.locals);
     let used = match found.get(&key) {
         Some(used) => *used,
         None => {
             let body = t.body(code).unwrap_or(&[]);
-            let used = follow(body, derive_marks, meter).ok_or_else(|| fail(0, Problem::TooMuchWork))?;
+            let Some(used) = follow(body, derive_marks, meter) else {
+                return reference.fail(meter, Some(0), Problem::TooMuchWork);
+            };
             found.insert(key, used);
             used
         }
     };
     if let Some(at) = used.misused {
-        return Err(fail(at, Problem::TimeMisused));
+        return reference.fail(meter, Some(at), Problem::TimeMisused);
     }
     if reference.time() == Time::Horizon {
         if let Some(at) = used.dropped {
-            return Err(fail(at, Problem::TimeDropped));
+            return reference.fail(meter, Some(at), Problem::TimeDropped);
         }
     }
     Ok(used)
@@ -377,7 +372,8 @@ mod tests {
         let time = |t: &Tables| {
             let mut meter = Meter::new(MAX_PLAN_SIZE);
             let bodies = bodies(t, &mut meter).unwrap();
-            check_time(t, &bodies, &mut meter)
+            let res = check_time(t, &bodies, &mut meter);
+            meter.finish(res)
         };
         time(&card(Table::Header)).unwrap();
         for (table, field) in [

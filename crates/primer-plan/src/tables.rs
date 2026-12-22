@@ -19,7 +19,7 @@ use crate::flow::{
 use crate::known::{FactRow, ResourceRow, TaskRow};
 use crate::instr::{Code, Instr};
 use crate::limits::{MAX_ENTRY_ID, MAX_VALUE_SIZE};
-use crate::load::{Malformed, Meter, Table};
+use crate::load::{Meter, Table};
 use crate::load_router::router_types;
 use crate::scene::{ComponentTransition, Hearing, SceneAsset, SharedElementRow};
 use crate::value::{Plain, Value};
@@ -1246,7 +1246,7 @@ impl Tables {
     /// for each pair of types, and for two enums of as many words, each of
     /// `other`'s words found among `one`'s (`holds_word`) at its
     /// size, 1 and its bytes, for each step of that search.
-    pub(crate) fn same_values(&self, one: TypeId, other: TypeId, meter: &mut Meter, table: Table, row: usize) -> Result<bool, Malformed> {
+    pub(crate) fn same_values(&self, one: TypeId, other: TypeId, meter: &mut Meter, table: Table, row: usize) -> crate::load::LoadResult<bool> {
         let mut pending = vec![(one, other, 0u32)];
         while let Some((one, other, depth)) = pending.pop() {
             meter.charge(1, table, row)?;

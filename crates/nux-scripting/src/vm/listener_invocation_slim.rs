@@ -183,17 +183,19 @@ fn pointer_event_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
     )
 }
 
+pub(super) fn install_pointer_event_vm(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    userdata_tags::install_global_table(
+        vm,
+        "PointerEvent",
+        &[("new", pointer_event_new)],
+        false,
+        true,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn install_pointer_event_global(lua: &Lua) -> Result<()> {
-    lua.with_vm(|vm| {
-        let mut install = || -> std::result::Result<(), vm::Error> {
-            let table = vm.create_table()?;
-            let new_fn = userdata_tags::create_guarded_host_function(vm, "new", pointer_event_new)?;
-            table.set(vm, "new", new_fn)?;
-            let globals = vm.globals()?;
-            globals.set(vm, "PointerEvent", table)
-        };
-        install().map_err(Error::from)
-    })
+    lua.with_vm(|vm| install_pointer_event_vm(vm).map_err(Error::from))
 }
 
 pub(super) fn listener_action_argument(

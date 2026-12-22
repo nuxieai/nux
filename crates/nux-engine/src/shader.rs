@@ -310,6 +310,22 @@ impl ShaderTable {
         &mut self,
         asset_id: u32,
         name: impl Into<String>,
+        artifact_bytes: Vec<u8>,
+        provenance: Option<GpuCanvasShaderProvenance>,
+    ) -> Result<ShaderInterface, String> {
+        self.register_shader_asset_with_provenance_inner(
+            asset_id,
+            name.into(),
+            artifact_bytes,
+            provenance,
+        )
+    }
+
+    #[inline(never)]
+    fn register_shader_asset_with_provenance_inner(
+        &mut self,
+        asset_id: u32,
+        name: String,
         mut artifact_bytes: Vec<u8>,
         provenance: Option<GpuCanvasShaderProvenance>,
     ) -> Result<ShaderInterface, String> {
@@ -326,7 +342,6 @@ impl ShaderTable {
             .decode_nux_interface()
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "shader asset has no NXIF hook interface section".to_owned())?;
-        let name = name.into();
         self.gpu_cache.invalidate_asset(asset_id);
         if !name.is_empty() {
             self.asset_names.insert(name.clone(), asset_id);

@@ -2,7 +2,7 @@
 //! plan's [`Header`].
 
 use super::{
-    BytesError, PLAN_FORMAT_VERSION, PLAN_MAGIC, PREFIX_LEN, R, W, codes, read_id, write_id,
+    BytesError, PLAN_FORMAT_VERSION, PLAN_MAGIC, PREFIX_LEN, R, ReadResult, TagTable, W, codes, read_id, write_id,
 };
 use crate::tables::Header;
 
@@ -28,20 +28,20 @@ pub(super) fn write_header(w: &mut W, header: &Header) {
 
 /// The header, past a magic and a known format version: it
 /// reads no further when either is not.
-pub(super) fn read_header(r: &mut R<'_>) -> Result<Header, BytesError> {
+pub(super) fn read_header(r: &mut R<'_>) -> ReadResult<Header> {
     let left = r.left();
     if left < PREFIX_LEN {
-        return Err(BytesError::Truncated {
+        return r.fail(BytesError::Truncated {
             needed: PREFIX_LEN,
             left,
         });
     }
-    if r.array::<4>()? != PLAN_MAGIC {
-        return Err(BytesError::NotPlan);
+    if r.array4()? != PLAN_MAGIC {
+        return r.fail(BytesError::NotPlan);
     }
     let found = r.u16()?;
     if found != PLAN_FORMAT_VERSION {
-        return Err(BytesError::UnknownVersion {
+        return r.fail(BytesError::UnknownVersion {
             found,
             known: PLAN_FORMAT_VERSION,
         });
@@ -51,7 +51,7 @@ pub(super) fn read_header(r: &mut R<'_>) -> Result<Header, BytesError> {
     let experience = read_id(r)?;
     let version = r.u32()?;
     let needs_server = r.flag()?;
-    let kind = codes::plan_kind_of(r.u8()?)?;
+    let kind = r.tag(TagTable::PlanKind, codes::plan_kind_of)?;
     Ok(Header {
         level,
         app,

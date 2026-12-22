@@ -7181,30 +7181,25 @@ impl Scene3dTable {
         let mut shadow_min = [f32::INFINITY; 3];
         let mut shadow_max = [f32::NEG_INFINITY; 3];
         let mut any_shadow_caster = false;
-        let mut expand_shadow_aabb = |bmin: [f32; 3], bmax: [f32; 3]| {
-            if bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()) {
-                for c in 0..3 {
-                    shadow_min[c] = shadow_min[c].min(bmin[c]);
-                    shadow_max[c] = shadow_max[c].max(bmax[c]);
-                }
-                any_shadow_caster = true;
-            }
-        };
         let mut receiver_min = [f32::INFINITY; 3];
         let mut receiver_max = [f32::NEG_INFINITY; 3];
         let mut any_shadow_receiver = false;
-        let mut expand_receiver_aabb = |bmin: [f32; 3], bmax: [f32; 3]| {
-            if bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()) {
-                for c in 0..3 {
-                    receiver_min[c] = receiver_min[c].min(bmin[c]);
-                    receiver_max[c] = receiver_max[c].max(bmax[c]);
-                }
-                any_shadow_receiver = true;
-            }
-        };
 
         let (key_color, fill_color, rim_color) = studio_rig_colors(w.environment);
         let clear_color = w.background.unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        let ubo_ctx = Scene3dFrameUboCtx {
+            view_proj,
+            shadow_view_proj,
+            camera_pos,
+            exposure: w.exposure,
+            frame_info: [w.elapsed_time, w.last_dt, width, height],
+            tone_mapping: (w.tone_mapping as u8) as f32,
+            key_color,
+            fill_color,
+            rim_color,
+            use_directional_shadow,
+            packed_lights,
+        };
 
         struct OwnedDraw {
             is_model: bool,
@@ -7230,6 +7225,94 @@ impl Scene3dTable {
             emissive_texture: Option<usize>,
             normal_texture: Option<usize>,
             occlusion_texture: Option<usize>,
+        }
+        impl OwnedDraw {
+            #[allow(clippy::too_many_arguments)]
+            fn simple(
+                is_contact_shadow: bool,
+                mesh_slot: Option<usize>,
+                ubo: [u8; SCENE3D_UBO_BYTE_SIZE],
+                shadow_ubo: [u8; SCENE3D_SHADOW_UBO_BYTE_SIZE],
+                blend_mode: Scene3dBlendMode,
+                double_sided: bool,
+                mirrored: bool,
+                cast_shadow: bool,
+                sort_depth: f32,
+                batch_slot: Option<usize>,
+                custom_instance_slot: Option<usize>,
+                instance_count: u32,
+                material_slot: Option<usize>,
+            ) -> Self {
+                Self {
+                    is_model: false,
+                    is_contact_shadow,
+                    model_asset_id: 0,
+                    prim_index: 0,
+                    mesh_slot,
+                    dyn_vert_slot: None,
+                    ubo,
+                    shadow_ubo,
+                    blend_mode,
+                    double_sided,
+                    mirrored,
+                    cast_shadow,
+                    sort_depth,
+                    batch_slot,
+                    custom_instance_slot,
+                    instance_count,
+                    material_slot,
+                    texture_asset_id: None,
+                    base_color_texture: None,
+                    metallic_roughness_texture: None,
+                    emissive_texture: None,
+                    normal_texture: None,
+                    occlusion_texture: None,
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn model(
+                asset_id: u32,
+                draw: &nux_model3d::bake::BakedDraw,
+                dyn_vert_slot: Option<usize>,
+                ubo: [u8; SCENE3D_UBO_BYTE_SIZE],
+                shadow_ubo: [u8; SCENE3D_SHADOW_UBO_BYTE_SIZE],
+                alpha_mode: u8,
+                double_sided: bool,
+                mirrored: bool,
+                cast_shadow: bool,
+                sort_depth: f32,
+                batch_slot: Option<usize>,
+                custom_instance_slot: Option<usize>,
+                instance_count: u32,
+                material_slot: Option<usize>,
+            ) -> Self {
+                Self {
+                    is_model: true,
+                    is_contact_shadow: false,
+                    model_asset_id: asset_id,
+                    prim_index: draw.mesh_index,
+                    mesh_slot: None,
+                    dyn_vert_slot,
+                    ubo,
+                    shadow_ubo,
+                    blend_mode: Scene3dBlendMode::from_alpha_mode(alpha_mode),
+                    double_sided,
+                    mirrored,
+                    cast_shadow,
+                    sort_depth,
+                    batch_slot,
+                    custom_instance_slot,
+                    instance_count,
+                    material_slot,
+                    texture_asset_id: Some(asset_id),
+                    base_color_texture: draw.base_color_texture,
+                    metallic_roughness_texture: draw.metallic_roughness_texture,
+                    emissive_texture: draw.emissive_texture,
+                    normal_texture: draw.normal_texture,
+                    occlusion_texture: draw.occlusion_texture,
+                }
+            }
         }
 
         // Compute aggregate dynamic/custom stream budget remaining after render targets,
@@ -7345,82 +7428,51 @@ impl Scene3dTable {
                     if use_directional_shadow {
                         let (bmin, bmax) = w.world_aabb[i];
                         if dir_cast_shadow && alpha_mode < 2 {
-                            expand_shadow_aabb(bmin, bmax);
+                            expand_aabb_finite(
+                                &mut shadow_min,
+                                &mut shadow_max,
+                                &mut any_shadow_caster,
+                                bmin,
+                                bmax,
+                            );
                         }
                         if receive_shadow {
-                            expand_receiver_aabb(bmin, bmax);
+                            expand_aabb_finite(
+                                &mut receiver_min,
+                                &mut receiver_max,
+                                &mut any_shadow_receiver,
+                                bmin,
+                                bmax,
+                            );
                         }
                     }
-                    let ubo = pack_scene3d_ubo(
-                        &view_proj,
+                    let (ubo, shadow_ubo) = ubo_ctx.pack_mesh_ubos(
                         &world_m,
-                        &shadow_view_proj,
-                        camera_pos,
-                        w.exposure,
-                        [w.elapsed_time, w.last_dt, width, height],
                         entity_tint,
-                        [0.0, 0.0, 0.0, 0.0],
-                        [
-                            0.5,
-                            alpha_cutoff,
-                            (w.tone_mapping as u8) as f32,
-                            alpha_mode as f32,
-                        ],
-                        key_color,
-                        fill_color,
-                        rim_color,
-                        [[0.0, 0.0, 1.0, 1.0]; 5],
-                        [0.0; 4],
-                        [0.0, 1.0, 1.0, 0.0],
-                        [0.0; 4],
-                        [
-                            if use_directional_shadow { 1.0 } else { 0.0 },
-                            0.0025,
-                            1.0 / 1024.0,
-                            if receive_shadow { 1.0 } else { 0.0 },
-                        ],
-                        &packed_lights,
-                    );
-                    let shadow_ubo = pack_shadow_ubo(
-                        &shadow_view_proj,
-                        &world_m,
-                        [0.0, 0.0, 1.0, 1.0],
                         alpha_mode,
                         alpha_cutoff,
-                        entity_tint[3],
-                        0.0,
-                        0,
+                        receive_shadow,
                     );
                     let world_center = model_math::transform_point(
                         &world_m,
                         w.meshes[mesh_slot].mesh.local_center,
                     );
                     let depth = view_depth(&view, world_center);
-                    owned_draws.push(OwnedDraw {
-                        is_model: false,
-                        is_contact_shadow: false,
-                        model_asset_id: 0,
-                        prim_index: 0,
-                        mesh_slot: Some(mesh_slot),
-                        dyn_vert_slot: None,
+                    owned_draws.push(OwnedDraw::simple(
+                        false,
+                        Some(mesh_slot),
                         ubo,
                         shadow_ubo,
-                        blend_mode: Scene3dBlendMode::from_alpha_mode(alpha_mode),
+                        Scene3dBlendMode::from_alpha_mode(alpha_mode),
                         double_sided,
-                        mirrored: entity_mirrored,
-                        cast_shadow: dir_cast_shadow,
-                        sort_depth: depth,
-                        batch_slot: None,
-                        custom_instance_slot: None,
-                        instance_count: 1,
-                        material_slot: mat_slot,
-                        texture_asset_id: None,
-                        base_color_texture: None,
-                        metallic_roughness_texture: None,
-                        emissive_texture: None,
-                        normal_texture: None,
-                        occlusion_texture: None,
-                    });
+                        entity_mirrored,
+                        dir_cast_shadow,
+                        depth,
+                        None,
+                        None,
+                        1,
+                        mat_slot,
+                    ));
                 }
                 EntityGeometrySource::Model {
                     asset_id,
@@ -7613,49 +7665,17 @@ impl Scene3dTable {
                                                     Some(cached_bounds),
                                                 )
                                             } else {
-                                                let morph_opt = (!prim_morphs.is_empty())
-                                                    .then_some(prim_morphs);
-                                                if let Ok((verts, _, center)) =
-                                                    bake_primitive_deformed(
+                                                if let Some((s, center, dbounds)) =
+                                                    bake_deformed_stream(
                                                         prim,
-                                                        morph_opt,
+                                                        prim_morphs,
                                                         Some(mats.as_slice()),
                                                         prim_vert_cap,
-                                                        MAX_BAKED_INDICES,
+                                                        &mut dyn_streams,
+                                                        &mut remaining_extra_bytes,
+                                                        &mut remaining_dynamic_vertices,
                                                     )
                                                 {
-                                                    let mut vb = Vec::with_capacity(
-                                                        verts.len() * PbrVertex::STRIDE_BYTES,
-                                                    );
-                                                    let mut dmin = [f32::INFINITY; 3];
-                                                    let mut dmax = [f32::NEG_INFINITY; 3];
-                                                    let mut dany = false;
-                                                    for v in &verts {
-                                                        vb.extend_from_slice(&v.to_le_bytes());
-                                                        if v.position.iter().all(|c| c.is_finite())
-                                                        {
-                                                            for c in 0..3 {
-                                                                dmin[c] =
-                                                                    dmin[c].min(v.position[c]);
-                                                                dmax[c] =
-                                                                    dmax[c].max(v.position[c]);
-                                                            }
-                                                            dany = true;
-                                                        }
-                                                    }
-                                                    let dbounds = if dany {
-                                                        (dmin, dmax)
-                                                    } else {
-                                                        ([-0.5; 3], [0.5; 3])
-                                                    };
-                                                    remaining_extra_bytes = remaining_extra_bytes
-                                                        .saturating_sub(vb.len() as u64);
-                                                    remaining_dynamic_vertices =
-                                                        (remaining_extra_bytes
-                                                            / (PbrVertex::STRIDE_BYTES as u64))
-                                                            as usize;
-                                                    let s = dyn_streams.len();
-                                                    dyn_streams.push(vb);
                                                     if let Some(key) = cache_key {
                                                         deformed_cache
                                                             .insert(key, (s, center, dbounds));
@@ -7707,45 +7727,19 @@ impl Scene3dTable {
                                                 Some(cached_bounds),
                                             )
                                         } else {
-                                            let morph_opt =
-                                                (!prim_morphs.is_empty()).then_some(prim_morphs);
                                             let prim_vert_cap =
                                                 remaining_dynamic_vertices.min(MAX_BAKED_VERTICES);
-                                            if let Ok((verts, _, center)) = bake_primitive_deformed(
-                                                prim,
-                                                morph_opt,
-                                                None,
-                                                prim_vert_cap,
-                                                MAX_BAKED_INDICES,
-                                            ) {
-                                                let mut vb = Vec::with_capacity(
-                                                    verts.len() * PbrVertex::STRIDE_BYTES,
-                                                );
-                                                let mut dmin = [f32::INFINITY; 3];
-                                                let mut dmax = [f32::NEG_INFINITY; 3];
-                                                let mut dany = false;
-                                                for v in &verts {
-                                                    vb.extend_from_slice(&v.to_le_bytes());
-                                                    if v.position.iter().all(|c| c.is_finite()) {
-                                                        for c in 0..3 {
-                                                            dmin[c] = dmin[c].min(v.position[c]);
-                                                            dmax[c] = dmax[c].max(v.position[c]);
-                                                        }
-                                                        dany = true;
-                                                    }
-                                                }
-                                                let dbounds = if dany {
-                                                    (dmin, dmax)
-                                                } else {
-                                                    ([-0.5; 3], [0.5; 3])
-                                                };
-                                                remaining_extra_bytes = remaining_extra_bytes
-                                                    .saturating_sub(vb.len() as u64);
-                                                remaining_dynamic_vertices = (remaining_extra_bytes
-                                                    / (PbrVertex::STRIDE_BYTES as u64))
-                                                    as usize;
-                                                let s = dyn_streams.len();
-                                                dyn_streams.push(vb);
+                                            if let Some((s, center, dbounds)) =
+                                                bake_deformed_stream(
+                                                    prim,
+                                                    prim_morphs,
+                                                    None,
+                                                    prim_vert_cap,
+                                                    &mut dyn_streams,
+                                                    &mut remaining_extra_bytes,
+                                                    &mut remaining_dynamic_vertices,
+                                                )
+                                            {
                                                 deformed_cache.insert(key, (s, center, dbounds));
                                                 (Some(s), Some(center), Some(dbounds))
                                             } else {
@@ -7789,20 +7783,34 @@ impl Scene3dTable {
                                 && wbmax.iter().all(|v| v.is_finite())
                             {
                                 if cast_shadow {
-                                    for c in 0..3 {
-                                        ent_bmin[c] = ent_bmin[c].min(wbmin[c]);
-                                        ent_bmax[c] = ent_bmax[c].max(wbmax[c]);
-                                    }
-                                    ent_has_bounds = true;
+                                    expand_aabb_finite(
+                                        &mut ent_bmin,
+                                        &mut ent_bmax,
+                                        &mut ent_has_bounds,
+                                        wbmin,
+                                        wbmax,
+                                    );
                                     if use_directional_shadow
                                         && draw_dir_cast_shadow
                                         && alpha_mode < 2
                                     {
-                                        expand_shadow_aabb(wbmin, wbmax);
+                                        expand_aabb_finite(
+                                            &mut shadow_min,
+                                            &mut shadow_max,
+                                            &mut any_shadow_caster,
+                                            wbmin,
+                                            wbmax,
+                                        );
                                     }
                                 }
                                 if use_directional_shadow && receive_shadow {
-                                    expand_receiver_aabb(wbmin, wbmax);
+                                    expand_aabb_finite(
+                                        &mut receiver_min,
+                                        &mut receiver_max,
+                                        &mut any_shadow_receiver,
+                                        wbmin,
+                                        wbmax,
+                                    );
                                 }
                             }
                         }
@@ -7812,96 +7820,34 @@ impl Scene3dTable {
                             draw.base_color[2] * entity_tint[2],
                             draw.base_color[3] * entity_tint[3],
                         ];
-                        let ubo = pack_scene3d_ubo(
-                            &view_proj,
+                        let (ubo, shadow_ubo) = ubo_ctx.pack_model_ubos(
                             &draw_world,
-                            &shadow_view_proj,
-                            camera_pos,
-                            w.exposure,
-                            [w.elapsed_time, w.last_dt, width, height],
+                            draw,
                             base_col,
-                            [
-                                draw.emissive[0],
-                                draw.emissive[1],
-                                draw.emissive[2],
-                                draw.metallic,
-                            ],
-                            [
-                                draw.roughness,
-                                alpha_cutoff,
-                                (w.tone_mapping as u8) as f32,
-                                alpha_mode as f32,
-                            ],
-                            key_color,
-                            fill_color,
-                            rim_color,
-                            [
-                                draw.base_uv_xform,
-                                draw.mr_uv_xform,
-                                draw.emissive_uv_xform,
-                                draw.normal_uv_xform,
-                                draw.occlusion_uv_xform,
-                            ],
-                            draw.uv_rotations,
-                            [
-                                draw.occlusion_uv_rotation,
-                                draw.normal_scale,
-                                draw.occlusion_strength,
-                                draw.occlusion_tex_coord as f32,
-                            ],
-                            [
-                                draw.base_tex_coord as f32,
-                                draw.mr_tex_coord as f32,
-                                draw.emissive_tex_coord as f32,
-                                draw.normal_tex_coord as f32,
-                            ],
-                            [
-                                if use_directional_shadow { 1.0 } else { 0.0 },
-                                0.0025,
-                                1.0 / 1024.0,
-                                if receive_shadow { 1.0 } else { 0.0 },
-                            ],
-                            &packed_lights,
-                        );
-                        let shadow_ubo = pack_shadow_ubo(
-                            &shadow_view_proj,
-                            &draw_world,
-                            draw.base_uv_xform,
                             alpha_mode,
                             alpha_cutoff,
-                            base_col[3],
-                            draw.uv_rotations[0],
-                            draw.base_tex_coord,
+                            receive_shadow,
                         );
                         let local_center = deformed_center
                             .unwrap_or_else(|| baked_mesh.map_or([0.0; 3], |m| m.local_center));
                         let world_center = model_math::transform_point(&draw_world, local_center);
                         let depth = view_depth(&view, world_center);
-                        owned_draws.push(OwnedDraw {
-                            is_model: true,
-                            is_contact_shadow: false,
-                            model_asset_id: asset_id,
-                            prim_index: draw.mesh_index,
-                            mesh_slot: None,
-                            dyn_vert_slot: dyn_slot,
+                        owned_draws.push(OwnedDraw::model(
+                            asset_id,
+                            draw,
+                            dyn_slot,
                             ubo,
                             shadow_ubo,
-                            blend_mode: Scene3dBlendMode::from_alpha_mode(alpha_mode),
+                            alpha_mode,
                             double_sided,
-                            mirrored: draw_mirrored,
-                            cast_shadow: draw_dir_cast_shadow,
-                            sort_depth: depth,
-                            batch_slot: None,
-                            custom_instance_slot: None,
-                            instance_count: 1,
-                            material_slot: mat_slot,
-                            texture_asset_id: Some(asset_id),
-                            base_color_texture: draw.base_color_texture,
-                            metallic_roughness_texture: draw.metallic_roughness_texture,
-                            emissive_texture: draw.emissive_texture,
-                            normal_texture: draw.normal_texture,
-                            occlusion_texture: draw.occlusion_texture,
-                        });
+                            draw_mirrored,
+                            draw_dir_cast_shadow,
+                            depth,
+                            None,
+                            None,
+                            1,
+                            mat_slot,
+                        ));
                     }
                     if ent_has_bounds {
                         entity_contact_aabb = Some((ent_bmin, ent_bmax));
@@ -7914,13 +7860,7 @@ impl Scene3dTable {
             }
 
             // Ground contact-shadow quad beneath each shadow-casting entity when `shadow="contact"`.
-            let entity_has_live_geometry = match w.source[i] {
-                EntityGeometrySource::Empty => false,
-                EntityGeometrySource::Mesh(mh) => w.mesh_alive(mh),
-                EntityGeometrySource::Model { asset_id, .. } => {
-                    reg.models_by_id.contains_key(&asset_id)
-                }
-            };
+            let entity_has_live_geometry = geometry_source_is_live(&w, &reg, w.source[i]);
             let contact_quad_extra = if contact_shadow_quad_reserved {
                 0
             } else {
@@ -7948,70 +7888,26 @@ impl Scene3dTable {
                     contact_shadow_quad_reserved = true;
                 }
                 let (bmin, bmax) = entity_contact_aabb.unwrap_or(w.world_aabb[i]);
-                if bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()) {
-                    let cx = 0.5 * (bmin[0] + bmax[0]);
-                    let cz = 0.5 * (bmin[2] + bmax[2]);
-                    let y = bmin[1] - 0.003;
-                    let sx = ((bmax[0] - bmin[0]) * 0.5).max(0.15) * 2.9;
-                    let sz = ((bmax[2] - bmin[2]) * 0.5).max(0.15) * 2.9;
+                if let Some((cx, y, cz, sx, sz)) = contact_shadow_dims(bmin, bmax) {
                     let cs_world: Matrix = [
                         sx, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, sz, 0.0, cx, y, cz, 1.0,
                     ];
-                    let ubo = pack_scene3d_ubo(
-                        &view_proj,
-                        &cs_world,
-                        &shadow_view_proj,
-                        camera_pos,
-                        0.0, // Pure black contact shadow (zero specular glare)
-                        [w.elapsed_time, w.last_dt, width, height],
-                        [0.0, 0.0, 0.0, 1.0],
-                        [0.0, 0.0, 0.0, 0.0],
-                        [1.0, 0.5, (w.tone_mapping as u8) as f32, 2.0],
-                        key_color,
-                        fill_color,
-                        rim_color,
-                        [[0.0, 0.0, 1.0, 1.0]; 5],
-                        [0.0; 4],
-                        [0.0, 1.0, 1.0, 0.0],
-                        [0.0; 4],
-                        [0.0, 0.0025, 1.0 / 1024.0, 0.0],
-                        &packed_lights,
-                    );
-                    let shadow_ubo = pack_shadow_ubo(
-                        &shadow_view_proj,
-                        &cs_world,
-                        [0.0, 0.0, 1.0, 1.0],
-                        2,
-                        0.5,
-                        1.0,
-                        0.0,
-                        0,
-                    );
-                    owned_draws.push(OwnedDraw {
-                        is_model: false,
-                        is_contact_shadow: true,
-                        model_asset_id: 0,
-                        prim_index: 0,
-                        mesh_slot: None,
-                        dyn_vert_slot: None,
+                    let (ubo, shadow_ubo) = ubo_ctx.pack_contact_shadow_ubos(&cs_world);
+                    owned_draws.push(OwnedDraw::simple(
+                        true,
+                        None,
                         ubo,
                         shadow_ubo,
-                        blend_mode: Scene3dBlendMode::AlphaBlend,
-                        double_sided: false,
-                        mirrored: false,
-                        cast_shadow: false,
-                        sort_depth: view_depth(&view, [cx, y, cz]),
-                        batch_slot: None,
-                        custom_instance_slot: None,
-                        instance_count: 1,
-                        material_slot: None,
-                        texture_asset_id: None,
-                        base_color_texture: None,
-                        metallic_roughness_texture: None,
-                        emissive_texture: None,
-                        normal_texture: None,
-                        occlusion_texture: None,
-                    });
+                        Scene3dBlendMode::AlphaBlend,
+                        false,
+                        false,
+                        false,
+                        view_depth(&view, [cx, y, cz]),
+                        None,
+                        None,
+                        1,
+                        None,
+                    ));
                 }
             }
         }
@@ -8229,45 +8125,12 @@ impl Scene3dTable {
                 EntityGeometrySource::Mesh(mh) if w.mesh_alive(mh) => {
                     let (alpha_mode, double_sided, alpha_cutoff) =
                         resolve_material_flags(&w, mat_slot, 0, false, 0.5);
-                    let ubo = pack_scene3d_ubo(
-                        &view_proj,
+                    let (ubo, shadow_ubo) = ubo_ctx.pack_mesh_ubos(
                         &model_math::IDENTITY,
-                        &shadow_view_proj,
-                        camera_pos,
-                        w.exposure,
-                        [w.elapsed_time, w.last_dt, width, height],
                         [1.0; 4],
-                        [0.0, 0.0, 0.0, 0.0],
-                        [
-                            0.5,
-                            alpha_cutoff,
-                            (w.tone_mapping as u8) as f32,
-                            alpha_mode as f32,
-                        ],
-                        key_color,
-                        fill_color,
-                        rim_color,
-                        [[0.0, 0.0, 1.0, 1.0]; 5],
-                        [0.0; 4],
-                        [0.0, 1.0, 1.0, 0.0],
-                        [0.0; 4],
-                        [
-                            if use_directional_shadow { 1.0 } else { 0.0 },
-                            0.0025,
-                            1.0 / 1024.0,
-                            1.0,
-                        ],
-                        &packed_lights,
-                    );
-                    let shadow_ubo = pack_shadow_ubo(
-                        &shadow_view_proj,
-                        &model_math::IDENTITY,
-                        [0.0, 0.0, 1.0, 1.0],
                         alpha_mode,
                         alpha_cutoff,
-                        1.0,
-                        0.0,
-                        0,
+                        true,
                     );
                     let remaining_draws =
                         MAX_SCENE3D_DRAWS_PER_FRAME.saturating_sub(owned_draws.len());
@@ -8294,31 +8157,21 @@ impl Scene3dTable {
                         ) {
                             break;
                         }
-                        owned_draws.push(OwnedDraw {
-                            is_model: false,
-                            is_contact_shadow: false,
-                            model_asset_id: 0,
-                            prim_index: 0,
-                            mesh_slot: Some(mh.slot as usize),
-                            dyn_vert_slot: None,
+                        owned_draws.push(OwnedDraw::simple(
+                            false,
+                            Some(mh.slot as usize),
                             ubo,
                             shadow_ubo,
-                            blend_mode: Scene3dBlendMode::from_alpha_mode(alpha_mode),
+                            Scene3dBlendMode::from_alpha_mode(alpha_mode),
                             double_sided,
-                            mirrored: sub.mirrored_flip,
-                            cast_shadow: batch_dir_cast_shadow,
-                            sort_depth: sub.sort_depth,
-                            batch_slot: sub.batch_slot,
-                            custom_instance_slot: sub.custom_instance_slot,
-                            instance_count: sub.instance_count,
-                            material_slot: mat_slot,
-                            texture_asset_id: None,
-                            base_color_texture: None,
-                            metallic_roughness_texture: None,
-                            emissive_texture: None,
-                            normal_texture: None,
-                            occlusion_texture: None,
-                        });
+                            sub.mirrored_flip,
+                            batch_dir_cast_shadow,
+                            sub.sort_depth,
+                            sub.batch_slot,
+                            sub.custom_instance_slot,
+                            sub.instance_count,
+                            mat_slot,
+                        ));
                     }
                 }
                 EntityGeometrySource::Model {
@@ -8349,66 +8202,13 @@ impl Scene3dTable {
                             draw.double_sided,
                             draw.alpha_cutoff,
                         );
-                        let ubo = pack_scene3d_ubo(
-                            &view_proj,
+                        let (ubo, shadow_ubo) = ubo_ctx.pack_model_ubos(
                             &draw_model,
-                            &shadow_view_proj,
-                            camera_pos,
-                            w.exposure,
-                            [w.elapsed_time, w.last_dt, width, height],
+                            draw,
                             draw.base_color,
-                            [
-                                draw.emissive[0],
-                                draw.emissive[1],
-                                draw.emissive[2],
-                                draw.metallic,
-                            ],
-                            [
-                                draw.roughness,
-                                alpha_cutoff,
-                                (w.tone_mapping as u8) as f32,
-                                alpha_mode as f32,
-                            ],
-                            key_color,
-                            fill_color,
-                            rim_color,
-                            [
-                                draw.base_uv_xform,
-                                draw.mr_uv_xform,
-                                draw.emissive_uv_xform,
-                                draw.normal_uv_xform,
-                                draw.occlusion_uv_xform,
-                            ],
-                            draw.uv_rotations,
-                            [
-                                draw.occlusion_uv_rotation,
-                                draw.normal_scale,
-                                draw.occlusion_strength,
-                                draw.occlusion_tex_coord as f32,
-                            ],
-                            [
-                                draw.base_tex_coord as f32,
-                                draw.mr_tex_coord as f32,
-                                draw.emissive_tex_coord as f32,
-                                draw.normal_tex_coord as f32,
-                            ],
-                            [
-                                if use_directional_shadow { 1.0 } else { 0.0 },
-                                0.0025,
-                                1.0 / 1024.0,
-                                1.0,
-                            ],
-                            &packed_lights,
-                        );
-                        let shadow_ubo = pack_shadow_ubo(
-                            &shadow_view_proj,
-                            &draw_model,
-                            draw.base_uv_xform,
                             alpha_mode,
                             alpha_cutoff,
-                            draw.base_color[3],
-                            draw.uv_rotations[0],
-                            draw.base_tex_coord,
+                            true,
                         );
                         let remaining_draws =
                             MAX_SCENE3D_DRAWS_PER_FRAME.saturating_sub(owned_draws.len());
@@ -8460,31 +8260,22 @@ impl Scene3dTable {
                             ) {
                                 break;
                             }
-                            owned_draws.push(OwnedDraw {
-                                is_model: true,
-                                is_contact_shadow: false,
-                                model_asset_id: asset_id,
-                                prim_index: draw.mesh_index,
-                                mesh_slot: None,
-                                dyn_vert_slot: None,
+                            owned_draws.push(OwnedDraw::model(
+                                asset_id,
+                                draw,
+                                None,
                                 ubo,
                                 shadow_ubo,
-                                blend_mode: Scene3dBlendMode::from_alpha_mode(alpha_mode),
+                                alpha_mode,
                                 double_sided,
-                                mirrored: draw.mirrored ^ sub.mirrored_flip,
-                                cast_shadow: batch_dir_cast_shadow,
-                                sort_depth: sub.sort_depth,
-                                batch_slot: sub.batch_slot,
-                                custom_instance_slot: sub.custom_instance_slot,
-                                instance_count: sub.instance_count,
-                                material_slot: mat_slot,
-                                texture_asset_id: Some(asset_id),
-                                base_color_texture: draw.base_color_texture,
-                                metallic_roughness_texture: draw.metallic_roughness_texture,
-                                emissive_texture: draw.emissive_texture,
-                                normal_texture: draw.normal_texture,
-                                occlusion_texture: draw.occlusion_texture,
-                            });
+                                draw.mirrored ^ sub.mirrored_flip,
+                                batch_dir_cast_shadow,
+                                sub.sort_depth,
+                                sub.batch_slot,
+                                sub.custom_instance_slot,
+                                sub.instance_count,
+                                mat_slot,
+                            ));
                         }
                     }
                 }
@@ -8537,15 +8328,13 @@ impl Scene3dTable {
                                             model_math::multiply(&norm_mat, &draw.world);
                                         let (tbmin, tbmax) =
                                             spatial::transform_aabb(pmin, pmax, &draw_model);
-                                        if tbmin.iter().all(|v| v.is_finite())
-                                            && tbmax.iter().all(|v| v.is_finite())
-                                        {
-                                            for c in 0..3 {
-                                                om_min[c] = om_min[c].min(tbmin[c]);
-                                                om_max[c] = om_max[c].max(tbmax[c]);
-                                            }
-                                            om_any = true;
-                                        }
+                                        expand_aabb_finite(
+                                            &mut om_min,
+                                            &mut om_max,
+                                            &mut om_any,
+                                            tbmin,
+                                            tbmax,
+                                        );
                                     }
                                 }
                             }
@@ -8567,26 +8356,32 @@ impl Scene3dTable {
                     }
                     let inst_m = extract_instance_matrix(&b.data, inst_idx);
                     let (rbmin, rbmax) = spatial::transform_aabb(lmin, lmax, &inst_m);
-                    expand_receiver_aabb(rbmin, rbmax);
+                    expand_aabb_finite(
+                        &mut receiver_min,
+                        &mut receiver_max,
+                        &mut any_shadow_receiver,
+                        rbmin,
+                        rbmax,
+                    );
                     if batch_casts {
                         let (bmin, bmax) = if caster_lmin == lmin && caster_lmax == lmax {
                             (rbmin, rbmax)
                         } else {
                             spatial::transform_aabb(caster_lmin, caster_lmax, &inst_m)
                         };
-                        expand_shadow_aabb(bmin, bmax);
+                        expand_aabb_finite(
+                            &mut shadow_min,
+                            &mut shadow_max,
+                            &mut any_shadow_caster,
+                            bmin,
+                            bmax,
+                        );
                     }
                 }
             }
 
             // Instanced contact-shadow quads for shadow-casting batches when `shadow="contact"`.
-            let batch_has_live_geometry = match b.source {
-                EntityGeometrySource::Empty => false,
-                EntityGeometrySource::Mesh(mh) => w.mesh_alive(mh),
-                EntityGeometrySource::Model { asset_id, .. } => {
-                    reg.models_by_id.contains_key(&asset_id)
-                }
-            };
+            let batch_has_live_geometry = geometry_source_is_live(&w, &reg, b.source);
             let batch_contact_quad_extra = if contact_shadow_quad_reserved {
                 0
             } else {
@@ -8609,14 +8404,9 @@ impl Scene3dTable {
                 for inst_idx in 0..b.active_count {
                     let inst_m = extract_instance_matrix(&b.data, inst_idx);
                     let (bmin, bmax) = spatial::transform_aabb(lmin, lmax, &inst_m);
-                    if !bmin.iter().all(|v| v.is_finite()) || !bmax.iter().all(|v| v.is_finite()) {
+                    let Some((cx, y, cz, sx, sz)) = contact_shadow_dims(bmin, bmax) else {
                         continue;
-                    }
-                    let cx = 0.5 * (bmin[0] + bmax[0]);
-                    let cz = 0.5 * (bmin[2] + bmax[2]);
-                    let y = bmin[1] - 0.003;
-                    let sx = ((bmax[0] - bmin[0]) * 0.5).max(0.15) * 2.9;
-                    let sz = ((bmax[2] - bmin[2]) * 0.5).max(0.15) * 2.9;
+                    };
                     let record: [f32; 20] = [
                         sx, 0.0, 0.0, cx, 0.0, 1.0, 0.0, y, 0.0, 0.0, sz, cz, 1.0, 1.0, 1.0, 1.0,
                         0.0, 0.0, 0.0, 0.0,
@@ -8639,61 +8429,23 @@ impl Scene3dTable {
                     }
                     let cs_slot = custom_instance_streams.len();
                     custom_instance_streams.push(cs_inst_bytes);
-                    let ubo = pack_scene3d_ubo(
-                        &view_proj,
-                        &model_math::IDENTITY,
-                        &shadow_view_proj,
-                        camera_pos,
-                        0.0,
-                        [w.elapsed_time, w.last_dt, width, height],
-                        [0.0, 0.0, 0.0, 1.0],
-                        [0.0, 0.0, 0.0, 0.0],
-                        [1.0, 0.5, (w.tone_mapping as u8) as f32, 2.0],
-                        key_color,
-                        fill_color,
-                        rim_color,
-                        [[0.0, 0.0, 1.0, 1.0]; 5],
-                        [0.0; 4],
-                        [0.0, 1.0, 1.0, 0.0],
-                        [0.0; 4],
-                        [0.0, 0.0025, 1.0 / 1024.0, 0.0],
-                        &packed_lights,
-                    );
-                    let shadow_ubo = pack_shadow_ubo(
-                        &shadow_view_proj,
-                        &model_math::IDENTITY,
-                        [0.0, 0.0, 1.0, 1.0],
-                        2,
-                        0.5,
-                        1.0,
-                        0.0,
-                        0,
-                    );
-                    owned_draws.push(OwnedDraw {
-                        is_model: false,
-                        is_contact_shadow: true,
-                        model_asset_id: 0,
-                        prim_index: 0,
-                        mesh_slot: None,
-                        dyn_vert_slot: None,
+                    let (ubo, shadow_ubo) =
+                        ubo_ctx.pack_contact_shadow_ubos(&model_math::IDENTITY);
+                    owned_draws.push(OwnedDraw::simple(
+                        true,
+                        None,
                         ubo,
                         shadow_ubo,
-                        blend_mode: Scene3dBlendMode::AlphaBlend,
-                        double_sided: false,
-                        mirrored: false,
-                        cast_shadow: false,
-                        sort_depth: depth_sum / (count_valid as f32),
-                        batch_slot: None,
-                        custom_instance_slot: Some(cs_slot),
-                        instance_count: count_valid,
-                        material_slot: None,
-                        texture_asset_id: None,
-                        base_color_texture: None,
-                        metallic_roughness_texture: None,
-                        emissive_texture: None,
-                        normal_texture: None,
-                        occlusion_texture: None,
-                    });
+                        Scene3dBlendMode::AlphaBlend,
+                        false,
+                        false,
+                        false,
+                        depth_sum / (count_valid as f32),
+                        None,
+                        Some(cs_slot),
+                        count_valid,
+                        None,
+                    ));
                 }
             }
         }
@@ -9700,6 +9452,265 @@ fn studio_rig_colors(preset: Model3dEnvironmentPreset) -> ([f32; 4], [f32; 4], [
             [1.0, 0.18, 0.82, 1.75],
             [0.52, 0.28, 1.0, 1.85],
         ),
+    }
+}
+
+#[inline(never)]
+fn expand_aabb_finite(
+    min: &mut [f32; 3],
+    max: &mut [f32; 3],
+    any: &mut bool,
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+) {
+    if bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()) {
+        for c in 0..3 {
+            min[c] = min[c].min(bmin[c]);
+            max[c] = max[c].max(bmax[c]);
+        }
+        *any = true;
+    }
+}
+
+#[inline(never)]
+fn geometry_source_is_live(
+    w: &Scene3dWorld,
+    reg: &Scene3dAssetRegistry,
+    source: EntityGeometrySource,
+) -> bool {
+    match source {
+        EntityGeometrySource::Empty => false,
+        EntityGeometrySource::Mesh(mh) => w.mesh_alive(mh),
+        EntityGeometrySource::Model { asset_id, .. } => reg.models_by_id.contains_key(&asset_id),
+    }
+}
+
+#[inline(never)]
+fn contact_shadow_dims(bmin: [f32; 3], bmax: [f32; 3]) -> Option<(f32, f32, f32, f32, f32)> {
+    if !bmin.iter().all(|v| v.is_finite()) || !bmax.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let cx = 0.5 * (bmin[0] + bmax[0]);
+    let cz = 0.5 * (bmin[2] + bmax[2]);
+    let y = bmin[1] - 0.003;
+    let sx = ((bmax[0] - bmin[0]) * 0.5).max(0.15) * 2.9;
+    let sz = ((bmax[2] - bmin[2]) * 0.5).max(0.15) * 2.9;
+    Some((cx, y, cz, sx, sz))
+}
+
+#[inline(never)]
+fn bake_deformed_stream(
+    prim: &nux_model3d::Primitive,
+    prim_morphs: &[f32],
+    skin_mats: Option<&[Matrix]>,
+    prim_vert_cap: usize,
+    dyn_streams: &mut Vec<Vec<u8>>,
+    remaining_extra_bytes: &mut u64,
+    remaining_dynamic_vertices: &mut usize,
+) -> Option<(usize, [f32; 3], ([f32; 3], [f32; 3]))> {
+    let morph_opt = (!prim_morphs.is_empty()).then_some(prim_morphs);
+    let (verts, _, center) =
+        bake_primitive_deformed(prim, morph_opt, skin_mats, prim_vert_cap, MAX_BAKED_INDICES)
+            .ok()?;
+    let mut vb = Vec::with_capacity(verts.len() * PbrVertex::STRIDE_BYTES);
+    let mut dmin = [f32::INFINITY; 3];
+    let mut dmax = [f32::NEG_INFINITY; 3];
+    let mut dany = false;
+    for v in &verts {
+        vb.extend_from_slice(&v.to_le_bytes());
+        if v.position.iter().all(|c| c.is_finite()) {
+            for c in 0..3 {
+                dmin[c] = dmin[c].min(v.position[c]);
+                dmax[c] = dmax[c].max(v.position[c]);
+            }
+            dany = true;
+        }
+    }
+    let dbounds = if dany {
+        (dmin, dmax)
+    } else {
+        ([-0.5; 3], [0.5; 3])
+    };
+    *remaining_extra_bytes = remaining_extra_bytes.saturating_sub(vb.len() as u64);
+    *remaining_dynamic_vertices =
+        (*remaining_extra_bytes / (PbrVertex::STRIDE_BYTES as u64)) as usize;
+    let s = dyn_streams.len();
+    dyn_streams.push(vb);
+    Some((s, center, dbounds))
+}
+
+struct Scene3dFrameUboCtx {
+    view_proj: Matrix,
+    shadow_view_proj: Matrix,
+    camera_pos: [f32; 3],
+    exposure: f32,
+    frame_info: [f32; 4],
+    tone_mapping: f32,
+    key_color: [f32; 4],
+    fill_color: [f32; 4],
+    rim_color: [f32; 4],
+    use_directional_shadow: bool,
+    packed_lights: [[f32; 16]; 4],
+}
+
+impl Scene3dFrameUboCtx {
+    #[inline(never)]
+    fn pack_mesh_ubos(
+        &self,
+        model: &Matrix,
+        tint: [f32; 4],
+        alpha_mode: u8,
+        alpha_cutoff: f32,
+        receive_shadow: bool,
+    ) -> ([u8; SCENE3D_UBO_BYTE_SIZE], [u8; SCENE3D_SHADOW_UBO_BYTE_SIZE]) {
+        let ubo = pack_scene3d_ubo(
+            &self.view_proj,
+            model,
+            &self.shadow_view_proj,
+            self.camera_pos,
+            self.exposure,
+            self.frame_info,
+            tint,
+            [0.0, 0.0, 0.0, 0.0],
+            [0.5, alpha_cutoff, self.tone_mapping, alpha_mode as f32],
+            self.key_color,
+            self.fill_color,
+            self.rim_color,
+            [[0.0, 0.0, 1.0, 1.0]; 5],
+            [0.0; 4],
+            [0.0, 1.0, 1.0, 0.0],
+            [0.0; 4],
+            [
+                if self.use_directional_shadow { 1.0 } else { 0.0 },
+                0.0025,
+                1.0 / 1024.0,
+                if receive_shadow { 1.0 } else { 0.0 },
+            ],
+            &self.packed_lights,
+        );
+        let shadow_ubo = pack_shadow_ubo(
+            &self.shadow_view_proj,
+            model,
+            [0.0, 0.0, 1.0, 1.0],
+            alpha_mode,
+            alpha_cutoff,
+            tint[3],
+            0.0,
+            0,
+        );
+        (ubo, shadow_ubo)
+    }
+
+    #[inline(never)]
+    fn pack_model_ubos(
+        &self,
+        model: &Matrix,
+        draw: &nux_model3d::bake::BakedDraw,
+        base_col: [f32; 4],
+        alpha_mode: u8,
+        alpha_cutoff: f32,
+        receive_shadow: bool,
+    ) -> ([u8; SCENE3D_UBO_BYTE_SIZE], [u8; SCENE3D_SHADOW_UBO_BYTE_SIZE]) {
+        let ubo = pack_scene3d_ubo(
+            &self.view_proj,
+            model,
+            &self.shadow_view_proj,
+            self.camera_pos,
+            self.exposure,
+            self.frame_info,
+            base_col,
+            [
+                draw.emissive[0],
+                draw.emissive[1],
+                draw.emissive[2],
+                draw.metallic,
+            ],
+            [
+                draw.roughness,
+                alpha_cutoff,
+                self.tone_mapping,
+                alpha_mode as f32,
+            ],
+            self.key_color,
+            self.fill_color,
+            self.rim_color,
+            [
+                draw.base_uv_xform,
+                draw.mr_uv_xform,
+                draw.emissive_uv_xform,
+                draw.normal_uv_xform,
+                draw.occlusion_uv_xform,
+            ],
+            draw.uv_rotations,
+            [
+                draw.occlusion_uv_rotation,
+                draw.normal_scale,
+                draw.occlusion_strength,
+                draw.occlusion_tex_coord as f32,
+            ],
+            [
+                draw.base_tex_coord as f32,
+                draw.mr_tex_coord as f32,
+                draw.emissive_tex_coord as f32,
+                draw.normal_tex_coord as f32,
+            ],
+            [
+                if self.use_directional_shadow { 1.0 } else { 0.0 },
+                0.0025,
+                1.0 / 1024.0,
+                if receive_shadow { 1.0 } else { 0.0 },
+            ],
+            &self.packed_lights,
+        );
+        let shadow_ubo = pack_shadow_ubo(
+            &self.shadow_view_proj,
+            model,
+            draw.base_uv_xform,
+            alpha_mode,
+            alpha_cutoff,
+            base_col[3],
+            draw.uv_rotations[0],
+            draw.base_tex_coord,
+        );
+        (ubo, shadow_ubo)
+    }
+
+    #[inline(never)]
+    fn pack_contact_shadow_ubos(
+        &self,
+        model: &Matrix,
+    ) -> ([u8; SCENE3D_UBO_BYTE_SIZE], [u8; SCENE3D_SHADOW_UBO_BYTE_SIZE]) {
+        let ubo = pack_scene3d_ubo(
+            &self.view_proj,
+            model,
+            &self.shadow_view_proj,
+            self.camera_pos,
+            0.0,
+            self.frame_info,
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.5, self.tone_mapping, 2.0],
+            self.key_color,
+            self.fill_color,
+            self.rim_color,
+            [[0.0, 0.0, 1.0, 1.0]; 5],
+            [0.0; 4],
+            [0.0, 1.0, 1.0, 0.0],
+            [0.0; 4],
+            [0.0, 0.0025, 1.0 / 1024.0, 0.0],
+            &self.packed_lights,
+        );
+        let shadow_ubo = pack_shadow_ubo(
+            &self.shadow_view_proj,
+            model,
+            [0.0, 0.0, 1.0, 1.0],
+            2,
+            0.5,
+            1.0,
+            0.0,
+            0,
+        );
+        (ubo, shadow_ubo)
     }
 }
 

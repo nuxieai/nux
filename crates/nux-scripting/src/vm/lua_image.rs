@@ -311,20 +311,25 @@ fn image_sampler_constructor(ctx: &mut HostCtx<'_>) -> std::result::Result<usize
     push_tagged_userdata(ctx, sampler, userdata_tags::IMAGE_SAMPLER)
 }
 
-pub(crate) fn install_image_globals(lua: &Lua) -> Result<()> {
+pub(super) fn install_image_app_data(lua: &Lua) {
     ScriptedImageAssetOwners::install(lua);
     if lua.app_data_ref::<ScriptedImageAssets>().is_none() {
         lua.set_app_data(ScriptedImageAssets::default());
     }
-    lua.with_vm(|vm| {
-        let ctor = userdata_tags::create_guarded_host_function(
-            vm,
-            "ImageSampler",
-            image_sampler_constructor,
-        )?;
-        vm.globals()?.raw_set(vm, "ImageSampler", ctor)?;
-        Ok(())
-    })
+}
+
+pub(super) fn install_vm(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    let ctor = userdata_tags::create_guarded_host_function(
+        vm,
+        "ImageSampler",
+        image_sampler_constructor,
+    )?;
+    vm.globals()?.raw_set(vm, "ImageSampler", ctor)
+}
+
+pub(crate) fn install_image_globals(lua: &Lua) -> Result<()> {
+    install_image_app_data(lua);
+    lua.with_vm(|vm| install_vm(vm).map_err(Error::from))
 }
 
 pub(super) fn set_image_asset_owners(lua: &Lua, owners: Arc<RuntimeImageAssetOwners>) {

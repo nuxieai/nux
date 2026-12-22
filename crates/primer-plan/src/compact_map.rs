@@ -233,6 +233,70 @@ fn peek_next_slot_idx(free: &[u32], slots_len: usize) -> Option<u32> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InsertSlot {
+    Slot(usize),
+    Push,
+    Full,
+}
+
+#[inline(never)]
+fn prepare_insert_key<K: Ord>(
+    index: &mut KeyIndex<K>,
+    free: &mut Vec<u32>,
+    slots_len: usize,
+    key: K,
+) -> InsertSlot {
+    if let Some(candidate) = peek_next_slot_idx(free, slots_len) {
+        match index.reserve_slot(key, candidate) {
+            Ok(existing) => usize::try_from(existing).map_or(InsertSlot::Full, InsertSlot::Slot),
+            Err(slot) => {
+                if let Some(reused) = pop_free(free) {
+                    debug_assert_eq!(reused, slot);
+                    usize::try_from(reused).map_or(InsertSlot::Full, InsertSlot::Slot)
+                } else {
+                    debug_assert_eq!(slots_len, usize::try_from(slot).unwrap_or(usize::MAX));
+                    InsertSlot::Push
+                }
+            }
+        }
+    } else if let Some(existing) = index.get(&key) {
+        usize::try_from(existing).map_or(InsertSlot::Full, InsertSlot::Slot)
+    } else {
+        InsertSlot::Full
+    }
+}
+
+#[inline(never)]
+fn prepare_insert_raw<R: EncodedRawKey>(
+    index: &mut R::Index,
+    free: &mut Vec<u32>,
+    slots_len: usize,
+    raw: R,
+) -> InsertSlot {
+    if let Some(candidate) = peek_next_slot_idx(free, slots_len) {
+        match index.reserve_slot(raw, candidate) {
+            ReserveSlot::Existing(existing) => {
+                usize::try_from(existing).map_or(InsertSlot::Full, InsertSlot::Slot)
+            }
+            ReserveSlot::Inserted(slot) => {
+                if let Some(reused) = pop_free(free) {
+                    debug_assert_eq!(reused, slot);
+                    usize::try_from(reused).map_or(InsertSlot::Full, InsertSlot::Slot)
+                } else {
+                    debug_assert_eq!(slots_len, usize::try_from(slot).unwrap_or(usize::MAX));
+                    InsertSlot::Push
+                }
+            }
+            ReserveSlot::Full => InsertSlot::Full,
+        }
+    } else if let Some(existing) = index.get(raw) {
+        usize::try_from(existing).map_or(InsertSlot::Full, InsertSlot::Slot)
+    } else {
+        InsertSlot::Full
+    }
+}
+
 fn commit_slot_parts<'a, V>(
     slots: &'a mut Vec<Option<V>>,
     free: &mut Vec<u32>,
@@ -472,22 +536,13 @@ impl<K: Ord, V> CompactMap<K, V> {
 
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let inner = self.alloc_inner();
-        if let Some(candidate) = peek_next_slot_idx(&inner.free, inner.slots.len()) {
-            match inner.index.reserve_slot(key, candidate) {
-                Ok(existing) => {
-                    let idx = usize::try_from(existing).ok()?;
-                    inner.slots.get_mut(idx)?.replace(value)
-                }
-                Err(slot) => {
-                    let _ = commit_slot_parts(&mut inner.slots, &mut inner.free, slot, value);
-                    None
-                }
+        match prepare_insert_key(&mut inner.index, &mut inner.free, inner.slots.len(), key) {
+            InsertSlot::Slot(idx) => inner.slots.get_mut(idx)?.replace(value),
+            InsertSlot::Push => {
+                inner.slots.push(Some(value));
+                None
             }
-        } else if let Some(existing) = inner.index.get(&key) {
-            let idx = usize::try_from(existing).ok()?;
-            inner.slots.get_mut(idx)?.replace(value)
-        } else {
-            None
+            InsertSlot::Full => None,
         }
     }
 
@@ -2339,41 +2394,35 @@ impl<R: EncodedRawKey, V> ExactSizeIterator for EncodedRawIter<'_, R, V> {
 
 impl<R: EncodedRawKey, V> FusedIterator for EncodedRawIter<'_, R, V> {}
 
-/// Ordered map over an [`EncodedKey`] backed by a shared `BTreeMap<u64, u32>`
-/// index (1-level for `u64`, 2-level for `(u64, u64)`).
-pub struct EncodedMap<K: EncodedKey, V> {
-    inner: Option<Box<EncodedMapInner<K::Raw, V>>>,
-    _key: PhantomData<K>,
+struct EncodedRawMap<R: EncodedRawKey, V> {
+    inner: Option<Box<EncodedMapInner<R, V>>>,
 }
 
-impl<K: EncodedKey, V> EncodedMap<K, V> {
+impl<R: EncodedRawKey, V> EncodedRawMap<R, V> {
     #[inline]
-    pub const fn new() -> Self {
-        Self {
-            inner: None,
-            _key: PhantomData,
-        }
+    const fn new() -> Self {
+        Self { inner: None }
     }
 
     #[inline(never)]
-    fn alloc_inner(&mut self) -> &mut EncodedMapInner<K::Raw, V> {
+    fn alloc_inner(&mut self) -> &mut EncodedMapInner<R, V> {
         self.inner
             .get_or_insert_with(|| Box::new(EncodedMapInner::new()))
     }
 
     #[inline]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.inner.as_deref().map_or(0, |inner| inner.index.len())
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.inner
             .as_deref()
             .is_none_or(|inner| inner.index.is_empty())
     }
 
-    pub fn clear(&mut self) {
+    fn clear(&mut self) {
         if let Some(inner) = self.inner.as_deref_mut() {
             inner.index.clear();
             inner.slots.clear();
@@ -2382,61 +2431,49 @@ impl<K: EncodedKey, V> EncodedMap<K, V> {
     }
 
     #[inline]
-    pub fn get(&self, key: &K) -> Option<&V> {
+    fn get(&self, raw: R) -> Option<&V> {
         let inner = self.inner.as_deref()?;
-        let slot = inner.index.get(key.to_raw())?;
+        let slot = inner.index.get(raw)?;
         inner.slot_ref(slot)
     }
 
     #[inline]
-    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    fn get_mut(&mut self, raw: R) -> Option<&mut V> {
         let inner = self.inner.as_deref_mut()?;
-        let slot = inner.index.get(key.to_raw())?;
+        let slot = inner.index.get(raw)?;
         inner.slot_mut(slot)
     }
 
     #[inline]
-    pub fn contains_key(&self, key: &K) -> bool {
+    fn contains_key(&self, raw: R) -> bool {
         self.inner
             .as_deref()
-            .is_some_and(|inner| inner.index.get(key.to_raw()).is_some())
+            .is_some_and(|inner| inner.index.get(raw).is_some())
     }
 
-    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let raw = key.to_raw();
+    fn insert(&mut self, raw: R, value: V) -> Option<V> {
         let inner = self.alloc_inner();
-        if let Some(candidate) = peek_next_slot_idx(&inner.free, inner.slots.len()) {
-            match inner.index.reserve_slot(raw, candidate) {
-                ReserveSlot::Existing(existing) => {
-                    let idx = usize::try_from(existing).ok()?;
-                    inner.slots.get_mut(idx)?.replace(value)
-                }
-                ReserveSlot::Inserted(slot) => {
-                    let _ = commit_slot_parts(&mut inner.slots, &mut inner.free, slot, value);
-                    None
-                }
-                ReserveSlot::Full => None,
+        match prepare_insert_raw(&mut inner.index, &mut inner.free, inner.slots.len(), raw) {
+            InsertSlot::Slot(idx) => inner.slots.get_mut(idx)?.replace(value),
+            InsertSlot::Push => {
+                inner.slots.push(Some(value));
+                None
             }
-        } else if let Some(existing) = inner.index.get(raw) {
-            let idx = usize::try_from(existing).ok()?;
-            inner.slots.get_mut(idx)?.replace(value)
-        } else {
-            None
+            InsertSlot::Full => None,
         }
     }
 
-    pub fn get_or_insert_with<F: FnOnce() -> V>(
+    fn get_or_insert_with_dyn(
         &mut self,
-        key: K,
-        make_default: F,
+        raw: R,
+        make_default: &mut dyn FnMut() -> Option<V>,
     ) -> Option<&mut V> {
-        let raw = key.to_raw();
         if let Some(existing) = self.inner.as_deref().and_then(|i| i.index.get(raw)) {
             return self.inner.as_deref_mut()?.slot_mut(existing);
         }
         let inner = self.alloc_inner();
         let slot = peek_next_slot_idx(&inner.free, inner.slots.len())?;
-        let value = make_default();
+        let value = make_default()?;
         match inner.index.reserve_slot(raw, slot) {
             ReserveSlot::Existing(existing) => inner.slot_mut(existing),
             ReserveSlot::Inserted(s) => {
@@ -2446,41 +2483,20 @@ impl<K: EncodedKey, V> EncodedMap<K, V> {
         }
     }
 
-    #[inline]
-    pub fn get_or_insert(&mut self, key: K, default: V) -> Option<&mut V> {
-        self.get_or_insert_with(key, || default)
-    }
-
-    #[inline]
-    pub fn get_or_default(&mut self, key: K) -> Option<&mut V>
-    where
-        V: Default,
-    {
-        self.get_or_insert_with(key, V::default)
-    }
-
-    pub fn remove(&mut self, key: &K) -> Option<V> {
+    fn remove(&mut self, raw: R) -> Option<V> {
         let inner = self.inner.as_deref_mut()?;
-        let (_, slot) = inner.index.remove_entry(key.to_raw())?;
+        let (_, slot) = inner.index.remove_entry(raw)?;
         inner.release_slot(slot)
     }
 
-    pub fn remove_entry(&mut self, key: &K) -> Option<(K, V)> {
+    fn remove_entry(&mut self, raw: R) -> Option<(R, V)> {
         let inner = self.inner.as_deref_mut()?;
-        let (r, slot) = inner.index.remove_entry(key.to_raw())?;
-        Some((K::from_raw(r), inner.release_slot(slot)?))
-    }
-
-    #[inline]
-    pub fn retain<F>(&mut self, mut f: F)
-    where
-        F: FnMut(K, &mut V) -> bool,
-    {
-        self.retain_impl(&mut f);
+        let (r, slot) = inner.index.remove_entry(raw)?;
+        Some((r, inner.release_slot(slot)?))
     }
 
     #[inline(never)]
-    fn retain_impl(&mut self, f: &mut dyn FnMut(K, &mut V) -> bool) {
+    fn retain_dyn(&mut self, f: &mut dyn FnMut(R, &mut V) -> bool) {
         let Some(inner) = self.inner.as_deref_mut() else {
             return;
         };
@@ -2496,7 +2512,7 @@ impl<K: EncodedKey, V> EncodedMap<K, V> {
             let Some(value) = cell.as_mut() else {
                 return false;
             };
-            if f(K::from_raw(raw), value) {
+            if f(raw, value) {
                 true
             } else {
                 *cell = None;
@@ -2506,11 +2522,172 @@ impl<K: EncodedKey, V> EncodedMap<K, V> {
         });
     }
 
+    fn pop_first(&mut self) -> Option<(R, V)> {
+        let inner = self.inner.as_deref_mut()?;
+        let (r, slot) = inner.index.pop_first()?;
+        Some((r, inner.release_slot(slot)?))
+    }
+
+    fn pop_last(&mut self) -> Option<(R, V)> {
+        let inner = self.inner.as_deref_mut()?;
+        let (r, slot) = inner.index.pop_last()?;
+        Some((r, inner.release_slot(slot)?))
+    }
+
+    fn raw_iter(&self) -> EncodedRawIter<'_, R, V> {
+        match self.inner.as_deref() {
+            Some(inner) => EncodedRawIter {
+                index: Some(inner.index.iter()),
+                slots: &inner.slots,
+            },
+            None => EncodedRawIter {
+                index: None,
+                slots: &[],
+            },
+        }
+    }
+
+    fn append(&mut self, other: &mut Self) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            std::mem::swap(self, other);
+            return;
+        }
+        if let Some(inner) = other.inner.take() {
+            let mut inner = *inner;
+            for (r, slot) in inner.index.into_iter_raw() {
+                if let Some(v) = usize::try_from(slot)
+                    .ok()
+                    .and_then(|idx| inner.slots.get_mut(idx))
+                    .and_then(Option::take)
+                {
+                    self.insert(r, v);
+                }
+            }
+        }
+    }
+}
+
+impl<R: EncodedRawKey, V: Clone> Clone for EncodedRawMap<R, V> {
+    fn clone(&self) -> Self {
+        match self.inner.as_deref() {
+            Some(inner) if !inner.index.is_empty() => Self {
+                inner: Some(Box::new(EncodedMapInner {
+                    index: inner.index.clone_index(),
+                    slots: inner.slots.clone(),
+                    free: inner.free.clone(),
+                })),
+            },
+            _ => Self::new(),
+        }
+    }
+}
+
+/// Ordered map over an [`EncodedKey`] backed by a shared `BTreeMap<u64, u32>`
+/// index (1-level for `u64`, 2-level for `(u64, u64)`).
+pub struct EncodedMap<K: EncodedKey, V> {
+    raw: EncodedRawMap<K::Raw, V>,
+    _key: PhantomData<K>,
+}
+
+impl<K: EncodedKey, V> EncodedMap<K, V> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            raw: EncodedRawMap::new(),
+            _key: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.raw.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.raw.clear();
+    }
+
+    #[inline]
+    pub fn get(&self, key: &K) -> Option<&V> {
+        self.raw.get(key.to_raw())
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.raw.get_mut(key.to_raw())
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.raw.contains_key(key.to_raw())
+    }
+
+    #[inline]
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        self.raw.insert(key.to_raw(), value)
+    }
+
+    #[inline]
+    pub fn get_or_insert_with<F: FnOnce() -> V>(
+        &mut self,
+        key: K,
+        make_default: F,
+    ) -> Option<&mut V> {
+        let mut f = Some(make_default);
+        self.raw
+            .get_or_insert_with_dyn(key.to_raw(), &mut || f.take().map(|func| func()))
+    }
+
+    #[inline]
+    pub fn get_or_insert(&mut self, key: K, default: V) -> Option<&mut V> {
+        let mut val = Some(default);
+        self.raw
+            .get_or_insert_with_dyn(key.to_raw(), &mut || val.take())
+    }
+
+    #[inline]
+    pub fn get_or_default(&mut self, key: K) -> Option<&mut V>
+    where
+        V: Default,
+    {
+        self.raw
+            .get_or_insert_with_dyn(key.to_raw(), &mut || Some(V::default()))
+    }
+
+    #[inline]
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        self.raw.remove(key.to_raw())
+    }
+
+    #[inline]
+    pub fn remove_entry(&mut self, key: &K) -> Option<(K, V)> {
+        self.raw
+            .remove_entry(key.to_raw())
+            .map(|(r, v)| (K::from_raw(r), v))
+    }
+
+    #[inline]
+    pub fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(K, &mut V) -> bool,
+    {
+        self.raw.retain_dyn(&mut |raw, v| f(K::from_raw(raw), v));
+    }
+
     pub fn for_each_mut<F>(&mut self, mut f: F)
     where
         F: FnMut(K, &mut V),
     {
-        let Some(inner) = self.inner.as_deref_mut() else {
+        let Some(inner) = self.raw.inner.as_deref_mut() else {
             return;
         };
         let slots = &mut inner.slots;
@@ -2529,7 +2706,7 @@ impl<K: EncodedKey, V> EncodedMap<K, V> {
     where
         F: FnMut(K, &mut V) -> Result<(), E>,
     {
-        let Some(inner) = self.inner.as_deref_mut() else {
+        let Some(inner) = self.raw.inner.as_deref_mut() else {
             return Ok(());
         };
         let slots = &mut inner.slots;
@@ -2547,41 +2724,31 @@ impl<K: EncodedKey, V> EncodedMap<K, V> {
 
     #[inline]
     pub fn first_key_value(&self) -> Option<(K, &V)> {
-        let inner = self.inner.as_deref()?;
+        let inner = self.raw.inner.as_deref()?;
         let (r, slot) = inner.index.first_key_value()?;
         Some((K::from_raw(r), inner.slot_ref(slot)?))
     }
 
     #[inline]
     pub fn last_key_value(&self) -> Option<(K, &V)> {
-        let inner = self.inner.as_deref()?;
+        let inner = self.raw.inner.as_deref()?;
         let (r, slot) = inner.index.last_key_value()?;
         Some((K::from_raw(r), inner.slot_ref(slot)?))
     }
 
+    #[inline]
     pub fn pop_first(&mut self) -> Option<(K, V)> {
-        let inner = self.inner.as_deref_mut()?;
-        let (r, slot) = inner.index.pop_first()?;
-        Some((K::from_raw(r), inner.release_slot(slot)?))
+        self.raw.pop_first().map(|(r, v)| (K::from_raw(r), v))
     }
 
+    #[inline]
     pub fn pop_last(&mut self) -> Option<(K, V)> {
-        let inner = self.inner.as_deref_mut()?;
-        let (r, slot) = inner.index.pop_last()?;
-        Some((K::from_raw(r), inner.release_slot(slot)?))
+        self.raw.pop_last().map(|(r, v)| (K::from_raw(r), v))
     }
 
+    #[inline]
     fn raw_iter(&self) -> EncodedRawIter<'_, K::Raw, V> {
-        match self.inner.as_deref() {
-            Some(inner) => EncodedRawIter {
-                index: Some(inner.index.iter()),
-                slots: &inner.slots,
-            },
-            None => EncodedRawIter {
-                index: None,
-                slots: &[],
-            },
-        }
+        self.raw.raw_iter()
     }
 
     #[inline]
@@ -2604,18 +2771,9 @@ impl<K: EncodedKey, V> EncodedMap<K, V> {
         self.into_iter().map(|(_, v)| v)
     }
 
+    #[inline]
     pub fn append(&mut self, other: &mut Self) {
-        if other.is_empty() {
-            return;
-        }
-        if self.is_empty() {
-            std::mem::swap(self, other);
-            return;
-        }
-        let taken = std::mem::take(other);
-        for (k, v) in taken {
-            self.insert(k, v);
-        }
+        self.raw.append(&mut other.raw);
     }
 }
 
@@ -2627,17 +2785,11 @@ impl<K: EncodedKey, V> Default for EncodedMap<K, V> {
 }
 
 impl<K: EncodedKey, V: Clone> Clone for EncodedMap<K, V> {
+    #[inline]
     fn clone(&self) -> Self {
-        match self.inner.as_deref() {
-            Some(inner) if !inner.index.is_empty() => Self {
-                inner: Some(Box::new(EncodedMapInner {
-                    index: inner.index.clone_index(),
-                    slots: inner.slots.clone(),
-                    free: inner.free.clone(),
-                })),
-                _key: PhantomData,
-            },
-            _ => Self::new(),
+        Self {
+            raw: self.raw.clone(),
+            _key: PhantomData,
         }
     }
 }
@@ -2758,7 +2910,7 @@ impl<K: EncodedKey, V> IntoIterator for EncodedMap<K, V> {
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        match self.inner {
+        match self.raw.inner {
             Some(inner) => {
                 let inner = *inner;
                 EncodedIntoIter {

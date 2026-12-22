@@ -100,7 +100,7 @@ fn read_list_form(bytes: &mut &[u8], field: &'static str, most: u32, depth: u32)
 }
 
 #[inline(never)]
-fn read_at_form(bytes: &mut &[u8], depth: u32) -> Result<Value, FormError> {
+pub(super) fn read_at_form(bytes: &mut &[u8], depth: u32) -> Result<Value, FormError> {
     if depth > MAX_VALUE_DEPTH {
         return Err(FormError::TooDeep { most: MAX_VALUE_DEPTH });
     }

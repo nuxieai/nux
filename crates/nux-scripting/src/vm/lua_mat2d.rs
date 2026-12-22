@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
+#[cfg(test)]
 use crate::luau::{Error, Lua, Result};
 use nux_render_api::Mat2D;
 
@@ -61,15 +62,16 @@ pub(super) fn ensure_mat2d_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::E
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn install_mat2d_global(lua: &Lua) -> Result<()> {
-    lua.with_vm(|vm| install(vm).map_err(Error::from))
+    lua.with_vm(|vm| install_vm(vm).map_err(Error::from))
 }
 
-fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+pub(super) fn install_vm(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     ensure_mat2d_tag(vm)?;
-    let table = vm.create_table()?;
-    vm.register_fns(
-        &table,
+    super::userdata_tags::install_global_table(
+        vm,
+        "Mat2D",
         &[
             ("identity", mat2d_identity),
             ("values", mat2d_values),
@@ -79,10 +81,9 @@ fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
             ("withScaleAndTranslation", mat2d_with_scale_and_translation),
             ("withRotation", mat2d_with_rotation),
         ],
-    )?;
-    table.set_readonly(vm, true)?;
-    let globals = vm.globals()?;
-    globals.set(vm, "Mat2D", table)
+        true,
+        false,
+    )
 }
 
 #[inline(never)]
