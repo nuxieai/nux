@@ -335,13 +335,14 @@ pub fn parse_project_config_bytes(bytes: &[u8]) -> Result<ProjectConfig, String>
     parse_project_config(text)
 }
 
-/// Parses `nux.toml` text and returns the canonical JSON envelope
+/// Parses `nux.toml` text (enforcing [`MAX_CONFIG_BYTES`] via
+/// [`parse_project_config_bytes`]) and returns the canonical JSON envelope
 /// `{"ok":true,"config":{...}}` or `{"ok":false,"error":"..."}` for WASM and
 /// cross-language callers.
 pub fn parse_project_config_json(text: &str) -> String {
     use primer_compile::json_string;
 
-    match parse_project_config(text) {
+    match parse_project_config_bytes(text.as_bytes()) {
         Ok(cfg) => format!("{{\"ok\":true,\"config\":{}}}", cfg.to_json()),
         Err(error) => format!("{{\"ok\":false,\"error\":{}}}", json_string(&error)),
     }
@@ -2478,6 +2479,10 @@ key_id = "acme-2026"
                 .unwrap_err()
                 .contains("exceeds")
         );
+        let oversized_str = " ".repeat(MAX_CONFIG_BYTES + 1);
+        let oversized_json = parse_project_config_json(&oversized_str);
+        assert!(oversized_json.starts_with(r#"{"ok":false,"error":"#), "got {oversized_json}");
+        assert!(oversized_json.contains("exceeds"), "got {oversized_json}");
         assert!(
             parse_project_config_bytes(&[0xff, 0xfe])
                 .unwrap_err()

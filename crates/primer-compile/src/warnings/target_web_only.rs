@@ -130,20 +130,51 @@ fn shown_uses_inset_shadow(shown: &Shown, meter: &Meter) -> bool {
     false
 }
 
-/// Resolves the `(file_index, span)` where an [`AttributeDecl`] was written,
-/// skipping library-owned styles.
-fn attribute_site(program: &Checked, component_file: usize, element: &ElementDecl, attr: &AttributeDecl) -> Option<(usize, Span)> {
-    let (file, span) = match attr.from {
-        AttributeFrom::Element => (component_file, attr.span),
-        AttributeFrom::Style => match attr.lines.value.or(attr.lines.base).or(attr.lines.disabled) {
-            Some(line) => (line.file, line.span),
-            None => (component_file, element.class.unwrap_or(element.span)),
-        },
+/// Site of an offending style attribute: either its own source line/attribute,
+/// or a fallback to the element's `class=` choice when multiple styles merge
+/// dynamically.
+enum AttributeSite {
+    Exact(usize, Span),
+    ClassFallback(usize, Span),
+}
+
+/// Resolves the source site where a specific reachable value of `attr` was
+/// written (`is_disabled_part` selects `attr.lines.disabled` instead of
+/// `attr.lines.value`/`base`), skipping library-owned styles.
+fn attribute_site(
+    program: &Checked,
+    component_file: usize,
+    element: &ElementDecl,
+    attr: &AttributeDecl,
+    is_disabled_part: bool,
+) -> Option<AttributeSite> {
+    let (site, file) = match attr.from {
+        AttributeFrom::Element => (AttributeSite::Exact(component_file, attr.span), component_file),
+        AttributeFrom::Style => {
+            let line = if is_disabled_part {
+                attr.lines.disabled
+            } else {
+                attr.lines.value.or_else(|| {
+                    if attr.lines.checked && attr.lines.base.is_none() {
+                        attr.lines.checked_line
+                    } else {
+                        None
+                    }
+                })
+            };
+            match line {
+                Some(line) => (AttributeSite::Exact(line.file, line.span), line.file),
+                None => (
+                    AttributeSite::ClassFallback(component_file, element.class.unwrap_or(element.span)),
+                    component_file,
+                ),
+            }
+        }
     };
     if program.files.get(file).is_some_and(crate::checked::SourceFile::is_library) {
         return None;
     }
-    Some((file, span))
+    Some(site)
 }
 
 fn push_warning(out: &mut Vec<Warned>, meter: &Meter, file: usize, at: Span, message: String) {
@@ -217,32 +248,75 @@ fn inspect_element(program: &Checked, component_file: usize, element: &ElementDe
         }
     }
 
-    for attr in meter.each(&element.attributes) {
-        if attr.name.text == words::FONT_VARIANT_NUMERIC {
-            let uses_tabular = shown_uses_web_numeric_variant(&attr.value, meter)
-                || attr.disabled.as_ref().is_some_and(|disabled| shown_uses_web_numeric_variant(disabled, meter));
-            if uses_tabular && let Some((file, span)) = attribute_site(program, component_file, element, attr) {
-                push_warning(
-                    out,
-                    meter,
-                    file,
-                    span,
-                    format!("`{}` only runs on Web DOM and has no effect on native-only targets", words::FONT_VARIANT_NUMERIC),
-                );
+    // Collect properties that fall back to the element's `class=` span so
+    // `warnings::listed` deduplication by `(file, span, id)` never silently
+    // drops a second distinct web-only feature on the same conditional `class=`.
+    let mut class_fallback: Option<(usize, Span, Vec<&'static str>)> = None;
+    let mut record_attr = |site: AttributeSite, label: &'static str, single_message: String, out: &mut Vec<Warned>| {
+        match site {
+            AttributeSite::Exact(file, span) => push_warning(out, meter, file, span, single_message),
+            AttributeSite::ClassFallback(file, span) => {
+                let entry = class_fallback.get_or_insert_with(|| (file, span, Vec::new()));
+                if !entry.2.contains(&label) {
+                    entry.2.push(label);
+                }
             }
-        } else if attr.name.text == words::BOX_SHADOW {
-            let uses_inset = shown_uses_inset_shadow(&attr.value, meter)
-                || attr.disabled.as_ref().is_some_and(|disabled| shown_uses_inset_shadow(disabled, meter));
-            if uses_inset && let Some((file, span)) = attribute_site(program, component_file, element, attr) {
-                push_warning(
-                    out,
-                    meter,
-                    file,
-                    span,
+        }
+    };
+
+    for attr in meter.each(&element.attributes) {
+        let is_numeric = attr.name.text == words::FONT_VARIANT_NUMERIC;
+        let is_shadow = attr.name.text == words::BOX_SHADOW;
+        if !is_numeric && !is_shadow {
+            continue;
+        }
+        let (primary, conditional_disabled) = attr.held(element.disabled.as_ref());
+        let primary_is_disabled = attr
+            .disabled
+            .as_ref()
+            .is_some_and(|disabled| std::ptr::eq(disabled, primary));
+        let reachable = [
+            Some((primary, primary_is_disabled)),
+            conditional_disabled.map(|(_, disabled)| (disabled, true)),
+        ];
+        for (shown, is_disabled_part) in reachable.into_iter().flatten() {
+            // unmetered: fixed two-element array (primary + optional conditional :disabled)
+            if is_numeric && shown_uses_web_numeric_variant(shown, meter) {
+                if let Some(site) = attribute_site(program, component_file, element, attr, is_disabled_part) {
+                    record_attr(
+                        site,
+                        "`font-variant-numeric`",
+                        format!("`{}` only runs on Web DOM and has no effect on native-only targets", words::FONT_VARIANT_NUMERIC),
+                        out,
+                    );
+                }
+            } else if is_shadow
+                && shown_uses_inset_shadow(shown, meter)
+                && let Some(site) = attribute_site(program, component_file, element, attr, is_disabled_part)
+            {
+                record_attr(
+                    site,
+                    "`box-shadow` with `inset`",
                     format!("`{}` with `inset` only paints on Web DOM and is ignored on native-only targets", words::BOX_SHADOW),
+                    out,
                 );
             }
         }
+    }
+
+    if let Some((file, span, mut labels)) = class_fallback {
+        labels.sort_unstable();
+        let message = match labels.as_slice() {
+            [only] => {
+                if *only == "`box-shadow` with `inset`" {
+                    format!("`{}` with `inset` only paints on Web DOM and is ignored on native-only targets", words::BOX_SHADOW)
+                } else {
+                    format!("{only} only runs on Web DOM and has no effect on native-only targets")
+                }
+            }
+            many => format!("{} only run on Web DOM and have no effect on native-only targets", many.join(" and ")),
+        };
+        push_warning(out, meter, file, span, message);
     }
 }
 

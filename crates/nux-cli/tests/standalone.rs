@@ -853,4 +853,13 @@ component Home
         mixed_warnings.iter().all(|w| w["id"].as_str() != Some("target.web_only")),
         "web:web target must silence target.web_only: {out_mixed}"
     );
+
+    // `nux explain target.web_only --json` includes example targets on both warned & quiet.
+    let (explain_code, explain_json) = call(&["explain", "target.web_only", "--json"]);
+    assert_eq!(explain_code, CLEAN, "{explain_json}");
+    let explained: serde_json::Value = serde_json::from_str(&explain_json).unwrap();
+    let answer = &explained["answers"][0];
+    assert_eq!(answer["id"].as_str(), Some("target.web_only"), "{explain_json}");
+    assert_eq!(answer["warned"]["targets"], serde_json::json!(["ios:apple_app_store"]), "{explain_json}");
+    assert_eq!(answer["quiet"]["targets"], serde_json::json!(["ios:apple_app_store"]), "{explain_json}");
 }
