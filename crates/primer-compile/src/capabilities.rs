@@ -26,6 +26,11 @@ pub const MAX_CAPABILITY_ID_BYTES: usize = 128;
 /// Maximum length in bytes of one interpolated capability template segment.
 pub const MAX_CAPABILITY_SEGMENT_BYTES: usize = 64;
 
+/// Maximum number of distinct required capabilities a single compiled program
+/// or `nux.toml` `[capabilities].required` list may carry (aligned with
+/// `nux_bundle_verify::manifest::MAX_MANIFEST_CAPABILITIES`).
+pub const MAX_REQUIRED_CAPABILITIES: usize = 256;
+
 /// Effect class declared by a library extern's `@capability` metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CapabilityEffect {

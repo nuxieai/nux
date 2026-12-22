@@ -7,14 +7,15 @@ use std::collections::BTreeSet;
 use crate::hashed::{HashMap, HashSet};
 
 use crate::capabilities::{
-    CapabilityAnnotation, CapabilitySegment, is_valid_capability_id, is_valid_capability_segment,
-    parse_capability_annotations,
+    CapabilityAnnotation, CapabilitySegment, MAX_REQUIRED_CAPABILITIES, is_valid_capability_id,
+    is_valid_capability_segment, parse_capability_annotations,
 };
-use crate::checked::{self as out, ExprKind, FieldDecl, Step, To, Ty};
+use crate::checked::{self as out, CanvasInputValue, ExprKind, FieldDecl, Step, To, Ty, ViewNode};
 use crate::refusals as ids;
 use crate::syntax::{Side, Span};
 
-use super::Checker;
+use super::scope::{Cx, Site};
+use super::{CapabilityOwner, Checker};
 
 struct CapabilityUse {
     capability_id: String,
@@ -25,6 +26,19 @@ struct CapabilityUse {
 }
 
 impl<'a> Checker<'a> {
+    /// Returns the declaration owner of an expression checked in `cx`.
+    pub(super) fn capability_owner(&self, cx: &Cx<'a>) -> CapabilityOwner {
+        match cx.site() {
+            Site::Component(comp) => CapabilityOwner::Component(comp),
+            Site::Steps(body) => CapabilityOwner::Steps(body),
+            Site::File(file) => match self.current_fact {
+                Some(fact) => CapabilityOwner::Fact(fact),
+                None => CapabilityOwner::File(file),
+            },
+            Site::Function(_) => CapabilityOwner::File(cx.file()),
+        }
+    }
+
     /// Parses and validates `@capability` comments on all library `resource`,
     /// `source`, and `send` declarations once their parameter types are resolved.
     pub(super) fn check_capability_annotations(&mut self) {
@@ -203,58 +217,259 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Walks all production library resource reads, `source` reads, `send`
-    /// calls, and host `tag` uses (including external library components
-    /// transitively imported by production files) to derive
+    /// Walks declaration-level production reachability from `self.root` across
+    /// components, top-level `derive` (`fact`) declarations, `send`/`source`
+    /// step bodies, `resource` reads, and host `tag` uses to derive
     /// [`Self::required_capabilities`] and enforce
     /// `used_capabilities ⊆ declared_capabilities` whenever capability
     /// enforcement is active.
-    pub(super) fn check_capabilities(&mut self, paths: &HashMap<String, usize>) {
-        // Compute production-reachable files (non-library, non-test source files
-        // plus any external library files they transitively import). This
-        // ensures wrapper components in external libraries cannot bypass
-        // capability derivation while test-only imports stay excluded.
-        let mut production_files = vec![false; self.files.len()]; // unmetered: one bool per loaded file
-        let mut queue: Vec<usize> = Vec::new();
-        for idx in self.meter.each(0..self.files.len()) {
-            if self.files.get(idx).is_some_and(|f| !f.is_library() && !f.test_file) {
-                if let Some(slot) = production_files.get_mut(idx) {
-                    *slot = true;
-                }
-                queue.push(idx);
+    pub(super) fn check_capabilities(&mut self) {
+        // 1. Reachable components via metered BFS from `self.root` across
+        //    `route_components` and view trees (`Use`, `For`, `Element`, `If`,
+        //    `Match`, and `Canvas` component inputs).
+        let component_count = self.components.len();
+        self.meter.charge(component_count);
+        let mut reachable_components = vec![false; component_count];
+        let mut comp_queue: Vec<usize> = Vec::new();
+        if self.components.get(self.root).is_some_and(|c| c.recording.is_none()) {
+            if let Some(slot) = reachable_components.get_mut(self.root) {
+                *slot = true;
             }
+            comp_queue.push(self.root);
         }
-        while let Some(file_idx) = queue.pop() {
+        while let Some(comp_idx) = comp_queue.pop() {
             if !self.meter.charge(1) {
                 break;
             }
-            let Some(syntax) = self.files.get(file_idx).map(|f| f.syntax) else { continue };
-            for used in self.meter.each(&syntax.uses) {
-                let Some(&target) = paths.get(&used.from.text) else { continue };
-                if self.files.get(target).is_some_and(|f| f.shipped || f.test_file) {
-                    continue;
-                }
-                if let Some(slot) = production_files.get_mut(target)
+            let Some(comp) = self.components.get(comp_idx) else { continue };
+            for route_comp in self.meter.each(&comp.route_components) {
+                if let Some(target) = *route_comp
+                    && self.components.get(target).is_some_and(|c| c.recording.is_none())
+                    && let Some(slot) = reachable_components.get_mut(target)
                     && !*slot
                 {
                     *slot = true;
-                    queue.push(target);
+                    comp_queue.push(target);
+                }
+            }
+            let mut view_stack: Vec<&[ViewNode]> = vec![&comp.view];
+            while let Some(nodes) = view_stack.pop() {
+                if !self.meter.charge(1) {
+                    break;
+                }
+                for node in self.meter.each(nodes) {
+                    match node {
+                        ViewNode::Use(used) => {
+                            let target = used.component.0;
+                            if self.components.get(target).is_some_and(|c| c.recording.is_none())
+                                && let Some(slot) = reachable_components.get_mut(target)
+                                && !*slot
+                            {
+                                *slot = true;
+                                comp_queue.push(target);
+                            }
+                            if !used.children.is_empty() {
+                                view_stack.push(&used.children);
+                            }
+                        }
+                        ViewNode::For(rows) => {
+                            if rows.inline {
+                                if !rows.body.is_empty() {
+                                    view_stack.push(&rows.body);
+                                }
+                            } else {
+                                let target = rows.row.component.0;
+                                if self.components.get(target).is_some_and(|c| c.recording.is_none())
+                                    && let Some(slot) = reachable_components.get_mut(target)
+                                    && !*slot
+                                {
+                                    *slot = true;
+                                    comp_queue.push(target);
+                                }
+                                if !rows.row.children.is_empty() {
+                                    view_stack.push(&rows.row.children);
+                                }
+                            }
+                        }
+                        ViewNode::Element(el) => {
+                            if !el.children.is_empty() {
+                                view_stack.push(&el.children);
+                            }
+                            if let Some(canvas) = &el.canvas {
+                                for input in self.meter.each(&canvas.inputs) {
+                                    if let CanvasInputValue::Component(comp_id) = input.value {
+                                        let target = comp_id.0;
+                                        if self
+                                            .components
+                                            .get(target)
+                                            .is_some_and(|c| c.recording.is_none())
+                                            && let Some(slot) = reachable_components.get_mut(target)
+                                            && !*slot
+                                        {
+                                            *slot = true;
+                                            comp_queue.push(target);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ViewNode::If { then, otherwise, .. } => {
+                            if let Some(other) = otherwise {
+                                view_stack.push(std::slice::from_ref(other.as_ref()));
+                            }
+                            view_stack.push(std::slice::from_ref(then.as_ref()));
+                        }
+                        ViewNode::Match { cases, .. } => {
+                            for case in self.meter.each(cases) {
+                                view_stack.push(std::slice::from_ref(case.shows.as_ref()));
+                            }
+                        }
+                        ViewNode::Children { .. } => {}
+                    }
                 }
             }
         }
-        let is_production = |file_idx: usize| production_files.get(file_idx).copied().unwrap_or(false);
+
+        // 2. Reachable `send server` / `source server` step bodies from
+        //    reachable components (and transitively through step calls).
+        let body_count = self.bodies.len();
+        self.meter.charge(body_count);
+        let mut reachable_bodies = vec![false; body_count];
+        let mut extern_to_body: HashMap<usize, usize> = HashMap::new();
+        let mut send_to_body: HashMap<usize, usize> = HashMap::new();
+        for body_idx in self.meter.each(0..body_count) {
+            let Some(checked) = self.bodies.get(body_idx).and_then(|b| b.checked.as_ref()) else {
+                continue;
+            };
+            match checked.of {
+                out::StepsOf::Extern(ext) => {
+                    extern_to_body.insert(ext.0, body_idx);
+                }
+                out::StepsOf::Send(send) => {
+                    send_to_body.insert(send.0, body_idx);
+                }
+            }
+        }
+        let mut body_queue: Vec<usize> = Vec::new();
+        for comp_idx in self.meter.each(0..component_count) {
+            if !reachable_components.get(comp_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(comp) = self.components.get(comp_idx) else { continue };
+            for read in self.meter.each(&comp.reads) {
+                if let Some(&body_idx) = extern_to_body.get(&read.source.0)
+                    && let Some(slot) = reachable_bodies.get_mut(body_idx)
+                    && !*slot
+                {
+                    *slot = true;
+                    body_queue.push(body_idx);
+                }
+            }
+            for action in self.meter.each(&comp.actions) {
+                self.enqueue_step_bodies(
+                    &action.steps,
+                    &extern_to_body,
+                    &send_to_body,
+                    &mut reachable_bodies,
+                    &mut body_queue,
+                );
+            }
+        }
+        while let Some(body_idx) = body_queue.pop() {
+            if !self.meter.charge(1) {
+                break;
+            }
+            let Some(checked) = self.bodies.get(body_idx).and_then(|b| b.checked.as_ref()) else {
+                continue;
+            };
+            self.enqueue_step_bodies(
+                &checked.steps,
+                &extern_to_body,
+                &send_to_body,
+                &mut reachable_bodies,
+                &mut body_queue,
+            );
+        }
+
+        // 3. Reachable top-level `derive` (`fact`) declarations via metered BFS
+        //    from reachable components, reachable bodies, and local source files.
+        let fact_count = self.facts.len();
+        self.meter.charge(fact_count);
+        let mut reachable_facts = vec![false; fact_count];
+        self.meter.charge(fact_count);
+        let mut fact_edges: Vec<Vec<usize>> = vec![Vec::new(); fact_count];
+        let mut fact_queue: Vec<usize> = Vec::new();
+        for &(owner, fact_idx) in self.meter.each(&self.fact_reads) {
+            match owner {
+                CapabilityOwner::Component(comp_idx) => {
+                    if reachable_components.get(comp_idx).copied().unwrap_or(false)
+                        && let Some(slot) = reachable_facts.get_mut(fact_idx)
+                        && !*slot
+                    {
+                        *slot = true;
+                        fact_queue.push(fact_idx);
+                    }
+                }
+                CapabilityOwner::Steps(body_idx) => {
+                    if reachable_bodies.get(body_idx).copied().unwrap_or(false)
+                        && let Some(slot) = reachable_facts.get_mut(fact_idx)
+                        && !*slot
+                    {
+                        *slot = true;
+                        fact_queue.push(fact_idx);
+                    }
+                }
+                CapabilityOwner::File(file_idx) => {
+                    if self.files.get(file_idx).is_some_and(|f| !f.is_library() && !f.test_file)
+                        && let Some(slot) = reachable_facts.get_mut(fact_idx)
+                        && !*slot
+                    {
+                        *slot = true;
+                        fact_queue.push(fact_idx);
+                    }
+                }
+                CapabilityOwner::Fact(outer_fact) => {
+                    if let Some(adj) = fact_edges.get_mut(outer_fact) {
+                        adj.push(fact_idx);
+                    }
+                }
+            }
+        }
+        while let Some(fact_idx) = fact_queue.pop() {
+            if !self.meter.charge(1) {
+                break;
+            }
+            let Some(adj) = fact_edges.get(fact_idx) else { continue };
+            for &target in self.meter.each(adj) {
+                if let Some(slot) = reachable_facts.get_mut(target)
+                    && !*slot
+                {
+                    *slot = true;
+                    fact_queue.push(target);
+                }
+            }
+        }
 
         let mut uses: Vec<CapabilityUse> = Vec::new();
         let mut dynamic_refusals: Vec<(usize, Span, String)> = Vec::new();
 
-        // 1. Production reads of library `resource` declarations.
-        for &(use_file, use_span, component_opt, res_idx) in self.meter.each(&self.resource_reads) {
-            if !is_production(use_file) {
-                continue;
-            }
-            if let Some(comp_idx) = component_opt
-                && self.components.get(comp_idx).is_some_and(|c| c.recording.is_some())
-            {
+        // 4. Production reads of library `resource` declarations from reachable owners.
+        for &(owner, use_file, use_span, res_idx) in self.meter.each(&self.resource_reads) {
+            let reachable = match owner {
+                CapabilityOwner::Component(comp_idx) => {
+                    reachable_components.get(comp_idx).copied().unwrap_or(false)
+                }
+                CapabilityOwner::Fact(fact_idx) => {
+                    reachable_facts.get(fact_idx).copied().unwrap_or(false)
+                }
+                CapabilityOwner::Steps(body_idx) => {
+                    reachable_bodies.get(body_idx).copied().unwrap_or(false)
+                }
+                CapabilityOwner::File(file_idx) => {
+                    self.files.get(file_idx).is_some_and(|f| !f.is_library() && !f.test_file)
+                }
+            };
+            if !reachable {
                 continue;
             }
             let Some(res) = self.resources.get(res_idx) else { continue };
@@ -275,17 +490,13 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // 2. Root `resource = source(...)` reads, component action steps, and host tags.
-        let component_count = self.components.len();
+        // 5. Reachable component `resource = source(...)` reads, action steps, and host tags.
         for comp_idx in self.meter.each(0..component_count) {
+            if !reachable_components.get(comp_idx).copied().unwrap_or(false) {
+                continue;
+            }
             let Some(comp) = self.components.get(comp_idx) else { continue };
-            if comp.recording.is_some() {
-                continue;
-            }
             let comp_file = comp.file;
-            if !is_production(comp_file) {
-                continue;
-            }
             for read in self.meter.each(&comp.reads) {
                 self.collect_extern_use(
                     comp_file,
@@ -329,19 +540,15 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // 3. `send server` bodies.
-        for body in self.meter.each(&self.bodies) {
-            let Some(checked) = body.checked.as_ref() else { continue };
-            let body_file = match checked.of {
-                out::StepsOf::Extern(ext) => self.externs.get(ext.0).map(|e| e.file),
-                out::StepsOf::Send(send) => self.sends.get(send.0).map(|s| s.file),
-            };
-            let Some(body_file) = body_file else { continue };
-            if !is_production(body_file) {
+        // 6. Reachable `send server` / `source server` bodies.
+        for body_idx in self.meter.each(0..body_count) {
+            if !reachable_bodies.get(body_idx).copied().unwrap_or(false) {
                 continue;
             }
+            let Some(body) = self.bodies.get(body_idx) else { continue };
+            let Some(checked) = body.checked.as_ref() else { continue };
             self.collect_steps_uses(
-                body_file,
+                body.file,
                 &checked.steps,
                 &mut uses,
                 &mut dynamic_refusals,
@@ -361,6 +568,18 @@ impl<'a> Checker<'a> {
         let mut derived: BTreeSet<String> = BTreeSet::new();
         for cap_use in self.meter.each(&uses) {
             derived.insert(cap_use.capability_id.clone());
+        }
+        if derived.len() > MAX_REQUIRED_CAPABILITIES {
+            let (file, span) = self
+                .components
+                .get(self.root)
+                .map(|c| (c.file, c.syntax.name.span))
+                .unwrap_or((0, Span::default()));
+            let message = format!(
+                "program requires {} distinct capabilities, exceeding the maximum of {MAX_REQUIRED_CAPABILITIES}",
+                derived.len()
+            );
+            self.refuse(file, span, ids::LIMIT_PLAN, message, ids::LIMIT_PLAN.remedy());
         }
         self.required_capabilities = self.meter.each(derived).collect();
 
@@ -383,6 +602,64 @@ impl<'a> Checker<'a> {
                         message,
                         ids::CAPABILITY_UNDECLARED.remedy(),
                     );
+                }
+            }
+        }
+    }
+
+    fn enqueue_step_bodies(
+        &self,
+        steps: &[Step],
+        extern_to_body: &HashMap<usize, usize>,
+        send_to_body: &HashMap<usize, usize>,
+        reachable_bodies: &mut [bool],
+        body_queue: &mut Vec<usize>,
+    ) {
+        let mut stack: Vec<&[Step]> = vec![steps];
+        while let Some(slice) = stack.pop() {
+            if !self.meter.charge(1) {
+                return;
+            }
+            for step in self.meter.each(slice) {
+                match step {
+                    Step::SendInto { ext, .. } => {
+                        if let Some(&body_idx) = extern_to_body.get(&ext.0)
+                            && let Some(slot) = reachable_bodies.get_mut(body_idx)
+                            && !*slot
+                        {
+                            *slot = true;
+                            body_queue.push(body_idx);
+                        }
+                    }
+                    Step::Send { send, .. } => {
+                        if let Some(&body_idx) = send_to_body.get(&send.0)
+                            && let Some(slot) = reachable_bodies.get_mut(body_idx)
+                            && !*slot
+                        {
+                            *slot = true;
+                            body_queue.push(body_idx);
+                        }
+                    }
+                    Step::If { then, otherwise, .. } => {
+                        if let Some(other) = otherwise {
+                            stack.push(other);
+                        }
+                        stack.push(then);
+                    }
+                    Step::Match { cases, .. } => {
+                        for case in self.meter.each(cases) {
+                            stack.push(&case.steps);
+                        }
+                    }
+                    Step::Assign { .. }
+                    | Step::Request { .. }
+                    | Step::Clear { .. }
+                    | Step::Let { .. }
+                    | Step::Action { .. }
+                    | Step::Prop { .. }
+                    | Step::Refresh { .. }
+                    | Step::Fire { .. }
+                    | Step::Haptic { .. } => {}
                 }
             }
         }

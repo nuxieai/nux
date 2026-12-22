@@ -1361,4 +1361,18 @@ fn v2_manifest_parses_capabilities_and_enforces_allowed_capabilities_policy() {
         parse_manifest(dup_cap.as_bytes()),
         Err(VerifyError::InvalidManifest(_))
     ));
+
+    // External library paths up to MAX_PATH_BYTES (1024) are accepted (>128 bytes),
+    // while paths exceeding 1024 bytes are rejected.
+    let long_lib = format!("workspace/{}", "a".repeat(200));
+    let long_lib_v2 = v2.replace("\"workspace/drafts\"", &format!("\"{long_lib}\""));
+    let parsed_long = parse_manifest(long_lib_v2.as_bytes()).expect("200-byte library path must verify");
+    assert_eq!(parsed_long.libraries, vec![long_lib]);
+
+    let too_long_lib = format!("workspace/{}", "a".repeat(1025));
+    let too_long_v2 = v2.replace("\"workspace/drafts\"", &format!("\"{too_long_lib}\""));
+    assert!(matches!(
+        parse_manifest(too_long_v2.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
 }

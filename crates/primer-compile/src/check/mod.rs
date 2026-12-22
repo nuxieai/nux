@@ -786,7 +786,7 @@ fn check_once(
         checker.raise_lacking();
     }
     if !meter.out() && refusals.is_empty() && checker.refusals.is_empty() {
-        checker.check_capabilities(&paths);
+        checker.check_capabilities();
     }
     // A shape's rules that nothing reads are said only of a program
     // nothing else is refused in: a refusal may have left a read unread.
@@ -2026,6 +2026,17 @@ struct FontInfo<'a> {
     faces: Vec<look::Face<'a>>,
 }
 
+/// Owning declaration of a production `resource` or top-level `derive` (`fact`)
+/// read recorded during expression checking, used by [`Checker::check_capabilities`]
+/// to compute exact declaration-level capability reachability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CapabilityOwner {
+    Component(usize),
+    Fact(usize),
+    Steps(usize),
+    File(usize),
+}
+
 pub(crate) struct Checker<'a> {
     files: Vec<FileInfo<'a>>,
     enums: Vec<EnumInfo>,
@@ -2154,9 +2165,14 @@ pub(crate) struct Checker<'a> {
     pub(super) declared_capabilities: Option<&'a [&'a str]>,
     /// True while checking non-production sections (`previews`, `people`, `tests`, `call_tests`).
     pub(super) in_non_production: bool,
+    /// Active top-level `derive` (`fact`) index while [`Self::facts`] checks its expression.
+    pub(super) current_fact: Option<usize>,
     /// Recorded production reads of top-level `resource` declarations:
-    /// `(use_file, use_span, enclosing_component, resource_index)`.
-    pub(super) resource_reads: Vec<(usize, Span, Option<usize>, usize)>,
+    /// `(owner, use_file, use_span, resource_index)`.
+    pub(super) resource_reads: Vec<(CapabilityOwner, usize, Span, usize)>,
+    /// Recorded production reads of top-level `derive` (`fact`) declarations:
+    /// `(owner, fact_index)`.
+    pub(super) fact_reads: Vec<(CapabilityOwner, usize)>,
     /// Derived deduplicated sorted capability IDs computed by [`Self::check_capabilities`].
     pub(super) required_capabilities: Vec<String>,
     /// Structural admission budget for this check (`CheckOptions::budget`).
@@ -2656,7 +2672,9 @@ impl<'a> Checker<'a> {
             standalone: mode.catalog.is_standalone(),
             declared_capabilities: mode.declared_capabilities,
             in_non_production: false,
+            current_fact: None,
             resource_reads: Vec::new(),
+            fact_reads: Vec::new(),
             required_capabilities: Vec::new(),
             budget: mode.budget,
             targets: meter.each(mode.targets).map(|t| (*t).to_owned()).collect(),
@@ -6282,7 +6300,9 @@ impl<'a> Checker<'a> {
             let (file, syntax) = (info.file, info.syntax);
             let mut cx = self.cx(Site::File(file));
             cx.in_derive = true;
+            self.current_fact = Some(fact);
             let value = self.expr(&mut cx, &syntax.value, None);
+            self.current_fact = None;
             if let Some(info) = self.facts.get_mut(fact) {
                 info.ty = Some(value.ty.clone());
                 info.server = cx.server;
