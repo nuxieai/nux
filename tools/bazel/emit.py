@@ -139,19 +139,26 @@ def dependency_expression(dependencies, variant, label_for, registry_prefix, pac
         if dep.package in PROC_MACROS and dep.local is None:
             continue
         groups.setdefault(dep.condition, []).append(dep)
+    unconditional = groups.get(None, ())
+    unconditional_local = {label_for(dep.local, "host" if host else variant) for dep in unconditional if dep.local}
+    unconditional_external = {dep.alias for dep in unconditional if dep.local is None}
     pieces = []
     for condition, selected in groups.items():
-        local = sorted(set(label_for(dep.local, "host" if host else variant) for dep in selected if dep.local))
-        external = sorted(set(dep.alias for dep in selected if dep.local is None))
+        if condition and condition not in CONDITIONS:
+            raise ValueError(f"unmapped Bazel target condition {condition}")
+        local = sorted({label_for(dep.local, "host" if host else variant) for dep in selected if dep.local}
+                       - (unconditional_local if condition else set()))
+        external = sorted({dep.alias for dep in selected if dep.local is None}
+                          - (unconditional_external if condition else set()))
         parts = []
         if local:
             parts.append(quoted(local))
         if external:
             parts.append(f"crate_deps({quoted(external)}, package_name = {quoted(registry_prefix + '/' + package)})")
-        expression = " + ".join(parts) or "[]"
+        if not parts:
+            continue
+        expression = " + ".join(parts)
         if condition:
-            if condition not in CONDITIONS:
-                raise ValueError(f"unmapped Bazel target condition {condition}")
             label = conditions_repo + "//bazel:" + CONDITIONS[condition]
             expression = f"select({{{quoted(label)}: {expression}, \"//conditions:default\": []}})"
         pieces.append(expression)

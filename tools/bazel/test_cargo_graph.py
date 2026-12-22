@@ -379,6 +379,57 @@ class CargoGraphTest(unittest.TestCase):
         self.assertEqual(macos_deps, ["//shared:shared", "//opt_dep:opt_dep", "//unix_only:unix_only"])
         self.assertEqual(win_deps, ["//shared:shared", "//opt_dep:opt_dep"])
 
+    def test_single_platform_dependency_expression_deduplicates_conditional_feature_edges(self):
+        manifests = [
+            self.package(
+                "root",
+                '[dependencies]\n'
+                'shared = { path = "../shared", default-features = false }\n'
+                '[target.\'cfg(not(target_arch = "wasm32"))\'.dependencies]\n'
+                'shared = { path = "../shared", default-features = false, features = ["native_decode"] }\n'
+                'native_only = { path = "../native_only" }\n',
+            ),
+            self.package("shared", '[features]\nnative_decode = []\n'),
+            self.package("native_only", ""),
+        ]
+        packages = collect_packages(manifests)
+        graph = resolve_features(
+            packages,
+            {"root": []},
+            platform={"target_arch": "x86_64", "target_os": "linux", "target_vendor": "unknown", "target_env": "gnu", "target_abi": ""},
+        )
+        expression = dependency_expression(
+            graph.dependencies("root"), "vulkan", lambda name, suffix: f"//{name}:{name}__{suffix}",
+            "bazel/cargo", "root", "@runtime_crates",
+        )
+        native_deps = eval(expression, {"__builtins__": {}, "select": lambda branches: branches["//bazel:native"]})
+        wasm_deps = eval(expression, {"__builtins__": {}, "select": lambda branches: branches["//conditions:default"]})
+        self.assertEqual(native_deps, ["//shared:shared__vulkan", "//native_only:native_only__vulkan"])
+        self.assertEqual(wasm_deps, ["//shared:shared__vulkan"])
+
+    def test_single_platform_dependency_expression_omits_empty_conditional_select(self):
+        manifests = [
+            self.package(
+                "root",
+                '[dependencies]\n'
+                'shared = { path = "../shared", default-features = false }\n'
+                '[target.\'cfg(not(target_arch = "wasm32"))\'.dependencies]\n'
+                'shared = { path = "../shared", default-features = false, features = ["native_decode"] }\n',
+            ),
+            self.package("shared", '[features]\nnative_decode = []\n'),
+        ]
+        packages = collect_packages(manifests)
+        graph = resolve_features(
+            packages,
+            {"root": []},
+            platform={"target_arch": "x86_64", "target_os": "linux", "target_vendor": "unknown", "target_env": "gnu", "target_abi": ""},
+        )
+        expression = dependency_expression(
+            graph.dependencies("root"), "vulkan", lambda name, suffix: f"//{name}:{name}__{suffix}",
+            "bazel/cargo", "root", "@runtime_crates",
+        )
+        self.assertEqual(expression, '["//shared:shared__vulkan"]')
+
     def test_registry_vendor_defaults_and_unused_features_do_not_pollute_product(self):
         manifests = [
             self.package("root", '[features]\nruntime = []\nunused = ["vendor/linked"]\n[dependencies]\nvendor = { path = "../vendor", default-features = false, features = ["loaded"] }\n'),

@@ -16,7 +16,7 @@ def guarded_environment():
         "/bin/bash", "-eu", "-c",
         'source "$1"; nuxie_runner_policy_verify; exec /usr/bin/python3 -I "$NUXIE_RUNNER_POLICY_HELPER" environment',
         "runtime-policy", str(helper),
-    ], text=True, timeout=5)
+    ], text=True, timeout=30)
     selected = {}
     for line in output.splitlines():
         words = shlex.split(line)
