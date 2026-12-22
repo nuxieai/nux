@@ -143,7 +143,8 @@ fn edit_answered(
 ) -> Option<String> {
     let (prefixes, modules) = external_parts(libraries);
     let external = ExternalPackages { prefixes: &prefixes, modules: &modules };
-    let options = CheckOptions { assets, drawings, media: &[], external, standalone, ..CheckOptions::default() };
+    let catalog = if standalone { primer_compile::LibraryCatalog::StandaloneClient } else { primer_compile::LibraryCatalog::CustomerCloud };
+    let options = CheckOptions { assets, drawings, media: &[], external, catalog, ..CheckOptions::default() };
     let (edited, answer) = support::run_edit(handed, refusal, |files| compile_with_tests_options(files, options, root, &HEADER))?;
     let right: Vec<(String, String)> = right.iter().map(|File { path, text }| (path.to_string(), text.to_string())).collect();
     if edited != right {
@@ -163,7 +164,8 @@ fn wrong_answered(id: &str, example: &Example, right: &[File]) -> Option<String>
     let handed: Vec<(&str, &str)> = owned.iter().map(|(path, text)| (*path, text.as_str())).collect();
     let (prefixes, modules) = external_parts(libraries);
     let external = ExternalPackages { prefixes: &prefixes, modules: &modules };
-    let options = CheckOptions { assets, drawings, media: &[], external, standalone: *standalone, ..CheckOptions::default() };
+    let catalog = if *standalone { primer_compile::LibraryCatalog::StandaloneClient } else { primer_compile::LibraryCatalog::CustomerCloud };
+    let options = CheckOptions { assets, drawings, media: &[], external, catalog, ..CheckOptions::default() };
     let refused = match compile_with_tests_options(&handed, options, root, &HEADER) {
         Ok(_) => return Some("its wrong program compiles".to_string()),
         Err(refused) => refused,
@@ -221,7 +223,8 @@ fn each_kind_is_earned_by_its_own_row() {
         }
         let (prefixes, modules) = external_parts(libraries);
         let external = ExternalPackages { prefixes: &prefixes, modules: &modules };
-        let options = CheckOptions { assets, drawings, media: &[], external, standalone: *standalone, ..CheckOptions::default() };
+        let catalog = if *standalone { primer_compile::LibraryCatalog::StandaloneClient } else { primer_compile::LibraryCatalog::CustomerCloud };
+        let options = CheckOptions { assets, drawings, media: &[], external, catalog, ..CheckOptions::default() };
         match compile_with_tests_options(&handed(right), options, root, &HEADER) {
             Ok(_) => {}
             Err(refused) => fail(format!("its right program is refused:\n    {}", answered(right, libraries, &refused))),

@@ -354,22 +354,59 @@ pub const MAX_GOAL_WITHIN_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 /// The most starts the counts for one entry hold. `begin` declines one more.
 pub const MAX_STARTS: u64 = 1 << 62;
 
-/// Raised structural loader bounds for `profile = "app"` targets.
-pub const APP_MAX_PROPS: u32 = 128;
-pub const APP_MAX_COMPONENT_SLOTS: u32 = 128;
-pub const APP_MAX_COMPONENT_ACTIONS: u32 = 512;
-pub const APP_MAX_BINDINGS: u32 = 512;
-pub const APP_MAX_REGIONS: u32 = 128;
-pub const APP_MAX_INPUTS: u32 = 512;
-pub const APP_MAX_ENGINE_EVENTS: u32 = 512;
-pub const APP_MAX_VIEW_DEPTH: u32 = 16;
-pub const APP_MAX_INSTANCES: u32 = 16_384;
+/// Raised structural loader bounds for desktop application and Workspace Tool targets.
+pub const DESKTOP_MAX_PROPS: u32 = 128;
+pub const DESKTOP_MAX_COMPONENT_SLOTS: u32 = 128;
+pub const DESKTOP_MAX_COMPONENT_ACTIONS: u32 = 512;
+pub const DESKTOP_MAX_BINDINGS: u32 = 512;
+pub const DESKTOP_MAX_REGIONS: u32 = 128;
+pub const DESKTOP_MAX_INPUTS: u32 = 512;
+pub const DESKTOP_MAX_ENGINE_EVENTS: u32 = 512;
+pub const DESKTOP_MAX_VIEW_DEPTH: u32 = 16;
+pub const DESKTOP_MAX_INSTANCES: u32 = 16_384;
 
-/// Structural loader limits parameterized by compilation profile.
+/// Named host/target admission budget governing structural plan limits.
 ///
-/// Customer Experiences always load with [`PlanLimits::experience`], keeping
-/// every customer safety cap unchanged. First-party application targets
-/// (`profile = "app"`) may opt into [`PlanLimits::app`] via `Plan::load_app`.
+/// Primer is a single unified language; admission limits are chosen by the
+/// target runtime/host (mobile SDKs always enforce [`AdmissionBudget::Mobile`]),
+/// never by a language dialect profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AdmissionBudget {
+    /// Strict mobile / customer Experience safety caps (default for `Plan::load`).
+    #[default]
+    Mobile,
+    /// Raised structural limits for desktop applications and first-party panels.
+    Desktop,
+    /// Raised structural limits for sandboxed Workspace Tools.
+    WorkspaceTool,
+}
+
+impl AdmissionBudget {
+    /// Canonical lowercase budget name used in `nux.toml` and manifests.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mobile => "mobile",
+            Self::Desktop => "desktop",
+            Self::WorkspaceTool => "workspace-tool",
+        }
+    }
+
+    /// Parses a canonical budget name (`"mobile"`, `"desktop"`, or `"workspace-tool"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "mobile" => Some(Self::Mobile),
+            "desktop" => Some(Self::Desktop),
+            "workspace-tool" => Some(Self::WorkspaceTool),
+            _ => None,
+        }
+    }
+}
+
+/// Structural loader limits parameterized by [`AdmissionBudget`].
+///
+/// Mobile SDKs always load with [`PlanLimits::mobile`], keeping every mobile
+/// safety cap unchanged. Desktop apps and Workspace Tools opt into raised
+/// structural limits via [`PlanLimits::for_budget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanLimits {
     pub max_plan_size: u32,
@@ -385,8 +422,8 @@ pub struct PlanLimits {
 }
 
 impl PlanLimits {
-    /// Strict customer Experience limits (the default enforced by `Plan::load`).
-    pub const fn experience() -> Self {
+    /// Strict mobile Experience limits (the default enforced by `Plan::load`).
+    pub const fn mobile() -> Self {
         Self {
             max_plan_size: MAX_PLAN_SIZE,
             max_props: MAX_PROPS,
@@ -401,25 +438,57 @@ impl PlanLimits {
         }
     }
 
-    /// Raised structural limits for `profile = "app"` targets.
-    pub const fn app() -> Self {
+    /// Raised structural limits for desktop applications and first-party panels.
+    pub const fn desktop() -> Self {
         Self {
             max_plan_size: MAX_PLAN_SIZE,
-            max_props: APP_MAX_PROPS,
-            max_component_slots: APP_MAX_COMPONENT_SLOTS,
-            max_component_actions: APP_MAX_COMPONENT_ACTIONS,
-            max_bindings: APP_MAX_BINDINGS,
-            max_regions: APP_MAX_REGIONS,
-            max_inputs: APP_MAX_INPUTS,
-            max_engine_events: APP_MAX_ENGINE_EVENTS,
-            max_view_depth: APP_MAX_VIEW_DEPTH,
-            max_instances: APP_MAX_INSTANCES,
+            max_props: DESKTOP_MAX_PROPS,
+            max_component_slots: DESKTOP_MAX_COMPONENT_SLOTS,
+            max_component_actions: DESKTOP_MAX_COMPONENT_ACTIONS,
+            max_bindings: DESKTOP_MAX_BINDINGS,
+            max_regions: DESKTOP_MAX_REGIONS,
+            max_inputs: DESKTOP_MAX_INPUTS,
+            max_engine_events: DESKTOP_MAX_ENGINE_EVENTS,
+            max_view_depth: DESKTOP_MAX_VIEW_DEPTH,
+            max_instances: DESKTOP_MAX_INSTANCES,
+        }
+    }
+
+    /// Structural limits for sandboxed Workspace Tools.
+    pub const fn workspace_tool() -> Self {
+        Self::desktop()
+    }
+
+    /// Returns the structural [`PlanLimits`] for `budget`.
+    pub const fn for_budget(budget: AdmissionBudget) -> Self {
+        match budget {
+            AdmissionBudget::Mobile => Self::mobile(),
+            AdmissionBudget::Desktop => Self::desktop(),
+            AdmissionBudget::WorkspaceTool => Self::workspace_tool(),
+        }
+    }
+
+    /// Returns the matching [`AdmissionBudget`] tier for these limits.
+    pub const fn budget(&self) -> AdmissionBudget {
+        if self.max_props <= MAX_PROPS
+            && self.max_component_slots <= MAX_COMPONENT_SLOTS
+            && self.max_component_actions <= MAX_COMPONENT_ACTIONS
+            && self.max_bindings <= MAX_BINDINGS
+            && self.max_regions <= MAX_REGIONS
+            && self.max_inputs <= MAX_INPUTS
+            && self.max_engine_events <= MAX_ENGINE_EVENTS
+            && self.max_view_depth <= MAX_VIEW_DEPTH
+            && self.max_instances <= MAX_INSTANCES
+        {
+            AdmissionBudget::Mobile
+        } else {
+            AdmissionBudget::Desktop
         }
     }
 }
 
 impl Default for PlanLimits {
     fn default() -> Self {
-        Self::experience()
+        Self::mobile()
     }
 }

@@ -299,8 +299,6 @@ pub enum Refused {
     /// cannot know its starting world (`Known::start`). The loader refuses
     /// such a plan, so a plan it admitted never meets this.
     NoStartingWorld,
-    /// An app-profile [`OpenedPlan::open_app`] handle cannot open a cloud-synced session.
-    AppProfileRequiresStandalone,
 }
 
 impl core::fmt::Display for Refused {
@@ -309,7 +307,6 @@ impl core::fmt::Display for Refused {
             Refused::Plan(error) => write!(f, "the plan's bytes were refused: {error}"),
             Refused::Load(error) => write!(f, "the plan was not loaded: {error}"),
             Refused::NoStartingWorld => write!(f, "the plan holds no starting value for one of its facts"),
-            Refused::AppProfileRequiresStandalone => write!(f, "app-profile plans require standalone mode"),
         }
     }
 }
@@ -413,21 +410,21 @@ fn start_event_for(plan: &Plan, entry_id: EntryId) -> Option<primer_plan::Start<
 pub struct OpenedPlan {
     plan: std::sync::Arc<Plan>,
     event_starts: std::sync::Arc<[EntryId]>,
-    app_profile: bool,
 }
 
 impl OpenedPlan {
-    /// Decode and validate a client Experience plan once.
+    /// Decode and validate a client plan once under [`PlanLimits::mobile`].
     pub fn open(plan: &[u8]) -> Result<Self, Refused> {
-        Self::open_with_limits(plan, PlanLimits::experience(), false)
+        Self::open_with_limits(plan, PlanLimits::mobile())
     }
 
-    /// Decode and validate an app-profile plan once using [`PlanLimits::app`].
-    pub fn open_app(plan: &[u8]) -> Result<Self, Refused> {
-        Self::open_with_limits(plan, PlanLimits::app(), true)
+    /// Decode and validate a plan once under the limits for `budget`.
+    pub fn open_for_budget(plan: &[u8], budget: primer_plan::AdmissionBudget) -> Result<Self, Refused> {
+        Self::open_with_limits(plan, PlanLimits::for_budget(budget))
     }
 
-    fn open_with_limits(plan: &[u8], limits: PlanLimits, app_profile: bool) -> Result<Self, Refused> {
+    /// Decode and validate a plan once under explicit structural `limits`.
+    pub fn open_with_limits(plan: &[u8], limits: PlanLimits) -> Result<Self, Refused> {
         let tables = decode_plan(plan).map_err(Refused::Plan)?;
         let provides = Provides::nothing()
             .performing(tables.externs.iter().map(|row| (tables.string(row.name).unwrap_or_default().to_owned(), row.place)));
@@ -436,8 +433,12 @@ impl OpenedPlan {
         Ok(Self {
             plan: std::sync::Arc::new(plan),
             event_starts,
-            app_profile,
         })
+    }
+
+    /// The structural [`PlanLimits`] this plan was admitted under.
+    pub fn limits(&self) -> PlanLimits {
+        self.plan.limits()
     }
 
     /// The plan's numeric name (`PlanName.0`).
@@ -1778,7 +1779,7 @@ impl Session {
     /// the plan must be a client's, admitted ([`nux_machine::load_plan`]).
     /// Returns the session and the plan's name, or why the bytes were refused.
     pub fn open(plan: &[u8]) -> Result<(Session, u64), Refused> {
-        Self::open_with_mode(plan, false, PlanLimits::experience())
+        Self::open_with_mode(plan, false, PlanLimits::mobile())
     }
 
     /// Open a standalone session on `plan` with no Nuxie cloud service: runs
@@ -1787,20 +1788,24 @@ impl Session {
     /// client sends locally, and refuses `server` externs or cloud-sync calls
     /// with [`Status::ServerUnavailable`].
     pub fn open_standalone(plan: &[u8]) -> Result<(Session, u64), Refused> {
-        Self::open_with_mode(plan, true, PlanLimits::experience())
+        Self::open_with_mode(plan, true, PlanLimits::mobile())
     }
 
-    /// Open a standalone session on a `profile = "app"` plan using raised
-    /// structural limits ([`PlanLimits::app`]).
-    pub fn open_standalone_app(plan: &[u8]) -> Result<(Session, u64), Refused> {
-        Self::open_with_mode(plan, true, PlanLimits::app())
+    /// Open a standalone session on `plan` under explicit admission `budget`.
+    pub fn open_standalone_for_budget(
+        plan: &[u8],
+        budget: primer_plan::AdmissionBudget,
+    ) -> Result<(Session, u64), Refused> {
+        Self::open_with_mode(plan, true, PlanLimits::for_budget(budget))
+    }
+
+    /// Open a standalone session on `plan` under explicit structural `limits`.
+    pub fn open_standalone_with_limits(plan: &[u8], limits: PlanLimits) -> Result<(Session, u64), Refused> {
+        Self::open_with_mode(plan, true, limits)
     }
 
     /// Open a cloud-synced session reusing an already-decoded [`OpenedPlan`].
     pub fn open_plan(plan: &OpenedPlan) -> Result<(Session, u64), Refused> {
-        if plan.app_profile {
-            return Err(Refused::AppProfileRequiresStandalone);
-        }
         Self::from_arc_plan(std::sync::Arc::clone(&plan.plan), std::sync::Arc::clone(&plan.event_starts), false)
     }
 
@@ -2480,7 +2485,7 @@ impl Session {
     }
 
     fn open_with_mode(plan: &[u8], standalone: bool, limits: PlanLimits) -> Result<(Session, u64), Refused> {
-        let opened = OpenedPlan::open_with_limits(plan, limits, standalone)?;
+        let opened = OpenedPlan::open_with_limits(plan, limits)?;
         Self::from_arc_plan(opened.plan, opened.event_starts, standalone)
     }
 
@@ -19735,9 +19740,9 @@ component Home
     }
 
     #[test]
-    fn open_standalone_app_admits_deep_app_plan_while_open_standalone_refuses() {
-        use primer_compile::{CheckOptions, Header, check_with_options, emit};
-        use primer_plan::encode_plan;
+    fn open_standalone_for_budget_admits_deep_desktop_plan_while_mobile_refuses() {
+        use primer_compile::{CheckOptions, Header, LibraryCatalog, check_with_options, emit};
+        use primer_plan::{AdmissionBudget, encode_plan};
 
         let mut src = String::from(
             "routes nav\n  home \"/\"\n\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      L0\n\n",
@@ -19748,20 +19753,24 @@ component Home
         src.push_str("component L9\n  view\n    text \"Deep\"\n");
         let checked = check_with_options(
             &[("main.pr", &src)],
-            CheckOptions { app_profile: true, ..CheckOptions::default() },
+            CheckOptions {
+                catalog: LibraryCatalog::EditorPanel,
+                budget: AdmissionBudget::Desktop,
+                ..CheckOptions::default()
+            },
             "main",
         )
-        .expect("deep app compiles");
+        .expect("deep desktop plan compiles");
         let plan = emit(&checked, &Header { app: "app", experience: "deep-session", version: 1 })
-            .expect("deep app emits");
+            .expect("deep desktop plan emits");
         let bytes = encode_plan(plan.tables()).expect("encodes PRMP");
 
         assert!(
             Session::open_standalone(&bytes).is_err(),
-            "Session::open_standalone must retain experience MAX_VIEW_DEPTH limit"
+            "Session::open_standalone must retain mobile MAX_VIEW_DEPTH limit"
         );
-        let (session, _) = Session::open_standalone_app(&bytes)
-            .expect("Session::open_standalone_app must admit deep app plan");
+        let (session, _) = Session::open_standalone_for_budget(&bytes, AdmissionBudget::Desktop)
+            .expect("Session::open_standalone_for_budget(Desktop) must admit deep plan");
         assert!(session.is_standalone());
     }
 

@@ -566,9 +566,6 @@ fn validate_property_value(
                 | crate::layout::PROP_APP_FONT_VARIANT_NUMERIC
                 | crate::layout::PROP_APP_FLEX_WRAP
                 | crate::layout::PROP_APP_ALIGN_CONTENT
-                | crate::layout::PROP_APP_OVERFLOW_X
-                | crate::layout::PROP_APP_OVERFLOW_Y
-                | crate::layout::PROP_APP_Z_INDEX
         ) {
             return if matches!(value, BorrowedValue::Text(_)) {
                 Ok(())

@@ -36,15 +36,16 @@ use std::path::{Path, PathBuf};
 use primer_compile::refusals::Refused;
 use primer_compile::{Asset, ExternalPackages, ResolvedMedia, json_string};
 use primer_folder::{
-    BundleManifestOptions, CompileOptions, Compiled, DrawnKind, Folder, MEDIA_ASSET_PREFIX,
-    Publication, ROOT, Role, RstbTargetProfile, Stored, WebDomFile, media_asset_hash,
+    AdmissionBudget, BundleManifestOptions, CompileOptions, Compiled, DrawnKind, Folder,
+    HostFeatures, LibraryCatalog, MEDIA_ASSET_PREFIX, Publication, ROOT, Role, RstbTargetProfile,
+    Stored, WebDomFile, media_asset_hash,
 };
 
 use crate::check::{
     self, LIB_FLAG, PLATFORM_FLAG, ROOT_FLAG, STANDALONE_FLAG, STUCK, is_flag,
     load_external_libraries, parse_lib_arg, parse_platform_arg, resolve_cli_platform, twice,
 };
-use crate::manifest_config::{CompileProfile, MAX_BUNDLE_VERSION, TargetPlatform, load_project_config};
+use crate::manifest_config::{MAX_BUNDLE_VERSION, TargetPlatform, load_project_config};
 use crate::note::not_written;
 use crate::said::{self, Said};
 use crate::signing::{
@@ -361,18 +362,39 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         );
     }
 
-    let app_profile = project_config
+    let catalog = match &project_config {
+        Some(cfg) => match cfg.resolve_catalog(asked.platform) {
+            Ok(catalog) => catalog,
+            Err(msg) => {
+                return said::say(out, asked.json, &[Said::about_line(&said::BAD_VALUE, msg)]);
+            }
+        },
+        None => match asked.platform {
+            Some(TargetPlatform::Standalone) => LibraryCatalog::StandaloneClient,
+            Some(TargetPlatform::Nuxie) | None => LibraryCatalog::CustomerCloud,
+        },
+    };
+    let budget = project_config
         .as_ref()
-        .is_some_and(|c| c.profile == CompileProfile::App);
-    if app_profile {
+        .map_or(AdmissionBudget::Mobile, |c| c.budget);
+    let allow_hatches = project_config.as_ref().is_some_and(|c| c.host_hatches);
+    let requires_bundle = project_config
+        .as_ref()
+        .is_some_and(|c| c.check_delivery_compatible().is_err());
+
+    if requires_bundle {
         if asked.format == Some(OutputFormat::Delivery) {
+            let reason = project_config
+                .as_ref()
+                .and_then(|c| c.check_delivery_compatible().err())
+                .unwrap_or_else(|| {
+                    "`--format delivery` cannot be used with a standalone catalog or host features (use `--format bundle`)"
+                        .to_owned()
+                });
             return said::say(
                 out,
                 asked.json,
-                &[Said::about_line(
-                    &said::BAD_VALUE,
-                    "`--format delivery` cannot be used with `[experience].profile = \"app\"` in `nux.toml` (use `--format bundle`)".to_owned(),
-                )],
+                &[Said::about_line(&said::BAD_VALUE, reason)],
             );
         }
         if asked.experience.is_some() {
@@ -381,17 +403,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
                 asked.json,
                 &[Said::about_line(
                     &said::BAD_VALUE,
-                    "`--experience` cannot be used with `[experience].profile = \"app\"` in `nux.toml` (use `--bundle-id`)".to_owned(),
-                )],
-            );
-        }
-        if asked.platform == Some(TargetPlatform::Nuxie) {
-            return said::say(
-                out,
-                asked.json,
-                &[Said::about_line(
-                    &said::BAD_VALUE,
-                    "`--platform nuxie` cannot be used with `[experience].profile = \"app\"` in `nux.toml`".to_owned(),
+                    "`--experience` cannot be used with a standalone catalog, non-mobile budget, `[host]`, or `[modules]` in `nux.toml` (use `--bundle-id`)".to_owned(),
                 )],
             );
         }
@@ -402,7 +414,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         explicit
     } else if asked.experience.is_some() {
         OutputFormat::Delivery
-    } else if app_profile
+    } else if requires_bundle
         || asked.archive
         || has_bundle_metadata_flags
         || asked.platform == Some(TargetPlatform::Standalone)
@@ -415,7 +427,23 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     } else {
         OutputFormat::Delivery
     };
-    let standalone = output_format == OutputFormat::Bundle;
+    if output_format == OutputFormat::Bundle
+        && project_config.as_ref().and_then(|c| c.catalog) == Some(LibraryCatalog::CustomerCloud)
+    {
+        return said::say(
+            out,
+            asked.json,
+            &[Said::about_line(
+                &said::BAD_VALUE,
+                "`--format bundle` cannot be combined with `[experience].catalog = \"customer-cloud\"` in `nux.toml`".to_owned(),
+            )],
+        );
+    }
+    let effective_catalog = match output_format {
+        OutputFormat::Bundle if !catalog.is_standalone() => LibraryCatalog::StandaloneClient,
+        OutputFormat::Delivery => LibraryCatalog::CustomerCloud,
+        _ => catalog,
+    };
 
     if output_format == OutputFormat::Delivery && asked.web_dom && effective_sign_key.is_some() {
         return said::say(
@@ -481,15 +509,20 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         .as_ref()
         .map(|c| c.modules.keys().map(String::as_str).collect())
         .unwrap_or_default();
+    let host_features = HostFeatures {
+        allow_hatches,
+        allow_host_modules: !host_modules.is_empty(),
+        host_modules: &host_modules,
+    };
     let external = ExternalPackages { prefixes: &lib_prefixes, modules: &lib_modules };
     let built = match primer_folder::compile_with_options(
         &Folder { root: &root_name, header, files: &handed, assets: &rows, drawings: &drawings },
         CompileOptions {
             media: &resolved_media,
             packages: external,
-            standalone,
-            app_profile,
-            host_modules: &host_modules,
+            catalog: effective_catalog,
+            budget,
+            host_features,
         },
     ) {
         Compiled::Built(built) => built,
@@ -545,7 +578,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     }
 
     let web_dom_files = if asked.web_dom {
-        match compile_web_dom_files(&asked.out, &built, &publication, app_profile) {
+        match compile_web_dom_files(&asked.out, &built, &publication) {
             Ok(files) => files,
             Err(said) => return said::say(out, asked.json, &[said]),
         }
@@ -985,7 +1018,6 @@ fn compile_web_dom_files(
     out: &Path,
     built: &primer_folder::Built,
     publication: &Publication,
-    is_app_profile: bool,
 ) -> Result<Vec<WebDomFile>, Said> {
     let dir = out.join(WEB_DOM_FOLDER);
     let mut asset_digests = BTreeMap::new();
@@ -998,12 +1030,8 @@ fn compile_web_dom_files(
         asset_digests,
         embed_styles_css: false,
     };
-    let bundle = if is_app_profile {
-        primer_web_dom::compile_plan_with_options_app(built.loaded_plan(), &web_dom_options)
-    } else {
-        primer_web_dom::compile_plan_with_options(built.loaded_plan(), &web_dom_options)
-    }
-    .map_err(|error| not_written(&dir, &error.to_string()))?;
+    let bundle = primer_web_dom::compile_plan_with_options(built.loaded_plan(), &web_dom_options)
+        .map_err(|error| not_written(&dir, &error.to_string()))?;
     Ok(vec![
         WebDomFile {
             key: format!("{WEB_DOM_FOLDER}/bundle.css"),

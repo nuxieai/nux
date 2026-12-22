@@ -22,9 +22,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use primer_compile::library::{
-    is_reserved_host_module_tag, is_reserved_package_prefix, is_valid_host_module_tag,
-    is_valid_package_prefix,
+    LibraryCatalog, is_reserved_host_module_tag, is_reserved_package_prefix,
+    is_valid_host_module_tag, is_valid_package_prefix,
 };
+use primer_plan::AdmissionBudget;
 
 /// Canonical supported `<runtime>:<distribution>` target pairs in registry order
 /// (mirroring `APP_PLATFORM_PAIR_REGISTRY` in `packages/models`).
@@ -104,20 +105,8 @@ pub enum TargetPlatform {
     Nuxie,
 }
 
-/// Compilation profile configured by `[experience].profile`.
-///
-/// Customer Experiences default to [`CompileProfile::Experience`], keeping
-/// customer-facing language restrictions and plan limits isolated from
-/// application targets ([`CompileProfile::App`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum CompileProfile {
-    #[default]
-    Experience,
-    App,
-}
-
 /// Typed host module entrypoint declaration under `[modules]` (admitted only
-/// when `[experience].profile = "app"`).
+/// when the resolved catalog permits trusted host escape hatches).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostModuleConfig {
     pub web: Option<String>,
@@ -130,7 +119,9 @@ pub struct ProjectConfig {
     pub root: Option<String>,
     pub bundle_id: Option<String>,
     pub platform: Option<TargetPlatform>,
-    pub profile: CompileProfile,
+    pub catalog: Option<LibraryCatalog>,
+    pub budget: AdmissionBudget,
+    pub host_hatches: bool,
     pub targets: Option<Vec<String>>,
     pub version: Option<u64>,
     pub libraries: BTreeMap<String, String>,
@@ -139,9 +130,92 @@ pub struct ProjectConfig {
     pub signing_key_id: Option<String>,
 }
 
+impl ProjectConfig {
+    /// Returns the effective [`LibraryCatalog`] configured by `nux.toml`,
+    /// defaulting to [`LibraryCatalog::StandaloneClient`] when
+    /// `platform = "standalone"` and [`LibraryCatalog::CustomerCloud`] otherwise.
+    pub fn effective_catalog(&self) -> LibraryCatalog {
+        self.catalog.unwrap_or(match self.platform {
+            Some(TargetPlatform::Standalone) => LibraryCatalog::StandaloneClient,
+            Some(TargetPlatform::Nuxie) | None => LibraryCatalog::CustomerCloud,
+        })
+    }
+
+    /// Resolves the effective [`LibraryCatalog`] when a CLI `--platform` flag
+    /// may also be supplied, refusing incompatible combinations.
+    pub fn resolve_catalog(
+        &self,
+        cli_platform: Option<TargetPlatform>,
+    ) -> Result<LibraryCatalog, String> {
+        match cli_platform {
+            Some(TargetPlatform::Nuxie) => {
+                if let Some(catalog) = self.catalog.filter(|c| c.is_standalone()) {
+                    return Err(format!(
+                        "`--platform nuxie` cannot be combined with `[experience].catalog = \"{}\"` in `nux.toml`",
+                        catalog.as_str()
+                    ));
+                }
+                if self.budget != AdmissionBudget::Mobile {
+                    return Err(format!(
+                        "`--platform nuxie` cannot be combined with `[experience].budget = \"{}\"` in `nux.toml`",
+                        self.budget.as_str()
+                    ));
+                }
+                if self.host_hatches || !self.modules.is_empty() {
+                    return Err(
+                        "`--platform nuxie` cannot be combined with `[host]` or `[modules]` in `nux.toml`"
+                            .to_owned(),
+                    );
+                }
+                Ok(LibraryCatalog::CustomerCloud)
+            }
+            Some(TargetPlatform::Standalone) => {
+                if self.catalog == Some(LibraryCatalog::CustomerCloud) {
+                    return Err(
+                        "`--platform standalone` cannot be combined with `[experience].catalog = \"customer-cloud\"` in `nux.toml`"
+                            .to_owned(),
+                    );
+                }
+                Ok(self.catalog.unwrap_or(LibraryCatalog::StandaloneClient))
+            }
+            None => Ok(self.effective_catalog()),
+        }
+    }
+
+    /// Returns whether this project configuration is compatible with hosted
+    /// Nuxie Cloud delivery (`--format delivery` / `nuxie.nux-publication.v1`).
+    ///
+    /// A bare `[experience].platform = "standalone"` without explicit standalone
+    /// catalog/budget/host settings can still be overridden on the CLI via
+    /// `--platform nuxie` or `--format delivery`; explicit standalone catalogs,
+    /// non-mobile budgets, `[host]`, or `[modules]` cannot.
+    pub fn check_delivery_compatible(&self) -> Result<(), String> {
+        if let Some(catalog) = self.catalog.filter(|c| c.is_standalone()) {
+            return Err(format!(
+                "`--format delivery` cannot be used with `[experience].catalog = \"{}\"` in `nux.toml` (use `--format bundle`)",
+                catalog.as_str()
+            ));
+        }
+        if self.budget != AdmissionBudget::Mobile {
+            return Err(format!(
+                "`--format delivery` requires `[experience].budget = \"mobile\"`, not `{}`",
+                self.budget.as_str()
+            ));
+        }
+        if self.host_hatches || !self.modules.is_empty() {
+            return Err(
+                "`--format delivery` cannot be used with `[host]` or `[modules]` in `nux.toml` (use `--format bundle`)"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Section {
     Experience,
+    Host,
     Libraries,
     Modules,
     Signing,
@@ -150,11 +224,12 @@ enum Section {
 fn parse_section_name(name: &str, line_no: usize) -> Result<Section, String> {
     match name {
         "experience" => Ok(Section::Experience),
+        "host" => Ok(Section::Host),
         "libraries" => Ok(Section::Libraries),
         "modules" => Ok(Section::Modules),
         "signing" => Ok(Section::Signing),
         other => Err(format!(
-            "`nux.toml` line {line_no}: unknown section `[{other}]` (expected `[experience]`, `[libraries]`, `[modules]`, or `[signing]`)"
+            "`nux.toml` line {line_no}: unknown section `[{other}]` (expected `[experience]`, `[host]`, `[libraries]`, `[modules]`, or `[signing]`)"
         )),
     }
 }
@@ -182,6 +257,7 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
     let mut seen_sections: BTreeSet<Section> = BTreeSet::new();
     let mut implicit_sections: BTreeSet<Section> = BTreeSet::new();
     let mut seen_keys: BTreeSet<(Section, String)> = BTreeSet::new();
+    let mut saw_host_section = false;
     let mut saw_modules_section = false;
 
     let mut lines = text.lines().enumerate().peekable();
@@ -210,7 +286,9 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
                 return Err(format!("`nux.toml` line {line_no}: empty section header"));
             };
             let section = parse_section_name(section_name, line_no)?;
-            if section == Section::Modules {
+            if section == Section::Host {
+                saw_host_section = true;
+            } else if section == Section::Modules {
                 saw_modules_section = true;
             }
             if implicit_sections.contains(&section) || !seen_sections.insert(section) {
@@ -260,7 +338,9 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
                 return Err(format!("`nux.toml` line {line_no}: empty inline table key"));
             };
             let section = parse_section_name(section_name, line_no)?;
-            if section == Section::Modules {
+            if section == Section::Host {
+                saw_host_section = true;
+            } else if section == Section::Modules {
                 saw_modules_section = true;
             }
             if implicit_sections.contains(&section) || !seen_sections.insert(section) {
@@ -294,7 +374,14 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
             (Some(sec), [k]) => (sec, k.clone()),
             (None, [sec_name, k]) => {
                 let sec = parse_section_name(sec_name, line_no)?;
-                if sec == Section::Modules {
+                if seen_sections.contains(&sec) {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: duplicate section `{sec_name}`"
+                    ));
+                }
+                if sec == Section::Host {
+                    saw_host_section = true;
+                } else if sec == Section::Modules {
                     saw_modules_section = true;
                 }
                 implicit_sections.insert(sec);
@@ -302,7 +389,7 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
             }
             (None, [_]) => {
                 return Err(format!(
-                    "`nux.toml` line {line_no}: key-value entry must appear under `[experience]`, `[libraries]`, `[modules]`, or `[signing]`"
+                    "`nux.toml` line {line_no}: key-value entry must appear under `[experience]`, `[host]`, `[libraries]`, `[modules]`, or `[signing]`"
                 ));
             }
             _ => {
@@ -320,16 +407,41 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
         apply_section_entry(&mut cfg, section, &key, raw_val, line_no)?;
     }
 
-    if (saw_modules_section || !cfg.modules.is_empty()) && cfg.profile != CompileProfile::App {
-        return Err(
-            "`nux.toml`: `[modules]` requires `[experience].profile = \"app\"`".to_owned(),
-        );
+    if cfg.platform == Some(TargetPlatform::Nuxie)
+        && cfg.catalog.is_some_and(|c| c != LibraryCatalog::CustomerCloud)
+    {
+        return Err(format!(
+            "`nux.toml`: `[experience].catalog = \"{}\"` cannot be combined with `platform = \"nuxie\"`",
+            cfg.effective_catalog().as_str()
+        ));
     }
-    if cfg.profile == CompileProfile::App && cfg.platform == Some(TargetPlatform::Nuxie) {
+    if cfg.platform == Some(TargetPlatform::Standalone)
+        && cfg.catalog == Some(LibraryCatalog::CustomerCloud)
+    {
         return Err(
-            "`nux.toml`: `[experience].profile = \"app\"` cannot be combined with `platform = \"nuxie\"`"
+            "`nux.toml`: `[experience].catalog = \"customer-cloud\"` cannot be combined with `platform = \"standalone\"`"
                 .to_owned(),
         );
+    }
+    let effective_catalog = cfg.effective_catalog();
+    if cfg.budget != AdmissionBudget::Mobile && effective_catalog == LibraryCatalog::CustomerCloud {
+        return Err(format!(
+            "`nux.toml`: `[experience].budget = \"{}\"` cannot be used with `customer-cloud` catalog (use `mobile` or a standalone catalog)",
+            cfg.budget.as_str()
+        ));
+    }
+    if (saw_host_section || cfg.host_hatches) && !effective_catalog.allows_host_features() {
+        return Err(format!(
+            "`nux.toml`: `[host]` is not allowed under catalog `{}` (requires `standalone-client` or `editor-panel`)",
+            effective_catalog.as_str()
+        ));
+    }
+    if (saw_modules_section || !cfg.modules.is_empty()) && !effective_catalog.allows_host_features()
+    {
+        return Err(format!(
+            "`nux.toml`: `[modules]` is not allowed under catalog `{}` (requires `standalone-client` or `editor-panel`)",
+            effective_catalog.as_str()
+        ));
     }
 
     Ok(cfg)
@@ -415,17 +527,23 @@ fn apply_section_entry(
                     }
                 });
             }
-            "profile" => {
+            "catalog" => {
                 let val = parse_toml_string(raw_val, line_no)?;
-                cfg.profile = match val.as_str() {
-                    "experience" => CompileProfile::Experience,
-                    "app" => CompileProfile::App,
-                    other => {
-                        return Err(format!(
-                            "`nux.toml` line {line_no}: `experience.profile` must be `experience` or `app`, not `{other}`"
-                        ));
-                    }
+                let Some(catalog) = LibraryCatalog::parse(&val) else {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: `experience.catalog` must be `customer-cloud`, `standalone-client`, `workspace-tool`, or `editor-panel`, not `{val}`"
+                    ));
                 };
+                cfg.catalog = Some(catalog);
+            }
+            "budget" => {
+                let val = parse_toml_string(raw_val, line_no)?;
+                let Some(budget) = AdmissionBudget::parse(&val) else {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: `experience.budget` must be `mobile`, `desktop`, or `workspace-tool`, not `{val}`"
+                    ));
+                };
+                cfg.budget = budget;
             }
             "targets" => {
                 let targets = parse_toml_string_array(raw_val, line_no)?;
@@ -441,6 +559,24 @@ fn apply_section_entry(
             other => {
                 return Err(format!(
                     "`nux.toml` line {line_no}: unknown key `{other}` in `[experience]`"
+                ));
+            }
+        },
+        Section::Host => match key {
+            "hatches" => {
+                cfg.host_hatches = match raw_val {
+                    "true" => true,
+                    "false" => false,
+                    other => {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: `host.hatches` must be a boolean (`true` or `false`), not `{other}`"
+                        ));
+                    }
+                };
+            }
+            other => {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: unknown key `{other}` in `[host]`"
                 ));
             }
         },
@@ -1769,13 +1905,17 @@ key_id = "acme-prod-2026"
     }
 
     #[test]
-    fn parses_app_profile_and_typed_modules() {
+    fn parses_catalog_budget_host_hatches_and_typed_modules() {
         let raw = r#"
 [experience]
 root = "main"
 bundle_id = "ai.nuxie.editor"
 platform = "standalone"
-profile = "app"
+catalog = "editor-panel"
+budget = "desktop"
+
+[host]
+hatches = true
 
 [libraries]
 "nuxie-kit" = "./libs/nuxie-kit"
@@ -1785,8 +1925,11 @@ profile = "app"
 "code-pane" = "./modules/web/code-pane.ts"
 "apple-only" = { apple = "AppleHostView" }
 "#;
-        let cfg = parse_project_config(raw).expect("valid app-profile nux.toml");
-        assert_eq!(cfg.profile, CompileProfile::App);
+        let cfg = parse_project_config(raw).expect("valid editor-panel nux.toml");
+        assert_eq!(cfg.catalog, Some(LibraryCatalog::EditorPanel));
+        assert_eq!(cfg.effective_catalog(), LibraryCatalog::EditorPanel);
+        assert_eq!(cfg.budget, AdmissionBudget::Desktop);
+        assert!(cfg.host_hatches);
         assert_eq!(cfg.platform, Some(TargetPlatform::Standalone));
         assert_eq!(
             cfg.modules.get("nuxie-canvas"),
@@ -1810,65 +1953,96 @@ profile = "app"
             })
         );
 
-        // `[modules]` declared before `[experience]` still parses cleanly when `profile = "app"`.
+        // `[modules]` declared before `[experience]` still parses cleanly under `editor-panel`.
         let reordered = r#"
 [modules]
 "nuxie-canvas" = { web = "./canvas.ts" }
 
 [experience]
-profile = "app"
+catalog = "editor-panel"
 "#;
         let cfg2 = parse_project_config(reordered).expect("modules before experience");
-        assert_eq!(cfg2.profile, CompileProfile::App);
+        assert_eq!(cfg2.effective_catalog(), LibraryCatalog::EditorPanel);
         assert!(cfg2.modules.contains_key("nuxie-canvas"));
 
         // Top-level inline `modules = { ... }` with nested inline table also parses.
-        let inline = "experience = { profile = \"app\" }\nmodules = { \"nuxie-canvas\" = { web = \"./c.ts\", apple = \"CView\" } }\n";
+        let inline = "experience = { catalog = \"editor-panel\", budget = \"desktop\" }\nhost = { hatches = true }\nmodules = { \"nuxie-canvas\" = { web = \"./c.ts\", apple = \"CView\" } }\n";
         let cfg3 = parse_project_config(inline).expect("inline modules table");
-        assert_eq!(cfg3.profile, CompileProfile::App);
+        assert_eq!(cfg3.effective_catalog(), LibraryCatalog::EditorPanel);
+        assert_eq!(cfg3.budget, AdmissionBudget::Desktop);
+        assert!(cfg3.host_hatches);
         assert!(cfg3.modules.contains_key("nuxie-canvas"));
 
-        // Default profile is `experience`.
+        // Default catalog is `customer-cloud` with `mobile` budget and no hatches.
         let default_cfg = parse_project_config("[experience]\nroot = \"main\"\n").expect("default");
-        assert_eq!(default_cfg.profile, CompileProfile::Experience);
+        assert_eq!(default_cfg.catalog, None);
+        assert_eq!(default_cfg.effective_catalog(), LibraryCatalog::CustomerCloud);
+        assert_eq!(default_cfg.budget, AdmissionBudget::Mobile);
+        assert!(!default_cfg.host_hatches);
 
-        // Explicit `profile = "experience"` is accepted.
-        let explicit_exp = parse_project_config("[experience]\nprofile = \"experience\"\n").expect("explicit experience");
-        assert_eq!(explicit_exp.profile, CompileProfile::Experience);
+        // `platform = "standalone"` without explicit catalog implies `standalone-client`.
+        let standalone_cfg =
+            parse_project_config("[experience]\nplatform = \"standalone\"\n").expect("standalone");
+        assert_eq!(standalone_cfg.effective_catalog(), LibraryCatalog::StandaloneClient);
+
+        // `workspace-tool` catalog + `workspace-tool` budget parses cleanly.
+        let ws_cfg = parse_project_config(
+            "[experience]\ncatalog = \"workspace-tool\"\nbudget = \"workspace-tool\"\n",
+        )
+        .expect("workspace-tool");
+        assert_eq!(ws_cfg.effective_catalog(), LibraryCatalog::WorkspaceTool);
+        assert_eq!(ws_cfg.budget, AdmissionBudget::WorkspaceTool);
     }
 
     #[test]
-    fn rejects_modules_under_experience_and_invalid_profiles_or_module_tags() {
-        // `[modules]` refused when profile is omitted or `"experience"`.
+    fn rejects_legacy_profile_disallowed_host_features_and_invalid_catalog_combinations() {
+        // Legacy `profile` key is removed (zero backwards compatibility).
+        assert!(parse_project_config("[experience]\nprofile = \"app\"\n").is_err());
+        assert!(parse_project_config("[experience]\nprofile = \"experience\"\n").is_err());
+
+        // `[modules]` and `[host]` refused under `customer-cloud` (default or explicit) and `workspace-tool`.
         assert!(parse_project_config("[modules]\n\"nuxie-canvas\" = \"./c.ts\"\n").is_err());
-        assert!(parse_project_config("[experience]\nprofile = \"experience\"\n[modules]\n\"nuxie-canvas\" = \"./c.ts\"\n").is_err());
-        assert!(parse_project_config("[experience]\nprofile = \"experience\"\n[modules]\n").is_err());
+        assert!(parse_project_config("[host]\nhatches = true\n").is_err());
+        assert!(parse_project_config("[experience]\ncatalog = \"customer-cloud\"\n[modules]\n\"nuxie-canvas\" = \"./c.ts\"\n").is_err());
+        assert!(parse_project_config("[experience]\ncatalog = \"workspace-tool\"\n[modules]\n\"nuxie-canvas\" = \"./c.ts\"\n").is_err());
+        assert!(parse_project_config("[experience]\ncatalog = \"workspace-tool\"\n[host]\nhatches = true\n").is_err());
         assert!(parse_project_config("modules = {}\n").is_err());
 
-        // Unknown profile refused.
-        assert!(parse_project_config("[experience]\nprofile = \"desktop\"\n").is_err());
+        // Reopening an inline section via dotted key is refused.
+        assert!(parse_project_config("experience = { root = \"main\" }\nexperience.version = 1\n").is_err());
 
-        // `profile = "app"` cannot combine with `platform = "nuxie"`.
-        assert!(parse_project_config("[experience]\nprofile = \"app\"\nplatform = \"nuxie\"\n").is_err());
+        // Unknown catalog / budget refused.
+        assert!(parse_project_config("[experience]\ncatalog = \"app\"\n").is_err());
+        assert!(parse_project_config("[experience]\nbudget = \"huge\"\n").is_err());
+        assert!(parse_project_config("[experience]\ncatalog = \"editor-panel\"\n[host]\nhatches = \"yes\"\n").is_err());
+
+        // Non-mobile budget refused under customer-cloud.
+        assert!(parse_project_config("[experience]\nbudget = \"desktop\"\n").is_err());
+        assert!(parse_project_config("[experience]\nplatform = \"nuxie\"\nbudget = \"desktop\"\n").is_err());
+
+        // Incompatible `platform` and `catalog` combinations refused.
+        assert!(parse_project_config("[experience]\ncatalog = \"editor-panel\"\nplatform = \"nuxie\"\n").is_err());
+        assert!(parse_project_config("[experience]\ncatalog = \"workspace-tool\"\nplatform = \"nuxie\"\n").is_err());
+        assert!(parse_project_config("[experience]\ncatalog = \"customer-cloud\"\nplatform = \"standalone\"\n").is_err());
 
         // Invalid module tag names refused (no hyphen, uppercase, leading digit, trailing hyphen, double hyphen).
         for bad_tag in ["canvas", "Nuxie-Canvas", "1-canvas", "nuxie-", "nuxie--canvas", "-canvas"] {
-            let raw = format!("[experience]\nprofile = \"app\"\n[modules]\n\"{bad_tag}\" = \"./c.ts\"\n");
+            let raw = format!("[experience]\ncatalog = \"editor-panel\"\n[modules]\n\"{bad_tag}\" = \"./c.ts\"\n");
             assert!(parse_project_config(&raw).is_err(), "expected tag `{bad_tag}` to be rejected");
         }
 
         // Reserved shipped library tags refused.
         for reserved in ["shader-effect", "shader-paint", "text-motion", "recording-device", "target-device"] {
-            let raw = format!("[experience]\nprofile = \"app\"\n[modules]\n\"{reserved}\" = \"./c.ts\"\n");
+            let raw = format!("[experience]\ncatalog = \"editor-panel\"\n[modules]\n\"{reserved}\" = \"./c.ts\"\n");
             assert!(parse_project_config(&raw).is_err(), "expected reserved tag `{reserved}` to be rejected");
         }
 
         // Invalid module configs refused (empty table, unknown target, duplicate target, empty path).
-        assert!(parse_project_config("[experience]\nprofile = \"app\"\n[modules]\n\"nuxie-canvas\" = {}\n").is_err());
-        assert!(parse_project_config("[experience]\nprofile = \"app\"\n[modules]\n\"nuxie-canvas\" = { android = \"X\" }\n").is_err());
-        assert!(parse_project_config("[experience]\nprofile = \"app\"\n[modules]\n\"nuxie-canvas\" = { web = \"a\", web = \"b\" }\n").is_err());
-        assert!(parse_project_config("[experience]\nprofile = \"app\"\n[modules]\n\"nuxie-canvas\" = \"\"\n").is_err());
-        assert!(parse_project_config("[experience]\nprofile = \"app\"\n[modules]\n\"nuxie-canvas\" = { web = \"  \" }\n").is_err());
+        assert!(parse_project_config("[experience]\ncatalog = \"editor-panel\"\n[modules]\n\"nuxie-canvas\" = {}\n").is_err());
+        assert!(parse_project_config("[experience]\ncatalog = \"editor-panel\"\n[modules]\n\"nuxie-canvas\" = { android = \"X\" }\n").is_err());
+        assert!(parse_project_config("[experience]\ncatalog = \"editor-panel\"\n[modules]\n\"nuxie-canvas\" = { web = \"a\", web = \"b\" }\n").is_err());
+        assert!(parse_project_config("[experience]\ncatalog = \"editor-panel\"\n[modules]\n\"nuxie-canvas\" = \"\"\n").is_err());
+        assert!(parse_project_config("[experience]\ncatalog = \"editor-panel\"\n[modules]\n\"nuxie-canvas\" = { web = \"  \" }\n").is_err());
     }
 
     #[test]

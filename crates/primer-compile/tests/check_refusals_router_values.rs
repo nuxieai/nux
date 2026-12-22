@@ -669,12 +669,21 @@ fn every_value_a_router_or_an_entry_makes_that_checks_clean_is_written_and_loads
         let near: Vec<&String> = written.iter().filter(|w| w.contains("list") && !mapped.contains(w)).collect();
         assert!(mapped.iter().any(|m| m == map), "{map} is written with a map, and loads\n{mapped:#?}\n{near:#?}");
     }
-    // A list's length and the stack read as a value: the checker's own
-    // refusals, first.
+    // `length` over lists of entries compiles cleanly and loads; passing an
+    // optional entry directly (not a list) is refused with `type.mismatch`,
+    // and reading `stack(nav)` as a value is refused with `router.value`.
+    for program in [
+        "a derive of a component: length([entry])",
+        "a derive of the root: length([top(nav)])",
+    ] {
+        assert!(
+            written.iter().any(|w| w == program),
+            "{program} checks clean and is written\n{:#?}",
+            refusals.iter().find(|(p, _)| p == program)
+        );
+    }
     let refused = [
-        ("a derive of a component: length([entry])", "name.unknown"),
-        ("a derive of the root: length([top(nav)])", "name.unknown"),
-        ("a number state: length(top(nav))", "name.unknown"),
+        ("a number state: length(top(nav))", "type.mismatch"),
         ("a derive of a component: [entry].length", "type.mismatch"),
         ("a derive of the root: stack(nav)", "router.value"),
         ("a number state: depth(stack(nav))", "router.value"),

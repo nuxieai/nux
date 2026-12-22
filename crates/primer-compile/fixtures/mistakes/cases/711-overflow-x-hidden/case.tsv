@@ -1,1 +1,1 @@
-711	overflow-x-hidden	done	CSS	Horizontal clipping written with `overflow-x="hidden"`, as CSS clips one axis at a time.	refused	style.property	7:31	7:41
+711	overflow-x-hidden	done	CSS	Horizontal clipping written with `overflow-x="hidden"`, as CSS clips one axis at a time.	compiles

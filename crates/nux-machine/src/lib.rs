@@ -76,7 +76,7 @@ pub use move_version::{
 };
 pub use record::{
     Cause, HeldExposure, OnStack, Owed, OwedEntry, Presented, Record, RecordId, Saved, Sent, Shown, Taken, WebRollbackSlot, WebSurfaceWait, admission_work, ends, load_plan,
-    load_plan_app, load_plan_with_limits, offers, reset_unsaved, take_ending,
+    load_plan_with_limits, offers, reset_unsaved, take_ending,
 };
 pub use state::{Held, HeldAnswer, MutationRecord, Out, ReadRecord, ReadStatus, State, Waiting, constant_arguments, held_verdict, true_at_start, value_at_start};
 pub use swipe::{Gesture, SwipeDoes, swipe_would};

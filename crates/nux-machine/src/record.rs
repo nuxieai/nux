@@ -424,13 +424,7 @@ pub struct Record {
 /// `ADMISSION_BYTES_PER_UNIT` bytes; [`admission_work`] gives the work,
 /// admitted or refused.
 pub fn load_plan(draft: Tables, provides: &Provides) -> Result<Plan, LoadError> {
-    load_plan_with_limits(draft, provides, primer_plan::PlanLimits::experience())
-}
-
-/// Loads and admits a plan under raised `profile = "app"` structural limits
-/// ([`primer_plan::PlanLimits::app`]).
-pub fn load_plan_app(draft: Tables, provides: &Provides) -> Result<Plan, LoadError> {
-    load_plan_with_limits(draft, provides, primer_plan::PlanLimits::app())
+    load_plan_with_limits(draft, provides, primer_plan::PlanLimits::mobile())
 }
 
 /// Loads and admits a plan enforcing explicit [`primer_plan::PlanLimits`].

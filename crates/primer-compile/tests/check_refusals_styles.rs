@@ -818,9 +818,10 @@ fn a_size_is_at_least_zero_and_a_percent_is_a_lengths() {
 /// `svg.part_property`.
 #[test]
 fn a_box_shadow_refuses_every_wrong_form_at_its_place() {
+    clean(&[("main.pr", &with_view("box box-shadow=\"inset 0 4 12 #00000040\""))]);
     for (view, needle) in [
         ("box box-shadow=\"\"", "\"\""),
-        ("box box-shadow=\"inset 0 4 12 #00000040\"", "inset"),
+        ("box box-shadow=\"inset INSET 0 4 12 #00000040\"", "INSET"),
         ("box box-shadow=\"0 2 4 #00000020, 0 8 24 #00000015\"", ", 0 8 24 #00000015"),
         ("box box-shadow=\"0 4 -6 #00000040\"", "-6"),
         ("box box-shadow=\"0 4 12\"", "0 4 12"),
@@ -921,22 +922,22 @@ fn per_corner_radii_shorthand_longhands_cascade_and_refusals() {
     clean(&[("main.pr", &multi_and_cascade)]);
 }
 
-/// `overflow-x` and `overflow-y` are refused with `style.property` pointing at
-/// `overflow="hidden"` and `scroll`; `overflow="scroll"` and `overflow="auto"`
-/// (quoted or bare) are refused with `overflow.scroll`; bare `overflow=hidden`
-/// with `value.unquoted`; `overflow="clip"` with `enum.not_member`; and
-/// `overflow` in `keyframes` or `transition` is refused as non-animatable.
+/// `overflow-x` and `overflow-y` accept `"visible"`, `"hidden"`, `"scroll"`,
+/// and `"auto"`; shorthand `overflow="scroll"` and `overflow="auto"` (quoted or
+/// bare) are refused with `overflow.scroll`; bare `overflow=hidden` with
+/// `value.unquoted`; `overflow="clip"` with `enum.not_member`; and `overflow`
+/// in `keyframes` or `transition` is refused as non-animatable.
 #[test]
 fn overflow_refuses_axes_scroll_values_and_animation() {
-    for (view, needle) in [
-        ("box overflow-x=\"hidden\"", "overflow-x"),
-        ("box overflow-y=\"scroll\"", "overflow-y"),
+    for view in [
+        "box overflow-x=\"hidden\"",
+        "box overflow-x=\"clip\"",
+        "box overflow-y=\"scroll\"",
+        "box overflow-x=\"auto\" overflow-y=\"visible\"",
     ] {
-        let source = with_view(view);
-        refused(&source, "style.property", needle);
-        let list = refusals_of(&[("main.pr", &source)]);
-        assert!(list.iter().any(|one| one.fix.contains("overflow=\"hidden\"") && one.fix.contains("scroll")), "{list:?}");
+        clean(&[("main.pr", &with_view(view))]);
     }
+    refused(&with_view("box overflow-x=\"bogus\""), "enum.not_member", "\"bogus\"");
     for (view, needle) in [
         ("box overflow=\"scroll\"", "\"scroll\""),
         ("box overflow=\"auto\"", "\"auto\""),

@@ -1,1 +1,1 @@
-710	overflow-y-scroll	done	CSS	A vertical scroller written with `overflow-y="scroll"` on a column, as CSS makes a box scroll vertically.	refused	style.property	6:129	6:139
+710	overflow-y-scroll	done	CSS	A vertical scroller written with `overflow-y="scroll"` on a column, as CSS makes a box scroll vertically.	compiles

@@ -1854,14 +1854,13 @@ impl<'a> Checker<'a> {
             }
             Found::Nothing if text == words::ENV => self.env_expr(cx, span, arguments),
             Found::Nothing
-                if self.app_profile
-                    && matches!(
-                        text,
-                        words::app::BUILTIN_LENGTH
-                            | words::app::BUILTIN_ABS
-                            | words::app::BUILTIN_MAP
-                            | words::app::BUILTIN_FILTER
-                    ) =>
+                if matches!(
+                    text,
+                    words::app::BUILTIN_LENGTH
+                        | words::app::BUILTIN_ABS
+                        | words::app::BUILTIN_MAP
+                        | words::app::BUILTIN_FILTER
+                ) =>
             {
                 self.app_builtin_call(cx, span, text, arguments)
             }

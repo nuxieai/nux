@@ -57,7 +57,7 @@ fn wrong_message(wrong: &Wrong<Hue>, written: &str) -> Option<String> {
         Wrong::Empty => format!("`{property}` takes two to four lengths and a color, such as `0 4 12 #00000040`, or `none`: a box with no shadow leaves `{property}` out"),
         Wrong::Unclosed => "the `(` in this shadow is never closed".to_string(),
         Wrong::Layered => format!("`{property}` takes one shadow under its box, and a comma separates a second here: wrap the box in another `box` that holds the second `{property}`"),
-        Wrong::Inset => format!("`{property}` draws an outer shadow under its box, not `inset`: draw an inner edge or shade inside the box with `{}` or `border-width`", words::BACKGROUND_IMAGE),
+        Wrong::Inset => format!("`inset` may appear at most once in `{property}`"),
         Wrong::ExtraWithNone => format!("`none` stands alone in `{property}`, with no lengths or color beside it"),
         Wrong::TooFewLengths => format!("`{property}` takes at least two lengths (across and down) and a color, such as `0 4 12 #00000040`"),
         Wrong::TooManyLengths => format!("`{property}` takes at most four lengths (across, down, blur and spread), and `{written}` is a fifth"),
@@ -92,11 +92,9 @@ impl<'a> Checker<'a> {
     /// `color.light_dark` inside a `light-dark()`).
     pub(super) fn shadow(&mut self, file: usize, text: &str, at: Span) -> Option<Shown> {
         self.meter.charge(text.len());
-        let read = if self.app_profile {
-            shadow::read_allowing_inset(text, |color, range| self.shadow_color(file, color, inside(text, at, &range)))
-        } else {
-            shadow::read(text, |color, range| self.shadow_color(file, color, inside(text, at, &range))).map(|parsed| (parsed, false))
-        };
+        let read = shadow::read_allowing_inset(text, |color, range| {
+            self.shadow_color(file, color, inside(text, at, &range))
+        });
         let (read, inset) = match read {
             Ok(read) => read,
             Err(problem) => {

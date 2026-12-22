@@ -65,23 +65,21 @@ impl CssEmitter {
     /// Extracts static CSS declarations for `element` and returns a deduplicated
     /// `.pr-s{n}` class name if the element has any authored styles.
     pub fn class_for_element(&mut self, tables: &Tables, element_id: ElementId) -> Option<String> {
-        self.class_for_element_with_options(tables, element_id, &[], false, false)
+        self.class_for_element_with_options(tables, element_id, &[], false)
     }
 
-    /// Extracts CSS declarations for `element`, including app-profile `:hover`,
-    /// `:active`, `:focus-visible`, and closed-overlay rules (`popover` / modal `<dialog>`)
-    /// when `app_profile` is enabled.
+    /// Extracts CSS declarations for `element`, including `:hover`, `:active`,
+    /// `:focus-visible`, and closed-overlay rules (`popover` / modal `<dialog>`).
     pub fn class_for_element_with_options(
         &mut self,
         tables: &Tables,
         element_id: ElementId,
         bindings: &[BindingId],
         is_modal_dialog: bool,
-        app_profile: bool,
     ) -> Option<String> {
         let element = tables.elements.get(element_id.index())?;
         let objects = element_objects(tables, element);
-        let overlay_hide: Option<&'static str> = if app_profile {
+        let overlay_hide: Option<&'static str> = {
             let has_popover = objects
                 .iter()
                 .find(|o| o.kind == keys::TYPE_LAYOUT_CSS_STYLE && o.parent == Some(0))
@@ -94,11 +92,9 @@ impl CssEmitter {
             } else {
                 None
             }
-        } else {
-            None
         };
         let (base_decls, hover_decls, active_decls, focus_decls, has_packaged_font, has_backdrop_filter) =
-            extract_element_css(tables, objects, bindings, app_profile, &self.asset_digests);
+            extract_element_css(tables, objects, bindings, &self.asset_digests);
         if base_decls.is_empty()
             && hover_decls.is_empty()
             && active_decls.is_empty()
@@ -306,7 +302,6 @@ fn extract_element_css(
     tables: &Tables,
     objects: &[ElementObjectRow],
     bindings: &[BindingId],
-    app_profile: bool,
     asset_digests: &BTreeMap<String, String>,
 ) -> (String, String, String, String, bool, bool) {
     let mut base: Vec<String> = Vec::new();
@@ -316,22 +311,23 @@ fn extract_element_css(
     let mut transitions: Vec<String> = Vec::new();
     let mut resting_opacity: f32 = 1.0;
     let mut has_packaged_font = false;
+    let is_scroll_container = objects.iter().any(|o| o.kind == keys::TYPE_SCROLL_CONSTRAINT);
 
-    let reactive_bg = app_profile && has_binding_named(tables, bindings, "background-color");
-    let reactive_opacity = app_profile && has_binding_named(tables, bindings, "opacity");
-    let reactive_color = app_profile && has_binding_named(tables, bindings, "color");
-    let reactive_border_color = app_profile && has_binding_named(tables, bindings, "border-color");
-    let reactive_box_shadow = app_profile && has_binding_named(tables, bindings, "box-shadow");
+    let reactive_bg = has_binding_named(tables, bindings, "background-color");
+    let reactive_opacity = has_binding_named(tables, bindings, "opacity");
+    let reactive_color = has_binding_named(tables, bindings, "color");
+    let reactive_border_color = has_binding_named(tables, bindings, "border-color");
+    let reactive_box_shadow = has_binding_named(tables, bindings, "box-shadow");
     let reactive_filter = has_binding_named(tables, bindings, "filter");
     let reactive_backdrop_filter = has_binding_named(tables, bindings, "backdrop-filter");
-    let reactive_hover_bg = app_profile && has_binding_named(tables, bindings, "hover-background-color");
-    let reactive_hover_opacity = app_profile && has_binding_named(tables, bindings, "hover-opacity");
-    let reactive_hover_color = app_profile && has_binding_named(tables, bindings, "hover-color");
-    let reactive_hover_border = app_profile && has_binding_named(tables, bindings, "hover-border-color");
-    let reactive_active_bg = app_profile && has_binding_named(tables, bindings, "active-background-color");
-    let reactive_active_opacity = app_profile && has_binding_named(tables, bindings, "active-opacity");
-    let reactive_active_scale = app_profile && has_binding_named(tables, bindings, "active-press-scale");
-    let reactive_focus_ring = app_profile && has_binding_named(tables, bindings, "focus-ring-color");
+    let reactive_hover_bg = has_binding_named(tables, bindings, "hover-background-color");
+    let reactive_hover_opacity = has_binding_named(tables, bindings, "hover-opacity");
+    let reactive_hover_color = has_binding_named(tables, bindings, "hover-color");
+    let reactive_hover_border = has_binding_named(tables, bindings, "hover-border-color");
+    let reactive_active_bg = has_binding_named(tables, bindings, "active-background-color");
+    let reactive_active_opacity = has_binding_named(tables, bindings, "active-opacity");
+    let reactive_active_scale = has_binding_named(tables, bindings, "active-press-scale");
+    let reactive_focus_ring = has_binding_named(tables, bindings, "focus-ring-color");
 
     for (pos, obj) in objects.iter().enumerate() {
         let consts = object_constants(tables, obj);
@@ -361,7 +357,7 @@ fn extract_element_css(
                     &mut active,
                     &mut focus_visible,
                     resting_opacity,
-                    app_profile,
+                    is_scroll_container,
                     ReactivePseudoFlags {
                         reactive_bg,
                         reactive_opacity,
@@ -716,7 +712,7 @@ fn extract_layout_css(
     active: &mut Vec<String>,
     focus_visible: &mut Vec<String>,
     resting_opacity: f32,
-    app_profile: bool,
+    is_scroll_container: bool,
     flags: ReactivePseudoFlags,
 ) {
     let mut map: BTreeMap<u16, &EngineValue> = BTreeMap::new();
@@ -887,7 +883,7 @@ fn extract_layout_css(
             let word = match ov {
                 1 => "clip",
                 2 => "hidden",
-                3 => "auto",
+                3 => if is_scroll_container { "auto" } else { "scroll" },
                 4 => "auto",
                 _ => "",
             };
@@ -900,30 +896,7 @@ fn extract_layout_css(
         base.push("visibility: hidden;".to_owned());
     }
 
-    if !app_profile {
-        // Experience profile: preserve byte-identical `:active` lowering.
-        if let Some(scale) = get_f(keys::PROP_CSS_PRESS_SCALE) {
-            if (scale - 1.0).abs() > f32::EPSILON && scale > 0.0 {
-                active.push(format!("scale: {};", js_number(f64::from(scale))));
-            }
-        }
-        if let Some(op) = get_f(keys::PROP_CSS_PRESS_OPACITY) {
-            if (op - 1.0).abs() > f32::EPSILON {
-                active.push(format!("opacity: {};", js_number(f64::from(op))));
-            }
-        }
-        if let Some(bg) = get_c(keys::PROP_CSS_PRESS_BG_COLOR) {
-            active.push(format!("background-color: {};", css_color(bg)));
-        }
-        return;
-    }
-
-    // App-profile desktop layout & visual properties (`64020..=64035`).
-    if let Some(z) = get_t(keys::PROP_Z_INDEX) {
-        if !z.is_empty() && z != "auto" {
-            base.push(format!("z-index: {z};"));
-        }
-    }
+    // Extended layout & visual properties (`64020..=64035`).
     if let Some(fw) = get_t(keys::PROP_FLEX_WRAP) {
         if !fw.is_empty() && fw != "nowrap" {
             base.push(format!("flex-wrap: {fw};"));
@@ -932,16 +905,6 @@ fn extract_layout_css(
     if let Some(ac) = get_t(keys::PROP_ALIGN_CONTENT) {
         if !ac.is_empty() && ac != "normal" {
             base.push(format!("align-content: {ac};"));
-        }
-    }
-    if let Some(ox) = get_t(keys::PROP_OVERFLOW_X) {
-        if !ox.is_empty() && ox != "visible" {
-            base.push(format!("overflow-x: {ox};"));
-        }
-    }
-    if let Some(oy) = get_t(keys::PROP_OVERFLOW_Y) {
-        if !oy.is_empty() && oy != "visible" {
-            base.push(format!("overflow-y: {oy};"));
         }
     }
     if let Some(fvn) = get_t(keys::PROP_FONT_VARIANT_NUMERIC) {

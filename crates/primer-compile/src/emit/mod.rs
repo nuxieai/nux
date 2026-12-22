@@ -1824,11 +1824,7 @@ fn preview_values(program: &Checked, header: &Header<'_>) -> Result<Vec<Vec<(usi
     };
     let builder = core::mem::replace(&mut emit.b, Builder::new("", "", 0));
     let tables = builder.finish();
-    let plan = match if program.app_profile {
-        Plan::load_app(tables, &Provides::nothing())
-    } else {
-        Plan::load(tables, &Provides::nothing())
-    } {
+    let plan = match Plan::load_for_budget(tables, &Provides::nothing(), program.budget) {
         Ok(plan) => plan,
         Err(LoadError::Malformed(malformed)) if past(malformed.problem).is_some() => {
             let first = program.previews.first().map_or((FileId(0), Span::new(Pos::new(1, 1), Pos::new(1, 1))), |p| (p.file, p.span));
@@ -4232,11 +4228,9 @@ impl<'p> Emit<'p> {
         // compiler writes is one every host opens. This is the one check:
         // the compiler keeps no copy of admission's rules.
         let provides = self.provides(&tables);
-        if self.program.app_profile {
-            nux_machine::load_plan_app(tables, &provides).map_err(|error| self.load_refused(&error))
-        } else {
-            nux_machine::load_plan(tables, &provides).map_err(|error| self.load_refused(&error))
-        }
+        let limits = primer_plan::PlanLimits::for_budget(self.program.budget);
+        nux_machine::load_plan_with_limits(tables, &provides, limits)
+            .map_err(|error| self.load_refused(&error))
     }
 
     /// What the host provides the plan of `tables`: each send performed,
@@ -4292,11 +4286,7 @@ impl<'p> Emit<'p> {
         self.mark_holders(&mut tables);
         primer_plan::save_what_conditions_read(&mut tables);
         let provides = self.provides(&tables);
-        if self.program.app_profile {
-            Plan::load_app(tables, &provides).map(|plan| (plan, made))
-        } else {
-            Plan::load(tables, &provides).map(|plan| (plan, made))
-        }
+        Plan::load_for_budget(tables, &provides, self.program.budget).map(|plan| (plan, made))
     }
 
     /// The one refusal of a program whose plan needed more work than its
@@ -4536,7 +4526,7 @@ fn covered(program: &Checked) {
         fact_order: _, // each row is made after every fact it reads, as it is first read
         components,
         needs_server: _, // `program_rows`, into the header
-        app_profile: _,  // selects `PlanLimits::app()` in `Emit::finish` and probes
+        budget: _,       // selects `PlanLimits::for_budget(budget)` in `Emit::finish` and probes
         bytes: _,        // the budget (`emit_with_work`)
         tokens: _,       // a token's light color, where a look is written out (`look::written_out`)
         keyframes: _,    // the scene's timelines of each element that plays one (`scene::motion`)

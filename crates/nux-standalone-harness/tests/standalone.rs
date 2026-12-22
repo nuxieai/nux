@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use nux_standalone_harness::{test_folder, test_folder_with_properties};
 use primer_compile::{Asset, AssetKind, ExternalPackages, Header};
-use primer_folder::{CompileOptions, Compiled, Folder, ROOT, compile, compile_with_options, passed};
+use primer_folder::{CompileOptions, Compiled, Folder, LibraryCatalog, ROOT, compile, compile_with_options, passed};
 
 const HEADER: Header<'static> = Header { app: "app", experience: "standalone", version: 1 };
 
@@ -45,7 +45,7 @@ fn standalone_reference_tests_pass_and_report_live_properties() {
             drawings: &[],
         },
         CompileOptions {
-            standalone: true,
+            catalog: LibraryCatalog::StandaloneClient,
             packages: ExternalPackages {
                 prefixes: &["acme"],
                 modules: &lib_modules,

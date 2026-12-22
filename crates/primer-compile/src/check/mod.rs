@@ -198,17 +198,14 @@ pub struct CheckOptions<'a> {
     pub drawings: &'a [crate::Drawing<'a>],
     pub media: &'a [crate::ResolvedMedia<'a>],
     pub external: crate::ExternalPackages<'a>,
-    /// Enforces the standalone compile-time gate (`--standalone` / `platform = "standalone"`),
-    /// refusing `nuxie/*` cloud platform libraries, `server` declarations, top-level `goal`,
-    /// and background/away root `task`s.
-    pub standalone: bool,
-    /// Enables `profile = "app"` extensions (such as UI-kit external `[libraries]`
-    /// exporting `component`, `style`, `theme`, and `keyframes`). Always `false` for
-    /// customer Experiences (`profile = "experience"`).
-    pub app_profile: bool,
-    /// Hyphenated custom host module tags declared in `nux.toml` `[modules]`
-    /// (admitted only when `app_profile` is `true`).
-    pub host_modules: &'a [&'a str],
+    /// Closed library catalog selecting cloud vs standalone mode and which
+    /// shipped libraries and host capabilities are admissible.
+    pub catalog: crate::LibraryCatalog,
+    /// Structural admission budget (`Mobile`, `Desktop`, `WorkspaceTool`).
+    pub budget: primer_plan::AdmissionBudget,
+    /// Trusted host-only escape hatches (`hatch=`, `data-*`, and `[modules]`
+    /// custom tags). Ignored unless `catalog.allows_host_features()` is `true`.
+    pub host_features: crate::HostFeatures<'a>,
     /// Whether to run post-refusal autofix edit verification trials (`edits_tried` /
     /// `edits_hold`). Defaults to `true`. Preview and map-only checks set `false` to
     /// avoid up to `1 + N` extra full-program checks on refused sources.
@@ -227,21 +224,23 @@ impl Default for CheckOptions<'_> {
             drawings: &[],
             media: &[],
             external: crate::ExternalPackages::default(),
-            standalone: false,
-            app_profile: false,
-            host_modules: &[],
+            catalog: crate::LibraryCatalog::CustomerCloud,
+            budget: primer_plan::AdmissionBudget::Mobile,
+            host_features: crate::HostFeatures::default(),
             verify_edits: true,
             preview_empty_root: false,
         }
     }
 }
 
-/// Internal profile/platform check mode threaded through `check_once` and edit
-/// trials without duplicating parameter lists.
+/// Internal check mode threaded through `check_once` and edit trials without
+/// duplicating parameter lists.
 #[derive(Debug, Clone, Copy)]
 struct CheckMode<'a> {
-    standalone: bool,
-    app_profile: bool,
+    catalog: crate::LibraryCatalog,
+    budget: primer_plan::AdmissionBudget,
+    allow_hatches: bool,
+    allow_host_modules: bool,
     host_modules: &'a [&'a str],
     verify_edits: bool,
     preview_empty_root: bool,
@@ -250,8 +249,10 @@ struct CheckMode<'a> {
 impl Default for CheckMode<'_> {
     fn default() -> Self {
         Self {
-            standalone: false,
-            app_profile: false,
+            catalog: crate::LibraryCatalog::CustomerCloud,
+            budget: primer_plan::AdmissionBudget::Mobile,
+            allow_hatches: false,
+            allow_host_modules: false,
             host_modules: &[],
             verify_edits: true,
             preview_empty_root: false,
@@ -260,17 +261,21 @@ impl Default for CheckMode<'_> {
 }
 
 /// Checks a program with explicit [`CheckOptions`] (assets, drawings, media,
-/// external packages, standalone platform gate, and app profile).
+/// external packages, library catalog, admission budget, and host features).
 pub fn check_with_options(files: &[(&str, &str)], options: CheckOptions<'_>, root: &str) -> Result<Checked, Refused> {
     check_with_work_options(files, options, root).0
 }
 
 /// [`check_with_options`], and the work it spent.
 pub fn check_with_work_options(files: &[(&str, &str)], options: CheckOptions<'_>, root: &str) -> (Result<Checked, Refused>, Work) {
+    let host_ok = options.catalog.allows_host_features();
+    let allow_host_modules = host_ok && options.host_features.allow_host_modules;
     let mode = CheckMode {
-        standalone: options.standalone || options.app_profile,
-        app_profile: options.app_profile,
-        host_modules: if options.app_profile { options.host_modules } else { &[] },
+        catalog: options.catalog,
+        budget: options.budget,
+        allow_hatches: host_ok && options.host_features.allow_hatches,
+        allow_host_modules,
+        host_modules: if allow_host_modules { options.host_features.host_modules } else { &[] },
         verify_edits: options.verify_edits,
         preview_empty_root: options.preview_empty_root,
     };
@@ -668,7 +673,7 @@ fn check_once(
                 && let Some(file) = root_file
                 && sources.iter().filter(|s| !s.is_library()).all(|s| is_empty_starter(&s.file)) // unmetered: empty starter check, one pass over handed-in files
             {
-                return (Ok(empty_starter_checked(&sources, file, &assets, &drawings, mode.app_profile, bytes)), meter.work(), Vec::new());
+                return (Ok(empty_starter_checked(&sources, file, &assets, &drawings, mode.budget, bytes)), meter.work(), Vec::new());
             }
             if mode.preview_empty_root
                 && let Some(file) = root_file
@@ -913,7 +918,7 @@ fn empty_starter_checked(
     root_file: usize,
     assets: &[crate::Asset<'_>],
     drawings: &[crate::Drawing<'_>],
-    app_profile: bool,
+    budget: primer_plan::AdmissionBudget,
     bytes: usize,
 ) -> Checked {
     let files = sources
@@ -960,7 +965,7 @@ fn empty_starter_checked(
         components: vec![root],
         tokens: Vec::new(),
         needs_server: false,
-        app_profile,
+        budget,
         steps: Vec::new(),
         call_tests: Vec::new(),
         keyframes: Vec::new(),
@@ -2108,13 +2113,16 @@ pub(crate) struct Checker<'a> {
     edits_off: bool,
     root: usize,
     needs_server: bool,
-    /// Whether the standalone compile-time gate (`--standalone` /
-    /// `platform = "standalone"`) is active for this check.
+    /// Whether the standalone compile-time gate (`catalog.is_standalone()`) is active.
     pub(super) standalone: bool,
-    /// Whether `profile = "app"` extensions are enabled for this check.
-    pub(super) app_profile: bool,
+    /// Structural admission budget for this check (`CheckOptions::budget`).
+    pub(super) budget: primer_plan::AdmissionBudget,
+    /// Whether trusted host escape hatches (`hatch=` and `data-*`) are admitted.
+    pub(super) allow_hatches: bool,
+    /// Whether custom host module tags from `[modules]` are admitted.
+    pub(super) allow_host_modules: bool,
     /// Registered custom host module tags from `nux.toml` `[modules]`
-    /// (always empty when `app_profile` is `false`), indexed once for O(1) lookup.
+    /// (always empty when `allow_host_modules` is `false`), indexed once for O(1) lookup.
     pub(super) host_modules: HashSet<&'a str>,
     refusals: Vec<Raised>,
     /// The `limit.work` refusal that names what spent the work, where the
@@ -2598,8 +2606,10 @@ impl<'a> Checker<'a> {
             edits_off: false,
             root: 0,
             needs_server: false,
-            standalone: mode.standalone,
-            app_profile: mode.app_profile,
+            standalone: mode.catalog.is_standalone(),
+            budget: mode.budget,
+            allow_hatches: mode.allow_hatches,
+            allow_host_modules: mode.allow_host_modules,
             host_modules: meter.each(mode.host_modules).copied().collect(),
             refusals: Vec::new(),
             ran_out_at: None,
@@ -2793,22 +2803,16 @@ impl<'a> Checker<'a> {
             for declaration in self.meter.each(&source.file.declarations) {
                 let (name, item) = match declaration {
                     syn::Declaration::Component(component) => {
-                        if source.external && !self.app_profile {
-                            let message = format!("`{}` is a component, and external library `{}` may declare only client declarations", component.name.text, source.path);
-                            self.refuse(file, Span::new(component.span.start, component.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
-                            (&component.name, Item::Broken)
-                        } else {
-                            let root = file == root_file && !root_found;
-                            root_found = root_found || root;
-                            let id = self.declare_component(file, component, root);
-                            if root {
-                                self.root = id;
-                            }
-                            if let Some(info) = self.files.get_mut(file) {
-                                info.components.push(id);
-                            }
-                            (&component.name, Item::Component(id))
+                        let root = file == root_file && !root_found;
+                        root_found = root_found || root;
+                        let id = self.declare_component(file, component, root);
+                        if root {
+                            self.root = id;
                         }
+                        if let Some(info) = self.files.get_mut(file) {
+                            info.components.push(id);
+                        }
+                        (&component.name, Item::Component(id))
                     }
                     syn::Declaration::Shape(shape) => {
                         let id = self.shapes.len();
@@ -2907,27 +2911,21 @@ impl<'a> Checker<'a> {
                         (&derive.name, Item::Fact(id))
                     }
                     syn::Declaration::Style(style) => {
-                        if source.external && !self.app_profile {
-                            let message = format!("`{}` is a style, and external library `{}` may declare only client declarations", style.name.text, source.path);
-                            self.refuse(file, Span::new(style.span.start, style.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
-                            (&style.name, Item::Broken)
-                        } else {
-                            let id = self.styles.len();
-                            self.styles.push(StyleInfo {
-                                file,
-                                syntax: style,
-                                look: Vec::new(),
-                                disabled: Vec::new(),
-                                checked: Vec::new(),
-                                active: Vec::new(),
-                                hover: Vec::new(),
-                                focus_visible: Vec::new(),
-                                base: None,
-                                taken: Cell::new(false),
-                                hinted: Cell::new(false),
-                            });
-                            (&style.name, Item::Style(id))
-                        }
+                        let id = self.styles.len();
+                        self.styles.push(StyleInfo {
+                            file,
+                            syntax: style,
+                            look: Vec::new(),
+                            disabled: Vec::new(),
+                            checked: Vec::new(),
+                            active: Vec::new(),
+                            hover: Vec::new(),
+                            focus_visible: Vec::new(),
+                            base: None,
+                            taken: Cell::new(false),
+                            hinted: Cell::new(false),
+                        });
+                        (&style.name, Item::Style(id))
                     }
                     syn::Declaration::Event(event) => {
                         if source.external
@@ -2959,12 +2957,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     syn::Declaration::Theme(theme) => {
-                        if source.external && !self.app_profile {
-                            let message = format!("external library `{}` cannot declare a `{}`", source.path, words::THEME);
-                            self.refuse(file, theme.word, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
-                        } else {
-                            self.declare_theme(file, theme);
-                        }
+                        self.declare_theme(file, theme);
                         continue;
                     }
                     syn::Declaration::Font(font) => {
@@ -2977,21 +2970,11 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     syn::Declaration::Keyframes(keyframes) => {
-                        if source.external && !self.app_profile {
-                            let message = format!("external library `{}` cannot declare `{}`", source.path, words::KEYFRAMES);
-                            self.refuse(file, Span::new(keyframes.span.start, keyframes.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
-                        } else {
-                            self.declare_keyframes(file, keyframes);
-                        }
+                        self.declare_keyframes(file, keyframes);
                         continue;
                     }
                     syn::Declaration::Haptic(haptic) => {
-                        if source.external && !self.app_profile {
-                            let message = format!("external library `{}` cannot declare `{}`", source.path, words::HAPTIC);
-                            self.refuse(file, Span::new(haptic.span.start, haptic.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
-                        } else {
-                            self.declare_haptic(file, haptic);
-                        }
+                        self.declare_haptic(file, haptic);
                         continue;
                     }
                     syn::Declaration::Tag(tag) => (&tag.name, self.declare_tag(file, tag)),
@@ -3765,13 +3748,12 @@ impl<'a> Checker<'a> {
                     }
                 }
                 for name in self.meter.each(&used.names) {
-                    // Under `profile = "app"`, external UI-kit libraries may hold
-                    // theme-only or keyframes-only modules. When the module does
-                    // not already export a scoped declaration under `name`, allow
-                    // explicit `use theme from "<lib>"` or `use <keyframes> from "<lib>"`
-                    // to load those program-global declarations.
-                    if self.app_profile
-                        && !unread
+                    // External UI-kit libraries may hold theme-only, keyframes-only,
+                    // or haptic-only modules. When the module does not already export
+                    // a scoped declaration under `name`, allow explicit `use theme from "<lib>"`
+                    // or `use <keyframes|haptic> from "<lib>"` to load those program-global
+                    // declarations.
+                    if !unread
                         && given.is_none_or(|g| !g.contains_key(name.text.as_str()))
                         && let Some(from_file) = from
                         && let Some(from_info) = self.files.get(from_file).filter(|info| info.external)
@@ -6493,7 +6475,7 @@ impl<'a> Checker<'a> {
             components,
             tokens,
             needs_server: self.needs_server,
-            app_profile: self.app_profile,
+            budget: self.budget,
             steps: self.bodies.into_iter().filter_map(|body| body.checked.map(std::rc::Rc::unwrap_or_clone)).collect(), // unmetered: one for each send with steps, each charged as it was checked
             call_tests: self.call_tests,
             keyframes: self.keyframes.into_iter().filter_map(|info| info.checked).collect(), // unmetered: one for each block, each charged as it was checked

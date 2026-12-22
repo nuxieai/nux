@@ -27,9 +27,33 @@ pub(crate) const OVERFLOW_WORDS: &[&str] = &["visible", "hidden"];
 /// CSS `overflow` values that scroll, which Nux writes with a `scroll` element.
 pub(crate) const OVERFLOW_SCROLL_WORDS: &[&str] = &["scroll", "auto"];
 
+/// The words `overflow-x` / `overflow-y` take, in quotes.
+pub(crate) const OVERFLOW_AXIS_WORDS: &[&str] = &["visible", "clip", "hidden", "scroll", "auto"];
+
+/// The words `cursor` takes, in quotes.
+pub(crate) const CURSOR_WORDS: &[&str] = &[
+    "default",
+    "pointer",
+    "text",
+    "grab",
+    "grabbing",
+    "move",
+    "crosshair",
+    "not-allowed",
+    "ew-resize",
+    "ns-resize",
+    "nwse-resize",
+    "nesw-resize",
+    "col-resize",
+    "row-resize",
+];
+
 pub(crate) const LOOK: &[(&str, Takes)] = &[
     (VISIBILITY, Takes::Keyword(VISIBILITY_WORDS)),
     (OVERFLOW, Takes::Keyword(OVERFLOW_WORDS)),
+    ("overflow-x", Takes::Keyword(OVERFLOW_AXIS_WORDS)),
+    ("overflow-y", Takes::Keyword(OVERFLOW_AXIS_WORDS)),
+    ("cursor", Takes::Keyword(CURSOR_WORDS)),
 ];
 
-pub(crate) const EXTRA_STYLE_PROPERTIES: &[&str] = &["overflow-x", "overflow-y", "scroll-snap-type"];
+pub(crate) const EXTRA_STYLE_PROPERTIES: &[&str] = &["scroll-snap-type"];

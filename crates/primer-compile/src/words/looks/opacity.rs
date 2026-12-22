@@ -8,5 +8,3 @@ pub(crate) const ORDER: u32 = 0;
 pub(crate) const LOOK: &[(&str, Takes)] = &[
     ("opacity", Takes::Fraction),
 ];
-
-pub(crate) const EXTRA_STYLE_PROPERTIES: &[&str] = &["z-index"];

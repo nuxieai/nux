@@ -2410,7 +2410,6 @@ super::written_places! {
     OptionalIndex,
     OptionalOperand,
     OrderTypes,
-    OverflowAxis,
     OverflowFixed,
     ParameterTwice,
     PartGenerated,
@@ -3125,7 +3124,6 @@ const _: () = {
     let _: u32 = style_gradient::ORDER;
     let _: u32 = style_part::ORDER;
     let _: u32 = style_property::ORDER;
-    let _: &[&str] = style_property::WRITTEN;
     let _: u32 = style_shadow::ORDER;
     let _: u32 = style_text_only::ORDER;
     let _: u32 = style_two_writers::ORDER;

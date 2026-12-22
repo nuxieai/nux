@@ -147,8 +147,8 @@ pub struct Checked {
     /// only the server works out, or an action a task can run makes a
     /// `send server`.
     pub needs_server: bool,
-    /// Whether this program was checked under `profile = "app"` (`CheckOptions::app_profile`).
-    pub app_profile: bool,
+    /// Structural admission budget under which this program was checked (`CheckOptions::budget`).
+    pub budget: primer_plan::AdmissionBudget,
     /// The steps of each `send server` that has lines beneath it, in the
     /// order the sends are declared: what the server program is written
     /// from ([`StepsDecl`]).
@@ -211,22 +211,14 @@ pub struct Checked {
 }
 
 impl Checked {
-    /// Maximum view nesting depth admitted for this program's compilation profile.
+    /// Maximum view nesting depth admitted for this program's admission budget.
     pub(crate) const fn max_view_depth(&self) -> u32 {
-        if self.app_profile {
-            primer_plan::limits::APP_MAX_VIEW_DEPTH
-        } else {
-            primer_plan::limits::MAX_VIEW_DEPTH
-        }
+        primer_plan::PlanLimits::for_budget(self.budget).max_view_depth
     }
 
-    /// Maximum fixed component instances admitted for this program's compilation profile.
+    /// Maximum fixed component instances admitted for this program's admission budget.
     pub(crate) const fn max_instances(&self) -> u32 {
-        if self.app_profile {
-            primer_plan::limits::APP_MAX_INSTANCES
-        } else {
-            primer_plan::limits::MAX_INSTANCES
-        }
+        primer_plan::PlanLimits::for_budget(self.budget).max_instances
     }
 }
 

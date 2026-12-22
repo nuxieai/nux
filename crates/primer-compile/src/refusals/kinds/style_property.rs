@@ -4,7 +4,6 @@ use super::super::{Example, File, Kind, Mark, Stage, Unit};
 use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 137;
-pub(crate) const WRITTEN: &[&str] = &["OverflowAxis"];
 
 /// PROPOSED: the language reads style properties a view's look is not yet written with; each is refused by name (views plan, slice 2).
 pub const STYLE_PROPERTY: Kind = Kind {
@@ -19,7 +18,7 @@ routes nav
 event client started()
 
 style Card
-  padding=16 z-index=1
+  padding=16 box-sizing=\"border-box\"
 
 component App
   on started
@@ -39,7 +38,7 @@ component Home
     column class=Card
       button press=close
         text \"Close\"
-"), "z-index", 0, Stage::Checking),
+"), "box-sizing", 0, Stage::Checking),
     right: main!("\
 routes nav
   home \"/\"

@@ -53,7 +53,7 @@ fn an_attribute_a_tag_does_not_take() {
     assert_eq!(found[0].write.as_ref().map(|edit| edit.text.as_str()), Some("color"), "{found:#?}");
     // A style property the look is not written with is refused by name,
     // on a tag as in a style.
-    refused(&with_view("box z-index=1"), "style.property", "z-index");
+    refused(&with_view("box box-sizing=\"border-box\""), "style.property", "box-sizing");
     // `label` on a `text` and a `button`, `disabled` on a control.
     clean(&[("main.pr", &with_view("column\n  text \"a\" label=\"A\"\n  button press=expand disabled=expanded label=\"Go\""))]);
     // `label` on any other tag too: with no role it changes nothing read.

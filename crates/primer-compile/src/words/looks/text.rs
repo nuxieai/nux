@@ -75,6 +75,12 @@ pub(crate) const TEXT_TRANSFORMS: &[&str] = &[NONE, "uppercase", "lowercase", "c
 /// The one list the checker holds a font's files to.
 pub(crate) const FACE_SUFFIXES: &[&str] = &["ttf", "otf"];
 
+/// `font-variant-numeric`: numeric glyph layout (`normal` or `tabular-nums`).
+pub(crate) const FONT_VARIANT_NUMERIC: &str = "font-variant-numeric";
+
+/// The words `font-variant-numeric` takes, in quotes.
+pub(crate) const FONT_VARIANT_NUMERIC_WORDS: &[&str] = &["normal", "tabular-nums"];
+
 pub(crate) const LOOK: &[(&str, Takes)] = &[
     ("color", Takes::Color),
     (FONT, Takes::TextStyle),
@@ -89,6 +95,7 @@ pub(crate) const LOOK: &[(&str, Takes)] = &[
     (TEXT_OVERFLOW, Takes::Keyword(TEXT_OVERFLOW_WORDS)),
     (WHITE_SPACE, Takes::Keyword(WHITE_SPACE_WORDS)),
     (TEXT_TRANSFORM, Takes::Keyword(TEXT_TRANSFORMS)),
+    (FONT_VARIANT_NUMERIC, Takes::Keyword(FONT_VARIANT_NUMERIC_WORDS)),
 ];
 
 pub(crate) const EXTRA_STYLE_PROPERTIES: &[&str] = &["text-size-adjust", "text-wrap", "overflow-wrap", "word-break"];

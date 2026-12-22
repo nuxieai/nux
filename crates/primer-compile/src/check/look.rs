@@ -785,9 +785,7 @@ impl<'a> Checker<'a> {
                 if part.doubled {
                     if part.name.text == words::PLACEHOLDER {
                         own_hint = self.placeholder_rows(file, Within::Style, &part.attributes);
-                    } else if words::STYLE_PARTS.contains(&part.name.text.as_str())
-                        || (self.app_profile && words::app::APP_STYLE_PARTS.contains(&part.name.text.as_str()))
-                    { // unmetered: a fixed list of words
+                    } else if words::STYLE_PARTS.contains(&part.name.text.as_str()) { // unmetered: a fixed list of words
                         let message = format!(
                             "`{}{}` is not a part of a style: write `{}{}` with one `{}`",
                             words::PART_MARK,
@@ -814,6 +812,10 @@ impl<'a> Checker<'a> {
                 if words::STYLE_PARTS.contains(&part.name.text.as_str()) { // unmetered: a fixed list of words
                     if part.name.text == words::ACTIVE {
                         own_active = self.active_rows(file, &part.attributes);
+                    } else if part.name.text == words::app::HOVER {
+                        own_hover = self.hover_rows(file, &part.attributes);
+                    } else if part.name.text == words::app::FOCUS_VISIBLE {
+                        own_focus_visible = self.focus_visible_rows(file, &part.attributes);
                     } else {
                         let rows = self.style_rows(file, &part.attributes);
                         if part.name.text == words::CHECKED {
@@ -822,14 +824,6 @@ impl<'a> Checker<'a> {
                             own_disabled = rows;
                         }
                     }
-                    continue;
-                }
-                if self.app_profile && part.name.text == words::app::HOVER {
-                    own_hover = self.hover_rows(file, &part.attributes);
-                    continue;
-                }
-                if self.app_profile && part.name.text == words::app::FOCUS_VISIBLE {
-                    own_focus_visible = self.focus_visible_rows(file, &part.attributes);
                     continue;
                 }
                 let message = format!(
@@ -1095,14 +1089,14 @@ impl<'a> Checker<'a> {
     fn rows_apart(&self, rows: Vec<Row<'a>>) -> Vec<Row<'a>> {
         let mut out: Vec<Row<'a>> = Vec::new();
         for row in self.meter.each(rows) {
-            if self.app_profile && row.name == "gap" {
+            if row.name == "gap" {
                 for axis in ["row-gap", "column-gap"] { // unmetered: two axes
                     self.meter.charge(axis.len());
                     out.push(Row { name: axis, at: row.at, span: row.span, file: row.file, value: row.value.clone() });
                 }
                 continue;
             }
-            if self.app_profile && row.name == words::OVERFLOW {
+            if row.name == words::OVERFLOW {
                 for axis in ["overflow-x", "overflow-y"] { // unmetered: two axes
                     self.meter.charge(axis.len());
                     out.push(Row { name: axis, at: row.at, span: row.span, file: row.file, value: row.value.clone() });
@@ -1129,11 +1123,6 @@ impl<'a> Checker<'a> {
     fn style_property(&mut self, file: usize, name: &'a syn::Name) -> Option<Takes> {
         let property = name.text.as_str();
         if let Some(takes) = words::takes(property) {
-            return Some(takes);
-        }
-        if self.app_profile
-            && let Some(takes) = words::app::app_takes(property)
-        {
             return Some(takes);
         }
         if self.unwritten_property(file, name) {
@@ -1192,18 +1181,11 @@ impl<'a> Checker<'a> {
                 format!(": write that side with `{property}-width`, `{property}-style` and `{property}-color`")
             }
             "background" => format!(": write its color as `{}` and a gradient over it as `{}`", "background-color", words::BACKGROUND_IMAGE),
-            "row-gap" | "column-gap" => format!(": write `{}`", "gap"),
-            "overflow-x" | "overflow-y" => format!(": write `{}=\"hidden\"` to clip a box, or use a `scroll` element to scroll", words::OVERFLOW),
             "text-wrap" => format!(": keep a text on one line with `{}=\"nowrap\"`", words::WHITE_SPACE),
             _ => String::new(),
         };
         let message = format!("`{property}` is not among the properties a view's look is written with{hint}");
-        let fix = if matches!(property, "overflow-x" | "overflow-y") {
-            Remedy::written_ways(Written::OverflowAxis, "Write `overflow=\"hidden\"` to clip what spills past a box, or use a `scroll` element to scroll.".to_string(), 2)
-        } else {
-            ids::STYLE_PROPERTY.remedy()
-        };
-        self.refuse(file, name.span, ids::STYLE_PROPERTY, message, fix);
+        self.refuse(file, name.span, ids::STYLE_PROPERTY, message, ids::STYLE_PROPERTY.remedy());
         true
     }
 
@@ -2114,7 +2096,7 @@ impl<'a> Checker<'a> {
     pub(super) fn apart(&self, attributes: Vec<AttributeDecl>) -> Vec<AttributeDecl> {
         let mut out: Vec<AttributeDecl> = Vec::new();
         for attribute in self.meter.each(attributes) {
-            if self.app_profile && attribute.name.text == "gap" {
+            if attribute.name.text == "gap" {
                 for axis in ["row-gap", "column-gap"] { // unmetered: two axes
                     self.meter.charge(axis.len());
                     out.retain(|placed| placed.name.text != axis); // unmetered: one a property the table holds, each given once
@@ -2130,7 +2112,7 @@ impl<'a> Checker<'a> {
                 }
                 continue;
             }
-            if self.app_profile && attribute.name.text == words::OVERFLOW {
+            if attribute.name.text == words::OVERFLOW {
                 for axis in ["overflow-x", "overflow-y"] { // unmetered: two axes
                     self.meter.charge(axis.len());
                     out.retain(|placed| placed.name.text != axis); // unmetered: one a property the table holds, each given once
@@ -2810,11 +2792,11 @@ impl<'a> Checker<'a> {
             attributes.remove(r2);
             attributes.remove(r1);
         }
-        // In app-profile mode, collapse uniform `(row-gap, column-gap)` back to `gap`
-        // (preserving transitions, keyframes, and single-binding emission) and collapse
-        // uniform plain `(overflow-x, overflow-y)` (`"visible"` / `"hidden"`) back to
-        // `overflow` (preserving `move` clipping rules and standard overflow records).
-        if self.app_profile {
+        // Collapse uniform `(row-gap, column-gap)` back to `gap` (preserving
+        // transitions, keyframes, and single-binding emission) and collapse
+        // uniform plain `(overflow-x, overflow-y)` (`"visible"` / `"hidden"`) back
+        // to `overflow` (preserving `move` clipping rules and standard overflow records).
+        {
             let collapse_pair = |attributes: &mut Vec<AttributeDecl>, shorthand: &str, a_name: &str, b_name: &str, allow: fn(&Shown) -> bool| {
                 let Some(pa) = self.meter.each(attributes.iter()).position(|a| a.name.text == a_name) else { return };
                 let Some(pb) = self.meter.each(attributes.iter()).position(|a| a.name.text == b_name) else { return };

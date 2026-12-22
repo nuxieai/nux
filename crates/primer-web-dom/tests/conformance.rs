@@ -1280,16 +1280,22 @@ component Second
 
 fn compile_app_source(source: &str, host_modules: &[&str]) -> primer_web_dom::WebDomBundle {
     let opts = primer_compile::CheckOptions {
-        app_profile: true,
-        host_modules,
+        catalog: primer_compile::LibraryCatalog::EditorPanel,
+        budget: primer_plan::AdmissionBudget::Desktop,
+        host_features: primer_compile::HostFeatures {
+            allow_hatches: true,
+            allow_host_modules: !host_modules.is_empty(),
+            host_modules,
+        },
         ..primer_compile::CheckOptions::default()
     };
     let checked = primer_compile::check_with_options(&[("main.pr", source)], opts, "main.pr")
-        .unwrap_or_else(|e| panic!("app-profile check failed:\n{}", e.text(&[("main.pr", source)])));
+        .unwrap_or_else(|e| panic!("check failed:\n{}", e.text(&[("main.pr", source)])));
     let plan = primer_compile::emit(&checked, &header())
-        .unwrap_or_else(|e| panic!("app-profile emit failed:\n{}", e.text(&[("main.pr", source)])));
+        .unwrap_or_else(|e| panic!("emit failed:\n{}", e.text(&[("main.pr", source)])));
     let prmp = encode_plan(plan.tables()).expect("encode_plan");
-    primer_web_dom::compile_prmp_bytes_app(&prmp).expect("compile_prmp_bytes_app")
+    primer_web_dom::compile_prmp_bytes_for_budget(&prmp, primer_plan::AdmissionBudget::Desktop)
+        .expect("compile_prmp_bytes_for_budget")
 }
 
 #[test]
@@ -1693,8 +1699,13 @@ component Screen
     let exp_bundle = compile_plan(&exp_plan).expect("compile_plan");
     assert!(!exp_bundle.styles_css.contains("--pr-active-"));
     assert!(!exp_bundle.styles_css.contains("--pr-base-opacity"));
+    assert!(!exp_bundle.styles_css.contains("--pr-hover-"));
+    assert!(!exp_bundle.styles_css.contains("--pr-focus-"));
     assert!(!exp_bundle.module_js.contains("--pr-active-"));
-    assert!(!exp_bundle.module_js.contains("\"box-shadow\":"));
+    assert!(!exp_bundle.module_js.contains("hatch("));
+    assert!(!exp_bundle.module_js.contains("hostModule("));
+    assert!(!exp_bundle.module_js.contains("bindCommand("));
+    assert!(exp_bundle.module_js.contains("\"box-shadow\":"));
 
     // 2. Cross-component modal target, interactive modal box (`press=`), component-namespaced `_ovSfx`,
     //    SVG reactive app styles, mixed-unit `row-gap`, and unset hover/focus branches.
