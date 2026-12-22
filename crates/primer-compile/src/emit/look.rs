@@ -926,6 +926,7 @@ const EXTENDED_KEY_ENTRIES: &[(&str, u16)] = &[
     ("App::fontVariantNumeric", app_keys::PROP_FONT_VARIANT_NUMERIC),
     ("App::flexWrap", app_keys::PROP_FLEX_WRAP),
     ("App::alignContent", app_keys::PROP_ALIGN_CONTENT),
+    ("App::cssOverflowScroller", app_keys::PROP_CSS_OVERFLOW_SCROLLER),
     ("App::hoverBackgroundColor", app_keys::PROP_HOVER_BACKGROUND_COLOR),
     ("App::hoverOpacity", app_keys::PROP_HOVER_OPACITY),
     ("App::hoverColor", app_keys::PROP_HOVER_COLOR),

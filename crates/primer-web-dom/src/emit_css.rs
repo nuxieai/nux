@@ -1714,6 +1714,7 @@ fn build_keyframes<'a>(
     let mut frames: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut filter_frames: BTreeMap<u32, primer_plan::property::filter::ElementFilter<String>> = BTreeMap::new();
     let mut backdrop_frames: BTreeMap<u32, primer_plan::property::filter::BackdropFilter> = BTreeMap::new();
+    let mut gap_frames: BTreeMap<(u32, &'static str), (Option<f32>, Option<f32>)> = BTreeMap::new();
 
     let empty_drop_shadow = || primer_plan::property::filter::DropShadow {
         offset_x: 0.0,
@@ -1781,9 +1782,21 @@ fn build_keyframes<'a>(
                             keys::PROP_BACKDROP_BRIGHTNESS => backdrop_frames.entry(pct).or_default().brightness = v,
                             keys::PROP_BACKDROP_CONTRAST => backdrop_frames.entry(pct).or_default().contrast = v,
                             keys::PROP_BACKDROP_SATURATE => backdrop_frames.entry(pct).or_default().saturate = v,
+                            keys::PROP_CSS_ROW_GAP => {
+                                gap_frames.entry((pct, "row-gap")).or_default().0 = Some(val);
+                            }
+                            keys::PROP_CSS_ROW_GAP_PERCENT => {
+                                gap_frames.entry((pct, "row-gap")).or_default().1 = Some(val);
+                            }
+                            keys::PROP_CSS_COLUMN_GAP => {
+                                gap_frames.entry((pct, "column-gap")).or_default().0 = Some(val);
+                            }
+                            keys::PROP_CSS_COLUMN_GAP_PERCENT => {
+                                gap_frames.entry((pct, "column-gap")).or_default().1 = Some(val);
+                            }
                             _ => {
-                                let decl = if track.prop == "opacity" {
-                                    format!("opacity: {};", js_number(f64::from(val)))
+                                let decl = if track.prop == "opacity" || track.prop == "z-index" {
+                                    format!("{}: {};", track.prop, js_number(f64::from(val)))
                                 } else if track.prop == "transform" {
                                     format!("transform: translateY({}px);", js_number(f64::from(val)))
                                 } else {
@@ -1825,6 +1838,28 @@ fn build_keyframes<'a>(
             .entry(pct)
             .or_default()
             .push(format!("backdrop-filter: {css}; -webkit-backdrop-filter: {css};"));
+    }
+    let row_gap_uses_pct = gap_frames
+        .iter()
+        .any(|((_, prop), (_, p))| *prop == "row-gap" && p.is_some_and(|v| v != 0.0));
+    let col_gap_uses_pct = gap_frames
+        .iter()
+        .any(|((_, prop), (_, p))| *prop == "column-gap" && p.is_some_and(|v| v != 0.0));
+    for ((pct, prop), (px, percent)) in gap_frames {
+        let uses_pct = if prop == "row-gap" {
+            row_gap_uses_pct
+        } else {
+            col_gap_uses_pct
+        };
+        let decl = match (px, percent) {
+            (_, Some(p)) if p != 0.0 => format!("{prop}: {}%;", js_number(f64::from(p))),
+            (Some(x), _) if x != 0.0 => format!("{prop}: {}px;", js_number(f64::from(x))),
+            (_, Some(p)) if uses_pct => format!("{prop}: {}%;", js_number(f64::from(p))),
+            (Some(x), _) => format!("{prop}: {}px;", js_number(f64::from(x))),
+            (None, Some(p)) => format!("{prop}: {}%;", js_number(f64::from(p))),
+            (None, None) => continue,
+        };
+        frames.entry(pct).or_default().push(decl);
     }
 
     if frames.is_empty() {

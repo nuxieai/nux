@@ -1840,6 +1840,14 @@ keyframes spread_gap
   0% gap=4
   100% gap=20
 
+keyframes spread_gap_pct
+  0% gap="5%"
+  100% gap="20%"
+
+keyframes spread_gap_zero_pct
+  0% gap="0%"
+  100% gap="20%"
+
 routes nav
   home "/"
 
@@ -1878,6 +1886,12 @@ component Screen
       row animation="spread_gap 300ms ease"
         text "K1"
         text "K2"
+      row animation="spread_gap_pct 300ms ease"
+        text "P1"
+        text "P2"
+      row animation="spread_gap_zero_pct 300ms ease"
+        text "Z1"
+        text "Z2"
       box z-index=(raised ? 10 : 1) transition="z-index 250ms ease"
         text "Layered"
       box height=100 overflow-y="scroll"
@@ -1898,8 +1912,12 @@ component Screen
         bundle.styles_css.contains("row-gap: 4px;")
             && bundle.styles_css.contains("row-gap: 20px;")
             && !bundle.styles_css.contains("row-gap: 0px;")
-            && !bundle.styles_css.contains("column-gap: 0px;"),
-        "gap keyframes must not emit zeroed percentage overrides:\n{}",
+            && !bundle.styles_css.contains("column-gap: 0px;")
+            && bundle.styles_css.contains("row-gap: 5%;")
+            && bundle.styles_css.contains("column-gap: 5%;")
+            && bundle.styles_css.contains("row-gap: 20%;")
+            && bundle.styles_css.contains("row-gap: 0%;"),
+        "gap keyframes must preserve pixel and percentage units without zeroed overrides:\n{}",
         bundle.styles_css
     );
     assert!(
