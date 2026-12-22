@@ -7134,11 +7134,28 @@ impl<'a> Checker<'a> {
         let probe_styles: Vec<out::ProbeStyle> = meter
             .each(self.styles.iter())
             .map(|info| {
-                let text = self.files.get(info.file).map_or("", |f| f.text);
-                let body = crate::byte_range(text, info.syntax.span)
-                    .and_then(|(start, end)| text.get(start..end))
-                    .and_then(|slice| slice.find('\n').map(|nl| slice[nl..].to_owned()))
-                    .unwrap_or_default();
+                let (text, lines) = self
+                    .files
+                    .get(info.file)
+                    .map_or(("", &[][..]), |f| (f.text, f.lines));
+                let pos_offset = |pos: syn::Pos| -> Option<usize> {
+                    let line_start = *lines.get(pos.line.checked_sub(1)? as usize)?;
+                    let rest = text.get(line_start..)?;
+                    let col = pos.column.checked_sub(1)? as usize;
+                    let rel = rest
+                        .char_indices() // unmetered: bounded single-line column lookup charged below
+                        .nth(col)
+                        .map_or(rest.len(), |(idx, _)| idx);
+                    meter.charge(rel);
+                    Some(line_start.saturating_add(rel))
+                };
+                let body = match (pos_offset(info.syntax.span.start), pos_offset(info.syntax.span.end)) {
+                    (Some(start), Some(end)) if start <= end => text
+                        .get(start..end)
+                        .and_then(|slice| slice.find('\n').map(|nl| slice[nl..].to_owned()))
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
                 meter.charge(body.len());
                 out::ProbeStyle { body, base: info.base }
             })
