@@ -40,6 +40,23 @@ pub const SUPPORTED_TARGET_PAIRS: &[(&str, &str)] = &[
     ("web:web", "Web"),
 ];
 
+/// Supported top-level `nux.toml` table names.
+pub const VALID_SECTIONS: &[&str] = &["experience", "host", "libraries", "modules", "signing"];
+
+/// Supported `[experience].catalog` identifiers.
+pub const VALID_CATALOGS: &[&str] = &[
+    "customer-cloud",
+    "standalone-client",
+    "workspace-tool",
+    "editor-panel",
+];
+
+/// Supported `[experience].budget` identifiers.
+pub const VALID_BUDGETS: &[&str] = &["mobile", "desktop", "workspace-tool"];
+
+/// Reserved `[libraries]` package prefixes owned by shipped libraries.
+pub const RESERVED_PACKAGE_PREFIXES: &[&str] = &["nux", "nuxie"];
+
 /// Returns `true` when `pair` is a supported canonical `<runtime>:<distribution>` target.
 pub fn is_supported_target_pair(pair: &str) -> bool {
     SUPPORTED_TARGET_PAIRS.iter().any(|(key, _)| *key == pair)
@@ -103,6 +120,16 @@ pub const MAX_BUNDLE_VERSION: u64 = 9_007_199_254_740_991;
 pub enum TargetPlatform {
     Standalone,
     Nuxie,
+}
+
+impl TargetPlatform {
+    /// Canonical `nux.toml` string identifier for this target platform.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standalone => "standalone",
+            Self::Nuxie => "nuxie",
+        }
+    }
 }
 
 /// Typed host module entrypoint declaration under `[modules]` (admitted only
@@ -209,6 +236,114 @@ impl ProjectConfig {
             );
         }
         Ok(())
+    }
+
+    /// Serializes this parsed [`ProjectConfig`] into the canonical camelCase
+    /// JSON schema shared across Rust, WASM, and JS/TS callers.
+    pub fn to_json(&self) -> String {
+        use primer_compile::json_string;
+        use std::fmt::Write as _;
+
+        let opt_str = |value: Option<&str>| match value {
+            Some(s) => json_string(s),
+            None => "null".to_owned(),
+        };
+
+        let mut out = String::from("{");
+        let _ = write!(out, "\"root\":{},", opt_str(self.root.as_deref()));
+        let _ = write!(out, "\"bundleId\":{},", opt_str(self.bundle_id.as_deref()));
+        let _ = write!(
+            out,
+            "\"platform\":{},",
+            opt_str(self.platform.map(TargetPlatform::as_str))
+        );
+        let _ = write!(
+            out,
+            "\"catalog\":{},",
+            opt_str(self.catalog.map(LibraryCatalog::as_str))
+        );
+        let _ = write!(
+            out,
+            "\"effectiveCatalog\":{},",
+            json_string(self.effective_catalog().as_str())
+        );
+        let _ = write!(out, "\"budget\":{},", json_string(self.budget.as_str()));
+        let _ = write!(out, "\"hostHatches\":{},", self.host_hatches);
+        match &self.targets {
+            None => out.push_str("\"targets\":null,"),
+            Some(targets) => {
+                out.push_str("\"targets\":[");
+                for (idx, pair) in targets.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&json_string(pair));
+                }
+                out.push_str("],");
+            }
+        }
+        match self.version {
+            None => out.push_str("\"version\":null,"),
+            Some(version) => {
+                let _ = write!(out, "\"version\":{version},");
+            }
+        }
+        out.push_str("\"libraries\":{");
+        for (idx, (prefix, dir)) in self.libraries.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{}:{}", json_string(prefix), json_string(dir));
+        }
+        out.push_str("},\"modules\":{");
+        for (idx, (tag, module)) in self.modules.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{}:{{\"web\":{},\"apple\":{}}}",
+                json_string(tag),
+                opt_str(module.web.as_deref()),
+                opt_str(module.apple.as_deref()),
+            );
+        }
+        out.push_str("},");
+        let _ = write!(
+            out,
+            "\"signingKeyEnv\":{},",
+            opt_str(self.signing_key_env.as_deref())
+        );
+        let _ = write!(
+            out,
+            "\"signingKeyId\":{}",
+            opt_str(self.signing_key_id.as_deref())
+        );
+        out.push('}');
+        out
+    }
+}
+
+/// Validates raw `nux.toml` bytes (checking [`MAX_CONFIG_BYTES`] and strict
+/// UTF-8) before delegating to [`parse_project_config`].
+pub fn parse_project_config_bytes(bytes: &[u8]) -> Result<ProjectConfig, String> {
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(format!("`nux.toml` exceeds {MAX_CONFIG_BYTES} bytes"));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "`nux.toml` is not valid UTF-8 text".to_owned())?;
+    parse_project_config(text)
+}
+
+/// Parses `nux.toml` text and returns the canonical JSON envelope
+/// `{"ok":true,"config":{...}}` or `{"ok":false,"error":"..."}` for WASM and
+/// cross-language callers.
+pub fn parse_project_config_json(text: &str) -> String {
+    use primer_compile::json_string;
+
+    match parse_project_config(text) {
+        Ok(cfg) => format!("{{\"ok\":true,\"config\":{}}}", cfg.to_json()),
+        Err(error) => format!("{{\"ok\":false,\"error\":{}}}", json_string(&error)),
     }
 }
 
@@ -2291,5 +2426,62 @@ targets = [
             edit_project_config_targets(Some("[invalid"), None, &pairs(&["ios:google_play"])),
             Err(TargetsEditError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn serializes_canonical_project_config_json() {
+        let toml = r#"
+[experience]
+root = "entry"
+bundle_id = "com.acme.panel"
+platform = "standalone"
+catalog = "editor-panel"
+budget = "desktop"
+targets = ["web:web", "macos:direct"]
+version = 42
+
+[host]
+hatches = true
+
+[libraries]
+panelkit = "../shared"
+
+[modules]
+nuxie-canvas = { web = "./canvas.mjs", apple = "CanvasHost" }
+mini-view = "./mini.mjs"
+
+[signing]
+key_env = "NUX_SIGNING_KEY"
+key_id = "acme-2026"
+"#;
+        let json = parse_project_config_json(toml);
+        assert_eq!(
+            json,
+            concat!(
+                r#"{"ok":true,"config":{"root":"entry","bundleId":"com.acme.panel","#,
+                r#""platform":"standalone","catalog":"editor-panel","effectiveCatalog":"editor-panel","#,
+                r#""budget":"desktop","hostHatches":true,"targets":["web:web","macos:direct"],"#,
+                r#""version":42,"libraries":{"panelkit":"../shared"},"#,
+                r#""modules":{"mini-view":{"web":"./mini.mjs","apple":null},"#,
+                r#""nuxie-canvas":{"web":"./canvas.mjs","apple":"CanvasHost"}},"#,
+                r#""signingKeyEnv":"NUX_SIGNING_KEY","signingKeyId":"acme-2026"}}"#
+            )
+        );
+
+        let err_json = parse_project_config_json("[unknown]\nx = 1\n");
+        assert!(err_json.starts_with(r#"{"ok":false,"error":"#), "got {err_json}");
+        assert!(err_json.contains("unknown section `[unknown]`"), "got {err_json}");
+
+        let oversized = vec![b' '; MAX_CONFIG_BYTES + 1];
+        assert!(
+            parse_project_config_bytes(&oversized)
+                .unwrap_err()
+                .contains("exceeds")
+        );
+        assert!(
+            parse_project_config_bytes(&[0xff, 0xfe])
+                .unwrap_err()
+                .contains("UTF-8")
+        );
     }
 }

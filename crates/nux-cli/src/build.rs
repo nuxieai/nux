@@ -509,6 +509,11 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         .as_ref()
         .map(|c| c.modules.keys().map(String::as_str).collect())
         .unwrap_or_default();
+    let target_refs: Vec<&str> = project_config
+        .as_ref()
+        .and_then(|c| c.targets.as_deref())
+        .map(|targets| targets.iter().map(String::as_str).collect())
+        .unwrap_or_default();
     let host_features = HostFeatures {
         allow_hatches,
         allow_host_modules: !host_modules.is_empty(),
@@ -523,6 +528,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
             catalog: effective_catalog,
             budget,
             host_features,
+            targets: &target_refs,
         },
     ) {
         Compiled::Built(built) => built,

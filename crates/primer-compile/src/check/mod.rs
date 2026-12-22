@@ -206,6 +206,9 @@ pub struct CheckOptions<'a> {
     /// Trusted host-only escape hatches (`hatch=`, `data-*`, and `[modules]`
     /// custom tags). Ignored unless `catalog.allows_host_features()` is `true`.
     pub host_features: crate::HostFeatures<'a>,
+    /// Declared deployment targets from `nux.toml` `[experience].targets`
+    /// (e.g. `["ios:apple_app_store"]`). Empty when omitted/unspecified.
+    pub targets: &'a [&'a str],
     /// Whether to run post-refusal autofix edit verification trials (`edits_tried` /
     /// `edits_hold`). Defaults to `true`. Preview and map-only checks set `false` to
     /// avoid up to `1 + N` extra full-program checks on refused sources.
@@ -227,6 +230,7 @@ impl Default for CheckOptions<'_> {
             catalog: crate::LibraryCatalog::CustomerCloud,
             budget: primer_plan::AdmissionBudget::Mobile,
             host_features: crate::HostFeatures::default(),
+            targets: &[],
             verify_edits: true,
             preview_empty_root: false,
         }
@@ -242,6 +246,7 @@ struct CheckMode<'a> {
     allow_hatches: bool,
     allow_host_modules: bool,
     host_modules: &'a [&'a str],
+    targets: &'a [&'a str],
     verify_edits: bool,
     preview_empty_root: bool,
 }
@@ -254,6 +259,7 @@ impl Default for CheckMode<'_> {
             allow_hatches: false,
             allow_host_modules: false,
             host_modules: &[],
+            targets: &[],
             verify_edits: true,
             preview_empty_root: false,
         }
@@ -276,6 +282,7 @@ pub fn check_with_work_options(files: &[(&str, &str)], options: CheckOptions<'_>
         allow_hatches: host_ok && options.host_features.allow_hatches,
         allow_host_modules,
         host_modules: if allow_host_modules { options.host_features.host_modules } else { &[] },
+        targets: options.targets,
         verify_edits: options.verify_edits,
         preview_empty_root: options.preview_empty_root,
     };
@@ -673,7 +680,7 @@ fn check_once(
                 && let Some(file) = root_file
                 && sources.iter().filter(|s| !s.is_library()).all(|s| is_empty_starter(&s.file)) // unmetered: empty starter check, one pass over handed-in files
             {
-                return (Ok(empty_starter_checked(&sources, file, &assets, &drawings, mode.budget, bytes)), meter.work(), Vec::new());
+                return (Ok(empty_starter_checked(&sources, file, &assets, &drawings, mode.budget, mode.targets, bytes)), meter.work(), Vec::new());
             }
             if mode.preview_empty_root
                 && let Some(file) = root_file
@@ -919,6 +926,7 @@ fn empty_starter_checked(
     assets: &[crate::Asset<'_>],
     drawings: &[crate::Drawing<'_>],
     budget: primer_plan::AdmissionBudget,
+    targets: &[&str],
     bytes: usize,
 ) -> Checked {
     let files = sources
@@ -966,6 +974,7 @@ fn empty_starter_checked(
         tokens: Vec::new(),
         needs_server: false,
         budget,
+        targets: targets.iter().map(|t| (*t).to_owned()).collect(), // unmetered: small configured target list
         steps: Vec::new(),
         call_tests: Vec::new(),
         keyframes: Vec::new(),
@@ -2117,6 +2126,8 @@ pub(crate) struct Checker<'a> {
     pub(super) standalone: bool,
     /// Structural admission budget for this check (`CheckOptions::budget`).
     pub(super) budget: primer_plan::AdmissionBudget,
+    /// Declared deployment targets from `CheckOptions::targets`.
+    pub(super) targets: Vec<String>,
     /// Whether trusted host escape hatches (`hatch=` and `data-*`) are admitted.
     pub(super) allow_hatches: bool,
     /// Whether custom host module tags from `[modules]` are admitted.
@@ -2608,6 +2619,7 @@ impl<'a> Checker<'a> {
             needs_server: false,
             standalone: mode.catalog.is_standalone(),
             budget: mode.budget,
+            targets: meter.each(mode.targets).map(|t| (*t).to_owned()).collect(),
             allow_hatches: mode.allow_hatches,
             allow_host_modules: mode.allow_host_modules,
             host_modules: meter.each(mode.host_modules).copied().collect(),
@@ -6476,6 +6488,7 @@ impl<'a> Checker<'a> {
             tokens,
             needs_server: self.needs_server,
             budget: self.budget,
+            targets: self.targets,
             steps: self.bodies.into_iter().filter_map(|body| body.checked.map(std::rc::Rc::unwrap_or_clone)).collect(), // unmetered: one for each send with steps, each charged as it was checked
             call_tests: self.call_tests,
             keyframes: self.keyframes.into_iter().filter_map(|info| info.checked).collect(), // unmetered: one for each block, each charged as it was checked

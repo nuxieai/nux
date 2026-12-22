@@ -1167,6 +1167,8 @@ pub struct CompileOptions<'a> {
     pub budget: AdmissionBudget,
     /// Trusted host-only escape hatches (`hatch=`, `data-*`, and `[modules]`).
     pub host_features: HostFeatures<'a>,
+    /// Declared deployment targets from `nux.toml` `[experience].targets`.
+    pub targets: &'a [&'a str],
 }
 
 /// Like [`compile_with_media`], handing configured external `.pr` declaration
@@ -1244,6 +1246,7 @@ fn compile_with_options_inner(
             catalog: options.catalog,
             budget: options.budget,
             host_features: options.host_features,
+            targets: options.targets,
             ..CheckOptions::default()
         },
         folder.root,

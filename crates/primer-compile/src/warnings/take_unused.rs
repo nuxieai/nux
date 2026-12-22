@@ -62,6 +62,7 @@ pub const KIND: Kind = Kind {
         root: "main",
         at: Mark { file: "main", text: "departure", nth: 0 },
         assets: &[],
+        targets: &[],
     },
     quiet: &[File { path: "main.pr", text: QUIET }],
 };

@@ -427,6 +427,10 @@ fn run_command_with_runner(
         .as_ref()
         .map(|c| c.modules.keys().cloned().collect())
         .unwrap_or_default();
+    let targets: Vec<String> = config
+        .as_ref()
+        .and_then(|c| c.targets.clone())
+        .unwrap_or_default();
     let root_name = asked
         .root
         .or_else(|| config.and_then(|c| c.root))
@@ -440,6 +444,7 @@ fn run_command_with_runner(
         budget,
         allow_hatches,
         &host_modules,
+        &targets,
         asked.json,
         asked.filter.as_deref(),
         list_tests,
@@ -596,6 +601,10 @@ pub(crate) fn checked(folder: &Path, root_name: &str) -> Result<Checked, Vec<Sai
         .as_ref()
         .map(|c| c.modules.keys().cloned().collect())
         .unwrap_or_default();
+    let targets: Vec<String> = config
+        .as_ref()
+        .and_then(|c| c.targets.clone())
+        .unwrap_or_default();
     Ok(compiled_with_libraries(
         loaded,
         libraries,
@@ -605,6 +614,7 @@ pub(crate) fn checked(folder: &Path, root_name: &str) -> Result<Checked, Vec<Sai
         budget,
         allow_hatches,
         &host_modules,
+        &targets,
         false,
     ))
 }
@@ -623,6 +633,7 @@ pub(crate) fn compiled(loaded: Loaded, folder: &Path, root_name: &str) -> Checke
         AdmissionBudget::Mobile,
         false,
         &[],
+        &[],
         false,
     )
 }
@@ -637,6 +648,7 @@ pub(crate) fn compiled_with_libraries(
     budget: AdmissionBudget,
     allow_hatches: bool,
     host_modules: &[String],
+    targets: &[String],
     collect_properties: bool,
 ) -> Checked {
     compiled_with_libraries_and_runner(
@@ -648,6 +660,7 @@ pub(crate) fn compiled_with_libraries(
         budget,
         allow_hatches,
         host_modules,
+        targets,
         collect_properties,
         None,
         false,
@@ -889,6 +902,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
     budget: AdmissionBudget,
     allow_hatches: bool,
     host_modules: &[String],
+    targets: &[String],
     collect_properties: bool,
     filter: Option<&str>,
     list_tests: bool,
@@ -904,6 +918,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
     let lib_prefixes: Vec<&str> = libraries.prefixes.iter().map(String::as_str).collect();
     let lib_modules: Vec<(&str, &str)> = libraries.modules.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
     let module_tags: Vec<&str> = host_modules.iter().map(String::as_str).collect();
+    let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
     let host_features = HostFeatures {
         allow_hatches,
         allow_host_modules: !module_tags.is_empty(),
@@ -919,6 +934,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
             catalog,
             budget,
             host_features,
+            targets: &target_refs,
         },
     ) {
         Compiled::Built(built) => {
@@ -1004,6 +1020,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             catalog,
                             budget,
                             host_features,
+                            targets: &target_refs,
                         },
                     )
                 } else {

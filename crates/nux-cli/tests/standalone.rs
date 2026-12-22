@@ -790,3 +790,67 @@ component Home
     let parsed_ok: serde_json::Value = serde_json::from_str(&out_poster_ok).unwrap();
     assert_eq!(parsed_ok["missing_media"].as_array().map(Vec::len), Some(0), "{out_poster_ok}");
 }
+
+#[test]
+fn check_warns_on_web_only_constructs_for_native_only_targets() {
+    let dir = TempDir::new("native-target-warnings");
+    dir.write(
+        "nux.toml",
+        "[experience]\ntargets = [\"ios:apple_app_store\"]\n",
+    );
+    dir.write(
+        "main.pr",
+        "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+
+component Home
+  props
+    close: action
+  view
+    column
+      column id=\"tip\" popover=\"auto\"
+        text \"123\" font-variant-numeric=\"tabular-nums\"
+      button press=close
+        text \"Close\"
+",
+    );
+    let folder = dir.path.to_str().unwrap();
+    let (code, out_native) = call(&["check", folder, "--json"]);
+    assert_eq!(code, CLEAN, "warnings must not fail check:\n{out_native}");
+    let parsed: serde_json::Value = serde_json::from_str(&out_native).unwrap();
+    let warnings = parsed["warnings"].as_array().expect("warnings array");
+    let web_only_ids: Vec<&str> = warnings
+        .iter()
+        .filter_map(|w| w["id"].as_str())
+        .filter(|id| *id == "target.web_only")
+        .collect();
+    assert_eq!(web_only_ids.len(), 2, "expected 2 target.web_only warnings: {out_native}");
+
+    // Adding web:web silences target.web_only warnings.
+    dir.write(
+        "nux.toml",
+        "[experience]\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n",
+    );
+    let (code, out_mixed) = call(&["check", folder, "--json"]);
+    assert_eq!(code, CLEAN, "{out_mixed}");
+    let parsed_mixed: serde_json::Value = serde_json::from_str(&out_mixed).unwrap();
+    let mixed_warnings = parsed_mixed["warnings"].as_array().expect("warnings array");
+    assert!(
+        mixed_warnings.iter().all(|w| w["id"].as_str() != Some("target.web_only")),
+        "web:web target must silence target.web_only: {out_mixed}"
+    );
+}

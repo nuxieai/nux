@@ -88,7 +88,7 @@ pub(crate) const KIND: Kind = Kind {
     id: "keyframes.off_frame",
     rule: "A block with `fps=` keys on whole frames of it, so a time written between two frames plays at the nearest frame.",
     fix: "Write the time of a whole frame, such as `250ms` at `fps=12`, or raise `fps=`.",
-    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "260ms", nth: 0 }, assets: &[] },
+    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "260ms", nth: 0 }, assets: &[], targets: &[] },
     quiet: &[File { path: "main.pr", text: QUIET }],
 };
 

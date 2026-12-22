@@ -85,7 +85,7 @@ pub(crate) const KIND: Kind = Kind {
     id: "keyframes.quantize_alone",
     rule: "`quantize=true` holds each drawing of a block until its next whole frame of the block's `fps=`. A block with no `fps=` has a frame each millisecond, so it changes nothing.",
     fix: "Write the frame rate beside it, such as `fps=12 quantize=true`, or take `quantize=true` off.",
-    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "quantize=true", nth: 0 }, assets: &[] },
+    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "quantize=true", nth: 0 }, assets: &[], targets: &[] },
     quiet: &[File { path: "main.pr", text: QUIET }],
 };
 

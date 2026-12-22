@@ -339,16 +339,20 @@ pub struct ElementDecl {
     /// each an engine object under the element's own, in the order
     /// written. A tag takes no space and draws nothing of its own.
     pub tags: Vec<TagDecl>,
-    /// App-profile (`profile = "app"`) metadata attached to this element:
+    /// Extended element metadata attached to this element:
     /// host module registration, escape hatch, native popover/invoker
     /// attributes, `data-*`/module props, and desktop/host-module events.
-    /// Always `None` under `profile = "experience"`.
     pub app: Option<Box<AppElementDecl>>,
 }
 
-/// One desktop or host-module event handler admitted under `profile = "app"`.
+/// One desktop or host-module event handler on an element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppEventDecl {
+    /// Source span of the event attribute (`key=on_key`, `dblclick=open`, etc.).
+    pub span: Span,
+    /// Authored attribute name (`"hover"`, `"contextmenu"`, `"dblclick"`,
+    /// `"key"`, `"keyup"`, or host module event name).
+    pub attr_name: &'static str,
     /// Plan `HandlerRow` event name (`"hover"`, `"contextmenu"`, `"dblclick"`,
     /// `"keydown"`, `"keyup"`, or host module event name).
     pub event: &'static str,
@@ -358,8 +362,7 @@ pub struct AppEventDecl {
     pub has_payload: bool,
 }
 
-/// One static or reactive `data-*` attribute or host-module custom prop
-/// admitted under `profile = "app"`.
+/// One static or reactive `data-*` attribute or host-module custom prop.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppDataAttr {
     pub span: Span,
@@ -375,7 +378,7 @@ pub struct AppDataAttr {
     pub value: Shown,
 }
 
-/// App-profile (`profile = "app"`) metadata on an [`ElementDecl`].
+/// Extended interaction, popover/invoker, and host-module metadata on an [`ElementDecl`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppElementDecl {
     /// Registered `[modules]` tag name when this element is a host module leaf.
@@ -384,12 +387,20 @@ pub struct AppElementDecl {
     pub hatch: Option<String>,
     /// `popover="auto" | "manual"`.
     pub popover: Option<String>,
+    /// Source span of the `popover=` attribute when present.
+    pub popover_span: Option<Span>,
     /// `popovertarget="<id>"`.
     pub popover_target: Option<String>,
+    /// Source span of the `popovertarget=` attribute when present.
+    pub popover_target_span: Option<Span>,
     /// `commandfor="<id>"`.
     pub command_for: Option<String>,
+    /// Source span of the `commandfor=` attribute when present.
+    pub command_for_span: Option<Span>,
     /// `command="show-popover" | "toggle-popover" | ...`.
     pub command: Option<String>,
+    /// Source span of the `command=` attribute when present.
+    pub command_span: Option<Span>,
     /// `data-*` attributes and host-module custom props.
     pub data_attrs: Vec<AppDataAttr>,
     /// Desktop events (`hover`, `contextmenu`, `dblclick`, `key`, `keyup`) and

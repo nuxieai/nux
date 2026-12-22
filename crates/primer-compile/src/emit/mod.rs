@@ -4545,6 +4545,7 @@ fn covered(program: &Checked) {
         goal: _,         // emitted to the plan's goal slot (`Builder::goal`)
         assets: _,       // preserved for incremental editor lowering (`Lowering::new_element`)
         drawings: _,     // preserved for incremental editor lowering (`Lowering::new_element`)
+        targets: _,      // deployment targets used by target-compatibility warnings (`warnings::target_web_only`)
     } = program;
     for component in components { // unmetered: a check the compiler makes, never run
         let ComponentDecl {
@@ -5485,9 +5486,13 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                     host_module_tag: _,
                     hatch: _,
                     popover: _,
+                    popover_span: _,
                     popover_target: _,
+                    popover_target_span: _,
                     command_for: _,
+                    command_for_span: _,
                     command: _,
+                    command_span: _,
                     data_attrs,
                     events,
                 } = app.as_ref();

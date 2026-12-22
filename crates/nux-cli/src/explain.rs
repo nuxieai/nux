@@ -575,6 +575,10 @@ fn warning_text(kind: &warnings::Kind) -> String {
     let word = warnings::WORD;
     let mut text = format!("{}: a {word} of the compiler\n  rule: {}\n  fix: {}\n\n", kind.id, kind.rule, kind.fix);
     text.push_str(&assets_text(kind.warned.assets));
+    if !kind.warned.targets.is_empty() {
+        let joined: Vec<String> = kind.warned.targets.iter().map(|t| json_string(t)).collect();
+        text.push_str(&format!("  With `nux.toml` `[experience].targets = [{}]`:\n", joined.join(", ")));
+    }
     text.push_str(&format!("  Gets the {word}, at the place marked:\n"));
     text.push_str(&marked_text(kind.warned.files, &kind.warned.at, 0));
     text.push_str(&format!("\n  No {word}, once fixed:\n"));
