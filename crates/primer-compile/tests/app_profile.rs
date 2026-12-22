@@ -761,7 +761,12 @@ fn host_modules_without_allow_hatches_refuses_hatch_and_data_attrs() {
     check_with_options(&[("main.pr", &valid_mod)], opts, "main.pr")
         .expect("custom module prop should compile when allow_host_modules is true");
 
-    for line in ["nuxie-canvas hatch=\"foo\"", "nuxie-canvas data-id=\"a\""] {
+    for line in [
+        "nuxie-canvas hatch=\"foo\"",
+        "nuxie-canvas data-id=\"a\"",
+        "nuxie-canvas data-slot_id=1",
+        "nuxie-canvas data-1=1",
+    ] {
         let forbidden = wrap(line);
         let err = check_with_options(&[("main.pr", &forbidden)], opts, "main.pr")
             .expect_err("hatch= and data-* must be refused on host modules when allow_hatches is false");

@@ -1474,6 +1474,7 @@ pub struct ScrollEntry {
     pub owner_box: BoxId,
     pub owner_node: NodeIdx,
     pub direction: ScrollDirection,
+    authored_direction: ScrollDirection,
     pub offset_x: f32,
     pub offset_y: f32,
     pub velocity_x: f32,
@@ -1496,6 +1497,8 @@ pub struct ScrollEntry {
     pub viewport_height: f32,
     pub interactive: bool,
     pub wheel_interactive: bool,
+    authored_interactive: bool,
+    authored_wheel_interactive: bool,
     pub snap: bool,
     pub physics: ScrollPhysicsKind,
     pub snap_target_x: Option<f32>,
@@ -1551,6 +1554,7 @@ impl ScrollEntry {
             owner_box,
             owner_node,
             direction: ScrollDirection::Vertical,
+            authored_direction: ScrollDirection::Vertical,
             offset_x: 0.0,
             offset_y: 0.0,
             velocity_x: 0.0,
@@ -1564,6 +1568,8 @@ impl ScrollEntry {
             viewport_height: 0.0,
             interactive: true,
             wheel_interactive: true,
+            authored_interactive: true,
+            authored_wheel_interactive: true,
             snap: false,
             physics: ScrollPhysicsKind::Clamped,
             snap_target_x: None,
@@ -2904,7 +2910,9 @@ impl ScrollTable {
         }
         match (property, value) {
             (PROP_DRAG_DIRECTION, BorrowedValue::Unsigned(v)) => {
-                entry.direction = ScrollDirection::from_u32(v);
+                let dir = ScrollDirection::from_u32(v);
+                entry.authored_direction = dir;
+                entry.direction = dir;
                 if !entry.direction.allows_x() {
                     entry.android_fling_x.abort();
                     entry.pending_android_vel_x = None;
@@ -2979,10 +2987,12 @@ impl ScrollTable {
                 true
             }
             (PROP_SCROLL_INTERACTIVE, BorrowedValue::Bool(b)) => {
+                entry.authored_interactive = b;
                 entry.interactive = b;
                 true
             }
             (PROP_SCROLL_WHEEL_INTERACTIVE, BorrowedValue::Bool(b)) => {
+                entry.authored_wheel_interactive = b;
                 entry.wheel_interactive = b;
                 true
             }
@@ -3212,12 +3222,54 @@ impl ScrollTable {
             // box and Taffy's scrollable overflow range (`scroll_width/height`)
             // so `max-height`, end padding, and shrink-to-fit match CSS exactly.
             let vp_parent = tree.parent(s.owner_node);
-            let css_viewport = (vp_parent.is_some()
+            let css_viewport_parent = (vp_parent.is_some()
                 && vp_parent != NodeIdx::ROOT
                 && tree.kind(vp_parent) == NodeKind::Box
                 && !tree.flags(vp_parent).contains(NodeFlags::HAS_SCROLL))
             .then(|| BoxId(tree.payload(vp_parent)))
-            .filter(|&vp_box| layout.has_css_style(vp_box) && layout.box_clips_overflow(vp_box));
+            .filter(|&vp_box| layout.has_css_style(vp_box));
+
+            // For Primer's CSS scroll container pattern (`viewport (CssStyle)` ->
+            // `content (CssStyle without overflow + ScrollConstraint)`), derive live
+            // scroll eligibility and active axes from the viewport's current computed
+            // CSS `overflow-x`/`overflow-y` so dynamic transitions between `scroll`/`auto`
+            // and `hidden`/`clip`/`visible` enable and disable user scrolling accurately.
+            let is_css_scroll_child = css_viewport_parent.is_some()
+                && layout.has_css_style(s.owner_box)
+                && !layout.box_clips_overflow(s.owner_box);
+            let (allow_x, allow_y) = if let Some(vp_box) = css_viewport_parent.filter(|_| is_css_scroll_child) {
+                let (ov_x, ov_y) = layout.box_scroll_axes(vp_box);
+                let eff_x = s.authored_direction.allows_x() && ov_x;
+                let eff_y = s.authored_direction.allows_y() && ov_y;
+                match (eff_x, eff_y) {
+                    (true, true) => {
+                        s.direction = ScrollDirection::Both;
+                        s.interactive = s.authored_interactive;
+                        s.wheel_interactive = s.authored_wheel_interactive;
+                    }
+                    (true, false) => {
+                        s.direction = ScrollDirection::Horizontal;
+                        s.interactive = s.authored_interactive;
+                        s.wheel_interactive = s.authored_wheel_interactive;
+                    }
+                    (false, true) => {
+                        s.direction = ScrollDirection::Vertical;
+                        s.interactive = s.authored_interactive;
+                        s.wheel_interactive = s.authored_wheel_interactive;
+                    }
+                    (false, false) => {
+                        s.direction = s.authored_direction;
+                        s.interactive = false;
+                        s.wheel_interactive = false;
+                    }
+                }
+                (eff_x, eff_y)
+            } else {
+                (s.direction.allows_x(), s.direction.allows_y())
+            };
+
+            let css_viewport =
+                css_viewport_parent.filter(|&vp_box| layout.box_clips_overflow(vp_box));
 
             if let Some(vp_box) = css_viewport {
                 let vp = layout.solved_rect(vp_box);
@@ -3225,8 +3277,14 @@ impl ScrollTable {
                 s.viewport_width = (vp.width - bl - br).max(0.0);
                 s.viewport_height = (vp.height - bt - bb).max(0.0);
                 let (sw, sh) = layout.solved_scroll_range(vp_box);
-                s.content_width = s.viewport_width + sw.max(0.0);
-                s.content_height = s.viewport_height + sh.max(0.0);
+                s.content_width = s.viewport_width + if allow_x { sw.max(0.0) } else { 0.0 };
+                s.content_height = s.viewport_height + if allow_y { sh.max(0.0) } else { 0.0 };
+            } else if is_css_scroll_child {
+                let vp = layout.solved_rect(s.owner_box);
+                s.viewport_width = vp.width;
+                s.viewport_height = vp.height;
+                s.content_width = vp.width;
+                s.content_height = vp.height;
             } else {
                 let vp = layout.solved_rect(s.owner_box);
                 s.viewport_width = vp.width;

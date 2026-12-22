@@ -1836,6 +1836,10 @@ component Screen
     // 2. Independent `row-gap`/`column-gap` transitions, `z-index` transitions,
     //    explicit `overflow-y="scroll"` vs `<scroll>`, and local modal ID scoping.
     let universal_src = r#"
+keyframes spread_gap
+  0% gap=4
+  100% gap=20
+
 routes nav
   home "/"
 
@@ -1871,6 +1875,9 @@ component Screen
       row row-gap=(wide ? 12 : 4) column-gap=(wide ? 24 : 8) transition="row-gap 250ms ease, column-gap 1s ease"
         text "A"
         text "B"
+      row animation="spread_gap 300ms ease"
+        text "K1"
+        text "K2"
       box z-index=(raised ? 10 : 1) transition="z-index 250ms ease"
         text "Layered"
       box height=100 overflow-y="scroll"
@@ -1885,6 +1892,14 @@ component Screen
     assert!(
         bundle.styles_css.contains("row-gap 250ms ") && bundle.styles_css.contains("column-gap 1000ms "),
         "expected independent row-gap and column-gap transitions in:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.styles_css.contains("row-gap: 4px;")
+            && bundle.styles_css.contains("row-gap: 20px;")
+            && !bundle.styles_css.contains("row-gap: 0px;")
+            && !bundle.styles_css.contains("column-gap: 0px;"),
+        "gap keyframes must not emit zeroed percentage overrides:\n{}",
         bundle.styles_css
     );
     assert!(

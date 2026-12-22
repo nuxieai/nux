@@ -2167,8 +2167,8 @@ impl<'a> Checker<'a> {
                 } else {
                     self.unknown_attribute(file, tag, &attribute.name);
                 }
-            } else if words::app::is_valid_data_attr_name(name) {
-                if self.allow_hatches {
+            } else if name.starts_with("data-") {
+                if self.allow_hatches && words::app::is_valid_data_attr_name(name) {
                     if let Some(attr) = self.app_data_attr(component, file, attribute) {
                         app_data_attrs.push(attr);
                     }
