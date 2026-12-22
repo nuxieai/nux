@@ -149,56 +149,33 @@ enum AttributeSite {
 }
 
 /// Resolves the source site where a specific reachable value of `attr` was
-/// written, checking style `:disabled` / `:checked` override lines BEFORE
-/// falling back to `AttributeFrom::Element` (since `Checker::placed` preserves
-/// `AttributeFrom::Element` when a style state part overrides an inline
-/// attribute), and skipping library-owned styles.
+/// written, checking style `:disabled` / `lines.value` before falling back to
+/// inline `AttributeFrom::Element` or the element's `class=` span, and skipping
+/// library-owned styles.
 fn attribute_site(
     program: &Checked,
     component_file: usize,
     element: &ElementDecl,
     attr: &AttributeDecl,
-    shown: &Shown,
     is_disabled_part: bool,
     matcher: fn(&Shown, &Meter) -> bool,
     meter: &Meter,
 ) -> Option<AttributeSite> {
     let fallback = || AttributeSite::ClassFallback(component_file, element.class.unwrap_or(element.span));
     let (site, file) = if is_disabled_part {
-        match attr.lines.disabled {
-            Some(line) => (AttributeSite::Exact(line.file, line.span), line.file),
-            None => (fallback(), component_file),
+        if let Some(line) = attr.lines.disabled {
+            (AttributeSite::Exact(line.file, line.span), line.file)
+        } else if attr.from == AttributeFrom::Element && !attr.lines.checked && matcher(&attr.value, meter) {
+            // Conditional `class=` inherited the element's own offending inline
+            // value in a branch without `:disabled`: attribute to the inline
+            // declaration so span deduplication reports it once.
+            (AttributeSite::Exact(component_file, attr.span), component_file)
+        } else {
+            (fallback(), component_file)
         }
     } else if let Some(line) = attr.lines.value {
         (AttributeSite::Exact(line.file, line.span), line.file)
-    } else if attr.lines.checked {
-        match shown {
-            Shown::Chosen { condition, then, otherwise } => {
-                let then_hit = !matches!(condition.kind, ExprKind::Boolean(false)) && matcher(then, meter);
-                let base_hit = !matches!(condition.kind, ExprKind::Boolean(true)) && matcher(otherwise, meter);
-                match (then_hit, base_hit) {
-                    (true, false) => match attr.lines.checked_line {
-                        Some(line) => (AttributeSite::Exact(line.file, line.span), line.file),
-                        None => (fallback(), component_file),
-                    },
-                    (false, true) => {
-                        if attr.from == AttributeFrom::Element {
-                            (AttributeSite::Exact(component_file, attr.span), component_file)
-                        } else if let Some(line) = attr.lines.base {
-                            (AttributeSite::Exact(line.file, line.span), line.file)
-                        } else {
-                            (fallback(), component_file)
-                        }
-                    }
-                    _ => (fallback(), component_file),
-                }
-            }
-            _ => match attr.lines.checked_line {
-                Some(line) => (AttributeSite::Exact(line.file, line.span), line.file),
-                None => (fallback(), component_file),
-            },
-        }
-    } else if attr.from == AttributeFrom::Element {
+    } else if attr.from == AttributeFrom::Element && !attr.lines.checked {
         (AttributeSite::Exact(component_file, attr.span), component_file)
     } else {
         (fallback(), component_file)
@@ -319,7 +296,6 @@ fn inspect_element(program: &Checked, component_file: usize, element: &ElementDe
                     component_file,
                     element,
                     attr,
-                    shown,
                     is_disabled_part,
                     shown_uses_web_numeric_variant,
                     meter,
@@ -338,7 +314,6 @@ fn inspect_element(program: &Checked, component_file: usize, element: &ElementDe
                     component_file,
                     element,
                     attr,
-                    shown,
                     is_disabled_part,
                     shown_uses_inset_shadow,
                     meter,
