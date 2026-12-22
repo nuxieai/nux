@@ -1116,8 +1116,14 @@ impl Found {
 
     fn file(&mut self, file: &syn::File) {
         for used in &file.uses {
+            if used.exported {
+                self.at(EXPORT, Place::Top);
+            }
             self.at(USE, Place::Top);
             self.at(FROM, Place::Top);
+            if used.names.iter().any(|item| item.alias.is_some()) {
+                self.at(AS, Place::Top);
+            }
             if used.names.len() > 1 {
                 self.at(COMMA, Place::Mark);
             }
@@ -1129,7 +1135,12 @@ impl Found {
         for goal in &file.goals {
             self.goal(goal);
         }
-        file.declarations.iter().for_each(|declaration| self.declaration(declaration, Place::Top));
+        for (idx, declaration) in file.declarations.iter().enumerate() {
+            if file.is_declaration_exported(idx) {
+                self.at(EXPORT, Place::Top);
+            }
+            self.declaration(declaration, Place::Top);
+        }
         // A test file's lines before its tests are steps' words.
         file.settings.iter().for_each(|setting| self.test_step(setting));
         for test in &file.tests {

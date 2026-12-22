@@ -149,7 +149,7 @@ pub struct Checked {
     pub needs_server: bool,
     /// Structural admission budget under which this program was checked (`CheckOptions::budget`).
     pub budget: primer_plan::AdmissionBudget,
-    /// Declared deployment targets from `nux.toml` `[experience].targets`
+    /// Declared deployment targets from `nux.toml` `[app].targets`
     /// (`CheckOptions::targets`), empty when omitted or unset.
     pub targets: Vec<String>,
     /// Deterministic, deduplicated, sorted capability identifiers statically
@@ -267,7 +267,7 @@ pub struct SourceFile {
     /// Whether it is a library the compiler ships (`nux/*` or `nuxie/*`).
     pub shipped: bool,
     /// Whether it is an external `.pr` declaration package configured via
-    /// `nux.toml` `[libraries]` or `--lib`.
+    /// `nux.toml` `[dependencies]` or `--lib`.
     pub external: bool,
     /// Its place among the files handed in. A shipped or external library comes
     /// after every file handed in. The checker reads the files in the order of

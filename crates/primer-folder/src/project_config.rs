@@ -1,30 +1,39 @@
 //! Optional `nux.toml` project manifest parser shared across `nux` CLI and
-//! hosted Experience Authority compilation.
+//! hosted compilation.
 //!
-//! Supported schema (per `specs/standalone-nux-primer-and-signing-spec.md` §1.3):
+//! Supported schema:
 //!
 //! ```toml
-//! [experience]
+//! [app]
+//! name = "onboarding"
+//! version = "1.0.0"
 //! root = "main"
+//! host = "nuxie/workspace@1"
 //! bundle_id = "com.acme.onboarding"
 //! platform = "standalone" # or "nuxie"
 //! targets = ["ios:apple_app_store", "android:google_play"]
-//! version = 1
 //!
-//! [libraries]
-//! "acme" = "./libs/acme"
+//! [dependencies]
+//! "acme/kit" = { path = "./libs/kit", version = "^1.0.0" }
+//!
+//! [capabilities]
+//! required = ["drafts.read"]
 //!
 //! [signing]
 //! key_env = "NUX_SIGNING_KEY"
 //! key_id = "acme-prod-2026"
 //! ```
+//!
+//! Reusable Primer libraries use `[lib]` (mutually exclusive with `[app]`)
+//! with required `name` and SemVer `version`, optional `host`, optional
+//! `[dependencies]`, and optional `[exports]`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use primer_compile::capabilities::is_valid_capability_id;
 use primer_compile::library::{
-    CatalogSpec, is_reserved_host_module_tag, is_reserved_package_prefix,
-    is_valid_host_module_tag, is_valid_package_prefix,
+    CatalogSpec, is_reserved_host_module_tag, is_reserved_package_name, is_valid_host_contract,
+    is_valid_host_module_tag, is_valid_package_name,
 };
 use primer_plan::AdmissionBudget;
 
@@ -43,22 +52,342 @@ pub const SUPPORTED_TARGET_PAIRS: &[(&str, &str)] = &[
 
 /// Supported top-level `nux.toml` table names.
 pub const VALID_SECTIONS: &[&str] = &[
-    "experience",
+    "app",
+    "lib",
     "capabilities",
+    "dependencies",
+    "exports",
     "host",
-    "libraries",
     "modules",
     "signing",
 ];
 
-/// Supported built-in open-source `[experience].catalog` preset identifiers.
+/// Supported built-in open-source `[app].catalog` preset identifiers.
 pub const VALID_CATALOGS: &[&str] = &["hosted", "standalone", "sandboxed", "closed"];
 
-/// Supported `[experience].budget` identifiers.
+/// Supported `[app].budget` identifiers.
 pub const VALID_BUDGETS: &[&str] = &["mobile", "desktop", "workspace-tool"];
 
-/// Reserved `[libraries]` package prefixes owned by shipped libraries.
+/// Reserved package prefixes owned by shipped libraries.
 pub const RESERVED_PACKAGE_PREFIXES: &[&str] = &["nux", "nuxie"];
+
+/// Maximum number of entries allowed under `[exports]` in a `[lib]` manifest.
+pub const MAX_EXPORTS: usize = 256;
+
+/// Maximum number of direct dependencies allowed under `[dependencies]`.
+pub const MAX_DEPENDENCIES: usize = 128;
+
+/// Whether a `nux.toml` manifest describes a runnable `[app]` or a reusable `[lib]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProjectKind {
+    #[default]
+    App,
+    Lib,
+}
+
+impl ProjectKind {
+    /// Canonical `nux.toml` / JSON string identifier (`"app"` or `"lib"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Lib => "lib",
+        }
+    }
+}
+
+/// One dependency entry under `[dependencies]` in `nux.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DependencySpec {
+    /// Optional relative local path to the dependency package directory.
+    pub path: Option<String>,
+    /// Optional SemVer requirement constraint (e.g. `"^1.0.0"`, `"~1.2.0"`, `"=1.0.0"`).
+    pub version: Option<String>,
+    /// Optional 64-lowercase-hex SHA-256 package content digest pin.
+    pub sha256: Option<String>,
+}
+
+/// Parsed SemVer 2.0.0 version triple with optional prerelease identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<String>,
+}
+
+impl SemVer {
+    fn parse(raw: &str) -> Option<Self> {
+        if raw.is_empty() || raw.len() > 128 {
+            return None;
+        }
+        let (without_build, build) = match raw.split_once('+') {
+            Some((head, b)) => (head, Some(b)),
+            None => (raw, None),
+        };
+        if let Some(b) = build {
+            if b.is_empty()
+                || b.split('.').any(|seg| {
+                    seg.is_empty()
+                        || !seg
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+            {
+                return None;
+            }
+        }
+        let (core, pre) = match without_build.split_once('-') {
+            Some((head, p)) => (head, Some(p)),
+            None => (without_build, None),
+        };
+        if let Some(p) = pre {
+            if p.is_empty()
+                || p.split('.').any(|seg| {
+                    if seg.is_empty()
+                        || !seg
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    {
+                        return true;
+                    }
+                    seg.bytes().all(|c| c.is_ascii_digit())
+                        && seg.len() > 1
+                        && seg.starts_with('0')
+                })
+            {
+                return None;
+            }
+        }
+        let mut nums = core.split('.');
+        let parse_num = |s: Option<&str>| -> Option<u64> {
+            let s = s?;
+            if s.is_empty()
+                || (s.len() > 1 && s.starts_with('0'))
+                || !s.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            s.parse::<u64>().ok()
+        };
+        let major = parse_num(nums.next())?;
+        let minor = parse_num(nums.next())?;
+        let patch = parse_num(nums.next())?;
+        if nums.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            prerelease: pre.map(str::to_owned),
+        })
+    }
+
+    fn cmp_precedence(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => compare_prerelease(a, b),
+            })
+    }
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let na = sa.parse::<u64>().ok();
+                let nb = sb.parse::<u64>().ok();
+                let ord = match (na, nb) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => sa.cmp(sb),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SemVerComp {
+    Any,
+    Caret(SemVer),
+    Tilde(SemVer),
+    Exact(SemVer),
+    Gt(SemVer),
+    Ge(SemVer),
+    Lt(SemVer),
+    Le(SemVer),
+}
+
+impl SemVerComp {
+    fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s == "*" {
+            return Some(Self::Any);
+        }
+        if let Some(rest) = s.strip_prefix(">=") {
+            return Some(Self::Ge(SemVer::parse(rest.trim())?));
+        }
+        if let Some(rest) = s.strip_prefix("<=") {
+            return Some(Self::Le(SemVer::parse(rest.trim())?));
+        }
+        if let Some(rest) = s.strip_prefix('>') {
+            return Some(Self::Gt(SemVer::parse(rest.trim())?));
+        }
+        if let Some(rest) = s.strip_prefix('<') {
+            return Some(Self::Lt(SemVer::parse(rest.trim())?));
+        }
+        if let Some(rest) = s.strip_prefix('^') {
+            return Some(Self::Caret(SemVer::parse(rest.trim())?));
+        }
+        if let Some(rest) = s.strip_prefix('~') {
+            return Some(Self::Tilde(SemVer::parse(rest.trim())?));
+        }
+        if let Some(rest) = s.strip_prefix('=') {
+            return Some(Self::Exact(SemVer::parse(rest.trim())?));
+        }
+        Some(Self::Exact(SemVer::parse(s)?))
+    }
+
+    fn matches(&self, v: &SemVer) -> bool {
+        match self {
+            Self::Any => v.prerelease.is_none(),
+            Self::Exact(req) => v.cmp_precedence(req) == std::cmp::Ordering::Equal,
+            Self::Gt(req) => v.cmp_precedence(req) == std::cmp::Ordering::Greater,
+            Self::Ge(req) => v.cmp_precedence(req) != std::cmp::Ordering::Less,
+            Self::Lt(req) => v.cmp_precedence(req) == std::cmp::Ordering::Less,
+            Self::Le(req) => v.cmp_precedence(req) != std::cmp::Ordering::Greater,
+            Self::Tilde(req) => {
+                if v.prerelease.is_some()
+                    && (req.prerelease.is_none()
+                        || (v.major, v.minor, v.patch) != (req.major, req.minor, req.patch))
+                {
+                    return false;
+                }
+                v.cmp_precedence(req) != std::cmp::Ordering::Less
+                    && v.major == req.major
+                    && v.minor == req.minor
+            }
+            Self::Caret(req) => {
+                if v.prerelease.is_some()
+                    && (req.prerelease.is_none()
+                        || (v.major, v.minor, v.patch) != (req.major, req.minor, req.patch))
+                {
+                    return false;
+                }
+                if v.cmp_precedence(req) == std::cmp::Ordering::Less {
+                    return false;
+                }
+                if req.major > 0 {
+                    v.major == req.major
+                } else if req.minor > 0 {
+                    v.major == 0 && v.minor == req.minor
+                } else {
+                    v.major == 0 && v.minor == 0 && v.patch == req.patch
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when `raw` is a valid strict SemVer 2.0.0 string
+/// (for example `"1.0.0"`, `"2.1.0-rc.1"`).
+pub fn is_valid_semver(raw: &str) -> bool {
+    SemVer::parse(raw).is_some()
+}
+
+/// Returns `true` when `raw` is a valid SemVer requirement expression
+/// (`^1.2.3`, `~1.2.3`, `=1.2.3`, `1.2.3`, `>=1.0.0, <2.0.0`, `*`).
+pub fn is_valid_semver_req(raw: &str) -> bool {
+    if raw.trim().is_empty() || raw.len() > 128 {
+        return false;
+    }
+    raw.split(',').all(|part| SemVerComp::parse(part).is_some())
+}
+
+/// Evaluates whether strict SemVer `version` satisfies SemVer requirement `req`.
+pub fn semver_matches(version: &str, req: &str) -> bool {
+    let Some(parsed) = SemVer::parse(version) else {
+        return false;
+    };
+    if req.trim().is_empty() {
+        return false;
+    }
+    req.split(',')
+        .all(|part| SemVerComp::parse(part).is_some_and(|comp| comp.matches(&parsed)))
+}
+
+fn is_lowercase_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_valid_export_subpath(subpath: &str) -> bool {
+    if subpath == "." {
+        return true;
+    }
+    if subpath.is_empty()
+        || subpath.len() > 128
+        || subpath.starts_with('/')
+        || subpath.ends_with('/')
+        || subpath.ends_with(crate::SOURCE)
+        || subpath.contains('\\')
+        || subpath.contains('\0')
+    {
+        return false;
+    }
+    subpath.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    })
+}
+
+fn normalize_export_target(subpath: &str, raw: &str, line_no: usize) -> Result<String, String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
+        return Err(format!(
+            "`nux.toml` line {line_no}: export `{subpath}` target `{raw}` must be a relative `.pr` file inside the library"
+        ));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: export `{subpath}` target `{raw}` must not contain `..`"
+                ));
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if joined.is_empty() || !joined.ends_with(crate::SOURCE) {
+        return Err(format!(
+            "`nux.toml` line {line_no}: export `{subpath}` target `{raw}` must be a relative `{}` file",
+            crate::SOURCE
+        ));
+    }
+    Ok(joined)
+}
 
 /// Returns `true` when `pair` is a supported canonical `<runtime>:<distribution>` target.
 pub fn is_supported_target_pair(pair: &str) -> bool {
@@ -89,7 +418,7 @@ pub fn validate_and_order_targets(pairs: &[String]) -> Result<Vec<&'static str>,
         .collect())
 }
 
-/// Why a surgical edit to `[experience].targets` in `nux.toml` lands nothing.
+/// Why a surgical edit to `[app].targets` in `nux.toml` lands nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetsEditError {
     /// The file's current `targets` no longer match what the caller read.
@@ -115,10 +444,10 @@ pub const MANIFEST_FILE_NAME: &str = "nux.toml";
 /// Maximum accepted size of `nux.toml` (`64 KiB`).
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
-/// Maximum safe JSON integer accepted for `[experience].version` (`2^53 - 1`).
+/// Maximum safe JSON integer accepted for `[app].version` or `bundle_version` (`2^53 - 1`).
 pub const MAX_BUNDLE_VERSION: u64 = 9_007_199_254_740_991;
 
-/// Target platform configured by `[experience].platform` or CLI flags.
+/// Target platform configured by `[app].platform` or CLI flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetPlatform {
     Standalone,
@@ -146,6 +475,10 @@ pub struct HostModuleConfig {
 /// Parsed `nux.toml` configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectConfig {
+    pub kind: ProjectKind,
+    pub name: Option<String>,
+    pub package_version: Option<String>,
+    pub host: Option<String>,
     pub root: Option<String>,
     pub bundle_id: Option<String>,
     pub platform: Option<TargetPlatform>,
@@ -155,7 +488,8 @@ pub struct ProjectConfig {
     pub targets: Option<Vec<String>>,
     pub version: Option<u64>,
     pub required_capabilities: Option<Vec<String>>,
-    pub libraries: BTreeMap<String, String>,
+    pub dependencies: BTreeMap<String, DependencySpec>,
+    pub exports: BTreeMap<String, String>,
     pub modules: BTreeMap<String, HostModuleConfig>,
     pub signing_key_env: Option<String>,
     pub signing_key_id: Option<String>,
@@ -182,13 +516,13 @@ impl ProjectConfig {
             Some(TargetPlatform::Nuxie) => {
                 if let Some(catalog) = self.catalog.filter(|c| c.is_standalone()) {
                     return Err(format!(
-                        "`--platform nuxie` cannot be combined with `[experience].catalog = \"{}\"` in `nux.toml`",
+                        "`--platform nuxie` cannot be combined with `[app].catalog = \"{}\"` in `nux.toml`",
                         catalog.as_str()
                     ));
                 }
                 if self.budget != AdmissionBudget::Mobile {
                     return Err(format!(
-                        "`--platform nuxie` cannot be combined with `[experience].budget = \"{}\"` in `nux.toml`",
+                        "`--platform nuxie` cannot be combined with `[app].budget = \"{}\"` in `nux.toml`",
                         self.budget.as_str()
                     ));
                 }
@@ -203,7 +537,7 @@ impl ProjectConfig {
             Some(TargetPlatform::Standalone) => {
                 if self.catalog.is_some_and(|c| !c.is_standalone()) {
                     return Err(
-                        "`--platform standalone` cannot be combined with `[experience].catalog = \"hosted\"` in `nux.toml`"
+                        "`--platform standalone` cannot be combined with `[app].catalog = \"hosted\"` in `nux.toml`"
                             .to_owned(),
                     );
                 }
@@ -215,21 +549,21 @@ impl ProjectConfig {
 
     /// Returns whether this project configuration is compatible with hosted
     /// Nuxie Cloud delivery (`--format delivery` / `nuxie.nux-publication.v1`).
-    ///
-    /// A bare `[experience].platform = "standalone"` without explicit standalone
-    /// catalog/budget/host settings can still be overridden on the CLI via
-    /// `--platform nuxie` or `--format delivery`; explicit standalone catalogs,
-    /// non-mobile budgets, `[host]`, or `[modules]` cannot.
     pub fn check_delivery_compatible(&self) -> Result<(), String> {
+        if self.kind == ProjectKind::Lib {
+            return Err(
+                "`--format delivery` cannot be used with a `[lib]` package manifest".to_owned(),
+            );
+        }
         if let Some(catalog) = self.catalog.filter(|c| c.is_standalone()) {
             return Err(format!(
-                "`--format delivery` cannot be used with `[experience].catalog = \"{}\"` in `nux.toml` (use `--format bundle`)",
+                "`--format delivery` cannot be used with `[app].catalog = \"{}\"` in `nux.toml` (use `--format bundle`)",
                 catalog.as_str()
             ));
         }
         if self.budget != AdmissionBudget::Mobile {
             return Err(format!(
-                "`--format delivery` requires `[experience].budget = \"mobile\"`, not `{}`",
+                "`--format delivery` requires `[app].budget = \"mobile\"`, not `{}`",
                 self.budget.as_str()
             ));
         }
@@ -254,6 +588,14 @@ impl ProjectConfig {
         };
 
         let mut out = String::from("{");
+        let _ = write!(out, "\"kind\":{},", json_string(self.kind.as_str()));
+        let _ = write!(out, "\"name\":{},", opt_str(self.name.as_deref()));
+        let _ = write!(
+            out,
+            "\"packageVersion\":{},",
+            opt_str(self.package_version.as_deref())
+        );
+        let _ = write!(out, "\"host\":{},", opt_str(self.host.as_deref()));
         let _ = write!(out, "\"root\":{},", opt_str(self.root.as_deref()));
         let _ = write!(out, "\"bundleId\":{},", opt_str(self.bundle_id.as_deref()));
         let _ = write!(
@@ -305,12 +647,26 @@ impl ProjectConfig {
                 out.push_str("],");
             }
         }
-        out.push_str("\"libraries\":{");
-        for (idx, (prefix, dir)) in self.libraries.iter().enumerate() {
+        out.push_str("\"dependencies\":{");
+        for (idx, (pkg, spec)) in self.dependencies.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "{}:{}", json_string(prefix), json_string(dir));
+            let _ = write!(
+                out,
+                "{}:{{\"path\":{},\"version\":{},\"sha256\":{}}}",
+                json_string(pkg),
+                opt_str(spec.path.as_deref()),
+                opt_str(spec.version.as_deref()),
+                opt_str(spec.sha256.as_deref()),
+            );
+        }
+        out.push_str("},\"exports\":{");
+        for (idx, (subpath, target)) in self.exports.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{}:{}", json_string(subpath), json_string(target));
         }
         out.push_str("},\"modules\":{");
         for (idx, (tag, module)) in self.modules.iter().enumerate() {
@@ -367,24 +723,28 @@ pub fn parse_project_config_json(text: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Section {
-    Experience,
+    App,
+    Lib,
     Capabilities,
+    Dependencies,
+    Exports,
     Host,
-    Libraries,
     Modules,
     Signing,
 }
 
 fn parse_section_name(name: &str, line_no: usize) -> Result<Section, String> {
     match name {
-        "experience" => Ok(Section::Experience),
+        "app" => Ok(Section::App),
+        "lib" => Ok(Section::Lib),
         "capabilities" => Ok(Section::Capabilities),
+        "dependencies" => Ok(Section::Dependencies),
+        "exports" => Ok(Section::Exports),
         "host" => Ok(Section::Host),
-        "libraries" => Ok(Section::Libraries),
         "modules" => Ok(Section::Modules),
         "signing" => Ok(Section::Signing),
         other => Err(format!(
-            "`nux.toml` line {line_no}: unknown section `[{other}]` (expected `[experience]`, `[capabilities]`, `[host]`, `[libraries]`, `[modules]`, or `[signing]`)"
+            "`nux.toml` line {line_no}: unknown section `[{other}]` (expected `[app]`, `[lib]`, `[capabilities]`, `[dependencies]`, `[exports]`, `[host]`, `[modules]`, or `[signing]`)"
         )),
     }
 }
@@ -398,11 +758,10 @@ fn is_valid_key_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-/// Parses `nux.toml` supporting standard TOML 1.0 syntax for the project
-/// schema (bare/quoted/dotted keys, basic strings with `\uXXXX`/`\UXXXXXXXX`
-/// escapes, literal strings, underscore-separated integers, comments) while
-/// rejecting BOMs, duplicate sections/keys, unknown sections/keys, reserved
-/// `nux`/`nuxie` library prefixes, and raw key material in `signing.key_env`.
+/// Parses `nux.toml` supporting standard TOML 1.0 syntax for the `[app]` /
+/// `[lib]` project schema while rejecting BOMs, duplicate sections/keys,
+/// mutually exclusive `[app]` + `[lib]`, unknown sections/keys, reserved
+/// `nux`/`nuxie` package names, and raw key material in `signing.key_env`.
 pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
     if text.starts_with('\u{feff}') {
         return Err("`nux.toml` must not start with a UTF-8 BOM".to_owned());
@@ -412,8 +771,15 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
     let mut seen_sections: BTreeSet<Section> = BTreeSet::new();
     let mut implicit_sections: BTreeSet<Section> = BTreeSet::new();
     let mut seen_keys: BTreeSet<(Section, String)> = BTreeSet::new();
+    let mut saw_app_section = false;
+    let mut saw_lib_section = false;
+    let mut saw_capabilities_section = false;
+    let mut saw_exports_section = false;
     let mut saw_host_section = false;
     let mut saw_modules_section = false;
+    let mut saw_signing_section = false;
+    let mut saw_int_version = false;
+    let mut saw_bundle_version = false;
 
     let mut lines = text.lines().enumerate().peekable();
     while let Some((idx, raw_line)) = lines.next() {
@@ -441,10 +807,15 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
                 return Err(format!("`nux.toml` line {line_no}: empty section header"));
             };
             let section = parse_section_name(section_name, line_no)?;
-            if section == Section::Host {
-                saw_host_section = true;
-            } else if section == Section::Modules {
-                saw_modules_section = true;
+            match section {
+                Section::App => saw_app_section = true,
+                Section::Lib => saw_lib_section = true,
+                Section::Capabilities => saw_capabilities_section = true,
+                Section::Exports => saw_exports_section = true,
+                Section::Host => saw_host_section = true,
+                Section::Modules => saw_modules_section = true,
+                Section::Signing => saw_signing_section = true,
+                Section::Dependencies => {}
             }
             if implicit_sections.contains(&section) || !seen_sections.insert(section) {
                 return Err(format!(
@@ -493,10 +864,15 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
                 return Err(format!("`nux.toml` line {line_no}: empty inline table key"));
             };
             let section = parse_section_name(section_name, line_no)?;
-            if section == Section::Host {
-                saw_host_section = true;
-            } else if section == Section::Modules {
-                saw_modules_section = true;
+            match section {
+                Section::App => saw_app_section = true,
+                Section::Lib => saw_lib_section = true,
+                Section::Capabilities => saw_capabilities_section = true,
+                Section::Exports => saw_exports_section = true,
+                Section::Host => saw_host_section = true,
+                Section::Modules => saw_modules_section = true,
+                Section::Signing => saw_signing_section = true,
+                Section::Dependencies => {}
             }
             if implicit_sections.contains(&section) || !seen_sections.insert(section) {
                 return Err(format!(
@@ -520,7 +896,15 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
                             "`nux.toml` line {line_no}: duplicate key `{sub_key}`"
                         ));
                     }
-                    apply_section_entry(&mut cfg, section, sub_key, sub_val, line_no)?;
+                    apply_section_entry(
+                        &mut cfg,
+                        section,
+                        sub_key,
+                        sub_val,
+                        line_no,
+                        &mut saw_int_version,
+                        &mut saw_bundle_version,
+                    )?;
                 }
             }
             continue;
@@ -534,17 +918,22 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
                         "`nux.toml` line {line_no}: duplicate section `{sec_name}`"
                     ));
                 }
-                if sec == Section::Host {
-                    saw_host_section = true;
-                } else if sec == Section::Modules {
-                    saw_modules_section = true;
+                match sec {
+                    Section::App => saw_app_section = true,
+                    Section::Lib => saw_lib_section = true,
+                    Section::Capabilities => saw_capabilities_section = true,
+                    Section::Exports => saw_exports_section = true,
+                    Section::Host => saw_host_section = true,
+                    Section::Modules => saw_modules_section = true,
+                    Section::Signing => saw_signing_section = true,
+                    Section::Dependencies => {}
                 }
                 implicit_sections.insert(sec);
                 (sec, k.clone())
             }
             (None, [_]) => {
                 return Err(format!(
-                    "`nux.toml` line {line_no}: key-value entry must appear under `[experience]`, `[capabilities]`, `[host]`, `[libraries]`, `[modules]`, or `[signing]`"
+                    "`nux.toml` line {line_no}: key-value entry must appear under `[app]`, `[lib]`, `[capabilities]`, `[dependencies]`, `[exports]`, `[host]`, `[modules]`, or `[signing]`"
                 ));
             }
             _ => {
@@ -559,14 +948,59 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
             ));
         }
 
-        apply_section_entry(&mut cfg, section, &key, raw_val, line_no)?;
+        apply_section_entry(
+            &mut cfg,
+            section,
+            &key,
+            raw_val,
+            line_no,
+            &mut saw_int_version,
+            &mut saw_bundle_version,
+        )?;
     }
 
+    if saw_app_section && saw_lib_section {
+        return Err(
+            "`nux.toml` cannot declare both `[app]` and `[lib]` (a package is either an app or a library)"
+                .to_owned(),
+        );
+    }
+    if saw_lib_section {
+        cfg.kind = ProjectKind::Lib;
+        if cfg.name.is_none() {
+            return Err("`nux.toml`: `[lib]` requires a `name` field".to_owned());
+        }
+        if cfg.package_version.is_none() {
+            return Err("`nux.toml`: `[lib]` requires a SemVer `version` field".to_owned());
+        }
+        if saw_capabilities_section {
+            return Err("`nux.toml`: `[capabilities]` is only allowed in `[app]` manifests, not `[lib]`".to_owned());
+        }
+        if saw_host_section {
+            return Err("`nux.toml`: `[host]` is only allowed in `[app]` manifests, not `[lib]`".to_owned());
+        }
+        if saw_modules_section {
+            return Err("`nux.toml`: `[modules]` is only allowed in `[app]` manifests, not `[lib]`".to_owned());
+        }
+        if saw_signing_section {
+            return Err("`nux.toml`: `[signing]` is only allowed in `[app]` manifests, not `[lib]`".to_owned());
+        }
+        return Ok(cfg);
+    }
+
+    if saw_exports_section {
+        return Err("`nux.toml`: `[exports]` is only allowed in `[lib]` manifests".to_owned());
+    }
+    if saw_int_version && saw_bundle_version {
+        return Err(
+            "`nux.toml`: `[app]` cannot set both integer `version` and `bundle_version`".to_owned(),
+        );
+    }
     if cfg.platform == Some(TargetPlatform::Nuxie)
         && cfg.catalog.is_some_and(|c| c.is_standalone())
     {
         return Err(format!(
-            "`nux.toml`: `[experience].catalog = \"{}\"` cannot be combined with `platform = \"nuxie\"`",
+            "`nux.toml`: `[app].catalog = \"{}\"` cannot be combined with `platform = \"nuxie\"`",
             cfg.effective_catalog().as_str()
         ));
     }
@@ -574,14 +1008,14 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
         && cfg.catalog.is_some_and(|c| !c.is_standalone())
     {
         return Err(
-            "`nux.toml`: `[experience].catalog = \"hosted\"` cannot be combined with `platform = \"standalone\"`"
+            "`nux.toml`: `[app].catalog = \"hosted\"` cannot be combined with `platform = \"standalone\"`"
                 .to_owned(),
         );
     }
     let effective_catalog = cfg.effective_catalog();
     if cfg.budget != AdmissionBudget::Mobile && !effective_catalog.is_standalone() {
         return Err(format!(
-            "`nux.toml`: `[experience].budget = \"{}\"` cannot be used with `hosted` catalog (use `mobile` or a standalone catalog)",
+            "`nux.toml`: `[app].budget = \"{}\"` cannot be used with `hosted` catalog (use `mobile` or a standalone catalog)",
             cfg.budget.as_str()
         ));
     }
@@ -602,25 +1036,25 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
     Ok(cfg)
 }
 
-/// Normalizes a `[libraries]` directory path for hosted repository snapshots,
+/// Normalizes a `[dependencies]` directory path for hosted repository snapshots,
 /// enforcing strict containment inside a subdirectory of the snapshot root.
 ///
 /// Rejects empty paths, leading `/` or `\`, Windows drive prefixes, `..`
 /// traversals, NUL bytes, backslashes, and paths resolving to the snapshot
 /// root itself (such as `"."`). Returns a slash-joined relative directory path
 /// without leading `./` or trailing `/` (e.g. `"./libs/acme/"` -> `"libs/acme"`).
-pub fn normalize_snapshot_library_dir(prefix: &str, raw: &str) -> Result<String, String> {
+pub fn normalize_snapshot_dependency_dir(package: &str, raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw.contains('\0') {
-        return Err(format!("library `{prefix}` path must not be empty or contain NUL bytes"));
+        return Err(format!("dependency `{package}` path must not be empty or contain NUL bytes"));
     }
     if raw.starts_with('/') || raw.contains('\\') {
         return Err(format!(
-            "library `{prefix}` path `{raw}` must be a relative path inside the repository snapshot (no leading `/` or backslashes)"
+            "dependency `{package}` path `{raw}` must be a relative path inside the repository snapshot (no leading `/` or backslashes)"
         ));
     }
     if raw.as_bytes().get(1) == Some(&b':') {
         return Err(format!(
-            "library `{prefix}` path `{raw}` must be a relative path inside the repository snapshot"
+            "dependency `{package}` path `{raw}` must be a relative path inside the repository snapshot"
         ));
     }
     let mut parts: Vec<&str> = Vec::new();
@@ -629,7 +1063,7 @@ pub fn normalize_snapshot_library_dir(prefix: &str, raw: &str) -> Result<String,
             "" | "." => continue,
             ".." => {
                 return Err(format!(
-                    "library `{prefix}` path `{raw}` must stay within the repository snapshot (`..` is not allowed)"
+                    "dependency `{package}` path `{raw}` must stay within the repository snapshot (`..` is not allowed)"
                 ));
             }
             other => parts.push(other),
@@ -637,7 +1071,7 @@ pub fn normalize_snapshot_library_dir(prefix: &str, raw: &str) -> Result<String,
     }
     if parts.is_empty() {
         return Err(format!(
-            "library `{prefix}` path `{raw}` must point to a subdirectory inside the repository snapshot, not the Experience root"
+            "dependency `{package}` path `{raw}` must point to a subdirectory inside the repository snapshot, not the project root"
         ));
     }
     Ok(parts.join("/"))
@@ -649,14 +1083,34 @@ fn apply_section_entry(
     key: &str,
     raw_val: &str,
     line_no: usize,
+    saw_int_version: &mut bool,
+    saw_bundle_version: &mut bool,
 ) -> Result<(), String> {
     match section {
-        Section::Experience => match key {
+        Section::App => match key {
+            "name" => {
+                let val = parse_toml_string(raw_val, line_no)?;
+                if !is_valid_package_name(&val) {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: invalid `app.name` `{val}`"
+                    ));
+                }
+                cfg.name = Some(val);
+            }
+            "host" => {
+                let val = parse_toml_string(raw_val, line_no)?;
+                if !is_valid_host_contract(&val) {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: invalid `app.host` `{val}` (expected `<namespace>/<contract>@<major>`, e.g. `nuxie/workspace@1`)"
+                    ));
+                }
+                cfg.host = Some(val);
+            }
             "root" => {
                 let val = parse_toml_string(raw_val, line_no)?;
                 if val.trim().is_empty() {
                     return Err(format!(
-                        "`nux.toml` line {line_no}: `experience.root` must not be empty"
+                        "`nux.toml` line {line_no}: `app.root` must not be empty"
                     ));
                 }
                 cfg.root = Some(val);
@@ -665,7 +1119,7 @@ fn apply_section_entry(
                 let val = parse_toml_string(raw_val, line_no)?;
                 if val.trim().is_empty() {
                     return Err(format!(
-                        "`nux.toml` line {line_no}: `experience.bundle_id` must not be empty"
+                        "`nux.toml` line {line_no}: `app.bundle_id` must not be empty"
                     ));
                 }
                 cfg.bundle_id = Some(val);
@@ -677,7 +1131,7 @@ fn apply_section_entry(
                     "nuxie" => TargetPlatform::Nuxie,
                     other => {
                         return Err(format!(
-                            "`nux.toml` line {line_no}: `experience.platform` must be `standalone` or `nuxie`, not `{other}`"
+                            "`nux.toml` line {line_no}: `app.platform` must be `standalone` or `nuxie`, not `{other}`"
                         ));
                     }
                 });
@@ -686,7 +1140,7 @@ fn apply_section_entry(
                 let val = parse_toml_string(raw_val, line_no)?;
                 let Some(catalog) = CatalogSpec::from_preset(&val) else {
                     return Err(format!(
-                        "`nux.toml` line {line_no}: `experience.catalog` must be `hosted`, `standalone`, `sandboxed`, or `closed`, not `{val}`"
+                        "`nux.toml` line {line_no}: `app.catalog` must be `hosted`, `standalone`, `sandboxed`, or `closed`, not `{val}`"
                     ));
                 };
                 cfg.catalog = Some(catalog);
@@ -695,7 +1149,7 @@ fn apply_section_entry(
                 let val = parse_toml_string(raw_val, line_no)?;
                 let Some(budget) = AdmissionBudget::parse(&val) else {
                     return Err(format!(
-                        "`nux.toml` line {line_no}: `experience.budget` must be `mobile`, `desktop`, or `workspace-tool`, not `{val}`"
+                        "`nux.toml` line {line_no}: `app.budget` must be `mobile`, `desktop`, or `workspace-tool`, not `{val}`"
                     ));
                 };
                 cfg.budget = budget;
@@ -703,17 +1157,81 @@ fn apply_section_entry(
             "targets" => {
                 let targets = parse_toml_string_array(raw_val, line_no)?;
                 validate_and_order_targets(&targets).map_err(|msg| {
-                    format!("`nux.toml` line {line_no}: invalid `experience.targets`: {msg}")
+                    format!("`nux.toml` line {line_no}: invalid `app.targets`: {msg}")
                 })?;
                 cfg.targets = Some(targets);
             }
             "version" => {
+                if raw_val.starts_with('"') || raw_val.starts_with('\'') {
+                    let val = parse_toml_string(raw_val, line_no)?;
+                    if !is_valid_semver(&val) {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: `app.version` string `{val}` must be valid SemVer (e.g. `1.0.0`)"
+                        ));
+                    }
+                    cfg.package_version = Some(val);
+                } else {
+                    let v = parse_toml_positive_int(raw_val, line_no)?;
+                    cfg.version = Some(v);
+                    *saw_int_version = true;
+                }
+            }
+            "bundle_version" => {
                 let v = parse_toml_positive_int(raw_val, line_no)?;
                 cfg.version = Some(v);
+                *saw_bundle_version = true;
             }
             other => {
                 return Err(format!(
-                    "`nux.toml` line {line_no}: unknown key `{other}` in `[experience]`"
+                    "`nux.toml` line {line_no}: unknown key `{other}` in `[app]`"
+                ));
+            }
+        },
+        Section::Lib => match key {
+            "name" => {
+                let val = parse_toml_string(raw_val, line_no)?;
+                if is_reserved_package_name(&val) {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: library name `{val}` is in a reserved namespace"
+                    ));
+                }
+                if !is_valid_package_name(&val) {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: invalid `lib.name` `{val}`"
+                    ));
+                }
+                cfg.name = Some(val);
+            }
+            "version" => {
+                let val = parse_toml_string(raw_val, line_no)?;
+                if !is_valid_semver(&val) {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: `lib.version` `{val}` must be valid SemVer (e.g. `1.0.0`)"
+                    ));
+                }
+                cfg.package_version = Some(val);
+            }
+            "host" => {
+                let val = parse_toml_string(raw_val, line_no)?;
+                if !is_valid_host_contract(&val) {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: invalid `lib.host` `{val}` (expected `<namespace>/<contract>@<major>`, e.g. `nuxie/workspace@1`)"
+                    ));
+                }
+                cfg.host = Some(val);
+            }
+            "root" => {
+                let val = parse_toml_string(raw_val, line_no)?;
+                if val.trim().is_empty() {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: `lib.root` must not be empty"
+                    ));
+                }
+                cfg.root = Some(val);
+            }
+            other => {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: unknown key `{other}` in `[lib]`"
                 ));
             }
         },
@@ -748,6 +1266,40 @@ fn apply_section_entry(
                 ));
             }
         },
+        Section::Dependencies => {
+            if cfg.dependencies.len() >= MAX_DEPENDENCIES {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: `[dependencies]` exceeds the maximum of {MAX_DEPENDENCIES} entries"
+                ));
+            }
+            if is_reserved_package_name(key) {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: dependency `{key}` is in a reserved namespace"
+                ));
+            }
+            if !is_valid_package_name(key) {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: invalid dependency package name `{key}`"
+                ));
+            }
+            let spec = parse_dependency_spec(key, raw_val, line_no)?;
+            cfg.dependencies.insert(key.to_owned(), spec);
+        }
+        Section::Exports => {
+            if cfg.exports.len() >= MAX_EXPORTS {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: `[exports]` exceeds the maximum of {MAX_EXPORTS} entries"
+                ));
+            }
+            if !is_valid_export_subpath(key) {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: invalid export subpath `{key}` (use `.` or a relative subpath without `.pr`)"
+                ));
+            }
+            let raw_target = parse_toml_string(raw_val, line_no)?;
+            let target = normalize_export_target(key, &raw_target, line_no)?;
+            cfg.exports.insert(key.to_owned(), target);
+        }
         Section::Host => match key {
             "hatches" => {
                 cfg.host_hatches = match raw_val {
@@ -766,25 +1318,6 @@ fn apply_section_entry(
                 ));
             }
         },
-        Section::Libraries => {
-            if is_reserved_package_prefix(key) {
-                return Err(format!(
-                    "`nux.toml` line {line_no}: library prefix `{key}` is reserved"
-                ));
-            }
-            if !is_valid_package_prefix(key) {
-                return Err(format!(
-                    "`nux.toml` line {line_no}: invalid library prefix `{key}`"
-                ));
-            }
-            let dir = parse_toml_string(raw_val, line_no)?;
-            if dir.trim().is_empty() {
-                return Err(format!(
-                    "`nux.toml` line {line_no}: library `{key}` path must not be empty"
-                ));
-            }
-            cfg.libraries.insert(key.to_owned(), dir);
-        }
         Section::Modules => {
             if is_reserved_host_module_tag(key) {
                 return Err(format!(
@@ -826,6 +1359,104 @@ fn apply_section_entry(
         },
     }
     Ok(())
+}
+
+/// Parses a `[dependencies]` entry: a relative path string (`"../shared"`), a
+/// SemVer requirement string (`"^1.0.0"`), or an inline table
+/// `{ path = "...", version = "...", sha256 = "..." }`.
+fn parse_dependency_spec(
+    pkg: &str,
+    raw_val: &str,
+    line_no: usize,
+) -> Result<DependencySpec, String> {
+    if raw_val.starts_with('{') && raw_val.ends_with('}') {
+        let inner = raw_val
+            .get(1..raw_val.len().saturating_sub(1))
+            .unwrap_or("")
+            .trim();
+        if inner.is_empty() {
+            return Err(format!(
+                "`nux.toml` line {line_no}: dependency `{pkg}` must specify at least `path` or `version`"
+            ));
+        }
+        let mut spec = DependencySpec::default();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for entry in split_inline_table_entries(inner, line_no)? {
+            let (parts, val) = split_key_value(entry, line_no)?;
+            let [field] = parts.as_slice() else {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: nested keys are not supported in dependency `{pkg}`"
+                ));
+            };
+            if !seen.insert(field.clone()) {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: duplicate key `{field}` in dependency `{pkg}`"
+                ));
+            }
+            let s = parse_toml_string(val, line_no)?;
+            match field.as_str() {
+                "path" => {
+                    if s.trim().is_empty() {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: dependency `{pkg}.path` must not be empty"
+                        ));
+                    }
+                    spec.path = Some(s);
+                }
+                "version" => {
+                    if !is_valid_semver_req(&s) {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: dependency `{pkg}.version` `{s}` is not a valid SemVer requirement"
+                        ));
+                    }
+                    spec.version = Some(s);
+                }
+                "sha256" => {
+                    if !is_lowercase_sha256_hex(&s) {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: dependency `{pkg}.sha256` must be 64 lowercase hex characters"
+                        ));
+                    }
+                    spec.sha256 = Some(s);
+                }
+                other => {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: unknown key `{other}` in dependency `{pkg}` (expected `path`, `version`, or `sha256`)"
+                    ));
+                }
+            }
+        }
+        if spec.path.is_none() && spec.version.is_none() {
+            return Err(format!(
+                "`nux.toml` line {line_no}: dependency `{pkg}` must specify at least `path` or `version`"
+            ));
+        }
+        return Ok(spec);
+    }
+
+    let s = parse_toml_string(raw_val, line_no)?;
+    if s.trim().is_empty() {
+        return Err(format!(
+            "`nux.toml` line {line_no}: dependency `{pkg}` must not be empty"
+        ));
+    }
+    if s.starts_with('.') || s.contains('/') {
+        return Ok(DependencySpec {
+            path: Some(s),
+            version: None,
+            sha256: None,
+        });
+    }
+    if is_valid_semver_req(&s) {
+        return Ok(DependencySpec {
+            path: None,
+            version: Some(s),
+            sha256: None,
+        });
+    }
+    Err(format!(
+        "`nux.toml` line {line_no}: dependency `{pkg}` value `{s}` must be a relative path (e.g. `./libs/kit`), a SemVer requirement (e.g. `^1.0.0`), or an inline table"
+    ))
 }
 
 /// Parses a `[modules]` value: either an inline table `{ web = "...", apple = "..." }`
@@ -1078,7 +1709,7 @@ fn render_targets_array(ordered: &[&str]) -> String {
     format!("[{}]", items.join(", "))
 }
 
-/// Surgically edits `[experience].targets` in `nux.toml` while keeping
+/// Surgically edits `[app].targets` in `nux.toml` while keeping
 /// comments, formatting, and all other keys and sections byte-for-byte.
 ///
 /// Returns `Ok(None)` when the file already declares the exact canonical
@@ -1097,10 +1728,15 @@ pub fn edit_project_config_targets(
         if read.is_some() {
             return Err(TargetsEditError::Changed);
         }
-        return Ok(Some(format!("[experience]\ntargets = {rendered}\n")));
+        return Ok(Some(format!("[app]\ntargets = {rendered}\n")));
     };
 
     let cfg = parse_project_config(raw).map_err(TargetsEditError::Unwritable)?;
+    if cfg.kind == ProjectKind::Lib {
+        return Err(TargetsEditError::Unwritable(
+            "cannot set `targets` on a `[lib]` package manifest".to_owned(),
+        ));
+    }
     let same_target_set = |actual: Option<&[String]>| -> bool {
         let Some(actual) = actual else {
             return false;
@@ -1470,7 +2106,7 @@ fn rewrite_targets_in_toml(
                     let sec = parse_section_name(name, span.line_no)
                         .map_err(TargetsEditError::Unwritable)?;
                     current = Some(sec);
-                    if sec == Section::Experience {
+                    if sec == Section::App {
                         exp_header_end = Some(span.full_end);
                     }
                 }
@@ -1509,7 +2145,7 @@ fn rewrite_targets_in_toml(
             .map_or(span.full_end, |s| s.full_end);
 
         if current.is_none()
-            && key_parts.as_slice() == ["experience"]
+            && key_parts.as_slice() == ["app"]
             && raw_val_head.starts_with('{')
         {
             if let Some(eq_rel) = find_eq_outside_quotes(code) {
@@ -1531,10 +2167,10 @@ fn rewrite_targets_in_toml(
 
         let is_exp_targets = matches!(
             (current, key_parts.as_slice()),
-            (Some(Section::Experience), [k]) if k == "targets"
+            (Some(Section::App), [k]) if k == "targets"
         ) || matches!(
             (current, key_parts.as_slice()),
-            (None, [sec, k]) if sec == "experience" && k == "targets"
+            (None, [sec, k]) if sec == "app" && k == "targets"
         );
 
         if is_exp_targets && let Some(eq_rel) = find_eq_outside_quotes(code) {
@@ -1551,9 +2187,9 @@ fn rewrite_targets_in_toml(
             }
         }
 
-        if current == Some(Section::Experience) {
+        if current == Some(Section::App) {
             exp_last_entry_end = Some(entry_full_end);
-        } else if current.is_none() && key_parts.first().map(String::as_str) == Some("experience") {
+        } else if current.is_none() && key_parts.first().map(String::as_str) == Some("app") {
             dotted_exp_last_end = Some(entry_full_end);
         }
 
@@ -1606,7 +2242,7 @@ fn rewrite_targets_in_toml(
         if needs_leading_nl {
             out.push_str(nl);
         }
-        out.push_str("experience.targets = ");
+        out.push_str("app.targets = ");
         out.push_str(rendered);
         out.push_str(nl);
         out.push_str(suffix);
@@ -1621,7 +2257,7 @@ fn rewrite_targets_in_toml(
     if !raw.trim().is_empty() && !out.ends_with("\n\n") && !out.ends_with("\r\n\r\n") {
         out.push_str(nl);
     }
-    out.push_str("[experience]");
+    out.push_str("[app]");
     out.push_str(nl);
     out.push_str("targets = ");
     out.push_str(rendered);
@@ -2016,84 +2652,201 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_complete_nux_toml_including_standard_toml_features() {
+    fn parses_complete_app_nux_toml_including_standard_toml_features() {
         let raw = r#"
-# Standalone experience manifest
-[experience]
+# Standalone app manifest
+[app]
+name = "acme/onboarding"
 root = "\u0061pp"
+host = "nuxie/workspace@1"
 bundle_id = "com.acme.onboarding" # comment with "quotes"
 platform = "standalone"
 version = 1_000
 
-[libraries]
-"acme" = "./libs/acme"
-revenuecat = './vendor/rc'
+[dependencies]
+"acme/kit" = "./libs/acme"
+revenuecat = { path = './vendor/rc', version = "^1.2.0" }
+"workspace/drafts" = "^1.0.0"
 
 [signing]
 key_env = "NUX_SIGNING_KEY"
 key_id = "acme-prod-2026"
 "#;
         let cfg = parse_project_config(raw).expect("valid nux.toml");
+        assert_eq!(cfg.kind, ProjectKind::App);
+        assert_eq!(cfg.name.as_deref(), Some("acme/onboarding"));
+        assert_eq!(cfg.host.as_deref(), Some("nuxie/workspace@1"));
         assert_eq!(cfg.root.as_deref(), Some("app"));
         assert_eq!(cfg.bundle_id.as_deref(), Some("com.acme.onboarding"));
         assert_eq!(cfg.platform, Some(TargetPlatform::Standalone));
         assert_eq!(cfg.version, Some(1_000));
-        assert_eq!(cfg.libraries.get("acme").map(String::as_str), Some("./libs/acme"));
-        assert_eq!(cfg.libraries.get("revenuecat").map(String::as_str), Some("./vendor/rc"));
+        assert_eq!(
+            cfg.dependencies.get("acme/kit"),
+            Some(&DependencySpec {
+                path: Some("./libs/acme".to_owned()),
+                version: None,
+                sha256: None,
+            })
+        );
+        assert_eq!(
+            cfg.dependencies.get("revenuecat"),
+            Some(&DependencySpec {
+                path: Some("./vendor/rc".to_owned()),
+                version: Some("^1.2.0".to_owned()),
+                sha256: None,
+            })
+        );
+        assert_eq!(
+            cfg.dependencies.get("workspace/drafts"),
+            Some(&DependencySpec {
+                path: None,
+                version: Some("^1.0.0".to_owned()),
+                sha256: None,
+            })
+        );
         assert_eq!(cfg.signing_key_env.as_deref(), Some("NUX_SIGNING_KEY"));
         assert_eq!(cfg.signing_key_id.as_deref(), Some("acme-prod-2026"));
 
-        let dotted = "experience.root = \"\\U00000061pp\"\nexperience.version = +42\n";
+        let dotted = "app.root = \"\\U00000061pp\"\napp.version = +42\n";
         let cfg2 = parse_project_config(dotted).expect("dotted TOML");
         assert_eq!(cfg2.root.as_deref(), Some("app"));
         assert_eq!(cfg2.version, Some(42));
 
-        let inline = "experience = { root = \"main\", platform = \"standalone\", version = 7 }\nsigning = { key_env = \"K\", key_id = \"k1\" }\n";
+        let inline = "app = { root = \"main\", platform = \"standalone\", version = \"1.0.0\", bundle_version = 7 }\nsigning = { key_env = \"K\", key_id = \"k1\" }\n";
         let cfg3 = parse_project_config(inline).expect("inline table TOML");
         assert_eq!(cfg3.root.as_deref(), Some("main"));
         assert_eq!(cfg3.platform, Some(TargetPlatform::Standalone));
+        assert_eq!(cfg3.package_version.as_deref(), Some("1.0.0"));
         assert_eq!(cfg3.version, Some(7));
         assert_eq!(cfg3.signing_key_env.as_deref(), Some("K"));
         assert_eq!(cfg3.signing_key_id.as_deref(), Some("k1"));
     }
 
     #[test]
-    fn rejects_invalid_sections_duplicates_reserved_prefixes_and_raw_keys() {
-        assert!(parse_project_config("\u{feff}[experience]\nroot = \"main\"\n").is_err());
+    fn parses_lib_manifest_with_exports_dependencies_and_host_contract() {
+        let sha = "a".repeat(64);
+        let raw = format!(
+            r#"
+[lib]
+name = "workspace/ui"
+version = "1.2.3-rc.1"
+host = "nuxie/workspace@1"
+
+[dependencies]
+"acme/math" = {{ path = "../math", version = "^1.0.0", sha256 = "{sha}" }}
+
+[exports]
+"." = "main.pr"
+"easing" = "./src/easing.pr"
+"#
+        );
+        let cfg = parse_project_config(&raw).expect("valid lib nux.toml");
+        assert_eq!(cfg.kind, ProjectKind::Lib);
+        assert_eq!(cfg.name.as_deref(), Some("workspace/ui"));
+        assert_eq!(cfg.package_version.as_deref(), Some("1.2.3-rc.1"));
+        assert_eq!(cfg.host.as_deref(), Some("nuxie/workspace@1"));
+        assert_eq!(cfg.exports.get(".").map(String::as_str), Some("main.pr"));
+        assert_eq!(
+            cfg.exports.get("easing").map(String::as_str),
+            Some("src/easing.pr")
+        );
+        assert_eq!(
+            cfg.dependencies.get("acme/math"),
+            Some(&DependencySpec {
+                path: Some("../math".to_owned()),
+                version: Some("^1.0.0".to_owned()),
+                sha256: Some(sha),
+            })
+        );
+
+        // Portable pure library omits `host`.
+        let pure = "[lib]\nname = \"panelkit\"\nversion = \"0.1.0\"\n";
+        let pure_cfg = parse_project_config(pure).expect("pure lib");
+        assert_eq!(pure_cfg.kind, ProjectKind::Lib);
+        assert_eq!(pure_cfg.host, None);
+
+        // Mutually exclusive `[app]` + `[lib]`, missing required `[lib]` keys, forbidden sections on `[lib]`.
+        assert!(parse_project_config("[app]\nroot = \"main\"\n[lib]\nname = \"a\"\nversion = \"1.0.0\"\n").is_err());
+        assert!(parse_project_config("[lib]\nversion = \"1.0.0\"\n").is_err());
+        assert!(parse_project_config("[lib]\nname = \"kit\"\n").is_err());
+        assert!(parse_project_config("[lib]\nname = \"nux/foo\"\nversion = \"1.0.0\"\n").is_err());
+        assert!(parse_project_config("[lib]\nname = \"kit\"\nversion = \"1.0\"\n").is_err());
+        assert!(parse_project_config("[lib]\nname = \"kit\"\nversion = \"1.0.0\"\n[capabilities]\nrequired = []\n").is_err());
+        assert!(parse_project_config("[lib]\nname = \"kit\"\nversion = \"1.0.0\"\n[signing]\nkey_env = \"K\"\n").is_err());
+        assert!(parse_project_config("[app]\nroot = \"main\"\n[exports]\n\".\" = \"main.pr\"\n").is_err());
+        assert!(parse_project_config("[lib]\nname = \"kit\"\nversion = \"1.0.0\"\n[exports]\n\"bad.pr\" = \"main.pr\"\n").is_err());
+        assert!(parse_project_config("[lib]\nname = \"kit\"\nversion = \"1.0.0\"\n[exports]\n\".\" = \"../escape.pr\"\n").is_err());
+    }
+
+    #[test]
+    fn evaluates_semver_and_constraints_strictly() {
+        assert!(is_valid_semver("0.0.1"));
+        assert!(is_valid_semver("1.2.3-alpha.1+build.42"));
+        assert!(!is_valid_semver("1.2"));
+        assert!(!is_valid_semver("01.2.3"));
+        assert!(!is_valid_semver("1.2.3-01"));
+
+        assert!(semver_matches("1.2.3", "^1.0.0"));
+        assert!(semver_matches("1.9.9", "^1.2.3"));
+        assert!(!semver_matches("2.0.0", "^1.2.3"));
+        assert!(!semver_matches("1.2.2", "^1.2.3"));
+        assert!(semver_matches("0.2.5", "^0.2.3"));
+        assert!(!semver_matches("0.3.0", "^0.2.3"));
+        assert!(semver_matches("0.0.3", "^0.0.3"));
+        assert!(!semver_matches("0.0.4", "^0.0.3"));
+        assert!(semver_matches("1.2.9", "~1.2.3"));
+        assert!(!semver_matches("1.3.0", "~1.2.3"));
+        assert!(semver_matches("1.5.0", ">=1.0.0, <2.0.0"));
+        assert!(!semver_matches("2.0.0", ">=1.0.0, <2.0.0"));
+        assert!(semver_matches("1.0.0", "=1.0.0"));
+        assert!(semver_matches("1.0.0", "1.0.0"));
+    }
+
+    #[test]
+    fn rejects_invalid_sections_legacy_sections_duplicates_reserved_names_and_raw_keys() {
+        assert!(parse_project_config("\u{feff}[app]\nroot = \"main\"\n").is_err());
+        // Legacy `[experience]` and `[libraries]` are removed (zero backwards compatibility).
+        assert!(parse_project_config("[experience]\nroot = \"main\"\n").is_err());
+        assert!(parse_project_config("[libraries]\n\"acme\" = \"./a\"\n").is_err());
         assert!(parse_project_config("[unknown]\nfoo = \"bar\"\n").is_err());
-        assert!(parse_project_config("[experience]\nroot = \"a\"\n[experience]\n").is_err());
+        assert!(parse_project_config("[app]\nroot = \"a\"\n[app]\n").is_err());
         assert!(parse_project_config("signing.key_env = \"K\"\n[signing]\nkey_id = \"a\"\n").is_err());
-        assert!(parse_project_config("[experience]\nroot = \"a\"\nroot = \"b\"\n").is_err());
-        assert!(parse_project_config("[experience]\nversion = 0\n").is_err());
-        assert!(parse_project_config("[experience]\nversion = -1\n").is_err());
-        assert!(parse_project_config("[experience]\nversion = 01\n").is_err());
-        assert!(parse_project_config("[experience]\nversion = 1__0\n").is_err());
-        assert!(parse_project_config("[experience]\nversion = 9007199254740992\n").is_err());
-        assert!(parse_project_config("[experience]\nroot = \"\\uD800\"\n").is_err());
-        assert!(parse_project_config("[libraries]\n\"nux\" = \"./a\"\n").is_err());
-        assert!(parse_project_config("[libraries]\n\"nuxie\" = \"./a\"\n").is_err());
-        assert!(parse_project_config("[libraries]\n\"..\" = \"./a\"\n").is_err());
+        assert!(parse_project_config("[app]\nroot = \"a\"\nroot = \"b\"\n").is_err());
+        assert!(parse_project_config("[app]\nversion = 0\n").is_err());
+        assert!(parse_project_config("[app]\nversion = -1\n").is_err());
+        assert!(parse_project_config("[app]\nversion = 01\n").is_err());
+        assert!(parse_project_config("[app]\nversion = 1__0\n").is_err());
+        assert!(parse_project_config("[app]\nversion = 9007199254740992\n").is_err());
+        assert!(parse_project_config("[app]\nversion = 1\nbundle_version = 2\n").is_err());
+        assert!(parse_project_config("[app]\nroot = \"\\uD800\"\n").is_err());
+        assert!(parse_project_config("[app]\nhost = \"invalid\"\n").is_err());
+        assert!(parse_project_config("[app]\nhost = \"nuxie/workspace@0\"\n").is_err());
+        assert!(parse_project_config("[dependencies]\n\"nux\" = \"./a\"\n").is_err());
+        assert!(parse_project_config("[dependencies]\n\"nuxie\" = \"./a\"\n").is_err());
+        assert!(parse_project_config("[dependencies]\n\"nuxie/person\" = \"./a\"\n").is_err());
+        assert!(parse_project_config("[dependencies]\n\"..\" = \"./a\"\n").is_err());
+        assert!(parse_project_config("[dependencies]\n\"kit\" = { sha256 = \"bad\" }\n").is_err());
         assert!(parse_project_config("[signing]\nkey_env = \"-----BEGIN PRIVATE KEY-----\"\n").is_err());
         assert!(parse_project_config("[signing]\nkey_id = \"bad/id\"\n").is_err());
     }
 
     #[test]
-    fn normalizes_and_confines_snapshot_library_dirs() {
-        assert_eq!(normalize_snapshot_library_dir("acme", "./libs/acme/").unwrap(), "libs/acme");
-        assert_eq!(normalize_snapshot_library_dir("acme", "vendor/acme").unwrap(), "vendor/acme");
-        assert!(normalize_snapshot_library_dir("acme", ".").is_err());
-        assert!(normalize_snapshot_library_dir("acme", "./").is_err());
-        assert!(normalize_snapshot_library_dir("acme", "/etc/passwd").is_err());
-        assert!(normalize_snapshot_library_dir("acme", "../shared").is_err());
-        assert!(normalize_snapshot_library_dir("acme", "libs/../escape").is_err());
-        assert!(normalize_snapshot_library_dir("acme", r"libs\acme").is_err());
-        assert!(normalize_snapshot_library_dir("acme", "C:/libs").is_err());
+    fn normalizes_and_confines_snapshot_dependency_dirs() {
+        assert_eq!(normalize_snapshot_dependency_dir("acme", "./libs/acme/").unwrap(), "libs/acme");
+        assert_eq!(normalize_snapshot_dependency_dir("acme", "vendor/acme").unwrap(), "vendor/acme");
+        assert!(normalize_snapshot_dependency_dir("acme", ".").is_err());
+        assert!(normalize_snapshot_dependency_dir("acme", "./").is_err());
+        assert!(normalize_snapshot_dependency_dir("acme", "/etc/passwd").is_err());
+        assert!(normalize_snapshot_dependency_dir("acme", "../shared").is_err());
+        assert!(normalize_snapshot_dependency_dir("acme", "libs/../escape").is_err());
+        assert!(normalize_snapshot_dependency_dir("acme", r"libs\acme").is_err());
+        assert!(normalize_snapshot_dependency_dir("acme", "C:/libs").is_err());
     }
 
     #[test]
     fn parses_catalog_budget_host_hatches_and_typed_modules() {
         let raw = r#"
-[experience]
+[app]
 root = "main"
 bundle_id = "ai.nuxie.editor"
 platform = "standalone"
@@ -2106,7 +2859,7 @@ required = ["nux/app.camera"]
 [host]
 hatches = true
 
-[libraries]
+[dependencies]
 "nuxie-kit" = "./libs/nuxie-kit"
 
 [modules]
@@ -2143,41 +2896,36 @@ hatches = true
             })
         );
 
-        // `[modules]` declared before `[experience]` still parses cleanly under `standalone`.
         let reordered = r#"
 [modules]
 "nuxie-canvas" = { web = "./canvas.ts" }
 
-[experience]
+[app]
 catalog = "standalone"
 "#;
-        let cfg2 = parse_project_config(reordered).expect("modules before experience");
+        let cfg2 = parse_project_config(reordered).expect("modules before app");
         assert_eq!(cfg2.effective_catalog(), CatalogSpec::STANDALONE);
         assert!(cfg2.modules.contains_key("nuxie-canvas"));
 
-        // Top-level inline `modules = { ... }` with nested inline table also parses.
-        let inline = "experience = { catalog = \"standalone\", budget = \"desktop\" }\nhost = { hatches = true }\nmodules = { \"nuxie-canvas\" = { web = \"./c.ts\", apple = \"CView\" } }\n";
+        let inline = "app = { catalog = \"standalone\", budget = \"desktop\" }\nhost = { hatches = true }\nmodules = { \"nuxie-canvas\" = { web = \"./c.ts\", apple = \"CView\" } }\n";
         let cfg3 = parse_project_config(inline).expect("inline modules table");
         assert_eq!(cfg3.effective_catalog(), CatalogSpec::STANDALONE);
         assert_eq!(cfg3.budget, AdmissionBudget::Desktop);
         assert!(cfg3.host_hatches);
         assert!(cfg3.modules.contains_key("nuxie-canvas"));
 
-        // Default catalog is `hosted` with `mobile` budget and no hatches.
-        let default_cfg = parse_project_config("[experience]\nroot = \"main\"\n").expect("default");
+        let default_cfg = parse_project_config("[app]\nroot = \"main\"\n").expect("default");
         assert_eq!(default_cfg.catalog, None);
         assert_eq!(default_cfg.effective_catalog(), CatalogSpec::HOSTED);
         assert_eq!(default_cfg.budget, AdmissionBudget::Mobile);
         assert!(!default_cfg.host_hatches);
 
-        // `platform = "standalone"` without explicit catalog implies `standalone`.
         let standalone_cfg =
-            parse_project_config("[experience]\nplatform = \"standalone\"\n").expect("standalone");
+            parse_project_config("[app]\nplatform = \"standalone\"\n").expect("standalone");
         assert_eq!(standalone_cfg.effective_catalog(), CatalogSpec::STANDALONE);
 
-        // `sandboxed` and `closed` catalogs + `workspace-tool` budget parse cleanly.
         let ws_cfg = parse_project_config(
-            "[experience]\ncatalog = \"sandboxed\"\nbudget = \"workspace-tool\"\n[capabilities]\nrequired = [\"drafts.read\", \"experiments.read\"]\n",
+            "[app]\ncatalog = \"sandboxed\"\nbudget = \"workspace-tool\"\n[capabilities]\nrequired = [\"drafts.read\", \"experiments.read\"]\n",
         )
         .expect("sandboxed");
         assert_eq!(ws_cfg.effective_catalog(), CatalogSpec::SANDBOXED);
@@ -2187,73 +2935,63 @@ catalog = "standalone"
             Some(vec!["drafts.read".to_owned(), "experiments.read".to_owned()])
         );
 
-        let closed_cfg = parse_project_config("[experience]\ncatalog = \"closed\"\n").expect("closed");
+        let closed_cfg = parse_project_config("[app]\ncatalog = \"closed\"\n").expect("closed");
         assert_eq!(closed_cfg.effective_catalog(), CatalogSpec::CLOSED);
     }
 
     #[test]
     fn rejects_legacy_profile_disallowed_host_features_and_invalid_catalog_combinations() {
-        // Legacy `profile` key and legacy product catalog names are removed (zero backwards compatibility).
-        assert!(parse_project_config("[experience]\nprofile = \"app\"\n").is_err());
-        assert!(parse_project_config("[experience]\nprofile = \"experience\"\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"customer-cloud\"\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"editor-panel\"\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"workspace-tool\"\n").is_err());
+        assert!(parse_project_config("[app]\nprofile = \"app\"\n").is_err());
+        assert!(parse_project_config("[app]\nprofile = \"experience\"\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"customer-cloud\"\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"editor-panel\"\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"workspace-tool\"\n").is_err());
 
-        // `[modules]` and `[host]` refused under `hosted` (default or explicit), `sandboxed`, and `closed`.
         assert!(parse_project_config("[modules]\n\"nuxie-canvas\" = \"./c.ts\"\n").is_err());
         assert!(parse_project_config("[host]\nhatches = true\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"hosted\"\n[modules]\n\"nuxie-canvas\" = \"./c.ts\"\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"sandboxed\"\n[modules]\n\"nuxie-canvas\" = \"./c.ts\"\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"sandboxed\"\n[host]\nhatches = true\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"closed\"\n[host]\nhatches = true\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"hosted\"\n[modules]\n\"nuxie-canvas\" = \"./c.ts\"\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"sandboxed\"\n[modules]\n\"nuxie-canvas\" = \"./c.ts\"\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"sandboxed\"\n[host]\nhatches = true\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"closed\"\n[host]\nhatches = true\n").is_err());
         assert!(parse_project_config("modules = {}\n").is_err());
 
-        // Invalid or duplicate `[capabilities].required` entries refused.
         assert!(parse_project_config("[capabilities]\nrequired = [\"InvalidCap\"]\n").is_err());
         assert!(parse_project_config("[capabilities]\nrequired = [\"drafts.read\", \"drafts.read\"]\n").is_err());
         assert!(parse_project_config("[capabilities]\nextra = []\n").is_err());
 
-        // Reopening an inline section via dotted key is refused.
-        assert!(parse_project_config("experience = { root = \"main\" }\nexperience.version = 1\n").is_err());
+        assert!(parse_project_config("app = { root = \"main\" }\napp.version = 1\n").is_err());
 
-        // Unknown catalog / budget refused.
-        assert!(parse_project_config("[experience]\ncatalog = \"app\"\n").is_err());
-        assert!(parse_project_config("[experience]\nbudget = \"huge\"\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"standalone\"\n[host]\nhatches = \"yes\"\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"app\"\n").is_err());
+        assert!(parse_project_config("[app]\nbudget = \"huge\"\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"standalone\"\n[host]\nhatches = \"yes\"\n").is_err());
 
-        // Non-mobile budget refused under hosted.
-        assert!(parse_project_config("[experience]\nbudget = \"desktop\"\n").is_err());
-        assert!(parse_project_config("[experience]\nplatform = \"nuxie\"\nbudget = \"desktop\"\n").is_err());
+        assert!(parse_project_config("[app]\nbudget = \"desktop\"\n").is_err());
+        assert!(parse_project_config("[app]\nplatform = \"nuxie\"\nbudget = \"desktop\"\n").is_err());
 
-        // Incompatible `platform` and `catalog` combinations refused.
-        assert!(parse_project_config("[experience]\ncatalog = \"standalone\"\nplatform = \"nuxie\"\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"sandboxed\"\nplatform = \"nuxie\"\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"hosted\"\nplatform = \"standalone\"\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"standalone\"\nplatform = \"nuxie\"\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"sandboxed\"\nplatform = \"nuxie\"\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"hosted\"\nplatform = \"standalone\"\n").is_err());
 
-        // Invalid module tag names refused (no hyphen, uppercase, leading digit, trailing hyphen, double hyphen).
         for bad_tag in ["canvas", "Nuxie-Canvas", "1-canvas", "nuxie-", "nuxie--canvas", "-canvas"] {
-            let raw = format!("[experience]\ncatalog = \"standalone\"\n[modules]\n\"{bad_tag}\" = \"./c.ts\"\n");
+            let raw = format!("[app]\ncatalog = \"standalone\"\n[modules]\n\"{bad_tag}\" = \"./c.ts\"\n");
             assert!(parse_project_config(&raw).is_err(), "expected tag `{bad_tag}` to be rejected");
         }
 
-        // Reserved shipped library tags refused.
         for reserved in ["shader-effect", "shader-paint", "text-motion", "recording-device", "target-device"] {
-            let raw = format!("[experience]\ncatalog = \"standalone\"\n[modules]\n\"{reserved}\" = \"./c.ts\"\n");
+            let raw = format!("[app]\ncatalog = \"standalone\"\n[modules]\n\"{reserved}\" = \"./c.ts\"\n");
             assert!(parse_project_config(&raw).is_err(), "expected reserved tag `{reserved}` to be rejected");
         }
 
-        // Invalid module configs refused (empty table, unknown target, duplicate target, empty path).
-        assert!(parse_project_config("[experience]\ncatalog = \"standalone\"\n[modules]\n\"nuxie-canvas\" = {}\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"standalone\"\n[modules]\n\"nuxie-canvas\" = { android = \"X\" }\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"standalone\"\n[modules]\n\"nuxie-canvas\" = { web = \"a\", web = \"b\" }\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"standalone\"\n[modules]\n\"nuxie-canvas\" = \"\"\n").is_err());
-        assert!(parse_project_config("[experience]\ncatalog = \"standalone\"\n[modules]\n\"nuxie-canvas\" = { web = \"  \" }\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"standalone\"\n[modules]\n\"nuxie-canvas\" = {}\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"standalone\"\n[modules]\n\"nuxie-canvas\" = { android = \"X\" }\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"standalone\"\n[modules]\n\"nuxie-canvas\" = { web = \"a\", web = \"b\" }\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"standalone\"\n[modules]\n\"nuxie-canvas\" = \"\"\n").is_err());
+        assert!(parse_project_config("[app]\ncatalog = \"standalone\"\n[modules]\n\"nuxie-canvas\" = { web = \"  \" }\n").is_err());
     }
 
     #[test]
-    fn parses_experience_targets_single_multiline_inline_and_dotted() {
-        let single = "[experience]\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n";
+    fn parses_app_targets_single_multiline_inline_and_dotted() {
+        let single = "[app]\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n";
         let cfg = parse_project_config(single).expect("single-line targets");
         assert_eq!(
             cfg.targets,
@@ -2261,7 +2999,7 @@ catalog = "standalone"
         );
 
         let multi = r#"
-[experience]
+[app]
 root = "entry"
 targets = [
   # iOS App Store
@@ -2280,22 +3018,22 @@ targets = [
         assert_eq!(folder_root_source(Some(&cfg2)), "entry.pr");
         assert_eq!(folder_root_source(None), "main.pr");
 
-        let empty = "[experience]\ntargets = []\n";
+        let empty = "[app]\ntargets = []\n";
         let cfg3 = parse_project_config(empty).expect("explicit empty targets");
         assert_eq!(cfg3.targets, Some(Vec::new()));
 
-        let inline = "experience = { root = \"main\", targets = [\"ios:apple_app_store\", \"web:web\"] }\n";
+        let inline = "app = { root = \"main\", targets = [\"ios:apple_app_store\", \"web:web\"] }\n";
         let cfg4 = parse_project_config(inline).expect("inline targets");
         assert_eq!(
             cfg4.targets,
             Some(vec!["ios:apple_app_store".to_owned(), "web:web".to_owned()])
         );
 
-        let dotted = "experience.targets = [\"web:web\"]\n";
+        let dotted = "app.targets = [\"web:web\"]\n";
         let cfg5 = parse_project_config(dotted).expect("dotted targets");
         assert_eq!(cfg5.targets, Some(vec!["web:web".to_owned()]));
 
-        let inline_multiline = "experience = { targets = [\n  # web only initially\n  \"web:web\",\n] }\n";
+        let inline_multiline = "app = { targets = [\n  # web only initially\n  \"web:web\",\n] }\n";
         let cfg6 = parse_project_config(inline_multiline).expect("multiline array in inline table");
         assert_eq!(cfg6.targets, Some(vec!["web:web".to_owned()]));
     }
@@ -2307,7 +3045,7 @@ targets = [
         let android = "android:google_play";
         let web = "web:web";
 
-        let with_comments = "[experience]\nroot = \"main\"\ntargets = [\n  # Primary mobile store\n  \"ios:apple_app_store\", # App Store release\n  \"web:web\", # temporary web beta\n]\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n";
+        let with_comments = "[app]\nroot = \"main\"\ntargets = [\n  # Primary mobile store\n  \"ios:apple_app_store\", # App Store release\n  \"web:web\", # temporary web beta\n]\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n";
         let edited = edit_project_config_targets(
             Some(with_comments),
             Some(&pairs(&[ios, web])),
@@ -2319,13 +3057,13 @@ targets = [
         assert!(edited.contains("\"ios:apple_app_store\", # App Store release"), "{edited}");
         assert!(edited.contains("\"android:google_play\","), "{edited}");
         assert!(!edited.contains("\"web:web\""), "{edited}");
-        assert!(edited.contains("[libraries]\n\"acme\" = \"./libs/acme\"\n"), "{edited}");
+        assert!(edited.contains("[dependencies]\n\"acme\" = \"./libs/acme\"\n"), "{edited}");
         assert_eq!(
             parse_project_config(&edited).unwrap().targets,
             Some(pairs(&[ios, android]))
         );
 
-        let inline_multiline = "experience = { targets = [\n  # keep web comment\n  \"web:web\",\n] }\n";
+        let inline_multiline = "app = { targets = [\n  # keep web comment\n  \"web:web\",\n] }\n";
         let inline_edited = edit_project_config_targets(
             Some(inline_multiline),
             Some(&pairs(&[web])),
@@ -2339,14 +3077,12 @@ targets = [
         assert!(parsed.targets.as_ref().unwrap().contains(&ios.to_owned()));
         assert!(parsed.targets.as_ref().unwrap().contains(&web.to_owned()));
 
-        // Retrying the exact same edit on a commented non-canonical order array is idempotent.
         assert_eq!(
             edit_project_config_targets(Some(&inline_edited), Some(&pairs(&[web])), &pairs(&[ios, web])),
             Ok(None)
         );
 
-        // Multiple targets on one line inside a commented multiline array preserve comments.
-        let multi_per_line = "[experience]\ntargets = [\n  # header note\n  \"ios:apple_app_store\", \"web:web\", # pair note\n]\n";
+        let multi_per_line = "[app]\ntargets = [\n  # header note\n  \"ios:apple_app_store\", \"web:web\", # pair note\n]\n";
         let multi_edited = edit_project_config_targets(
             Some(multi_per_line),
             Some(&pairs(&[ios, web])),
@@ -2367,16 +3103,16 @@ targets = [
 
     #[test]
     fn rejects_invalid_or_duplicate_targets() {
-        assert!(parse_project_config("[experience]\ntargets = [\"ios:google_play\"]\n").is_err());
+        assert!(parse_project_config("[app]\ntargets = [\"ios:google_play\"]\n").is_err());
         assert!(
             parse_project_config(
-                "[experience]\ntargets = [\"ios:apple_app_store\", \"ios:apple_app_store\"]\n"
+                "[app]\ntargets = [\"ios:apple_app_store\", \"ios:apple_app_store\"]\n"
             )
             .is_err()
         );
-        assert!(parse_project_config("[experience]\ntargets = \"ios:apple_app_store\"\n").is_err());
-        assert!(parse_project_config("[experience]\ntargets = [\"ios:apple_app_store\"\n").is_err());
-        assert!(parse_project_config("[experience]\ntargets = [, \"web:web\"]\n").is_err());
+        assert!(parse_project_config("[app]\ntargets = \"ios:apple_app_store\"\n").is_err());
+        assert!(parse_project_config("[app]\ntargets = [\"ios:apple_app_store\"\n").is_err());
+        assert!(parse_project_config("[app]\ntargets = [, \"web:web\"]\n").is_err());
     }
 
     #[test]
@@ -2386,43 +3122,38 @@ targets = [
         let android = "android:google_play";
         let web = "web:web";
 
-        // Missing file -> creates minimal [experience] block.
         let created = edit_project_config_targets(None, None, &pairs(&[android, ios]))
             .unwrap()
             .unwrap();
         assert_eq!(
             created,
-            "[experience]\ntargets = [\"ios:apple_app_store\", \"android:google_play\"]\n"
+            "[app]\ntargets = [\"ios:apple_app_store\", \"android:google_play\"]\n"
         );
         assert_eq!(
             edit_project_config_targets(None, Some(&pairs(&[ios])), &pairs(&[ios])),
             Err(TargetsEditError::Changed)
         );
 
-        // Inserts into existing [experience] preserving comments and [libraries].
-        let existing = "# Top comment\n[experience]\nroot = \"main\" # keep\nplatform = \"nuxie\"\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n";
+        let existing = "# Top comment\n[app]\nroot = \"main\" # keep\nplatform = \"nuxie\"\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n";
         let added = edit_project_config_targets(Some(existing), None, &pairs(&[web, ios]))
             .unwrap()
             .unwrap();
         assert_eq!(
             added,
-            "# Top comment\n[experience]\nroot = \"main\" # keep\nplatform = \"nuxie\"\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n"
+            "# Top comment\n[app]\nroot = \"main\" # keep\nplatform = \"nuxie\"\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n"
         );
 
-        // Idempotent retry returns Ok(None).
         assert_eq!(
             edit_project_config_targets(Some(&added), None, &pairs(&[ios, web])),
             Ok(None)
         );
 
-        // Stale read fails with Changed.
         assert_eq!(
             edit_project_config_targets(Some(&added), Some(&pairs(&[ios])), &pairs(&[android])),
             Err(TargetsEditError::Changed)
         );
 
-        // Replaces multiline array in place while preserving trailing comment and other sections.
-        let multiline = "[experience]\nroot = \"main\"\ntargets = [\n  \"ios:apple_app_store\",\n] # pinned\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n";
+        let multiline = "[app]\nroot = \"main\"\ntargets = [\n  \"ios:apple_app_store\",\n] # pinned\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n";
         let replaced = edit_project_config_targets(
             Some(multiline),
             Some(&pairs(&[ios])),
@@ -2432,10 +3163,9 @@ targets = [
         .unwrap();
         assert_eq!(
             replaced,
-            "[experience]\nroot = \"main\"\ntargets = [\"ios:apple_app_store\", \"android:google_play\"] # pinned\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n"
+            "[app]\nroot = \"main\"\ntargets = [\"ios:apple_app_store\", \"android:google_play\"] # pinned\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n"
         );
 
-        // Explicit empty list stays explicit.
         let emptied = edit_project_config_targets(
             Some(&replaced),
             Some(&pairs(&[ios, android])),
@@ -2448,8 +3178,7 @@ targets = [
             Some(Vec::new())
         );
 
-        // Inline table rewrite and dotted key insertion both stay valid TOML.
-        let inline = "experience = { root = \"main\", platform = \"nuxie\" }\n";
+        let inline = "app = { root = \"main\", platform = \"nuxie\" }\n";
         let inline_out = edit_project_config_targets(Some(inline), None, &pairs(&[ios]))
             .unwrap()
             .unwrap();
@@ -2469,30 +3198,38 @@ targets = [
             Some(pairs(&[web]))
         );
 
-        let dotted = "experience.root = \"main\"\n";
+        let dotted = "app.root = \"main\"\n";
         let dotted_out = edit_project_config_targets(Some(dotted), None, &pairs(&[ios]))
             .unwrap()
             .unwrap();
         assert_eq!(
             dotted_out,
-            "experience.root = \"main\"\nexperience.targets = [\"ios:apple_app_store\"]\n"
+            "app.root = \"main\"\napp.targets = [\"ios:apple_app_store\"]\n"
         );
         assert_eq!(
             parse_project_config(&dotted_out).unwrap().targets,
             Some(pairs(&[ios]))
         );
 
-        // File with only [libraries] appends [experience] cleanly.
-        let libs_only = "[libraries]\n\"acme\" = \"./libs/acme\"\n";
-        let libs_out = edit_project_config_targets(Some(libs_only), None, &pairs(&[web]))
+        let deps_only = "[dependencies]\n\"acme\" = \"./libs/acme\"\n";
+        let deps_out = edit_project_config_targets(Some(deps_only), None, &pairs(&[web]))
             .unwrap()
             .unwrap();
         assert_eq!(
-            libs_out,
-            "[libraries]\n\"acme\" = \"./libs/acme\"\n\n[experience]\ntargets = [\"web:web\"]\n"
+            deps_out,
+            "[dependencies]\n\"acme\" = \"./libs/acme\"\n\n[app]\ntargets = [\"web:web\"]\n"
         );
 
-        // Unknown pair rejected before reading file.
+        // Editing targets on a `[lib]` manifest is refused.
+        assert!(matches!(
+            edit_project_config_targets(
+                Some("[lib]\nname = \"kit\"\nversion = \"1.0.0\"\n"),
+                None,
+                &pairs(&[ios])
+            ),
+            Err(TargetsEditError::Unwritable(_))
+        ));
+
         assert!(matches!(
             edit_project_config_targets(Some("[invalid"), None, &pairs(&["ios:google_play"])),
             Err(TargetsEditError::Invalid(_))
@@ -2502,14 +3239,17 @@ targets = [
     #[test]
     fn serializes_canonical_project_config_json() {
         let toml = r#"
-[experience]
+[app]
+name = "acme/panel"
+version = "1.0.0"
+bundle_version = 42
+host = "nuxie/workspace@1"
 root = "entry"
 bundle_id = "com.acme.panel"
 platform = "standalone"
 catalog = "standalone"
 budget = "desktop"
 targets = ["web:web", "macos:direct"]
-version = 42
 
 [capabilities]
 required = ["nux/app.camera"]
@@ -2517,8 +3257,8 @@ required = ["nux/app.camera"]
 [host]
 hatches = true
 
-[libraries]
-panelkit = "../shared"
+[dependencies]
+panelkit = { path = "../shared", version = "^1.0.0" }
 
 [modules]
 nuxie-canvas = { web = "./canvas.mjs", apple = "CanvasHost" }
@@ -2532,11 +3272,13 @@ key_id = "acme-2026"
         assert_eq!(
             json,
             concat!(
-                r#"{"ok":true,"config":{"root":"entry","bundleId":"com.acme.panel","#,
+                r#"{"ok":true,"config":{"kind":"app","name":"acme/panel","packageVersion":"1.0.0","#,
+                r#""host":"nuxie/workspace@1","root":"entry","bundleId":"com.acme.panel","#,
                 r#""platform":"standalone","catalog":"standalone","effectiveCatalog":"standalone","#,
                 r#""budget":"desktop","hostHatches":true,"targets":["web:web","macos:direct"],"#,
-                r#""version":42,"requiredCapabilities":["nux/app.camera"],"libraries":{"panelkit":"../shared"},"#,
-                r#""modules":{"mini-view":{"web":"./mini.mjs","apple":null},"#,
+                r#""version":42,"requiredCapabilities":["nux/app.camera"],"#,
+                r#""dependencies":{"panelkit":{"path":"../shared","version":"^1.0.0","sha256":null}},"#,
+                r#""exports":{},"modules":{"mini-view":{"web":"./mini.mjs","apple":null},"#,
                 r#""nuxie-canvas":{"web":"./canvas.mjs","apple":"CanvasHost"}},"#,
                 r#""signingKeyEnv":"NUX_SIGNING_KEY","signingKeyId":"acme-2026"}}"#
             )

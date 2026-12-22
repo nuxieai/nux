@@ -1386,8 +1386,8 @@ impl Lowering {
         // Collect imported styles from `use ... from "..."`.
         for used in &root_file.file.uses {
             let from_path = strip_nux_suffix(&used.from.text);
-            for name in &used.names {
-                self.emit_style_with_bases(from_path, &name.text, &mut visited, &mut emitted_names, &mut out);
+            for item in &used.names {
+                self.emit_style_with_bases(from_path, &item.name.text, &mut visited, &mut emitted_names, &mut out);
             }
         }
         out
@@ -1419,9 +1419,14 @@ impl Lowering {
             let local_base = parsed.file.declarations.iter().any(|d| matches!(d, Declaration::Style(s) if s.name.text == base.text));
             if local_base {
                 self.emit_style_with_bases(file_path, &base.text, visited, emitted_names, out);
-            } else if let Some(used) = parsed.file.uses.iter().find(|u| u.names.iter().any(|n| n.text == base.text)) {
+            } else if let Some((used, item)) = parsed.file.uses.iter().find_map(|u| {
+                u.names
+                    .iter()
+                    .find(|n| n.local().text == base.text)
+                    .map(|n| (u, n))
+            }) {
                 let base_file = strip_nux_suffix(&used.from.text);
-                self.emit_style_with_bases(base_file, &base.text, visited, emitted_names, out);
+                self.emit_style_with_bases(base_file, &item.name.text, visited, emitted_names, out);
             }
         }
         if emitted_names.insert(style.name.text.clone())

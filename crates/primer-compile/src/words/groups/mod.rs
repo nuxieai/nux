@@ -339,9 +339,11 @@ pub(crate) mod internal {
     pub(crate) use super::test_steps::UP;
     pub(crate) use super::test_steps::WAIT;
     pub(crate) use super::test_steps::step_word;
+    pub(crate) use super::top::AS;
     pub(crate) use super::top::COMPONENT;
     pub(crate) use super::top::DARK;
     pub(crate) use super::top::DERIVE;
+    pub(crate) use super::top::EXPORT;
     pub(crate) use super::top::FN;
     pub(crate) use super::top::FROM;
     pub(crate) use super::top::GOAL;

@@ -147,6 +147,7 @@ fn helper(n: number): number = n + 1
     let external = ExternalPackages {
         prefixes: &["acme"],
         modules: &[("acme/tools", ext)],
+        ..Default::default()
     };
     let refused = check_with_options(
         &[("main.pr", main)],
@@ -469,6 +470,7 @@ send client save_profile(profile: Profile)
     let external = ExternalPackages {
         prefixes: &["acme"],
         modules: &[("acme/account", acme_account)],
+        ..Default::default()
     };
     let checked = check_with_options(
         &[("main.pr", main)],

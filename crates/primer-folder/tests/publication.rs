@@ -665,6 +665,7 @@ component Home
             compiler_version: "0.10.0",
             compiler_commit: None,
             web_dom: &web_dom,
+            ..Default::default()
         },
     );
 
@@ -719,6 +720,7 @@ component Home
             compiler_version: "0.10.0",
             compiler_commit: None,
             web_dom: &[],
+            ..Default::default()
         },
     );
     assert!(no_ver.contains("\"expiresAt\":null"), "{no_ver}");
@@ -776,6 +778,7 @@ component Home
             compiler_version: "0.10.0",
             compiler_commit: None,
             web_dom: &[],
+            ..Default::default()
         },
     );
     assert!(
@@ -1100,6 +1103,7 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         compiler_version: "0.12.0",
         compiler_commit: None,
         web_dom: &[],
+        ..Default::default()
     };
     let key = |role: Role, file: &Stored| match role {
         Role::Plan => "plan.bin".to_owned(),
@@ -1206,6 +1210,7 @@ component Home
         compiler_version: "0.14.0",
         compiler_commit: None,
         web_dom: &[],
+        ..Default::default()
     };
     let key = |role: Role, file: &Stored| match role {
         Role::Plan => "plan.bin".to_owned(),
@@ -1368,6 +1373,7 @@ component Home
         compiler_version: "0.15.0",
         compiler_commit: None,
         web_dom: &[],
+        ..Default::default()
     };
     let key = |role: Role, file: &Stored| match role {
         Role::Plan => "plan.bin".to_owned(),
@@ -1454,6 +1460,7 @@ component App
             compiler_version: "0.14.0",
             compiler_commit: None,
             web_dom: &[],
+            ..Default::default()
         },
     );
     assert!(
@@ -1517,6 +1524,7 @@ component App
             compiler_version: "0.14.0",
             compiler_commit: None,
             web_dom: &[],
+            ..Default::default()
         },
     );
     assert!(
@@ -1579,6 +1587,7 @@ component App
             packages: ExternalPackages {
                 prefixes: &["workspace"],
                 modules: &[("workspace/drafts", drafts_lib)],
+                ..Default::default()
             },
             catalog: CLOSED_HOST,
             declared_capabilities: Some(&["drafts.read", "sibling.offer_review.summary"]),
@@ -1608,6 +1617,7 @@ component App
             compiler_version: "0.16.0",
             compiler_commit: None,
             web_dom: &[],
+            ..Default::default()
         },
     );
     assert!(
@@ -1630,6 +1640,7 @@ fn built_has_haptics_covers_luau_only_canvas_and_scene3d_haptic_experiences() {
         compiler_version: "0.14.0",
         compiler_commit: None,
         web_dom: &[],
+        ..Default::default()
     };
     let key = |role: Role, file: &Stored| match role {
         Role::Plan => "plan.bin".to_owned(),

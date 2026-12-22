@@ -34,6 +34,12 @@ pub const MAX_MANIFEST_LIBRARIES: usize = 1024;
 /// (aligned with `primer_compile::limits::MAX_PATH_BYTES`).
 pub const MAX_MANIFEST_LIBRARY_PATH_BYTES: usize = 1024;
 
+/// Maximum number of locked packages accepted in `manifest.json`'s `packageLock[]`.
+pub const MAX_MANIFEST_PACKAGE_LOCK: usize = 256;
+
+/// Maximum number of direct dependencies accepted on one `packageLock[]` entry.
+pub const MAX_MANIFEST_PACKAGE_DEPS: usize = 128;
+
 /// Maximum accepted byte length of `manifest.json` (`1 MiB`).
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
@@ -117,6 +123,17 @@ pub struct ManifestAsset {
     pub content_type: String,
 }
 
+/// One content-addressed `[lib]` package recorded in `nux.bundle.v2`'s
+/// `packageLock[]` array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestLockedPackage {
+    pub name: String,
+    pub version: String,
+    pub host: Option<String>,
+    pub sha256: String,
+    pub dependencies: Vec<String>,
+}
+
 /// Parsed, strictly validated manifest (`nuxie.nux-publication.v1` or `nux.bundle.v2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedManifest {
@@ -124,6 +141,7 @@ pub struct ParsedManifest {
     pub bundle_id: Option<String>,
     pub version: Option<u64>,
     pub mode: Option<String>,
+    pub host: Option<String>,
     pub created_at: Option<String>,
     pub expires_at: Option<String>,
     pub min_plan_format: Option<u32>,
@@ -139,12 +157,16 @@ pub struct ParsedManifest {
     pub web_dom_files: Vec<ManifestFile>,
     pub required_capabilities: Vec<String>,
     pub libraries: Vec<String>,
+    pub package_lock: Vec<ManifestLockedPackage>,
 }
 
 /// Policy checks enforced after Ed25519 signature verification succeeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyPolicy {
     pub expected_bundle_id: Option<String>,
+    /// Optional expected host contract (for example `"nuxie/workspace@1"`);
+    /// when `Some`, rejects manifests whose `host` is missing or differs.
+    pub expected_host: Option<String>,
     pub minimum_version: Option<u64>,
     pub now_unix_secs: Option<i64>,
     pub enforce_expiration: bool,
@@ -164,6 +186,7 @@ impl Default for VerifyPolicy {
     fn default() -> Self {
         Self {
             expected_bundle_id: None,
+            expected_host: None,
             minimum_version: None,
             now_unix_secs: None,
             enforce_expiration: true,
@@ -438,6 +461,7 @@ fn parse_v1(
         bundle_id: None,
         version: None,
         mode: None,
+        host: None,
         created_at: None,
         expires_at: None,
         min_plan_format: None,
@@ -453,6 +477,7 @@ fn parse_v1(
         web_dom_files,
         required_capabilities: Vec::new(),
         libraries: Vec::new(),
+        package_lock: Vec::new(),
     })
 }
 
@@ -577,6 +602,7 @@ fn parse_v2(
                 | "bundleId"
                 | "version"
                 | "mode"
+                | "host"
                 | "createdAt"
                 | "expiresAt"
                 | "minRuntime"
@@ -585,6 +611,7 @@ fn parse_v2(
                 | "assets"
                 | "webDom"
                 | "capabilities"
+                | "packageLock"
         ) {
             return Err(VerifyError::InvalidManifest(format!(
                 "unexpected v2 manifest field `{key}`"
@@ -614,6 +641,14 @@ fn parse_v2(
     {
         return Err(VerifyError::InvalidManifest(format!(
             "`mode` must be `standalone` or `nuxie`, found `{m}`"
+        )));
+    }
+    let host = optional_non_empty_string(obj, "host")?;
+    if let Some(h) = &host
+        && !is_valid_manifest_host_contract(h)
+    {
+        return Err(VerifyError::InvalidManifest(format!(
+            "invalid `host` contract `{h}`"
         )));
     }
     let created_at = optional_non_empty_string(obj, "createdAt")?;
@@ -687,11 +722,13 @@ fn parse_v2(
         }
     };
     let (required_capabilities, libraries) = parse_v2_capabilities(obj.get("capabilities"))?;
+    let package_lock = parse_v2_package_lock(obj.get("packageLock"))?;
     Ok(ParsedManifest {
         schema: schema.to_owned(),
         bundle_id,
         version,
         mode,
+        host,
         created_at,
         expires_at,
         min_plan_format,
@@ -707,7 +744,195 @@ fn parse_v2(
         web_dom_files,
         required_capabilities,
         libraries,
+        package_lock,
     })
+}
+
+fn is_valid_manifest_host_contract(host: &str) -> bool {
+    if host.is_empty() || host.len() > 128 {
+        return false;
+    }
+    let Some((path, version)) = host.split_once('@') else {
+        return false;
+    };
+    if version.is_empty()
+        || version.len() > 10
+        || version.starts_with('0')
+        || !version.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Some((ns, contract)) = path.split_once('/') else {
+        return false;
+    };
+    if contract.contains('/') {
+        return false;
+    }
+    let is_slug = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 64
+            && seg.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && !seg.ends_with('-')
+            && !seg.ends_with('_')
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    };
+    is_slug(ns) && is_slug(contract)
+}
+
+fn is_valid_manifest_package_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 128
+        || matches!(name, "nux" | "nuxie")
+        || name.starts_with("nux/")
+        || name.starts_with("nuxie/")
+    {
+        return false;
+    }
+    let valid_seg = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 64
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    match name.split_once('/') {
+        None => valid_seg(name),
+        Some((scope, pkg)) => !pkg.contains('/') && valid_seg(scope) && valid_seg(pkg),
+    }
+}
+
+fn parse_v2_package_lock(
+    value: Option<&JsonValue>,
+) -> Result<Vec<ManifestLockedPackage>, VerifyError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if matches!(value, JsonValue::Null) {
+        return Ok(Vec::new());
+    }
+    let arr = value.as_array().ok_or_else(|| {
+        VerifyError::InvalidManifest("`packageLock` must be an array".to_owned())
+    })?;
+    if arr.len() > MAX_MANIFEST_PACKAGE_LOCK {
+        return Err(VerifyError::LimitExceeded {
+            what: "packageLock",
+            limit: MAX_MANIFEST_PACKAGE_LOCK as u64,
+            actual: arr.len() as u64,
+        });
+    }
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object().ok_or_else(|| {
+            VerifyError::InvalidManifest("`packageLock[]` entries must be objects".to_owned())
+        })?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "name" | "version" | "host" | "sha256" | "dependencies"
+            ) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "unexpected `packageLock[]` field `{key}`"
+                )));
+            }
+        }
+        let name = obj
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                VerifyError::InvalidManifest("`packageLock[]` missing string `name`".to_owned())
+            })?;
+        if !is_valid_manifest_package_name(name) {
+            return Err(VerifyError::InvalidManifest(format!(
+                "invalid package name `{name}` in `packageLock`"
+            )));
+        }
+        if !seen_names.insert(name.to_owned()) {
+            return Err(VerifyError::InvalidManifest(format!(
+                "duplicate package `{name}` in `packageLock`"
+            )));
+        }
+        let version = obj
+            .get("version")
+            .and_then(JsonValue::as_str)
+            .filter(|v| !v.trim().is_empty() && v.len() <= 128)
+            .ok_or_else(|| {
+                VerifyError::InvalidManifest(format!(
+                    "`packageLock` entry `{name}` missing valid `version`"
+                ))
+            })?;
+        let host = optional_non_empty_string(obj, "host")?;
+        if let Some(h) = &host
+            && !is_valid_manifest_host_contract(h)
+        {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`packageLock` entry `{name}` has invalid `host` `{h}`"
+            )));
+        }
+        let sha256 = obj
+            .get("sha256")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                VerifyError::InvalidManifest(format!(
+                    "`packageLock` entry `{name}` missing `sha256`"
+                ))
+            })?;
+        if !is_lowercase_sha256_hex(sha256) {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`packageLock` entry `{name}` has invalid `sha256`"
+            )));
+        }
+        let dependencies = match obj.get("dependencies") {
+            None | Some(JsonValue::Null) => Vec::new(),
+            Some(raw_deps) => {
+                let dep_arr = raw_deps.as_array().ok_or_else(|| {
+                    VerifyError::InvalidManifest(format!(
+                        "`packageLock` entry `{name}` `dependencies` must be an array"
+                    ))
+                })?;
+                if dep_arr.len() > MAX_MANIFEST_PACKAGE_DEPS {
+                    return Err(VerifyError::LimitExceeded {
+                        what: "packageLock[].dependencies",
+                        limit: MAX_MANIFEST_PACKAGE_DEPS as u64,
+                        actual: dep_arr.len() as u64,
+                    });
+                }
+                let mut seen_deps: BTreeSet<String> = BTreeSet::new();
+                let mut deps = Vec::with_capacity(dep_arr.len());
+                for dep_val in dep_arr {
+                    let dep = dep_val.as_str().ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`packageLock` entry `{name}` `dependencies[]` must be strings"
+                        ))
+                    })?;
+                    if !is_valid_manifest_package_name(dep) {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`packageLock` entry `{name}` has invalid dependency `{dep}`"
+                        )));
+                    }
+                    if !seen_deps.insert(dep.to_owned()) {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`packageLock` entry `{name}` has duplicate dependency `{dep}`"
+                        )));
+                    }
+                    deps.push(dep.to_owned());
+                }
+                deps
+            }
+        };
+        out.push(ManifestLockedPackage {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            host,
+            sha256: sha256.to_owned(),
+            dependencies,
+        });
+    }
+    Ok(out)
 }
 
 fn is_valid_manifest_capability_id(id: &str) -> bool {
@@ -999,6 +1224,21 @@ pub fn enforce_policy(manifest: &ParsedManifest, policy: &VerifyPolicy) -> Resul
             None => {
                 return Err(VerifyError::PolicyRejected(format!(
                     "manifest omits `bundleId`, but policy requires `{expected_id}`"
+                )));
+            }
+        }
+    }
+    if let Some(expected_host) = &policy.expected_host {
+        match manifest.host.as_deref() {
+            Some(actual) if actual == expected_host => {}
+            Some(actual) => {
+                return Err(VerifyError::PolicyRejected(format!(
+                    "host mismatch (expected `{expected_host}`, found `{actual}`)"
+                )));
+            }
+            None => {
+                return Err(VerifyError::PolicyRejected(format!(
+                    "manifest omits `host`, but policy requires `{expected_host}`"
                 )));
             }
         }

@@ -206,6 +206,7 @@ fn compile_preview_with_media_and_packages_matches_full_compile_and_supports_emp
     let packages = ExternalPackages {
         prefixes: &["acme"],
         modules: &[("acme/account", ext_mod)],
+        ..Default::default()
     };
     let main = r#"use account_tier from "acme/account"
 

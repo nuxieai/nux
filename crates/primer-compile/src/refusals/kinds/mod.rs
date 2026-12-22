@@ -507,6 +507,7 @@ mod type_recursive_shape;
 mod type_unknown;
 mod use_circle;
 mod use_missing;
+mod use_not_exported;
 mod use_not_found;
 mod use_test_file;
 mod valid_argument;
@@ -1045,6 +1046,7 @@ pub mod public {
     pub use super::type_unknown::TYPE_UNKNOWN;
     pub use super::use_circle::USE_CIRCLE;
     pub use super::use_missing::USE_MISSING;
+    pub use super::use_not_exported::USE_NOT_EXPORTED;
     pub use super::use_not_found::USE_NOT_FOUND;
     pub use super::use_test_file::USE_TEST_FILE;
     pub use super::valid_argument::VALID_ARGUMENT;
@@ -1584,6 +1586,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(type_unknown::ORDER), type_unknown::TYPE_UNKNOWN),
     (Some(use_circle::ORDER), use_circle::USE_CIRCLE),
     (Some(use_missing::ORDER), use_missing::USE_MISSING),
+    (Some(use_not_exported::ORDER), use_not_exported::USE_NOT_EXPORTED),
     (Some(use_not_found::ORDER), use_not_found::USE_NOT_FOUND),
     (Some(use_test_file::ORDER), use_test_file::USE_TEST_FILE),
     (Some(valid_argument::ORDER), valid_argument::VALID_ARGUMENT),
@@ -2208,6 +2211,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/type_unknown.rs", type_unknown::TYPE_UNKNOWN),
     ("src/refusals/kinds/use_circle.rs", use_circle::USE_CIRCLE),
     ("src/refusals/kinds/use_missing.rs", use_missing::USE_MISSING),
+    ("src/refusals/kinds/use_not_exported.rs", use_not_exported::USE_NOT_EXPORTED),
     ("src/refusals/kinds/use_not_found.rs", use_not_found::USE_NOT_FOUND),
     ("src/refusals/kinds/use_test_file.rs", use_test_file::USE_TEST_FILE),
     ("src/refusals/kinds/valid_argument.rs", valid_argument::VALID_ARGUMENT),
@@ -3316,6 +3320,7 @@ const _: () = {
     let _: u32 = use_circle::ORDER;
     let _: u32 = use_missing::ORDER;
     let _: &[&str] = use_missing::WRITTEN;
+    let _: u32 = use_not_exported::ORDER;
     let _: u32 = use_not_found::ORDER;
     let _: u32 = use_test_file::ORDER;
     let _: u32 = valid_argument::ORDER;

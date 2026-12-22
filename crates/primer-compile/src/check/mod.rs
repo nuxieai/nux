@@ -207,7 +207,7 @@ pub struct CheckOptions<'a> {
     /// Trusted host-only escape hatches (`hatch=`, `data-*`, and `[modules]`
     /// custom tags). Ignored unless `catalog.allows_host_features()` is `true`.
     pub host_features: crate::HostFeatures<'a>,
-    /// Declared deployment targets from `nux.toml` `[experience].targets`
+    /// Declared deployment targets from `nux.toml` `[app].targets`
     /// (e.g. `["ios:apple_app_store"]`). Empty when omitted/unspecified.
     pub targets: &'a [&'a str],
     /// Explicitly declared capability allowlist from `[capabilities].required`
@@ -669,7 +669,7 @@ fn check_once(
     let mut drawings = drawings.to_vec(); // unmetered: the reader's work, as above
     drawings.sort_by(|a, b| (a.set, a.name, a.body).cmp(&(b.set, b.name, b.body)).then(a.width.total_cmp(&b.width)).then(a.height.total_cmp(&b.height))); // unmetered: the reader's work, as above
     let mut refusals = Vec::new();
-    let (mut sources, paths, external_texts, bytes) = load(&in_path_order(files), external, &mut refusals);
+    let (mut sources, paths, module_index, external_texts, bytes) = load(&in_path_order(files), external, &mut refusals);
     let meter = Meter::new(meter::budget(bytes));
     let root_file = paths.get(root_path).copied().filter(|&file| sources.get(file).is_some_and(|s| !s.is_library()));
     if !refusals.is_empty() && !checkable(&sources, root_file) {
@@ -733,7 +733,7 @@ fn check_once(
     // Each phase starts only while there is budget left; a phase that runs
     // out stops at its next charge.
     if !meter.out() {
-        checker.bring_in(&paths);
+        checker.bring_in(&module_index);
     }
     if !meter.out() {
         checker.resolve();
@@ -1061,6 +1061,12 @@ struct Source {
     shipped: bool,
     /// Whether it is an external `.pr` declaration library module.
     external: bool,
+    /// Owning external package name (`None` for local files and shipped libraries).
+    package: Option<String>,
+    /// Normalized relative `.pr` stem inside the owning package (`None` for local files and shipped libraries).
+    internal_path: Option<String>,
+    /// Whether this external module is package-private (not exported by `[exports]`).
+    private_module: bool,
     /// Whether it is a Luau drawing script (`.luau`), never read as `.pr`.
     script: bool,
     /// Whether it is a WGSL shader source (`.wgsl`), never read as `.pr`.
@@ -1098,52 +1104,214 @@ impl Source {
     }
 }
 
-/// Returns the configured external package prefix that `path` sits beneath
-/// (`<prefix>/<module>`), if any.
+/// Resolution outcome for one `use ... from "<spec>"` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UseResolution {
+    /// Resolved to a loaded `Source` index.
+    File(usize),
+    /// Target is a package-private module owned by another package.
+    PrivateModule(String),
+    /// Target belongs to a package that is not a direct dependency of the importer.
+    NotDirectDependency { importer: String, target: String },
+    /// External package module attempted to import a local Experience file.
+    BlockedLocal,
+    /// Target path does not match any known module or shipped library.
+    NotFound,
+}
+
+/// Pre-resolved `use` targets for every loaded [`Source`], computed once by
+/// [`load`] so `load`, [`Checker::circles`], and [`Checker::bring_in`] share
+/// a single source of truth.
+struct ModuleIndex {
+    resolved_uses: Vec<Vec<UseResolution>>,
+}
+
+impl ModuleIndex {
+    fn resolved(&self, file: usize, use_idx: usize) -> &UseResolution {
+        self.resolved_uses
+            .get(file)
+            .and_then(|uses| uses.get(use_idx))
+            .unwrap_or(&UseResolution::NotFound)
+    }
+}
+
+/// Returns the configured external package prefix that local file `path`
+/// collides with (`path == prefix` or `path` sits under `<prefix>/...`).
 fn matching_external_prefix<'a>(path: &str, prefixes: &[&'a str]) -> Option<&'a str> {
-    let (first, _) = path.split_once('/')?;
-    prefixes.binary_search(&first).ok().and_then(|idx| prefixes.get(idx).copied())
+    prefixes
+        .iter() // unmetered: configured external prefixes handed in by caller
+        .copied()
+        .find(|prefix| {
+            path == *prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+}
+
+/// Normalizes a relative `./...` or `../...` module specifier against
+/// `base_path` (a slash-separated module stem without `.pr`). Rejects `.pr`
+/// extensions, empty segments, backslashes, NUL bytes, and traversals that
+/// escape past the package/project root.
+fn normalize_relative_module(base_path: &str, rel: &str) -> Option<String> {
+    if !(rel.starts_with("./") || rel.starts_with("../")) {
+        return None;
+    }
+    if rel.ends_with(words::SOURCE_EXTENSION) || rel.contains('\\') || rel.contains('\0') {
+        return None;
+    }
+    let mut parts: Vec<&str> = match base_path.rsplit_once('/') {
+        Some((dir, _)) => dir
+            .split('/') // unmetered: bounded path segments
+            .filter(|seg| !seg.is_empty())
+            .collect(),
+        None => Vec::new(),
+    };
+    for segment in rel.split('/') { // unmetered: bounded relative path segments
+        match segment {
+            "" => return None,
+            "." => continue,
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/")) // unmetered: bounded path segments
+}
+
+/// Validates a flat external module specifier (either a single valid package
+/// segment like `"panelkit"` or a multi-segment path like `"acme/account"`).
+fn is_valid_flat_external_specifier(specifier: &str) -> bool {
+    if specifier.is_empty()
+        || specifier.starts_with('/')
+        || specifier.ends_with('/')
+        || specifier.contains('\\')
+        || specifier.contains('\0')
+    {
+        return false;
+    }
+    let mut segs = specifier.split('/');
+    let Some(first) = segs.next() else {
+        return false;
+    };
+    if !crate::library::is_valid_package_prefix(first) {
+        return false;
+    }
+    segs.all(|seg| !seg.is_empty() && seg != "." && seg != "..") // unmetered: bounded specifier segments
 }
 
 /// Reads every file handed in, then every shipped or external library a `use`
-/// names, each once. Gives the files, a map from each path to its file, the
-/// normalized external module text table, and how many bytes were read, each
-/// file's path and text, which sets the checker's budget. A path handed in
-/// longer than [`MAX_PATH_BYTES`] is refused, and its file is not read.
+/// names, each once. Gives the files, a map from each local path to its file,
+/// the pre-resolved `use` index, the normalized external module text table, and
+/// how many bytes were read, each file's path and text, which sets the
+/// checker's budget. A path handed in longer than [`MAX_PATH_BYTES`] is
+/// refused, and its file is not read.
 ///
 /// Its loops are the reader's: one pass over each file and its `use`s,
 /// linear in the text and bounded by the reader's limits, before the
 /// checker's meter is made.
+#[inline(never)]
 fn load<'e>(
     files: &[(usize, &str, &str)],
     external: crate::ExternalPackages<'e>,
     refusals: &mut Vec<Raised>,
-) -> (Vec<Source>, HashMap<String, usize>, HashMap<String, &'e str>, usize) {
+) -> (Vec<Source>, HashMap<String, usize>, ModuleIndex, HashMap<String, &'e str>, usize) {
+    struct ExtDef<'e> {
+        specifier: &'e str,
+        package: &'e str,
+        internal_path: &'e str,
+        public: bool,
+        text: &'e str,
+    }
+
     let mut external_prefixes: Vec<&str> = external
         .prefixes
         .iter() // unmetered: configured external prefixes handed in by caller
         .copied()
-        .filter(|prefix| crate::library::is_valid_package_prefix(prefix))
+        .filter(|prefix| crate::library::is_valid_package_name(prefix))
         .collect();
-    let mut ordered_modules: Vec<(&str, &str, &'e str)> = external
-        .modules
-        .iter() // unmetered: configured external modules handed in by caller
-        .filter_map(|&(specifier, text)| {
-            let (prefix, rest) = specifier.split_once('/')?;
-            if rest.is_empty() || !crate::library::is_valid_package_prefix(prefix) {
-                return None;
-            }
-            Some((specifier, specifier, text))
-        })
-        .collect();
-    ordered_modules.sort_unstable(); // unmetered: deterministic order for configured external modules
-    let mut external_texts: HashMap<String, &'e str> = HashMap::new();
-    for &(stem, _, text) in &ordered_modules { // unmetered: deduplicating configured external modules
-        if let Some((prefix, _)) = stem.split_once('/') {
-            external_prefixes.push(prefix);
+
+    let mut ext_defs: Vec<ExtDef<'e>> = Vec::new();
+    let mut ext_public_def: HashMap<String, usize> = HashMap::new();
+    let mut ext_internal_def: HashMap<(String, String), usize> = HashMap::new();
+    let mut ext_private_spec: HashMap<String, String> = HashMap::new();
+
+    // 1. Package-scoped external modules (from `primer_folder::package_graph`).
+    for module in external.package_modules { // unmetered: configured package modules handed in by caller
+        if !crate::library::is_valid_package_name(module.package) {
+            continue;
         }
-        external_texts.entry(stem.to_string()).or_insert(text);
+        let def_idx = ext_defs.len();
+        external_prefixes.push(module.package);
+        ext_defs.push(ExtDef {
+            specifier: module.specifier,
+            package: module.package,
+            internal_path: module.internal_path,
+            public: module.public,
+            text: module.text,
+        });
+        ext_internal_def
+            .entry((module.package.to_owned(), module.internal_path.to_owned()))
+            .or_insert(def_idx);
+        if module.public {
+            ext_public_def.entry(module.specifier.to_owned()).or_insert(def_idx);
+            for &alias in module.aliases { // unmetered: public export aliases of one module
+                ext_public_def.entry(alias.to_owned()).or_insert(def_idx);
+            }
+        } else {
+            ext_private_spec
+                .entry(module.specifier.to_owned())
+                .or_insert_with(|| module.package.to_owned());
+            let canonical_internal = format!("{}/{}", module.package, module.internal_path);
+            ext_private_spec
+                .entry(canonical_internal)
+                .or_insert_with(|| module.package.to_owned());
+        }
     }
+
+    // 2. Flat external `(specifier, text)` modules (direct test/caller mode).
+    let mut ordered_flat: Vec<(&'e str, &'e str)> = external
+        .modules
+        .iter() // unmetered: configured flat external modules handed in by caller
+        .copied()
+        .filter(|&(specifier, _)| is_valid_flat_external_specifier(specifier))
+        .collect();
+    ordered_flat.sort_unstable(); // unmetered: deterministic order for flat external modules
+    for (specifier, text) in ordered_flat { // unmetered: deduplicating configured flat external modules
+        if ext_public_def.contains_key(specifier) {
+            continue;
+        }
+        let (package, internal_path) = match specifier.split_once('/') {
+            Some((prefix, rest)) => (prefix, rest),
+            None => (specifier, "main"),
+        };
+        let def_idx = ext_defs.len();
+        external_prefixes.push(package);
+        ext_defs.push(ExtDef {
+            specifier,
+            package,
+            internal_path,
+            public: true,
+            text,
+        });
+        ext_public_def.insert(specifier.to_owned(), def_idx);
+        ext_internal_def
+            .entry((package.to_owned(), internal_path.to_owned()))
+            .or_insert(def_idx);
+    }
+
+    let mut direct_deps: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for &(importer, deps) in external.direct_dependencies { // unmetered: direct dependency allowlists
+        let entry = direct_deps.entry(importer).or_default();
+        for &dep in deps { // unmetered: direct deps of one package
+            entry.insert(dep);
+        }
+    }
+
     external_prefixes.sort_unstable(); // unmetered: deterministic order for configured external prefixes
     external_prefixes.dedup();
 
@@ -1160,17 +1328,10 @@ fn load<'e>(
         let is_shader = path.ends_with(words::SHADER_EXTENSION);
         let path = path.strip_suffix(words::SOURCE_EXTENSION).unwrap_or(path);
         let file = pending_reads.len();
-        // Every `.pr` file handed in is what its path names, for the root and
-        // for a `use`, a file refused as a whole among them: the last one
-        // under a path in path order, so a path handed in twice names a
-        // file that is not read, and a library's path names the file
-        // handed in, never the library. `.luau` scripts and `.wgsl` shaders
-        // are looked up by `canvas`/`shader` rather than `use`.
         if !is_script && !is_shader {
             paths.insert(path.to_string(), file);
         }
         if long {
-            // Refused at the start of its file, which is not read.
             let message = format!("a file's path is at most {MAX_PATH_BYTES} bytes, and this one is {} bytes", path.len());
             refusals.push(Raised::new(file, WHOLE_FILE, ids::LIMIT_PATH_BYTES, message, ids::LIMIT_PATH_BYTES.remedy()));
             pending_reads.push((file, path.to_string(), handed_at, text, true, is_script, is_shader, None));
@@ -1200,7 +1361,7 @@ fn load<'e>(
             refusals.push(Raised::new(file, WHOLE_FILE, ids::FILE_LIBRARY_PATH, message, ids::FILE_LIBRARY_PATH.remedy()));
             unread = true;
         } else if let Some(prefix) = matching_external_prefix(path, &external_prefixes) {
-            let message = format!("`{path}` is under the configured external library prefix `{prefix}/`; give this file another path");
+            let message = format!("`{path}` is under the configured external package `{prefix}`; give this file another path");
             refusals.push(Raised::new(file, WHOLE_FILE, ids::FILE_LIBRARY_PATH, message, ids::FILE_LIBRARY_PATH.remedy()));
             unread = true;
         } else if handed.contains(path) {
@@ -1214,11 +1375,11 @@ fn load<'e>(
     for (file, path, handed_at, text, unread, script, shader, parsed) in pending_reads { // unmetered: reader pass over handed-in files
         if script || shader {
             let (text, lines) = if unread { (String::new(), Vec::new()) } else { (text.to_string(), line_starts(text)) };
-            sources.push(Source { path, shipped: false, external: false, script, shader, test_file: false, handed: handed_at, file: syn::File::default(), text, lines, unread, refused: Vec::new(), held: Vec::new() });
+            sources.push(Source { path, shipped: false, external: false, package: None, internal_path: None, private_module: false, script, shader, test_file: false, handed: handed_at, file: syn::File::default(), text, lines, unread, refused: Vec::new(), held: Vec::new() });
             continue;
         }
         let Some(parsed) = parsed else {
-            sources.push(Source { path: path.clone(), shipped: false, external: false, script: false, shader: false, test_file: words::is_test_file(&path), handed: handed_at, file: syn::File::default(), text: String::new(), lines: Vec::new(), unread: true, refused: Vec::new(), held: Vec::new() });
+            sources.push(Source { path: path.clone(), shipped: false, external: false, package: None, internal_path: None, private_module: false, script: false, shader: false, test_file: words::is_test_file(&path), handed: handed_at, file: syn::File::default(), text: String::new(), lines: Vec::new(), unread: true, refused: Vec::new(), held: Vec::new() });
             continue;
         };
         let refused = joined(&parsed);
@@ -1226,49 +1387,246 @@ fn load<'e>(
         let file = if unread { syn::File::default() } else { parsed.file };
         let held = held(&file, &refused);
         let (text, lines) = if unread { (String::new(), Vec::new()) } else { (text.to_string(), line_starts(text)) };
-        sources.push(Source { path: path.clone(), shipped: false, external: false, script: false, shader: false, test_file: words::is_test_file(&path), handed: handed_at, file, text, lines, unread, refused, held });
+        sources.push(Source { path: path.clone(), shipped: false, external: false, package: None, internal_path: None, private_module: false, script: false, shader: false, test_file: words::is_test_file(&path), handed: handed_at, file, text, lines, unread, refused, held });
     }
+
+    let mut shipped_loaded: HashMap<String, usize> = HashMap::new();
+    let mut ext_loaded: HashMap<usize, usize> = HashMap::new();
+    let mut external_texts: HashMap<String, &'e str> = HashMap::new();
+    let mut resolved_uses: Vec<Vec<UseResolution>> = Vec::new();
+
+    let is_direct_dep_allowed = |importer_pkg: &str, target_pkg: &str| -> bool {
+        direct_deps.is_empty()
+            || importer_pkg == target_pkg
+            || direct_deps
+                .get(importer_pkg)
+                .is_some_and(|allowed| allowed.contains(target_pkg))
+    };
+
     let mut next = 0;
-    while let Some(source) = sources.get(next) { // unmetered: one pass over the files read
-        let wanted: Vec<String> = source
-            .file
-            .uses
-            .iter() // unmetered: the file's own `use`s
-            .filter(|used| !paths.contains_key(&used.from.text))
-            .map(|used| used.from.text.clone())
-            .collect();
-        for path in wanted { // unmetered: the file's own `use`s
-            if paths.contains_key(&path) {
+    while next < sources.len() { // unmetered: one pass over each loaded file and its `use`s
+        let (importer_external, importer_path, importer_pkg, importer_internal, raw_uses): (
+            bool,
+            String,
+            Option<String>,
+            Option<String>,
+            Vec<String>,
+        ) = match sources.get(next) {
+            Some(source) => (
+                source.external,
+                source.path.clone(),
+                source.package.clone(),
+                source.internal_path.clone(),
+                source
+                    .file
+                    .uses
+                    .iter() // unmetered: the file's own `use`s
+                    .map(|used| used.from.text.clone())
+                    .collect(),
+            ),
+            None => break,
+        };
+
+        let mut file_resolutions: Vec<UseResolution> = Vec::with_capacity(raw_uses.len()); // unmetered: the file's own `use`s
+        for spec in raw_uses { // unmetered: the file's own `use`s
+            if words::is_test_file(&spec) {
+                file_resolutions.push(UseResolution::NotFound);
                 continue;
             }
-            let (shipped, text) = if let Some(text) = library(&path) {
-                (true, text)
-            } else if let Some(&text) = external_texts.get(&path) {
-                (false, text)
-            } else {
-                continue;
-            };
-            let file = sources.len();
-            bytes = bytes.saturating_add(path.len()).saturating_add(text.len());
-            if !shipped && path.len() > MAX_PATH_BYTES {
-                let message = format!("a file's path is at most {MAX_PATH_BYTES} bytes, and this one is {} bytes", path.len());
-                refusals.push(Raised::new(file, WHOLE_FILE, ids::LIMIT_PATH_BYTES, message, ids::LIMIT_PATH_BYTES.remedy()));
-                paths.insert(path.clone(), file);
-                sources.push(Source { path, shipped: false, external: true, script: false, shader: false, test_file: false, handed: file, file: syn::File::default(), text: String::new(), lines: Vec::new(), unread: true, refused: Vec::new(), held: Vec::new() });
+            // 1. Shipped built-in libraries (`nux/*`, `nuxie/*`), unless shadowed by a local file (already refused above).
+            if !importer_external && let Some(&local_idx) = paths.get(&spec) {
+                file_resolutions.push(UseResolution::File(local_idx));
                 continue;
             }
-            let parsed = read(text);
-            let unread = parsed.file.unread;
-            let refused = joined(&parsed);
-            refusals.extend(parsed.refusals.into_iter().map(|refused| from_reader(file, refused))); // unmetered: what the reader refused, which the reader bounds
-            paths.insert(path.clone(), file);
-            let parsed_file = if unread { syn::File::default() } else { parsed.file };
-            let held = held(&parsed_file, &refused);
-            let (stored_text, lines) = if unread { (String::new(), Vec::new()) } else { (text.to_string(), line_starts(text)) };
-            sources.push(Source { path, shipped, external: !shipped, script: false, shader: false, test_file: false, handed: file, file: parsed_file, text: stored_text, lines, unread, refused, held });
+            if let Some(shipped_text) = library(&spec) {
+                let target_idx = if let Some(&idx) = shipped_loaded.get(&spec) {
+                    idx
+                } else {
+                    let file = sources.len();
+                    bytes = bytes.saturating_add(spec.len()).saturating_add(shipped_text.len());
+                    let parsed = read(shipped_text);
+                    let unread = parsed.file.unread;
+                    let refused = joined(&parsed);
+                    refusals.extend(parsed.refusals.into_iter().map(|refused| from_reader(file, refused))); // unmetered: fixed shipped library
+                    let parsed_file = if unread { syn::File::default() } else { parsed.file };
+                    let held = held(&parsed_file, &refused);
+                    let (stored_text, lines) = if unread { (String::new(), Vec::new()) } else { (shipped_text.to_string(), line_starts(shipped_text)) };
+                    shipped_loaded.insert(spec.clone(), file);
+                    sources.push(Source { path: spec, shipped: true, external: false, package: None, internal_path: None, private_module: false, script: false, shader: false, test_file: false, handed: file, file: parsed_file, text: stored_text, lines, unread, refused, held });
+                    file
+                };
+                file_resolutions.push(UseResolution::File(target_idx));
+                continue;
+            }
+
+            // 2. Relative imports (`./...` or `../...`) within the current package or local project.
+            if spec.starts_with("./") || spec.starts_with("../") {
+                if let (Some(pkg), Some(base_internal)) = (importer_pkg.as_deref(), importer_internal.as_deref()) {
+                    if let Some(target_internal) = normalize_relative_module(base_internal, &spec)
+                        && let Some(&def_idx) = ext_internal_def.get(&(pkg.to_owned(), target_internal))
+                    {
+                        let target_idx = load_external_def(
+                            def_idx,
+                            &ext_defs,
+                            &mut ext_loaded,
+                            &mut external_texts,
+                            &mut sources,
+                            &mut bytes,
+                            refusals,
+                        );
+                        file_resolutions.push(UseResolution::File(target_idx));
+                    } else {
+                        file_resolutions.push(UseResolution::NotFound);
+                    }
+                } else if let Some(target_local) = normalize_relative_module(&importer_path, &spec)
+                    && let Some(&local_idx) = paths.get(&target_local)
+                {
+                    file_resolutions.push(UseResolution::File(local_idx));
+                } else {
+                    file_resolutions.push(UseResolution::NotFound);
+                }
+                continue;
+            }
+
+            // 3. Same-package non-relative internal import (e.g. `kit/internal` from inside `kit`).
+            if let Some(pkg) = importer_pkg.as_deref()
+                && let Some(sub) = spec.strip_prefix(pkg).and_then(|rest| rest.strip_prefix('/'))
+                && let Some(&def_idx) = ext_internal_def.get(&(pkg.to_owned(), sub.to_owned()))
+            {
+                let target_idx = load_external_def(
+                    def_idx,
+                    &ext_defs,
+                    &mut ext_loaded,
+                    &mut external_texts,
+                    &mut sources,
+                    &mut bytes,
+                    refusals,
+                );
+                file_resolutions.push(UseResolution::File(target_idx));
+                continue;
+            }
+
+            // 4. Public external package module lookup (with direct-dependency check).
+            if let Some(&def_idx) = ext_public_def.get(&spec)
+                && let Some(def) = ext_defs.get(def_idx)
+            {
+                let importer_key = importer_pkg.as_deref().unwrap_or("");
+                if !is_direct_dep_allowed(importer_key, def.package) {
+                    let importer_label = if importer_key.is_empty() {
+                        "this project".to_owned()
+                    } else {
+                        format!("package `{importer_key}`")
+                    };
+                    file_resolutions.push(UseResolution::NotDirectDependency {
+                        importer: importer_label,
+                        target: def.package.to_owned(),
+                    });
+                    continue;
+                }
+                let target_idx = load_external_def(
+                    def_idx,
+                    &ext_defs,
+                    &mut ext_loaded,
+                    &mut external_texts,
+                    &mut sources,
+                    &mut bytes,
+                    refusals,
+                );
+                file_resolutions.push(UseResolution::File(target_idx));
+                continue;
+            }
+
+            // 5. Private external module imported from outside its owning package.
+            if let Some(owner_pkg) = ext_private_spec.get(&spec) {
+                file_resolutions.push(UseResolution::PrivateModule(owner_pkg.clone()));
+                continue;
+            }
+
+            // 6. External library trying to import a local Experience file.
+            if importer_external && paths.contains_key(&spec) {
+                file_resolutions.push(UseResolution::BlockedLocal);
+                continue;
+            }
+
+            file_resolutions.push(UseResolution::NotFound);
         }
+
+        resolved_uses.push(file_resolutions);
         next = next.saturating_add(1);
     }
+
+    fn load_external_def<'e>(
+        def_idx: usize,
+        ext_defs: &[ExtDef<'e>],
+        ext_loaded: &mut HashMap<usize, usize>,
+        external_texts: &mut HashMap<String, &'e str>,
+        sources: &mut Vec<Source>,
+        bytes: &mut usize,
+        refusals: &mut Vec<Raised>,
+    ) -> usize {
+        if let Some(&existing) = ext_loaded.get(&def_idx) {
+            return existing;
+        }
+        let Some(def) = ext_defs.get(def_idx) else {
+            return 0;
+        };
+        let file = sources.len();
+        let path = def.specifier.to_owned();
+        let text = def.text;
+        *bytes = bytes.saturating_add(path.len()).saturating_add(text.len());
+        external_texts.insert(path.clone(), text);
+        ext_loaded.insert(def_idx, file);
+        if path.len() > MAX_PATH_BYTES {
+            let message = format!("a file's path is at most {MAX_PATH_BYTES} bytes, and this one is {} bytes", path.len());
+            refusals.push(Raised::new(file, WHOLE_FILE, ids::LIMIT_PATH_BYTES, message, ids::LIMIT_PATH_BYTES.remedy()));
+            sources.push(Source {
+                path,
+                shipped: false,
+                external: true,
+                package: Some(def.package.to_owned()),
+                internal_path: Some(def.internal_path.to_owned()),
+                private_module: !def.public,
+                script: false,
+                shader: false,
+                test_file: false,
+                handed: file,
+                file: syn::File::default(),
+                text: String::new(),
+                lines: Vec::new(),
+                unread: true,
+                refused: Vec::new(),
+                held: Vec::new(),
+            });
+            return file;
+        }
+        let parsed = read(text);
+        let unread = parsed.file.unread;
+        let refused = joined(&parsed);
+        refusals.extend(parsed.refusals.into_iter().map(|refused| from_reader(file, refused))); // unmetered: what the reader refused, which the reader bounds
+        let parsed_file = if unread { syn::File::default() } else { parsed.file };
+        let held = held(&parsed_file, &refused);
+        let (stored_text, lines) = if unread { (String::new(), Vec::new()) } else { (text.to_string(), line_starts(text)) };
+        sources.push(Source {
+            path,
+            shipped: false,
+            external: true,
+            package: Some(def.package.to_owned()),
+            internal_path: Some(def.internal_path.to_owned()),
+            private_module: !def.public,
+            script: false,
+            shader: false,
+            test_file: false,
+            handed: file,
+            file: parsed_file,
+            text: stored_text,
+            lines,
+            unread,
+            refused,
+            held,
+        });
+        file
+    }
+
     // The built-in `Failure` and `FailureCode`, in reach in every file
     // without a `use` ([`Checker::bring_in`]). No path names it, and its
     // bytes are the compiler's, not the program's.
@@ -1281,6 +1639,9 @@ fn load<'e>(
         path: BUILT_IN_PATH.to_string(),
         shipped: true,
         external: false,
+        package: None,
+        internal_path: None,
+        private_module: false,
         script: false,
         shader: false,
         test_file: false,
@@ -1292,7 +1653,8 @@ fn load<'e>(
         refused,
         held,
     });
-    (sources, paths, external_texts, bytes)
+    resolved_uses.push(Vec::new());
+    (sources, paths, ModuleIndex { resolved_uses }, external_texts, bytes)
 }
 
 /// Where the built-in declarations are, as a shipped library's path: no
@@ -1523,11 +1885,23 @@ enum Member {
     Read(usize),
 }
 
+/// A declaration exported by a file (either directly via `export` / default
+/// public visibility, or transitively via `export use ... from "..."`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exported {
+    Item(Item),
+    Theme(usize),
+    Keyframes(usize),
+    Haptic(usize),
+}
+
 struct FileInfo<'a> {
     path: &'a str,
     shipped: bool,
     /// An external `.pr` declaration library module.
     external: bool,
+    /// Whether this external module is package-private (not exposed in `[exports]`).
+    private_module: bool,
     /// A Luau drawing script (`.luau`), never read as `.pr`.
     script: bool,
     /// A WGSL shader source (`.wgsl`), never read as `.pr`.
@@ -1553,6 +1927,13 @@ struct FileInfo<'a> {
     lines: &'a [usize],
     /// The file's own declarations.
     declared: HashMap<&'a str, Item>,
+    /// Names of program-global declarations (`theme`, `keyframes`, `haptic`)
+    /// declared in this file, used to distinguish `use.not_exported` from
+    /// `name.unknown`.
+    declared_globals: HashSet<&'a str>,
+    /// The file's own directly exported declarations (before `export use`
+    /// re-exports are merged in [`Checker::bring_in`]).
+    own_exports: HashMap<&'a str, Exported>,
     /// Its components, in the order written.
     components: Vec<usize>,
     /// Its own declarations and what its `use`s bring in.
@@ -2593,7 +2974,8 @@ impl Allow {
 }
 
 impl<'a> Checker<'a> {
-    fn new(sources: &'a [Source], meter: &'a Meter, read_refused: bool, mode: CheckMode<'a>) -> Self {
+    #[inline(never)]
+    fn new(sources: &'a [Source], meter: &'a Meter, read_refused: bool, mode: CheckMode<'a>) -> Box<Self> {
         let files = meter
             .each(sources.iter())
             .map(|source| {
@@ -2603,6 +2985,7 @@ impl<'a> Checker<'a> {
                     path: source.path.as_str(),
                     shipped: source.shipped,
                     external: source.external,
+                    private_module: source.private_module,
                     script: source.script,
                     shader: source.shader,
                     test_file: source.test_file,
@@ -2616,12 +2999,14 @@ impl<'a> Checker<'a> {
                     text: &source.text,
                     lines: &source.lines,
                     declared: HashMap::new(),
+                    declared_globals: HashSet::new(),
+                    own_exports: HashMap::new(),
                     components: Vec::new(),
                     scope: HashMap::new(),
                 }
             })
             .collect();
-        Self {
+        Box::new(Self {
             files,
             enums: Vec::new(),
             interned: HashMap::new(),
@@ -2774,7 +3159,7 @@ impl<'a> Checker<'a> {
             },
             analyzed_shaders: HashMap::new(),
             goal: None,
-        }
+        })
     }
 
     /// Refuses a program at a place, with what to do about it there. Each
@@ -2849,6 +3234,7 @@ impl<'a> Checker<'a> {
     // ---- Declaring --------------------------------------------------------
 
     /// Phase 2: every file's names and every component's members.
+    #[inline(never)]
     fn declare(&mut self, sources: &'a [Source], root_file: usize) {
         self.find_table(sources, root_file);
         self.check_goals(sources, root_file);
@@ -2875,10 +3261,14 @@ impl<'a> Checker<'a> {
                 }
             }
             let mut declared: HashMap<&'a str, Item> = HashMap::new();
+            let mut declared_globals: HashSet<&'a str> = HashSet::new();
+            let mut own_exports: HashMap<&'a str, Exported> = HashMap::new();
+            let explicit_exports = source.file.has_explicit_exports();
             // Where each name was declared first, for a second declaration's
             // refusal to point back to.
             let mut first: HashMap<&'a str, Span> = HashMap::new();
-            for declaration in self.meter.each(&source.file.declarations) {
+            for (decl_idx, declaration) in self.meter.each(source.file.declarations.iter().enumerate()) {
+                let is_exported = !explicit_exports || source.file.is_declaration_exported(decl_idx);
                 let (name, item) = match declaration {
                     syn::Declaration::Component(component) => {
                         let root = file == root_file && !root_found;
@@ -3036,6 +3426,10 @@ impl<'a> Checker<'a> {
                     }
                     syn::Declaration::Theme(theme) => {
                         self.declare_theme(file, theme);
+                        declared_globals.insert(words::THEME);
+                        if is_exported {
+                            own_exports.entry(words::THEME).or_insert(Exported::Theme(file));
+                        }
                         continue;
                     }
                     syn::Declaration::Font(font) => {
@@ -3048,11 +3442,25 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     syn::Declaration::Keyframes(keyframes) => {
+                        let id = self.keyframes.len();
                         self.declare_keyframes(file, keyframes);
+                        declared_globals.insert(keyframes.name.text.as_str());
+                        if is_exported {
+                            own_exports
+                                .entry(keyframes.name.text.as_str())
+                                .or_insert(Exported::Keyframes(id));
+                        }
                         continue;
                     }
                     syn::Declaration::Haptic(haptic) => {
+                        let id = self.haptics.len();
                         self.declare_haptic(file, haptic);
+                        declared_globals.insert(haptic.name.text.as_str());
+                        if is_exported {
+                            own_exports
+                                .entry(haptic.name.text.as_str())
+                                .or_insert(Exported::Haptic(id));
+                        }
                         continue;
                     }
                     syn::Declaration::Tag(tag) => (&tag.name, self.declare_tag(file, tag)),
@@ -3067,6 +3475,9 @@ impl<'a> Checker<'a> {
                     self.raise(Raised { also, ..Raised::new(file, name.span, twice, message, fix) });
                 } else {
                     declared.insert(name.text.as_str(), item);
+                    if is_exported {
+                        own_exports.insert(name.text.as_str(), Exported::Item(item));
+                    }
                     first.insert(name.text.as_str(), name.span);
                 }
             }
@@ -3085,15 +3496,19 @@ impl<'a> Checker<'a> {
                         self.broken_tops.insert(name.text.as_str());
                     }
                     declared.entry(name.text.as_str()).or_insert(Item::Broken);
+                    if !explicit_exports {
+                        own_exports.entry(name.text.as_str()).or_insert(Exported::Item(Item::Broken));
+                    }
                 }
             }
             if let Some(info) = self.files.get_mut(file) {
                 info.scope = declared.clone();
                 info.declared = declared;
+                info.declared_globals = declared_globals;
+                info.own_exports = own_exports;
                 info.lost = lost;
             }
         }
-        self.index_tops();
         let built_in = sources.iter().position(|source| source.shipped && source.path == BUILT_IN_PATH); // unmetered: the files read, once
         let declared = built_in.and_then(|file| self.files.get(file)).map(|info| &info.declared);
         if let Some(&Item::Shape(shape)) = declared.and_then(|declared| declared.get(words::FAILURE_SHAPE)) {
@@ -3715,36 +4130,26 @@ impl<'a> Checker<'a> {
 
     // ---- Bringing names in ------------------------------------------------
 
-    /// PROVISIONAL, UNIV-6445: what a `use` may bring in from a file: its
-    /// own declarations at the top of the file, a shape shared between
-    /// files among them, and nothing else. A `use` reads only the other
-    /// file's own declarations, never what it brings in, and no two files
-    /// bring names in from each other in a circle ([`Checker::circles`]).
-    fn exports(&self, file: usize) -> HashMap<&'a str, Item> {
-        self.files.get(file).map(|info| info.declared.clone()).unwrap_or_default()
-    }
-
-    /// PROVISIONAL, UNIV-6445: files may not bring names in from each other
-    /// in a circle of any length, a file that brings in from itself among
-    /// them (`use.circle`). The files and their `use`s are one graph,
-    /// walked once; each `use` that closes a circle is refused at its path.
-    fn circles(&mut self, paths: &HashMap<String, usize>) {
+    /// Files may not bring names in from each other in a circle of any length,
+    /// a file that brings in from itself among them (`use.circle`). The files
+    /// and their `use`s are one graph, walked once; each `use` that closes a
+    /// circle is refused at its path. Returns topological dependency order
+    /// (targets before importers) so `export use` re-exports resolve in one pass.
+    fn circles(&mut self, index: &ModuleIndex) -> Vec<usize> {
         let mut edges: Vec<Vec<Edge>> = Vec::new();
-        for info in self.meter.each(&self.files) {
+        for (file, info) in self.meter.each(self.files.iter().enumerate()) {
             let out = self
                 .meter
-                .each(&info.syntax.uses)
-                .filter_map(|used| {
-                    let &to = paths.get(&used.from.text)?;
-                    if info.external && !self.files.get(to).is_some_and(FileInfo::is_library) {
-                        return None;
-                    }
-                    Some(Edge { to, at: used.from.span })
+                .each(info.syntax.uses.iter().enumerate())
+                .filter_map(|(use_idx, used)| match index.resolved(file, use_idx) {
+                    UseResolution::File(to) => Some(Edge { to: *to, at: used.from.span }),
+                    _ => None,
                 })
                 .collect();
             edges.push(out);
         }
-        for (from, edge) in self.meter.each(graph::walk(&edges, self.meter).loops) {
+        let walked = graph::walk(&edges, self.meter);
+        for (from, edge) in self.meter.each(walked.loops) {
             let path = |file: usize| self.files.get(file).map_or("", |info| info.path);
             let message = if from == edge.to {
                 format!("`{}` brings names in from itself", path(from))
@@ -3753,25 +4158,28 @@ impl<'a> Checker<'a> {
             };
             self.refuse(from, edge.at, ids::USE_CIRCLE, message, ids::USE_CIRCLE.remedy());
         }
+        walked.order
     }
 
-    /// Phase 3: each file's `use`s.
-    fn bring_in(&mut self, paths: &HashMap<String, usize>) {
-        self.circles(paths);
-        let mut exports: Vec<HashMap<&'a str, Item>> = Vec::new();
+    /// Phase 3: each file's `use`s and `export use` re-exports, resolved in
+    /// topological dependency order.
+    #[inline(never)]
+    fn bring_in(&mut self, index: &ModuleIndex) {
+        let order = self.circles(index);
+        let mut exports: Vec<HashMap<&'a str, Exported>> = Vec::new();
         for file in self.meter.each(0..self.files.len()) {
-            let given = self.exports(file);
+            let given = self.files.get(file).map(|info| info.own_exports.clone()).unwrap_or_default();
             exports.push(given);
         }
-        for file in self.meter.each(0..self.files.len()) {
+        for file in self.meter.each(order) {
             let Some(syntax) = self.files.get(file).map(|info| info.syntax) else { continue };
             let mut scope = self.files.get(file).map(|info| info.scope.clone()).unwrap_or_default();
+            let mut file_exports = exports.get(file).cloned().unwrap_or_default();
             let mut brings_broken = false;
             let in_test_file = self.files.get(file).is_some_and(|info| info.test_file);
             let in_shipped = self.files.get(file).is_some_and(|info| info.shipped);
-            let in_external = self.files.get(file).is_some_and(|info| info.external);
             let here_path = self.files.get(file).map_or("", |info| info.path);
-            for used in self.meter.each(&syntax.uses) {
+            for (use_idx, used) in self.meter.each(syntax.uses.iter().enumerate()) {
                 // A test file gives nothing, known by the path's ending
                 // whether or not it is handed in: what the line names is
                 // broken. A test file's own `use` line is refused as what
@@ -3782,10 +4190,15 @@ impl<'a> Checker<'a> {
                     self.refuse(file, used.from.span, ids::USE_TEST_FILE, message, ids::USE_TEST_FILE.remedy());
                 }
                 brings_broken |= of_test_file;
-                let raw_from = paths.get(&used.from.text).copied().filter(|_| !of_test_file);
-                let blocked_local = in_external
-                    && raw_from.is_some_and(|to| self.files.get(to).is_some_and(|info| !info.is_library()));
-                let from = raw_from.filter(|_| !blocked_local);
+                let resolution = if of_test_file {
+                    &UseResolution::NotFound
+                } else {
+                    index.resolved(file, use_idx)
+                };
+                let from = match resolution {
+                    UseResolution::File(to) => Some(*to),
+                    _ => None,
+                };
                 // A file the reader refused as a whole gives every name
                 // brought in from it broken, and is refused nothing more.
                 let unread = from.and_then(|from| self.files.get(from)).is_some_and(|info| info.unread);
@@ -3834,124 +4247,151 @@ impl<'a> Checker<'a> {
                     }
                 }
                 if given.is_none() && !unread && !of_test_file {
-                    if blocked_local {
-                        let message = format!("external library `{here_path}` cannot import Experience file `{}`", used.from.text);
-                        self.refuse(file, used.from.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
-                    } else if used.from.text == crate::library::REMOVED_GOALS {
-                        let message = format!(
-                            "`{}` was removed: an Experience's goal is one line at the top of the root file, `{} \"$purchase_completed\" {} 14d`",
-                            crate::library::REMOVED_GOALS,
-                            words::GOAL,
-                            words::WITHIN
-                        );
-                        self.refuse(file, used.from.span, ids::GOAL_REMOVED, message, ids::GOAL_REMOVED.remedy());
-                    } else {
-                        let message = format!("no file handed in, and no library the compiler ships, is `{}`", used.from.text);
-                        self.refuse(file, used.from.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                    match resolution {
+                        UseResolution::BlockedLocal => {
+                            let message = format!("external library `{here_path}` cannot import Experience file `{}`", used.from.text);
+                            self.refuse(file, used.from.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                        }
+                        UseResolution::PrivateModule(pkg) => {
+                            let message = format!(
+                                "`{}` is a private module of package `{pkg}` and is not exported in its `nux.toml` `[exports]`",
+                                used.from.text
+                            );
+                            self.refuse(file, used.from.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                        }
+                        UseResolution::NotDirectDependency { importer, target } => {
+                            let message = format!(
+                                "package `{target}` is not a direct dependency of {importer}; add `{target}` under `[dependencies]` in `nux.toml`"
+                            );
+                            self.refuse(file, used.from.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                        }
+                        _ if used.from.text == crate::library::REMOVED_GOALS => {
+                            let message = format!(
+                                "`{}` was removed: an Experience's goal is one line at the top of the root file, `{} \"$purchase_completed\" {} 14d`",
+                                crate::library::REMOVED_GOALS,
+                                words::GOAL,
+                                words::WITHIN
+                            );
+                            self.refuse(file, used.from.span, ids::GOAL_REMOVED, message, ids::GOAL_REMOVED.remedy());
+                        }
+                        _ => {
+                            let message = format!("no file handed in, and no library the compiler ships, is `{}`", used.from.text);
+                            self.refuse(file, used.from.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                        }
                     }
                 }
-                for name in self.meter.each(&used.names) {
+                for use_name in self.meter.each(&used.names) {
+                    let imported = &use_name.name;
+                    let local = use_name.local();
                     if library_disallowed {
                         brings_broken = true;
                         let item = Item::Broken;
                         let declares = Declares::of(item);
-                        self.not_reserved(file, name, declares);
-                        scope.entry(name.text.as_str()).or_insert(item);
+                        self.not_reserved(file, local, declares);
+                        scope.entry(local.text.as_str()).or_insert(item);
+                        if used.exported {
+                            file_exports.entry(local.text.as_str()).or_insert(Exported::Item(item));
+                        }
                         continue;
                     }
-                    // External UI-kit libraries may hold theme-only, keyframes-only,
-                    // or haptic-only modules. When the module does not already export
-                    // a scoped declaration under `name`, allow explicit `use theme from "<lib>"`
-                    // or `use <keyframes|haptic> from "<lib>"` to load those program-global
-                    // declarations.
-                    if !unread
-                        && given.is_none_or(|g| !g.contains_key(name.text.as_str()))
-                        && let Some(from_file) = from
-                        && let Some(from_info) = self.files.get(from_file).filter(|info| info.external)
-                    {
-                        let imports_global = (name.text == words::THEME
-                            && self
-                                .meter
-                                .each(&from_info.syntax.declarations)
-                                .any(|d| matches!(d, syn::Declaration::Theme(_))))
-                            || self.meter.each(&from_info.syntax.declarations).any(|d| {
-                                matches!(d, syn::Declaration::Keyframes(k) if k.name.text == name.text)
-                                    || matches!(d, syn::Declaration::Haptic(h) if h.name.text == name.text)
-                            });
-                        if imports_global {
-                            continue;
-                        }
-                    }
-                    let item = match given {
-                        None => Item::Broken,
-                        Some(given) => match given.get(name.text.as_str()) {
-                            Some(item) => {
+                    let resolved_export = match given {
+                        None => Some(Exported::Item(Item::Broken)),
+                        Some(given) => match given.get(imported.text.as_str()).copied() {
+                            Some(Exported::Item(item)) => {
                                 if !library_catalog_refused
                                     && !in_shipped
                                     && !in_test_file
                                     && let Some((true, _, from_path)) = from_meta
-                                    && !self.catalog.admits_shipped_item(from_path, &name.text)
+                                    && !self.catalog.admits_shipped_item(from_path, &imported.text)
                                 {
                                     let message = format!(
                                         "`{}` from `{}` is not available in the `{}` catalog",
-                                        name.text, used.from.text, self.catalog.name
+                                        imported.text, used.from.text, self.catalog.name
                                     );
-                                    self.refuse(file, name.span, ids::CATALOG_LIBRARY_DISALLOWED, message, ids::CATALOG_LIBRARY_DISALLOWED.remedy());
+                                    self.refuse(file, imported.span, ids::CATALOG_LIBRARY_DISALLOWED, message, ids::CATALOG_LIBRARY_DISALLOWED.remedy());
                                     brings_broken = true;
-                                    Item::Broken
+                                    Some(Exported::Item(Item::Broken))
                                 } else {
-                                    brings_broken |= *item == Item::Broken;
-                                    *item
+                                    brings_broken |= item == Item::Broken;
+                                    Some(Exported::Item(item))
                                 }
+                            }
+                            Some(global @ (Exported::Theme(_) | Exported::Keyframes(_) | Exported::Haptic(_))) => {
+                                if let Some(alias) = &use_name.alias {
+                                    let message = format!(
+                                        "`{}` is a program-global declaration and cannot be renamed with `as {}`",
+                                        imported.text, alias.text
+                                    );
+                                    self.refuse(file, alias.span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
+                                }
+                                if used.exported {
+                                    file_exports.entry(imported.text.as_str()).or_insert(global);
+                                }
+                                None
                             }
                             None if lost => {
                                 brings_broken = true;
-                                Item::Broken
+                                Some(Exported::Item(Item::Broken))
                             }
                             None => {
-                                let message = format!("`{}` declares nothing named `{}`", used.from.text, name.text);
-                                // A name it declares, where it declares one;
-                                // declared there, where the file is not a
-                                // shipped or external library.
-                                let mut ways = Vec::new();
-                                if !given.is_empty() {
-                                    ways.push("bring in a name the file declares at its top".to_string());
+                                let is_private_decl = from
+                                    .and_then(|to| self.files.get(to))
+                                    .is_some_and(|info| {
+                                        info.declared.contains_key(imported.text.as_str())
+                                            || info.declared_globals.contains(imported.text.as_str())
+                                    });
+                                if is_private_decl {
+                                    let message = format!(
+                                        "`{}` is declared in `{}` without `export`, so other files cannot bring it in",
+                                        imported.text, used.from.text
+                                    );
+                                    self.refuse(file, imported.span, ids::USE_NOT_EXPORTED, message, ids::USE_NOT_EXPORTED.remedy());
+                                } else {
+                                    let message = format!("`{}` declares nothing named `{}`", used.from.text, imported.text);
+                                    let mut ways = Vec::new();
+                                    if !given.is_empty() {
+                                        ways.push("bring in a name the file declares at its top".to_string());
+                                    }
+                                    if !from.and_then(|from| self.files.get(from)).is_some_and(FileInfo::is_library) {
+                                        ways.push("declare this one at the top of that file".to_string());
+                                    }
+                                    let fix = Remedy::one_of(Written::UseNothing, "", &ways, ".");
+                                    self.refuse(file, imported.span, ids::NAME_UNKNOWN, message, fix);
                                 }
-                                if !from.and_then(|from| self.files.get(from)).is_some_and(FileInfo::is_library) {
-                                    ways.push("declare this one at the top of that file".to_string());
-                                }
-                                let fix = Remedy::one_of(Written::UseNothing, "", &ways, ".");
-                                self.refuse(file, name.span, ids::NAME_UNKNOWN, message, fix);
-                                Item::Broken
+                                Some(Exported::Item(Item::Broken))
                             }
                         },
                     };
+                    let Some(Exported::Item(item)) = resolved_export else {
+                        continue;
+                    };
                     let declares = Declares::of(item);
-                    self.not_reserved(file, name, declares);
-                    match scope.get(name.text.as_str()) {
+                    self.not_reserved(file, local, declares);
+                    match scope.get(local.text.as_str()) {
                         // A broken name never collides: what is read wins,
                         // whichever comes first.
                         Some(Item::Broken) => {
-                            scope.insert(name.text.as_str(), item);
+                            scope.insert(local.text.as_str(), item);
                         }
                         Some(_) if item == Item::Broken => {}
                         Some(&present) if present != item => {
-                            let message = format!("`{}` already names something in this file", name.text);
+                            let message = format!("`{}` already names something in this file", local.text);
                             let twice = ids::NAME_DECLARED_TWICE;
-                            // What to write in this `use`: the declaration
-                            // is read at its other places, so it is the `also`.
                             let fix = Remedy::here(Written::UseTwice, "Leave the name out of this `use`: in this file it names what the other declaration declares.");
                             let also = self
                                 .declared_at(present)
                                 .map(|(at, first)| Seen { file: at, at: first.span, note: format!("`{}` is declared here", first.text) })
                                 .into_iter() // unmetered: at most one
                                 .collect();
-                            self.raise(Raised { also, ..Raised::new(file, name.span, twice, message, fix) });
+                            self.raise(Raised { also, ..Raised::new(file, local.span, twice, message, fix) });
                         }
                         Some(_) => {}
                         None => {
-                            scope.insert(name.text.as_str(), item);
+                            scope.insert(local.text.as_str(), item);
                         }
+                    }
+                    if used.exported {
+                        file_exports.entry(local.text.as_str()).or_insert(Exported::Item(item));
                     }
                 }
             }
@@ -3959,11 +4399,15 @@ impl<'a> Checker<'a> {
             if let Some((shape, _)) = self.built_in {
                 scope.entry(words::FAILURE_SHAPE).or_insert(Item::Shape(shape));
             }
+            if let Some(slot) = exports.get_mut(file) {
+                *slot = file_exports;
+            }
             if let Some(info) = self.files.get_mut(file) {
                 info.scope = scope;
                 info.brings_broken = brings_broken;
             }
         }
+        self.index_tops();
     }
 
     // ---- Declared types ---------------------------------------------------

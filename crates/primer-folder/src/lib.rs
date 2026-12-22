@@ -40,9 +40,16 @@
     clippy::unimplemented
 )]
 
+pub mod package_graph;
 pub mod project_config;
 mod publication;
 
+pub use package_graph::{
+    BorrowedExternalPackages, ExternalPackageBuffers, LockedPackage, MAX_DEPENDENCY_DEPTH,
+    MAX_PACKAGE_FILES, MAX_RESOLVED_PACKAGES, OwnedExternalModule, PackageGraphError,
+    PackageResolver, PackageSnapshot, ResolvedPackageGraph, compute_package_sha256,
+    resolve_package_graph,
+};
 pub use publication::{
     BUNDLE_MANIFEST_SCHEMA, BundleManifestOptions, Drawn, DrawnKind, ENGINE_API_VERSION,
     MANIFEST_SCHEMA, Publication, Role, ShaderCompileSpec, Stored, Unread, WebDomFile,
@@ -53,8 +60,9 @@ pub use publication::{
 pub use scripted_resource_compiler::{RstbTargetProfile, ShaderGeometryKind, ShaderHookKind};
 pub use nux_machine::{HOLDOUT_VARIANT_ID, PlanExperiment, PlanExperimentVariant};
 pub use primer_compile::{
-    CapabilityAnnotation, CapabilityEffect, CatalogSpec, HostFeatures, PORTABLE_NUX_APP_ITEMS,
-    ShippedAdmission, is_valid_capability_id,
+    CapabilityAnnotation, CapabilityEffect, CatalogSpec, ExternalModule, HostFeatures,
+    PORTABLE_NUX_APP_ITEMS, ShippedAdmission, is_reserved_package_name, is_valid_capability_id,
+    is_valid_host_contract, is_valid_package_name,
 };
 pub use primer_plan::AdmissionBudget;
 pub use primer_plan::Goal;
@@ -142,7 +150,7 @@ pub fn is_nux_folder<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
 }
 
 /// Whether the folder whose files are at `paths` holds the configured Primer
-/// root `.pr` file (`[experience].root` in `nux.toml`, defaulting to `main.pr`).
+/// root `.pr` file (`[app].root` in `nux.toml`, defaulting to `main.pr`).
 pub fn is_nux_folder_with_config<'a>(
     paths: impl IntoIterator<Item = &'a str>,
     config: Option<&project_config::ProjectConfig>,
@@ -1176,7 +1184,7 @@ pub struct CompileOptions<'a> {
     pub budget: AdmissionBudget,
     /// Trusted host-only escape hatches (`hatch=`, `data-*`, and `[modules]`).
     pub host_features: HostFeatures<'a>,
-    /// Declared deployment targets from `nux.toml` `[experience].targets`.
+    /// Declared deployment targets from `nux.toml` `[app].targets`.
     pub targets: &'a [&'a str],
     /// Declared required capability allowlist from `nux.toml` `[capabilities].required`.
     pub declared_capabilities: Option<&'a [&'a str]>,

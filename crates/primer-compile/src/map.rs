@@ -2113,8 +2113,8 @@ fn map_shapes(program: &Checked, read: &[syn::Parsed], shape_types: &[Option<pri
         if let Some(parsed) = read.get(file_index) {
             for used in &parsed.file.uses {
                 let from = used.from.text.as_str();
-                for name in &used.names {
-                    let list = importers.entry((from, name.text.as_str())).or_default();
+                for item in &used.names {
+                    let list = importers.entry((from, item.name.text.as_str())).or_default();
                     if list.last().copied() != Some(fi) {
                         list.push(fi);
                     }

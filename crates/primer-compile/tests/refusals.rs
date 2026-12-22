@@ -497,7 +497,6 @@ fn an_edit_is_given_only_where_the_form_alone_decides_it() {
         ("foreign.plus_equals", component("  state n = 1\n  action a\n    n += 1\n")),
         ("foreign.const_keyword", component("  const total = 1\n")),
         ("foreign.var_keyword", component("  var count = 1\n")),
-        ("foreign.export_keyword", "export component App\n".to_string()),
         ("foreign.import_keyword", "import Level from \"levels\"\ncomponent App\n".to_string()),
     ];
     for (id, source) in none {

@@ -1,12 +1,9 @@
 == 148 whole-react-component (done.pr)
 
-done.pr:1:1 foreign.export_keyword
+done.pr:1:30 foreign.open_brace
   1 | export default function Done({ close }) {
-    | ^^^^^^
-  Nux has no `export`; every declaration at the top of a file can be brought in with `use`
-  fix: Leave out `export`.
+    |                              ^
+  Nux groups lines by indentation, not `{` and `}`
+  fix: Indent the lines of the block beneath its heading instead of wrapping them in `{` and `}`.
 
-foreign.export_keyword: Every declaration at the top of a file can be brought into another file with `use`; nothing marks it as shared.
-
-1 refusal. Read and checked; the plan is written once this is fixed.
-`nux explain foreign.export_keyword` shows a program refused with that id and the same program corrected.
+foreign.open_brace: Nux groups blocks by indentation, not curly braces.

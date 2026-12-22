@@ -778,7 +778,7 @@ fn init_toml_build_v2_reproducible_archive_and_verify_envelope() {
     fs::write(bad_toml_dir.join("main.pr"), "component App\n").unwrap();
     fs::write(
         bad_toml_dir.join("nux.toml"),
-        "[experience]\nroot = \"main\"\n\n[libraries]\n\"nux\" = \"./libs/nux\"\n",
+        "[app]\nroot = \"main\"\n\n[dependencies]\n\"nux\" = \"./libs/nux\"\n",
     )
     .unwrap();
     let (code, bad_out) = call(&["check", bad_toml_dir.to_str().unwrap()]);
@@ -796,7 +796,7 @@ fn init_toml_build_v2_reproducible_archive_and_verify_envelope() {
     .unwrap();
     fs::write(
         custom_dir.join("nux.toml"),
-        "[experience]\nroot = \"\\u0061pp\"\nbundle_id = \"com.acme.custom\"\nplatform = \"standalone\"\nversion = 1_000\n\n[signing]\nkey_env = \"NUX_TEST_TOML_SIGN_KEY\"\nkey_id = \"toml-2026\"\n",
+        "[app]\nroot = \"\\u0061pp\"\nbundle_id = \"com.acme.custom\"\nplatform = \"standalone\"\nversion = 1_000\n\n[signing]\nkey_env = \"NUX_TEST_TOML_SIGN_KEY\"\nkey_id = \"toml-2026\"\n",
     )
     .unwrap();
 

@@ -312,6 +312,7 @@ fn manifest_v1_v2_and_policy_enforcement() {
 
     let ok_policy = VerifyPolicy {
         expected_bundle_id: Some("com.acme.paywall".to_owned()),
+        expected_host: None,
         minimum_version: Some(5),
         now_unix_secs: parse_rfc3339_utc_secs("2026-12-19T23:59:59Z"),
         enforce_expiration: true,
@@ -1373,6 +1374,60 @@ fn v2_manifest_parses_capabilities_and_enforces_allowed_capabilities_policy() {
     let too_long_v2 = v2.replace("\"workspace/drafts\"", &format!("\"{too_long_lib}\""));
     assert!(matches!(
         parse_manifest(too_long_v2.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn v2_manifest_parses_host_and_package_lock_and_enforces_expected_host_policy() {
+    let plan = b"PRMP-lock";
+    let plan_sha = sha256_hex(plan);
+    let pkg_sha = "a".repeat(64);
+    let v2 = format!(
+        "{{\"assets\":[],\"bundleId\":\"com.acme.tool\",\"capabilities\":{{\"clientExterns\":[],\"entryEvents\":[],\"hasModel3d\":false,\"hasNativeShaders\":false,\"hasScripts\":false,\"libraries\":[\"workspace/drafts\"],\"requiredClientResources\":[]}},\"compiler\":{{\"name\":\"nux\",\"shaderTargets\":[\"all\"],\"version\":\"0.16.0\"}},\"createdAt\":\"2026-12-22T00:00:00Z\",\"expiresAt\":null,\"host\":\"nuxie/workspace@1\",\"minRuntime\":{{\"engineApi\":4,\"planFormat\":36}},\"mode\":\"standalone\",\"packageLock\":[{{\"dependencies\":[],\"host\":\"nuxie/workspace@1\",\"name\":\"workspace/drafts\",\"sha256\":\"{pkg_sha}\",\"version\":\"1.0.0\"}}],\"program\":{{\"contentType\":\"application/octet-stream\",\"key\":\"plan.bin\",\"sha256\":\"{plan_sha}\",\"sizeBytes\":{}}},\"schema\":\"{BUNDLE_MANIFEST_SCHEMA_V2}\",\"version\":1}}",
+        plan.len()
+    );
+    let parsed = parse_manifest(v2.as_bytes()).expect("valid packageLock manifest");
+    assert_eq!(parsed.host.as_deref(), Some("nuxie/workspace@1"));
+    assert_eq!(parsed.package_lock.len(), 1);
+    assert_eq!(parsed.package_lock[0].name, "workspace/drafts");
+    assert_eq!(parsed.package_lock[0].version, "1.0.0");
+    assert_eq!(parsed.package_lock[0].host.as_deref(), Some("nuxie/workspace@1"));
+    assert_eq!(parsed.package_lock[0].sha256, pkg_sha);
+
+    assert!(nux_bundle_verify::enforce_policy(
+        &parsed,
+        &VerifyPolicy {
+            expected_host: Some("nuxie/workspace@1".to_owned()),
+            ..VerifyPolicy::default()
+        }
+    )
+    .is_ok());
+    assert!(matches!(
+        nux_bundle_verify::enforce_policy(
+            &parsed,
+            &VerifyPolicy {
+                expected_host: Some("nux/device@1".to_owned()),
+                ..VerifyPolicy::default()
+            }
+        ),
+        Err(VerifyError::PolicyRejected(_))
+    ));
+
+    // Invalid host contract, invalid packageLock sha256, or reserved package name fail closed.
+    let bad_host = v2.replace("\"host\":\"nuxie/workspace@1\"", "\"host\":\"bad-host\"");
+    assert!(matches!(
+        parse_manifest(bad_host.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+    let bad_pkg_sha = v2.replace(&pkg_sha, "not-hex");
+    assert!(matches!(
+        parse_manifest(bad_pkg_sha.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+    let reserved_pkg = v2.replace("\"name\":\"workspace/drafts\"", "\"name\":\"nux/store\"");
+    assert!(matches!(
+        parse_manifest(reserved_pkg.as_bytes()),
         Err(VerifyError::InvalidManifest(_))
     ));
 }

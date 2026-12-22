@@ -143,7 +143,7 @@ fn edit_answered(
     right: &[File],
 ) -> Option<String> {
     let (prefixes, modules) = external_parts(libraries);
-    let external = ExternalPackages { prefixes: &prefixes, modules: &modules };
+    let external = ExternalPackages { prefixes: &prefixes, modules: &modules, ..Default::default() };
     let options = CheckOptions { assets, drawings, media: &[], external, catalog, declared_capabilities, ..CheckOptions::default() };
     let (edited, answer) = support::run_edit(handed, refusal, |files| compile_with_tests_options(files, options, root, &HEADER))?;
     let right: Vec<(String, String)> = right.iter().map(|File { path, text }| (path.to_string(), text.to_string())).collect();
@@ -163,7 +163,7 @@ fn wrong_answered(id: &str, example: &Example, right: &[File]) -> Option<String>
     let owned = padded(example);
     let handed: Vec<(&str, &str)> = owned.iter().map(|(path, text)| (*path, text.as_str())).collect();
     let (prefixes, modules) = external_parts(libraries);
-    let external = ExternalPackages { prefixes: &prefixes, modules: &modules };
+    let external = ExternalPackages { prefixes: &prefixes, modules: &modules, ..Default::default() };
     let catalog = catalog.unwrap_or_else(|| if *standalone { primer_compile::CatalogSpec::STANDALONE } else { primer_compile::CatalogSpec::HOSTED });
     let options = CheckOptions { assets, drawings, media: &[], external, catalog, declared_capabilities: *declared_capabilities, ..CheckOptions::default() };
     let refused = match compile_with_tests_options(&handed, options, root, &HEADER) {
@@ -222,7 +222,7 @@ fn each_kind_is_earned_by_its_own_row() {
             fail(problem);
         }
         let (prefixes, modules) = external_parts(libraries);
-        let external = ExternalPackages { prefixes: &prefixes, modules: &modules };
+        let external = ExternalPackages { prefixes: &prefixes, modules: &modules, ..Default::default() };
         let catalog = catalog.unwrap_or_else(|| if *standalone { primer_compile::CatalogSpec::STANDALONE } else { primer_compile::CatalogSpec::HOSTED });
         let options = CheckOptions { assets, drawings, media: &[], external, catalog, declared_capabilities: *declared_capabilities, ..CheckOptions::default() };
         match compile_with_tests_options(&handed(right), options, root, &HEADER) {

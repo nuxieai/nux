@@ -191,6 +191,11 @@ impl Said {
     pub(crate) fn path(&self) -> &str {
         &self.path
     }
+
+    /// Human-readable diagnostic message.
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 /// Says `said` to `out`, as JSON when `json`, and gives the exit code of a

@@ -64,10 +64,14 @@ fn call(args: &[&str]) -> (i32, String) {
     (code, String::from_utf8(out).expect("CLI output must be UTF-8"))
 }
 
-const STANDALONE_REFERENCE: [(&str, &str); 5] = [
+const STANDALONE_REFERENCE: [(&str, &str); 6] = [
     ("nux.toml", include_str!("../fixtures/standalone-reference/nux.toml")),
     ("main.pr", include_str!("../fixtures/standalone-reference/main.pr")),
     ("main.test.pr", include_str!("../fixtures/standalone-reference/main.test.pr")),
+    (
+        "libs/acme/nux.toml",
+        include_str!("../fixtures/standalone-reference/libs/acme/nux.toml"),
+    ),
     (
         "libs/acme/account.pr",
         include_str!("../fixtures/standalone-reference/libs/acme/account.pr"),

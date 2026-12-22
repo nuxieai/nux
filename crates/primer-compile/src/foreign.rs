@@ -1215,30 +1215,6 @@ shape Level
         },
     },
     Foreign {
-        form: "export",
-        found: &[Found::Declaration],
-        side: Side::Any,
-        nux: "",
-        write: Write::Never,
-        message: "Nux has no `export`; every declaration at the top of a file can be brought in with `use`",
-        named: "",
-        follows: &[],
-        kind: Kind {
-            id: "foreign.export_keyword",
-            unit: Unit::Place,
-            rule: "Every declaration at the top of a file can be brought into another file with `use`; nothing marks it as shared.",
-            fix: "Leave out `export`.",
-            wrong: wrong(main!("\
-export component App
-  state count = 1
-"), "export", 0, Stage::Reading),
-            right: main!("\
-component App
-  state count = 1
-"),
-        },
-    },
-    Foreign {
         form: "async",
         found: &[Found::Declaration],
         side: Side::Any,

@@ -1,7 +1,7 @@
 //! `target.web_only`: a Web-DOM-only construct (`popover`, `popovertarget`,
 //! `commandfor`/`command`, `font-variant-numeric`, `box-shadow` with `inset`,
 //! or desktop keyboard/pointer event handlers `key`/`keyup`/`dblclick`/`contextmenu`)
-//! used in a program whose `nux.toml` `[experience].targets` explicitly lists
+//! used in a program whose `nux.toml` `[app].targets` explicitly lists
 //! only native platforms (no `web:*` target).
 
 use std::borrow::Cow;
@@ -74,7 +74,7 @@ component Home
 pub(crate) const KIND: Kind = Kind {
     id: "target.web_only",
     rule: "Web-DOM-only features (`popover`, `popovertarget`, `commandfor`, `font-variant-numeric`, `inset` shadows, and `key`/`keyup`/`dblclick`/`contextmenu` events) do nothing on native-only targets.",
-    fix: "Add `\"web:web\"` to `[experience].targets` in `nux.toml`, or replace the web-only feature with a cross-platform Primer equivalent.",
+    fix: "Add `\"web:web\"` to `[app].targets` in `nux.toml`, or replace the web-only feature with a cross-platform Primer equivalent.",
     warned: Example {
         files: &[File { path: "main.pr", text: WARNED }],
         root: "main",

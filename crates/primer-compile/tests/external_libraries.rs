@@ -53,6 +53,7 @@ component Home
     let external = ExternalPackages {
         prefixes: &["acme"],
         modules: &[("acme/account", acme_account)],
+        ..Default::default()
     };
     let checked = check_in_with_packages(&[("main.pr", main)], &[], &[], &[], external, "main")
         .unwrap_or_else(|r| panic!("external package program should check clean: {r:#?}"));
@@ -141,6 +142,7 @@ component App
     let external = ExternalPackages {
         prefixes: &["acme"],
         modules: &[("acme/billing", acme_billing)],
+        ..Default::default()
     };
     let checked = check_in_with_packages(
         &[("main.pr", main_coexist), ("local_store.pr", local_store)],
@@ -234,6 +236,7 @@ send server ping(id: string): Done
     let external = ExternalPackages {
         prefixes: &["acme"],
         modules: &[("acme/nav", acme_nav)],
+        ..Default::default()
     };
     let checked = check_in_with_packages(
         &[("main.pr", main_server_dup), ("a.pr", a_srv), ("b.pr", b_srv)],
@@ -268,6 +271,7 @@ fn external_package_refuses_shadowing_local_imports_and_disallowed_declarations(
             ("acme/bad_tag", "tag spark  engine=\"Ellipse\"\n  size: number\n"),
             ("acme/bad_local_import", "use Helper from \"helper\"\nshape Box\n  v: Helper\n"),
         ],
+        ..Default::default()
     };
 
     // 1. Local Experience file under configured external prefix `acme/` is refused.
@@ -340,6 +344,7 @@ fn external_package_refuses_shadowing_local_imports_and_disallowed_declarations(
     let hijack = ExternalPackages {
         prefixes: &["nux", "nuxie"],
         modules: &[("nux/store", "shape FakeProduct\n  bogus: number\n")],
+        ..Default::default()
     };
     let hijack_main = "use FakeProduct from \"nux/store\"\ncomponent App\n";
     let hijack_err = check_in_with_packages(&[("main.pr", hijack_main)], &[], &[], &[], hijack, "main")
@@ -399,6 +404,7 @@ component Home
             ("kit/theme", kit_theme),
             ("kit/controls", kit_controls),
         ],
+        ..Default::default()
     };
 
     // 1. Default CustomerCloud + Mobile options admit UI-kit external libraries universally.
@@ -443,6 +449,7 @@ component Home
             ("kit/bad_tag", "tag spark  engine=\"Ellipse\"\n  size: number\n"),
             ("kit/bad_local", "use Helper from \"helper\"\ncomponent Bad\n  view\n    text \"x\"\n"),
         ],
+        ..Default::default()
     };
     let panel_opts = CheckOptions {
         external: bad_ext,
@@ -503,6 +510,7 @@ component Home
             ("kit/theme_only", "theme\n  ink = #111111\n"),
             ("kit/motion_only", "keyframes glow\n  0% opacity=0.5\n  100% opacity=1\n"),
         ],
+        ..Default::default()
     };
     let split_main = "\
 use theme from \"kit/theme_only\"
@@ -543,6 +551,7 @@ component Home
             "kit/shared",
             "style pulse\n  padding=4\n\nkeyframes pulse\n  0% opacity=0.5\n  100% opacity=1\n",
         )],
+        ..Default::default()
     };
     let shared_name_main = "\
 use pulse from \"kit/shared\"
@@ -716,6 +725,7 @@ component Home
             "helper/sneaky",
             "use Product, product from \"nux/store\"\nshape Wrap\n  p: Product\n",
         )],
+        ..Default::default()
     };
     let transitive_err = check_with_options(
         &[("main.pr", "use Wrap from \"helper/sneaky\"\ncomponent App\n")],
@@ -774,6 +784,7 @@ send client call_sibling(alias: string, op: string): Item
             ("workspace/ops", ws_ops),
             ("other/extra", "shape Extra\n  x: number\n"),
         ],
+        ..Default::default()
     };
 
     // Disallowed external prefix (`other/*`) is refused by `allowed_external_prefixes`.
@@ -932,6 +943,7 @@ component Home
             ("workspace/drafts", ops_lib),
             ("kit/banner", kit_lib),
         ],
+        ..Default::default()
     };
 
     // Omitting capabilities must fail closed even though `scope` is read
@@ -1000,6 +1012,7 @@ component UsedDeriveBadge
             ("workspace/drafts", ops_lib),
             ("kit/mixed", kit_lib),
         ],
+        ..Default::default()
     };
 
     // 1. Importing only `HarmlessBadge` from a module that also contains an unused
@@ -1187,6 +1200,7 @@ send client invoke(item: string)
             external: ExternalPackages {
                 prefixes: &["ops"],
                 modules: &[("ops/many", ops_lib)],
+                ..Default::default()
             },
             catalog: CatalogSpec::SANDBOXED,
             declared_capabilities: Some(&declared_refs),
@@ -1221,6 +1235,7 @@ send client invoke(item: string)
             external: ExternalPackages {
                 prefixes: &["many"],
                 modules: &modules,
+                ..Default::default()
             },
             catalog: CatalogSpec::SANDBOXED,
             declared_capabilities: Some(&[]),
@@ -1232,5 +1247,193 @@ send client invoke(item: string)
     assert!(
         over_libs_err.refusals.iter().any(|r| r.id == "limit.plan"),
         "expected limit.plan for >1024 imported libraries: {over_libs_err:#?}"
+    );
+}
+
+#[test]
+fn explicit_exports_reexports_aliases_root_packages_and_private_modules() {
+    use primer_compile::ExternalModule;
+
+    // 1. Explicit `export` privacy, `export use` re-exports (including `theme` & `keyframes`),
+    //    `use ... as ...` aliases (e.g. `use get as exp_get`), single-segment root package imports,
+    //    and relative intra-package imports (`./internal`, `../shared`).
+    let kit_tokens = "\
+export theme
+  ink = #111111
+  surface = #ffffff
+
+export keyframes fade_in
+  0% opacity=0
+  100% opacity=1
+";
+    let kit_internal = "\
+export fn bump(n: number): number = n + 1
+fn hidden_step(n: number): number = n + 99
+";
+    let kit_main = "\
+use bump from \"./internal\"
+export use theme, fade_in from \"./tokens\"
+
+export fn compute(n: number): number = bump(n) * 2
+fn local_only(n: number): number = n - 1
+";
+    let exp_api = "\
+// @capability experiences.read effect=read draft_required=false
+export source client get(id: string): string
+";
+    let draft_api = "\
+// @capability drafts.read effect=read draft_required=false
+export source client get(id: string): string
+";
+
+    let pkg_modules = [
+        ExternalModule {
+            specifier: "panelkit",
+            aliases: &["panelkit/main"],
+            package: "panelkit",
+            internal_path: "main",
+            public: true,
+            text: kit_main,
+        },
+        ExternalModule {
+            specifier: "panelkit/tokens",
+            aliases: &[],
+            package: "panelkit",
+            internal_path: "tokens",
+            public: false,
+            text: kit_tokens,
+        },
+        ExternalModule {
+            specifier: "panelkit/internal",
+            aliases: &[],
+            package: "panelkit",
+            internal_path: "internal",
+            public: false,
+            text: kit_internal,
+        },
+        ExternalModule {
+            specifier: "workspace/experiences",
+            aliases: &[],
+            package: "workspace/experiences",
+            internal_path: "main",
+            public: true,
+            text: exp_api,
+        },
+        ExternalModule {
+            specifier: "workspace/drafts",
+            aliases: &[],
+            package: "workspace/drafts",
+            internal_path: "main",
+            public: true,
+            text: draft_api,
+        },
+    ];
+    let root_direct: &[&str] = &["panelkit", "workspace/experiences", "workspace/drafts"];
+    let external = ExternalPackages {
+        prefixes: &["panelkit", "workspace/experiences", "workspace/drafts"],
+        modules: &[],
+        package_modules: &pkg_modules,
+        direct_dependencies: &[("", root_direct)],
+    };
+
+    let main_ok = "\
+use compute as doubled_bump, theme, fade_in from \"panelkit\"
+use get as exp_get from \"workspace/experiences\"
+use get as draft_get from \"workspace/drafts\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  resource exp_name = exp_get(id=\"exp_1\")
+  resource draft_name = draft_get(id=\"draft_1\")
+  derive score = doubled_bump(4)
+  on opened
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action done
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(exp_name=exp_name, draft_name=draft_name, close=done)
+
+component Home
+  props
+    exp_name: string
+    draft_name: string
+    close: action
+  view
+    column background-color=\"surface\" animation=\"fade_in 200ms\"
+      text exp_name color=\"ink\"
+      text draft_name color=\"ink\"
+      button press=close
+        text \"Done\"
+";
+    let checked = check_with_options(
+        &[("main.pr", main_ok)],
+        CheckOptions {
+            external,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["drafts.read", "experiences.read"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("aliased + re-exported package program must check clean:\n{}", r.text(&[("main.pr", main_ok)])));
+    assert_eq!(
+        checked.required_capabilities,
+        vec!["drafts.read", "experiences.read"]
+    );
+
+    // 2. Importing a non-exported declaration from a file with explicit `export` fails with `use.not_exported`.
+    let bad_private_decl = "\
+use local_only from \"panelkit\"
+
+component App
+  derive x = local_only(1)
+";
+    let err_decl = check_with_options(
+        &[("main.pr", bad_private_decl)],
+        CheckOptions {
+            external,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("unexported declaration must be refused");
+    assert!(
+        err_decl.refusals.iter().any(|r| r.id == "use.not_exported"),
+        "expected use.not_exported, got: {err_decl:#?}"
+    );
+
+    // 3. Importing a package-private module from outside `panelkit` is refused (`use.not_found` citing private module).
+    let bad_private_mod = "\
+use bump from \"panelkit/internal\"
+
+component App
+  derive x = bump(1)
+";
+    let err_mod = check_with_options(
+        &[("main.pr", bad_private_mod)],
+        CheckOptions {
+            external,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("private package module must be refused from outside package");
+    assert!(
+        err_mod
+            .refusals
+            .iter()
+            .any(|r| r.id == "use.not_found" && r.message.contains("private module")),
+        "expected private module refusal, got: {err_mod:#?}"
     );
 }
