@@ -1220,7 +1220,7 @@ pub(crate) fn make_solid_1x1_texture(
             label: Some(label),
             ..TextureDesc::default()
         })
-        .ok_or_else(|| format!("model3d fallback texture failed: {}", ctx.lastError()))?;
+        .ok_or_else(|| format!("{label} texture failed: {}", ctx.lastError()))?;
     let mut padded = vec![0u8; ROW_ALIGNMENT as usize];
     padded[0..4].copy_from_slice(&rgba);
     tex.upload(&TextureDataDesc {
@@ -1232,14 +1232,14 @@ pub(crate) fn make_solid_1x1_texture(
         height: 1,
         ..TextureDataDesc::default()
     })
-    .map_err(|e| format!("model3d fallback texture upload failed: {e:?}"))?;
+    .map_err(|e| format!("{label} texture upload failed: {e:?}"))?;
     let view = ctx
         .makeTextureView(&TextureViewDesc {
             texture: Some(&tex),
             mipCount: 1,
             ..TextureViewDesc::default()
         })
-        .ok_or_else(|| format!("model3d fallback texture view failed: {}", ctx.lastError()))?;
+        .ok_or_else(|| format!("{label} texture view failed: {}", ctx.lastError()))?;
     Ok((tex, view))
 }
 
