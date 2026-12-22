@@ -34054,6 +34054,45 @@ mod tests {
             assert!(scene.scroll_wheel(50.0, 40.0, 0.0, 25.0));
             scene.advance(0.016);
             assert!((scene.scrolls.scroll(sid).unwrap().offset_y - 70.0).abs() < 1.0);
+
+            // Active drag must stop moving immediately when overflow transitions to `hidden` mid-drag.
+            scene.pointer_down(50.0, 60.0);
+            let drag_start = scene.pointer_move(50.0, 35.0, 0.016);
+            assert!(drag_start.scroll_active.is_some());
+            scene.advance(0.016);
+            let offset_before_lock = scene.scrolls.scroll(sid).unwrap().offset_y;
+            let mut lock_mid_drag = NxcbBuilder::new();
+            lock_mid_drag
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2);
+            scene
+                .apply_command_buffer(&lock_mid_drag.finish())
+                .expect("lock mid-drag");
+            scene.advance(0.016);
+            let drag_after_lock = scene.pointer_move(50.0, 10.0, 0.016);
+            assert!(
+                drag_after_lock.scroll_active.is_none(),
+                "mid-drag switch to hidden must stop active scroll drag: {drag_after_lock:?}"
+            );
+            scene.pointer_up(50.0, 10.0);
+            scene.advance(0.016);
+            assert!(
+                (scene.scrolls.scroll(sid).unwrap().offset_y - offset_before_lock).abs() < 1.0,
+                "offset must stay locked at {offset_before_lock}, got {}",
+                scene.scrolls.scroll(sid).unwrap().offset_y
+            );
+
+            // Switching both axes to `clip` (not a scroll container) must reset offset back to 0.
+            let mut clip = NxcbBuilder::new();
+            clip.set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 1)
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 1);
+            scene.apply_command_buffer(&clip.finish()).expect("switch to clip");
+            scene.advance(0.016);
+            assert!(
+                scene.scrolls.scroll(sid).unwrap().offset_y.abs() < 1e-3,
+                "switching both axes to clip must reset scroll offset to 0, got {}",
+                scene.scrolls.scroll(sid).unwrap().offset_y
+            );
         }
     }
 }

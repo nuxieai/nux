@@ -1438,6 +1438,15 @@ impl LayoutTable {
         (sx, sy)
     }
 
+    /// Whether `id`'s computed CSS `overflow-x` or `overflow-y` establishes a
+    /// scroll container (`hidden`, `scroll`, or `auto` — not `visible` or `clip`).
+    #[inline]
+    pub fn box_is_scroll_container(&self, id: BoxId) -> bool {
+        let ox = self.css_slot_value(id, keys::OVERFLOW_X) as u8;
+        let oy = self.css_slot_value(id, keys::OVERFLOW_Y) as u8;
+        matches!(ox, 2..=4) || matches!(oy, 2..=4)
+    }
+
     /// Whether `id`'s CSS `overflow-x` or `overflow-y` clips its children.
     pub fn box_clips_overflow(&self, id: BoxId) -> bool {
         let (cx, cy) = self.box_overflow_axes(id);

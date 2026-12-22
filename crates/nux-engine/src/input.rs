@@ -1735,6 +1735,9 @@ impl InputTable {
                 let mut exceeded_slop = false;
                 for &sid in &self.scroll_chain {
                     if let Some(s) = scrolls.scroll(sid) {
+                        if !s.interactive {
+                            continue;
+                        }
                         let threshold = s.effective_threshold(platform);
                         if abs_dx >= threshold || abs_dy >= threshold {
                             exceeded_slop = true;
@@ -1744,6 +1747,9 @@ impl InputTable {
                         continue;
                     }
                     if let Some(s) = scrolls.scroll(sid) {
+                        if !s.interactive {
+                            continue;
+                        }
                         let threshold = s.effective_threshold(platform);
                         let single_x = s.direction.allows_x() && !s.direction.allows_y();
                         let single_y = s.direction.allows_y() && !s.direction.allows_x();
@@ -1816,7 +1822,7 @@ impl InputTable {
                         }
                         if scrolls
                             .scroll(sid)
-                            .is_some_and(|s| s.has_scroll_room(axis, delta_offset))
+                            .is_some_and(|s| s.interactive && s.has_scroll_room(axis, delta_offset))
                         {
                             picked = Some(sid);
                             break;
@@ -1875,6 +1881,7 @@ impl InputTable {
                                 continue;
                             }
                             if let Some(s) = scrolls.scroll(sid)
+                                && s.interactive
                                 && ((axis == 1 && s.can_scroll_x())
                                     || (axis == 0 && s.can_scroll_y()))
                             {
@@ -1940,60 +1947,67 @@ impl InputTable {
             {
                 let pixel_scale = scrolls.pixel_scale();
                 if let Some(s) = scrolls.scroll_mut(sid) {
-                    let threshold = s.effective_threshold(platform);
-                    // Subtract touch slop hysteresis on the threshold-crossing frame
-                    // (iOS `_removeHysteresisFromTranslation` / Android `ScrollView` line 816),
-                    // so content trails the finger instead of jumping forward by slop.
-                    let remove_slop = |total: f32, slop: f32| -> f32 {
-                        if total.abs() <= slop {
-                            0.0
+                    if !s.interactive {
+                        s.active_drag = false;
+                        s.touch_holding = false;
+                        self.scroll_drag_started = false;
+                        self.active_scroll = None;
+                    } else {
+                        let threshold = s.effective_threshold(platform);
+                        // Subtract touch slop hysteresis on the threshold-crossing frame
+                        // (iOS `_removeHysteresisFromTranslation` / Android `ScrollView` line 816),
+                        // so content trails the finger instead of jumping forward by slop.
+                        let remove_slop = |total: f32, slop: f32| -> f32 {
+                            if total.abs() <= slop {
+                                0.0
+                            } else {
+                                total - total.signum() * slop
+                            }
+                        };
+                        let move_x = if just_started {
+                            -remove_slop(total_dx, threshold)
                         } else {
-                            total - total.signum() * slop
-                        }
-                    };
-                    let move_x = if just_started {
-                        -remove_slop(total_dx, threshold)
-                    } else {
-                        -dx
-                    };
-                    let move_y = if just_started {
-                        -remove_slop(total_dy, threshold)
-                    } else {
-                        -dy
-                    };
-                    let mult = s.drag_multiplier;
-                    let step_x = if s.direction.allows_x() {
-                        move_x * mult
-                    } else {
-                        0.0
-                    };
-                    let step_y = if s.direction.allows_y() {
-                        move_y * mult
-                    } else {
-                        0.0
-                    };
-                    s.active_drag = true;
-                    // Velocity uses the incremental touch delta `(-dx, -dy)`.
-                    let vel_dx = if s.direction.allows_x() {
-                        -dx * mult
-                    } else {
-                        0.0
-                    };
-                    let vel_dy = if s.direction.allows_y() {
-                        -dy * mult
-                    } else {
-                        0.0
-                    };
-                    let _ = s.apply_scroll_delta_with_vel_for_platform(
-                        platform,
-                        step_x,
-                        step_y,
-                        vel_dx,
-                        vel_dy,
-                        dt,
-                        true,
-                        pixel_scale,
-                    );
+                            -dx
+                        };
+                        let move_y = if just_started {
+                            -remove_slop(total_dy, threshold)
+                        } else {
+                            -dy
+                        };
+                        let mult = s.drag_multiplier;
+                        let step_x = if s.direction.allows_x() {
+                            move_x * mult
+                        } else {
+                            0.0
+                        };
+                        let step_y = if s.direction.allows_y() {
+                            move_y * mult
+                        } else {
+                            0.0
+                        };
+                        s.active_drag = true;
+                        // Velocity uses the incremental touch delta `(-dx, -dy)`.
+                        let vel_dx = if s.direction.allows_x() {
+                            -dx * mult
+                        } else {
+                            0.0
+                        };
+                        let vel_dy = if s.direction.allows_y() {
+                            -dy * mult
+                        } else {
+                            0.0
+                        };
+                        let _ = s.apply_scroll_delta_with_vel_for_platform(
+                            platform,
+                            step_x,
+                            step_y,
+                            vel_dx,
+                            vel_dy,
+                            dt,
+                            true,
+                            pixel_scale,
+                        );
+                    }
                 }
             }
         }
@@ -2094,7 +2108,7 @@ impl InputTable {
                 !self.scroll_rejected.contains(&sid)
                     && scrolls
                         .scroll(sid)
-                        .is_some_and(|s| s.has_scroll_room(axis, delta_offset))
+                        .is_some_and(|s| s.interactive && s.has_scroll_room(axis, delta_offset))
             });
             if !scroll_has_room && !inner_drag_competes_axis(axis) {
                 self.cancel_scroll_and_drag_for_presentation(scrolls);

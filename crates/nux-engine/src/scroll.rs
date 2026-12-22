@@ -3239,8 +3239,13 @@ impl ScrollTable {
             .then(|| BoxId(tree.payload(vp_parent)))
             .filter(|&vp_box| layout.has_css_style(vp_box));
 
-            let css_viewport =
-                css_viewport_parent.filter(|&vp_box| layout.box_clips_overflow(vp_box));
+            let css_viewport = css_viewport_parent.filter(|&vp_box| {
+                if s.follows_viewport_overflow {
+                    layout.box_is_scroll_container(vp_box)
+                } else {
+                    layout.box_clips_overflow(vp_box)
+                }
+            });
 
             if let Some(vp_box) = css_viewport {
                 let vp = layout.solved_rect(vp_box);
@@ -3341,6 +3346,8 @@ impl ScrollTable {
                         s.direction = s.authored_direction;
                         s.interactive = false;
                         s.wheel_interactive = false;
+                        s.active_drag = false;
+                        s.touch_holding = false;
                         s.is_decelerating = false;
                     }
                 }
