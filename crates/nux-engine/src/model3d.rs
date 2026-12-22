@@ -415,6 +415,56 @@ impl Model3dTable {
         )
     }
 
+    fn update_existing_asset_alias(
+        &mut self,
+        asset_id: u32,
+        name: String,
+        rebind_models: bool,
+    ) -> Option<(Arc<Model>, bool)> {
+        let existing = self.assets.get_mut(&asset_id)?;
+        let mut alias_changed = existing.name != name;
+        if !existing.name.is_empty()
+            && existing.name != name
+            && self.asset_names.get(&existing.name) == Some(asset_id)
+        {
+            self.asset_names.remove(&existing.name);
+            alias_changed = true;
+        }
+        if !name.is_empty() {
+            let prev_owner = self.asset_names.insert(name.clone(), asset_id);
+            if prev_owner != Some(asset_id) {
+                alias_changed = true;
+            }
+        }
+        if alias_changed {
+            existing.name = name;
+        }
+        let model = Arc::clone(&existing.model);
+        if rebind_models {
+            self.rebind_live_models_for_asset(None);
+        }
+        Some((model, alias_changed))
+    }
+
+    fn rebind_live_models_for_asset(&mut self, changed_asset_id: Option<u32>) {
+        for m in &mut self.models {
+            if !m.alive {
+                continue;
+            }
+            if let Some(m_name) = m.asset_name.as_deref() {
+                let resolved = self.asset_names.get(m_name);
+                if m.asset_id != resolved || (changed_asset_id.is_some() && resolved == changed_asset_id) {
+                    m.asset_id = resolved;
+                    m.dirty = true;
+                    m.last_error = None;
+                }
+            } else if changed_asset_id.is_some() && m.asset_id == changed_asset_id {
+                m.dirty = true;
+                m.last_error = None;
+            }
+        }
+    }
+
     fn register_baked_asset_revision_inner(
         &mut self,
         asset_id: u32,
@@ -424,44 +474,13 @@ impl Model3dTable {
         rebind_models: bool,
     ) -> (Arc<Model>, bool) {
         if revision != 0
-            && let Some(existing) = self.assets.get_mut(&asset_id)
-            && existing.revision == revision
-            && Arc::ptr_eq(&existing.baked, &baked_asset.baked)
+            && self
+                .assets
+                .get(&asset_id)
+                .is_some_and(|e| e.revision == revision && Arc::ptr_eq(&e.baked, &baked_asset.baked))
+            && let Some(hit) = self.update_existing_asset_alias(asset_id, name.clone(), rebind_models)
         {
-            let mut alias_changed = existing.name != name;
-            if !existing.name.is_empty()
-                && existing.name != name
-                && self.asset_names.get(&existing.name) == Some(asset_id)
-            {
-                self.asset_names.remove(&existing.name);
-                alias_changed = true;
-            }
-            if !name.is_empty() {
-                let prev_owner = self.asset_names.insert(name.clone(), asset_id);
-                if prev_owner != Some(asset_id) {
-                    alias_changed = true;
-                }
-            }
-            if alias_changed {
-                existing.name = name;
-            }
-            let model = Arc::clone(&existing.model);
-            if rebind_models {
-                for m in &mut self.models {
-                    if !m.alive {
-                        continue;
-                    }
-                    if let Some(m_name) = m.asset_name.as_deref() {
-                        let resolved = self.asset_names.get(m_name);
-                        if m.asset_id != resolved {
-                            m.asset_id = resolved;
-                            m.dirty = true;
-                            m.last_error = None;
-                        }
-                    }
-                }
-            }
-            return (model, alias_changed);
+            return hit;
         }
 
         if let Some(prev) = self.assets.get(&asset_id)
@@ -491,22 +510,7 @@ impl Model3dTable {
             },
         );
         if rebind_models {
-            for m in &mut self.models {
-                if !m.alive {
-                    continue;
-                }
-                if let Some(m_name) = m.asset_name.as_deref() {
-                    let resolved = self.asset_names.get(m_name);
-                    if m.asset_id != resolved || resolved == Some(asset_id) {
-                        m.asset_id = resolved;
-                        m.dirty = true;
-                        m.last_error = None;
-                    }
-                } else if m.asset_id == Some(asset_id) {
-                    m.dirty = true;
-                    m.last_error = None;
-                }
-            }
+            self.rebind_live_models_for_asset(Some(asset_id));
         }
         (model, true)
     }
@@ -576,46 +580,27 @@ impl Model3dTable {
         glb_bytes: &[u8],
         revision: u64,
     ) -> Result<(Arc<Model>, bool), String> {
-        let name = name.into();
+        self.register_glb_asset_revision_with_status_inner(asset_id, name.into(), glb_bytes, revision)
+    }
+
+    fn register_glb_asset_revision_with_status_inner(
+        &mut self,
+        asset_id: u32,
+        name: String,
+        glb_bytes: &[u8],
+        revision: u64,
+    ) -> Result<(Arc<Model>, bool), String> {
         if revision != 0
-            && let Some(existing) = self.assets.get_mut(&asset_id)
-            && existing.revision == revision
+            && self
+                .assets
+                .get(&asset_id)
+                .is_some_and(|e| e.revision == revision)
+            && let Some(hit) = self.update_existing_asset_alias(asset_id, name.clone(), true)
         {
-            let mut alias_changed = existing.name != name;
-            if !existing.name.is_empty()
-                && existing.name != name
-                && self.asset_names.get(&existing.name) == Some(asset_id)
-            {
-                self.asset_names.remove(&existing.name);
-                alias_changed = true;
-            }
-            if !name.is_empty() {
-                let prev_owner = self.asset_names.insert(name.clone(), asset_id);
-                if prev_owner != Some(asset_id) {
-                    alias_changed = true;
-                }
-            }
-            if alias_changed {
-                existing.name = name;
-            }
-            let model = Arc::clone(&existing.model);
-            for m in &mut self.models {
-                if !m.alive {
-                    continue;
-                }
-                if let Some(m_name) = m.asset_name.as_deref() {
-                    let resolved = self.asset_names.get(m_name);
-                    if m.asset_id != resolved {
-                        m.asset_id = resolved;
-                        m.dirty = true;
-                        m.last_error = None;
-                    }
-                }
-            }
-            return Ok((model, alias_changed));
+            return Ok(hit);
         }
         let baked_asset = BakedModel3d::from_glb(glb_bytes)?;
-        Ok(self.register_baked_asset_revision_with_status(asset_id, name, baked_asset, revision))
+        Ok(self.register_baked_asset_revision_inner(asset_id, name, baked_asset, revision, true))
     }
 
     pub fn registered_asset(&self, asset_id: u32) -> Option<&RegisteredModel3dAsset> {

@@ -341,23 +341,20 @@ fn artboard_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
     if !matches!(key_slice, b"width" | b"height" | b"frameOrigin") {
         return push_cached_method(ctx, ARTBOARD_METHODS_KEY, key);
     }
-    enum ArtboardProp {
-        Num(f64),
-        Bool(bool),
-    }
-    let this = borrow_tagged(&cell, "Artboard")?;
-    let owner = Rc::clone(&this.owner);
-    let prop = with_lent_vm_result(ctx, || {
-        Ok(match key_slice {
-            b"width" => ArtboardProp::Num(f64::from(owner.artboard.width())),
-            b"height" => ArtboardProp::Num(f64::from(owner.artboard.height())),
-            _ => ArtboardProp::Bool(owner.artboard.frame_origin()),
-        })
-    })?;
-    drop(this);
-    match prop {
-        ArtboardProp::Num(v) => ctx.push(v)?,
-        ArtboardProp::Bool(v) => ctx.push(v)?,
+    let owner = Rc::clone(&borrow_tagged(&cell, "Artboard")?.owner);
+    if key_slice == b"frameOrigin" {
+        let origin = with_lent_vm_result(ctx, || Ok(owner.artboard.frame_origin()))?;
+        ctx.push(origin)?;
+    } else {
+        let is_width = key_slice == b"width";
+        let dim = with_lent_vm_result(ctx, || {
+            Ok(if is_width {
+                owner.artboard.width()
+            } else {
+                owner.artboard.height()
+            })
+        })?;
+        ctx.push(f64::from(dim))?;
     }
     Ok(1)
 }
@@ -738,46 +735,43 @@ fn node_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let Some(bytes) = userdata_tags::short_key_bytes(ctx, &key, b"worldTransform".len())? else {
         return push_cached_method(ctx, NODE_METHODS_KEY, key);
     };
-    enum NodeProp {
-        Num(f64),
-        Vec3([f32; 3]),
-        Mat2D(nux_render_api::Mat2D),
-        Children(Vec<nux_runtime::ScriptNode>, Option<Rc<ScriptedArtboardOwner>>),
-        Parent(Option<nux_runtime::ScriptNode>, Option<Rc<ScriptedArtboardOwner>>),
-        Paint(Option<nux_runtime::ScriptPaint>),
-        Method,
-    }
-    let prop = {
-        let this = borrow_tagged(&cell, "Node")?;
-        match bytes.as_slice() {
-            b"x" => NodeProp::Num(f64::from(this.node.x())),
-            b"y" => NodeProp::Num(f64::from(this.node.y())),
-            b"position" => NodeProp::Vec3([this.node.x(), this.node.y(), 0.0_f32]),
-            b"rotation" => NodeProp::Num(f64::from(this.node.rotation())),
-            b"scale" => NodeProp::Vec3([this.node.scale_x(), this.node.scale_y(), 0.0_f32]),
-            b"scaleX" => NodeProp::Num(f64::from(this.node.scale_x())),
-            b"scaleY" => NodeProp::Num(f64::from(this.node.scale_y())),
-            b"worldTransform" => NodeProp::Mat2D(this.node.world_transform()),
-            b"children" => NodeProp::Children(this.node.children(), this.owner.clone()),
-            b"parent" => NodeProp::Parent(this.node.parent(), this.owner.clone()),
-            b"paint" => NodeProp::Paint(this.node.paint()),
-            _ => NodeProp::Method,
+    match bytes.as_slice() {
+        b"x" | b"y" | b"rotation" | b"scaleX" | b"scaleY" => {
+            let v = {
+                let n = &borrow_tagged(&cell, "Node")?.node;
+                match bytes.as_slice() {
+                    b"x" => n.x(),
+                    b"y" => n.y(),
+                    b"rotation" => n.rotation(),
+                    b"scaleX" => n.scale_x(),
+                    _ => n.scale_y(),
+                }
+            };
+            ctx.push(f64::from(v))?;
+            Ok(1)
         }
-    };
-    match prop {
-        NodeProp::Num(v) => {
+        b"position" | b"scale" => {
+            let v = {
+                let n = &borrow_tagged(&cell, "Node")?.node;
+                if bytes.as_slice() == b"position" {
+                    [n.x(), n.y(), 0.0_f32]
+                } else {
+                    [n.scale_x(), n.scale_y(), 0.0_f32]
+                }
+            };
             ctx.push(v)?;
             Ok(1)
         }
-        NodeProp::Vec3(v) => {
-            ctx.push(v)?;
-            Ok(1)
-        }
-        NodeProp::Mat2D(transform) => {
+        b"worldTransform" => {
+            let transform = borrow_tagged(&cell, "Node")?.node.world_transform();
             push_mat2d(ctx, transform)?;
             Ok(1)
         }
-        NodeProp::Children(children, owner) => {
+        b"children" => {
+            let (children, owner) = {
+                let this = borrow_tagged(&cell, "Node")?;
+                (this.node.children(), this.owner.clone())
+            };
             let table = ctx.create_table()?;
             for (index, child) in (1_i64..).zip(children) {
                 let ud = create_tagged_userdata_vm(
@@ -793,28 +787,41 @@ fn node_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             ctx.push(table)?;
             Ok(1)
         }
-        NodeProp::Parent(Some(parent), owner) => push_tagged_userdata(
-            ctx,
-            ScriptedNode {
-                node: parent,
-                owner,
-            },
-            userdata_tags::NODE,
-        ),
-        NodeProp::Parent(None, _) => {
-            ctx.push(vm::Value::Nil)?;
-            Ok(1)
+        b"parent" => {
+            let (parent, owner) = {
+                let this = borrow_tagged(&cell, "Node")?;
+                (this.node.parent(), this.owner.clone())
+            };
+            match parent {
+                Some(parent) => push_tagged_userdata(
+                    ctx,
+                    ScriptedNode {
+                        node: parent,
+                        owner,
+                    },
+                    userdata_tags::NODE,
+                ),
+                None => {
+                    ctx.push(vm::Value::Nil)?;
+                    Ok(1)
+                }
+            }
         }
-        NodeProp::Paint(Some(paint)) => {
-            let ud = create_scripted_paint_data_vm(ctx, paint)?;
-            ctx.push(ud)?;
-            Ok(1)
+        b"paint" => {
+            let paint = borrow_tagged(&cell, "Node")?.node.paint();
+            match paint {
+                Some(paint) => {
+                    let ud = create_scripted_paint_data_vm(ctx, paint)?;
+                    ctx.push(ud)?;
+                    Ok(1)
+                }
+                None => {
+                    ctx.push(vm::Value::Nil)?;
+                    Ok(1)
+                }
+            }
         }
-        NodeProp::Paint(None) => {
-            ctx.push(vm::Value::Nil)?;
-            Ok(1)
-        }
-        NodeProp::Method => push_cached_method(ctx, NODE_METHODS_KEY, key),
+        _ => push_cached_method(ctx, NODE_METHODS_KEY, key),
     }
 }
 

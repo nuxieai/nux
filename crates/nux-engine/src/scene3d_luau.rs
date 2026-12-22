@@ -1495,6 +1495,18 @@ fn check_buf_count(
 }
 
 #[inline(never)]
+fn read_f32_le_chunk(chunk: &[u8], out: &mut [f32], nan_err: &str) -> Result<(), HostError> {
+    for (bytes, dst) in chunk.chunks_exact(4).zip(out.iter_mut()) {
+        let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if !v.is_finite() {
+            return Err(host_err(nan_err));
+        }
+        *dst = v;
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn extract_vec3_list_bytes(bytes: &[u8], max_elements: usize) -> Result<Vec<[f32; 3]>, HostError> {
     let count = check_buf_count(
         bytes.len(),
@@ -1505,13 +1517,9 @@ fn extract_vec3_list_bytes(bytes: &[u8], max_elements: usize) -> Result<Vec<[f32
     )?;
     let mut out = Vec::with_capacity(count);
     for chunk in bytes.chunks_exact(12) {
-        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        let z = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-            return Err(host_err("buffer contains non-finite vec3 component"));
-        }
-        out.push([x, y, z]);
+        let mut v = [0.0f32; 3];
+        read_f32_le_chunk(chunk, &mut v, "buffer contains non-finite vec3 component")?;
+        out.push(v);
     }
     Ok(out)
 }
@@ -1791,12 +1799,9 @@ fn extract_vec2_list(
                 )?;
                 let mut out = Vec::with_capacity(count);
                 for chunk in bytes.chunks_exact(8) {
-                    let u = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    let v = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                    if !u.is_finite() || !v.is_finite() {
-                        return Err(host_err("uv buffer contains non-finite value"));
-                    }
-                    out.push([u, v]);
+                    let mut uv = [0.0f32; 2];
+                    read_f32_le_chunk(chunk, &mut uv, "uv buffer contains non-finite value")?;
+                    out.push(uv);
                 }
                 Ok(out)
             })
@@ -1860,14 +1865,9 @@ fn extract_color_list(
                 )?;
                 let mut out = Vec::with_capacity(count);
                 for chunk in bytes.chunks_exact(16) {
-                    let r = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    let g = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                    let b = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-                    let a = f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-                    if !r.is_finite() || !g.is_finite() || !b.is_finite() || !a.is_finite() {
-                        return Err(host_err("color buffer contains non-finite value"));
-                    }
-                    out.push([r, g, b, a]);
+                    let mut rgba = [0.0f32; 4];
+                    read_f32_le_chunk(chunk, &mut rgba, "color buffer contains non-finite value")?;
+                    out.push(rgba);
                 }
                 Ok(out)
             })
@@ -2285,63 +2285,57 @@ fn material_set(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
                 ShaderUniformValue::Uint(f.max(0.0) as u32)
             }
             nux_render_api::UniformFieldKind::Bool => {
-                let b = if let Some(b) = ctx.arg_bool(3) {
-                    b
-                } else if let Some(n) = ctx.arg_f64(3) {
-                    n != 0.0
-                } else {
-                    false
-                };
+                let b = ctx
+                    .arg_bool(3)
+                    .or_else(|| ctx.arg_f64(3).map(|n| n != 0.0))
+                    .unwrap_or(false);
                 ShaderUniformValue::Bool(b)
             }
-            nux_render_api::UniformFieldKind::Vec2 => {
-                if let Some(v) = extract_vec3_arg_raw(ctx, 3, keys) {
-                    ShaderUniformValue::Vec2([v[0], v[1]])
-                } else if ctx.arg_table_has_metatable(3) {
+            nux_render_api::UniformFieldKind::Vec2
+            | nux_render_api::UniformFieldKind::Vec3
+            | nux_render_api::UniformFieldKind::Vec4
+            | nux_render_api::UniformFieldKind::Color => {
+                let raw = match kind {
+                    nux_render_api::UniformFieldKind::Vec2 => {
+                        extract_vec3_arg_raw(ctx, 3, keys)
+                            .map(|v| ShaderUniformValue::Vec2([v[0], v[1]]))
+                    }
+                    nux_render_api::UniformFieldKind::Vec3 => extract_vec3_arg_raw(ctx, 3, keys)
+                        .or_else(|| {
+                            extract_color_rgba_arg_raw(ctx, 3, keys).map(|c| [c[0], c[1], c[2]])
+                        })
+                        .map(ShaderUniformValue::Vec3),
+                    nux_render_api::UniformFieldKind::Vec4 => {
+                        extract_color_rgba_arg_raw(ctx, 3, keys).map(ShaderUniformValue::Vec4)
+                    }
+                    nux_render_api::UniformFieldKind::Color => {
+                        extract_color_rgba_arg_raw(ctx, 3, keys)
+                            .map(|c| ShaderUniformValue::Color(pack_rgba_u32(c)))
+                    }
+                    _ => None,
+                };
+                if let Some(v) = raw {
+                    v
+                } else if (kind == nux_render_api::UniformFieldKind::Vec2
+                    && ctx.arg_table_has_metatable(3))
+                    || (kind != nux_render_api::UniformFieldKind::Vec2 && ctx.arg_is_table(3))
+                {
                     return Ok(SetOutcome::NeedFallback {
                         field: field.to_owned(),
                         kind,
                     });
                 } else {
-                    return Err(host_err("Material3D:set expected vec2"));
-                }
-            }
-            nux_render_api::UniformFieldKind::Vec3 => {
-                if let Some(v) = extract_vec3_arg_raw(ctx, 3, keys).or_else(|| {
-                    extract_color_rgba_arg_raw(ctx, 3, keys).map(|c| [c[0], c[1], c[2]])
-                }) {
-                    ShaderUniformValue::Vec3(v)
-                } else if ctx.arg_is_table(3) {
-                    return Ok(SetOutcome::NeedFallback {
-                        field: field.to_owned(),
-                        kind,
-                    });
-                } else {
-                    return Err(host_err("Material3D:set expected vector/vec3"));
-                }
-            }
-            nux_render_api::UniformFieldKind::Vec4 => {
-                if let Some(c) = extract_color_rgba_arg_raw(ctx, 3, keys) {
-                    ShaderUniformValue::Vec4(c)
-                } else if ctx.arg_is_table(3) {
-                    return Ok(SetOutcome::NeedFallback {
-                        field: field.to_owned(),
-                        kind,
-                    });
-                } else {
-                    return Err(host_err("Material3D:set expected color or vec4"));
-                }
-            }
-            nux_render_api::UniformFieldKind::Color => {
-                if let Some(c) = extract_color_rgba_arg_raw(ctx, 3, keys) {
-                    ShaderUniformValue::Color(pack_rgba_u32(c))
-                } else if ctx.arg_is_table(3) {
-                    return Ok(SetOutcome::NeedFallback {
-                        field: field.to_owned(),
-                        kind,
-                    });
-                } else {
-                    return Err(host_err("Material3D:set expected Color"));
+                    let msg = match kind {
+                        nux_render_api::UniformFieldKind::Vec2 => "Material3D:set expected vec2",
+                        nux_render_api::UniformFieldKind::Vec3 => {
+                            "Material3D:set expected vector/vec3"
+                        }
+                        nux_render_api::UniformFieldKind::Vec4 => {
+                            "Material3D:set expected color or vec4"
+                        }
+                        _ => "Material3D:set expected Color",
+                    };
+                    return Err(host_err(msg));
                 }
             }
         };
@@ -2925,18 +2919,28 @@ fn entity_world_bounds(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     Ok(1)
 }
 
-fn entity_set_visible(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+#[inline(never)]
+fn entity_set_bool_flag(ctx: &mut HostCtx<'_>, which: u8) -> Result<usize, HostError> {
     let state = host_state(ctx)?;
     let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
         return Ok(0);
     };
-    let vis = ctx.arg_bool(2).unwrap_or(true);
+    let v = ctx.arg_bool(2).unwrap_or(true);
     let mut w = state.world.borrow_mut();
     if w.entity_alive(h) {
-        w.visible[h.slot as usize] = vis;
+        let slot = h.slot as usize;
+        match which {
+            0 => w.visible[slot] = v,
+            1 => w.cast_shadow[slot] = v,
+            _ => w.receive_shadow[slot] = v,
+        }
         w.dirty_render = true;
     }
     Ok(0)
+}
+
+fn entity_set_visible(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    entity_set_bool_flag(ctx, 0)
 }
 
 fn entity_visible(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
@@ -2950,31 +2954,11 @@ fn entity_visible(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
 }
 
 fn entity_set_cast_shadow(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
-    let state = host_state(ctx)?;
-    let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
-        return Ok(0);
-    };
-    let v = ctx.arg_bool(2).unwrap_or(true);
-    let mut w = state.world.borrow_mut();
-    if w.entity_alive(h) {
-        w.cast_shadow[h.slot as usize] = v;
-        w.dirty_render = true;
-    }
-    Ok(0)
+    entity_set_bool_flag(ctx, 1)
 }
 
 fn entity_set_receive_shadow(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
-    let state = host_state(ctx)?;
-    let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
-        return Ok(0);
-    };
-    let v = ctx.arg_bool(2).unwrap_or(true);
-    let mut w = state.world.borrow_mut();
-    if w.entity_alive(h) {
-        w.receive_shadow[h.slot as usize] = v;
-        w.dirty_render = true;
-    }
-    Ok(0)
+    entity_set_bool_flag(ctx, 2)
 }
 
 fn entity_set_tag(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
@@ -3588,12 +3572,18 @@ fn batch_set_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     Ok(0)
 }
 
-fn batch_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+#[inline(never)]
+fn batch_get_count(ctx: &mut HostCtx<'_>, max: bool) -> Result<usize, HostError> {
     let state = host_state(ctx)?;
     let count = read_batch_handle_arg(ctx, 1, &state.mts.keys).map_or(0.0, |h| {
         let w = state.world.borrow();
         if w.batch_alive(h) {
-            w.batches[h.slot as usize].active_count as f64
+            let b = &w.batches[h.slot as usize];
+            if max {
+                b.max_count as f64
+            } else {
+                b.active_count as f64
+            }
         } else {
             0.0
         }
@@ -3602,18 +3592,12 @@ fn batch_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     Ok(1)
 }
 
+fn batch_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    batch_get_count(ctx, false)
+}
+
 fn batch_max_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
-    let state = host_state(ctx)?;
-    let max_c = read_batch_handle_arg(ctx, 1, &state.mts.keys).map_or(0.0, |h| {
-        let w = state.world.borrow();
-        if w.batch_alive(h) {
-            w.batches[h.slot as usize].max_count as f64
-        } else {
-            0.0
-        }
-    });
-    ctx.push(max_c)?;
-    Ok(1)
+    batch_get_count(ctx, true)
 }
 
 #[inline(never)]
@@ -3810,32 +3794,31 @@ fn batch_set_material(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     Ok(0)
 }
 
-fn batch_set_visible(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+fn batch_set_bool_flag(ctx: &mut HostCtx<'_>, cast_shadow: bool) -> Result<usize, HostError> {
     let state = host_state(ctx)?;
     let Some(h) = read_batch_handle_arg(ctx, 1, &state.mts.keys) else {
         return Ok(0);
     };
-    let vis = ctx.arg_bool(2).unwrap_or(true);
+    let val = ctx.arg_bool(2).unwrap_or(true);
     let mut w = state.world.borrow_mut();
     if w.batch_alive(h) {
-        w.batches[h.slot as usize].visible = vis;
+        let b = &mut w.batches[h.slot as usize];
+        if cast_shadow {
+            b.cast_shadow = val;
+        } else {
+            b.visible = val;
+        }
         w.dirty_render = true;
     }
     Ok(0)
 }
 
+fn batch_set_visible(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    batch_set_bool_flag(ctx, false)
+}
+
 fn batch_set_cast_shadow(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
-    let state = host_state(ctx)?;
-    let Some(h) = read_batch_handle_arg(ctx, 1, &state.mts.keys) else {
-        return Ok(0);
-    };
-    let cs = ctx.arg_bool(2).unwrap_or(true);
-    let mut w = state.world.borrow_mut();
-    if w.batch_alive(h) {
-        w.batches[h.slot as usize].cast_shadow = cs;
-        w.dirty_render = true;
-    }
-    Ok(0)
+    batch_set_bool_flag(ctx, true)
 }
 
 fn batch_destroy(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
@@ -4934,12 +4917,24 @@ fn scene_index(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
         return Ok(1);
     };
     match field {
-        SceneField::Width => ctx.push(f64::from(state.world.borrow().width))?,
-        SceneField::Height => ctx.push(f64::from(state.world.borrow().height))?,
-        SceneField::PixelRatio => ctx.push(f64::from(state.world.borrow().pixel_ratio))?,
+        SceneField::Width
+        | SceneField::Height
+        | SceneField::PixelRatio
+        | SceneField::Time
+        | SceneField::Dt => {
+            let v = {
+                let w = state.world.borrow();
+                match field {
+                    SceneField::Width => w.width,
+                    SceneField::Height => w.height,
+                    SceneField::PixelRatio => w.pixel_ratio,
+                    SceneField::Time => w.elapsed_time,
+                    _ => w.last_dt,
+                }
+            };
+            ctx.push(f64::from(v))?;
+        }
         SceneField::ReducedMotion => ctx.push(state.world.borrow().reduced_motion)?,
-        SceneField::Time => ctx.push(f64::from(state.world.borrow().elapsed_time))?,
-        SceneField::Dt => ctx.push(f64::from(state.world.borrow().last_dt))?,
         SceneField::Camera => {
             let cam = state.camera_table.borrow().clone();
             match cam {

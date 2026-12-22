@@ -16,7 +16,7 @@
 
 use crate::ids::{ReadId, RowId};
 use crate::limits::{MAX_MUTATIONS, MAX_READS};
-use crate::load::{LoadError, Malformed, Meter, Needs, Problem, Provides, Table, malformed, sort_work};
+use crate::load::{LoadError, LoadResult, Meter, Needs, Problem, Provides, Table, malformed, sort_work};
 use crate::tables::{AnsweredBy, Mode, Place, PlanKind, Tables, TypeKind};
 
 /// Every source, and every declaration with an answer type, that the plan
@@ -28,13 +28,11 @@ pub(crate) fn check_needed_externs(t: &Tables, provides: &Provides, meter: &mut 
     if t.externs.is_empty() {
         return Ok(());
     }
-    meter
-        .charge(t.strings.len().saturating_mul(2), Table::Externs, 0)
-        .map_err(LoadError::Malformed)?;
+    meter.charge_load(t.strings.len().saturating_mul(2), Table::Externs, 0)?;
     // One mark per string and place.
     let mut looked_up = vec![[false; 2]; t.strings.len()];
     for (row, ext) in t.externs.iter().enumerate() {
-        meter.charge(1, Table::Externs, row).map_err(LoadError::Malformed)?;
+        meter.charge_load(1, Table::Externs, row)?;
         // A told send is delivered, not performed; a source is always asked.
         if ext.answer.is_none() && !ext.source {
             continue;
@@ -54,7 +52,7 @@ pub(crate) fn check_needed_externs(t: &Tables, provides: &Provides, meter: &mut 
         }
         *seen = true;
         let compared = name.len().saturating_add(1).saturating_mul(provides.externs.len().max(1));
-        meter.charge(compared, Table::Externs, row).map_err(LoadError::Malformed)?;
+        meter.charge_load(compared, Table::Externs, row)?;
         if !provides.performs(name, ext.place) {
             return Err(LoadError::Needs(Needs::Extern {
                 name: name.to_owned(),
@@ -75,7 +73,7 @@ pub(crate) fn check_needed_externs(t: &Tables, provides: &Provides, meter: &mut 
 /// rows' names are sorted together, an entry before the rows of its name,
 /// the sort charged the longest name's length per comparison, as
 /// `check_answered_once` charges, and each row's comparison its name's.
-fn check_steps_rows(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+fn check_steps_rows(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     if t.header.kind != PlanKind::Server {
         return Ok(());
     }
@@ -105,8 +103,8 @@ fn check_steps_rows(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
         meter.charge(name.len().saturating_add(1), Table::Externs, row)?;
         let steps = t.externs.get(row).is_some_and(|ext| ext.by == AnsweredBy::Steps);
         match (answered == Some(name), steps) {
-            (true, false) => return Err(malformed(Table::Externs, row, "by", Problem::NotSteps)),
-            (false, true) => return Err(malformed(Table::Externs, row, "by", Problem::StepsUnanswered)),
+            (true, false) => return meter.fail(Table::Externs, row, "by", Problem::NotSteps),
+            (false, true) => return meter.fail(Table::Externs, row, "by", Problem::StepsUnanswered),
             _ => {}
         }
     }
@@ -135,119 +133,112 @@ fn shape_len(t: &Tables, ty: crate::ids::TypeId) -> Option<u32> {
 /// are checked with every other body (`load::bodies`). A `prepared` row
 /// names a read with no `when` that asks a `server` source, strictly
 /// ascending by read, at most one for each read.
-pub(crate) fn check_extern_rows(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+pub(crate) fn check_extern_rows(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     let strings = t.strings.len();
     let types = t.types.len();
-    let need = |ok: bool, table: Table, row: usize, field: &'static str| {
-        if ok {
-            Ok(())
-        } else {
-            Err(malformed(table, row, field, Problem::OutOfRange))
-        }
-    };
 
     for (row, ext) in t.externs.iter().enumerate() {
         meter.charge(1, Table::Externs, row)?;
-        need(ext.name.index() < strings, Table::Externs, row, "name")?;
-        need(ext.params.index() < types, Table::Externs, row, "params")?;
+        meter.need(ext.name.index() < strings, Table::Externs, row, "name")?;
+        meter.need(ext.params.index() < types, Table::Externs, row, "params")?;
         if shape_len(t, ext.params).is_none() {
-            return Err(malformed(Table::Externs, row, "params", Problem::WrongKind));
+            return meter.fail(Table::Externs, row, "params", Problem::WrongKind);
         }
         if let Some(answer) = ext.answer {
-            need(answer.index() < types, Table::Externs, row, "answer")?;
+            meter.need(answer.index() < types, Table::Externs, row, "answer")?;
             if !ext.source && shape_len(t, answer).is_none() {
-                return Err(malformed(Table::Externs, row, "answer", Problem::WrongKind));
+                return meter.fail(Table::Externs, row, "answer", Problem::WrongKind);
             }
         }
         match ext.by {
             AnsweredBy::App => {}
             AnsweredBy::Steps if ext.place != Place::Server => {
-                return Err(malformed(Table::Externs, row, "by", Problem::StepsNotOnServer));
+                return meter.fail(Table::Externs, row, "by", Problem::StepsNotOnServer);
             }
             AnsweredBy::Steps => {}
             AnsweredBy::Library(path) => match t.string(path) {
-                None => return Err(malformed(Table::Externs, row, "by", Problem::OutOfRange)),
-                Some("") => return Err(malformed(Table::Externs, row, "by", Problem::EmptyPath)),
+                None => return meter.fail(Table::Externs, row, "by", Problem::OutOfRange),
+                Some("") => return meter.fail(Table::Externs, row, "by", Problem::EmptyPath),
                 Some(_) => {}
             },
         }
     }
     check_steps_rows(t, meter)?;
     if t.reads.len() > MAX_READS as usize {
-        return Err(malformed(Table::Reads, MAX_READS as usize, "size", Problem::TooLarge));
+        return meter.fail(Table::Reads, MAX_READS as usize, "size", Problem::TooLarge);
     }
     let mut before = 0u32;
     for (row, read) in t.reads.iter().enumerate() {
         meter.charge(1, Table::Reads, row)?;
-        need(read.name.index() < strings, Table::Reads, row, "name")?;
+        meter.need(read.name.index() < strings, Table::Reads, row, "name")?;
         let declared = match t.externs.get(read.source.index()) {
             Some(ext) if ext.source => ext.answer,
-            Some(_) => return Err(malformed(Table::Reads, row, "source", Problem::WrongKind)),
-            None => return Err(malformed(Table::Reads, row, "source", Problem::OutOfRange)),
+            Some(_) => return meter.fail(Table::Reads, row, "source", Problem::WrongKind),
+            None => return meter.fail(Table::Reads, row, "source", Problem::OutOfRange),
         };
         match (declared, read.answer) {
             (Some(_), None) => {}
-            (None, Some(own)) => need(own.index() < types, Table::Reads, row, "answer")?,
-            (Some(_), Some(_)) | (None, None) => return Err(malformed(Table::Reads, row, "answer", Problem::ReadAnswer)),
+            (None, Some(own)) => meter.need(own.index() < types, Table::Reads, row, "answer")?,
+            (Some(_), Some(_)) | (None, None) => return meter.fail(Table::Reads, row, "answer", Problem::ReadAnswer),
         }
         // Worked out in row order in each pass over the derives.
-        need(read.position as usize <= t.derives.len(), Table::Reads, row, "position")?;
+        meter.need(read.position as usize <= t.derives.len(), Table::Reads, row, "position")?;
         if read.position < before {
-            return Err(malformed(Table::Reads, row, "position", Problem::OutOfOrder));
+            return meter.fail(Table::Reads, row, "position", Problem::OutOfOrder);
         }
         before = read.position;
     }
     if t.prepared.len() > MAX_READS as usize {
-        return Err(malformed(Table::Prepared, MAX_READS as usize, "size", Problem::TooLarge));
+        return meter.fail(Table::Prepared, MAX_READS as usize, "size", Problem::TooLarge);
     }
     let mut last: Option<ReadId> = None;
     for (row, prepared) in t.prepared.iter().enumerate() {
         meter.charge(1, Table::Prepared, row)?;
         let Some(read) = t.reads.get(prepared.read.index()) else {
-            return Err(malformed(Table::Prepared, row, "read", Problem::OutOfRange));
+            return meter.fail(Table::Prepared, row, "read", Problem::OutOfRange);
         };
         // Made ahead of time, so asked always and by the server.
         let server = t.externs.get(read.source.index()).is_some_and(|ext| ext.place == Place::Server);
         if read.when.is_some() || !server {
-            return Err(malformed(Table::Prepared, row, "read", Problem::WrongKind));
+            return meter.fail(Table::Prepared, row, "read", Problem::WrongKind);
         }
         if last.is_some_and(|last| prepared.read <= last) {
-            return Err(malformed(Table::Prepared, row, "read", Problem::OutOfOrder));
+            return meter.fail(Table::Prepared, row, "read", Problem::OutOfOrder);
         }
         last = Some(prepared.read);
     }
     if t.mutations.len() > MAX_MUTATIONS as usize {
-        return Err(malformed(Table::Mutations, MAX_MUTATIONS as usize, "size", Problem::TooLarge));
+        return meter.fail(Table::Mutations, MAX_MUTATIONS as usize, "size", Problem::TooLarge);
     }
     for (row, mutation) in t.mutations.iter().enumerate() {
         meter.charge(1, Table::Mutations, row)?;
-        need(mutation.name.index() < strings, Table::Mutations, row, "name")?;
-        need(mutation.ty.index() < types, Table::Mutations, row, "type")?;
+        meter.need(mutation.name.index() < strings, Table::Mutations, row, "name")?;
+        meter.need(mutation.ty.index() < types, Table::Mutations, row, "type")?;
         if t.header.kind != PlanKind::Server && shape_len(t, mutation.ty).is_none() {
-            return Err(malformed(Table::Mutations, row, "type", Problem::WrongKind));
+            return meter.fail(Table::Mutations, row, "type", Problem::WrongKind);
         }
         if let Some(then) = mutation.then {
-            need(then.index() < t.actions.len(), Table::Mutations, row, "then")?;
+            meter.need(then.index() < t.actions.len(), Table::Mutations, row, "then")?;
             if mutation.mode == Mode::Parallel {
-                return Err(malformed(Table::Mutations, row, "then", Problem::ParallelThen));
+                return meter.fail(Table::Mutations, row, "then", Problem::ParallelThen);
             }
             if t.params(then).is_none_or(|params| !params.is_empty()) {
-                return Err(malformed(Table::Mutations, row, "then", Problem::WrongCount));
+                return meter.fail(Table::Mutations, row, "then", Problem::WrongCount);
             }
         }
-        need(mutation.refreshes.within(t.refreshes.len()), Table::Mutations, row, "refreshes")?;
+        meter.need(mutation.refreshes.within(t.refreshes.len()), Table::Mutations, row, "refreshes")?;
         let mut last: Option<ReadId> = None;
         for refresh in mutation.refreshes.iter() {
             meter.charge(1, Table::Mutations, row)?;
             let Some(refreshed) = t.refreshes.get(refresh.index()) else {
-                return Err(malformed(Table::Mutations, row, "refreshes", Problem::OutOfRange));
+                return meter.fail(Table::Mutations, row, "refreshes", Problem::OutOfRange);
             };
             if refreshed.mutation.index() != row {
-                return Err(malformed(Table::Mutations, row, "refreshes", Problem::NotOwned));
+                return meter.fail(Table::Mutations, row, "refreshes", Problem::NotOwned);
             }
-            need(refreshed.read.index() < t.reads.len(), Table::Refreshes, refresh.index(), "read")?;
+            meter.need(refreshed.read.index() < t.reads.len(), Table::Refreshes, refresh.index(), "read")?;
             if last.is_some_and(|last| refreshed.read <= last) {
-                return Err(malformed(Table::Mutations, row, "refreshes", Problem::OutOfOrder));
+                return meter.fail(Table::Mutations, row, "refreshes", Problem::OutOfOrder);
             }
             last = Some(refreshed.read);
         }
@@ -263,7 +254,7 @@ pub(crate) fn check_extern_rows(t: &Tables, meter: &mut Meter) -> Result<(), Mal
                 row >= start && mutation.refreshes.end().is_some_and(|end| row < end as usize)
             });
         if !owned {
-            return Err(malformed(Table::Refreshes, row, "mutation", Problem::NotOwned));
+            return meter.fail(Table::Refreshes, row, "mutation", Problem::NotOwned);
         }
     }
     Ok(())

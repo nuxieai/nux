@@ -30,7 +30,7 @@
 
 use crate::flow::{ArmRoute, ElementAt, EngineValue, FollowRef, MotionTarget, RegionKind, Seat, Shows, When};
 use crate::ids::{ArmId, BindingId, ComponentId, ElementId, ExitAnimationId, MotionId, ObjectId, RegionId, RowId};
-use crate::load::{Malformed, Meter, Problem, Table, malformed};
+use crate::load::{LoadResult, Meter, Problem, Table};
 use crate::property::ValueKind;
 use crate::tables::{Tables, search_steps};
 
@@ -67,7 +67,104 @@ impl Made {
     }
 }
 
-pub(crate) fn check_elements(t: &Tables, meter: &mut Meter) -> Result<(Made, Vec<bool>), Malformed> {
+#[inline(never)]
+fn check_engine_value(
+    t: &Tables,
+    value: &EngineValue,
+    max_obj: Option<u32>,
+    table: Table,
+    row: usize,
+    meter: &mut Meter,
+) -> LoadResult<()> {
+    match value {
+        EngineValue::Number(number) if !number.is_finite() => meter.fail(table, row, "value", Problem::NotFinite),
+        EngineValue::Text(text) | EngineValue::Asset(text) if text.index() >= t.strings.len() => {
+            meter.fail(table, row, "value", Problem::OutOfRange)
+        }
+        EngineValue::Object(position) => match max_obj {
+            None => meter.fail(table, row, "value", Problem::WrongKind),
+            Some(limit) if *position >= limit => meter.fail(table, row, "value", Problem::OutOfRange),
+            Some(_) => Ok(()),
+        },
+        EngineValue::Number(_)
+        | EngineValue::Unsigned(_)
+        | EngineValue::Bool(_)
+        | EngineValue::Color(_)
+        | EngineValue::Text(_)
+        | EngineValue::Asset(_)
+        | EngineValue::Bytes(_) => Ok(()),
+    }
+}
+
+#[inline(never)]
+fn check_inline_arm(t: &Tables, arm_id: ArmId, component: ComponentId, table: Table, row: usize, meter: &mut Meter) -> LoadResult<()> {
+    let Some(arm) = t.arms.get(arm_id.index()) else {
+        return meter.fail(table, row, "arm", Problem::OutOfRange);
+    };
+    let Some(region) = t.regions.get(arm.region.index()) else {
+        return meter.fail(table, row, "arm", Problem::OutOfRange);
+    };
+    if region.component != component {
+        return meter.fail(table, row, "arm", Problem::NotOwned);
+    }
+    if !arm.is_created_object() {
+        return meter.fail(table, row, "arm", Problem::WrongKind);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_file_target(
+    t: &Tables,
+    made: &Made,
+    site_objects: &SiteObjects,
+    component: ComponentId,
+    is_placed: bool,
+    object: ObjectId,
+    table: Table,
+    row: usize,
+    field: &'static str,
+    meter: &mut Meter,
+) -> LoadResult<()> {
+    if is_placed {
+        return meter.fail(table, row, field, Problem::WrongKind);
+    }
+    let Some(comp) = t.components.get(component.index()) else {
+        return meter.fail(table, row, field, Problem::OutOfRange);
+    };
+    if object.0 >= comp.objects {
+        return meter.fail(table, row, field, Problem::OutOfRange);
+    }
+    if made.made_as(component, object).is_some() || site_objects.contains(component, object) {
+        return meter.fail(table, row, field, Problem::WrongKind);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_made_target(
+    t: &Tables,
+    component: ComponentId,
+    element: ElementId,
+    position: u32,
+    table: Table,
+    row: usize,
+    field: &'static str,
+    meter: &mut Meter,
+) -> LoadResult<()> {
+    let Some(el) = t.elements.get(element.index()) else {
+        return meter.fail(table, row, field, Problem::OutOfRange);
+    };
+    if el.component != component {
+        return meter.fail(table, row, field, Problem::NotOwned);
+    }
+    if position >= el.objects.len {
+        return meter.fail(table, row, field, Problem::OutOfRange);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_elements(t: &Tables, meter: &mut Meter) -> LoadResult<(Made, Vec<bool>)> {
     check_routes(t, meter)?;
     let made = check_element_rows(t, meter)?;
     check_roots(t, meter)?;
@@ -85,49 +182,49 @@ pub(crate) fn check_elements(t: &Tables, meter: &mut Meter) -> Result<(Made, Vec
 /// string-pool asset name; and within each face table all upright slots come
 /// before all italic slots, with strictly ascending non-overlapping weight
 /// ranges per slant ([`crate::property::look::nearest`]).
-fn check_faces(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+fn check_faces(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     let mut expected: u32 = 0;
     for (row, face) in t.faces.iter().enumerate() {
         meter.charge(1, Table::Faces, row)?;
         if face.slots.len == 0 {
-            return Err(malformed(Table::Faces, row, "slots", Problem::WrongCount));
+            return meter.fail(Table::Faces, row, "slots", Problem::WrongCount);
         }
         if !face.slots.within(t.face_slots.len()) {
-            return Err(malformed(Table::Faces, row, "slots", Problem::OutOfRange));
+            return meter.fail(Table::Faces, row, "slots", Problem::OutOfRange);
         }
         if face.slots.start != expected {
-            return Err(malformed(Table::Faces, row, "slots", Problem::OutOfOrder));
+            return meter.fail(Table::Faces, row, "slots", Problem::OutOfOrder);
         }
         expected = face.slots.end().unwrap_or(u32::MAX);
     }
     if expected as usize != t.face_slots.len() {
-        return Err(malformed(Table::FaceSlots, expected as usize, "slots", Problem::NotOwned));
+        return meter.fail(Table::FaceSlots, expected as usize, "slots", Problem::NotOwned);
     }
     for face in &t.faces {
         let start = face.slots.start as usize;
         let end = face.slots.end().unwrap_or(u32::MAX) as usize;
         let Some(slots) = t.face_slots.get(start..end) else {
-            return Err(malformed(Table::FaceSlots, start, "slots", Problem::OutOfRange));
+            return meter.fail(Table::FaceSlots, start, "slots", Problem::OutOfRange);
         };
         let mut prev: Option<(bool, f64)> = None;
         for (offset, slot) in slots.iter().enumerate() {
             let row = start.saturating_add(offset);
             meter.charge(1, Table::FaceSlots, row)?;
             if !slot.weights.0.is_finite() || !slot.weights.1.is_finite() {
-                return Err(malformed(Table::FaceSlots, row, "weights", Problem::NotFinite));
+                return meter.fail(Table::FaceSlots, row, "weights", Problem::NotFinite);
             }
             if slot.weights.0 > slot.weights.1 {
-                return Err(malformed(Table::FaceSlots, row, "weights", Problem::OutOfOrder));
+                return meter.fail(Table::FaceSlots, row, "weights", Problem::OutOfOrder);
             }
             if t.string(slot.asset).is_none() {
-                return Err(malformed(Table::FaceSlots, row, "asset", Problem::OutOfRange));
+                return meter.fail(Table::FaceSlots, row, "asset", Problem::OutOfRange);
             }
             if let Some((prev_italic, prev_max)) = prev {
                 if prev_italic && !slot.italic {
-                    return Err(malformed(Table::FaceSlots, row, "italic", Problem::OutOfOrder));
+                    return meter.fail(Table::FaceSlots, row, "italic", Problem::OutOfOrder);
                 }
                 if prev_italic == slot.italic && prev_max >= slot.weights.0 {
-                    return Err(malformed(Table::FaceSlots, row, "weights", Problem::OutOfOrder));
+                    return meter.fail(Table::FaceSlots, row, "weights", Problem::OutOfOrder);
                 }
             }
             prev = Some((slot.italic, slot.weights.1));
@@ -139,7 +236,7 @@ fn check_faces(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
 /// Per binding, whether `site_targets` has at least one row for it.
 /// Full `site_targets` validation runs in [`check_site`] once instance roots
 /// are worked out.
-fn mark_site_bindings(t: &Tables, meter: &mut Meter) -> Result<Vec<bool>, Malformed> {
+fn mark_site_bindings(t: &Tables, meter: &mut Meter) -> LoadResult<Vec<bool>> {
     meter.charge(t.site_targets.len().saturating_add(1), Table::SiteTargets, 0)?;
     let mut has = vec![false; t.bindings.len()];
     for target in &t.site_targets {
@@ -152,7 +249,7 @@ fn mark_site_bindings(t: &Tables, meter: &mut Meter) -> Result<Vec<bool>, Malfor
 
 /// Per binding, whether `binding_targets` has at least one row for it.
 /// Full `binding_targets` validation runs in [`check_binding_targets`].
-fn mark_binding_targets(t: &Tables, meter: &mut Meter) -> Result<Vec<bool>, Malformed> {
+fn mark_binding_targets(t: &Tables, meter: &mut Meter) -> LoadResult<Vec<bool>> {
     meter.charge(t.binding_targets.len().saturating_add(1), Table::BindingTargets, 0)?;
     let mut has = vec![false; t.bindings.len()];
     for target in &t.binding_targets {
@@ -211,7 +308,7 @@ pub(crate) struct Content {
 /// after the elements are checked: an element is under an earlier one of
 /// its component only. Charged one unit per arm, per component and per
 /// element.
-pub(crate) fn content(t: &Tables, meter: &mut Meter) -> Result<Content, Malformed> {
+pub(crate) fn content(t: &Tables, meter: &mut Meter) -> LoadResult<Content> {
     meter.charge(t.arms.len(), Table::Arms, 0)?;
     meter.charge(t.components.len(), Table::Components, 0)?;
     // Per arm: its elements, the ids they take, and the last root's offset.
@@ -233,7 +330,7 @@ pub(crate) fn content(t: &Tables, meter: &mut Meter) -> Result<Content, Malforme
         let place = match arm {
             Some(arm) => {
                 let Some((count, ids, last_root)) = sizes.get_mut(arm.index()) else {
-                    return Err(malformed(Table::Elements, row, "at", Problem::OutOfRange));
+                    return meter.fail(Table::Elements, row, "at", Problem::OutOfRange);
                 };
                 let before = *ids;
                 *count = count.saturating_add(1);
@@ -263,7 +360,7 @@ pub(crate) fn content(t: &Tables, meter: &mut Meter) -> Result<Content, Malforme
         let element_id = ElementId(u32::try_from(row).unwrap_or(u32::MAX));
         let instance_place = if instance {
             let Some((start, count, ids)) = instances.get_mut(element.component.index()) else {
-                return Err(malformed(Table::Elements, row, "component", Problem::OutOfRange));
+                return meter.fail(Table::Elements, row, "component", Problem::OutOfRange);
             };
             if *count == 0 {
                 *start = u32::try_from(instance_order.len()).unwrap_or(u32::MAX);
@@ -279,7 +376,7 @@ pub(crate) fn content(t: &Tables, meter: &mut Meter) -> Result<Content, Malforme
         instance_places.push(instance_place);
         let r_idx = if is_root {
             let Some((start, count)) = instance_roots.get_mut(element.component.index()) else {
-                return Err(malformed(Table::Elements, row, "component", Problem::OutOfRange));
+                return meter.fail(Table::Elements, row, "component", Problem::OutOfRange);
             };
             if *count == 0 {
                 *start = u32::try_from(root_elements.len()).unwrap_or(u32::MAX);
@@ -323,7 +420,7 @@ pub(crate) fn content(t: &Tables, meter: &mut Meter) -> Result<Content, Malforme
 }
 
 /// The routes of each region's arms and its seat.
-fn check_routes(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+fn check_routes(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     for (row, region) in t.regions.iter().enumerate() {
         meter.charge(region.arms.len as usize, Table::Regions, row)?;
         let mut created = false;
@@ -335,15 +432,15 @@ fn check_routes(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
             }
             created = true;
             if !matches!(region.kind, RegionKind::If | RegionKind::Hidden | RegionKind::Match | RegionKind::Use | RegionKind::For) {
-                return Err(malformed(Table::Arms, arm.index(), "route", Problem::WrongKind));
+                return meter.fail(Table::Arms, arm.index(), "route", Problem::WrongKind);
             }
         }
         let seated = created || region.kind == RegionKind::Children;
         if region.seat.is_some() != seated {
-            return Err(malformed(Table::Regions, row, "seat", Problem::WrongKind));
+            return meter.fail(Table::Regions, row, "seat", Problem::WrongKind);
         }
         if let Some(seat) = region.seat {
-            check_seat(t, region.component, region.object, seat, Table::Regions, row)?;
+            check_seat(t, region.component, region.object, seat, Table::Regions, row, meter)?;
         }
     }
     Ok(())
@@ -351,21 +448,21 @@ fn check_routes(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
 
 /// A seat's sibling is an object of the holder's component, not the
 /// holder.
-fn check_seat(t: &Tables, component: ComponentId, holder: ObjectId, seat: Seat, table: Table, row: usize) -> Result<(), Malformed> {
+fn check_seat(t: &Tables, component: ComponentId, holder: ObjectId, seat: Seat, table: Table, row: usize, meter: &mut Meter) -> LoadResult<()> {
     let Some(after) = seat.after else { return Ok(()) };
     let objects = t.components.get(component.index()).map_or(0, |c| c.objects);
     if after.0 >= objects {
-        return Err(malformed(table, row, "after", Problem::OutOfRange));
+        return meter.fail(table, row, "after", Problem::OutOfRange);
     }
     if after == holder {
-        return Err(malformed(table, row, "after", Problem::WrongKind));
+        return meter.fail(table, row, "after", Problem::WrongKind);
     }
     Ok(())
 }
 
 /// The elements, their objects and their constants, and which element
 /// makes each object the plan names.
-fn check_element_rows(t: &Tables, meter: &mut Meter) -> Result<Made, Malformed> {
+fn check_element_rows(t: &Tables, meter: &mut Meter) -> LoadResult<Made> {
     let mut last: Option<ComponentId> = None;
     // Each element's objects, then each object's constants, follow the
     // previous one's: the ranges tile their tables.
@@ -375,42 +472,42 @@ fn check_element_rows(t: &Tables, meter: &mut Meter) -> Result<Made, Malformed> 
     for (row, element) in t.elements.iter().enumerate() {
         meter.charge(1, Table::Elements, row)?;
         let Some(component) = t.components.get(element.component.index()) else {
-            return Err(malformed(Table::Elements, row, "component", Problem::OutOfRange));
+            return meter.fail(Table::Elements, row, "component", Problem::OutOfRange);
         };
         if last.is_some_and(|last| last > element.component) {
-            return Err(malformed(Table::Elements, row, "component", Problem::OutOfOrder));
+            return meter.fail(Table::Elements, row, "component", Problem::OutOfOrder);
         }
         last = Some(element.component);
         match element.at {
             ElementAt::Arm(arm) => {
                 let Some(one) = t.arms.get(arm.index()) else {
-                    return Err(malformed(Table::Elements, row, "at", Problem::OutOfRange));
+                    return meter.fail(Table::Elements, row, "at", Problem::OutOfRange);
                 };
                 if t.regions.get(one.region.index()).is_none_or(|region| region.component != element.component) {
-                    return Err(malformed(Table::Elements, row, "at", Problem::NotOwned));
+                    return meter.fail(Table::Elements, row, "at", Problem::NotOwned);
                 }
                 if !one.is_created_object() {
-                    return Err(malformed(Table::Elements, row, "at", Problem::WrongKind));
+                    return meter.fail(Table::Elements, row, "at", Problem::WrongKind);
                 }
             }
             ElementAt::Instance { holder, seat } => {
                 if holder.0 >= component.objects {
-                    return Err(malformed(Table::Elements, row, "holder", Problem::OutOfRange));
+                    return meter.fail(Table::Elements, row, "holder", Problem::OutOfRange);
                 }
-                check_seat(t, element.component, holder, seat, Table::Elements, row)?;
+                check_seat(t, element.component, holder, seat, Table::Elements, row, meter)?;
             }
             ElementAt::Under { element: above, position } => {
                 if above.index() >= row {
-                    return Err(malformed(Table::Elements, row, "at", Problem::ParentNotEarlier));
+                    return meter.fail(Table::Elements, row, "at", Problem::ParentNotEarlier);
                 }
                 let Some(parent) = t.elements.get(above.index()) else {
-                    return Err(malformed(Table::Elements, row, "at", Problem::OutOfRange));
+                    return meter.fail(Table::Elements, row, "at", Problem::OutOfRange);
                 };
                 if parent.component != element.component {
-                    return Err(malformed(Table::Elements, row, "at", Problem::NotOwned));
+                    return meter.fail(Table::Elements, row, "at", Problem::NotOwned);
                 }
                 if position >= parent.objects.len {
-                    return Err(malformed(Table::Elements, row, "position", Problem::OutOfRange));
+                    return meter.fail(Table::Elements, row, "position", Problem::OutOfRange);
                 }
                 if position > 0
                     && parent
@@ -420,18 +517,18 @@ fn check_element_rows(t: &Tables, meter: &mut Meter) -> Result<Made, Malformed> 
                         .and_then(|at| t.element_objects.get(at as usize))
                         .is_some_and(|one| one.parent.is_none())
                 {
-                    return Err(malformed(Table::Elements, row, "position", Problem::WrongKind));
+                    return meter.fail(Table::Elements, row, "position", Problem::WrongKind);
                 }
             }
         }
         if element.objects.start != next_object {
-            return Err(malformed(Table::Elements, row, "objects", Problem::NotOwned));
+            return meter.fail(Table::Elements, row, "objects", Problem::NotOwned);
         }
         if !element.objects.within(t.element_objects.len()) {
-            return Err(malformed(Table::Elements, row, "objects", Problem::OutOfRange));
+            return meter.fail(Table::Elements, row, "objects", Problem::OutOfRange);
         }
         if element.objects.len == 0 {
-            return Err(malformed(Table::Elements, row, "objects", Problem::WrongCount));
+            return meter.fail(Table::Elements, row, "objects", Problem::WrongCount);
         }
         next_object = element.objects.end().unwrap_or(u32::MAX);
         let id = ElementId(u32::try_from(row).unwrap_or(u32::MAX));
@@ -439,22 +536,22 @@ fn check_element_rows(t: &Tables, meter: &mut Meter) -> Result<Made, Malformed> 
             meter.charge(1, Table::ElementObjects, at.index())?;
             let object_row = at.index();
             let Some(object) = t.element_objects.get(object_row) else {
-                return Err(malformed(Table::ElementObjects, object_row, "parent", Problem::OutOfRange));
+                return meter.fail(Table::ElementObjects, object_row, "parent", Problem::OutOfRange);
             };
             match (position, object.parent) {
                 (0, None) => {}
-                (0, Some(_)) => return Err(malformed(Table::ElementObjects, object_row, "parent", Problem::WrongKind)),
+                (0, Some(_)) => return meter.fail(Table::ElementObjects, object_row, "parent", Problem::WrongKind),
                 (_, None) => {
                     // A parentless definition part (such as a transition
                     // interpolator) at `position > 0` is never a named
                     // element object.
                     if object.object.is_some() {
-                        return Err(malformed(Table::ElementObjects, object_row, "parent", Problem::WrongKind));
+                        return meter.fail(Table::ElementObjects, object_row, "parent", Problem::WrongKind);
                     }
                 }
                 (_, Some(parent)) => {
                     if parent as usize >= position {
-                        return Err(malformed(Table::ElementObjects, object_row, "parent", Problem::ParentNotEarlier));
+                        return meter.fail(Table::ElementObjects, object_row, "parent", Problem::ParentNotEarlier);
                     }
                     if parent > 0
                         && element
@@ -464,66 +561,56 @@ fn check_element_rows(t: &Tables, meter: &mut Meter) -> Result<Made, Malformed> 
                             .and_then(|at| t.element_objects.get(at as usize))
                             .is_some_and(|one| one.parent.is_none())
                     {
-                        return Err(malformed(Table::ElementObjects, object_row, "parent", Problem::WrongKind));
+                        return meter.fail(Table::ElementObjects, object_row, "parent", Problem::WrongKind);
                     }
                 }
             }
             if let Some(name) = object.object {
                 if name.0 >= component.objects {
-                    return Err(malformed(Table::ElementObjects, object_row, "object", Problem::OutOfRange));
+                    return meter.fail(Table::ElementObjects, object_row, "object", Problem::OutOfRange);
                 }
                 named.push((element.component, name, id, u32::try_from(position).unwrap_or(u32::MAX)));
             }
             if object.constants.start != next_constant {
-                return Err(malformed(Table::ElementObjects, object_row, "constants", Problem::NotOwned));
+                return meter.fail(Table::ElementObjects, object_row, "constants", Problem::NotOwned);
             }
             if !object.constants.within(t.constants.len()) {
-                return Err(malformed(Table::ElementObjects, object_row, "constants", Problem::OutOfRange));
+                return meter.fail(Table::ElementObjects, object_row, "constants", Problem::OutOfRange);
             }
             next_constant = object.constants.end().unwrap_or(u32::MAX);
             for constant in object.constants.iter() {
                 meter.charge(1, Table::Constants, constant.index())?;
                 let Some(one) = t.constants.get(constant.index()) else { continue };
-                let fits = match &one.value {
-                    EngineValue::Number(number) if !number.is_finite() => {
-                        return Err(malformed(Table::Constants, constant.index(), "value", Problem::NotFinite));
-                    }
-                    EngineValue::Number(_) | EngineValue::Unsigned(_) | EngineValue::Bool(_) | EngineValue::Color(_) | EngineValue::Bytes(_) => true,
-                    EngineValue::Text(text) | EngineValue::Asset(text) => text.index() < t.strings.len(),
-                    EngineValue::Object(position) => *position < element.objects.len,
-                };
-                if !fits {
-                    return Err(malformed(Table::Constants, constant.index(), "value", Problem::OutOfRange));
-                }
+                check_engine_value(t, &one.value, Some(element.objects.len), Table::Constants, constant.index(), meter)?;
             }
         }
     }
     // Every object and constant is some element's.
     if next_object as usize != t.element_objects.len() {
-        return Err(malformed(Table::ElementObjects, next_object as usize, "element", Problem::NotOwned));
+        return meter.fail(Table::ElementObjects, next_object as usize, "element", Problem::NotOwned);
     }
     if next_constant as usize != t.constants.len() {
-        return Err(malformed(Table::Constants, next_constant as usize, "object", Problem::NotOwned));
+        return meter.fail(Table::Constants, next_constant as usize, "object", Problem::NotOwned);
     }
     // An object the plan names is made once.
     meter.charge(named.len(), Table::ElementObjects, 0)?;
     crate::compact_sort::sort_unstable(&mut named);
     if let Some(pair) = named.windows(2).find(|pair| matches!(pair, [one, two] if one.0 == two.0 && one.1 == two.1)) {
         let element = pair.iter().map(|(_, _, element, _)| *element).max().unwrap_or(ElementId(0));
-        return Err(malformed(Table::Elements, element.index(), "objects", Problem::Duplicate));
+        return meter.fail(Table::Elements, element.index(), "objects", Problem::Duplicate);
     }
     Ok(Made { named })
 }
 
 /// Each created arm has one element at it, and shows its first object.
-fn check_roots(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+fn check_roots(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     let mut roots: Vec<Option<usize>> = vec![None; t.arms.len()];
     meter.charge(t.arms.len(), Table::Arms, 0)?;
     for (row, element) in t.elements.iter().enumerate() {
         let ElementAt::Arm(arm) = element.at else { continue };
         let Some(root) = roots.get_mut(arm.index()) else { continue };
         if root.is_some() {
-            return Err(malformed(Table::Elements, row, "at", Problem::Duplicate));
+            return meter.fail(Table::Elements, row, "at", Problem::Duplicate);
         }
         *root = Some(row);
     }
@@ -532,7 +619,7 @@ fn check_roots(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
             continue;
         }
         let Some(root) = roots.get(row).copied().flatten() else {
-            return Err(malformed(Table::Arms, row, "route", Problem::WrongCount));
+            return meter.fail(Table::Arms, row, "route", Problem::WrongCount);
         };
         let first = t
             .elements
@@ -540,7 +627,7 @@ fn check_roots(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
             .and_then(|element| t.element_objects.get(element.objects.start as usize))
             .and_then(|object| object.object);
         if !matches!(arm.shows, Shows::Object(shown) if Some(shown) == first) {
-            return Err(malformed(Table::Arms, row, "shows", Problem::WrongKind));
+            return meter.fail(Table::Arms, row, "shows", Problem::WrongKind);
         }
     }
     Ok(())
@@ -553,7 +640,7 @@ fn check_roots(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
 /// `ObjectId(0)` and no file sibling, every arm of every region in it is on
 /// the created route, every binding targets a made object, and it holds no
 /// file-route input.
-fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool], meter: &mut Meter) -> Result<Vec<bool>, Malformed> {
+fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool], meter: &mut Meter) -> LoadResult<Vec<bool>> {
     meter.charge(t.arms.len().saturating_add(t.components.len()), Table::Arms, 0)?;
     let mut placed = vec![false; t.components.len()];
     let mut any = false;
@@ -580,7 +667,7 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
     for (row, component) in t.components.iter().enumerate() {
         meter.charge(1, Table::Components, row)?;
         if placed.get(row).copied().unwrap_or(false) && component.root != ObjectId(0) {
-            return Err(malformed(Table::Components, row, "root", Problem::WrongKind));
+            return meter.fail(Table::Components, row, "root", Problem::WrongKind);
         }
     }
     for (row, element) in t.elements.iter().enumerate() {
@@ -591,15 +678,15 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
         for object_id in element.objects.iter() {
             meter.charge(1, Table::ElementObjects, object_id.index())?;
             if t.element_objects.get(object_id.index()).is_some_and(|obj| obj.object == Some(ObjectId(0))) {
-                return Err(malformed(Table::ElementObjects, object_id.index(), "object", Problem::WrongKind));
+                return meter.fail(Table::ElementObjects, object_id.index(), "object", Problem::WrongKind);
             }
         }
         if let ElementAt::Instance { holder, seat } = element.at {
             if holder != ObjectId(0) {
-                return Err(malformed(Table::Elements, row, "holder", Problem::WrongKind));
+                return meter.fail(Table::Elements, row, "holder", Problem::WrongKind);
             }
             if seat.after.is_some_and(|after| made.element_of(element.component, after).is_none()) {
-                return Err(malformed(Table::Elements, row, "seat", Problem::WrongKind));
+                return meter.fail(Table::Elements, row, "seat", Problem::WrongKind);
             }
         }
     }
@@ -609,14 +696,14 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
         }
         meter.charge(steps.saturating_mul(2).saturating_add(region.arms.len as usize), Table::Regions, row)?;
         if region.object != ObjectId(0) && made.element_of(region.component, region.object).is_none() {
-            return Err(malformed(Table::Regions, row, "object", Problem::WrongKind));
+            return meter.fail(Table::Regions, row, "object", Problem::WrongKind);
         }
         if region.seat.and_then(|seat| seat.after).is_some_and(|after| made.element_of(region.component, after).is_none()) {
-            return Err(malformed(Table::Regions, row, "seat", Problem::WrongKind));
+            return meter.fail(Table::Regions, row, "seat", Problem::WrongKind);
         }
         for arm in region.arms.iter() {
             if t.arms.get(arm.index()).is_some_and(|one| one.route != ArmRoute::Created) {
-                return Err(malformed(Table::Arms, arm.index(), "route", Problem::WrongKind));
+                return meter.fail(Table::Arms, arm.index(), "route", Problem::WrongKind);
             }
         }
     }
@@ -630,7 +717,7 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
         let root_system_bar = binding.object == ObjectId(0)
             && t.string(binding.key).is_some_and(crate::property::words::is_system_bar_key);
         if made.element_of(binding.component, binding.object).is_none() && !site && !root_made && !root_system_bar {
-            return Err(malformed(Table::Bindings, row, "object", Problem::WrongKind));
+            return meter.fail(Table::Bindings, row, "object", Problem::WrongKind);
         }
     }
     let mut motion_input_flags = vec![false; t.inputs.len()];
@@ -643,7 +730,7 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
     for (row, input) in t.inputs.iter().enumerate() {
         meter.charge(1, Table::Inputs, row)?;
         if is_placed(input.component) && !motion_input_flags.get(row).copied().unwrap_or(false) {
-            return Err(malformed(Table::Inputs, row, "object", Problem::WrongKind));
+            return meter.fail(Table::Inputs, row, "object", Problem::WrongKind);
         }
     }
     for (row, handler) in t.handlers.iter().enumerate() {
@@ -652,7 +739,7 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
         }
         meter.charge(steps, Table::Handlers, row)?;
         if handler.object != ObjectId(0) && made.element_of(handler.component, handler.object).is_none() {
-            return Err(malformed(Table::Handlers, row, "object", Problem::WrongKind));
+            return meter.fail(Table::Handlers, row, "object", Problem::WrongKind);
         }
     }
     for (row, event) in t.engine_events.iter().enumerate() {
@@ -661,7 +748,7 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
         }
         meter.charge(steps, Table::EngineEvents, row)?;
         if event.object != ObjectId(0) && made.element_of(event.component, event.object).is_none() {
-            return Err(malformed(Table::EngineEvents, row, "object", Problem::WrongKind));
+            return meter.fail(Table::EngineEvents, row, "object", Problem::WrongKind);
         }
     }
     for (row, island) in t.islands.iter().enumerate() {
@@ -670,7 +757,7 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
         }
         meter.charge(steps, Table::Islands, row)?;
         if island.object != ObjectId(0) && made.element_of(island.component, island.object).is_none() {
-            return Err(malformed(Table::Islands, row, "object", Problem::WrongKind));
+            return meter.fail(Table::Islands, row, "object", Problem::WrongKind);
         }
     }
     for (row, control) in t.swipe_controls.iter().enumerate() {
@@ -679,7 +766,7 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
         }
         meter.charge(steps, Table::SwipeControls, row)?;
         if control.object != ObjectId(0) && made.element_of(control.component, control.object).is_none() {
-            return Err(malformed(Table::SwipeControls, row, "object", Problem::WrongKind));
+            return meter.fail(Table::SwipeControls, row, "object", Problem::WrongKind);
         }
     }
     Ok(placed)
@@ -689,7 +776,7 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
 /// object the scene file holds; and the content made with an instance in
 /// one holder is listed in the order of its seats. A sibling an element
 /// makes is checked with the content ([`check_made_seats`]).
-fn check_seats(t: &Tables, made: &Made, meter: &mut Meter) -> Result<(), Malformed> {
+fn check_seats(t: &Tables, made: &Made, meter: &mut Meter) -> LoadResult<()> {
     // Each seat: its holder, its order, and where it is said (0 a region,
     // 1 an element) with the row, so the later one is named.
     let mut seats: Vec<(ComponentId, ObjectId, u32, u8, usize)> = Vec::new();
@@ -705,7 +792,7 @@ fn check_seats(t: &Tables, made: &Made, meter: &mut Meter) -> Result<(), Malform
         if let ElementAt::Instance { holder, seat } = element.at {
             meter.charge(made.steps(), Table::Elements, row)?;
             if made.element_of(element.component, holder).is_some() {
-                return Err(malformed(Table::Elements, row, "holder", Problem::WrongKind));
+                return meter.fail(Table::Elements, row, "holder", Problem::WrongKind);
             }
             seats.push((element.component, holder, seat.order, 1, row));
             roots.push((element.component, holder, row, seat.order));
@@ -718,7 +805,7 @@ fn check_seats(t: &Tables, made: &Made, meter: &mut Meter) -> Result<(), Malform
         _ => None,
     });
     if let Some(row) = backward {
-        return Err(malformed(Table::Elements, row, "seat", Problem::OutOfOrder));
+        return meter.fail(Table::Elements, row, "seat", Problem::OutOfOrder);
     }
     meter.charge(seats.len().saturating_mul(search_steps(seats.len())), Table::Regions, 0)?;
     crate::compact_sort::sort_unstable(&mut seats);
@@ -727,8 +814,8 @@ fn check_seats(t: &Tables, made: &Made, meter: &mut Meter) -> Result<(), Malform
         _ => None,
     });
     match twice {
-        Some((_, _, _, 0, row)) => Err(malformed(Table::Regions, row, "seat", Problem::Duplicate)),
-        Some((_, _, _, _, row)) => Err(malformed(Table::Elements, row, "seat", Problem::Duplicate)),
+        Some((_, _, _, 0, row)) => meter.fail(Table::Regions, row, "seat", Problem::Duplicate),
+        Some((_, _, _, _, row)) => meter.fail(Table::Elements, row, "seat", Problem::Duplicate),
         None => Ok(()),
     }
 }
@@ -773,7 +860,7 @@ fn made_in(t: &Tables, element: ElementId, position: u32) -> Option<ObjectId> {
 /// region's own arms. For a root made with the instance, it is the first
 /// object of a root listed before it. Run once the content is worked out
 /// ([`content`]); charged per seat.
-pub(crate) fn check_made_seats(t: &Tables, made: &Made, content: &Content, meter: &mut Meter) -> Result<(), Malformed> {
+pub(crate) fn check_made_seats(t: &Tables, made: &Made, content: &Content, meter: &mut Meter) -> LoadResult<()> {
     for (row, region) in t.regions.iter().enumerate() {
         let Some(after) = region.seat.and_then(|seat| seat.after) else { continue };
         meter.charge(made.steps().saturating_mul(2).saturating_add(1), Table::Regions, row)?;
@@ -786,7 +873,7 @@ pub(crate) fn check_made_seats(t: &Tables, made: &Made, content: &Content, meter
         let at = whose(content, element);
         let fits = made_in(t, element, position) == Some(region.object) && at.is_some() && at == holder && !matches!(at, Some(Whose::Arm(arm)) if own(arm));
         if !fits {
-            return Err(malformed(Table::Regions, row, "seat", Problem::WrongKind));
+            return meter.fail(Table::Regions, row, "seat", Problem::WrongKind);
         }
     }
     for (row, one) in t.elements.iter().enumerate() {
@@ -794,10 +881,10 @@ pub(crate) fn check_made_seats(t: &Tables, made: &Made, content: &Content, meter
         meter.charge(made.steps().saturating_add(1), Table::Elements, row)?;
         let Some((element, position)) = made.made_as(one.component, after) else { continue };
         if element.index() == row || whose(content, element) != Some(Whose::Instance) || made_in(t, element, position) != Some(holder) {
-            return Err(malformed(Table::Elements, row, "seat", Problem::WrongKind));
+            return meter.fail(Table::Elements, row, "seat", Problem::WrongKind);
         }
         if element.index() > row {
-            return Err(malformed(Table::Elements, row, "seat", Problem::OutOfOrder));
+            return meter.fail(Table::Elements, row, "seat", Problem::OutOfOrder);
         }
     }
     Ok(())
@@ -810,27 +897,27 @@ pub(crate) fn check_made_seats(t: &Tables, made: &Made, content: &Content, meter
 /// binding's object: a text with no `color` follows the `color` of an
 /// element above it, and a text with no size the view's first such text,
 /// wherever each is made, and the binding writes every one of them.
-fn check_binding_targets(t: &Tables, made: &Made, has_site: &[bool], meter: &mut Meter) -> Result<(), Malformed> {
+fn check_binding_targets(t: &Tables, made: &Made, has_site: &[bool], meter: &mut Meter) -> LoadResult<()> {
     let mut last: Option<BindingId> = None;
     for (row, target) in t.binding_targets.iter().enumerate() {
         meter.charge(made.steps(), Table::BindingTargets, row)?;
         let Some(binding) = t.bindings.get(target.binding.index()) else {
-            return Err(malformed(Table::BindingTargets, row, "binding", Problem::OutOfRange));
+            return meter.fail(Table::BindingTargets, row, "binding", Problem::OutOfRange);
         };
         if last.is_some_and(|last| last > target.binding) {
-            return Err(malformed(Table::BindingTargets, row, "binding", Problem::OutOfOrder));
+            return meter.fail(Table::BindingTargets, row, "binding", Problem::OutOfOrder);
         }
         last = Some(target.binding);
         let Some(element) = t.elements.get(target.element.index()) else {
-            return Err(malformed(Table::BindingTargets, row, "element", Problem::OutOfRange));
+            return meter.fail(Table::BindingTargets, row, "element", Problem::OutOfRange);
         };
         if element.component != binding.component {
-            return Err(malformed(Table::BindingTargets, row, "element", Problem::NotOwned));
+            return meter.fail(Table::BindingTargets, row, "element", Problem::NotOwned);
         }
         if target.position >= element.objects.len {
-            return Err(malformed(Table::BindingTargets, row, "position", Problem::OutOfRange));
+            return meter.fail(Table::BindingTargets, row, "position", Problem::OutOfRange);
         }
-        check_target_kind(t, target.kind, Table::BindingTargets, row)?;
+        check_target_kind(t, target.kind, Table::BindingTargets, row, meter)?;
     }
     // A binding whose object is made writes through its targets alone.
     let mut targets = t.binding_targets.iter().map(|target| target.binding).peekable();
@@ -844,7 +931,7 @@ fn check_binding_targets(t: &Tables, made: &Made, has_site: &[bool], meter: &mut
         let site = has_site.get(row).copied().unwrap_or(false);
         let host_state = t.string(binding.key).is_some_and(crate::property::words::is_host_state_key);
         if count == 0 && !site && !host_state && made.element_of(binding.component, binding.object).is_some() {
-            return Err(malformed(Table::Bindings, row, "object", Problem::WrongCount));
+            return meter.fail(Table::Bindings, row, "object", Problem::WrongCount);
         }
     }
     Ok(())
@@ -852,13 +939,13 @@ fn check_binding_targets(t: &Tables, made: &Made, has_site: &[bool], meter: &mut
 
 /// A target's `ValueKind`: a face table must be in `t.faces`, and any
 /// measure side below `SIDES`.
-fn check_target_kind(t: &Tables, kind: ValueKind, table: Table, row: usize) -> Result<(), Malformed> {
+fn check_target_kind(t: &Tables, kind: ValueKind, table: Table, row: usize, meter: &mut Meter) -> LoadResult<()> {
     match kind {
         ValueKind::Face(face) if usize::try_from(face).map_or(true, |face| face >= t.faces.len()) => {
-            Err(malformed(table, row, "kind", Problem::OutOfRange))
+            meter.fail(table, row, "kind", Problem::OutOfRange)
         }
         ValueKind::Points(measure) | ValueKind::Percent(measure) if measure.side >= SIDES => {
-            Err(malformed(table, row, "kind", Problem::OutOfRange))
+            meter.fail(table, row, "kind", Problem::OutOfRange)
         }
         _ => Ok(()),
     }
@@ -924,7 +1011,7 @@ pub(crate) fn check_site(
     content: &Content,
     meter: &mut Meter,
     limits: crate::limits::PlanLimits,
-) -> Result<(SiteOverrides, SiteObjects, Vec<Option<(RegionId, ComponentId)>>), Malformed> {
+) -> LoadResult<(SiteOverrides, SiteObjects, Vec<Option<(RegionId, ComponentId)>>)> {
     let roots_of = |component: ComponentId| -> &[ElementId] {
         let Some((start, len)) = content.instance_roots.get(component.index()) else {
             return &[];
@@ -961,7 +1048,7 @@ pub(crate) fn check_site(
     // Resolve `shown` to the component whose roots `site_constants` /
     // `site_targets` address: `shown` directly when it owns roots, or the
     // single-root leaf reached through a single-use wrapper chain.
-    let resolve_site_roots = |shown: ComponentId, table: Table, row: usize, meter: &mut Meter| -> Result<&[ElementId], Malformed> {
+    let resolve_site_roots = |shown: ComponentId, table: Table, row: usize, meter: &mut Meter| -> LoadResult<&[ElementId]> {
         let direct = roots_of(shown);
         if !direct.is_empty() {
             return Ok(direct);
@@ -987,11 +1074,11 @@ pub(crate) fn check_site(
     for (row, arm) in t.arms.iter().enumerate() {
         meter.charge(1, Table::Arms, row)?;
         if !arm.site.within(t.site_constants.len()) {
-            return Err(malformed(Table::Arms, row, "site", Problem::OutOfRange));
+            return meter.fail(Table::Arms, row, "site", Problem::OutOfRange);
         }
         if !arm.is_placed() {
             if arm.site.len != 0 {
-                return Err(malformed(Table::Arms, row, "site", Problem::WrongKind));
+                return meter.fail(Table::Arms, row, "site", Problem::WrongKind);
             }
             continue;
         }
@@ -999,11 +1086,11 @@ pub(crate) fn check_site(
             continue;
         }
         if arm.site.start != next_site {
-            return Err(malformed(Table::Arms, row, "site", Problem::NotOwned));
+            return meter.fail(Table::Arms, row, "site", Problem::NotOwned);
         }
         next_site = arm.site.end().unwrap_or(u32::MAX);
         let Shows::Component { component: shown, .. } = arm.shows else {
-            return Err(malformed(Table::Arms, row, "site", Problem::WrongKind));
+            return meter.fail(Table::Arms, row, "site", Problem::WrongKind);
         };
         let roots = resolve_site_roots(shown, Table::Arms, row, meter)?;
         let arm_id = ArmId(u32::try_from(row).unwrap_or(u32::MAX));
@@ -1011,38 +1098,21 @@ pub(crate) fn check_site(
             let sc_row = sc_id.index();
             meter.charge(1, Table::SiteConstants, sc_row)?;
             let Some(sc) = t.site_constants.get(sc_row) else {
-                return Err(malformed(Table::SiteConstants, sc_row, "arm", Problem::OutOfRange));
+                return meter.fail(Table::SiteConstants, sc_row, "arm", Problem::OutOfRange);
             };
             let Some(&root_el) = roots.get(sc.root as usize) else {
-                return Err(malformed(Table::SiteConstants, sc_row, "root", Problem::OutOfRange));
+                return meter.fail(Table::SiteConstants, sc_row, "root", Problem::OutOfRange);
             };
             let objects_len = t.elements.get(root_el.index()).map_or(0, |el| el.objects.len);
             if sc.position >= objects_len {
-                return Err(malformed(Table::SiteConstants, sc_row, "position", Problem::OutOfRange));
+                return meter.fail(Table::SiteConstants, sc_row, "position", Problem::OutOfRange);
             }
-            match &sc.value {
-                EngineValue::Number(number) if !number.is_finite() => {
-                    return Err(malformed(Table::SiteConstants, sc_row, "value", Problem::NotFinite));
-                }
-                EngineValue::Object(_) => {
-                    return Err(malformed(Table::SiteConstants, sc_row, "value", Problem::WrongKind));
-                }
-                EngineValue::Text(text) | EngineValue::Asset(text) if text.index() >= t.strings.len() => {
-                    return Err(malformed(Table::SiteConstants, sc_row, "value", Problem::OutOfRange));
-                }
-                EngineValue::Number(_)
-                | EngineValue::Unsigned(_)
-                | EngineValue::Bool(_)
-                | EngineValue::Color(_)
-                | EngineValue::Text(_)
-                | EngineValue::Asset(_)
-                | EngineValue::Bytes(_) => {}
-            }
+            check_engine_value(t, &sc.value, None, Table::SiteConstants, sc_row, meter)?;
             seen.push((arm_id, sc.root, sc.position, sc.property, 0, sc_row));
         }
     }
     if next_site as usize != t.site_constants.len() {
-        return Err(malformed(Table::SiteConstants, next_site as usize, "arm", Problem::NotOwned));
+        return meter.fail(Table::SiteConstants, next_site as usize, "arm", Problem::NotOwned);
     }
 
     let made_steps = made.steps().saturating_add(1);
@@ -1054,13 +1124,13 @@ pub(crate) fn check_site(
     for (row, target) in t.site_targets.iter().enumerate() {
         meter.charge(made_steps.saturating_add(bt_steps), Table::SiteTargets, row)?;
         let Some(binding) = t.bindings.get(target.binding.index()) else {
-            return Err(malformed(Table::SiteTargets, row, "binding", Problem::OutOfRange));
+            return meter.fail(Table::SiteTargets, row, "binding", Problem::OutOfRange);
         };
         if binding.when == When::EveryFrame {
-            return Err(malformed(Table::SiteTargets, row, "binding", Problem::WrongKind));
+            return meter.fail(Table::SiteTargets, row, "binding", Problem::WrongKind);
         }
         if last_binding.is_some_and(|last| last > target.binding) {
-            return Err(malformed(Table::SiteTargets, row, "binding", Problem::OutOfOrder));
+            return meter.fail(Table::SiteTargets, row, "binding", Problem::OutOfOrder);
         }
         last_binding = Some(target.binding);
         if let Some(mark) = has_site.get_mut(target.binding.index()) {
@@ -1068,31 +1138,31 @@ pub(crate) fn check_site(
         }
         if made.element_of(binding.component, binding.object).is_none() {
             if binding.object == ObjectId(0) || !t.binding_targets_of(target.binding).is_empty() {
-                return Err(malformed(Table::SiteTargets, row, "binding", Problem::WrongKind));
+                return meter.fail(Table::SiteTargets, row, "binding", Problem::WrongKind);
             }
             site_objects.push((binding.component, binding.object, row));
         }
         let Some(arm) = t.arms.get(target.arm.index()) else {
-            return Err(malformed(Table::SiteTargets, row, "arm", Problem::OutOfRange));
+            return meter.fail(Table::SiteTargets, row, "arm", Problem::OutOfRange);
         };
         if t.regions.get(arm.region.index()).is_none_or(|region| region.component != binding.component) {
-            return Err(malformed(Table::SiteTargets, row, "arm", Problem::NotOwned));
+            return meter.fail(Table::SiteTargets, row, "arm", Problem::NotOwned);
         }
         if !arm.is_placed() {
-            return Err(malformed(Table::SiteTargets, row, "arm", Problem::WrongKind));
+            return meter.fail(Table::SiteTargets, row, "arm", Problem::WrongKind);
         }
         let Shows::Component { component: shown, .. } = arm.shows else {
-            return Err(malformed(Table::SiteTargets, row, "arm", Problem::WrongKind));
+            return meter.fail(Table::SiteTargets, row, "arm", Problem::WrongKind);
         };
         let roots = resolve_site_roots(shown, Table::SiteTargets, row, meter)?;
         let Some(&root_el) = roots.get(target.root as usize) else {
-            return Err(malformed(Table::SiteTargets, row, "root", Problem::OutOfRange));
+            return meter.fail(Table::SiteTargets, row, "root", Problem::OutOfRange);
         };
         let objects_len = t.elements.get(root_el.index()).map_or(0, |el| el.objects.len);
         if target.position >= objects_len {
-            return Err(malformed(Table::SiteTargets, row, "position", Problem::OutOfRange));
+            return meter.fail(Table::SiteTargets, row, "position", Problem::OutOfRange);
         }
-        check_target_kind(t, target.kind, Table::SiteTargets, row)?;
+        check_target_kind(t, target.kind, Table::SiteTargets, row, meter)?;
         seen.push((target.arm, target.root, target.position, target.property, 1, row));
     }
 
@@ -1101,12 +1171,12 @@ pub(crate) fn check_site(
         crate::compact_sort::sort_unstable(&mut site_objects);
         site_objects.dedup_by(|later, earlier| earlier.0 == later.0 && earlier.1 == later.1);
         let lookup = search_steps(site_objects.len()).saturating_add(1);
-        let reject_if_site = |component: ComponentId, object: ObjectId, meter: &mut Meter| -> Result<(), Malformed> {
+        let reject_if_site = |component: ComponentId, object: ObjectId, meter: &mut Meter| -> LoadResult<()> {
             meter.charge(lookup, Table::SiteTargets, 0)?;
             if let Ok(at) = site_objects.binary_search_by_key(&(component, object), |&(c, o, _)| (c, o))
                 && let Some(&(_, _, first_row)) = site_objects.get(at)
             {
-                return Err(malformed(Table::SiteTargets, first_row, "binding", Problem::WrongKind));
+                return meter.fail(Table::SiteTargets, first_row, "binding", Problem::WrongKind);
             }
             Ok(())
         };
@@ -1160,7 +1230,7 @@ pub(crate) fn check_site(
         _ => None,
     }) {
         let table = if dup.0 == 0 { Table::SiteConstants } else { Table::SiteTargets };
-        return Err(malformed(table, dup.1, "property", Problem::Duplicate));
+        return meter.fail(table, dup.1, "property", Problem::Duplicate);
     }
     let entries = seen.into_iter().map(|(arm, root, position, property, ..)| (arm, root, position, property)).collect();
     let site_entries = site_objects.into_iter().map(|(component, object, _)| (component, object)).collect();
@@ -1178,7 +1248,7 @@ pub(crate) fn check_site(
 ///   within `objects.len`);
 /// - each target names an object of `element` or of an element made under it
 ///   (`ElementAt::Under` chain).
-pub(crate) fn check_exit_animations(t: &Tables, meter: &mut Meter) -> Result<Vec<Option<ExitAnimationId>>, Malformed> {
+pub(crate) fn check_exit_animations(t: &Tables, meter: &mut Meter) -> LoadResult<Vec<Option<ExitAnimationId>>> {
     let mut by_element: Vec<Option<ExitAnimationId>> = vec![None; t.elements.len()];
     if t.exit_animations.is_empty() && t.exit_objects.is_empty() && t.exit_constants.is_empty() && t.exit_targets.is_empty() {
         return Ok(by_element);
@@ -1202,91 +1272,77 @@ pub(crate) fn check_exit_animations(t: &Tables, meter: &mut Meter) -> Result<Vec
     for (row, exit) in t.exit_animations.iter().enumerate() {
         meter.charge(1, Table::ExitAnimations, row)?;
         let Some(element) = t.elements.get(exit.element.index()) else {
-            return Err(malformed(Table::ExitAnimations, row, "element", Problem::OutOfRange));
+            return meter.fail(Table::ExitAnimations, row, "element", Problem::OutOfRange);
         };
         if !matches!(element.at, ElementAt::Arm(_) | ElementAt::Instance { .. }) {
-            return Err(malformed(Table::ExitAnimations, row, "element", Problem::WrongKind));
+            return meter.fail(Table::ExitAnimations, row, "element", Problem::WrongKind);
         }
         if let Some(prev) = last {
             if exit.element == prev {
-                return Err(malformed(Table::ExitAnimations, row, "element", Problem::Duplicate));
+                return meter.fail(Table::ExitAnimations, row, "element", Problem::Duplicate);
             }
             if exit.element < prev {
-                return Err(malformed(Table::ExitAnimations, row, "element", Problem::OutOfOrder));
+                return meter.fail(Table::ExitAnimations, row, "element", Problem::OutOfOrder);
             }
         }
         last = Some(exit.element);
         if exit.objects.start != next_object {
-            return Err(malformed(Table::ExitAnimations, row, "objects", Problem::NotOwned));
+            return meter.fail(Table::ExitAnimations, row, "objects", Problem::NotOwned);
         }
         if !exit.objects.within(t.exit_objects.len()) {
-            return Err(malformed(Table::ExitAnimations, row, "objects", Problem::OutOfRange));
+            return meter.fail(Table::ExitAnimations, row, "objects", Problem::OutOfRange);
         }
         if exit.objects.len == 0 {
-            return Err(malformed(Table::ExitAnimations, row, "objects", Problem::WrongCount));
+            return meter.fail(Table::ExitAnimations, row, "objects", Problem::WrongCount);
         }
         if exit.definition >= exit.objects.len {
-            return Err(malformed(Table::ExitAnimations, row, "definition", Problem::OutOfRange));
+            return meter.fail(Table::ExitAnimations, row, "definition", Problem::OutOfRange);
         }
         next_object = exit.objects.end().unwrap_or(u32::MAX);
         for obj_id in exit.objects.iter() {
             let obj_row = obj_id.index();
             meter.charge(1, Table::ExitObjects, obj_row)?;
             let Some(obj) = t.exit_objects.get(obj_row) else {
-                return Err(malformed(Table::ExitObjects, obj_row, "constants", Problem::OutOfRange));
+                return meter.fail(Table::ExitObjects, obj_row, "constants", Problem::OutOfRange);
             };
             if obj.constants.start != next_constant {
-                return Err(malformed(Table::ExitObjects, obj_row, "constants", Problem::NotOwned));
+                return meter.fail(Table::ExitObjects, obj_row, "constants", Problem::NotOwned);
             }
             if !obj.constants.within(t.exit_constants.len()) {
-                return Err(malformed(Table::ExitObjects, obj_row, "constants", Problem::OutOfRange));
+                return meter.fail(Table::ExitObjects, obj_row, "constants", Problem::OutOfRange);
             }
             next_constant = obj.constants.end().unwrap_or(u32::MAX);
             for constant in obj.constants.iter() {
                 let const_row = constant.index();
                 meter.charge(1, Table::ExitConstants, const_row)?;
                 let Some(one) = t.exit_constants.get(const_row) else { continue };
-                let fits = match &one.value {
-                    EngineValue::Number(number) if !number.is_finite() => {
-                        return Err(malformed(Table::ExitConstants, const_row, "value", Problem::NotFinite));
-                    }
-                    EngineValue::Number(_)
-                    | EngineValue::Unsigned(_)
-                    | EngineValue::Bool(_)
-                    | EngineValue::Color(_)
-                    | EngineValue::Bytes(_) => true,
-                    EngineValue::Text(text) | EngineValue::Asset(text) => text.index() < t.strings.len(),
-                    EngineValue::Object(position) => *position < exit.objects.len,
-                };
-                if !fits {
-                    return Err(malformed(Table::ExitConstants, const_row, "value", Problem::OutOfRange));
-                }
+                check_engine_value(t, &one.value, Some(exit.objects.len), Table::ExitConstants, const_row, meter)?;
             }
         }
         if exit.targets.start != next_target {
-            return Err(malformed(Table::ExitAnimations, row, "targets", Problem::NotOwned));
+            return meter.fail(Table::ExitAnimations, row, "targets", Problem::NotOwned);
         }
         if !exit.targets.within(t.exit_targets.len()) {
-            return Err(malformed(Table::ExitAnimations, row, "targets", Problem::OutOfRange));
+            return meter.fail(Table::ExitAnimations, row, "targets", Problem::OutOfRange);
         }
         if exit.targets.len == 0 {
-            return Err(malformed(Table::ExitAnimations, row, "targets", Problem::WrongCount));
+            return meter.fail(Table::ExitAnimations, row, "targets", Problem::WrongCount);
         }
         next_target = exit.targets.end().unwrap_or(u32::MAX);
         for target_id in exit.targets.iter() {
             let target_row = target_id.index();
             meter.charge(1, Table::ExitTargets, target_row)?;
             let Some(target) = t.exit_targets.get(target_row) else {
-                return Err(malformed(Table::ExitTargets, target_row, "element", Problem::OutOfRange));
+                return meter.fail(Table::ExitTargets, target_row, "element", Problem::OutOfRange);
             };
             let Some(target_el) = t.elements.get(target.element.index()) else {
-                return Err(malformed(Table::ExitTargets, target_row, "element", Problem::OutOfRange));
+                return meter.fail(Table::ExitTargets, target_row, "element", Problem::OutOfRange);
             };
             if root_of.get(target.element.index()).copied() != Some(exit.element) {
-                return Err(malformed(Table::ExitTargets, target_row, "element", Problem::NotOwned));
+                return meter.fail(Table::ExitTargets, target_row, "element", Problem::NotOwned);
             }
             if target.position >= target_el.objects.len {
-                return Err(malformed(Table::ExitTargets, target_row, "position", Problem::OutOfRange));
+                return meter.fail(Table::ExitTargets, target_row, "position", Problem::OutOfRange);
             }
         }
         if let Some(slot) = by_element.get_mut(exit.element.index()) {
@@ -1294,13 +1350,13 @@ pub(crate) fn check_exit_animations(t: &Tables, meter: &mut Meter) -> Result<Vec
         }
     }
     if next_object as usize != t.exit_objects.len() {
-        return Err(malformed(Table::ExitObjects, next_object as usize, "exit", Problem::NotOwned));
+        return meter.fail(Table::ExitObjects, next_object as usize, "exit", Problem::NotOwned);
     }
     if next_constant as usize != t.exit_constants.len() {
-        return Err(malformed(Table::ExitConstants, next_constant as usize, "object", Problem::NotOwned));
+        return meter.fail(Table::ExitConstants, next_constant as usize, "object", Problem::NotOwned);
     }
     if next_target as usize != t.exit_targets.len() {
-        return Err(malformed(Table::ExitTargets, next_target as usize, "exit", Problem::NotOwned));
+        return meter.fail(Table::ExitTargets, next_target as usize, "exit", Problem::NotOwned);
     }
     Ok(by_element)
 }
@@ -1323,7 +1379,7 @@ pub(crate) fn check_follows(
     placed: &[bool],
     site_objects: &SiteObjects,
     meter: &mut Meter,
-) -> Result<(), Malformed> {
+) -> LoadResult<()> {
     let mut last_component: Option<ComponentId> = None;
     let mut next_part: u32 = 0;
     let mut next_constant: u32 = 0;
@@ -1335,41 +1391,20 @@ pub(crate) fn check_follows(
                      row: usize,
                      field: &'static str,
                      meter: &mut Meter|
-     -> Result<(), Malformed> {
+     -> LoadResult<()> {
         meter.charge(made.steps().saturating_add(site_objects.steps()).saturating_add(1), table, row)?;
         match r {
             FollowRef::File(object) => {
-                if is_placed {
-                    return Err(malformed(table, row, field, Problem::WrongKind));
-                }
-                let Some(comp) = t.components.get(component.index()) else {
-                    return Err(malformed(table, row, field, Problem::OutOfRange));
-                };
-                if object.0 >= comp.objects {
-                    return Err(malformed(table, row, field, Problem::OutOfRange));
-                }
-                if made.made_as(component, object).is_some() || site_objects.contains(component, object) {
-                    return Err(malformed(table, row, field, Problem::WrongKind));
-                }
-                Ok(())
+                check_file_target(t, made, site_objects, component, is_placed, object, table, row, field, meter)
             }
             FollowRef::Made { element, position } => {
-                let Some(el) = t.elements.get(element.index()) else {
-                    return Err(malformed(table, row, field, Problem::OutOfRange));
-                };
-                if el.component != component {
-                    return Err(malformed(table, row, field, Problem::NotOwned));
-                }
-                if position >= el.objects.len {
-                    return Err(malformed(table, row, field, Problem::OutOfRange));
-                }
-                Ok(())
+                check_made_target(t, component, element, position, table, row, field, meter)
             }
             FollowRef::Presentation => {
                 if table == Table::Follows {
                     Ok(())
                 } else {
-                    Err(malformed(table, row, field, Problem::WrongKind))
+                    meter.fail(table, row, field, Problem::WrongKind)
                 }
             }
         }
@@ -1377,106 +1412,84 @@ pub(crate) fn check_follows(
     for (row, follow) in t.follows.iter().enumerate() {
         meter.charge(1, Table::Follows, row)?;
         if follow.component.index() >= t.components.len() {
-            return Err(malformed(Table::Follows, row, "component", Problem::OutOfRange));
+            return meter.fail(Table::Follows, row, "component", Problem::OutOfRange);
         }
         if last_component.is_some_and(|prev| prev > follow.component) {
-            return Err(malformed(Table::Follows, row, "component", Problem::OutOfOrder));
+            return meter.fail(Table::Follows, row, "component", Problem::OutOfOrder);
         }
         last_component = Some(follow.component);
         if let Some(arm_id) = follow.arm {
-            let Some(arm) = t.arms.get(arm_id.index()) else {
-                return Err(malformed(Table::Follows, row, "arm", Problem::OutOfRange));
-            };
-            let Some(region) = t.regions.get(arm.region.index()) else {
-                return Err(malformed(Table::Follows, row, "arm", Problem::OutOfRange));
-            };
-            if region.component != follow.component {
-                return Err(malformed(Table::Follows, row, "arm", Problem::NotOwned));
-            }
-            if !arm.is_created_object() {
-                return Err(malformed(Table::Follows, row, "arm", Problem::WrongKind));
-            }
+            check_inline_arm(t, arm_id, follow.component, Table::Follows, row, meter)?;
         }
         if follow.parts.len == 0 {
-            return Err(malformed(Table::Follows, row, "parts", Problem::WrongCount));
+            return meter.fail(Table::Follows, row, "parts", Problem::WrongCount);
         }
         let Some(parts_end) = follow.parts.end() else {
-            return Err(malformed(Table::Follows, row, "parts", Problem::OutOfRange));
+            return meter.fail(Table::Follows, row, "parts", Problem::OutOfRange);
         };
         if follow.parts.start != next_part || (parts_end as usize) > t.follow_parts.len() {
-            return Err(malformed(Table::Follows, row, "parts", Problem::OutOfRange));
+            return meter.fail(Table::Follows, row, "parts", Problem::OutOfRange);
         }
         next_part = parts_end;
         if follow.animation >= follow.parts.len {
-            return Err(malformed(Table::Follows, row, "animation", Problem::OutOfRange));
+            return meter.fail(Table::Follows, row, "animation", Problem::OutOfRange);
         }
         for part_offset in 0..follow.parts.len {
             let part_row = follow.parts.start.saturating_add(part_offset) as usize;
             meter.charge(1, Table::FollowParts, part_row)?;
             let Some(part) = t.follow_parts.get(part_row) else {
-                return Err(malformed(Table::FollowParts, part_row, "kind", Problem::OutOfRange));
+                return meter.fail(Table::FollowParts, part_row, "kind", Problem::OutOfRange);
             };
             let Some(const_end) = part.constants.end() else {
-                return Err(malformed(Table::FollowParts, part_row, "constants", Problem::OutOfRange));
+                return meter.fail(Table::FollowParts, part_row, "constants", Problem::OutOfRange);
             };
             if part.constants.start != next_constant || (const_end as usize) > t.follow_constants.len() {
-                return Err(malformed(Table::FollowParts, part_row, "constants", Problem::OutOfRange));
+                return meter.fail(Table::FollowParts, part_row, "constants", Problem::OutOfRange);
             }
             next_constant = const_end;
             for c_row in part.constants.start as usize..const_end as usize {
                 meter.charge(1, Table::FollowConstants, c_row)?;
                 let Some(constant) = t.follow_constants.get(c_row) else {
-                    return Err(malformed(Table::FollowConstants, c_row, "value", Problem::OutOfRange));
+                    return meter.fail(Table::FollowConstants, c_row, "value", Problem::OutOfRange);
                 };
-                match &constant.value {
-                    EngineValue::Number(n) if !n.is_finite() => {
-                        return Err(malformed(Table::FollowConstants, c_row, "value", Problem::NotFinite));
-                    }
-                    EngineValue::Text(s) | EngineValue::Asset(s) if s.index() >= t.strings.len() => {
-                        return Err(malformed(Table::FollowConstants, c_row, "value", Problem::OutOfRange));
-                    }
-                    EngineValue::Object(pos) if *pos >= part_offset => {
-                        return Err(malformed(Table::FollowConstants, c_row, "value", Problem::OutOfRange));
-                    }
-                    _ => {}
-                }
+                check_engine_value(t, &constant.value, Some(part_offset), Table::FollowConstants, c_row, meter)?;
             }
         }
         if follow.targets.len == 0 {
-            return Err(malformed(Table::Follows, row, "targets", Problem::WrongCount));
+            return meter.fail(Table::Follows, row, "targets", Problem::WrongCount);
         }
         let Some(targets_end) = follow.targets.end() else {
-            return Err(malformed(Table::Follows, row, "targets", Problem::OutOfRange));
+            return meter.fail(Table::Follows, row, "targets", Problem::OutOfRange);
         };
         if follow.targets.start != next_target || (targets_end as usize) > t.follow_targets.len() {
-            return Err(malformed(Table::Follows, row, "targets", Problem::OutOfRange));
+            return meter.fail(Table::Follows, row, "targets", Problem::OutOfRange);
         }
         next_target = targets_end;
         let is_placed = placed.get(follow.component.index()).copied().unwrap_or(false);
         check_ref(follow.source, follow.component, is_placed, Table::Follows, row, "source", meter)?;
         for t_row in follow.targets.start as usize..targets_end as usize {
             let Some(target) = t.follow_targets.get(t_row) else {
-                return Err(malformed(Table::FollowTargets, t_row, "target", Problem::OutOfRange));
+                return meter.fail(Table::FollowTargets, t_row, "target", Problem::OutOfRange);
             };
             check_ref(target.target, follow.component, is_placed, Table::FollowTargets, t_row, "target", meter)?;
             if let FollowRef::Made { element, .. } = target.target {
                 let target_arm = content.places.get(element.index()).copied().flatten().map(|(arm, _)| arm);
                 if target_arm != follow.arm {
-                    return Err(malformed(Table::FollowTargets, t_row, "target", Problem::WrongKind));
+                    return meter.fail(Table::FollowTargets, t_row, "target", Problem::WrongKind);
                 }
             } else if follow.arm.is_some() {
-                return Err(malformed(Table::FollowTargets, t_row, "target", Problem::WrongKind));
+                return meter.fail(Table::FollowTargets, t_row, "target", Problem::WrongKind);
             }
         }
     }
     if (next_part as usize) != t.follow_parts.len() {
-        return Err(malformed(Table::FollowParts, next_part as usize, "kind", Problem::NotOwned));
+        return meter.fail(Table::FollowParts, next_part as usize, "kind", Problem::NotOwned);
     }
     if (next_constant as usize) != t.follow_constants.len() {
-        return Err(malformed(Table::FollowConstants, next_constant as usize, "property", Problem::NotOwned));
+        return meter.fail(Table::FollowConstants, next_constant as usize, "property", Problem::NotOwned);
     }
     if (next_target as usize) != t.follow_targets.len() {
-        return Err(malformed(Table::FollowTargets, next_target as usize, "target", Problem::NotOwned));
+        return meter.fail(Table::FollowTargets, next_target as usize, "target", Problem::NotOwned);
     }
     Ok(())
 }
@@ -1502,7 +1515,7 @@ pub(crate) fn check_motions(
     placed: &[bool],
     site_objects: &SiteObjects,
     meter: &mut Meter,
-) -> Result<Vec<Option<(MotionId, u32)>>, Malformed> {
+) -> LoadResult<Vec<Option<(MotionId, u32)>>> {
     let mut last_component: Option<ComponentId> = None;
     let mut next_part: u32 = 0;
     let mut next_constant: u32 = 0;
@@ -1515,193 +1528,152 @@ pub(crate) fn check_motions(
     for (row, motion) in t.motions.iter().enumerate() {
         meter.charge(1, Table::Motions, row)?;
         if motion.component.index() >= t.components.len() {
-            return Err(malformed(Table::Motions, row, "component", Problem::OutOfRange));
+            return meter.fail(Table::Motions, row, "component", Problem::OutOfRange);
         }
         if last_component.is_some_and(|prev| prev > motion.component) {
-            return Err(malformed(Table::Motions, row, "component", Problem::OutOfOrder));
+            return meter.fail(Table::Motions, row, "component", Problem::OutOfOrder);
         }
         last_component = Some(motion.component);
         if let Some(arm_id) = motion.arm {
-            let Some(arm) = t.arms.get(arm_id.index()) else {
-                return Err(malformed(Table::Motions, row, "arm", Problem::OutOfRange));
-            };
-            let Some(region) = t.regions.get(arm.region.index()) else {
-                return Err(malformed(Table::Motions, row, "arm", Problem::OutOfRange));
-            };
-            if region.component != motion.component {
-                return Err(malformed(Table::Motions, row, "arm", Problem::NotOwned));
-            }
-            if !arm.is_created_object() {
-                return Err(malformed(Table::Motions, row, "arm", Problem::WrongKind));
-            }
+            check_inline_arm(t, arm_id, motion.component, Table::Motions, row, meter)?;
         }
         if motion.parts.len == 0 {
-            return Err(malformed(Table::Motions, row, "parts", Problem::WrongCount));
+            return meter.fail(Table::Motions, row, "parts", Problem::WrongCount);
         }
         let Some(parts_end) = motion.parts.end() else {
-            return Err(malformed(Table::Motions, row, "parts", Problem::OutOfRange));
+            return meter.fail(Table::Motions, row, "parts", Problem::OutOfRange);
         };
         if motion.parts.start != next_part || (parts_end as usize) > t.motion_parts.len() {
-            return Err(malformed(Table::Motions, row, "parts", Problem::OutOfRange));
+            return meter.fail(Table::Motions, row, "parts", Problem::OutOfRange);
         }
         next_part = parts_end;
         if motion.definition >= motion.parts.len {
-            return Err(malformed(Table::Motions, row, "definition", Problem::OutOfRange));
+            return meter.fail(Table::Motions, row, "definition", Problem::OutOfRange);
         }
         for part_offset in 0..motion.parts.len {
             let part_row = motion.parts.start.saturating_add(part_offset) as usize;
             meter.charge(1, Table::MotionParts, part_row)?;
             let Some(part) = t.motion_parts.get(part_row) else {
-                return Err(malformed(Table::MotionParts, part_row, "kind", Problem::OutOfRange));
+                return meter.fail(Table::MotionParts, part_row, "kind", Problem::OutOfRange);
             };
             let Some(const_end) = part.constants.end() else {
-                return Err(malformed(Table::MotionParts, part_row, "constants", Problem::OutOfRange));
+                return meter.fail(Table::MotionParts, part_row, "constants", Problem::OutOfRange);
             };
             if part.constants.start != next_constant || (const_end as usize) > t.motion_constants.len() {
-                return Err(malformed(Table::MotionParts, part_row, "constants", Problem::OutOfRange));
+                return meter.fail(Table::MotionParts, part_row, "constants", Problem::OutOfRange);
             }
             next_constant = const_end;
             for c_row in part.constants.start as usize..const_end as usize {
                 meter.charge(1, Table::MotionConstants, c_row)?;
                 let Some(constant) = t.motion_constants.get(c_row) else {
-                    return Err(malformed(Table::MotionConstants, c_row, "value", Problem::OutOfRange));
+                    return meter.fail(Table::MotionConstants, c_row, "value", Problem::OutOfRange);
                 };
-                match &constant.value {
-                    EngineValue::Number(n) if !n.is_finite() => {
-                        return Err(malformed(Table::MotionConstants, c_row, "value", Problem::NotFinite));
-                    }
-                    EngineValue::Text(s) | EngineValue::Asset(s) if s.index() >= t.strings.len() => {
-                        return Err(malformed(Table::MotionConstants, c_row, "value", Problem::OutOfRange));
-                    }
-                    EngineValue::Object(pos) if *pos >= part_offset => {
-                        return Err(malformed(Table::MotionConstants, c_row, "value", Problem::OutOfRange));
-                    }
-                    _ => {}
-                }
+                check_engine_value(t, &constant.value, Some(part_offset), Table::MotionConstants, c_row, meter)?;
             }
         }
         let Some(targets_end) = motion.targets.end() else {
-            return Err(malformed(Table::Motions, row, "targets", Problem::OutOfRange));
+            return meter.fail(Table::Motions, row, "targets", Problem::OutOfRange);
         };
         if motion.targets.start != next_target || (targets_end as usize) > t.motion_targets.len() {
-            return Err(malformed(Table::Motions, row, "targets", Problem::OutOfRange));
+            return meter.fail(Table::Motions, row, "targets", Problem::OutOfRange);
         }
         next_target = targets_end;
         let is_placed = placed.get(motion.component.index()).copied().unwrap_or(false);
         for t_row in motion.targets.start as usize..targets_end as usize {
             meter.charge(made.steps().saturating_add(site_objects.steps()).saturating_add(1), Table::MotionTargets, t_row)?;
             let Some(target) = t.motion_targets.get(t_row) else {
-                return Err(malformed(Table::MotionTargets, t_row, "target", Problem::OutOfRange));
+                return meter.fail(Table::MotionTargets, t_row, "target", Problem::OutOfRange);
             };
             match target.target {
                 MotionTarget::File(object) => {
-                    if is_placed {
-                        return Err(malformed(Table::MotionTargets, t_row, "target", Problem::WrongKind));
-                    }
-                    let Some(comp) = t.components.get(motion.component.index()) else {
-                        return Err(malformed(Table::MotionTargets, t_row, "target", Problem::OutOfRange));
-                    };
-                    if object.0 >= comp.objects {
-                        return Err(malformed(Table::MotionTargets, t_row, "target", Problem::OutOfRange));
-                    }
-                    if made.made_as(motion.component, object).is_some() || site_objects.contains(motion.component, object) {
-                        return Err(malformed(Table::MotionTargets, t_row, "target", Problem::WrongKind));
-                    }
+                    check_file_target(t, made, site_objects, motion.component, is_placed, object, Table::MotionTargets, t_row, "target", meter)?;
                 }
                 MotionTarget::Made { element, position } => {
-                    let Some(el) = t.elements.get(element.index()) else {
-                        return Err(malformed(Table::MotionTargets, t_row, "target", Problem::OutOfRange));
-                    };
-                    if el.component != motion.component {
-                        return Err(malformed(Table::MotionTargets, t_row, "target", Problem::NotOwned));
-                    }
-                    if position >= el.objects.len {
-                        return Err(malformed(Table::MotionTargets, t_row, "target", Problem::OutOfRange));
-                    }
+                    check_made_target(t, motion.component, element, position, Table::MotionTargets, t_row, "target", meter)?;
                 }
                 MotionTarget::Part(pos) => {
                     if pos >= motion.parts.len {
-                        return Err(malformed(Table::MotionTargets, t_row, "target", Problem::OutOfRange));
+                        return meter.fail(Table::MotionTargets, t_row, "target", Problem::OutOfRange);
                     }
                 }
             }
         }
         let Some(inputs_end) = motion.inputs.end() else {
-            return Err(malformed(Table::Motions, row, "inputs", Problem::OutOfRange));
+            return meter.fail(Table::Motions, row, "inputs", Problem::OutOfRange);
         };
         if motion.inputs.start != next_input || (inputs_end as usize) > t.motion_inputs.len() {
-            return Err(malformed(Table::Motions, row, "inputs", Problem::OutOfRange));
+            return meter.fail(Table::Motions, row, "inputs", Problem::OutOfRange);
         }
         if motion.inputs.len > 0 && motion.arm.is_some() {
-            return Err(malformed(Table::Motions, row, "inputs", Problem::WrongKind));
+            return meter.fail(Table::Motions, row, "inputs", Problem::WrongKind);
         }
         next_input = inputs_end;
         let motion_id = MotionId(u32::try_from(row).unwrap_or(u32::MAX));
         for i_row in motion.inputs.start as usize..inputs_end as usize {
             meter.charge(1, Table::MotionInputs, i_row)?;
             let Some(mi) = t.motion_inputs.get(i_row) else {
-                return Err(malformed(Table::MotionInputs, i_row, "input", Problem::OutOfRange));
+                return meter.fail(Table::MotionInputs, i_row, "input", Problem::OutOfRange);
             };
             let Some(input_row) = t.inputs.get(mi.input.index()) else {
-                return Err(malformed(Table::MotionInputs, i_row, "input", Problem::OutOfRange));
+                return meter.fail(Table::MotionInputs, i_row, "input", Problem::OutOfRange);
             };
             if input_row.component != motion.component {
-                return Err(malformed(Table::MotionInputs, i_row, "input", Problem::NotOwned));
+                return meter.fail(Table::MotionInputs, i_row, "input", Problem::NotOwned);
             }
             if mi.part >= motion.parts.len {
-                return Err(malformed(Table::MotionInputs, i_row, "part", Problem::OutOfRange));
+                return meter.fail(Table::MotionInputs, i_row, "part", Problem::OutOfRange);
             }
             if let Some(slot) = by_input.get_mut(mi.input.index()) {
                 if slot.is_some() {
-                    return Err(malformed(Table::MotionInputs, i_row, "input", Problem::Duplicate));
+                    return meter.fail(Table::MotionInputs, i_row, "input", Problem::Duplicate);
                 }
                 *slot = Some((motion_id, mi.part));
             }
         }
         let Some(triggers_end) = motion.triggers.end() else {
-            return Err(malformed(Table::Motions, row, "triggers", Problem::OutOfRange));
+            return meter.fail(Table::Motions, row, "triggers", Problem::OutOfRange);
         };
         if motion.triggers.start != next_trigger || (triggers_end as usize) > t.motion_triggers.len() {
-            return Err(malformed(Table::Motions, row, "triggers", Problem::OutOfRange));
+            return meter.fail(Table::Motions, row, "triggers", Problem::OutOfRange);
         }
         if motion.triggers.len > 0 && motion.arm.is_some() {
-            return Err(malformed(Table::Motions, row, "triggers", Problem::WrongKind));
+            return meter.fail(Table::Motions, row, "triggers", Problem::WrongKind);
         }
         next_trigger = triggers_end;
         let comp_objects = t.components.get(motion.component.index()).map_or(0, |c| c.objects);
         for tr_row in motion.triggers.start as usize..triggers_end as usize {
             meter.charge(1, Table::MotionTriggers, tr_row)?;
             let Some(mt) = t.motion_triggers.get(tr_row) else {
-                return Err(malformed(Table::MotionTriggers, tr_row, "trigger", Problem::OutOfRange));
+                return meter.fail(Table::MotionTriggers, tr_row, "trigger", Problem::OutOfRange);
             };
             if mt.object.0 >= comp_objects {
-                return Err(malformed(Table::MotionTriggers, tr_row, "object", Problem::OutOfRange));
+                return meter.fail(Table::MotionTriggers, tr_row, "object", Problem::OutOfRange);
             }
             if mt.trigger.index() >= t.strings.len() {
-                return Err(malformed(Table::MotionTriggers, tr_row, "trigger", Problem::OutOfRange));
+                return meter.fail(Table::MotionTriggers, tr_row, "trigger", Problem::OutOfRange);
             }
             if mt.part >= motion.parts.len {
-                return Err(malformed(Table::MotionTriggers, tr_row, "part", Problem::OutOfRange));
+                return meter.fail(Table::MotionTriggers, tr_row, "part", Problem::OutOfRange);
             }
             if !seen_triggers.insert((motion.component.0, mt.object.0, mt.trigger.0)) {
-                return Err(malformed(Table::MotionTriggers, tr_row, "trigger", Problem::Duplicate));
+                return meter.fail(Table::MotionTriggers, tr_row, "trigger", Problem::Duplicate);
             }
         }
     }
     if (next_part as usize) != t.motion_parts.len() {
-        return Err(malformed(Table::MotionParts, next_part as usize, "kind", Problem::NotOwned));
+        return meter.fail(Table::MotionParts, next_part as usize, "kind", Problem::NotOwned);
     }
     if (next_constant as usize) != t.motion_constants.len() {
-        return Err(malformed(Table::MotionConstants, next_constant as usize, "property", Problem::NotOwned));
+        return meter.fail(Table::MotionConstants, next_constant as usize, "property", Problem::NotOwned);
     }
     if (next_target as usize) != t.motion_targets.len() {
-        return Err(malformed(Table::MotionTargets, next_target as usize, "target", Problem::NotOwned));
+        return meter.fail(Table::MotionTargets, next_target as usize, "target", Problem::NotOwned);
     }
     if (next_input as usize) != t.motion_inputs.len() {
-        return Err(malformed(Table::MotionInputs, next_input as usize, "input", Problem::NotOwned));
+        return meter.fail(Table::MotionInputs, next_input as usize, "input", Problem::NotOwned);
     }
     if (next_trigger as usize) != t.motion_triggers.len() {
-        return Err(malformed(Table::MotionTriggers, next_trigger as usize, "trigger", Problem::NotOwned));
+        return meter.fail(Table::MotionTriggers, next_trigger as usize, "trigger", Problem::NotOwned);
     }
     Ok(by_input)
 }

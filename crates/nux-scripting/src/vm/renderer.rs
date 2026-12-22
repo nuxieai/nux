@@ -3,141 +3,137 @@
 use std::rc::Rc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::{Error, Loan, Lua, Result, reborrow_loan, with_lent_vm_result};
+use crate::luau::{Error, Loan, reborrow_loan, with_lent_vm_result};
 use nux_render_api::{ColorInt, RenderShader};
 
 use super::host_memory_budget::{HostMemoryCharge, bytes_of, grown_capacity};
 use super::non_finite::report_non_finite_vm;
-use super::userdata_tags::{self, HostFn, get_arg};
+use super::userdata_tags::{self, get_arg};
 
 pub(super) use super::lua_path::call_path_effect_update;
 pub(crate) use super::lua_renderer_library::RendererBindings;
 
 impl RendererBindings {
-    pub(super) fn install_gradient_global(&self, lua: &Lua) -> Result<()> {
-        lua.with_vm(|vm| {
-            let mut install = || -> std::result::Result<(), vm::Error> {
-                ensure_gradient_tag(vm)?;
-                let table = vm.create_table()?;
-                for (name, function) in [
-                    ("linear", gradient_linear as HostFn),
-                    ("radial", gradient_radial),
-                ] {
-                    let f = userdata_tags::create_guarded_host_function(vm, name, function)?;
-                    table.set(vm, name, f)?;
-                }
-                table.set_readonly(vm, true)?;
-                let globals = vm.globals()?;
-                globals.set(vm, "Gradient", table)
-            };
-            install().map_err(Error::from)
-        })
+    pub(super) fn install_gradient_vm(&self, vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+        ensure_gradient_tag(vm)?;
+        userdata_tags::install_global_table(
+            vm,
+            "Gradient",
+            &[("linear", gradient_linear), ("radial", gradient_radial)],
+            true,
+            true,
+        )
     }
+}
+
+enum GradientKind {
+    Linear { from: [f32; 3], to: [f32; 3] },
+    Radial { center: [f32; 3], radius: f32 },
+}
+
+#[inline(never)]
+fn gradient_common(
+    ctx: &mut HostCtx<'_>,
+    kind: GradientKind,
+) -> std::result::Result<usize, HostError> {
+    let stops = ctx.get::<vm::Table>(3)?;
+    let bindings = crate::luau::facade_app_data::<RendererBindings>(ctx).unwrap_or_default();
+    let (vm, mut loan) = ctx.vm_and_loan();
+    let (colors, positions, charge) = gradient_stops_vm(vm, &mut loan, &stops)?;
+    let (call_name, non_finite) = match kind {
+        GradientKind::Linear { from, to } => (
+            "Gradient.linear",
+            non_finite_gradient(
+                &[
+                    ("from", from[0]),
+                    ("from", from[1]),
+                    ("to", to[0]),
+                    ("to", to[1]),
+                ],
+                &positions,
+            ),
+        ),
+        GradientKind::Radial { center, radius } => (
+            "Gradient.radial",
+            non_finite_gradient(
+                &[
+                    ("center", center[0]),
+                    ("center", center[1]),
+                    ("radius", radius),
+                ],
+                &positions,
+            ),
+        ),
+    };
+    let is_non_finite = non_finite.is_some();
+    let shader = with_lent_vm_result(vm, || {
+        bindings
+            .with_factory(|factory| {
+                Ok(match kind {
+                    GradientKind::Linear { from, to } => {
+                        if is_non_finite {
+                            factory.make_linear_gradient(
+                                0.0,
+                                0.0,
+                                1.0,
+                                0.0,
+                                &TRANSPARENT_COLORS,
+                                &TRANSPARENT_POSITIONS,
+                            )
+                        } else {
+                            factory.make_linear_gradient(
+                                from[0], from[1], to[0], to[1], &colors, &positions,
+                            )
+                        }
+                    }
+                    GradientKind::Radial { center, radius } => {
+                        if is_non_finite {
+                            factory.make_radial_gradient(
+                                0.0,
+                                0.0,
+                                1.0,
+                                &TRANSPARENT_COLORS,
+                                &TRANSPARENT_POSITIONS,
+                            )
+                        } else {
+                            factory.make_radial_gradient(
+                                center[0], center[1], radius, &colors, &positions,
+                            )
+                        }
+                    }
+                })
+            })
+            .map_err(Error::into_host)
+    })?;
+    if let Some(what) = non_finite
+        && let Err(err) = report_non_finite_vm(vm, call_name, "draws nothing", &what)
+    {
+        let _ = with_lent_vm_result(vm, move || {
+            drop(shader);
+            Ok(())
+        });
+        return Err(err);
+    }
+    push_gradient(
+        ctx,
+        ScriptedGradient {
+            shader: Rc::from(shader),
+            _charge: Rc::new(charge),
+        },
+    )?;
+    Ok(1)
 }
 
 fn gradient_linear(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let from = ctx.get::<[f32; 3]>(1)?;
     let to = ctx.get::<[f32; 3]>(2)?;
-    let stops = ctx.get::<vm::Table>(3)?;
-    let bindings = crate::luau::facade_app_data::<RendererBindings>(ctx).unwrap_or_default();
-    let (vm, mut loan) = ctx.vm_and_loan();
-    let (colors, positions, charge) = gradient_stops_vm(vm, &mut loan, &stops)?;
-    let non_finite = non_finite_gradient(
-        &[
-            ("from", from[0]),
-            ("from", from[1]),
-            ("to", to[0]),
-            ("to", to[1]),
-        ],
-        &positions,
-    );
-    let shader = with_lent_vm_result(vm, || {
-        bindings
-            .with_factory(|factory| {
-                Ok(if non_finite.is_some() {
-                    factory.make_linear_gradient(
-                        0.0,
-                        0.0,
-                        1.0,
-                        0.0,
-                        &TRANSPARENT_COLORS,
-                        &TRANSPARENT_POSITIONS,
-                    )
-                } else {
-                    factory
-                        .make_linear_gradient(from[0], from[1], to[0], to[1], &colors, &positions)
-                })
-            })
-            .map_err(Error::into_host)
-    })?;
-    if let Some(what) = non_finite
-        && let Err(err) = report_non_finite_vm(vm, "Gradient.linear", "draws nothing", &what)
-    {
-        let _ = with_lent_vm_result(vm, move || {
-            drop(shader);
-            Ok(())
-        });
-        return Err(err);
-    }
-    push_gradient(
-        ctx,
-        ScriptedGradient {
-            shader: Rc::from(shader),
-            _charge: Rc::new(charge),
-        },
-    )?;
-    Ok(1)
+    gradient_common(ctx, GradientKind::Linear { from, to })
 }
 
 fn gradient_radial(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let center = ctx.get::<[f32; 3]>(1)?;
     let radius = get_arg::<f32>(ctx, 2)?;
-    let stops = ctx.get::<vm::Table>(3)?;
-    let bindings = crate::luau::facade_app_data::<RendererBindings>(ctx).unwrap_or_default();
-    let (vm, mut loan) = ctx.vm_and_loan();
-    let (colors, positions, charge) = gradient_stops_vm(vm, &mut loan, &stops)?;
-    let non_finite = non_finite_gradient(
-        &[
-            ("center", center[0]),
-            ("center", center[1]),
-            ("radius", radius),
-        ],
-        &positions,
-    );
-    let shader = with_lent_vm_result(vm, || {
-        bindings
-            .with_factory(|factory| {
-                Ok(if non_finite.is_some() {
-                    factory.make_radial_gradient(
-                        0.0,
-                        0.0,
-                        1.0,
-                        &TRANSPARENT_COLORS,
-                        &TRANSPARENT_POSITIONS,
-                    )
-                } else {
-                    factory.make_radial_gradient(center[0], center[1], radius, &colors, &positions)
-                })
-            })
-            .map_err(Error::into_host)
-    })?;
-    if let Some(what) = non_finite
-        && let Err(err) = report_non_finite_vm(vm, "Gradient.radial", "draws nothing", &what)
-    {
-        let _ = with_lent_vm_result(vm, move || {
-            drop(shader);
-            Ok(())
-        });
-        return Err(err);
-    }
-    push_gradient(
-        ctx,
-        ScriptedGradient {
-            shader: Rc::from(shader),
-            _charge: Rc::new(charge),
-        },
-    )?;
-    Ok(1)
+    gradient_common(ctx, GradientKind::Radial { center, radius })
 }
 
 /// A gradient and the charge for the stops its shader keeps, shared by every

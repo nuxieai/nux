@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
 #[cfg(test)]
-use crate::luau::{AnyUserData, Value};
-use crate::luau::{Error, Lua, Result};
+use crate::luau::{AnyUserData, Lua, Value};
+use crate::luau::{Error, Result};
 use nux_runtime::{ScriptCoreString, ScriptValue};
 
 use super::host_memory_budget::HostMemoryCharge;
@@ -183,6 +183,18 @@ fn checked_integer_vm(vm: &mut vm::Vm, value: &vm::Value) -> std::result::Result
     checked_number_vm(vm, value).map(|value| value as i32)
 }
 
+#[inline(never)]
+fn charge_owned_bytes(
+    vm: &mut vm::Vm,
+    charge: &mut HostMemoryCharge,
+    s: String,
+) -> std::result::Result<Vec<u8>, HostError> {
+    let bytes = s.into_bytes().into_boxed_slice().into_vec();
+    charge.attach_vm(vm).map_err(Error::into_host)?;
+    charge.check_fits(bytes.len()).map_err(Error::into_host)?;
+    Ok(bytes)
+}
+
 /// The string a data value keeps once `charge` is checked to have room for
 /// all of it: the copy is made only then.
 fn charged_string_vm(
@@ -192,23 +204,10 @@ fn charged_string_vm(
 ) -> std::result::Result<Vec<u8>, HostError> {
     let value = match value {
         vm::Value::Integer(integer) => {
-            let bytes = integer
-                .to_string()
-                .into_bytes()
-                .into_boxed_slice()
-                .into_vec();
-            charge.attach_vm(vm).map_err(Error::into_host)?;
-            charge.check_fits(bytes.len()).map_err(Error::into_host)?;
-            return Ok(bytes);
+            return charge_owned_bytes(vm, charge, integer.to_string());
         }
         vm::Value::Number(number) => {
-            let bytes = userdata_tags::format_number_for_string(number)
-                .into_bytes()
-                .into_boxed_slice()
-                .into_vec();
-            charge.attach_vm(vm).map_err(Error::into_host)?;
-            charge.check_fits(bytes.len()).map_err(Error::into_host)?;
-            return Ok(bytes);
+            return charge_owned_bytes(vm, charge, userdata_tags::format_number_for_string(number));
         }
         vm::Value::String(value) => value,
         other => {
@@ -300,37 +299,39 @@ fn check_data_value(
     check_tagged_userdata::<ScriptedDataValue>(ctx, 1, userdata_tags::DATA_VALUE, "DataValue")
 }
 
+fn color_channel_shift(bytes: &[u8]) -> Option<(&'static str, u32)> {
+    match bytes {
+        b"red" => Some(("red", 16)),
+        b"green" => Some(("green", 8)),
+        b"blue" => Some(("blue", 0)),
+        b"alpha" => Some(("alpha", 24)),
+        _ => None,
+    }
+}
+
 fn data_value_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_data_value(ctx)?;
     let key = ctx.value(2)?;
     if let Some(bytes) = userdata_tags::short_key_bytes(ctx, &key, b"isBoolean".len())? {
-        match bytes.as_slice() {
-            b"value" => {
-                let vm_val = {
-                    let this = borrow_tagged(&cell, "DataValue")?;
-                    script_value_to_vm(ctx, &this.value)?
-                };
-                if matches!(vm_val, vm::Value::Nil) {
-                    return Err(HostError::new("'value' is not a valid index of DataValue"));
-                }
-                ctx.push(vm_val)?;
-                return Ok(1);
+        let slice = bytes.as_slice();
+        if slice == b"value" {
+            let vm_val = {
+                let this = borrow_tagged(&cell, "DataValue")?;
+                script_value_to_vm(ctx, &this.value)?
+            };
+            if matches!(vm_val, vm::Value::Nil) {
+                return Err(HostError::new("'value' is not a valid index of DataValue"));
             }
-            b"red" | b"green" | b"blue" | b"alpha" => {
-                let (name, shift) = match bytes.as_slice() {
-                    b"red" => ("red", 16),
-                    b"green" => ("green", 8),
-                    b"blue" => ("blue", 0),
-                    _ => ("alpha", 24),
-                };
-                let ch = borrow_tagged(&cell, "DataValue")?.color_channel(name, shift)?;
-                ctx.push(f64::from(ch))?;
-                return Ok(1);
-            }
-            b"isNumber" | b"isString" | b"isBoolean" | b"isColor" => {
-                return push_cached_method(ctx, DATA_VALUE_METHODS_KEY, key);
-            }
-            _ => {}
+            ctx.push(vm_val)?;
+            return Ok(1);
+        }
+        if let Some((name, shift)) = color_channel_shift(slice) {
+            let ch = borrow_tagged(&cell, "DataValue")?.color_channel(name, shift)?;
+            ctx.push(f64::from(ch))?;
+            return Ok(1);
+        }
+        if matches!(slice, b"isNumber" | b"isString" | b"isBoolean" | b"isColor") {
+            return push_cached_method(ctx, DATA_VALUE_METHODS_KEY, key);
         }
     }
     Err(ctx.tostring_value_error(2, "'", "' is not a valid index of DataValue"))
@@ -344,21 +345,16 @@ fn data_value_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
         return Ok(0);
     };
     let value = ctx.value(3)?;
-    match bytes.as_slice() {
-        b"value" => {
-            let mut this = borrow_tagged_mut(&cell, "DataValue")?;
-            let ScriptedDataValue {
-                value: current,
-                charge,
-            } = &mut *this;
-            set_value_vm(ctx, current, charge, value)?;
-        }
-        b"red" => set_color_channel_field(ctx, &cell, 16, &value)?,
-        b"green" => set_color_channel_field(ctx, &cell, 8, &value)?,
-        b"blue" => set_color_channel_field(ctx, &cell, 0, &value)?,
-        b"alpha" => set_color_channel_field(ctx, &cell, 24, &value)?,
-        // Unknown field writes silently no-op.
-        _ => {}
+    let slice = bytes.as_slice();
+    if slice == b"value" {
+        let mut this = borrow_tagged_mut(&cell, "DataValue")?;
+        let ScriptedDataValue {
+            value: current,
+            charge,
+        } = &mut *this;
+        set_value_vm(ctx, current, charge, value)?;
+    } else if let Some((_, shift)) = color_channel_shift(slice) {
+        set_color_channel_field(ctx, &cell, shift, &value)?;
     }
     Ok(0)
 }
@@ -400,44 +396,34 @@ fn data_value_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
     handler?(ctx)
 }
 
-fn data_value_is_number(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+#[inline(never)]
+fn data_value_is_kind(ctx: &mut HostCtx<'_>, kind: u8) -> std::result::Result<usize, HostError> {
     let cell = check_data_value(ctx)?;
-    let is = matches!(
-        borrow_tagged(&cell, "DataValue")?.value,
-        ScriptValue::Number(_)
-    );
+    let value = &borrow_tagged(&cell, "DataValue")?.value;
+    let is = match kind {
+        0 => matches!(value, ScriptValue::Number(_)),
+        1 => matches!(value, ScriptValue::String(_) | ScriptValue::CoreString(_)),
+        2 => matches!(value, ScriptValue::Bool(_)),
+        _ => matches!(value, ScriptValue::Color(_)),
+    };
     ctx.push(is)?;
     Ok(1)
+}
+
+fn data_value_is_number(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    data_value_is_kind(ctx, 0)
 }
 
 fn data_value_is_string(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_data_value(ctx)?;
-    let is = matches!(
-        borrow_tagged(&cell, "DataValue")?.value,
-        ScriptValue::String(_) | ScriptValue::CoreString(_)
-    );
-    ctx.push(is)?;
-    Ok(1)
+    data_value_is_kind(ctx, 1)
 }
 
 fn data_value_is_boolean(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_data_value(ctx)?;
-    let is = matches!(
-        borrow_tagged(&cell, "DataValue")?.value,
-        ScriptValue::Bool(_)
-    );
-    ctx.push(is)?;
-    Ok(1)
+    data_value_is_kind(ctx, 2)
 }
 
 fn data_value_is_color(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_data_value(ctx)?;
-    let is = matches!(
-        borrow_tagged(&cell, "DataValue")?.value,
-        ScriptValue::Color(_)
-    );
-    ctx.push(is)?;
-    Ok(1)
+    data_value_is_kind(ctx, 3)
 }
 
 pub(super) fn create_data_value_vm(vm: &mut vm::Vm, value: ScriptValue) -> Result<vm::AnyUserData> {
@@ -480,25 +466,24 @@ fn data_value_new_color(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Hos
     push_new_data_value(ctx, ScriptValue::Color(0))
 }
 
+pub(super) fn install_data_value_vm(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    userdata_tags::install_global_table(
+        vm,
+        "DataValue",
+        &[
+            ("number", data_value_new_number),
+            ("string", data_value_new_string),
+            ("boolean", data_value_new_boolean),
+            ("color", data_value_new_color),
+        ],
+        true,
+        true,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn install_data_value_global(lua: &Lua) -> Result<()> {
-    lua.with_vm(|vm| {
-        let mut install = || -> std::result::Result<(), vm::Error> {
-            let table = vm.create_table()?;
-            for (name, function) in [
-                ("number", data_value_new_number as HostFn),
-                ("string", data_value_new_string),
-                ("boolean", data_value_new_boolean),
-                ("color", data_value_new_color),
-            ] {
-                let f = userdata_tags::create_guarded_host_function(vm, name, function)?;
-                table.set(vm, name, f)?;
-            }
-            table.set_readonly(vm, true)?;
-            let globals = vm.globals()?;
-            globals.set(vm, "DataValue", table)
-        };
-        install().map_err(Error::from)
-    })
+    lua.with_vm(|vm| install_data_value_vm(vm).map_err(Error::from))
 }
 
 #[cfg(all(test, feature = "compiler"))]

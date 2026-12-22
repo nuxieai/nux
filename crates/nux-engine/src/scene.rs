@@ -1059,7 +1059,18 @@ impl Scene {
         width: f32,
         height: f32,
     ) {
-        let name = name.into();
+        self.register_named_image_sized_inner(asset_id, name.into(), image, width, height);
+    }
+
+    #[inline(never)]
+    fn register_named_image_sized_inner(
+        &mut self,
+        asset_id: u32,
+        name: String,
+        image: Rc<dyn RenderImage>,
+        width: f32,
+        height: f32,
+    ) {
         self.media.register_named_image_sized(
             asset_id,
             name.clone(),
@@ -1082,7 +1093,7 @@ impl Scene {
 
     /// Reserve a named image placeholder slot before decoded pixels arrive.
     pub fn register_image_placeholder(&mut self, asset_id: u32, name: impl Into<String>) {
-        self.register_image_placeholder_sized(asset_id, name, 0.0, 0.0);
+        self.register_image_placeholder_sized_inner(asset_id, name.into(), 0.0, 0.0);
     }
 
     /// Reserve a named image placeholder slot with declared intrinsic `(width, height)`.
@@ -1093,7 +1104,17 @@ impl Scene {
         width: f32,
         height: f32,
     ) {
-        let name = name.into();
+        self.register_image_placeholder_sized_inner(asset_id, name.into(), width, height);
+    }
+
+    #[inline(never)]
+    fn register_image_placeholder_sized_inner(
+        &mut self,
+        asset_id: u32,
+        name: String,
+        width: f32,
+        height: f32,
+    ) {
         self.media
             .register_image_placeholder_sized(asset_id, name.clone(), width, height);
         let clean_name = (!name.is_empty()).then_some(name.as_str());
@@ -1462,16 +1483,7 @@ impl Scene {
         name: impl Into<String>,
         bytecode: Vec<u8>,
     ) {
-        let name = name.into();
-        self.scripts
-            .register_bytecode(asset_id, name.clone(), bytecode.clone());
-        self.scripts.sync_interactive_flags(&mut self.tree);
-        if self
-            .scene3d
-            .register_script_bytecode(asset_id, name, bytecode)
-        {
-            self.revision = self.revision.saturating_add(1);
-        }
+        self.register_or_stage_script_bytecode(asset_id, name.into(), bytecode, false);
     }
 
     /// Stage compiled Luau script bytecode in both `ScriptTable` and
@@ -1483,9 +1495,24 @@ impl Scene {
         name: impl Into<String>,
         bytecode: Vec<u8>,
     ) {
-        let name = name.into();
-        self.scripts
-            .stage_bytecode(asset_id, name.clone(), bytecode.clone());
+        self.register_or_stage_script_bytecode(asset_id, name.into(), bytecode, true);
+    }
+
+    #[inline(never)]
+    fn register_or_stage_script_bytecode(
+        &mut self,
+        asset_id: u32,
+        name: String,
+        bytecode: Vec<u8>,
+        stage_only: bool,
+    ) {
+        if stage_only {
+            self.scripts
+                .stage_bytecode(asset_id, name.clone(), bytecode.clone());
+        } else {
+            self.scripts
+                .register_bytecode(asset_id, name.clone(), bytecode.clone());
+        }
         self.scripts.sync_interactive_flags(&mut self.tree);
         if self
             .scene3d
@@ -1642,16 +1669,7 @@ impl Scene {
         name: impl Into<String>,
         artifact_bytes: Vec<u8>,
     ) -> Result<nux_render_api::ShaderInterface, String> {
-        let iface = self
-            .shaders
-            .register_shader_asset(asset_id, name, artifact_bytes)?;
-        if let Some(reg) = self.shaders.registered_asset(asset_id).cloned() {
-            self.scene3d.sync_shader_asset(reg);
-        }
-        self.sync_all_text_shader_separate_glyphs();
-        self.draw_order.mark_all_dirty();
-        self.revision = self.revision.saturating_add(1);
-        Ok(iface)
+        self.register_shader_asset_with_provenance_inner(asset_id, name.into(), artifact_bytes, None)
     }
 
     /// Register a compiled RSTB v4 + `NXIF` declarative shader asset with optional
@@ -1660,6 +1678,22 @@ impl Scene {
         &mut self,
         asset_id: u32,
         name: impl Into<String>,
+        artifact_bytes: Vec<u8>,
+        provenance: Option<nux_render_api::GpuCanvasShaderProvenance>,
+    ) -> Result<nux_render_api::ShaderInterface, String> {
+        self.register_shader_asset_with_provenance_inner(
+            asset_id,
+            name.into(),
+            artifact_bytes,
+            provenance,
+        )
+    }
+
+    #[inline(never)]
+    fn register_shader_asset_with_provenance_inner(
+        &mut self,
+        asset_id: u32,
+        name: String,
         artifact_bytes: Vec<u8>,
         provenance: Option<nux_render_api::GpuCanvasShaderProvenance>,
     ) -> Result<nux_render_api::ShaderInterface, String> {
@@ -1685,12 +1719,18 @@ impl Scene {
         name: impl Into<String>,
         glb_bytes: &[u8],
     ) -> Result<std::sync::Arc<nux_model3d::Model>, String> {
+        self.register_model3d_asset_inner(asset_id, name.into(), glb_bytes)
+    }
+
+    #[inline(never)]
+    fn register_model3d_asset_inner(
+        &mut self,
+        asset_id: u32,
+        name: String,
+        glb_bytes: &[u8],
+    ) -> Result<std::sync::Arc<nux_model3d::Model>, String> {
         let model = self.models.register_glb_asset(asset_id, name, glb_bytes)?;
-        if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
-            self.scene3d.sync_model_asset(reg);
-        }
-        self.draw_order.mark_all_dirty();
-        self.revision = self.revision.saturating_add(1);
+        self.finish_model3d_asset_registration(asset_id);
         Ok(model)
     }
 
@@ -1702,15 +1742,22 @@ impl Scene {
         glb_bytes: &[u8],
         revision: u64,
     ) -> Result<std::sync::Arc<nux_model3d::Model>, String> {
+        self.register_model3d_asset_revision_inner(asset_id, name.into(), glb_bytes, revision)
+    }
+
+    #[inline(never)]
+    fn register_model3d_asset_revision_inner(
+        &mut self,
+        asset_id: u32,
+        name: String,
+        glb_bytes: &[u8],
+        revision: u64,
+    ) -> Result<std::sync::Arc<nux_model3d::Model>, String> {
         let (model, changed) = self
             .models
             .register_glb_asset_revision_with_status(asset_id, name, glb_bytes, revision)?;
         if changed {
-            if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
-                self.scene3d.sync_model_asset(reg);
-            }
-            self.draw_order.mark_all_dirty();
-            self.revision = self.revision.saturating_add(1);
+            self.finish_model3d_asset_registration(asset_id);
         }
         Ok(model)
     }
@@ -1724,18 +1771,33 @@ impl Scene {
         baked: std::sync::Arc<crate::model3d::BakedModel3d>,
         revision: u64,
     ) -> std::sync::Arc<nux_model3d::Model> {
-        let name = name.into();
+        self.register_baked_model3d_asset_revision_inner(asset_id, name.into(), baked, revision)
+    }
+
+    #[inline(never)]
+    fn register_baked_model3d_asset_revision_inner(
+        &mut self,
+        asset_id: u32,
+        name: String,
+        baked: std::sync::Arc<crate::model3d::BakedModel3d>,
+        revision: u64,
+    ) -> std::sync::Arc<nux_model3d::Model> {
         let (model, changed) = self
             .models
             .register_baked_asset_revision_with_status(asset_id, name, baked, revision);
         if changed {
-            if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
-                self.scene3d.sync_model_asset(reg);
-            }
-            self.draw_order.mark_all_dirty();
-            self.revision = self.revision.saturating_add(1);
+            self.finish_model3d_asset_registration(asset_id);
         }
         model
+    }
+
+    #[inline(never)]
+    fn finish_model3d_asset_registration(&mut self, asset_id: u32) {
+        if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
+            self.scene3d.sync_model_asset(reg);
+        }
+        self.draw_order.mark_all_dirty();
+        self.revision = self.revision.saturating_add(1);
     }
 
     /// Bulk-sync variant of [`Self::register_baked_model3d_asset_revision`] that
@@ -1747,6 +1809,24 @@ impl Scene {
         &mut self,
         asset_id: u32,
         name: impl Into<String>,
+        baked: std::sync::Arc<crate::model3d::BakedModel3d>,
+        revision: u64,
+        update_scene3d_entries: bool,
+    ) -> bool {
+        self.register_baked_model3d_asset_revision_deferred_inner(
+            asset_id,
+            name.into(),
+            baked,
+            revision,
+            update_scene3d_entries,
+        )
+    }
+
+    #[inline(never)]
+    fn register_baked_model3d_asset_revision_deferred_inner(
+        &mut self,
+        asset_id: u32,
+        name: String,
         baked: std::sync::Arc<crate::model3d::BakedModel3d>,
         revision: u64,
         update_scene3d_entries: bool,
@@ -7975,75 +8055,35 @@ impl Scene {
                                     .set_payload(node_id.idx, self.tree.payload(parent_idx));
                             }
                         }
-                        NodeKind::Gradient => {
+                        NodeKind::Gradient
+                        | NodeKind::GradientStop
+                        | NodeKind::Feather
+                        | NodeKind::TrimPath
+                        | NodeKind::DashPath
+                        | NodeKind::Dash
+                        | NodeKind::BoxBorder
+                        | NodeKind::BoxGradient
+                        | NodeKind::BoxShadow => {
                             if let Some(paint_id) =
                                 ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
                             {
-                                self.shapes
-                                    .attach_gradient(paint_id, kind == TYPE_RADIAL_GRADIENT);
-                                self.tree.set_payload(node_id.idx, paint_id.0);
-                            }
-                        }
-                        NodeKind::GradientStop => {
-                            if let Some(paint_id) =
-                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
-                            {
-                                self.shapes.add_gradient_stop(paint_id, node_id.idx);
-                                self.tree.set_payload(node_id.idx, paint_id.0);
-                            }
-                        }
-                        NodeKind::Feather => {
-                            if let Some(paint_id) =
-                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
-                            {
-                                self.shapes.attach_feather(paint_id);
-                                self.tree.set_payload(node_id.idx, paint_id.0);
-                            }
-                        }
-                        NodeKind::TrimPath => {
-                            if let Some(paint_id) =
-                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
-                            {
-                                self.shapes.attach_trim(paint_id);
-                                self.tree.set_payload(node_id.idx, paint_id.0);
-                            }
-                        }
-                        NodeKind::DashPath => {
-                            if let Some(paint_id) =
-                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
-                            {
-                                self.shapes.attach_dash_path(paint_id);
-                                self.tree.set_payload(node_id.idx, paint_id.0);
-                            }
-                        }
-                        NodeKind::Dash => {
-                            if let Some(paint_id) =
-                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
-                            {
-                                self.shapes.add_dash(paint_id, node_id.idx);
-                                self.tree.set_payload(node_id.idx, paint_id.0);
-                            }
-                        }
-                        NodeKind::BoxBorder => {
-                            if let Some(paint_id) =
-                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
-                            {
-                                self.shapes.attach_box_border(paint_id);
-                                self.tree.set_payload(node_id.idx, paint_id.0);
-                            }
-                        }
-                        NodeKind::BoxGradient => {
-                            if let Some(paint_id) =
-                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
-                            {
-                                self.shapes.attach_box_gradient(paint_id);
-                                self.tree.set_payload(node_id.idx, paint_id.0);
-                            }
-                        }
-                        NodeKind::BoxShadow => {
-                            if let Some(paint_id) =
-                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
-                            {
+                                match node_kind {
+                                    NodeKind::Gradient => self
+                                        .shapes
+                                        .attach_gradient(paint_id, kind == TYPE_RADIAL_GRADIENT),
+                                    NodeKind::GradientStop => {
+                                        self.shapes.add_gradient_stop(paint_id, node_id.idx)
+                                    }
+                                    NodeKind::Feather => self.shapes.attach_feather(paint_id),
+                                    NodeKind::TrimPath => self.shapes.attach_trim(paint_id),
+                                    NodeKind::DashPath => self.shapes.attach_dash_path(paint_id),
+                                    NodeKind::Dash => self.shapes.add_dash(paint_id, node_id.idx),
+                                    NodeKind::BoxBorder => self.shapes.attach_box_border(paint_id),
+                                    NodeKind::BoxGradient => {
+                                        self.shapes.attach_box_gradient(paint_id)
+                                    }
+                                    _ => {}
+                                }
                                 self.tree.set_payload(node_id.idx, paint_id.0);
                             }
                         }

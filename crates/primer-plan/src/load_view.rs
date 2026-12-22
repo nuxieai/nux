@@ -24,33 +24,28 @@
 use crate::flow::{ArmPropFill, ArmRoute, ElementAt, PropType, RegionKind, Shows};
 use crate::ids::{ArmId, BindingId, ComponentId, EngineEventId, ObjectId, RowId};
 use crate::limits::{MAX_ARGUMENTS, MAX_ARMS, PlanLimits};
-use crate::load::{Malformed, Meter, Plan, Problem, Table, inside, malformed};
+use crate::load::{LoadResult, Malformed, Meter, Plan, Problem, Table, inside, malformed};
 use crate::load_element::Made;
 use crate::load_flow::check_does;
 use crate::tables::{Tables, TypeKind};
 
-pub(crate) fn check_view(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> Result<(), Malformed> {
-    let need = |ok: bool, table: Table, row: usize, field: &'static str| {
-        if ok {
-            Ok(())
-        } else {
-            Err(malformed(table, row, field, Problem::OutOfRange))
-        }
-    };
+pub(crate) fn check_view(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> LoadResult<()> {
     let strings = t.strings.len();
-    let component_of = |table: Table, row: usize, component: ComponentId| {
-        t.components
-            .get(component.index())
-            .ok_or_else(|| malformed(table, row, "component", Problem::OutOfRange))
+    let component_of = |table: Table, row: usize, component: ComponentId, meter: &mut Meter| match t
+        .components
+        .get(component.index())
+    {
+        Some(c) => Ok(c),
+        None => meter.fail(table, row, "component", Problem::OutOfRange),
     };
 
     for (row, region) in t.regions.iter().enumerate() {
         meter.charge(1, Table::Regions, row)?;
-        let component = component_of(Table::Regions, row, region.component)?;
+        let component = component_of(Table::Regions, row, region.component, meter)?;
         if !inside(row, component.regions.start, component.regions.len) {
-            return Err(malformed(Table::Regions, row, "component", Problem::NotOwned));
+            return meter.fail(Table::Regions, row, "component", Problem::NotOwned);
         }
-        need(region.object.0 < component.objects, Table::Regions, row, "object")?;
+        meter.need(region.object.0 < component.objects, Table::Regions, row, "object")?;
         // A key and an item type exactly for a `for`, a subject for every
         // kind but a use; reset exactly as the kind says. The loader types
         // no code, so the item type is checked only to exist: that the
@@ -58,13 +53,13 @@ pub(crate) fn check_view(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> R
         // parameter 0, is the compiler's, and the machine checks each item
         // against it.
         if region.key.is_some() != (region.kind == RegionKind::For) {
-            return Err(malformed(Table::Regions, row, "key", Problem::WrongKind));
+            return meter.fail(Table::Regions, row, "key", Problem::WrongKind);
         }
         if region.item.is_some() != (region.kind == RegionKind::For) {
-            return Err(malformed(Table::Regions, row, "item", Problem::WrongKind));
+            return meter.fail(Table::Regions, row, "item", Problem::WrongKind);
         }
         if let Some(item) = region.item {
-            need(item.index() < t.types.len(), Table::Regions, row, "item")?;
+            meter.need(item.index() < t.types.len(), Table::Regions, row, "item")?;
         }
         let subject_ok = match region.kind {
             RegionKind::Use => region.subject.is_none(),
@@ -72,12 +67,12 @@ pub(crate) fn check_view(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> R
             RegionKind::If | RegionKind::Hidden | RegionKind::Match | RegionKind::For => region.subject.is_some(),
         };
         if !subject_ok {
-            return Err(malformed(Table::Regions, row, "subject", Problem::WrongKind));
+            return meter.fail(Table::Regions, row, "subject", Problem::WrongKind);
         }
         if region.reset != region.kind.resets() {
-            return Err(malformed(Table::Regions, row, "reset", Problem::WrongKind));
+            return meter.fail(Table::Regions, row, "reset", Problem::WrongKind);
         }
-        need(region.arms.within(t.arms.len()), Table::Regions, row, "arms")?;
+        meter.need(region.arms.within(t.arms.len()), Table::Regions, row, "arms")?;
         let arms = region.arms.len;
         let counted = match region.kind {
             RegionKind::If | RegionKind::Hidden => (1..=2).contains(&arms),
@@ -87,65 +82,65 @@ pub(crate) fn check_view(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> R
         };
         if !counted {
             let problem = if arms > MAX_ARMS { Problem::TooLarge } else { Problem::WrongCount };
-            return Err(malformed(Table::Regions, row, "arms", problem));
+            return meter.fail(Table::Regions, row, "arms", problem);
         }
         for arm in region.arms.iter() {
             meter.charge(1, Table::Regions, row)?;
             let Some(arm) = t.arms.get(arm.index()) else {
-                return Err(malformed(Table::Regions, row, "arms", Problem::OutOfRange));
+                return meter.fail(Table::Regions, row, "arms", Problem::OutOfRange);
             };
             if arm.region.index() != row {
-                return Err(malformed(Table::Regions, row, "arms", Problem::NotOwned));
+                return meter.fail(Table::Regions, row, "arms", Problem::NotOwned);
             }
             // A `for` row and a use are always a component instance.
             if matches!(region.kind, RegionKind::For | RegionKind::Use) && matches!(arm.shows, Shows::Object(_)) {
-                return Err(malformed(Table::Regions, row, "arms", Problem::WrongKind));
+                return meter.fail(Table::Regions, row, "arms", Problem::WrongKind);
             }
         }
     }
     for (row, arm) in t.arms.iter().enumerate() {
         meter.charge(1, Table::Arms, row)?;
         let Some(region) = t.regions.get(arm.region.index()) else {
-            return Err(malformed(Table::Arms, row, "region", Problem::OutOfRange));
+            return meter.fail(Table::Arms, row, "region", Problem::OutOfRange);
         };
         if !inside(row, region.arms.start, region.arms.len) {
-            return Err(malformed(Table::Arms, row, "region", Problem::NotOwned));
+            return meter.fail(Table::Arms, row, "region", Problem::NotOwned);
         }
         match arm.shows {
             Shows::Object(object) => {
                 let objects = t.components.get(region.component.index()).map_or(0, |c| c.objects);
-                need(object.0 < objects, Table::Arms, row, "object")?;
+                meter.need(object.0 < objects, Table::Arms, row, "object")?;
                 if arm.slot.is_some() {
-                    return Err(malformed(Table::Arms, row, "slot", Problem::WrongKind));
+                    return meter.fail(Table::Arms, row, "slot", Problem::WrongKind);
                 }
             }
             Shows::Component { component, props } => {
-                let shown = component_of(Table::Arms, row, component)?;
-                need(props.within(t.arm_props.len()), Table::Arms, row, "props")?;
+                let shown = component_of(Table::Arms, row, component, meter)?;
+                meter.need(props.within(t.arm_props.len()), Table::Arms, row, "props")?;
                 if props.len != shown.props.len {
-                    return Err(malformed(Table::Arms, row, "props", Problem::WrongCount));
+                    return meter.fail(Table::Arms, row, "props", Problem::WrongCount);
                 }
                 meter.charge(props.len as usize, Table::Arms, row)?;
                 if !props.iter().all(|p| t.arm_props.get(p.index()).is_some_and(|r| r.arm.index() == row)) {
-                    return Err(malformed(Table::Arms, row, "props", Problem::NotOwned));
+                    return meter.fail(Table::Arms, row, "props", Problem::NotOwned);
                 }
                 if let Some(slot) = arm.slot {
-                    let fill_comp = component_of(Table::Arms, row, slot.component)?;
-                    need(slot.props.within(t.arm_props.len()), Table::Arms, row, "slot")?;
+                    let fill_comp = component_of(Table::Arms, row, slot.component, meter)?;
+                    meter.need(slot.props.within(t.arm_props.len()), Table::Arms, row, "slot")?;
                     if slot.props.len != fill_comp.props.len {
-                        return Err(malformed(Table::Arms, row, "slot", Problem::WrongCount));
+                        return meter.fail(Table::Arms, row, "slot", Problem::WrongCount);
                     }
                     // The arm's own props and its slot fill's props may not overlap.
                     if props.len > 0 && slot.props.len > 0 {
                         let p_end = props.end().unwrap_or(u32::MAX);
                         let s_end = slot.props.end().unwrap_or(u32::MAX);
                         if props.start < s_end && slot.props.start < p_end {
-                            return Err(malformed(Table::Arms, row, "slot", Problem::NotOwned));
+                            return meter.fail(Table::Arms, row, "slot", Problem::NotOwned);
                         }
                     }
                     meter.charge(slot.props.len as usize, Table::Arms, row)?;
                     if !slot.props.iter().all(|p| t.arm_props.get(p.index()).is_some_and(|r| r.arm.index() == row)) {
-                        return Err(malformed(Table::Arms, row, "slot", Problem::NotOwned));
+                        return meter.fail(Table::Arms, row, "slot", Problem::NotOwned);
                     }
                 }
             }
@@ -154,10 +149,10 @@ pub(crate) fn check_view(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> R
     for (row, fill) in t.arm_props.iter().enumerate() {
         meter.charge(1, Table::ArmProps, row)?;
         let Some(arm) = t.arms.get(fill.arm.index()) else {
-            return Err(malformed(Table::ArmProps, row, "arm", Problem::OutOfRange));
+            return meter.fail(Table::ArmProps, row, "arm", Problem::OutOfRange);
         };
         let Shows::Component { component, props } = arm.shows else {
-            return Err(malformed(Table::ArmProps, row, "arm", Problem::NotOwned));
+            return meter.fail(Table::ArmProps, row, "arm", Problem::NotOwned);
         };
         let (target_component, position) = if inside(row, props.start, props.len) {
             (component, row.saturating_sub(props.start as usize))
@@ -166,12 +161,12 @@ pub(crate) fn check_view(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> R
         {
             (slot.component, row.saturating_sub(slot.props.start as usize))
         } else {
-            return Err(malformed(Table::ArmProps, row, "arm", Problem::NotOwned));
+            return meter.fail(Table::ArmProps, row, "arm", Problem::NotOwned);
         };
         // The prop it fills: the one at the same position of the arm's
         // component or its slot fill component. The arms' loop checked the counts match.
         let Some(prop) = t.props_of(target_component).and_then(|props| props.get(position)) else {
-            return Err(malformed(Table::ArmProps, row, "arm", Problem::OutOfRange));
+            return meter.fail(Table::ArmProps, row, "arm", Problem::OutOfRange);
         };
         // The instance above: the region's component. The arms' loop found
         // the region.
@@ -181,34 +176,34 @@ pub(crate) fn check_view(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> R
             (ArmPropFill::Action { does, values }, PropType::Action(shape)) => {
                 // An action of the instance above, as a handler of it names
                 // one.
-                check_does(t, above, does, Table::ArmProps, row)?;
-                need(values.within(t.handed.len()), Table::ArmProps, row, "values")?;
+                check_does(t, above, does, Table::ArmProps, row, meter)?;
+                meter.need(values.within(t.handed.len()), Table::ArmProps, row, "values")?;
                 if values.len > MAX_ARGUMENTS {
-                    return Err(malformed(Table::ArmProps, row, "values", Problem::TooLarge));
+                    return meter.fail(Table::ArmProps, row, "values", Problem::TooLarge);
                 }
                 for value in values.iter() {
                     meter.charge(1, Table::ArmProps, row)?;
                     if !t.handed.get(value.index()).is_some_and(|h| h.fill.index() == row) {
-                        return Err(malformed(Table::ArmProps, row, "values", Problem::NotOwned));
+                        return meter.fail(Table::ArmProps, row, "values", Problem::NotOwned);
                     }
                 }
                 // What it does takes the values handed ahead, then the
                 // prop's arguments, each of its parameter's type.
                 let (Some(params), Some(given)) = (t.does_params(above, does), t.fields_of(shape)) else {
-                    return Err(malformed(Table::ArmProps, row, "does", Problem::OutOfRange));
+                    return meter.fail(Table::ArmProps, row, "does", Problem::OutOfRange);
                 };
                 if params.len() != (values.len as usize).saturating_add(given.len()) {
-                    return Err(malformed(Table::ArmProps, row, "values", Problem::WrongCount));
+                    return meter.fail(Table::ArmProps, row, "values", Problem::WrongCount);
                 }
                 meter.charge(given.len(), Table::ArmProps, row)?;
                 let rest = params.get(values.len as usize..).unwrap_or(&[]);
                 for (param, field) in rest.iter().zip(given) {
                     if !t.same_values(param.ty, field.ty, meter, Table::ArmProps, row)? {
-                        return Err(malformed(Table::ArmProps, row, "does", Problem::WrongKind));
+                        return meter.fail(Table::ArmProps, row, "does", Problem::WrongKind);
                     }
                 }
             }
-            _ => return Err(malformed(Table::ArmProps, row, "fill", Problem::WrongKind)),
+            _ => return meter.fail(Table::ArmProps, row, "fill", Problem::WrongKind),
         }
     }
     for (row, handed) in t.handed.iter().enumerate() {
@@ -218,48 +213,48 @@ pub(crate) fn check_view(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> R
             ArmPropFill::Value(_) => false,
         });
         if !owned {
-            return Err(malformed(Table::Handed, row, "fill", Problem::NotOwned));
+            return meter.fail(Table::Handed, row, "fill", Problem::NotOwned);
         }
     }
     for (row, input) in t.inputs.iter().enumerate() {
         meter.charge(1, Table::Inputs, row)?;
-        let component = component_of(Table::Inputs, row, input.component)?;
+        let component = component_of(Table::Inputs, row, input.component, meter)?;
         if !inside(row, component.inputs.start, component.inputs.len) {
-            return Err(malformed(Table::Inputs, row, "component", Problem::NotOwned));
+            return meter.fail(Table::Inputs, row, "component", Problem::NotOwned);
         }
-        need(input.object.0 < component.objects, Table::Inputs, row, "object")?;
-        need(input.input.index() < strings, Table::Inputs, row, "input")?;
-        need(input.ty.index() < t.types.len(), Table::Inputs, row, "type")?;
+        meter.need(input.object.0 < component.objects, Table::Inputs, row, "object")?;
+        meter.need(input.input.index() < strings, Table::Inputs, row, "input")?;
+        meter.need(input.ty.index() < t.types.len(), Table::Inputs, row, "type")?;
     }
     for (row, event) in t.engine_events.iter().enumerate() {
         meter.charge(1, Table::EngineEvents, row)?;
-        let component = component_of(Table::EngineEvents, row, event.component)?;
+        let component = component_of(Table::EngineEvents, row, event.component, meter)?;
         if !inside(row, component.engine_events.start, component.engine_events.len) {
-            return Err(malformed(Table::EngineEvents, row, "component", Problem::NotOwned));
+            return meter.fail(Table::EngineEvents, row, "component", Problem::NotOwned);
         }
-        need(event.object.0 < component.objects, Table::EngineEvents, row, "object")?;
-        need(event.event.index() < strings, Table::EngineEvents, row, "event")?;
-        need(event.values.index() < t.types.len(), Table::EngineEvents, row, "values")?;
+        meter.need(event.object.0 < component.objects, Table::EngineEvents, row, "object")?;
+        meter.need(event.event.index() < strings, Table::EngineEvents, row, "event")?;
+        meter.need(event.values.index() < t.types.len(), Table::EngineEvents, row, "values")?;
         if !matches!(t.type_kind(event.values), Some(TypeKind::Shape { .. })) {
-            return Err(malformed(Table::EngineEvents, row, "values", Problem::WrongKind));
+            return meter.fail(Table::EngineEvents, row, "values", Problem::WrongKind);
         }
-        check_does(t, event.component, event.does, Table::EngineEvents, row)?;
-        need(event.arguments.within(t.event_arguments.len()), Table::EngineEvents, row, "arguments")?;
+        check_does(t, event.component, event.does, Table::EngineEvents, row, meter)?;
+        meter.need(event.arguments.within(t.event_arguments.len()), Table::EngineEvents, row, "arguments")?;
         if event.arguments.len > MAX_ARGUMENTS {
-            return Err(malformed(Table::EngineEvents, row, "arguments", Problem::TooLarge));
+            return meter.fail(Table::EngineEvents, row, "arguments", Problem::TooLarge);
         }
         for argument in event.arguments.iter() {
             meter.charge(1, Table::EngineEvents, row)?;
             let owned = t.event_arguments.get(argument.index()).is_some_and(|a| a.event.index() == row);
             if !owned {
-                return Err(malformed(Table::EngineEvents, row, "arguments", Problem::NotOwned));
+                return meter.fail(Table::EngineEvents, row, "arguments", Problem::NotOwned);
             }
         }
         let params = t
             .engine_event_params(EngineEventId(u32::try_from(row).unwrap_or(u32::MAX)))
             .map_or(0, <[_]>::len);
         if event.arguments.len as usize != params {
-            return Err(malformed(Table::EngineEvents, row, "arguments", Problem::WrongCount));
+            return meter.fail(Table::EngineEvents, row, "arguments", Problem::WrongCount);
         }
     }
     for (row, argument) in t.event_arguments.iter().enumerate() {
@@ -269,7 +264,7 @@ pub(crate) fn check_view(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> R
             .get(argument.event.index())
             .is_some_and(|event| inside(row, event.arguments.start, event.arguments.len));
         if !owned {
-            return Err(malformed(Table::EventArguments, row, "event", Problem::NotOwned));
+            return meter.fail(Table::EventArguments, row, "event", Problem::NotOwned);
         }
     }
     check_islands(t, meter)?;
@@ -296,50 +291,26 @@ const ISLAND_INPUT_RETURN_KEYS: u8 = 7;
 /// of at least one, valid `autocomplete` and `return_key` hints, and optional
 /// `autofocus` (0/false for other controls); no two name the same object
 /// of one component. Charged one unit per row, and the rows again for the pairs.
-fn check_islands(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+fn check_islands(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     for (row, island) in t.islands.iter().enumerate() {
         meter.charge(1, Table::Islands, row)?;
         let Some(component) = t.components.get(island.component.index()) else {
-            return Err(malformed(Table::Islands, row, "component", Problem::OutOfRange));
+            return meter.fail(Table::Islands, row, "component", Problem::OutOfRange);
         };
-        if island.object.0 >= component.objects {
-            return Err(malformed(Table::Islands, row, "object", Problem::OutOfRange));
-        }
-        if island.control_kind >= ISLAND_CONTROL_KINDS {
-            return Err(malformed(Table::Islands, row, "control_kind", Problem::OutOfRange));
-        }
-        if island.appearance >= ISLAND_APPEARANCES {
-            return Err(malformed(Table::Islands, row, "appearance", Problem::OutOfRange));
-        }
+        meter.need(island.object.0 < component.objects, Table::Islands, row, "object")?;
+        meter.need(island.control_kind < ISLAND_CONTROL_KINDS, Table::Islands, row, "control_kind")?;
+        meter.need(island.appearance < ISLAND_APPEARANCES, Table::Islands, row, "appearance")?;
         if island.control_kind == crate::IslandRow::CONTROL_INPUT {
-            if island.input_kind >= ISLAND_INPUT_KINDS {
-                return Err(malformed(Table::Islands, row, "input_kind", Problem::OutOfRange));
-            }
-            if island.maxlength == 0 {
-                return Err(malformed(Table::Islands, row, "maxlength", Problem::OutOfRange));
-            }
-            if island.autocomplete >= ISLAND_INPUT_AUTOCOMPLETES {
-                return Err(malformed(Table::Islands, row, "autocomplete", Problem::OutOfRange));
-            }
-            if island.return_key >= ISLAND_INPUT_RETURN_KEYS {
-                return Err(malformed(Table::Islands, row, "return_key", Problem::OutOfRange));
-            }
+            meter.need(island.input_kind < ISLAND_INPUT_KINDS, Table::Islands, row, "input_kind")?;
+            meter.need(island.maxlength != 0, Table::Islands, row, "maxlength")?;
+            meter.need(island.autocomplete < ISLAND_INPUT_AUTOCOMPLETES, Table::Islands, row, "autocomplete")?;
+            meter.need(island.return_key < ISLAND_INPUT_RETURN_KEYS, Table::Islands, row, "return_key")?;
         } else {
-            if island.input_kind != 0 {
-                return Err(malformed(Table::Islands, row, "input_kind", Problem::OutOfRange));
-            }
-            if island.maxlength != 0 {
-                return Err(malformed(Table::Islands, row, "maxlength", Problem::OutOfRange));
-            }
-            if island.autofocus {
-                return Err(malformed(Table::Islands, row, "autofocus", Problem::OutOfRange));
-            }
-            if island.autocomplete != 0 {
-                return Err(malformed(Table::Islands, row, "autocomplete", Problem::OutOfRange));
-            }
-            if island.return_key != 0 {
-                return Err(malformed(Table::Islands, row, "return_key", Problem::OutOfRange));
-            }
+            meter.need(island.input_kind == 0, Table::Islands, row, "input_kind")?;
+            meter.need(island.maxlength == 0, Table::Islands, row, "maxlength")?;
+            meter.need(!island.autofocus, Table::Islands, row, "autofocus")?;
+            meter.need(island.autocomplete == 0, Table::Islands, row, "autocomplete")?;
+            meter.need(island.return_key == 0, Table::Islands, row, "return_key")?;
         }
     }
     // One row for an object: a host places one field over a box.
@@ -348,7 +319,7 @@ fn check_islands(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
     crate::compact_sort::sort_unstable(&mut pairs);
     if let Some(pair) = pairs.windows(2).find(|pair| matches!(pair, [one, two] if one.0 == two.0 && one.1 == two.1)) {
         let row = pair.iter().map(|(_, _, row)| *row).max().unwrap_or(0);
-        return Err(malformed(Table::Islands, row, "object", Problem::Duplicate));
+        return meter.fail(Table::Islands, row, "object", Problem::Duplicate);
     }
     Ok(())
 }
@@ -365,7 +336,7 @@ fn check_islands(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
 /// keeps its own), where an arm that
 /// instances a component holds one plus that component's. All of it is
 /// charged, two units per arm.
-fn check_nesting(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> Result<(), Malformed> {
+fn check_nesting(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> LoadResult<()> {
     #[derive(Clone, Copy, PartialEq)]
     enum Seen {
         No,
@@ -420,7 +391,7 @@ fn check_nesting(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> Result<()
                         stack.push((child, 0));
                     }
                     Some(Seen::Walking) => {
-                        return Err(malformed(Table::Arms, arm, "component", Problem::Recursive));
+                        return meter.fail(Table::Arms, arm, "component", Problem::Recursive);
                     }
                     Some(Seen::Done) | None => {}
                 },
@@ -428,10 +399,10 @@ fn check_nesting(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> Result<()
                     // Every component its arms instance is finished.
                     let (deepest, held, sc, sd) = finished(t, component, &depth, &fixed, &slot_copies, &slot_depth, meter)?;
                     if deepest > limits.max_view_depth {
-                        return Err(malformed(Table::Components, component, "regions", Problem::TooDeep));
+                        return meter.fail(Table::Components, component, "regions", Problem::TooDeep);
                     }
                     if held > limits.max_instances {
-                        return Err(malformed(Table::Components, component, "regions", Problem::TooLarge));
+                        return meter.fail(Table::Components, component, "regions", Problem::TooLarge);
                     }
                     if let (Some(d), Some(f), Some(c), Some(sd_slot), Some(mark)) = (
                         depth.get_mut(component),
@@ -465,7 +436,7 @@ fn finished(
     slot_copies: &[u32],
     slot_depth: &[Option<u32>],
     meter: &mut Meter,
-) -> Result<(u32, u32, u32, Option<u32>), Malformed> {
+) -> LoadResult<(u32, u32, u32, Option<u32>)> {
     let mut deepest: u32 = 0;
     let mut held: u32 = 0;
     let mut my_slot_copies: u32 = 0;
@@ -579,37 +550,37 @@ pub(crate) struct Under {
 ///
 /// Run after the view's ranges and the elements are checked; charged one
 /// unit per row and the bits of the tables' lengths per lookup.
-pub(crate) fn object_arms(t: &Tables, made: &Made, meter: &mut Meter) -> Result<Under, Malformed> {
+pub(crate) fn object_arms(t: &Tables, made: &Made, meter: &mut Meter) -> LoadResult<Under> {
     let rows = &t.object_arms;
     let mut last: Option<(u32, u32)> = None;
     for (row, one) in rows.iter().enumerate() {
         meter.charge(1, Table::ObjectArms, row)?;
         let Some(component) = t.components.get(one.component.index()) else {
-            return Err(malformed(Table::ObjectArms, row, "component", Problem::OutOfRange));
+            return meter.fail(Table::ObjectArms, row, "component", Problem::OutOfRange);
         };
         if one.object.0 >= component.objects {
-            return Err(malformed(Table::ObjectArms, row, "object", Problem::OutOfRange));
+            return meter.fail(Table::ObjectArms, row, "object", Problem::OutOfRange);
         }
         let Some(region) = t.arms.get(one.arm.index()).and_then(|arm| t.regions.get(arm.region.index())) else {
-            return Err(malformed(Table::ObjectArms, row, "arm", Problem::OutOfRange));
+            return meter.fail(Table::ObjectArms, row, "arm", Problem::OutOfRange);
         };
         if region.component != one.component {
-            return Err(malformed(Table::ObjectArms, row, "arm", Problem::NotOwned));
+            return meter.fail(Table::ObjectArms, row, "arm", Problem::NotOwned);
         }
         if !matches!(region.kind, RegionKind::If | RegionKind::Hidden | RegionKind::Match) {
-            return Err(malformed(Table::ObjectArms, row, "arm", Problem::WrongKind));
+            return meter.fail(Table::ObjectArms, row, "arm", Problem::WrongKind);
         }
         if t.arms.get(one.arm.index()).is_some_and(|arm| arm.route == ArmRoute::Created) {
-            return Err(malformed(Table::ObjectArms, row, "arm", Problem::WrongKind));
+            return meter.fail(Table::ObjectArms, row, "arm", Problem::WrongKind);
         }
         meter.charge(made.steps(), Table::ObjectArms, row)?;
         if made.element_of(one.component, one.object).is_some() {
-            return Err(malformed(Table::ObjectArms, row, "object", Problem::WrongKind));
+            return meter.fail(Table::ObjectArms, row, "object", Problem::WrongKind);
         }
         let here = (one.component.0, one.object.0);
         match last {
-            Some(before) if before == here => return Err(malformed(Table::ObjectArms, row, "object", Problem::Duplicate)),
-            Some(before) if before > here => return Err(malformed(Table::ObjectArms, row, "object", Problem::OutOfOrder)),
+            Some(before) if before == here => return meter.fail(Table::ObjectArms, row, "object", Problem::Duplicate),
+            Some(before) if before > here => return meter.fail(Table::ObjectArms, row, "object", Problem::OutOfOrder),
             _ => {}
         }
         last = Some(here);
@@ -665,7 +636,7 @@ pub(crate) fn object_arms(t: &Tables, made: &Made, meter: &mut Meter) -> Result<
             ArmRoute::Created => arm_of(component, object),
         };
         if shown_beneath.map(|arm| arm.index()) != Some(row) {
-            return Err(malformed(Table::Arms, row, "shows", Problem::WrongKind));
+            return meter.fail(Table::Arms, row, "shows", Problem::WrongKind);
         }
     }
     let mut under = Under {
@@ -692,7 +663,7 @@ pub(crate) fn object_arms(t: &Tables, made: &Made, meter: &mut Meter) -> Result<
         if let Some(held) = held {
             let position = t.components.get(region.component.index()).and_then(|c| u32::try_from(row).ok()?.checked_sub(c.regions.start));
             if region.kind == RegionKind::Use || position.is_none_or(|position| held.region >= position) {
-                return Err(malformed(Table::Regions, row, "object", Problem::WrongKind));
+                return meter.fail(Table::Regions, row, "object", Problem::WrongKind);
             }
         }
         under.regions.push(held);

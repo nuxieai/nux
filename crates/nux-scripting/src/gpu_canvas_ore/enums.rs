@@ -8,6 +8,14 @@ fn invalid_enum(kind: &str, value: &str) -> Error {
 }
 
 #[inline(never)]
+pub(super) fn lookup_enum_name(value: &str, kind: &str, names: &[&str]) -> Result<usize> {
+    names
+        .iter()
+        .position(|candidate| *candidate == value)
+        .ok_or_else(|| invalid_enum(kind, value))
+}
+
+#[inline(never)]
 pub(super) fn buffer_usage(value: &str) -> Result<BufferUsage> {
     match value {
         "vertex" => Ok(BufferUsage::vertex),
@@ -19,170 +27,403 @@ pub(super) fn buffer_usage(value: &str) -> Result<BufferUsage> {
     }
 }
 
+pub(super) const TEXTURE_FORMAT_NAMES: &[&str] = &[
+    "r8unorm",
+    "rg8unorm",
+    "rgba8unorm",
+    "bgra8unorm",
+    "rgba16float",
+    "rg16float",
+    "r16float",
+    "rgba32float",
+    "rgb10a2unorm",
+    "rg11b10ufloat",
+    "depth16unorm",
+    "depth24plus-stencil8",
+    "depth32float",
+    "depth32float-stencil8",
+    "bc1-rgba-unorm",
+    "bc3-rgba-unorm",
+    "bc7-rgba-unorm",
+    "etc2-rgb8unorm",
+    "etc2-rgba8unorm",
+    "astc-4x4-unorm",
+    "astc-6x6-unorm",
+    "astc-8x8-unorm",
+];
+
+const TEXTURE_FORMAT_VALUES: &[TextureFormat] = &[
+    TextureFormat::r8unorm,
+    TextureFormat::rg8unorm,
+    TextureFormat::rgba8unorm,
+    TextureFormat::bgra8unorm,
+    TextureFormat::rgba16float,
+    TextureFormat::rg16float,
+    TextureFormat::r16float,
+    TextureFormat::rgba32float,
+    TextureFormat::rgb10a2unorm,
+    TextureFormat::r11g11b10float,
+    TextureFormat::depth16unorm,
+    TextureFormat::depth24plusStencil8,
+    TextureFormat::depth32float,
+    TextureFormat::depth32floatStencil8,
+    TextureFormat::bc1unorm,
+    TextureFormat::bc3unorm,
+    TextureFormat::bc7unorm,
+    TextureFormat::etc2rgb8,
+    TextureFormat::etc2rgba8,
+    TextureFormat::astc4x4,
+    TextureFormat::astc6x6,
+    TextureFormat::astc8x8,
+];
+
 #[inline(never)]
 pub(super) fn texture_format(value: &str) -> Result<TextureFormat> {
-    match value {
-        "r8unorm" => Ok(TextureFormat::r8unorm),
-        "rg8unorm" => Ok(TextureFormat::rg8unorm),
-        "rgba8unorm" => Ok(TextureFormat::rgba8unorm),
-        "bgra8unorm" => Ok(TextureFormat::bgra8unorm),
-        "rgba16float" => Ok(TextureFormat::rgba16float),
-        "rg16float" => Ok(TextureFormat::rg16float),
-        "r16float" => Ok(TextureFormat::r16float),
-        "rgba32float" => Ok(TextureFormat::rgba32float),
-        "rgb10a2unorm" => Ok(TextureFormat::rgb10a2unorm),
-        "rg11b10ufloat" => Ok(TextureFormat::r11g11b10float),
-        "depth16unorm" => Ok(TextureFormat::depth16unorm),
-        "depth24plus-stencil8" => Ok(TextureFormat::depth24plusStencil8),
-        "depth32float" => Ok(TextureFormat::depth32float),
-        "depth32float-stencil8" => Ok(TextureFormat::depth32floatStencil8),
-        "bc1-rgba-unorm" => Ok(TextureFormat::bc1unorm),
-        "bc3-rgba-unorm" => Ok(TextureFormat::bc3unorm),
-        "bc7-rgba-unorm" => Ok(TextureFormat::bc7unorm),
-        "etc2-rgb8unorm" => Ok(TextureFormat::etc2rgb8),
-        "etc2-rgba8unorm" => Ok(TextureFormat::etc2rgba8),
-        "astc-4x4-unorm" => Ok(TextureFormat::astc4x4),
-        "astc-6x6-unorm" => Ok(TextureFormat::astc6x6),
-        "astc-8x8-unorm" => Ok(TextureFormat::astc8x8),
-        _ => Err(invalid_enum("TextureFormat", value)),
-    }
+    let idx = lookup_enum_name(value, "TextureFormat", TEXTURE_FORMAT_NAMES)?;
+    TEXTURE_FORMAT_VALUES
+        .get(idx)
+        .copied()
+        .ok_or_else(|| invalid_enum("TextureFormat", value))
 }
+
+#[inline(never)]
+pub(super) fn opt_texture_format(
+    slot: &mut TextureFormat,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "TextureFormat", TEXTURE_FORMAT_NAMES)?
+        && let Some(val) = TEXTURE_FORMAT_VALUES.get(idx).copied()
+    {
+        *slot = val;
+    }
+    Ok(())
+}
+
+const TEXTURE_TYPE_NAMES: &[&str] = &["2d", "cube", "3d", "2d-array"];
+const TEXTURE_TYPE_VALUES: &[TextureType] = &[
+    TextureType::texture2D,
+    TextureType::cube,
+    TextureType::texture3D,
+    TextureType::array2D,
+];
 
 #[inline(never)]
 pub(super) fn texture_type(value: &str) -> Result<TextureType> {
-    match value {
-        "2d" => Ok(TextureType::texture2D),
-        "cube" => Ok(TextureType::cube),
-        "3d" => Ok(TextureType::texture3D),
-        "2d-array" => Ok(TextureType::array2D),
-        _ => Err(invalid_enum("TextureType", value)),
-    }
+    let idx = lookup_enum_name(value, "TextureType", TEXTURE_TYPE_NAMES)?;
+    TEXTURE_TYPE_VALUES
+        .get(idx)
+        .copied()
+        .ok_or_else(|| invalid_enum("TextureType", value))
 }
+
+#[inline(never)]
+pub(super) fn opt_texture_type(
+    slot: &mut TextureType,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "TextureType", TEXTURE_TYPE_NAMES)?
+        && let Some(val) = TEXTURE_TYPE_VALUES.get(idx).copied()
+    {
+        *slot = val;
+    }
+    Ok(())
+}
+
+const COMPARE_NAMES: &[&str] = &[
+    "never",
+    "less",
+    "equal",
+    "less-equal",
+    "greater",
+    "not-equal",
+    "greater-equal",
+    "always",
+];
+const COMPARE_VALUES: &[CompareFunction] = &[
+    CompareFunction::never,
+    CompareFunction::less,
+    CompareFunction::equal,
+    CompareFunction::lessEqual,
+    CompareFunction::greater,
+    CompareFunction::notEqual,
+    CompareFunction::greaterEqual,
+    CompareFunction::always,
+];
 
 #[inline(never)]
 pub(super) fn compare(value: &str) -> Result<CompareFunction> {
-    match value {
-        "never" => Ok(CompareFunction::never),
-        "less" => Ok(CompareFunction::less),
-        "equal" => Ok(CompareFunction::equal),
-        "less-equal" => Ok(CompareFunction::lessEqual),
-        "greater" => Ok(CompareFunction::greater),
-        "not-equal" => Ok(CompareFunction::notEqual),
-        "greater-equal" => Ok(CompareFunction::greaterEqual),
-        "always" => Ok(CompareFunction::always),
-        _ => Err(invalid_enum("CompareFunction", value)),
-    }
+    let idx = lookup_enum_name(value, "CompareFunction", COMPARE_NAMES)?;
+    COMPARE_VALUES
+        .get(idx)
+        .copied()
+        .ok_or_else(|| invalid_enum("CompareFunction", value))
 }
 
 #[inline(never)]
-pub(super) fn filter(value: &str) -> Result<Filter> {
-    match value {
-        "nearest" => Ok(Filter::nearest),
-        "linear" => Ok(Filter::linear),
-        _ => Err(invalid_enum("Filter", value)),
+pub(super) fn opt_compare(
+    slot: &mut CompareFunction,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "CompareFunction", COMPARE_NAMES)?
+        && let Some(val) = COMPARE_VALUES.get(idx).copied()
+    {
+        *slot = val;
     }
+    Ok(())
 }
 
-#[inline(never)]
-pub(super) fn wrap_mode(value: &str) -> Result<WrapMode> {
-    match value {
-        "repeat" => Ok(WrapMode::repeat),
-        "mirror-repeat" => Ok(WrapMode::mirrorRepeat),
-        "clamp-to-edge" => Ok(WrapMode::clampToEdge),
-        _ => Err(invalid_enum("WrapMode", value)),
-    }
-}
+const FILTER_NAMES: &[&str] = &["nearest", "linear"];
+const FILTER_VALUES: &[Filter] = &[Filter::nearest, Filter::linear];
 
 #[inline(never)]
-pub(super) fn vertex_format(value: &str) -> Result<VertexFormat> {
-    match value {
-        "float32" => Ok(VertexFormat::float1),
-        "float32x2" => Ok(VertexFormat::float2),
-        "float32x3" => Ok(VertexFormat::float3),
-        "float32x4" => Ok(VertexFormat::float4),
-        "uint8x4" => Ok(VertexFormat::uint8x4),
-        "unorm8x4" => Ok(VertexFormat::unorm8x4),
-        "snorm8x4" => Ok(VertexFormat::snorm8x4),
-        "float16x2" => Ok(VertexFormat::float16x2),
-        "float16x4" => Ok(VertexFormat::float16x4),
-        _ => Err(invalid_enum("VertexFormat", value)),
+pub(super) fn opt_filter(
+    slot: &mut Filter,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "Filter", FILTER_NAMES)?
+        && let Some(val) = FILTER_VALUES.get(idx).copied()
+    {
+        *slot = val;
     }
+    Ok(())
 }
 
-#[inline(never)]
-pub(super) fn cull_mode(value: &str) -> Result<CullMode> {
-    match value {
-        "none" => Ok(CullMode::none),
-        "front" => Ok(CullMode::front),
-        "back" => Ok(CullMode::back),
-        _ => Err(invalid_enum("CullMode", value)),
-    }
-}
+const WRAP_MODE_NAMES: &[&str] = &["repeat", "mirror-repeat", "clamp-to-edge"];
+const WRAP_MODE_VALUES: &[WrapMode] = &[
+    WrapMode::repeat,
+    WrapMode::mirrorRepeat,
+    WrapMode::clampToEdge,
+];
 
 #[inline(never)]
-pub(super) fn topology(value: &str) -> Result<PrimitiveTopology> {
-    match value {
-        "triangle-list" => Ok(PrimitiveTopology::triangleList),
-        "triangle-strip" => Ok(PrimitiveTopology::triangleStrip),
-        "line-list" => Ok(PrimitiveTopology::lineList),
-        "line-strip" => Ok(PrimitiveTopology::lineStrip),
-        "point-list" => Ok(PrimitiveTopology::pointList),
-        _ => Err(invalid_enum("PrimitiveTopology", value)),
+pub(super) fn opt_wrap_mode(
+    slot: &mut WrapMode,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "WrapMode", WRAP_MODE_NAMES)?
+        && let Some(val) = WRAP_MODE_VALUES.get(idx).copied()
+    {
+        *slot = val;
     }
+    Ok(())
 }
 
-#[inline(never)]
-pub(super) fn blend_factor(value: &str) -> Result<BlendFactor> {
-    match value {
-        "zero" => Ok(BlendFactor::zero),
-        "one" => Ok(BlendFactor::one),
-        "src" => Ok(BlendFactor::srcColor),
-        "one-minus-src" => Ok(BlendFactor::oneMinusSrcColor),
-        "src-alpha" => Ok(BlendFactor::srcAlpha),
-        "one-minus-src-alpha" => Ok(BlendFactor::oneMinusSrcAlpha),
-        "dst" => Ok(BlendFactor::dstColor),
-        "one-minus-dst" => Ok(BlendFactor::oneMinusDstColor),
-        "dst-alpha" => Ok(BlendFactor::dstAlpha),
-        "one-minus-dst-alpha" => Ok(BlendFactor::oneMinusDstAlpha),
-        "src-alpha-saturated" => Ok(BlendFactor::srcAlphaSaturated),
-        "constant" => Ok(BlendFactor::blendColor),
-        "one-minus-constant" => Ok(BlendFactor::oneMinusBlendColor),
-        _ => Err(invalid_enum("BlendFactor", value)),
-    }
-}
+const VERTEX_FORMAT_NAMES: &[&str] = &[
+    "float32",
+    "float32x2",
+    "float32x3",
+    "float32x4",
+    "uint8x4",
+    "unorm8x4",
+    "snorm8x4",
+    "float16x2",
+    "float16x4",
+];
+const VERTEX_FORMAT_VALUES: &[VertexFormat] = &[
+    VertexFormat::float1,
+    VertexFormat::float2,
+    VertexFormat::float3,
+    VertexFormat::float4,
+    VertexFormat::uint8x4,
+    VertexFormat::unorm8x4,
+    VertexFormat::snorm8x4,
+    VertexFormat::float16x2,
+    VertexFormat::float16x4,
+];
 
 #[inline(never)]
-pub(super) fn blend_op(value: &str) -> Result<BlendOp> {
-    match value {
-        "add" => Ok(BlendOp::add),
-        "subtract" => Ok(BlendOp::subtract),
-        "reverse-subtract" => Ok(BlendOp::reverseSubtract),
-        "min" => Ok(BlendOp::min),
-        "max" => Ok(BlendOp::max),
-        _ => Err(invalid_enum("BlendOp", value)),
+pub(super) fn opt_vertex_format(
+    slot: &mut VertexFormat,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "VertexFormat", VERTEX_FORMAT_NAMES)?
+        && let Some(val) = VERTEX_FORMAT_VALUES.get(idx).copied()
+    {
+        *slot = val;
     }
+    Ok(())
 }
 
-#[inline(never)]
-pub(super) fn winding(value: &str) -> Result<FaceWinding> {
-    match value {
-        "cw" => Ok(FaceWinding::clockwise),
-        "ccw" => Ok(FaceWinding::counterClockwise),
-        _ => Err(invalid_enum("FaceWinding", value)),
-    }
-}
+const CULL_MODE_NAMES: &[&str] = &["none", "front", "back"];
+const CULL_MODE_VALUES: &[CullMode] = &[CullMode::none, CullMode::front, CullMode::back];
 
 #[inline(never)]
-pub(super) fn stencil_op(value: &str) -> Result<StencilOp> {
-    match value {
-        "keep" => Ok(StencilOp::keep),
-        "zero" => Ok(StencilOp::zero),
-        "replace" => Ok(StencilOp::replace),
-        "increment-clamp" => Ok(StencilOp::incrementClamp),
-        "decrement-clamp" => Ok(StencilOp::decrementClamp),
-        "invert" => Ok(StencilOp::invert),
-        "increment-wrap" => Ok(StencilOp::incrementWrap),
-        "decrement-wrap" => Ok(StencilOp::decrementWrap),
-        _ => Err(invalid_enum("StencilOp", value)),
+pub(super) fn opt_cull_mode(
+    slot: &mut CullMode,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "CullMode", CULL_MODE_NAMES)?
+        && let Some(val) = CULL_MODE_VALUES.get(idx).copied()
+    {
+        *slot = val;
     }
+    Ok(())
+}
+
+const TOPOLOGY_NAMES: &[&str] = &[
+    "triangle-list",
+    "triangle-strip",
+    "line-list",
+    "line-strip",
+    "point-list",
+];
+const TOPOLOGY_VALUES: &[PrimitiveTopology] = &[
+    PrimitiveTopology::triangleList,
+    PrimitiveTopology::triangleStrip,
+    PrimitiveTopology::lineList,
+    PrimitiveTopology::lineStrip,
+    PrimitiveTopology::pointList,
+];
+
+#[inline(never)]
+pub(super) fn opt_topology(
+    slot: &mut PrimitiveTopology,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "PrimitiveTopology", TOPOLOGY_NAMES)?
+        && let Some(val) = TOPOLOGY_VALUES.get(idx).copied()
+    {
+        *slot = val;
+    }
+    Ok(())
+}
+
+const BLEND_FACTOR_NAMES: &[&str] = &[
+    "zero",
+    "one",
+    "src",
+    "one-minus-src",
+    "src-alpha",
+    "one-minus-src-alpha",
+    "dst",
+    "one-minus-dst",
+    "dst-alpha",
+    "one-minus-dst-alpha",
+    "src-alpha-saturated",
+    "constant",
+    "one-minus-constant",
+];
+const BLEND_FACTOR_VALUES: &[BlendFactor] = &[
+    BlendFactor::zero,
+    BlendFactor::one,
+    BlendFactor::srcColor,
+    BlendFactor::oneMinusSrcColor,
+    BlendFactor::srcAlpha,
+    BlendFactor::oneMinusSrcAlpha,
+    BlendFactor::dstColor,
+    BlendFactor::oneMinusDstColor,
+    BlendFactor::dstAlpha,
+    BlendFactor::oneMinusDstAlpha,
+    BlendFactor::srcAlphaSaturated,
+    BlendFactor::blendColor,
+    BlendFactor::oneMinusBlendColor,
+];
+
+#[inline(never)]
+pub(super) fn opt_blend_factor(
+    slot: &mut BlendFactor,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "BlendFactor", BLEND_FACTOR_NAMES)?
+        && let Some(val) = BLEND_FACTOR_VALUES.get(idx).copied()
+    {
+        *slot = val;
+    }
+    Ok(())
+}
+
+const BLEND_OP_NAMES: &[&str] = &["add", "subtract", "reverse-subtract", "min", "max"];
+const BLEND_OP_VALUES: &[BlendOp] = &[
+    BlendOp::add,
+    BlendOp::subtract,
+    BlendOp::reverseSubtract,
+    BlendOp::min,
+    BlendOp::max,
+];
+
+#[inline(never)]
+pub(super) fn opt_blend_op(
+    slot: &mut BlendOp,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "BlendOp", BLEND_OP_NAMES)?
+        && let Some(val) = BLEND_OP_VALUES.get(idx).copied()
+    {
+        *slot = val;
+    }
+    Ok(())
+}
+
+const WINDING_NAMES: &[&str] = &["cw", "ccw"];
+const WINDING_VALUES: &[FaceWinding] = &[FaceWinding::clockwise, FaceWinding::counterClockwise];
+
+#[inline(never)]
+pub(super) fn opt_winding(
+    slot: &mut FaceWinding,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "FaceWinding", WINDING_NAMES)?
+        && let Some(val) = WINDING_VALUES.get(idx).copied()
+    {
+        *slot = val;
+    }
+    Ok(())
+}
+
+const STENCIL_OP_NAMES: &[&str] = &[
+    "keep",
+    "zero",
+    "replace",
+    "increment-clamp",
+    "decrement-clamp",
+    "invert",
+    "increment-wrap",
+    "decrement-wrap",
+];
+const STENCIL_OP_VALUES: &[StencilOp] = &[
+    StencilOp::keep,
+    StencilOp::zero,
+    StencilOp::replace,
+    StencilOp::incrementClamp,
+    StencilOp::decrementClamp,
+    StencilOp::invert,
+    StencilOp::incrementWrap,
+    StencilOp::decrementWrap,
+];
+
+#[inline(never)]
+pub(super) fn opt_stencil_op(
+    slot: &mut StencilOp,
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<()> {
+    if let Some(idx) = opt_enum_index(table, loan, key, "StencilOp", STENCIL_OP_NAMES)?
+        && let Some(val) = STENCIL_OP_VALUES.get(idx).copied()
+    {
+        *slot = val;
+    }
+    Ok(())
 }

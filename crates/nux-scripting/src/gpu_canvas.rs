@@ -1087,7 +1087,7 @@ struct GpuCanvasState {
     height: u32,
     unfinished_passes: usize,
     completed: Option<CompletedGpuCanvasPass>,
-    image: Option<Box<dyn RenderImage>>,
+    image: Rc<RefCell<Option<Box<dyn RenderImage>>>>,
 }
 
 impl std::fmt::Debug for GpuCanvasState {
@@ -1098,7 +1098,7 @@ impl std::fmt::Debug for GpuCanvasState {
             .field("height", &self.height)
             .field("unfinished_passes", &self.unfinished_passes)
             .field("completed", &self.completed)
-            .field("has_image", &self.image.is_some())
+            .field("has_image", &self.image.try_borrow().is_ok_and(|img| img.is_some()))
             .finish()
     }
 }
@@ -1130,9 +1130,12 @@ fn gpu_canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
         return push_cached_method(ctx, GPU_CANVAS_METHODS_KEY, key);
     }
     let state_rc = Rc::clone(&borrow_tagged(&cell, "GPUCanvas")?.state);
-    let (width, height, has_image) = {
+    let (width, height, image_slot, has_image) = {
         let state = crate::SafeRefCell::safe_borrow(&*state_rc).map_err(Error::into_host)?;
-        (state.width, state.height, state.image.is_some())
+        let has_image = crate::SafeRefCell::safe_borrow(&*state.image)
+            .map_err(Error::into_host)?
+            .is_some();
+        (state.width, state.height, Rc::clone(&state.image), has_image)
     };
     match key_slice {
         b"width" => ctx.push(f64::from(width))?,
@@ -1141,7 +1144,7 @@ fn gpu_canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
         _ => {
             let ud = userdata_tags::create_tagged_userdata(
                 ctx,
-                GpuCanvasImage { state: state_rc },
+                GpuCanvasImage { image: image_slot },
                 userdata_tags::GPU_CANVAS_IMAGE,
             )?;
             ctx.push(ud)?;
@@ -1169,7 +1172,9 @@ fn gpu_canvas_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
     state.width = width;
     state.height = height;
     let dropped_image = if width == 0 || height == 0 {
-        state.image.take()
+        crate::SafeRefCell::safe_borrow_mut(&*state.image)
+            .map_err(Error::into_host)?
+            .take()
     } else {
         None
     };
@@ -1369,9 +1374,18 @@ fn gpu_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<us
     Ok(1)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct GpuCanvasImage {
-    state: Rc<RefCell<GpuCanvasState>>,
+    image: Rc<RefCell<Option<Box<dyn RenderImage>>>>,
+}
+
+impl std::fmt::Debug for GpuCanvasImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GpuCanvasImage")
+            .field("has_image", &self.image.try_borrow().is_ok_and(|img| img.is_some()))
+            .finish()
+    }
 }
 
 pub(crate) struct RegisteredGpuCanvasShaderAsset {
@@ -1537,148 +1551,146 @@ struct DirectGpuCanvasShader {
     name: RefCell<Option<String>>,
 }
 
-#[derive(Debug, Clone)]
-enum GpuCanvasShaderCatalog {
-    Direct(Rc<DirectGpuCanvasShader>),
-    Imported(ImportedGpuCanvasShaderAssets),
+fn resolve_direct_shader(
+    shader: &DirectGpuCanvasShader,
+    name: &str,
+) -> std::result::Result<GpuShader, String> {
+    if shader.entries.is_empty() {
+        return Err("this program was given no shader".to_owned());
+    }
+    let mut bound = shader
+        .name
+        .try_borrow_mut()
+        .map_err(|_| "shader name is already borrowed".to_owned())?;
+    let bound = bound.get_or_insert_with(|| name.to_owned());
+    if bound != name {
+        return Err(format!("this program's shader is linked as \"{bound}\""));
+    }
+    Ok(GpuShader {
+        name: name.to_owned(),
+        entries: shader.entries.clone(),
+        module: None,
+    })
 }
 
-impl GpuCanvasShaderCatalog {
-    /// The shader `context:shader(name)` returns, or why it returns nil.
-    fn shader(
-        &self,
-        lua: &crate::luau::Lua,
-        name: &str,
-        renderer_bindings: Option<&RendererBindings>,
-    ) -> std::result::Result<GpuShader, String> {
-        match self {
-            Self::Direct(shader) => {
-                if shader.entries.is_empty() {
-                    return Err("this program was given no shader".to_owned());
-                }
-                let mut bound = shader
-                    .name
-                    .try_borrow_mut()
-                    .map_err(|_| "shader name is already borrowed".to_owned())?;
-                let bound = bound.get_or_insert_with(|| name.to_owned());
-                if bound != name {
-                    return Err(format!("this program's shader is linked as \"{bound}\""));
-                }
-                Ok(GpuShader {
-                    name: name.to_owned(),
-                    entries: shader.entries.clone(),
-                    module: None,
-                })
-            }
-            Self::Imported(shaders) => {
-                let reference = crate::vm::lua_blob::ScopedAssetReference::new(lua, name);
-                let mut best_rank = 0;
-                let mut selected = None;
-                for entry in shaders
-                    .try_borrow()
-                    .map_err(|_| "shader catalog is already borrowed".to_owned())?
-                    .iter()
-                {
-                    let rank = reference.rank(&entry.name, &entry.short_name);
-                    if rank > best_rank {
-                        best_rank = rank;
-                        selected = Some((entry.name.clone(), Rc::clone(&entry.owner)));
-                    }
-                }
-                let Some((registered_name, owner)) = selected else {
-                    let names = shaders
-                        .try_borrow()
-                        .map_err(|_| "shader catalog is already borrowed".to_owned())?
-                        .iter()
-                        .map(|entry| format!("\"{}\"", entry.name))
-                        .collect::<Vec<_>>();
-                    return Err(if names.is_empty() {
-                        "found no shader; this file has no shaders".to_owned()
-                    } else {
-                        format!(
-                            "found no shader with that name; available: {}",
-                            names.join(", ")
-                        )
-                    });
-                };
-                let no_device = || "this renderer has no GPU device for shaders".to_owned();
-                let bindings = renderer_bindings.ok_or_else(no_device)?;
-                let selected = SelectedShaderContext::new(bindings).ok_or_else(no_device)?;
-                let mut owner = owner
-                    .try_borrow_mut()
-                    .map_err(|_| "shader asset owner is already borrowed".to_owned())?;
-                let shader = owner
-                    .resolve(&registered_name, selected.profile)
-                    .map_err(|error| reason_of(&error))?
-                    .clone();
-                if shader.entries().is_empty() {
-                    return Err(format!(
-                        "it has no entry points for this renderer's {:?} backend",
-                        selected.profile
-                    ));
-                }
-                if owner
-                    .prepared_module
-                    .as_ref()
-                    .is_some_and(|prepared| !selected.matches(prepared))
-                {
-                    owner.prepared_module = None;
-                }
-                let prepared_module = owner
-                    .prepared_module
-                    .as_ref()
-                    .map(|prepared| prepared.module.clone());
-                drop(owner);
-                let failed = |error: Error| format!("it did not compile: {}", reason_of(&error));
-                let module: Arc<dyn RenderGpuCanvasShader> = if !selected.factory_matches {
-                    let anchor: Rc<dyn std::any::Any> = Rc::new(selected.context.clone());
-                    // `RenderGpuCanvasShader` is returned behind `Arc` by the renderer API
-                    // while `ExactGpuCanvasShaderOccurrence` stays single-threaded on the VM thread.
-                    #[allow(clippy::arc_with_non_send_sync)]
-                    Arc::new(
-                        ExactGpuCanvasShaderOccurrence::compile(
-                            &mut *selected
-                                .context
-                                .try_borrow_mut()
-                                .map_err(|_| "GPU context is already borrowed".to_owned())?,
-                            selected.profile,
-                            &shader,
-                            anchor,
-                        )
-                        .map_err(|error| failed(Error::runtime(error)))?,
-                    )
-                } else if let Some(prepared_module) = prepared_module {
-                    bindings
-                        .with_factory(|factory| {
-                            factory
-                                .make_gpu_canvas_shader_occurrence(&prepared_module)
-                                .map_err(|error| Error::runtime(error.to_string()))
-                        })
-                        .map_err(failed)?
-                } else {
-                    bindings
-                        .with_factory(|factory| {
-                            factory
-                                .make_gpu_canvas_shader_artifact(&shader)
-                                .map_err(|error| Error::runtime(error.to_string()))
-                        })
-                        .map_err(failed)?
-                };
-                Ok(GpuShader {
-                    name: name.to_owned(),
-                    entries: shader.entries().to_vec(),
-                    module: Some(module),
-                })
-            }
+fn resolve_imported_shader(
+    shaders: &ImportedGpuCanvasShaderAssets,
+    lua: &crate::luau::Lua,
+    name: &str,
+    bindings: &RendererBindings,
+) -> std::result::Result<GpuShader, String> {
+    let reference = crate::vm::lua_blob::ScopedAssetReference::new(lua, name);
+    let mut best_rank = 0;
+    let mut selected = None;
+    for entry in shaders
+        .try_borrow()
+        .map_err(|_| "shader catalog is already borrowed".to_owned())?
+        .iter()
+    {
+        let rank = reference.rank(&entry.name, &entry.short_name);
+        if rank > best_rank {
+            best_rank = rank;
+            selected = Some((entry.name.clone(), Rc::clone(&entry.owner)));
         }
     }
+    let Some((registered_name, owner)) = selected else {
+        let names = shaders
+            .try_borrow()
+            .map_err(|_| "shader catalog is already borrowed".to_owned())?
+            .iter()
+            .map(|entry| format!("\"{}\"", entry.name))
+            .collect::<Vec<_>>();
+        return Err(if names.is_empty() {
+            "found no shader; this file has no shaders".to_owned()
+        } else {
+            format!(
+                "found no shader with that name; available: {}",
+                names.join(", ")
+            )
+        });
+    };
+    let selected = SelectedShaderContext::new(bindings)
+        .ok_or_else(|| "this renderer has no GPU device for shaders".to_owned())?;
+    let mut owner = owner
+        .try_borrow_mut()
+        .map_err(|_| "shader asset owner is already borrowed".to_owned())?;
+    let shader = owner
+        .resolve(&registered_name, selected.profile)
+        .map_err(|error| reason_of(&error))?
+        .clone();
+    if shader.entries().is_empty() {
+        return Err(format!(
+            "it has no entry points for this renderer's {:?} backend",
+            selected.profile
+        ));
+    }
+    if owner
+        .prepared_module
+        .as_ref()
+        .is_some_and(|prepared| !selected.matches(prepared))
+    {
+        owner.prepared_module = None;
+    }
+    let prepared_module = owner
+        .prepared_module
+        .as_ref()
+        .map(|prepared| prepared.module.clone());
+    drop(owner);
+    let failed = |error: Error| format!("it did not compile: {}", reason_of(&error));
+    let module: Arc<dyn RenderGpuCanvasShader> = if !selected.factory_matches {
+        let anchor: Rc<dyn std::any::Any> = Rc::new(selected.context.clone());
+        // `RenderGpuCanvasShader` is returned behind `Arc` by the renderer API
+        // while `ExactGpuCanvasShaderOccurrence` stays single-threaded on the VM thread.
+        #[allow(clippy::arc_with_non_send_sync)]
+        Arc::new(
+            ExactGpuCanvasShaderOccurrence::compile(
+                &mut *selected
+                    .context
+                    .try_borrow_mut()
+                    .map_err(|_| "GPU context is already borrowed".to_owned())?,
+                selected.profile,
+                &shader,
+                anchor,
+            )
+            .map_err(|error| failed(Error::runtime(error)))?,
+        )
+    } else if let Some(prepared_module) = prepared_module {
+        bindings
+            .with_factory(|factory| {
+                factory
+                    .make_gpu_canvas_shader_occurrence(&prepared_module)
+                    .map_err(|error| Error::runtime(error.to_string()))
+            })
+            .map_err(failed)?
+    } else {
+        bindings
+            .with_factory(|factory| {
+                factory
+                    .make_gpu_canvas_shader_artifact(&shader)
+                    .map_err(|error| Error::runtime(error.to_string()))
+            })
+            .map_err(failed)?
+    };
+    Ok(GpuShader {
+        name: name.to_owned(),
+        entries: shader.entries().to_vec(),
+        module: Some(module),
+    })
+}
+
+/// Imported ORE-backed GPU-canvas bindings used by live `.riv` / `.nux` scripts.
+/// Kept distinct from [`DirectGpuCanvasContextBindings`] so shipping builds
+/// never retain the direct-host bytecode-program userdata handlers.
+#[derive(Clone)]
+pub(crate) struct GpuCanvasContextBindings {
+    shaders: ImportedGpuCanvasShaderAssets,
+    renderer_bindings: RendererBindings,
 }
 
 #[derive(Clone)]
-pub(crate) struct GpuCanvasContextBindings {
+struct DirectGpuCanvasContextBindings {
     canvases: Rc<RefCell<Vec<Rc<RefCell<GpuCanvasState>>>>>,
-    shaders: GpuCanvasShaderCatalog,
-    renderer_bindings: Option<RendererBindings>,
+    shader: Rc<DirectGpuCanvasShader>,
     /// Decoded images a direct host supplies for `context:image(name)`.
     /// Imported files resolve images through their view-model context.
     snapshot_images: Option<Rc<SnapshotImages>>,
@@ -1756,13 +1768,8 @@ impl GpuCanvasContextBindings {
     /// Resolve every imported physical shader module before browser script
     /// execution enters the synchronous C++-shaped generator/draw lifecycle.
     pub(crate) async fn prepare_imported_shaders_async(&self) -> Result<()> {
-        let GpuCanvasShaderCatalog::Imported(shaders) = &self.shaders else {
-            return Ok(());
-        };
-        let Some(bindings) = self.renderer_bindings.as_ref() else {
-            return Ok(());
-        };
-        let entries = crate::SafeRefCell::safe_borrow(&**shaders)?.clone();
+        let bindings = &self.renderer_bindings;
+        let entries = crate::SafeRefCell::safe_borrow(&*self.shaders)?.clone();
         for entry in entries {
             let Some(selected) = SelectedShaderContext::new(bindings) else {
                 continue;
@@ -1824,6 +1831,7 @@ impl GpuCanvasContextBindings {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn canvas_userdata(&self, lua: &crate::luau::Lua) -> Result<AnyUserData> {
         self.canvas_userdata_with_size(lua, 0, 0)
     }
@@ -1834,21 +1842,7 @@ impl GpuCanvasContextBindings {
         width: u32,
         height: u32,
     ) -> Result<AnyUserData> {
-        if let Some(bindings) = self.renderer_bindings.as_ref() {
-            return ore::Canvas::create(lua, bindings.clone(), width, height);
-        }
-        if width > MAX_GPU_CANVAS_DIMENSION || height > MAX_GPU_CANVAS_DIMENSION {
-            return Err(Error::runtime(format!(
-                "GPUCanvas:resize dimensions must be at most {MAX_GPU_CANVAS_DIMENSION}"
-            )));
-        }
-        let state = Rc::new(RefCell::new(GpuCanvasState {
-            width,
-            height,
-            ..GpuCanvasState::default()
-        }));
-        crate::SafeRefCell::safe_borrow_mut(&*self.canvases)?.push(Rc::clone(&state));
-        create_gpu_userdata(lua, GpuCanvas { state }, userdata_tags::GPU_CANVAS)
+        ore::Canvas::create(lua, self.renderer_bindings.clone(), width, height)
     }
 
     pub(crate) fn shader_userdata(
@@ -1856,9 +1850,7 @@ impl GpuCanvasContextBindings {
         lua: &crate::luau::Lua,
         name: String,
     ) -> Result<MultiValue> {
-        let shader = match self
-            .shaders
-            .shader(lua, &name, self.renderer_bindings.as_ref())
+        let shader = match resolve_imported_shader(&self.shaders, lua, &name, &self.renderer_bindings)
         {
             Ok(shader) => shader,
             Err(reason) => {
@@ -1866,17 +1858,37 @@ impl GpuCanvasContextBindings {
                 return Ok(MultiValue::new());
             }
         };
-        if self.renderer_bindings.is_some() {
-            let Some(shader) = ore::shader_userdata(lua, shader)? else {
-                crate::vm::lua_image::report_shader_lookup_miss(
-                    lua,
-                    &name,
-                    "this renderer's GPU device could not use it",
-                );
+        let Some(shader) = ore::shader_userdata(lua, shader)? else {
+            crate::vm::lua_image::report_shader_lookup_miss(
+                lua,
+                &name,
+                "this renderer's GPU device could not use it",
+            );
+            return Ok(MultiValue::new());
+        };
+        Ok(MultiValue::from_vec(vec![Value::UserData(shader)]))
+    }
+}
+
+impl DirectGpuCanvasContextBindings {
+    fn canvas_userdata(&self, lua: &crate::luau::Lua) -> Result<AnyUserData> {
+        let state = Rc::new(RefCell::new(GpuCanvasState::default()));
+        crate::SafeRefCell::safe_borrow_mut(&*self.canvases)?.push(Rc::clone(&state));
+        create_gpu_userdata(lua, GpuCanvas { state }, userdata_tags::GPU_CANVAS)
+    }
+
+    fn shader_userdata(
+        &self,
+        lua: &crate::luau::Lua,
+        name: String,
+    ) -> Result<MultiValue> {
+        let shader = match resolve_direct_shader(&self.shader, &name) {
+            Ok(shader) => shader,
+            Err(reason) => {
+                crate::vm::lua_image::report_shader_lookup_miss(lua, &name, &reason);
                 return Ok(MultiValue::new());
-            };
-            return Ok(MultiValue::from_vec(vec![Value::UserData(shader)]));
-        }
+            }
+        };
         create_gpu_userdata(lua, shader, userdata_tags::GPU_SHADER)
             .map(|shader| MultiValue::from_vec(vec![Value::UserData(shader)]))
     }
@@ -1884,8 +1896,8 @@ impl GpuCanvasContextBindings {
 
 fn check_gpu_context_bindings(
     ctx: &mut HostCtx<'_>,
-) -> std::result::Result<Rc<RefCell<GpuCanvasContextBindings>>, HostError> {
-    check_tagged_userdata::<GpuCanvasContextBindings>(
+) -> std::result::Result<Rc<RefCell<DirectGpuCanvasContextBindings>>, HostError> {
+    check_tagged_userdata::<DirectGpuCanvasContextBindings>(
         ctx,
         1,
         userdata_tags::GPU_CANVAS_CONTEXT_BINDINGS,
@@ -1977,12 +1989,9 @@ impl ImportedGpuCanvasInstance {
         shaders: ImportedGpuCanvasShaderAssets,
         renderer_bindings: RendererBindings,
     ) -> (Self, GpuCanvasContextBindings) {
-        let canvases = Rc::new(RefCell::new(Vec::new()));
         let bindings = GpuCanvasContextBindings {
-            canvases,
-            shaders: GpuCanvasShaderCatalog::Imported(Rc::clone(&shaders)),
-            renderer_bindings: Some(renderer_bindings),
-            snapshot_images: None,
+            shaders: Rc::clone(&shaders),
+            renderer_bindings,
         };
         (Self, bindings)
     }
@@ -1992,9 +2001,8 @@ pub(crate) fn with_gpu_canvas_image<R>(
     image: &GpuCanvasImage,
     callback: impl FnOnce(&dyn RenderImage) -> R,
 ) -> Result<R> {
-    let state = crate::SafeRefCell::safe_borrow(&*image.state)?;
-    let image = state
-        .image
+    let image = crate::SafeRefCell::safe_borrow(&*image.image)?;
+    let image = image
         .as_deref()
         .ok_or_else(|| Error::runtime("GPU-canvas image is unavailable before draw"))?;
     Ok(callback(image))
@@ -2989,9 +2997,9 @@ impl GpuCanvasBytecodeProgram {
             renderer.set(method, vm.lua().wrap_vm_function(raw))?;
         }
         let canvases = Rc::new(RefCell::new(Vec::new()));
-        let bindings = GpuCanvasContextBindings {
+        let bindings = DirectGpuCanvasContextBindings {
             canvases: Rc::clone(&canvases),
-            shaders: GpuCanvasShaderCatalog::Direct(Rc::new(DirectGpuCanvasShader {
+            shader: Rc::new(DirectGpuCanvasShader {
                 entries: vec![
                     GpuCanvasShaderEntry {
                         stage: GpuCanvasShaderStage::Vertex,
@@ -3005,8 +3013,7 @@ impl GpuCanvasBytecodeProgram {
                     },
                 ],
                 name: RefCell::new(None),
-            })),
-            renderer_bindings: None,
+            }),
             snapshot_images: Some(Rc::clone(&images)),
         };
         let context = create_gpu_userdata(
@@ -4911,12 +4918,9 @@ mod tests {
         );
         let context = super::create_gpu_userdata(
             &lua,
-            super::GpuCanvasContextBindings {
+            super::DirectGpuCanvasContextBindings {
                 canvases: Rc::new(RefCell::new(Vec::new())),
-                shaders: super::GpuCanvasShaderCatalog::Direct(Rc::new(
-                    super::DirectGpuCanvasShader::default(),
-                )),
-                renderer_bindings: None,
+                shader: Rc::new(super::DirectGpuCanvasShader::default()),
                 snapshot_images: Some(Rc::new(super::SnapshotImages {
                     by_name,
                     missed: RefCell::new(super::CompactStringHashSet::new()),

@@ -133,11 +133,12 @@ fn font_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     }
     let key_slice = key_bytes.as_slice();
     let prop = with_lent_vm_result(ctx, move || {
+        let metrics = font.line_metrics();
         let out = match key_slice {
-            b"ascent" => FontProp::Num(f64::from(font.line_metrics().ascent)),
-            b"descent" => FontProp::Num(f64::from(font.line_metrics().descent)),
-            b"capHeight" => FontProp::Num(f64::from(font.line_metrics().cap_height)),
-            b"xHeight" => FontProp::Num(f64::from(font.line_metrics().x_height)),
+            b"ascent" => FontProp::Num(f64::from(metrics.ascent)),
+            b"descent" => FontProp::Num(f64::from(metrics.descent)),
+            b"capHeight" => FontProp::Num(f64::from(metrics.cap_height)),
+            b"xHeight" => FontProp::Num(f64::from(metrics.x_height)),
             b"weight" => FontProp::Num(f64::from(font.get_weight())),
             b"isItalic" => FontProp::Bool(font.is_italic()),
             b"axes" => {
@@ -205,6 +206,18 @@ fn or_drop_font<T>(
     }
 }
 
+#[inline(never)]
+fn optional_table_arg(
+    ctx: &mut HostCtx<'_>,
+    index: usize,
+) -> std::result::Result<Option<vm::Table>, HostError> {
+    match ctx.value(isize::try_from(index).unwrap_or(isize::MAX))? {
+        vm::Value::Nil => Ok(None),
+        vm::Value::Table(table) => Ok(Some(table)),
+        _ => Err(ctx.type_error(index, "table")),
+    }
+}
+
 fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let method = ctx.namecall_method().unwrap_or_default();
     let cell = check_font(ctx)?;
@@ -238,16 +251,8 @@ fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
         }
         b"withOptions" => {
             let parsed = (|| -> std::result::Result<(Vec<Coord>, Vec<Feature>), HostError> {
-                let coords_table = match ctx.value(2)? {
-                    vm::Value::Nil => None,
-                    vm::Value::Table(table) => Some(table),
-                    _ => return Err(ctx.type_error(2, "table")),
-                };
-                let features_table = match ctx.value(3)? {
-                    vm::Value::Nil => None,
-                    vm::Value::Table(table) => Some(table),
-                    _ => return Err(ctx.type_error(3, "table")),
-                };
+                let coords_table = optional_table_arg(ctx, 2)?;
+                let features_table = optional_table_arg(ctx, 3)?;
                 let coords = tag_table(ctx, coords_table)?
                     .into_iter()
                     .map(|(axis, value)| Coord {
@@ -344,15 +349,8 @@ fn font_decode(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     }
 }
 
-pub(super) fn register(lua: &Lua) -> Result<()> {
-    lua.with_vm(|vm| {
-        let table = vm.create_table()?;
-        let decode_fn =
-            userdata_tags::create_guarded_host_function(vm, "Font.decode", font_decode)?;
-        table.raw_set(vm, "decode", decode_fn)?;
-        vm.globals()?.raw_set(vm, "Font", table)?;
-        Ok(())
-    })
+pub(super) fn register_vm(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    userdata_tags::install_global_table(vm, "Font", &[("decode", font_decode)], false, true)
 }
 
 pub(super) fn set_font_asset_owners(lua: &Lua, owners: Arc<RuntimeFontAssetOwners>) {

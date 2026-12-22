@@ -7,7 +7,7 @@
 //! row that exists, a built-in that exists, or (for `number`) a finite
 //! number is the loader's question: the form carries any.
 
-use super::{BytesError, R, TagTable, W, codes, read_id, write_id};
+use super::{R, ReadResult, TagTable, W, codes, read_id, write_id};
 use crate::instr::{EnvField, Instr, RouterOp, TextStyle};
 use crate::known::FactRef;
 
@@ -352,7 +352,7 @@ pub(super) fn write_instr(w: &mut W, instr: &Instr) {
     }
 }
 
-pub(super) fn read_instr(r: &mut R<'_>) -> Result<Instr, BytesError> {
+pub(super) fn read_instr(r: &mut R<'_>) -> ReadResult<Instr> {
     Ok(match r.u8()? {
         tag::NUMBER => Instr::Number(r.float()?),
         tag::BOOL => Instr::Bool(r.flag()?),
@@ -464,8 +464,8 @@ pub(super) fn read_instr(r: &mut R<'_>) -> Result<Instr, BytesError> {
         tag::FACT => Instr::Fact(read_id(r)?),
         tag::SINCE => Instr::Since,
         tag::SINCE_FACT => Instr::SinceFact(read_fact_ref(r)?),
-        tag::ENV => Instr::Env(env_field_of(r.u8()?)?),
-        found => return Err(codes::unknown(TagTable::Instr, found)),
+        tag::ENV => Instr::Env(r.tag(TagTable::EnvField, env_field_of)?),
+        found => return r.unknown(TagTable::Instr, found),
     })
 }
 
@@ -500,7 +500,7 @@ fn write_router_op(w: &mut W, op: RouterOp) {
     }
 }
 
-fn read_router_op(r: &mut R<'_>) -> Result<RouterOp, BytesError> {
+fn read_router_op(r: &mut R<'_>) -> ReadResult<RouterOp> {
     Ok(match r.u8()? {
         router_tag::NEW => RouterOp::New,
         router_tag::PATH => {
@@ -520,7 +520,7 @@ fn read_router_op(r: &mut R<'_>) -> Result<RouterOp, BytesError> {
         router_tag::ENTRY_ROUTE => RouterOp::EntryRoute,
         router_tag::ENTRY_PARAM => RouterOp::EntryParam(r.u16()?),
         router_tag::QUERY => RouterOp::Query(read_id(r)?),
-        found => return Err(codes::unknown(TagTable::RouterOp, found)),
+        found => return r.unknown(TagTable::RouterOp, found),
     })
 }
 
@@ -565,9 +565,9 @@ fn env_field(field: EnvField) -> u8 {
     }
 }
 
-fn env_field_of(number: u8) -> Result<EnvField, BytesError> {
+fn env_field_of(number: u8) -> Option<EnvField> {
     let style = |first: u8| number.checked_sub(first).and_then(|at| TextStyle::at(usize::from(at)));
-    let field = match number {
+    match number {
         1 => Some(EnvField::Dark),
         2 => Some(EnvField::TextSize),
         3 => Some(EnvField::InsetTop),
@@ -584,8 +584,7 @@ fn env_field_of(number: u8) -> Result<EnvField, BytesError> {
         KEYBOARD_INSET_HEIGHT => Some(EnvField::KeyboardInsetHeight),
         BOTTOM_INSET => Some(EnvField::BottomInset),
         _ => None,
-    };
-    field.ok_or_else(|| codes::unknown(TagTable::EnvField, number))
+    }
 }
 
 /// A text style's place among the styles' numbers: its position in
@@ -624,13 +623,13 @@ fn write_fact_ref(w: &mut W, fact: FactRef) {
     }
 }
 
-fn read_fact_ref(r: &mut R<'_>) -> Result<FactRef, BytesError> {
+fn read_fact_ref(r: &mut R<'_>) -> ReadResult<FactRef> {
     Ok(match r.u8()? {
         codes::fact_ref::HERE => FactRef::Here,
         codes::fact_ref::CLEAR => FactRef::Clear,
         codes::fact_ref::HOST => FactRef::Host(read_id(r)?),
         codes::fact_ref::DERIVE => FactRef::Derive(read_id(r)?),
-        found => return Err(codes::unknown(TagTable::FactRef, found)),
+        found => return r.unknown(TagTable::FactRef, found),
     })
 }
 
@@ -642,9 +641,9 @@ mod tests {
     #[test]
     fn the_environment_goes_both_ways() {
         for field in EnvField::ALL {
-            assert_eq!(env_field_of(env_field(field)).ok(), Some(field));
+            assert_eq!(env_field_of(env_field(field)), Some(field));
         }
-        let known = (0..=u8::MAX).filter(|n| env_field_of(*n).is_ok()).count();
+        let known = (0..=u8::MAX).filter(|n| env_field_of(*n).is_some()).count();
         assert_eq!(known, EnvField::ALL.len());
         assert_eq!(env_field(EnvField::StyleWeight(TextStyle::Caption2)), LAST_STYLE_WEIGHT, "the last style's number");
         assert_eq!(env_field(EnvField::PlatformControls), LAST_STYLE_WEIGHT.saturating_add(1), "platform controls follows the styles");

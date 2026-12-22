@@ -12,7 +12,7 @@ use nux_kernels::css_layout::paint::{
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath};
 use nux_render_api::{
     BlendMode, DeferredCanvasHostHandle, Factory, FillRule, ImageSampler, Mat2D as RenderMat2D,
-    RenderCanvasHandle, RenderPaint, RenderPaintStyle, Renderer,
+    RenderCanvasHandle, RenderImage, RenderPaint, RenderPaintStyle, RenderPath, Renderer,
 };
 
 use crate::compact_map::{CompactFastU64HashMap, CompactFastU64HashSet};
@@ -5073,9 +5073,7 @@ impl DrawOrder {
         let inner = inner_radii(radii, border);
         let mut raw = RawPath::default();
         if add_overflow_clip(&mut raw, pad_box, inner, axes) {
-            let mut clip_rp = factory.make_empty_render_path();
-            clip_rp.fill_rule(FillRule::NonZero);
-            clip_rp.add_raw_path(raw.as_render_path_ref());
+            let clip_rp = make_nonzero_render_path(factory, &raw);
             renderer.transform(RenderMat2D(*world.values()));
             renderer.clip_path(clip_rp.as_ref());
             let mut inv = Mat2D::default();
@@ -5107,6 +5105,123 @@ impl DrawOrder {
         }
     }
 
+    #[inline(never)]
+    fn begin_offscreen_capture(
+        &mut self,
+        host: DeferredCanvasHostHandle,
+        w: f32,
+        h: f32,
+        world: Mat2D,
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<(
+        DeferredCanvasHostHandle,
+        RenderCanvasHandle,
+        Box<dyn Renderer>,
+        Mat2D,
+        f32,
+        f32,
+    )> {
+        let canvas = self
+            .target_pool
+            .acquire(&mut *host.borrow_mut(), target_w, target_h)?;
+        let mut cap_renderer = host
+            .borrow_mut()
+            .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
+        let sx = target_w as f32 / w;
+        let sy = target_h as f32 / h;
+        let inv_world = RenderMat2D(*world.values())
+            .invert()
+            .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        let inv_mat = Mat2D::new(
+            inv_world.0[0],
+            inv_world.0[1],
+            inv_world.0[2],
+            inv_world.0[3],
+            inv_world.0[4],
+            inv_world.0[5],
+        );
+        let capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
+        cap_renderer.transform(RenderMat2D(*capture_xform.values()));
+        Some((host, canvas, cap_renderer, capture_xform, sx, sy))
+    }
+
+    #[inline(never)]
+    fn begin_clamped_offscreen_capture(
+        &mut self,
+        host: DeferredCanvasHostHandle,
+        w: f32,
+        h: f32,
+        world: Mat2D,
+    ) -> Option<(
+        DeferredCanvasHostHandle,
+        RenderCanvasHandle,
+        Box<dyn Renderer>,
+        Mat2D,
+        f32,
+        f32,
+    )> {
+        let max_dim = host.borrow().max_canvas_dim().max(1);
+        let dpi = self.pixel_ratio.max(1.0);
+        let mut req_w = (w * dpi).ceil();
+        let mut req_h = (h * dpi).ceil();
+        let longest = req_w.max(req_h);
+        if longest > max_dim as f32 {
+            let fit = max_dim as f32 / longest;
+            req_w = (req_w * fit).floor();
+            req_h = (req_h * fit).floor();
+        }
+        let target_w = req_w.max(1.0).min(max_dim as f32) as u32;
+        let target_h = req_h.max(1.0).min(max_dim as f32) as u32;
+        self.begin_offscreen_capture(host, w, h, world, target_w, target_h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn draw_box_overlay_fill(
+        &mut self,
+        factory: &mut dyn Factory,
+        renderer: &mut dyn Renderer,
+        world: Mat2D,
+        render_path: &dyn RenderPath,
+        color: u32,
+        opacity: f32,
+        blend_mode: BlendMode,
+    ) {
+        let overlay = self
+            .pressed_overlay_paint
+            .get_or_insert_with(|| factory.make_render_paint());
+        overlay.style(RenderPaintStyle::Fill);
+        overlay.color(color_modulate_opacity(color, opacity));
+        overlay.blend_mode(blend_mode);
+        draw_path_at(renderer, world, render_path, overlay.as_ref());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn draw_box_path_or_spread(
+        shadow_spread_raw: &mut RawPath,
+        layout: &LayoutTable,
+        factory: &mut dyn Factory,
+        renderer: &mut dyn Renderer,
+        box_id: BoxId,
+        spread: f32,
+        paint_world: Mat2D,
+        paint: &dyn RenderPaint,
+    ) -> bool {
+        if spread.abs() > 1e-4 {
+            layout.build_box_path_with_spread(box_id, spread, shadow_spread_raw);
+            let srp = make_nonzero_render_path(factory, shadow_spread_raw);
+            draw_path_at(renderer, paint_world, srp.as_ref(), paint);
+            true
+        } else if let Some(render_path) = layout.box_render_path(box_id) {
+            draw_path_at(renderer, paint_world, render_path, paint);
+            true
+        } else {
+            false
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_op(
         &mut self,
@@ -5134,25 +5249,14 @@ impl DrawOrder {
     ) {
         match op {
             DrawOp::PushShaderEffect { node, shader_id } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 if shaders.is_effect_active(shader_id) {
                     let world_opacity = transforms.render_opacity(node);
-                    let parent_world_opacity = effect_stack
-                        .iter()
-                        .rev()
-                        .find(|c| c.canvas.is_some())
-                        .map_or(1.0, |c| c.world_opacity);
-                    let composite_opacity = if parent_world_opacity > 0.0 {
-                        (world_opacity / parent_world_opacity).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                    let top_cap = top_active_capture(effect_stack);
+                    let parent_world_opacity = top_cap.map_or(1.0, |c| c.world_opacity);
+                    let composite_opacity = div_opacity(world_opacity, parent_world_opacity);
                     let pad = shaders.effect_sample_offset(shader_id);
                     let res_scale = shaders.effect_resolution_scale(shader_id);
                     let dpi = self.pixel_ratio.max(1.0);
@@ -5177,11 +5281,8 @@ impl DrawOrder {
                     let mut captured_canvas = None;
                     let mut captured_renderer = None;
                     let mut capture_xform = Mat2D::default();
-                    let next_backdrop_depth = effect_stack
-                        .iter()
-                        .rev()
-                        .find(|c| c.canvas.is_some())
-                        .map_or(0, |c| c.backdrop_depth.saturating_add(1));
+                    let next_backdrop_depth =
+                        top_cap.map_or(0, |c| c.backdrop_depth.saturating_add(1));
                     // In interleaved single-op mode without an ORE device, bypass offscreen
                     // capture so non-direct recording/callback renderers receive all subtree
                     // draw callbacks directly rather than being hijacked into an unshaded canvas.
@@ -5211,39 +5312,16 @@ impl DrawOrder {
                                 let target_h = req_h.max(1.0) as u32;
                                 let total_bytes = shaders
                                     .effect_total_target_bytes(shader_id, w, h, target_w, target_h);
-                                if total_bytes <= crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES {
-                                    let made_canvas = self.target_pool.acquire(
-                                        &mut *host.borrow_mut(),
-                                        target_w,
-                                        target_h,
-                                    );
-                                    let cap_pair = made_canvas.and_then(|canvas| {
-                                        let r = host
-                                            .borrow_mut()
-                                            .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
-                                        Some((canvas, r))
-                                    });
-                                    if let Some((canvas, mut cap_renderer)) = cap_pair {
-                                        let sx = target_w as f32 / w;
-                                        let sy = target_h as f32 / h;
-                                        let inv_world = RenderMat2D(*world.values())
-                                            .invert()
-                                            .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
-                                        let inv_mat = Mat2D::new(
-                                            inv_world.0[0],
-                                            inv_world.0[1],
-                                            inv_world.0[2],
-                                            inv_world.0[3],
-                                            inv_world.0[4],
-                                            inv_world.0[5],
-                                        );
-                                        capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
-                                        cap_renderer
-                                            .transform(RenderMat2D(*capture_xform.values()));
-                                        captured_host = Some(host);
-                                        captured_canvas = Some(canvas);
-                                        captured_renderer = Some(cap_renderer);
-                                    }
+                                if total_bytes <= crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES
+                                    && let Some((h_out, canvas, cap_r, xform, _, _)) = self
+                                        .begin_offscreen_capture(
+                                            host, w, h, world, target_w, target_h,
+                                        )
+                                {
+                                    captured_host = Some(h_out);
+                                    captured_canvas = Some(canvas);
+                                    captured_renderer = Some(cap_r);
+                                    capture_xform = xform;
                                 }
                             }
                         }
@@ -5258,8 +5336,8 @@ impl DrawOrder {
                         renderer: captured_renderer,
                         width: w,
                         height: h,
-                        capture_scale_x: self.pixel_ratio.max(1.0),
-                        capture_scale_y: self.pixel_ratio.max(1.0),
+                        capture_scale_x: dpi,
+                        capture_scale_y: dpi,
                         capture_xform,
                         clip_base_len: clip_stack.len(),
                         backdrop_depth: next_backdrop_depth,
@@ -5273,11 +5351,7 @@ impl DrawOrder {
                 return;
             }
             DrawOp::PopShaderEffect { node, shader_id } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 if effect_stack
@@ -5292,14 +5366,7 @@ impl DrawOrder {
                         return;
                     };
                     shaders.flush_ore_before_draw = effect_stack.iter().any(|c| c.canvas.is_some());
-                    let renderer: &mut dyn Renderer = match effect_stack
-                        .iter_mut()
-                        .rev()
-                        .find_map(|c| c.renderer.as_deref_mut())
-                    {
-                        Some(r) => r,
-                        None => root_renderer,
-                    };
+                    let renderer = active_renderer(effect_stack, root_renderer);
                     let drew = shaders.draw_shader(
                         shader_id,
                         capture.width,
@@ -5327,54 +5394,17 @@ impl DrawOrder {
                 if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
                     return;
                 }
-                let own_opacity = transforms
-                    .opacity
-                    .get(node.as_usize())
-                    .copied()
-                    .unwrap_or(1.0);
-                let flight_override_opacity = flights.render_override(node).and_then(|o| o.opacity);
-                let is_fade_outside_escape = tree.kind(node) == NodeKind::Box
-                    && layout.fade_outside(BoxId(tree.payload(node))) >= 2;
-                let world_opacity = transforms.render_opacity(node);
-                let parent_world_opacity = effect_stack
-                    .iter()
-                    .rev()
-                    .find(|c| c.canvas.is_some())
-                    .map_or(1.0, |c| c.world_opacity);
-                let (composite_opacity, needs_isolation_opacity) =
-                    if let Some(fo) = flight_override_opacity {
-                        let comp = if parent_world_opacity > 0.0 {
-                            (fo / parent_world_opacity).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        (comp, fo > 0.0 && fo < 1.0)
-                    } else if is_fade_outside_escape {
-                        let comp = if parent_world_opacity > 0.0 {
-                            (own_opacity / parent_world_opacity).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        (comp, own_opacity > 0.0 && own_opacity < 1.0)
-                    } else {
-                        let comp = if parent_world_opacity > 0.0 {
-                            (world_opacity / parent_world_opacity).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        (comp, own_opacity > 0.0 && own_opacity < 1.0)
-                    };
+                let (world_opacity, composite_opacity, needs_isolation_opacity) =
+                    compute_group_opacity(tree, transforms, layout, flights, effect_stack, node);
                 let mut captured_host = None;
                 let mut captured_canvas = None;
                 let mut captured_renderer = None;
                 let mut capture_xform = Mat2D::default();
                 let mut iso_sx = self.pixel_ratio.max(1.0);
-                let mut iso_sy = self.pixel_ratio.max(1.0);
-                let next_backdrop_depth = effect_stack
-                    .iter()
-                    .rev()
-                    .find(|c| c.canvas.is_some())
-                    .map_or(0, |c| c.backdrop_depth.saturating_add(1));
+                let mut iso_sy = iso_sx;
+                let top_cap = top_active_capture(effect_stack);
+                let next_backdrop_depth =
+                    top_cap.map_or(0, |c| c.backdrop_depth.saturating_add(1));
                 let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
                 let mut w = base_w;
                 let mut h = base_h;
@@ -5387,7 +5417,7 @@ impl DrawOrder {
                     &self.clips,
                     node,
                 ) == NodeIsolation::Full;
-                let inside_active_capture = effect_stack.iter().any(|c| c.canvas.is_some());
+                let inside_active_capture = top_cap.is_some();
                 // Single-leaf zero-overhead optimization: only isolate into an offscreen
                 // group target when effective opacity is strictly in (0, 1) and the subtree
                 // contains >= 2 painted primitives (with no `fade_outside == 2` escape and
@@ -5437,52 +5467,17 @@ impl DrawOrder {
                         w = (max_x - min_x).max(0.0);
                         h = (max_y - min_y).max(0.0);
                         world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
-                        if w > 0.0 && h > 0.0 {
-                            let max_dim = host.borrow().max_canvas_dim().max(1);
-                            let dpi = self.pixel_ratio.max(1.0);
-                            let mut req_w = (w * dpi).ceil();
-                            let mut req_h = (h * dpi).ceil();
-                            let longest = req_w.max(req_h);
-                            if longest > max_dim as f32 {
-                                let fit = max_dim as f32 / longest;
-                                req_w = (req_w * fit).floor();
-                                req_h = (req_h * fit).floor();
-                            }
-                            let target_w = req_w.max(1.0).min(max_dim as f32) as u32;
-                            let target_h = req_h.max(1.0).min(max_dim as f32) as u32;
-                            let made_canvas = self.target_pool.acquire(
-                                &mut *host.borrow_mut(),
-                                target_w,
-                                target_h,
-                            );
-                            let cap_pair = made_canvas.and_then(|canvas| {
-                                let r = host
-                                    .borrow_mut()
-                                    .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
-                                Some((canvas, r))
-                            });
-                            if let Some((canvas, mut cap_renderer)) = cap_pair {
-                                let sx = target_w as f32 / w;
-                                let sy = target_h as f32 / h;
-                                iso_sx = sx;
-                                iso_sy = sy;
-                                let inv_world = RenderMat2D(*world.values())
-                                    .invert()
-                                    .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
-                                let inv_mat = Mat2D::new(
-                                    inv_world.0[0],
-                                    inv_world.0[1],
-                                    inv_world.0[2],
-                                    inv_world.0[3],
-                                    inv_world.0[4],
-                                    inv_world.0[5],
-                                );
-                                capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
-                                cap_renderer.transform(RenderMat2D(*capture_xform.values()));
-                                captured_host = Some(host);
-                                captured_canvas = Some(canvas);
-                                captured_renderer = Some(cap_renderer);
-                            }
+                        if w > 0.0
+                            && h > 0.0
+                            && let Some((h_out, canvas, cap_r, xform, sx, sy)) =
+                                self.begin_clamped_offscreen_capture(host, w, h, world)
+                        {
+                            iso_sx = sx;
+                            iso_sy = sy;
+                            capture_xform = xform;
+                            captured_host = Some(h_out);
+                            captured_canvas = Some(canvas);
+                            captured_renderer = Some(cap_r);
                         }
                     }
                 }
@@ -5520,14 +5515,7 @@ impl DrawOrder {
                     let Some(canvas) = capture.canvas.as_ref() else {
                         return;
                     };
-                    let renderer: &mut dyn Renderer = match effect_stack
-                        .iter_mut()
-                        .rev()
-                        .find_map(|c| c.renderer.as_deref_mut())
-                    {
-                        Some(r) => r,
-                        None => root_renderer,
-                    };
+                    let renderer = active_renderer(effect_stack, root_renderer);
                     composite_captured_canvas(&capture, canvas, renderer);
                     stats.isolations_applied = stats.isolations_applied.saturating_add(1);
                 }
@@ -5538,56 +5526,24 @@ impl DrawOrder {
                 if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
                     return;
                 }
-                let own_opacity = transforms
-                    .opacity
-                    .get(node.as_usize())
-                    .copied()
-                    .unwrap_or(1.0);
-                let flight_override = flights.render_override(node);
-                let flight_override_opacity = flight_override.and_then(|o| o.opacity);
-                let flight_blur = flight_override.and_then(|o| o.filter_blur);
-                let is_fade_outside_escape = tree.kind(node) == NodeKind::Box
-                    && layout.fade_outside(BoxId(tree.payload(node))) >= 2;
-                let world_opacity = transforms.render_opacity(node);
-                let parent_world_opacity = effect_stack
-                    .iter()
-                    .rev()
-                    .find(|c| c.canvas.is_some())
-                    .map_or(1.0, |c| c.world_opacity);
-                let composite_opacity = if let Some(fo) = flight_override_opacity {
-                    if parent_world_opacity > 0.0 {
-                        (fo / parent_world_opacity).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    }
-                } else if is_fade_outside_escape {
-                    if parent_world_opacity > 0.0 {
-                        (own_opacity / parent_world_opacity).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    }
-                } else if parent_world_opacity > 0.0 {
-                    (world_opacity / parent_world_opacity).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let flight_blur = flights.render_override(node).and_then(|o| o.filter_blur);
+                let (world_opacity, composite_opacity, _) =
+                    compute_group_opacity(tree, transforms, layout, flights, effect_stack, node);
                 let mut captured_host = None;
                 let mut captured_canvas = None;
                 let mut captured_renderer = None;
                 let mut capture_xform = Mat2D::default();
-                let next_backdrop_depth = effect_stack
-                    .iter()
-                    .rev()
-                    .find(|c| c.canvas.is_some())
-                    .map_or(0, |c| c.backdrop_depth.saturating_add(1));
+                let top_cap = top_active_capture(effect_stack);
+                let next_backdrop_depth =
+                    top_cap.map_or(0, |c| c.backdrop_depth.saturating_add(1));
                 let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
                 let mut w = base_w;
                 let mut h = base_h;
                 let mut capture_scale_x = self.pixel_ratio.max(1.0);
-                let mut capture_scale_y = self.pixel_ratio.max(1.0);
+                let mut capture_scale_y = capture_scale_x;
                 let mut world = transforms.world(node);
                 let allow_capture = !interleaved || factory.ore().is_some();
-                let inside_active_capture = effect_stack.iter().any(|c| c.canvas.is_some());
+                let inside_active_capture = top_cap.is_some();
                 let host_opt = factory.canvas_content_host();
                 let supports_interleaved = host_opt
                     .as_ref()
@@ -5635,52 +5591,17 @@ impl DrawOrder {
                         w = (max_x - min_x).max(0.0);
                         h = (max_y - min_y).max(0.0);
                         world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
-                        if w > 0.0 && h > 0.0 {
-                            let max_dim = host.borrow().max_canvas_dim().max(1);
-                            let dpi = self.pixel_ratio.max(1.0);
-                            let mut req_w = (w * dpi).ceil();
-                            let mut req_h = (h * dpi).ceil();
-                            let longest = req_w.max(req_h);
-                            if longest > max_dim as f32 {
-                                let fit = max_dim as f32 / longest;
-                                req_w = (req_w * fit).floor();
-                                req_h = (req_h * fit).floor();
-                            }
-                            let target_w = req_w.max(1.0).min(max_dim as f32) as u32;
-                            let target_h = req_h.max(1.0).min(max_dim as f32) as u32;
-                            let made_canvas = self.target_pool.acquire(
-                                &mut *host.borrow_mut(),
-                                target_w,
-                                target_h,
-                            );
-                            let cap_pair = made_canvas.and_then(|canvas| {
-                                let r = host
-                                    .borrow_mut()
-                                    .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
-                                Some((canvas, r))
-                            });
-                            if let Some((canvas, mut cap_renderer)) = cap_pair {
-                                let sx = target_w as f32 / w;
-                                let sy = target_h as f32 / h;
-                                capture_scale_x = sx;
-                                capture_scale_y = sy;
-                                let inv_world = RenderMat2D(*world.values())
-                                    .invert()
-                                    .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
-                                let inv_mat = Mat2D::new(
-                                    inv_world.0[0],
-                                    inv_world.0[1],
-                                    inv_world.0[2],
-                                    inv_world.0[3],
-                                    inv_world.0[4],
-                                    inv_world.0[5],
-                                );
-                                capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
-                                cap_renderer.transform(RenderMat2D(*capture_xform.values()));
-                                captured_host = Some(host);
-                                captured_canvas = Some(canvas);
-                                captured_renderer = Some(cap_renderer);
-                            }
+                        if w > 0.0
+                            && h > 0.0
+                            && let Some((h_out, canvas, cap_r, xform, sx, sy)) =
+                                self.begin_clamped_offscreen_capture(host, w, h, world)
+                        {
+                            capture_scale_x = sx;
+                            capture_scale_y = sy;
+                            capture_xform = xform;
+                            captured_host = Some(h_out);
+                            captured_canvas = Some(canvas);
+                            captured_renderer = Some(cap_r);
                         }
                     }
                 }
@@ -5718,19 +5639,9 @@ impl DrawOrder {
                     let Some(source_canvas) = capture.canvas.as_ref() else {
                         return;
                     };
-                    let outer_capture_host = effect_stack
-                        .iter()
-                        .rev()
-                        .find(|c| c.canvas.is_some())
-                        .and_then(|c| c.host.clone());
-                    let renderer: &mut dyn Renderer = match effect_stack
-                        .iter_mut()
-                        .rev()
-                        .find_map(|c| c.renderer.as_deref_mut())
-                    {
-                        Some(r) => r,
-                        None => root_renderer,
-                    };
+                    let outer_capture_host =
+                        top_active_capture(effect_stack).and_then(|c| c.host.clone());
+                    let renderer = active_renderer(effect_stack, root_renderer);
                     let flight_blur = flights.render_override(node).and_then(|o| o.filter_blur);
                     if let Some(filtered_canvas) = filters.execute_element_filter(
                         filter_id,
@@ -5773,56 +5684,31 @@ impl DrawOrder {
                             .get(NodeIdx::ROOT.as_usize())
                             .copied()
                             .unwrap_or(0.0);
-                        if vw > 0.0 && vh > 0.0 {
-                            let max_dim = host.borrow().max_canvas_dim().max(1);
-                            let dpi = self.pixel_ratio.max(1.0);
-                            let mut req_w = (vw * dpi).ceil();
-                            let mut req_h = (vh * dpi).ceil();
-                            let longest = req_w.max(req_h);
-                            if longest > max_dim as f32 {
-                                let fit = max_dim as f32 / longest;
-                                req_w = (req_w * fit).floor();
-                                req_h = (req_h * fit).floor();
-                            }
-                            let target_w = req_w.max(1.0).min(max_dim as f32) as u32;
-                            let target_h = req_h.max(1.0).min(max_dim as f32) as u32;
-                            let made_canvas = self.target_pool.acquire(
-                                &mut *host.borrow_mut(),
-                                target_w,
-                                target_h,
-                            );
-                            let cap_pair = made_canvas.and_then(|canvas| {
-                                let r = host
-                                    .borrow_mut()
-                                    .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
-                                Some((canvas, r))
+                        if vw > 0.0
+                            && vh > 0.0
+                            && let Some((h_out, canvas, cap_r, capture_xform, sx, sy)) =
+                                self.begin_clamped_offscreen_capture(host, vw, vh, Mat2D::default())
+                        {
+                            effect_stack.push(ActiveOffscreenCapture {
+                                kind: CaptureKind::BackdropRoot {
+                                    node: NodeIdx::ROOT,
+                                },
+                                host: Some(h_out),
+                                canvas: Some(canvas),
+                                renderer: Some(cap_r),
+                                width: vw,
+                                height: vh,
+                                capture_scale_x: sx,
+                                capture_scale_y: sy,
+                                capture_xform,
+                                clip_base_len: clip_stack.len(),
+                                backdrop_depth: 0,
+                                coalesced_backdrops: NodeMap::new(),
+                                world: Mat2D::default(),
+                                opacity: 1.0,
+                                world_opacity: 1.0,
+                                finished: false,
                             });
-                            if let Some((canvas, mut cap_renderer)) = cap_pair {
-                                let sx = target_w as f32 / vw;
-                                let sy = target_h as f32 / vh;
-                                let capture_xform = Mat2D::from_scale(sx, sy);
-                                cap_renderer.transform(RenderMat2D(*capture_xform.values()));
-                                effect_stack.push(ActiveOffscreenCapture {
-                                    kind: CaptureKind::BackdropRoot {
-                                        node: NodeIdx::ROOT,
-                                    },
-                                    host: Some(host),
-                                    canvas: Some(canvas),
-                                    renderer: Some(cap_renderer),
-                                    width: vw,
-                                    height: vh,
-                                    capture_scale_x: sx,
-                                    capture_scale_y: sy,
-                                    capture_xform,
-                                    clip_base_len: clip_stack.len(),
-                                    backdrop_depth: 0,
-                                    coalesced_backdrops: NodeMap::new(),
-                                    world: Mat2D::default(),
-                                    opacity: 1.0,
-                                    world_opacity: 1.0,
-                                    finished: false,
-                                });
-                            }
                         }
                     }
                     return;
@@ -5838,16 +5724,13 @@ impl DrawOrder {
                 let mut captured_renderer = None;
                 let mut capture_xform = Mat2D::default();
                 let mut capture_scale_x = self.pixel_ratio.max(1.0);
-                let mut capture_scale_y = self.pixel_ratio.max(1.0);
+                let mut capture_scale_y = capture_scale_x;
                 let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
                 let mut w = base_w;
                 let mut h = base_h;
                 let mut world = transforms.world(node);
-                let parent_world_opacity = effect_stack
-                    .iter()
-                    .rev()
-                    .find(|c| c.canvas.is_some())
-                    .map_or(1.0, |c| c.world_opacity);
+                let parent_world_opacity =
+                    top_active_capture(effect_stack).map_or(1.0, |c| c.world_opacity);
                 let world_opacity = transforms.render_opacity(node);
                 let should_capture =
                     next_backdrop_depth < MAX_BACKDROP_NESTING_DEPTH && factory.ore().is_some();
@@ -5879,50 +5762,15 @@ impl DrawOrder {
                             if min_x != 0.0 || min_y != 0.0 {
                                 world = world * Mat2D::from_translate(min_x, min_y);
                             }
-                            let max_dim = host.borrow().max_canvas_dim().max(1);
-                            let dpi = self.pixel_ratio.max(1.0);
-                            let mut req_w = (w * dpi).ceil();
-                            let mut req_h = (h * dpi).ceil();
-                            let longest = req_w.max(req_h);
-                            if longest > max_dim as f32 {
-                                let fit = max_dim as f32 / longest;
-                                req_w = (req_w * fit).floor();
-                                req_h = (req_h * fit).floor();
-                            }
-                            let target_w = req_w.max(1.0).min(max_dim as f32) as u32;
-                            let target_h = req_h.max(1.0).min(max_dim as f32) as u32;
-                            let made_canvas = self.target_pool.acquire(
-                                &mut *host.borrow_mut(),
-                                target_w,
-                                target_h,
-                            );
-                            let cap_pair = made_canvas.and_then(|canvas| {
-                                let r = host
-                                    .borrow_mut()
-                                    .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
-                                Some((canvas, r))
-                            });
-                            if let Some((canvas, mut cap_renderer)) = cap_pair {
-                                let sx = target_w as f32 / w;
-                                let sy = target_h as f32 / h;
+                            if let Some((h_out, canvas, cap_r, xform, sx, sy)) =
+                                self.begin_clamped_offscreen_capture(host, w, h, world)
+                            {
                                 capture_scale_x = sx;
                                 capture_scale_y = sy;
-                                let inv_world = RenderMat2D(*world.values())
-                                    .invert()
-                                    .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
-                                let inv_mat = Mat2D::new(
-                                    inv_world.0[0],
-                                    inv_world.0[1],
-                                    inv_world.0[2],
-                                    inv_world.0[3],
-                                    inv_world.0[4],
-                                    inv_world.0[5],
-                                );
-                                capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
-                                cap_renderer.transform(RenderMat2D(*capture_xform.values()));
-                                captured_host = Some(host);
+                                capture_xform = xform;
+                                captured_host = Some(h_out);
                                 captured_canvas = Some(canvas);
-                                captured_renderer = Some(cap_renderer);
+                                captured_renderer = Some(cap_r);
                             }
                         }
                     }
@@ -5957,14 +5805,7 @@ impl DrawOrder {
                     let Some(canvas) = capture.canvas.as_ref() else {
                         return;
                     };
-                    let renderer: &mut dyn Renderer = match effect_stack
-                        .iter_mut()
-                        .rev()
-                        .find_map(|c| c.renderer.as_deref_mut())
-                    {
-                        Some(r) => r,
-                        None => root_renderer,
-                    };
+                    let renderer = active_renderer(effect_stack, root_renderer);
                     composite_captured_canvas(&capture, canvas, renderer);
                 }
                 return;
@@ -6075,14 +5916,7 @@ impl DrawOrder {
                 }
                 let saved_clips = std::mem::take(clip_stack);
                 {
-                    let active_renderer: &mut dyn Renderer = match effect_stack
-                        .iter_mut()
-                        .rev()
-                        .find_map(|c| c.renderer.as_deref_mut())
-                    {
-                        Some(r) => r,
-                        None => root_renderer,
-                    };
+                    let active_renderer = active_renderer(effect_stack, root_renderer);
                     for _ in 0..saved_clips.len() {
                         active_renderer.restore();
                     }
@@ -6125,14 +5959,7 @@ impl DrawOrder {
                     stats,
                 );
                 {
-                    let active_renderer: &mut dyn Renderer = match effect_stack
-                        .iter_mut()
-                        .rev()
-                        .find_map(|c| c.renderer.as_deref_mut())
-                    {
-                        Some(r) => r,
-                        None => root_renderer,
-                    };
+                    let active_renderer = active_renderer(effect_stack, root_renderer);
                     for _ in 0..lifted_clips.len() {
                         active_renderer.restore();
                     }
@@ -6168,10 +5995,7 @@ impl DrawOrder {
             }
             _ => {}
         }
-        let (capture_opacity_divisor, active_isolation_owner) = effect_stack
-            .iter()
-            .rev()
-            .find(|c| c.canvas.is_some())
+        let (capture_opacity_divisor, active_isolation_owner) = top_active_capture(effect_stack)
             .map_or((1.0, None), |c| {
                 let owner = match c.kind {
                     CaptureKind::Isolation(n) | CaptureKind::Filter { node: n, .. } => Some(n),
@@ -6186,10 +6010,7 @@ impl DrawOrder {
             None;
         let mut has_active_box_backdrop = false;
         if let DrawOp::BoxPaint { node, box_id } = op {
-            let flags = tree.flags(node);
-            if !flags.intersects(NodeFlags::ASLEEP)
-                && !flags.intersects(NodeFlags::COLLAPSED)
-                && tree.node_is_css_visible(node)
+            if node_is_drawable(tree, node)
                 && effective_box_draw_opacity(
                     tree,
                     transforms,
@@ -6207,10 +6028,7 @@ impl DrawOrder {
                 )
             {
                 has_active_box_backdrop = true;
-                let has_pre = effect_stack
-                    .iter()
-                    .rev()
-                    .find(|c| c.canvas.is_some())
+                let has_pre = top_active_capture(effect_stack)
                     .is_some_and(|c| c.coalesced_backdrops.contains_key(&node));
                 if !has_pre {
                     self.run_backdrop_split_batch(
@@ -6239,27 +6057,12 @@ impl DrawOrder {
         scene3d.flush_ore_before_draw = in_offscreen_capture;
         let node_opacity = |n: NodeIdx| -> f32 {
             let raw = transforms.render_opacity(n) * layout.effective_hover_opacity(tree, n);
-            if capture_opacity_divisor < 1.0 && capture_opacity_divisor > 0.0 {
-                (raw / capture_opacity_divisor).clamp(0.0, 1.0)
-            } else {
-                raw
-            }
+            scale_capture_opacity(raw, capture_opacity_divisor)
         };
-        let renderer: &mut dyn Renderer = match effect_stack
-            .iter_mut()
-            .rev()
-            .find_map(|c| c.renderer.as_deref_mut())
-        {
-            Some(r) => r,
-            None => root_renderer,
-        };
+        let renderer = active_renderer(effect_stack, root_renderer);
         match op {
             DrawOp::BoxPaint { node, box_id } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 let press_amount = layout.press_amount(box_id);
@@ -6279,12 +6082,10 @@ impl DrawOrder {
                     // `flight_override.opacity`), so do not apply it a second time here.
                     layout.effective_hover_opacity(tree, node)
                 } else if let Some(fo) = flight_override.and_then(|o| o.opacity) {
-                    let raw = fo * layout.effective_hover_opacity(tree, node);
-                    if capture_opacity_divisor < 1.0 && capture_opacity_divisor > 0.0 {
-                        (raw / capture_opacity_divisor).clamp(0.0, 1.0)
-                    } else {
-                        raw
-                    }
+                    scale_capture_opacity(
+                        fo * layout.effective_hover_opacity(tree, node),
+                        capture_opacity_divisor,
+                    )
                 } else if layout.fade_outside(box_id) >= 2 {
                     let raw = transforms
                         .opacity
@@ -6292,11 +6093,7 @@ impl DrawOrder {
                         .copied()
                         .unwrap_or(1.0)
                         * layout.effective_hover_opacity(tree, node);
-                    if capture_opacity_divisor < 1.0 && capture_opacity_divisor > 0.0 {
-                        (raw / capture_opacity_divisor).clamp(0.0, 1.0)
-                    } else {
-                        raw
-                    }
+                    scale_capture_opacity(raw, capture_opacity_divisor)
                 } else {
                     node_opacity(node)
                 };
@@ -6422,28 +6219,22 @@ impl DrawOrder {
                         && rect.width > 0.0
                         && rect.height > 0.0
                     {
-                        let mut inv = Mat2D::default();
-                        if world.invert(&mut inv) {
-                            renderer.save();
-                            renderer.transform(RenderMat2D(*world.values()));
-                            renderer.clip_path(render_path);
-                            renderer.transform(RenderMat2D(*inv.values()));
-                            if shaders.draw_shader(
-                                sp_id,
-                                rect.width,
-                                rect.height,
-                                world,
-                                opacity,
-                                None,
-                                media,
-                                videos,
-                                renderer,
-                                factory,
-                            ) {
-                                stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
-                                drew_any = true;
-                            }
-                            renderer.restore();
+                        if draw_clipped_shader_paint(
+                            shaders,
+                            sp_id,
+                            render_path,
+                            rect.width,
+                            rect.height,
+                            world,
+                            world,
+                            opacity,
+                            media,
+                            videos,
+                            renderer,
+                            factory,
+                            stats,
+                        ) {
+                            drew_any = true;
                         }
                         drew_shader_paint = true;
                     }
@@ -6459,16 +6250,15 @@ impl DrawOrder {
                     {
                         let blended =
                             premultiplied_color_lerp(0x0000_0000, target_bg, blend_amount);
-                        let overlay = self
-                            .pressed_overlay_paint
-                            .get_or_insert_with(|| factory.make_render_paint());
-                        overlay.style(RenderPaintStyle::Fill);
-                        overlay.color(color_modulate_opacity(blended, opacity));
-                        overlay.blend_mode(BlendMode::SrcOver);
-                        renderer.save();
-                        renderer.transform(RenderMat2D(*world.values()));
-                        renderer.draw_path(render_path, overlay.as_ref());
-                        renderer.restore();
+                        self.draw_box_overlay_fill(
+                            factory,
+                            renderer,
+                            world,
+                            render_path,
+                            blended,
+                            opacity,
+                            BlendMode::SrcOver,
+                        );
                         drew_fallback_press_bg = true;
                         drew_any = true;
                     }
@@ -6496,9 +6286,7 @@ impl DrawOrder {
                                 // NonZero and Clockwise fill rules both cut out the box interior.
                                 ring_raw.add_path_backwards(&geom.path.holes, None);
                             }
-                            let mut ring_rp = factory.make_empty_render_path();
-                            ring_rp.fill_rule(FillRule::NonZero);
-                            ring_rp.add_raw_path(ring_raw.as_render_path_ref());
+                            let ring_rp = make_nonzero_render_path(factory, &ring_raw);
                             let marks =
                                 border_marks(border_box, radii, border, sides, border_style);
                             let bp = self
@@ -6521,26 +6309,21 @@ impl DrawOrder {
                                             group.sides,
                                         );
                                         if let Some(clip) = ggeom.clip {
-                                            let mut clip_rp = factory.make_empty_render_path();
-                                            clip_rp.fill_rule(FillRule::NonZero);
-                                            clip_rp.add_raw_path(clip.outline.as_render_path_ref());
+                                            let clip_rp =
+                                                make_nonzero_render_path(factory, &clip.outline);
                                             renderer.clip_path(clip_rp.as_ref());
                                         }
                                     }
                                     if !group.fills.empty() {
                                         bp.style(RenderPaintStyle::Fill);
-                                        let mut frp = factory.make_empty_render_path();
-                                        frp.fill_rule(FillRule::NonZero);
-                                        frp.add_raw_path(group.fills.as_render_path_ref());
+                                        let frp = make_nonzero_render_path(factory, &group.fills);
                                         renderer.draw_path(frp.as_ref(), bp.as_ref());
                                     }
                                     for (spath, thickness) in group.strokes {
                                         if !spath.empty() {
                                             bp.style(RenderPaintStyle::Stroke);
                                             bp.thickness(thickness);
-                                            let mut srp = factory.make_empty_render_path();
-                                            srp.fill_rule(FillRule::NonZero);
-                                            srp.add_raw_path(spath.as_render_path_ref());
+                                            let srp = make_nonzero_render_path(factory, &spath);
                                             renderer.draw_path(srp.as_ref(), bp.as_ref());
                                         }
                                     }
@@ -6552,9 +6335,7 @@ impl DrawOrder {
                                 renderer.save();
                                 renderer.transform(RenderMat2D(*world.values()));
                                 if let Some(clip) = geom.clip {
-                                    let mut clip_rp = factory.make_empty_render_path();
-                                    clip_rp.fill_rule(FillRule::NonZero);
-                                    clip_rp.add_raw_path(clip.outline.as_render_path_ref());
+                                    let clip_rp = make_nonzero_render_path(factory, &clip.outline);
                                     renderer.clip_path(clip_rp.as_ref());
                                 }
                                 renderer.draw_path(ring_rp.as_ref(), bp.as_ref());
@@ -6574,16 +6355,15 @@ impl DrawOrder {
                     {
                         let blended =
                             premultiplied_color_lerp(paint.color, target_bg, blend_amount);
-                        let overlay = self
-                            .pressed_overlay_paint
-                            .get_or_insert_with(|| factory.make_render_paint());
-                        overlay.style(RenderPaintStyle::Fill);
-                        overlay.color(color_modulate_opacity(blended, opacity));
-                        overlay.blend_mode(paint.blend_mode);
-                        renderer.save();
-                        renderer.transform(RenderMat2D(*world.values()));
-                        renderer.draw_path(render_path, overlay.as_ref());
-                        renderer.restore();
+                        self.draw_box_overlay_fill(
+                            factory,
+                            renderer,
+                            world,
+                            render_path,
+                            blended,
+                            opacity,
+                            paint.blend_mode,
+                        );
                         drew_any = true;
                         continue;
                     }
@@ -6607,51 +6387,31 @@ impl DrawOrder {
                         } else {
                             world
                         };
-                        let spread = paint.shadow_spread;
-                        if spread.abs() > 1e-4 {
-                            layout.build_box_path_with_spread(
-                                box_id,
-                                spread,
-                                &mut self.shadow_spread_raw,
-                            );
-                            let mut srp = factory.make_empty_render_path();
-                            srp.fill_rule(FillRule::NonZero);
-                            srp.add_raw_path(self.shadow_spread_raw.as_render_path_ref());
-                            renderer.save();
-                            renderer.transform(RenderMat2D(*paint_world.values()));
-                            renderer.draw_path(srp.as_ref(), fp.as_ref());
-                            renderer.restore();
-                            drew_any = true;
-                        } else if let Some(render_path) = layout.box_render_path(box_id) {
-                            renderer.save();
-                            renderer.transform(RenderMat2D(*paint_world.values()));
-                            renderer.draw_path(render_path, fp.as_ref());
-                            renderer.restore();
+                        if Self::draw_box_path_or_spread(
+                            &mut self.shadow_spread_raw,
+                            layout,
+                            factory,
+                            renderer,
+                            box_id,
+                            paint.shadow_spread,
+                            paint_world,
+                            fp.as_ref(),
+                        ) {
                             drew_any = true;
                         }
                         continue;
                     }
                     let paint_world = apply_feather_offset(world, paint.feather);
-                    let spread = paint.shadow_spread;
-                    if spread.abs() > 1e-4 {
-                        layout.build_box_path_with_spread(
-                            box_id,
-                            spread,
-                            &mut self.shadow_spread_raw,
-                        );
-                        let mut srp = factory.make_empty_render_path();
-                        srp.fill_rule(FillRule::NonZero);
-                        srp.add_raw_path(self.shadow_spread_raw.as_render_path_ref());
-                        renderer.save();
-                        renderer.transform(RenderMat2D(*paint_world.values()));
-                        renderer.draw_path(srp.as_ref(), render_paint);
-                        renderer.restore();
-                        drew_any = true;
-                    } else if let Some(render_path) = layout.box_render_path(box_id) {
-                        renderer.save();
-                        renderer.transform(RenderMat2D(*paint_world.values()));
-                        renderer.draw_path(render_path, render_paint);
-                        renderer.restore();
+                    if Self::draw_box_path_or_spread(
+                        &mut self.shadow_spread_raw,
+                        layout,
+                        factory,
+                        renderer,
+                        box_id,
+                        paint.shadow_spread,
+                        paint_world,
+                        render_paint,
+                    ) {
                         drew_any = true;
                     }
                 }
@@ -6663,16 +6423,15 @@ impl DrawOrder {
                     && let Some(render_path) = layout.box_render_path(box_id)
                 {
                     let blended = premultiplied_color_lerp(0x0000_0000, bg_color, blend_amount);
-                    let overlay = self
-                        .pressed_overlay_paint
-                        .get_or_insert_with(|| factory.make_render_paint());
-                    overlay.style(RenderPaintStyle::Fill);
-                    overlay.color(color_modulate_opacity(blended, opacity));
-                    overlay.blend_mode(BlendMode::SrcOver);
-                    renderer.save();
-                    renderer.transform(RenderMat2D(*world.values()));
-                    renderer.draw_path(render_path, overlay.as_ref());
-                    renderer.restore();
+                    self.draw_box_overlay_fill(
+                        factory,
+                        renderer,
+                        world,
+                        render_path,
+                        blended,
+                        opacity,
+                        BlendMode::SrcOver,
+                    );
                     drew_any = true;
                 }
                 if !drew_shader_paint
@@ -6680,30 +6439,23 @@ impl DrawOrder {
                     && let Some(render_path) = layout.box_render_path(box_id)
                     && rect.width > 0.0
                     && rect.height > 0.0
+                    && draw_clipped_shader_paint(
+                        shaders,
+                        sp_id,
+                        render_path,
+                        rect.width,
+                        rect.height,
+                        world,
+                        world,
+                        opacity,
+                        media,
+                        videos,
+                        renderer,
+                        factory,
+                        stats,
+                    )
                 {
-                    let mut inv = Mat2D::default();
-                    if world.invert(&mut inv) {
-                        renderer.save();
-                        renderer.transform(RenderMat2D(*world.values()));
-                        renderer.clip_path(render_path);
-                        renderer.transform(RenderMat2D(*inv.values()));
-                        if shaders.draw_shader(
-                            sp_id,
-                            rect.width,
-                            rect.height,
-                            world,
-                            opacity,
-                            None,
-                            media,
-                            videos,
-                            renderer,
-                            factory,
-                        ) {
-                            stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
-                            drew_any = true;
-                        }
-                        renderer.restore();
-                    }
+                    drew_any = true;
                 }
                 if let Some(ring_color) = focus_ring
                     && let Some(render_path) = layout.box_render_path(box_id)
@@ -6715,10 +6467,7 @@ impl DrawOrder {
                     ring_paint.thickness(1.5);
                     ring_paint.color(color_modulate_opacity(ring_color, opacity));
                     ring_paint.blend_mode(BlendMode::SrcOver);
-                    renderer.save();
-                    renderer.transform(RenderMat2D(*world.values()));
-                    renderer.draw_path(render_path, ring_paint.as_ref());
-                    renderer.restore();
+                    draw_path_at(renderer, world, render_path, ring_paint.as_ref());
                     drew_any = true;
                 }
                 if drew_any {
@@ -6746,11 +6495,7 @@ impl DrawOrder {
                 clip_stack.pop();
             }
             DrawOp::Shape { node, shape_id } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 let opacity = node_opacity(node);
@@ -6798,10 +6543,7 @@ impl DrawOrder {
                         .as_deref()
                         .unwrap_or(base_render_path);
                     let paint_world = apply_feather_offset(world, paint.feather);
-                    renderer.save();
-                    renderer.transform(RenderMat2D(*paint_world.values()));
-                    renderer.draw_path(rp, render_paint);
-                    renderer.restore();
+                    draw_path_at(renderer, paint_world, rp, render_paint);
                     drew_any = true;
                 }
                 if let Some(sp_id) = shader_paint_id {
@@ -6868,30 +6610,26 @@ impl DrawOrder {
                         let bounds = shape.bounds;
                         let w = (bounds.max_x - bounds.min_x).max(0.0);
                         let h = (bounds.max_y - bounds.min_y).max(0.0);
-                        let mut inv = Mat2D::default();
-                        if w > 0.0 && h > 0.0 && world.invert(&mut inv) {
+                        if w > 0.0 && h > 0.0 {
                             let shader_world =
                                 world * Mat2D::from_translate(bounds.min_x, bounds.min_y);
-                            renderer.save();
-                            renderer.transform(RenderMat2D(*world.values()));
-                            renderer.clip_path(base_render_path);
-                            renderer.transform(RenderMat2D(*inv.values()));
-                            if shaders.draw_shader(
+                            if draw_clipped_shader_paint(
+                                shaders,
                                 sp_id,
+                                base_render_path,
                                 w,
                                 h,
+                                world,
                                 shader_world,
                                 opacity,
-                                None,
                                 media,
                                 videos,
                                 renderer,
                                 factory,
+                                stats,
                             ) {
-                                stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
                                 drew_any = true;
                             }
-                            renderer.restore();
                         }
                     }
                 }
@@ -6900,11 +6638,7 @@ impl DrawOrder {
                 }
             }
             DrawOp::Text { node, text_id } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 let opacity = node_opacity(node);
@@ -6933,9 +6667,7 @@ impl DrawOrder {
                                 {
                                     continue;
                                 }
-                                let mut clip_rp = factory.make_empty_render_path();
-                                clip_rp.fill_rule(FillRule::NonZero);
-                                clip_rp.add_raw_path(item.raw_path.as_render_path_ref());
+                                let clip_rp = make_nonzero_render_path(factory, &item.raw_path);
                                 let count_this = !counted_draw;
                                 counted_draw = true;
                                 renderer.save();
@@ -6965,61 +6697,32 @@ impl DrawOrder {
                                     // Earlier glyphs succeeded via ShaderPaint; fall back to
                                     // authored style paints for this glyph so no character hole appears.
                                     let paints = texts.style_paints(item.style_id);
-                                    for &paint_id in paints {
-                                        if shapes.paint(paint_id).is_some_and(|p| p.visible) {
-                                            shapes.ensure_paint_opacity(
-                                                paint_id,
-                                                eff_opacity,
-                                                factory,
-                                            );
-                                        }
-                                    }
-                                    for &paint_id in paints {
-                                        let Some(paint) = shapes.paint(paint_id) else {
-                                            continue;
-                                        };
-                                        if !paint.visible {
-                                            continue;
-                                        }
-                                        let Some(render_paint) = paint.render_paint.as_deref()
-                                        else {
-                                            continue;
-                                        };
-                                        renderer.save();
-                                        renderer.transform(RenderMat2D(*world.values()));
-                                        renderer.draw_path(clip_rp.as_ref(), render_paint);
-                                        renderer.restore();
-                                    }
+                                    draw_style_paints(
+                                        shapes,
+                                        factory,
+                                        renderer,
+                                        paints,
+                                        eff_opacity,
+                                        world,
+                                        clip_rp.as_ref(),
+                                    );
                                 }
                             }
                             if drew_shader_paint {
                                 // Preserve authored underline / line-through decorations.
                                 for deco in texts.decoration_paths(text_id) {
                                     let paints = texts.style_paints(deco.style_id);
-                                    for &paint_id in paints {
-                                        if shapes.paint(paint_id).is_some_and(|p| p.visible) {
-                                            shapes.ensure_paint_opacity(paint_id, opacity, factory);
-                                        }
-                                    }
-                                    let mut deco_rp = factory.make_empty_render_path();
-                                    deco_rp.fill_rule(FillRule::NonZero);
-                                    deco_rp.add_raw_path(deco.raw_path.as_render_path_ref());
-                                    for &paint_id in paints {
-                                        let Some(paint) = shapes.paint(paint_id) else {
-                                            continue;
-                                        };
-                                        if !paint.visible {
-                                            continue;
-                                        }
-                                        let Some(render_paint) = paint.render_paint.as_deref()
-                                        else {
-                                            continue;
-                                        };
-                                        renderer.save();
-                                        renderer.transform(RenderMat2D(*world.values()));
-                                        renderer.draw_path(deco_rp.as_ref(), render_paint);
-                                        renderer.restore();
-                                    }
+                                    let deco_rp =
+                                        make_nonzero_render_path(factory, &deco.raw_path);
+                                    draw_style_paints(
+                                        shapes,
+                                        factory,
+                                        renderer,
+                                        paints,
+                                        opacity,
+                                        world,
+                                        deco_rp.as_ref(),
+                                    );
                                 }
                                 stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
                                 stats.texts_drawn = stats.texts_drawn.saturating_add(1);
@@ -7047,39 +6750,28 @@ impl DrawOrder {
                     };
                     let eff_opacity = (opacity * rs.opacity_mod).clamp(0.0, 1.0);
                     if let Some(hc) = hover_text_color {
-                        let tp = self
-                            .pressed_overlay_paint
-                            .get_or_insert_with(|| factory.make_render_paint());
-                        tp.style(RenderPaintStyle::Fill);
-                        tp.color(color_modulate_opacity(hc, eff_opacity));
-                        tp.blend_mode(BlendMode::SrcOver);
-                        renderer.save();
-                        renderer.transform(RenderMat2D(*world.values()));
-                        renderer.draw_path(render_path, tp.as_ref());
-                        renderer.restore();
+                        self.draw_box_overlay_fill(
+                            factory,
+                            renderer,
+                            world,
+                            render_path,
+                            hc,
+                            eff_opacity,
+                            BlendMode::SrcOver,
+                        );
                         drew_any = true;
                         continue;
                     }
                     let paints = texts.style_paints(rs.style_id);
-                    for &paint_id in paints {
-                        if shapes.paint(paint_id).is_some_and(|p| p.visible) {
-                            shapes.ensure_paint_opacity(paint_id, eff_opacity, factory);
-                        }
-                    }
-                    for &paint_id in paints {
-                        let Some(paint) = shapes.paint(paint_id) else {
-                            continue;
-                        };
-                        if !paint.visible {
-                            continue;
-                        }
-                        let Some(render_paint) = paint.render_paint.as_deref() else {
-                            continue;
-                        };
-                        renderer.save();
-                        renderer.transform(RenderMat2D(*world.values()));
-                        renderer.draw_path(render_path, render_paint);
-                        renderer.restore();
+                    if draw_style_paints(
+                        shapes,
+                        factory,
+                        renderer,
+                        paints,
+                        eff_opacity,
+                        world,
+                        render_path,
+                    ) {
                         drew_any = true;
                     }
                 }
@@ -7091,11 +6783,7 @@ impl DrawOrder {
                 node,
                 text_input_id,
             } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 let opacity = node_opacity(node);
@@ -7149,24 +6837,11 @@ impl DrawOrder {
                     let x0 = shaped.x_for_char(lo_char);
                     let x1 = shaped.x_for_char(hi_char);
                     if x1 > x0 && shaped.height > 0.0 {
-                        shapes.ensure_paint_opacity(pid, opacity, factory);
-                        if let Some(rp) = shapes.paint(pid).and_then(|p| p.render_paint.as_deref())
-                        {
-                            let mut raw = RawPath::default();
-                            raw.move_to(x0, 0.0);
-                            raw.line_to(x1, 0.0);
-                            raw.line_to(x1, shaped.height);
-                            raw.line_to(x0, shaped.height);
-                            raw.close();
-                            let mut path = factory.make_empty_render_path();
-                            path.fill_rule(FillRule::NonZero);
-                            path.add_raw_path(raw.as_render_path_ref());
-                            renderer.save();
-                            renderer.transform(RenderMat2D(*world.values()));
-                            renderer.draw_path(path.as_ref(), rp);
-                            renderer.restore();
-                            drew_any = true;
-                        }
+                        let mut raw = RawPath::default();
+                        push_rect_path(&mut raw, x0, 0.0, x1, shaped.height);
+                        drew_any |= draw_raw_path_with_paint(
+                            shapes, factory, renderer, pid, opacity, world, &raw,
+                        );
                     }
                 }
 
@@ -7177,18 +6852,9 @@ impl DrawOrder {
                 {
                     let mut raw = RawPath::default();
                     if shaped.build_glyph_path(&mut raw) {
-                        shapes.ensure_paint_opacity(pid, opacity, factory);
-                        if let Some(rp) = shapes.paint(pid).and_then(|p| p.render_paint.as_deref())
-                        {
-                            let mut path = factory.make_empty_render_path();
-                            path.fill_rule(FillRule::NonZero);
-                            path.add_raw_path(raw.as_render_path_ref());
-                            renderer.save();
-                            renderer.transform(RenderMat2D(*world.values()));
-                            renderer.draw_path(path.as_ref(), rp);
-                            renderer.restore();
-                            drew_any = true;
-                        }
+                        drew_any |= draw_raw_path_with_paint(
+                            shapes, factory, renderer, pid, opacity, world, &raw,
+                        );
                     }
                 }
 
@@ -7208,37 +6874,19 @@ impl DrawOrder {
                         if mx1 > mx0 && shaped.height > 0.0 {
                             let uy = (shaped.baseline + 2.0).min((shaped.height - 2.0).max(0.0));
                             let mut raw = RawPath::default();
-                            raw.move_to(mx0, uy);
-                            raw.line_to(mx1, uy);
-                            raw.line_to(mx1, uy + 1.0);
-                            raw.line_to(mx0, uy + 1.0);
-                            raw.close();
+                            push_rect_path(&mut raw, mx0, uy, mx1, uy + 1.0);
                             let clause_lo = sel_lo_byte.max(m_lo_clamped);
                             let clause_hi = sel_hi_byte.min(m_hi_clamped);
                             if clause_lo < clause_hi {
                                 let cx0 = shaped.x_for_char(ti.text[..clause_lo].chars().count());
                                 let cx1 = shaped.x_for_char(ti.text[..clause_hi].chars().count());
                                 if cx1 > cx0 {
-                                    raw.move_to(cx0, uy);
-                                    raw.line_to(cx1, uy);
-                                    raw.line_to(cx1, uy + 2.0);
-                                    raw.line_to(cx0, uy + 2.0);
-                                    raw.close();
+                                    push_rect_path(&mut raw, cx0, uy, cx1, uy + 2.0);
                                 }
                             }
-                            shapes.ensure_paint_opacity(pid, opacity, factory);
-                            if let Some(rp) =
-                                shapes.paint(pid).and_then(|p| p.render_paint.as_deref())
-                            {
-                                let mut path = factory.make_empty_render_path();
-                                path.fill_rule(FillRule::NonZero);
-                                path.add_raw_path(raw.as_render_path_ref());
-                                renderer.save();
-                                renderer.transform(RenderMat2D(*world.values()));
-                                renderer.draw_path(path.as_ref(), rp);
-                                renderer.restore();
-                                drew_any = true;
-                            }
+                            drew_any |= draw_raw_path_with_paint(
+                                shapes, factory, renderer, pid, opacity, world, &raw,
+                            );
                         }
                     }
                 }
@@ -7253,24 +6901,11 @@ impl DrawOrder {
                     let cursor_char = ti.text[..sel_lo_byte].chars().count();
                     let cx = shaped.x_for_char(cursor_char);
                     if shaped.height > 0.0 {
-                        shapes.ensure_paint_opacity(pid, opacity, factory);
-                        if let Some(rp) = shapes.paint(pid).and_then(|p| p.render_paint.as_deref())
-                        {
-                            let mut raw = RawPath::default();
-                            raw.move_to(cx, 0.0);
-                            raw.line_to(cx + 1.0, 0.0);
-                            raw.line_to(cx + 1.0, shaped.height);
-                            raw.line_to(cx, shaped.height);
-                            raw.close();
-                            let mut path = factory.make_empty_render_path();
-                            path.fill_rule(FillRule::NonZero);
-                            path.add_raw_path(raw.as_render_path_ref());
-                            renderer.save();
-                            renderer.transform(RenderMat2D(*world.values()));
-                            renderer.draw_path(path.as_ref(), rp);
-                            renderer.restore();
-                            drew_any = true;
-                        }
+                        let mut raw = RawPath::default();
+                        push_rect_path(&mut raw, cx, 0.0, cx + 1.0, shaped.height);
+                        drew_any |= draw_raw_path_with_paint(
+                            shapes, factory, renderer, pid, opacity, world, &raw,
+                        );
                     }
                 }
 
@@ -7279,11 +6914,7 @@ impl DrawOrder {
                 }
             }
             DrawOp::Image { node, image_id } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 let opacity = node_opacity(node);
@@ -7297,18 +6928,18 @@ impl DrawOrder {
                 let Some((render_image, xform)) = media.draw_transform(image_id, world) else {
                     return;
                 };
-                renderer.save();
-                renderer.transform(RenderMat2D(*xform.values()));
-                renderer.draw_image(Some(render_image), entry.sampler, entry.blend_mode, opacity);
-                renderer.restore();
+                draw_image_at(
+                    renderer,
+                    xform,
+                    render_image,
+                    entry.sampler,
+                    entry.blend_mode,
+                    opacity,
+                );
                 stats.images_drawn = stats.images_drawn.saturating_add(1);
             }
             DrawOp::Video { node, video_id } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 let opacity = node_opacity(node);
@@ -7322,18 +6953,18 @@ impl DrawOrder {
                 let Some((render_image, xform)) = videos.draw_transform(video_id, world) else {
                     return;
                 };
-                renderer.save();
-                renderer.transform(RenderMat2D(*xform.values()));
-                renderer.draw_image(Some(render_image), entry.sampler, entry.blend_mode, opacity);
-                renderer.restore();
+                draw_image_at(
+                    renderer,
+                    xform,
+                    render_image,
+                    entry.sampler,
+                    entry.blend_mode,
+                    opacity,
+                );
                 stats.videos_drawn = stats.videos_drawn.saturating_add(1);
             }
             DrawOp::Scripted { node, script_id } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 let opacity = node_opacity(node);
@@ -7347,11 +6978,7 @@ impl DrawOrder {
                 }
             }
             DrawOp::Shader { node, shader_id } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 let opacity = node_opacity(node);
@@ -7373,11 +7000,7 @@ impl DrawOrder {
             | DrawOp::ChildCtx(_)
             | DrawOp::LiftedFlight(_) => {}
             DrawOp::Model3d { node, model_id } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 let opacity = node_opacity(node);
@@ -7391,11 +7014,7 @@ impl DrawOrder {
                 }
             }
             DrawOp::Scene3d { node, scene3d_id } => {
-                let flags = tree.flags(node);
-                if flags.intersects(NodeFlags::ASLEEP)
-                    || flags.intersects(NodeFlags::COLLAPSED)
-                    || !tree.node_is_css_visible(node)
-                {
+                if !node_is_drawable(tree, node) {
                     return;
                 }
                 let opacity = node_opacity(node);
@@ -7422,6 +7041,226 @@ impl DrawOrder {
 impl Default for DrawOrder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[inline(never)]
+fn node_is_drawable(tree: &TreeTable, node: NodeIdx) -> bool {
+    let flags = tree.flags(node);
+    !flags.intersects(NodeFlags::ASLEEP)
+        && !flags.intersects(NodeFlags::COLLAPSED)
+        && tree.node_is_css_visible(node)
+}
+
+#[inline]
+fn div_opacity(num: f32, denom: f32) -> f32 {
+    if denom > 0.0 {
+        (num / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn scale_capture_opacity(raw: f32, capture_opacity_divisor: f32) -> f32 {
+    if capture_opacity_divisor < 1.0 && capture_opacity_divisor > 0.0 {
+        (raw / capture_opacity_divisor).clamp(0.0, 1.0)
+    } else {
+        raw
+    }
+}
+
+#[inline(never)]
+fn top_active_capture(effect_stack: &[ActiveOffscreenCapture]) -> Option<&ActiveOffscreenCapture> {
+    effect_stack.iter().rev().find(|c| c.canvas.is_some())
+}
+
+#[inline(never)]
+fn active_renderer<'a>(
+    effect_stack: &'a mut [ActiveOffscreenCapture],
+    root_renderer: &'a mut dyn Renderer,
+) -> &'a mut dyn Renderer {
+    match effect_stack
+        .iter_mut()
+        .rev()
+        .find_map(|c| c.renderer.as_deref_mut())
+    {
+        Some(r) => r,
+        None => root_renderer,
+    }
+}
+
+#[inline(never)]
+fn compute_group_opacity(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    flights: &FlightTable,
+    effect_stack: &[ActiveOffscreenCapture],
+    node: NodeIdx,
+) -> (f32, f32, bool) {
+    let own_opacity = transforms
+        .opacity
+        .get(node.as_usize())
+        .copied()
+        .unwrap_or(1.0);
+    let flight_override_opacity = flights.render_override(node).and_then(|o| o.opacity);
+    let is_fade_outside_escape =
+        tree.kind(node) == NodeKind::Box && layout.fade_outside(BoxId(tree.payload(node))) >= 2;
+    let world_opacity = transforms.render_opacity(node);
+    let parent_world_opacity = top_active_capture(effect_stack).map_or(1.0, |c| c.world_opacity);
+    let (num, needs_isolation) = if let Some(fo) = flight_override_opacity {
+        (fo, fo > 0.0 && fo < 1.0)
+    } else if is_fade_outside_escape {
+        (own_opacity, own_opacity > 0.0 && own_opacity < 1.0)
+    } else {
+        (world_opacity, own_opacity > 0.0 && own_opacity < 1.0)
+    };
+    (
+        world_opacity,
+        div_opacity(num, parent_world_opacity),
+        needs_isolation,
+    )
+}
+
+#[inline(never)]
+fn make_nonzero_render_path(factory: &mut dyn Factory, raw: &RawPath) -> Box<dyn RenderPath> {
+    let mut rp = factory.make_empty_render_path();
+    rp.fill_rule(FillRule::NonZero);
+    rp.add_raw_path(raw.as_render_path_ref());
+    rp
+}
+
+#[inline(never)]
+fn draw_path_at(
+    renderer: &mut dyn Renderer,
+    world: Mat2D,
+    path: &dyn RenderPath,
+    paint: &dyn RenderPaint,
+) {
+    renderer.save();
+    renderer.transform(RenderMat2D(*world.values()));
+    renderer.draw_path(path, paint);
+    renderer.restore();
+}
+
+#[inline(never)]
+fn draw_image_at(
+    renderer: &mut dyn Renderer,
+    xform: Mat2D,
+    render_image: &dyn RenderImage,
+    sampler: ImageSampler,
+    blend_mode: BlendMode,
+    opacity: f32,
+) {
+    renderer.save();
+    renderer.transform(RenderMat2D(*xform.values()));
+    renderer.draw_image(Some(render_image), sampler, blend_mode, opacity);
+    renderer.restore();
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_clipped_shader_paint(
+    shaders: &mut ShaderTable,
+    sp_id: ShaderId,
+    clip_path: &dyn RenderPath,
+    width: f32,
+    height: f32,
+    clip_world: Mat2D,
+    shader_world: Mat2D,
+    opacity: f32,
+    media: &MediaTable,
+    videos: &VideoTable,
+    renderer: &mut dyn Renderer,
+    factory: &mut dyn Factory,
+    stats: &mut DrawStats,
+) -> bool {
+    let mut inv = Mat2D::default();
+    if !clip_world.invert(&mut inv) {
+        return false;
+    }
+    renderer.save();
+    renderer.transform(RenderMat2D(*clip_world.values()));
+    renderer.clip_path(clip_path);
+    renderer.transform(RenderMat2D(*inv.values()));
+    let drew = shaders.draw_shader(
+        sp_id,
+        width,
+        height,
+        shader_world,
+        opacity,
+        None,
+        media,
+        videos,
+        renderer,
+        factory,
+    );
+    if drew {
+        stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
+    }
+    renderer.restore();
+    drew
+}
+
+#[inline(never)]
+fn draw_style_paints(
+    shapes: &mut ShapeTable,
+    factory: &mut dyn Factory,
+    renderer: &mut dyn Renderer,
+    paints: &[PaintId],
+    opacity: f32,
+    world: Mat2D,
+    path: &dyn RenderPath,
+) -> bool {
+    for &paint_id in paints {
+        if shapes.paint(paint_id).is_some_and(|p| p.visible) {
+            shapes.ensure_paint_opacity(paint_id, opacity, factory);
+        }
+    }
+    let mut drew = false;
+    for &paint_id in paints {
+        let Some(paint) = shapes.paint(paint_id) else {
+            continue;
+        };
+        if !paint.visible {
+            continue;
+        }
+        let Some(render_paint) = paint.render_paint.as_deref() else {
+            continue;
+        };
+        draw_path_at(renderer, world, path, render_paint);
+        drew = true;
+    }
+    drew
+}
+
+#[inline(never)]
+fn push_rect_path(raw: &mut RawPath, x0: f32, y0: f32, x1: f32, y1: f32) {
+    raw.move_to(x0, y0);
+    raw.line_to(x1, y0);
+    raw.line_to(x1, y1);
+    raw.line_to(x0, y1);
+    raw.close();
+}
+
+#[inline(never)]
+fn draw_raw_path_with_paint(
+    shapes: &mut ShapeTable,
+    factory: &mut dyn Factory,
+    renderer: &mut dyn Renderer,
+    pid: PaintId,
+    opacity: f32,
+    world: Mat2D,
+    raw: &RawPath,
+) -> bool {
+    shapes.ensure_paint_opacity(pid, opacity, factory);
+    if let Some(rp) = shapes.paint(pid).and_then(|p| p.render_paint.as_deref()) {
+        let path = make_nonzero_render_path(factory, raw);
+        draw_path_at(renderer, world, path.as_ref(), rp);
+        true
+    } else {
+        false
     }
 }
 

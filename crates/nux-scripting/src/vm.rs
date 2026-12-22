@@ -89,6 +89,7 @@ use crate::luau::{
 pub use bytecode::BytecodeValidationError;
 use bytecode::validate_luau_bytecode;
 use logging_scripting_context::{LoggingScriptingContext, LoggingScriptingContextLua};
+#[cfg(test)]
 use lua_math::install_math_globals;
 use lua_rive_base::install_host_print;
 use nux_render_api::{Factory as RenderFactory, Renderer};
@@ -990,8 +991,10 @@ struct ScriptPixelRatio(Rc<Cell<f32>>);
 /// Value globals (`Color`, `Mat2D`) for a direct host that has no renderer
 /// library, so scripts that build transforms and colors run unchanged.
 pub(crate) fn install_value_globals(lua: &Lua) -> Result<()> {
-    lua_color::install_color_global(lua)?;
-    lua_mat2d::install_mat2d_global(lua)
+    lua.with_vm(|vm| {
+        lua_color::install_vm(vm).map_err(Error::from)?;
+        lua_mat2d::install_vm(vm).map_err(Error::from)
+    })
 }
 
 pub(crate) fn script_pixel_ratio_vm(vm: &crate::luau::vm::Vm) -> f32 {
@@ -3252,26 +3255,25 @@ impl ScriptVm {
         }
 
         install_host_print(&self.lua, self.logging.clone())?;
-        install_math_globals(&self.lua)?;
-        listener_invocation::install_pointer_event_global(&self.lua)?;
-        lua_data_value::install_data_value_global(&self.lua)?;
-        buffer_ext::install_buffer_extensions(&self.lua)?;
+        lua_vec2d::install_vector_global(&self.lua)?;
+        self.lua.with_vm(|vm| {
+            let mut install = || -> std::result::Result<(), crate::luau::vm::Error> {
+                lua_math::install_mat4_and_fround_vm(vm)?;
+                listener_invocation::install_pointer_event_vm(vm)?;
+                lua_data_value::install_data_value_vm(vm)?;
+                buffer_ext::install_buffer_extensions_vm(vm)?;
+                let late = vm.create_fn("luaur-rt-callback", |ctx| {
+                    ctx.push(crate::luau::vm::Value::Nil)?;
+                    Ok(1)
+                })?;
+                vm.globals()?.set(vm, "late", late)
+            };
+            install().map_err(Error::from)
+        })?;
         lua_promise::install_promise_globals(&self.lua)?;
         lua_image_decode::install(&self.lua);
         self.image_decode_absent.set(false);
         view_model::install_property_binding_support(&self.lua)?;
-
-        let late = {
-            let raw = self.lua.with_vm(|vm| {
-                vm.create_fn("luaur-rt-callback", |ctx| {
-                    ctx.push(crate::luau::vm::Value::Nil)?;
-                    Ok(1)
-                })
-                .map_err(Error::from)
-            })?;
-            self.lua.wrap_vm_function(raw)
-        };
-        self.lua.globals().set("late", late)?;
 
         // Apply the host's initial sequence before sandboxing or importing scripts.
         if let Some(seed) = default_random_seed() {

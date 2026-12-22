@@ -16,7 +16,7 @@
 use crate::flow::{Does, EntrySurface, Fill, Frequency, On, PropType};
 use crate::ids::{ActionId, DataId, RowId, Rows, TypeId};
 use crate::limits::{MAX_ARGUMENTS, MAX_GOAL_WITHIN_MS, PlanLimits};
-use crate::load::{Malformed, Meter, Problem, Table, inside, malformed, sort_work};
+use crate::load::{LoadResult, Meter, Problem, Table, inside, sort_work};
 use crate::load_view::check_view;
 use crate::tables::{ActionRow, Home, Place, PlanKind, Tables, TypeKind};
 
@@ -27,12 +27,12 @@ use crate::tables::{ActionRow, Home, Place, PlanKind, Tables, TypeKind};
 /// send, each started on the server `on api`, every time, with no `if`,
 /// `within` or `else`. An Experience plan holds no entry that answers a
 /// send. Charged one unit per table looked at and per row.
-fn check_kind(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+fn check_kind(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     if t.header.kind == PlanKind::Experience {
         for (row, entry) in t.entries.iter().enumerate() {
             meter.charge(1, Table::Entries, row)?;
             if entry.answers.is_some() {
-                return Err(malformed(Table::Entries, row, "answers", Problem::ServerOnly));
+                return meter.fail(Table::Entries, row, "answers", Problem::ServerOnly);
             }
         }
         return Ok(());
@@ -95,18 +95,18 @@ fn check_kind(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
     ];
     meter.charge(held.len(), Table::Header, 0)?;
     if let Some((table, _)) = held.iter().find(|(_, len)| *len > 0) {
-        return Err(malformed(*table, 0, "kind", Problem::NotOnServer));
+        return meter.fail(*table, 0, "kind", Problem::NotOnServer);
     }
     for (row, slot) in t.slots.iter().enumerate() {
         meter.charge(1, Table::Slots, row)?;
         if slot.saved {
-            return Err(malformed(Table::Slots, row, "saved", Problem::NotOnServer));
+            return meter.fail(Table::Slots, row, "saved", Problem::NotOnServer);
         }
     }
     for (row, action) in t.actions.iter().enumerate() {
         meter.charge(1, Table::Actions, row)?;
         if action.home == Home::Client {
-            return Err(malformed(Table::Actions, row, "home", Problem::NotOnServer));
+            return meter.fail(Table::Actions, row, "home", Problem::NotOnServer);
         }
     }
     for (row, entry) in t.entries.iter().enumerate() {
@@ -124,7 +124,7 @@ fn check_kind(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
             ("else", entry.else_.is_some()),
         ];
         if let Some((field, _)) = fields.iter().find(|(_, wrong)| *wrong) {
-            return Err(malformed(Table::Entries, row, field, Problem::NotOnServer));
+            return meter.fail(Table::Entries, row, field, Problem::NotOnServer);
         }
     }
     Ok(())
@@ -134,7 +134,7 @@ fn check_kind(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
 /// the send it answers, so a second one would never be reached. The later
 /// of the two is named. Compared by text, sorted, each comparison charged
 /// the longest name's length.
-fn check_answered_once(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+fn check_answered_once(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     let mut answered: Vec<(&str, usize)> = Vec::new();
     for (row, entry) in t.entries.iter().enumerate() {
         meter.charge(1, Table::Entries, row)?;
@@ -149,7 +149,7 @@ fn check_answered_once(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
         if let [(first, _), (second, row)] = pair
             && first == second
         {
-            return Err(malformed(Table::Entries, *row, "answers", Problem::AnsweredTwice));
+            return meter.fail(Table::Entries, *row, "answers", Problem::AnsweredTwice);
         }
     }
     Ok(())
@@ -161,13 +161,19 @@ fn check_answered_once(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
 /// through it, which its side judges with no record. The shared row starts
 /// every time; a task's own row, once ever, and names a task in range. The
 /// action's parameters were checked to be a shape with the actions' loop.
-fn check_rest(t: &Tables, row: usize, entry: &crate::flow::EntryRow, task: Option<crate::ids::TaskId>) -> Result<(), Malformed> {
+fn check_rest(
+    t: &Tables,
+    row: usize,
+    entry: &crate::flow::EntryRow,
+    task: Option<crate::ids::TaskId>,
+    meter: &mut Meter,
+) -> LoadResult<()> {
     let frequency = match task {
         None => Frequency::Always,
         Some(_) => Frequency::Once,
     };
     if task.is_some_and(|task| task.index() >= t.tasks.len()) {
-        return Err(malformed(Table::Entries, row, "on", Problem::OutOfRange));
+        return meter.fail(Table::Entries, row, "on", Problem::OutOfRange);
     }
     let fields = [
         ("if", entry.if_.is_some()),
@@ -178,10 +184,10 @@ fn check_rest(t: &Tables, row: usize, entry: &crate::flow::EntryRow, task: Optio
         ("action", t.actions.get(entry.action.index()).is_some_and(ActionRow::needs_client)),
     ];
     if let Some((field, _)) = fields.iter().find(|(_, wrong)| *wrong) {
-        return Err(malformed(Table::Entries, row, field, Problem::NotAtRest));
+        return meter.fail(Table::Entries, row, field, Problem::NotAtRest);
     }
     if t.params(entry.action).is_none_or(|params| !params.is_empty()) {
-        return Err(malformed(Table::Entries, row, "action", Problem::WrongCount));
+        return meter.fail(Table::Entries, row, "action", Problem::WrongCount);
     }
     Ok(())
 }
@@ -193,7 +199,7 @@ fn check_rest(t: &Tables, row: usize, entry: &crate::flow::EntryRow, task: Optio
 /// client's, since the server is never told what it reads; and a task's
 /// own row is the one its task starts through. Charged one unit per entry
 /// and per task.
-fn check_starting_tasks(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+fn check_starting_tasks(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     let mut shared: [bool; 2] = [false; 2];
     let mut own = vec![false; t.tasks.len()]; // unmetered: one mark for each task, charged below
     let side = |place: Place| usize::from(place == Place::Server);
@@ -204,15 +210,17 @@ fn check_starting_tasks(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> 
             On::Rest(Some(task)) => own.get_mut(task.index()),
             _ => continue,
         };
-        let seen = seen.ok_or_else(|| malformed(Table::Entries, row, "on", Problem::OutOfRange))?;
+        let Some(seen) = seen else {
+            return meter.fail(Table::Entries, row, "on", Problem::OutOfRange);
+        };
         if *seen {
-            return Err(malformed(Table::Entries, row, "on", Problem::RestTwice));
+            return meter.fail(Table::Entries, row, "on", Problem::RestTwice);
         }
         *seen = true;
         if let On::Rest(Some(task)) = entry.on
             && t.tasks.get(task.index()).and_then(|k| k.starts).is_none_or(|starts| starts.index() != row)
         {
-            return Err(malformed(Table::Entries, row, "on", Problem::NotItsRest));
+            return meter.fail(Table::Entries, row, "on", Problem::NotItsRest);
         }
     }
     for (row, task) in t.tasks.iter().enumerate() {
@@ -221,30 +229,29 @@ fn check_starting_tasks(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> 
             continue;
         };
         let Some(entry) = t.entries.get(starts.index()) else {
-            return Err(malformed(Table::Tasks, row, "starts", Problem::OutOfRange));
+            return meter.fail(Table::Tasks, row, "starts", Problem::OutOfRange);
         };
         match entry.on {
             On::Rest(None) => {}
             On::Rest(Some(named)) if named.index() == row => {}
-            On::Rest(Some(_)) => return Err(malformed(Table::Tasks, row, "starts", Problem::NotItsRest)),
-            _ => return Err(malformed(Table::Tasks, row, "starts", Problem::NoRest)),
+            On::Rest(Some(_)) => return meter.fail(Table::Tasks, row, "starts", Problem::NotItsRest),
+            _ => return meter.fail(Table::Tasks, row, "starts", Problem::NoRest),
         }
         if task.phone && entry.starts == Place::Server {
-            return Err(malformed(Table::Tasks, row, "starts", Problem::PhoneOnServer));
+            return meter.fail(Table::Tasks, row, "starts", Problem::PhoneOnServer);
         }
     }
     Ok(())
 }
 
-pub(crate) fn check_flow(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> Result<(), Malformed> {
-    use crate::load::need;
+pub(crate) fn check_flow(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> LoadResult<()> {
     let strings = t.strings.len();
     check_kind(t, meter)?;
 
     for (row, component) in t.components.iter().enumerate() {
         meter.charge(1, Table::Components, row)?;
-        need(component.name.index() < strings, Table::Components, row, "name")?;
-        need(component.root.0 < component.objects, Table::Components, row, "root")?;
+        meter.need(component.name.index() < strings, Table::Components, row, "name")?;
+        meter.need(component.root.0 < component.objects, Table::Components, row, "root")?;
         // Each range is inside its table, inside its bound, and every row in
         // it names this component; each table's own loop checks the other
         // direction.
@@ -264,9 +271,9 @@ pub(crate) fn check_flow(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> R
             ),
         ];
         for (field, start, len, count, bound) in ranges {
-            need((start as usize).saturating_add(len as usize) <= count, Table::Components, row, field)?;
+            meter.need((start as usize).saturating_add(len as usize) <= count, Table::Components, row, field)?;
             if len > bound {
-                return Err(malformed(Table::Components, row, field, Problem::TooLarge));
+                return meter.fail(Table::Components, row, field, Problem::TooLarge);
             }
             meter.charge(len as usize, Table::Components, row)?;
         }
@@ -293,274 +300,276 @@ pub(crate) fn check_flow(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> R
                 .iter()
                 .all(|e| t.engine_events.get(e.index()).is_some_and(|r| r.component.index() == row));
         if !owned {
-            return Err(malformed(Table::Components, row, "rows", Problem::NotOwned));
+            return meter.fail(Table::Components, row, "rows", Problem::NotOwned);
         }
     }
-    let component_of = |table: Table, row: usize, component: crate::ids::ComponentId| {
-        t.components
-            .get(component.index())
-            .ok_or_else(|| malformed(table, row, "component", Problem::OutOfRange))
+    let component_of = |table: Table, row: usize, component: crate::ids::ComponentId, meter: &mut Meter| match t
+        .components
+        .get(component.index())
+    {
+        Some(c) => Ok(c),
+        None => meter.fail(table, row, "component", Problem::OutOfRange),
     };
     for (row, prop) in t.props.iter().enumerate() {
         meter.charge(1, Table::Props, row)?;
-        let component = component_of(Table::Props, row, prop.component)?;
-        need(prop.name.index() < strings, Table::Props, row, "name")?;
+        let component = component_of(Table::Props, row, prop.component, meter)?;
+        meter.need(prop.name.index() < strings, Table::Props, row, "name")?;
         if !inside(row, component.props.start, component.props.len) {
-            return Err(malformed(Table::Props, row, "component", Problem::NotOwned));
+            return meter.fail(Table::Props, row, "component", Problem::NotOwned);
         }
         match prop.ty {
-            PropType::Value(ty) => need(ty.index() < t.types.len(), Table::Props, row, "type")?,
+            PropType::Value(ty) => meter.need(ty.index() < t.types.len(), Table::Props, row, "type")?,
             PropType::Action(shape) => {
-                need(shape.index() < t.types.len(), Table::Props, row, "type")?;
+                meter.need(shape.index() < t.types.len(), Table::Props, row, "type")?;
                 if !matches!(t.type_kind(shape), Some(TypeKind::Shape { .. })) {
-                    return Err(malformed(Table::Props, row, "type", Problem::WrongKind));
+                    return meter.fail(Table::Props, row, "type", Problem::WrongKind);
                 }
             }
         }
     }
     for (row, slot) in t.component_slots.iter().enumerate() {
         meter.charge(1, Table::ComponentSlots, row)?;
-        let component = component_of(Table::ComponentSlots, row, slot.component)?;
-        need(slot.name.index() < strings, Table::ComponentSlots, row, "name")?;
-        need(slot.ty.index() < t.types.len(), Table::ComponentSlots, row, "type")?;
+        let component = component_of(Table::ComponentSlots, row, slot.component, meter)?;
+        meter.need(slot.name.index() < strings, Table::ComponentSlots, row, "name")?;
+        meter.need(slot.ty.index() < t.types.len(), Table::ComponentSlots, row, "type")?;
         if !inside(row, component.slots.start, component.slots.len) {
-            return Err(malformed(Table::ComponentSlots, row, "component", Problem::NotOwned));
+            return meter.fail(Table::ComponentSlots, row, "component", Problem::NotOwned);
         }
     }
     for (row, action) in t.component_actions.iter().enumerate() {
         meter.charge(1, Table::ComponentActions, row)?;
-        let component = component_of(Table::ComponentActions, row, action.component)?;
-        need(action.name.index() < strings, Table::ComponentActions, row, "name")?;
-        need(action.params.index() < t.types.len(), Table::ComponentActions, row, "params")?;
+        let component = component_of(Table::ComponentActions, row, action.component, meter)?;
+        meter.need(action.name.index() < strings, Table::ComponentActions, row, "name")?;
+        meter.need(action.params.index() < t.types.len(), Table::ComponentActions, row, "params")?;
         if !matches!(t.type_kind(action.params), Some(TypeKind::Shape { .. })) {
-            return Err(malformed(Table::ComponentActions, row, "params", Problem::WrongKind));
+            return meter.fail(Table::ComponentActions, row, "params", Problem::WrongKind);
         }
         if !inside(row, component.actions.start, component.actions.len) {
-            return Err(malformed(Table::ComponentActions, row, "component", Problem::NotOwned));
+            return meter.fail(Table::ComponentActions, row, "component", Problem::NotOwned);
         }
     }
     for (row, binding) in t.bindings.iter().enumerate() {
         meter.charge(1, Table::Bindings, row)?;
-        let component = component_of(Table::Bindings, row, binding.component)?;
-        need(binding.object.0 < component.objects, Table::Bindings, row, "object")?;
-        need(binding.key.index() < strings, Table::Bindings, row, "key")?;
+        let component = component_of(Table::Bindings, row, binding.component, meter)?;
+        meter.need(binding.object.0 < component.objects, Table::Bindings, row, "object")?;
+        meter.need(binding.key.index() < strings, Table::Bindings, row, "key")?;
         if !inside(row, component.bindings.start, component.bindings.len) {
-            return Err(malformed(Table::Bindings, row, "component", Problem::NotOwned));
+            return meter.fail(Table::Bindings, row, "component", Problem::NotOwned);
         }
     }
     for (row, route) in t.routes.iter().enumerate() {
         meter.charge(1, Table::Routes, row)?;
-        need(route.name.index() < strings, Table::Routes, row, "name")?;
-        need(route.component.index() < t.components.len(), Table::Routes, row, "component")?;
+        meter.need(route.name.index() < strings, Table::Routes, row, "name")?;
+        meter.need(route.component.index() < t.components.len(), Table::Routes, row, "component")?;
         // One row per prop of its component, each naming this route.
-        need(route.props.within(t.route_props.len()), Table::Routes, row, "props")?;
+        meter.need(route.props.within(t.route_props.len()), Table::Routes, row, "props")?;
         let props = t.components.get(route.component.index()).map_or(0, |c| c.props.len);
         if route.props.len != props {
-            return Err(malformed(Table::Routes, row, "props", Problem::WrongCount));
+            return meter.fail(Table::Routes, row, "props", Problem::WrongCount);
         }
         meter.charge(route.props.len as usize, Table::Routes, row)?;
         if !route.props.iter().all(|p| t.route_props.get(p.index()).is_some_and(|r| r.route.index() == row)) {
-            return Err(malformed(Table::Routes, row, "props", Problem::NotOwned));
+            return meter.fail(Table::Routes, row, "props", Problem::NotOwned);
         }
         if let Some(close) = route.close {
-            need(close.index() < t.actions.len(), Table::Routes, row, "close")?;
+            meter.need(close.index() < t.actions.len(), Table::Routes, row, "close")?;
             // A `closed` carries nothing to hand it. The parameters were
             // checked to be a shape with the actions' loop.
             if t.params(close).is_none_or(|params| !params.is_empty()) {
-                return Err(malformed(Table::Routes, row, "close", Problem::WrongCount));
+                return meter.fail(Table::Routes, row, "close", Problem::WrongCount);
             }
         }
     }
     for (row, fill) in t.route_props.iter().enumerate() {
         meter.charge(1, Table::RouteProps, row)?;
         let Some(route) = t.routes.get(fill.route.index()) else {
-            return Err(malformed(Table::RouteProps, row, "route", Problem::OutOfRange));
+            return meter.fail(Table::RouteProps, row, "route", Problem::OutOfRange);
         };
         if !inside(row, route.props.start, route.props.len) {
-            return Err(malformed(Table::RouteProps, row, "route", Problem::NotOwned));
+            return meter.fail(Table::RouteProps, row, "route", Problem::NotOwned);
         }
         // The prop it fills: the one at the same position of the route's
         // component. The routes' loop checked the counts match.
         let position = row.saturating_sub(route.props.start as usize);
         let Some(prop) = t.props_of(route.component).and_then(|props| props.get(position)) else {
-            return Err(malformed(Table::RouteProps, row, "route", Problem::OutOfRange));
+            return meter.fail(Table::RouteProps, row, "route", Problem::OutOfRange);
         };
         check_fill(t, fill.fill, prop.ty, Table::RouteProps, row, meter)?;
     }
     for (row, handler) in t.handlers.iter().enumerate() {
         meter.charge(1, Table::Handlers, row)?;
         let Some(component) = t.components.get(handler.component.index()) else {
-            return Err(malformed(Table::Handlers, row, "component", Problem::OutOfRange));
+            return meter.fail(Table::Handlers, row, "component", Problem::OutOfRange);
         };
-        need(handler.object.0 < component.objects, Table::Handlers, row, "object")?;
-        need(handler.event.index() < strings, Table::Handlers, row, "event")?;
-        need(handler.values.index() < t.types.len(), Table::Handlers, row, "values")?;
+        meter.need(handler.object.0 < component.objects, Table::Handlers, row, "object")?;
+        meter.need(handler.event.index() < strings, Table::Handlers, row, "event")?;
+        meter.need(handler.values.index() < t.types.len(), Table::Handlers, row, "values")?;
         if !matches!(t.type_kind(handler.values), Some(TypeKind::Shape { .. })) {
-            return Err(malformed(Table::Handlers, row, "values", Problem::WrongKind));
+            return meter.fail(Table::Handlers, row, "values", Problem::WrongKind);
         }
-        check_does(t, handler.component, handler.does, Table::Handlers, row)?;
-        need(handler.arguments.within(t.arguments.len()), Table::Handlers, row, "arguments")?;
+        check_does(t, handler.component, handler.does, Table::Handlers, row, meter)?;
+        meter.need(handler.arguments.within(t.arguments.len()), Table::Handlers, row, "arguments")?;
         if handler.arguments.len > MAX_ARGUMENTS {
-            return Err(malformed(Table::Handlers, row, "arguments", Problem::TooLarge));
+            return meter.fail(Table::Handlers, row, "arguments", Problem::TooLarge);
         }
         for argument in handler.arguments.iter() {
             meter.charge(1, Table::Handlers, row)?;
             let owned = t.arguments.get(argument.index()).is_some_and(|a| a.handler.index() == row);
             if !owned {
-                return Err(malformed(Table::Handlers, row, "arguments", Problem::NotOwned));
+                return meter.fail(Table::Handlers, row, "arguments", Problem::NotOwned);
             }
         }
         // What it does takes a shape, checked with the props' and the
         // component actions' loops.
         let params = t.handler_params(crate::ids::HandlerId(u32::try_from(row).unwrap_or(u32::MAX))).map_or(0, <[_]>::len);
         if handler.arguments.len as usize != params {
-            return Err(malformed(Table::Handlers, row, "arguments", Problem::WrongCount));
+            return meter.fail(Table::Handlers, row, "arguments", Problem::WrongCount);
         }
     }
     for (row, argument) in t.arguments.iter().enumerate() {
         meter.charge(1, Table::Arguments, row)?;
-        need(argument.handler.index() < t.handlers.len(), Table::Arguments, row, "handler")?;
+        meter.need(argument.handler.index() < t.handlers.len(), Table::Arguments, row, "handler")?;
         let owned = t
             .handlers
             .get(argument.handler.index())
             .is_some_and(|handler| inside(row, handler.arguments.start, handler.arguments.len));
         if !owned {
-            return Err(malformed(Table::Arguments, row, "handler", Problem::NotOwned));
+            return meter.fail(Table::Arguments, row, "handler", Problem::NotOwned);
         }
     }
     for (row, entry) in t.entries.iter().enumerate() {
         meter.charge(1, Table::Entries, row)?;
-        need(entry.action.index() < t.actions.len(), Table::Entries, row, "action")?;
-        need(entry.exits.within(t.exits.len()), Table::Entries, row, "exits")?;
-        need(entry.wait_reads.within(t.entry_wait_reads.len()), Table::Entries, row, "wait_reads")?;
+        meter.need(entry.action.index() < t.actions.len(), Table::Entries, row, "action")?;
+        meter.need(entry.exits.within(t.exits.len()), Table::Entries, row, "exits")?;
+        meter.need(entry.wait_reads.within(t.entry_wait_reads.len()), Table::Entries, row, "wait_reads")?;
         if entry.within.is_some_and(|ms| ms < 0) {
-            return Err(malformed(Table::Entries, row, "within", Problem::OutOfRange));
+            return meter.fail(Table::Entries, row, "within", Problem::OutOfRange);
         }
         if let Some(else_) = entry.else_ {
-            need(else_.index() < t.actions.len(), Table::Entries, row, "else")?;
+            meter.need(else_.index() < t.actions.len(), Table::Entries, row, "else")?;
             // An `else` runs when a deadline comes, with nothing to hand it.
             // The parameters were checked to be a shape with the actions'
             // loop.
             if t.params(else_).is_none_or(|params| !params.is_empty()) {
-                return Err(malformed(Table::Entries, row, "else", Problem::WrongCount));
+                return meter.fail(Table::Entries, row, "else", Problem::WrongCount);
             }
         }
         for exit in entry.exits.iter() {
             meter.charge(1, Table::Entries, row)?;
             let owned = t.exits.get(exit.index()).is_some_and(|x| x.entry.index() == row);
             if !owned {
-                return Err(malformed(Table::Entries, row, "exits", Problem::NotOwned));
+                return meter.fail(Table::Entries, row, "exits", Problem::NotOwned);
             }
         }
         let mut prev_wait_read: Option<crate::ids::ReadId> = None;
         for wait_row in entry.wait_reads.iter() {
             meter.charge(1, Table::Entries, row)?;
             let Some(wr) = t.entry_wait_reads.get(wait_row.index()) else {
-                return Err(malformed(Table::Entries, row, "wait_reads", Problem::OutOfRange));
+                return meter.fail(Table::Entries, row, "wait_reads", Problem::OutOfRange);
             };
             if wr.entry.index() != row {
-                return Err(malformed(Table::Entries, row, "wait_reads", Problem::NotOwned));
+                return meter.fail(Table::Entries, row, "wait_reads", Problem::NotOwned);
             }
             if prev_wait_read.is_some_and(|prev| wr.read <= prev) {
-                return Err(malformed(Table::Entries, row, "wait_reads", Problem::OutOfOrder));
+                return meter.fail(Table::Entries, row, "wait_reads", Problem::OutOfOrder);
             }
             prev_wait_read = Some(wr.read);
         }
         match entry.on {
-            On::Event(name) => need(name.index() < strings, Table::Entries, row, "on")?,
+            On::Event(name) => meter.need(name.index() < strings, Table::Entries, row, "on")?,
             On::Becomes(fact) | On::BecomesNot(fact) => {
                 let Some(fact) = t.facts.get(fact.index()) else {
-                    return Err(malformed(Table::Entries, row, "on", Problem::OutOfRange));
+                    return meter.fail(Table::Entries, row, "on", Problem::OutOfRange);
                 };
                 if !matches!(t.type_kind(fact.ty), Some(TypeKind::Boolean)) {
-                    return Err(malformed(Table::Entries, row, "on", Problem::WrongKind));
+                    return meter.fail(Table::Entries, row, "on", Problem::WrongKind);
                 }
                 // A fact carries nothing to hand `do`. The parameters were
                 // checked to be a shape with the actions' loop.
                 if t.params(entry.action).is_none_or(|params| !params.is_empty()) {
-                    return Err(malformed(Table::Entries, row, "on", Problem::WrongCount));
+                    return meter.fail(Table::Entries, row, "on", Problem::WrongCount);
                 }
             }
             On::Api => {}
-            On::Rest(task) => check_rest(t, row, entry, task)?,
+            On::Rest(task) => check_rest(t, row, entry, task, meter)?,
         }
         // The send it answers is named by its string; what it answers with
         // is a type, as an extern's answer is: a shape for a send, any type
         // for a source.
         if let Some(answers) = entry.answers {
-            need(answers.send.index() < strings, Table::Entries, row, "answers")?;
+            meter.need(answers.send.index() < strings, Table::Entries, row, "answers")?;
             if let Some(answer) = answers.answer {
-                need(answer.index() < t.types.len(), Table::Entries, row, "answer")?;
+                meter.need(answer.index() < t.types.len(), Table::Entries, row, "answer")?;
             }
         }
         if let Frequency::Every(ms) = entry.frequency {
             if ms < 0 {
-                return Err(malformed(Table::Entries, row, "frequency", Problem::OutOfRange));
+                return meter.fail(Table::Entries, row, "frequency", Problem::OutOfRange);
             }
         }
         match (entry.starts, entry.entry_surface) {
             (Place::Server, EntrySurface::Server) | (Place::Client, EntrySurface::Client) => {}
             (Place::Client, EntrySurface::Web) => {
                 if !matches!(entry.on, On::Event(_)) {
-                    return Err(malformed(Table::Entries, row, "entry_surface", Problem::SurfaceMismatch));
+                    return meter.fail(Table::Entries, row, "entry_surface", Problem::SurfaceMismatch);
                 }
             }
-            _ => return Err(malformed(Table::Entries, row, "entry_surface", Problem::SurfaceMismatch)),
+            _ => return meter.fail(Table::Entries, row, "entry_surface", Problem::SurfaceMismatch),
         }
         // Run or owe drops, on the server, an action that needs a client and
         // has no deadline: only a client may start such an entry, once
         // `begin` has found the person here and nothing else showing.
         let needs_client = t.actions.get(entry.action.index()).is_some_and(ActionRow::needs_client);
         if entry.starts == Place::Server && needs_client && entry.within.is_none() {
-            return Err(malformed(Table::Entries, row, "within", Problem::NoDeadline));
+            return meter.fail(Table::Entries, row, "within", Problem::NoDeadline);
         }
     }
     check_answered_once(t, meter)?;
     check_starting_tasks(t, meter)?;
     if let Some(goal) = t.goal {
         meter.charge(1, Table::Goal, 0)?;
-        need(goal.event.index() < strings, Table::Goal, 0, "event")?;
+        meter.need(goal.event.index() < strings, Table::Goal, 0, "event")?;
         if let Some(event) = t.string(goal.event) {
             if event.is_empty() {
-                return Err(malformed(Table::Goal, 0, "event", Problem::EmptyEvent));
+                return meter.fail(Table::Goal, 0, "event", Problem::EmptyEvent);
             }
             if event == "$experience_started" || event == "$experiment_exposure" || event.starts_with("$journey_leg_") {
-                return Err(malformed(Table::Goal, 0, "event", Problem::ReservedEvent));
+                return meter.fail(Table::Goal, 0, "event", Problem::ReservedEvent);
             }
         }
         if goal.within_ms <= 0 || goal.within_ms > MAX_GOAL_WITHIN_MS || goal.within_ms.checked_rem(60_000) != Some(0) {
-            return Err(malformed(Table::Goal, 0, "within_ms", Problem::OutOfRange));
+            return meter.fail(Table::Goal, 0, "within_ms", Problem::OutOfRange);
         }
     }
     for (row, exit) in t.exits.iter().enumerate() {
         meter.charge(1, Table::Exits, row)?;
-        need(exit.entry.index() < t.entries.len(), Table::Exits, row, "entry")?;
+        meter.need(exit.entry.index() < t.entries.len(), Table::Exits, row, "entry")?;
         let owned = t
             .entries
             .get(exit.entry.index())
             .is_some_and(|entry| inside(row, entry.exits.start, entry.exits.len));
         if !owned {
-            return Err(malformed(Table::Exits, row, "entry", Problem::NotOwned));
+            return meter.fail(Table::Exits, row, "entry", Problem::NotOwned);
         }
     }
     for (row, wr) in t.entry_wait_reads.iter().enumerate() {
         meter.charge(1, Table::EntryWaitReads, row)?;
-        need(wr.entry.index() < t.entries.len(), Table::EntryWaitReads, row, "entry")?;
+        meter.need(wr.entry.index() < t.entries.len(), Table::EntryWaitReads, row, "entry")?;
         let owned = t
             .entries
             .get(wr.entry.index())
             .is_some_and(|entry| inside(row, entry.wait_reads.start, entry.wait_reads.len));
         if !owned {
-            return Err(malformed(Table::EntryWaitReads, row, "entry", Problem::NotOwned));
+            return meter.fail(Table::EntryWaitReads, row, "entry", Problem::NotOwned);
         }
         let Some(read_row) = t.reads.get(wr.read.index()) else {
-            return Err(malformed(Table::EntryWaitReads, row, "read", Problem::OutOfRange));
+            return meter.fail(Table::EntryWaitReads, row, "read", Problem::OutOfRange);
         };
         let Some(ext) = t.externs.get(read_row.source.index()) else {
-            return Err(malformed(Table::EntryWaitReads, row, "read", Problem::OutOfRange));
+            return meter.fail(Table::EntryWaitReads, row, "read", Problem::OutOfRange);
         };
         if ext.place != Place::Client {
-            return Err(malformed(Table::EntryWaitReads, row, "read", Problem::WrongKind));
+            return meter.fail(Table::EntryWaitReads, row, "read", Problem::WrongKind);
         }
     }
     check_view(t, meter, limits)?;
@@ -574,15 +583,15 @@ pub(crate) fn check_flow(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> R
         meter.charge(t.bindings.len().saturating_add(t.inputs.len()), Table::Bindings, 0)?;
         bindings.chain(inputs).collect()
     };
-    one_per_target(t, writers.into_iter(), meter)?;
-    let handlers = t.handlers.iter().enumerate().map(|(row, h)| (h.component.0, h.object.0, h.event, Table::Handlers, row));
-    one_per_target(t, handlers, meter)?;
-    let events = t
+    one_per_target(t, &mut writers.into_iter(), meter)?;
+    let mut handlers = t.handlers.iter().enumerate().map(|(row, h)| (h.component.0, h.object.0, h.event, Table::Handlers, row));
+    one_per_target(t, &mut handlers, meter)?;
+    let mut events = t
         .engine_events
         .iter()
         .enumerate()
         .map(|(row, e)| (e.component.0, e.object.0, e.event, Table::EngineEvents, row));
-    one_per_target(t, events, meter)?;
+    one_per_target(t, &mut events, meter)?;
     Ok(())
 }
 
@@ -595,17 +604,18 @@ pub(crate) fn check_does(
     does: Does,
     table: Table,
     row: usize,
-) -> Result<(), Malformed> {
+    meter: &mut Meter,
+) -> LoadResult<()> {
     let Some(row_of) = t.components.get(component.index()) else {
-        return Err(malformed(table, row, "does", Problem::OutOfRange));
+        return meter.fail(table, row, "does", Problem::OutOfRange);
     };
     match does {
         Does::Action(position) if u32::from(position) < row_of.actions.len => Ok(()),
-        Does::Action(_) => Err(malformed(table, row, "does", Problem::OutOfRange)),
+        Does::Action(_) => meter.fail(table, row, "does", Problem::OutOfRange),
         Does::Prop(position) => match t.props_of(component).and_then(|p| p.get(position as usize)) {
             Some(prop) if matches!(prop.ty, PropType::Action(_)) => Ok(()),
-            Some(_) => Err(malformed(table, row, "does", Problem::WrongKind)),
-            None => Err(malformed(table, row, "does", Problem::OutOfRange)),
+            Some(_) => meter.fail(table, row, "does", Problem::WrongKind),
+            None => meter.fail(table, row, "does", Problem::OutOfRange),
         },
     }
 }
@@ -620,13 +630,13 @@ pub(crate) fn check_fill(
     table: Table,
     row: usize,
     meter: &mut Meter,
-) -> Result<(), Malformed> {
+) -> LoadResult<()> {
     match (fill, ty) {
         (Fill::Value(_), PropType::Value(_)) => Ok(()),
         (Fill::Action { action, leading }, PropType::Action(shape)) => {
             check_action_fill(t, action, leading, shape, table, row, meter)
         }
-        _ => Err(malformed(table, row, "fill", Problem::WrongKind)),
+        _ => meter.fail(table, row, "fill", Problem::WrongKind),
     }
 }
 
@@ -638,32 +648,32 @@ fn check_action_fill(
     table: Table,
     row: usize,
     meter: &mut Meter,
-) -> Result<(), Malformed> {
+) -> LoadResult<()> {
     if action.index() >= t.actions.len() {
-        return Err(malformed(table, row, "action", Problem::OutOfRange));
+        return meter.fail(table, row, "action", Problem::OutOfRange);
     }
     if !leading.within(t.data.len()) {
-        return Err(malformed(table, row, "leading", Problem::OutOfRange));
+        return meter.fail(table, row, "leading", Problem::OutOfRange);
     }
     let (Some(params), Some(given), Some(values)) = (t.params(action), t.fields_of(shape), t.leading(leading)) else {
-        return Err(malformed(table, row, "action", Problem::OutOfRange));
+        return meter.fail(table, row, "action", Problem::OutOfRange);
     };
     if params.len() != values.len().saturating_add(given.len()) {
-        return Err(malformed(table, row, "action", Problem::WrongCount));
+        return meter.fail(table, row, "action", Problem::WrongCount);
     }
     for (value, param) in values.iter().zip(params) {
         // Every constant was measured with the plan's size.
         let size = value.size().unwrap_or(u32::MAX);
         meter.charge((size as usize).saturating_add(1), table, row)?;
         if !t.fits(value, param.ty) {
-            return Err(malformed(table, row, "leading", Problem::WrongKind));
+            return meter.fail(table, row, "leading", Problem::WrongKind);
         }
     }
     meter.charge(given.len(), table, row)?;
     let rest = params.get(values.len()..).unwrap_or(&[]);
     for (param, field) in rest.iter().zip(given) {
         if !t.same_values(param.ty, field.ty, meter, table, row)? {
-            return Err(malformed(table, row, "action", Problem::WrongKind));
+            return meter.fail(table, row, "action", Problem::WrongKind);
         }
     }
     Ok(())
@@ -677,11 +687,12 @@ fn check_action_fill(
 /// charged for the bytes it walks. A row whose target an earlier row has is
 /// refused (`SameTarget`), the first one found. The references are in range
 /// (the row loops checked them).
+#[inline(never)]
 fn one_per_target(
     t: &Tables,
-    rows: impl ExactSizeIterator<Item = (u32, u32, crate::ids::StrId, Table, usize)>,
+    rows: &mut dyn ExactSizeIterator<Item = (u32, u32, crate::ids::StrId, Table, usize)>,
     meter: &mut Meter,
-) -> Result<(), Malformed> {
+) -> LoadResult<()> {
     let count = rows.len();
     meter.charge(sort_work(count).saturating_add(count), Table::Components, 0)?;
     let mut sorted: Vec<(u32, u32, &str, usize, Table, usize)> = rows
@@ -708,7 +719,7 @@ fn one_per_target(
                     Table::Bindings => "key",
                     _ => "event",
                 };
-                return Err(malformed(table, row, field, Problem::SameTarget));
+                return meter.fail(table, row, field, Problem::SameTarget);
             }
         }
     }

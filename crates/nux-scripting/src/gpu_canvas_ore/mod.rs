@@ -238,17 +238,67 @@ fn field_f32(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> Res
     Ok(number(table, loan, key, default)? as f32)
 }
 #[inline(never)]
-fn apply_opt_enum<T: Copy>(
-    slot: &mut T,
+fn read_u32_fields(
+    table: &Table,
+    loan: &mut Loan<'_>,
+    specs: &[(&str, f64)],
+    out: &mut [u32],
+) -> Result<()> {
+    for ((key, default), slot) in specs.iter().zip(out.iter_mut()) {
+        *slot = field_u32(table, loan, key, *default)?;
+    }
+    Ok(())
+}
+#[inline(never)]
+fn required_userdata_field(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-    parse: fn(&str) -> Result<T>,
-) -> Result<()> {
-    if let Some(value) = string(table, loan, key)? {
-        *slot = parse(&value)?;
-    }
-    Ok(())
+) -> Result<AnyUserData> {
+    let value = table.get_field_value_with(reborrow_loan(loan), key)?;
+    <AnyUserData as crate::luau::FromLua>::from_lua(value, &table.lua())
+}
+#[inline(never)]
+fn optional_userdata_field(
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<Option<AnyUserData>> {
+    let value = table.get_field_value_with(reborrow_loan(loan), key)?;
+    <Option<AnyUserData> as crate::luau::FromLua>::from_lua(value, &table.lua())
+}
+#[inline(never)]
+fn required_table_field(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Table> {
+    let value = table.get_field_value_with(reborrow_loan(loan), key)?;
+    <Table as crate::luau::FromLua>::from_lua(value, &table.lua())
+}
+#[inline(never)]
+fn opt_enum_index(
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+    kind: &str,
+    names: &[&str],
+) -> Result<Option<usize>> {
+    let Some(value) = string(table, loan, key)? else {
+        return Ok(None);
+    };
+    lookup_enum_name(&value, kind, names).map(Some)
+}
+#[inline(never)]
+fn opt_texture_view_field(
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> Result<Option<TextureView>> {
+    optional_userdata_field(table, loan, key)?
+        .map(|value| value.borrow::<TextureView>().map(|view| view.clone()))
+        .transpose()
+}
+#[cold]
+#[inline(never)]
+fn runtime_err(msg: &str) -> Error {
+    Error::runtime(msg)
 }
 #[inline(never)]
 fn number_value(lua: &Lua, value: Value, default: f64) -> Result<f64> {

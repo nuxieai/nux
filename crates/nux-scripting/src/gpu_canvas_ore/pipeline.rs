@@ -202,16 +202,14 @@ fn write_mask(value: &str) -> Result<ColorWriteMask> {
 fn stencil(table: Option<Table>, loan: &mut Loan<'_>) -> Result<StencilFaceState> {
     let mut face = StencilFaceState::default();
     if let Some(table) = table {
-        apply_opt_enum(&mut face.compare, &table, loan, "compare", compare)?;
-        apply_opt_enum(&mut face.failOp, &table, loan, "failOp", stencil_op)?;
-        apply_opt_enum(
-            &mut face.depthFailOp,
-            &table,
-            loan,
-            "depthFailOp",
-            stencil_op,
-        )?;
-        apply_opt_enum(&mut face.passOp, &table, loan, "passOp", stencil_op)?;
+        opt_compare(&mut face.compare, &table, loan, "compare")?;
+        for (slot, key) in [
+            (&mut face.failOp, "failOp"),
+            (&mut face.depthFailOp, "depthFailOp"),
+            (&mut face.passOp, "passOp"),
+        ] {
+            opt_stencil_op(slot, &table, loan, key)?;
+        }
     }
     Ok(face)
 }
@@ -234,30 +232,28 @@ fn bind_slot_out_of_range(kind: &str, slot: u32) -> Error {
 
 pub(super) fn install(lua: &Lua) -> Result<()> {
     constructor(lua, "GPUBindGroup", |lua, loan, table| {
-        let layout_data: AnyUserData = table.get_field_with(reborrow_loan(loan), "layout")?;
+        let layout_data = required_userdata_field(&table, loan, "layout")?;
         let layout = layout_data.borrow::<Layout>()?;
         let mut ubos = Vec::new();
         let mut charges = Vec::new();
         for entry in tables(&table, loan, "ubos", 8)? {
             let slot = read_bind_slot(&entry, loan, "UBO")?;
-            let buffer: AnyUserData = entry.get_field_with(reborrow_loan(loan), "buffer")?;
+            let buffer = required_userdata_field(&entry, loan, "buffer")?;
             let resource = {
                 let buffer = buffer.borrow::<Buffer>()?;
                 charges.push(Rc::clone(&buffer.charge));
                 buffer.resource.clone()
             };
-            ubos.push((
-                slot,
-                resource,
-                field_u32(&entry, loan, "offset", 0.0)?,
-                field_u32(&entry, loan, "size", 0.0)?,
-            ));
+            let mut range = [0u32; 2];
+            read_u32_fields(&entry, loan, &[("offset", 0.0), ("size", 0.0)], &mut range)?;
+            let [offset, size] = range;
+            ubos.push((slot, resource, offset, size));
         }
         let mut textures = Vec::new();
         let mut views = Vec::new();
         for entry in tables(&table, loan, "textures", 8)? {
             let slot = read_bind_slot(&entry, loan, "texture")?;
-            let view: AnyUserData = entry.get_field_with(reborrow_loan(loan), "view")?;
+            let view = required_userdata_field(&entry, loan, "view")?;
             let view_cell = view.shared_cell::<TextureView>()?;
             let (resource, follows) = {
                 let view = crate::SafeRefCell::safe_borrow(&*view_cell)?;
@@ -270,7 +266,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let mut samplers = Vec::new();
         for entry in tables(&table, loan, "samplers", 8)? {
             let slot = read_bind_slot(&entry, loan, "sampler")?;
-            let sampler: AnyUserData = entry.get_field_with(reborrow_loan(loan), "sampler")?;
+            let sampler = required_userdata_field(&entry, loan, "sampler")?;
             samplers.push((slot, sampler.borrow::<Sampler>()?.resource.clone()));
         }
         let resource = make_bind_group(lua, &layout.resource, &ubos, &textures, &samplers)?;
@@ -300,10 +296,10 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let context = context(lua)?;
         let (vertex_shader, vertex) =
             resolve_stage_entry(&table, loan, "vertex", ShaderStage::vertex)?
-                .ok_or_else(|| Error::runtime("GPUPipeline.new: 'vertex' is required"))?;
+                .ok_or_else(|| runtime_err("GPUPipeline.new: 'vertex' is required"))?;
         let mut fragment = resolve_stage_entry(&table, loan, "fragment", ShaderStage::fragment)?
             .map(|(_, entry)| entry);
-        let layouts: Table = table.get_field_with(reborrow_loan(loan), "vertexLayout")?;
+        let layouts = required_table_field(&table, loan, "vertexLayout")?;
         let mut owned_attributes = Vec::new();
         let mut strides = Vec::new();
         let mut total_attributes: usize = 0;
@@ -355,9 +351,12 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 for index in 1..=attribute_count {
                     let attribute: Table = attributes.raw_get(index)?;
                     let mut attr = VertexAttribute::default();
-                    apply_opt_enum(&mut attr.format, &attribute, loan, "format", vertex_format)?;
-                    attr.shaderSlot = field_u32(&attribute, loan, "slot", 0.0)?;
-                    attr.offset = field_u32(&attribute, loan, "offset", 0.0)?;
+                    opt_vertex_format(&mut attr.format, &attribute, loan, "format")?;
+                    let mut so = [0u32; 2];
+                    read_u32_fields(&attribute, loan, &[("slot", 0.0), ("offset", 0.0)], &mut so)?;
+                    let [slot, offset] = so;
+                    attr.shaderSlot = slot;
+                    attr.offset = offset;
                     owned.push(attr);
                 }
             }
@@ -391,52 +390,18 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             // At most four entries (checked above), one per target slot.
             for (index, target) in (1..=colors.raw_len()).zip(desc.colorTargets.iter_mut()) {
                 let color: Table = colors.raw_get(index)?;
-                apply_opt_enum(&mut target.format, &color, loan, "format", texture_format)?;
-                apply_opt_enum(&mut target.writeMask, &color, loan, "writeMask", write_mask)?;
+                opt_texture_format(&mut target.format, &color, loan, "format")?;
+                if let Some(value) = string(&color, loan, "writeMask")? {
+                    target.writeMask = write_mask(&value)?;
+                }
                 if let Some(blend) = optional_table(&color, loan, "blend")? {
                     target.blendEnabled = true;
-                    apply_opt_enum(
-                        &mut target.blend.srcColor,
-                        &blend,
-                        loan,
-                        "srcColor",
-                        blend_factor,
-                    )?;
-                    apply_opt_enum(
-                        &mut target.blend.dstColor,
-                        &blend,
-                        loan,
-                        "dstColor",
-                        blend_factor,
-                    )?;
-                    apply_opt_enum(
-                        &mut target.blend.colorOp,
-                        &blend,
-                        loan,
-                        "colorOp",
-                        blend_op,
-                    )?;
-                    apply_opt_enum(
-                        &mut target.blend.srcAlpha,
-                        &blend,
-                        loan,
-                        "srcAlpha",
-                        blend_factor,
-                    )?;
-                    apply_opt_enum(
-                        &mut target.blend.dstAlpha,
-                        &blend,
-                        loan,
-                        "dstAlpha",
-                        blend_factor,
-                    )?;
-                    apply_opt_enum(
-                        &mut target.blend.alphaOp,
-                        &blend,
-                        loan,
-                        "alphaOp",
-                        blend_op,
-                    )?;
+                    opt_blend_factor(&mut target.blend.srcColor, &blend, loan, "srcColor")?;
+                    opt_blend_factor(&mut target.blend.dstColor, &blend, loan, "dstColor")?;
+                    opt_blend_op(&mut target.blend.colorOp, &blend, loan, "colorOp")?;
+                    opt_blend_factor(&mut target.blend.srcAlpha, &blend, loan, "srcAlpha")?;
+                    opt_blend_factor(&mut target.blend.dstAlpha, &blend, loan, "dstAlpha")?;
+                    opt_blend_op(&mut target.blend.alphaOp, &blend, loan, "alphaOp")?;
                 }
             }
         }
@@ -452,20 +417,8 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         desc.fragmentModule = fragment.as_ref().map(|entry| &entry.module);
         desc.fragmentEntryPoint = fragment.as_ref().map(|entry| entry.physical.as_str());
         if let Some(depth) = optional_table(&table, loan, "depthStencil")? {
-            apply_opt_enum(
-                &mut desc.depthStencil.format,
-                &depth,
-                loan,
-                "format",
-                texture_format,
-            )?;
-            apply_opt_enum(
-                &mut desc.depthStencil.depthCompare,
-                &depth,
-                loan,
-                "compare",
-                compare,
-            )?;
+            opt_texture_format(&mut desc.depthStencil.format, &depth, loan, "format")?;
+            opt_compare(&mut desc.depthStencil.depthCompare, &depth, loan, "compare")?;
             desc.depthStencil.depthWriteEnabled = boolean(&depth, loan, "write", false)?;
             desc.depthStencil.depthBias = number(&depth, loan, "depthBias", 0.0)? as i32;
             desc.depthStencil.depthBiasSlopeScale =
@@ -509,9 +462,9 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             .collect();
         desc.bindGroupLayouts = Some(&layout_refs);
         desc.bindGroupLayoutCount = layout_refs.len() as u32;
-        apply_opt_enum(&mut desc.cullMode, &table, loan, "cullMode", cull_mode)?;
-        apply_opt_enum(&mut desc.winding, &table, loan, "winding", winding)?;
-        apply_opt_enum(&mut desc.topology, &table, loan, "topology", topology)?;
+        opt_cull_mode(&mut desc.cullMode, &table, loan, "cullMode")?;
+        opt_winding(&mut desc.winding, &table, loan, "winding")?;
+        opt_topology(&mut desc.topology, &table, loan, "topology")?;
         desc.sampleCount = field_u32(&table, loan, "sampleCount", 1.0)?;
         let mut error = String::new();
         let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;

@@ -4,7 +4,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::{Error, Lua, Result, with_lent_vm_result};
+#[cfg(test)]
+use crate::luau::Lua;
+use crate::luau::{Error, Result, with_lent_vm_result};
 
 use super::host_memory_budget::{HostMemoryCharge, grown_capacity};
 use super::userdata_tags::{
@@ -653,14 +655,11 @@ fn mesh_instances_constructor(ctx: &mut HostCtx<'_>) -> std::result::Result<usiz
     push_tagged_userdata(ctx, instances, userdata_tags::IMAGE_MESH_INSTANCES)
 }
 
-pub(super) fn install_mesh_globals(lua: &Lua) -> Result<()> {
-    lua.with_vm(|vm| {
-        let _ = MeshInstanceCount::for_vm(vm);
-        install_callable_constructor_vm(vm, "VertexBuffer", vertex_buffer_constructor)?;
-        install_callable_constructor_vm(vm, "TriangleBuffer", triangle_buffer_constructor)?;
-        install_callable_constructor_vm(vm, "MeshInstances", mesh_instances_constructor)?;
-        Ok(())
-    })
+pub(super) fn install_vm(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    let _ = MeshInstanceCount::for_vm(vm);
+    install_callable_constructor_vm(vm, "VertexBuffer", vertex_buffer_constructor)?;
+    install_callable_constructor_vm(vm, "TriangleBuffer", triangle_buffer_constructor)?;
+    install_callable_constructor_vm(vm, "MeshInstances", mesh_instances_constructor)
 }
 
 #[cfg(all(test, feature = "compiler"))]

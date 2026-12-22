@@ -204,6 +204,66 @@ pub(super) fn view_format(view: &AnyResourceHandle) -> Result<TextureFormat> {
 fn texture_unavailable() -> Error {
     Error::runtime("GPU texture is unavailable")
 }
+#[inline(never)]
+pub(super) fn push_texture_view_ud(
+    ctx: &mut HostCtx<'_>,
+    resource: AnyResourceHandle,
+    charge: Option<GpuCharge>,
+) -> std::result::Result<usize, HostError> {
+    super::ensure_ore_tags(ctx)?;
+    let ud = userdata_tags::create_tagged_userdata(
+        ctx,
+        TextureView {
+            resource,
+            retained_image: None,
+            follows: None,
+            charge,
+        },
+        userdata_tags::ORE_TEXTURE_VIEW,
+    )?;
+    ctx.push(ud)?;
+    Ok(1)
+}
+
+#[inline(never)]
+pub(super) fn push_view_property(
+    ctx: &mut HostCtx<'_>,
+    key_slice: &[u8],
+    view: Option<&AnyResourceHandle>,
+    charge: Option<GpuCharge>,
+    strict_format: bool,
+) -> std::result::Result<usize, HostError> {
+    if key_slice == b"view" {
+        return match view {
+            Some(resource) => push_texture_view_ud(ctx, resource.clone(), charge),
+            None => {
+                ctx.push(vm::Value::Nil)?;
+                Ok(1)
+            }
+        };
+    }
+    let tex = view
+        .map(|v| viewed_texture(v).map_err(Error::into_host))
+        .transpose()?;
+    match key_slice {
+        b"width" => ctx.push(f64::from(tex.and_then(|t| t.width()).unwrap_or(0)))?,
+        b"height" => ctx.push(f64::from(tex.and_then(|t| t.height()).unwrap_or(0)))?,
+        b"sampleCount" => ctx.push(f64::from(tex.and_then(|t| t.sampleCount()).unwrap_or(1)))?,
+        _ => {
+            let fmt = match tex {
+                Some(t) if strict_format => {
+                    t.format().ok_or_else(texture_unavailable).map_err(Error::into_host)?
+                }
+                Some(t) => t.format().unwrap_or(TextureFormat::rgba8unorm),
+                None => TextureFormat::rgba8unorm,
+            };
+            let s = ctx.create_string(format_string(fmt).as_bytes())?;
+            ctx.push(s)?;
+        }
+    }
+    Ok(1)
+}
+
 fn ore_texture_view_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_tagged_userdata::<TextureView>(
         ctx,
@@ -222,28 +282,7 @@ fn ore_texture_view_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, H
         return Ok(1);
     }
     let resource = borrow_tagged(&cell, "GPUTextureView")?.resource.clone();
-    match key_slice {
-        b"width" => {
-            let n = viewed_texture(&resource)
-                .map_err(Error::into_host)?
-                .width()
-                .unwrap_or(0);
-            ctx.push(f64::from(n))?;
-        }
-        b"height" => {
-            let n = viewed_texture(&resource)
-                .map_err(Error::into_host)?
-                .height()
-                .unwrap_or(0);
-            ctx.push(f64::from(n))?;
-        }
-        _ => {
-            let fmt = format_string(view_format(&resource).map_err(Error::into_host)?);
-            let s = ctx.create_string(fmt.as_bytes())?;
-            ctx.push(s)?;
-        }
-    }
-    Ok(1)
+    push_view_property(ctx, key_slice, Some(&resource), None, true)
 }
 
 #[derive(Clone)]
@@ -323,10 +362,23 @@ fn ore_texture_view(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
                     _ => desc.dimension,
                 };
             }
-            desc.baseMipLevel = field_u32(&table, loan, "baseMipLevel", 0.0)?;
-            desc.mipCount = field_u32(&table, loan, "mipCount", 0.0)?;
-            desc.baseLayer = field_u32(&table, loan, "baseLayer", 0.0)?;
-            desc.layerCount = field_u32(&table, loan, "layerCount", 0.0)?;
+            let mut nums = [0u32; 4];
+            read_u32_fields(
+                &table,
+                loan,
+                &[
+                    ("baseMipLevel", 0.0),
+                    ("mipCount", 0.0),
+                    ("baseLayer", 0.0),
+                    ("layerCount", 0.0),
+                ],
+                &mut nums,
+            )?;
+            let [base_mip, mip_count, base_layer, layer_count] = nums;
+            desc.baseMipLevel = base_mip;
+            desc.mipCount = mip_count;
+            desc.baseLayer = base_layer;
+            desc.layerCount = layer_count;
             if let Some(value) = string(&table, loan, "aspect")? {
                 desc.aspect = match value.as_str() {
                     "depth-only" => TextureAspect::depthOnly,
@@ -378,16 +430,36 @@ fn ore_texture_upload(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         } else {
             None
         };
-        let width = field_u32(&table, loan, "width", 0.0)?;
-        let height = field_u32(&table, loan, "height", 0.0)?;
-        let depth = field_u32(&table, loan, "depth", 1.0)?;
-        let x = field_u32(&table, loan, "x", 0.0)?;
-        let y = field_u32(&table, loan, "y", 0.0)?;
-        let z = field_u32(&table, loan, "z", 0.0)?;
-        let mip_level = field_u32(&table, loan, "mipLevel", 0.0)?;
-        let layer = field_u32(&table, loan, "layer", 0.0)?;
-        let bytes_per_row = field_u32(&table, loan, "bytesPerRow", 0.0)?;
-        let rows_per_image = field_u32(&table, loan, "rowsPerImage", 0.0)?;
+        let mut dims = [0u32; 10];
+        read_u32_fields(
+            &table,
+            loan,
+            &[
+                ("width", 0.0),
+                ("height", 0.0),
+                ("depth", 1.0),
+                ("x", 0.0),
+                ("y", 0.0),
+                ("z", 0.0),
+                ("mipLevel", 0.0),
+                ("layer", 0.0),
+                ("bytesPerRow", 0.0),
+                ("rowsPerImage", 0.0),
+            ],
+            &mut dims,
+        )?;
+        let [
+            width,
+            height,
+            depth,
+            x,
+            y,
+            z,
+            mip_level,
+            layer,
+            bytes_per_row,
+            rows_per_image,
+        ] = dims;
         let upload_bytes = |bytes: &[u8]| {
             let desc = TextureDataDesc {
                 data: Some(bytes),
@@ -552,16 +624,19 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
     })?;
     constructor(lua, "GPUTexture", |lua, loan, table| {
         let context = context(lua)?;
+        let mut wh = [0u32; 2];
+        read_u32_fields(&table, loan, &[("width", 0.0), ("height", 0.0)], &mut wh)?;
+        let [width, height] = wh;
         let mut desc = TextureDesc {
-            width: field_u32(&table, loan, "width", 0.0)?,
-            height: field_u32(&table, loan, "height", 0.0)?,
+            width,
+            height,
             ..TextureDesc::default()
         };
         if desc.width == 0 || desc.height == 0 {
-            return Err(Error::runtime("GPUTexture requires width and height"));
+            return Err(runtime_err("GPUTexture requires width and height"));
         }
         check_gpu_size("GPUTexture.new", desc.width, desc.height, 1)?;
-        apply_opt_enum(&mut desc.format, &table, loan, "format", texture_format)?;
+        opt_texture_format(&mut desc.format, &table, loan, "format")?;
         {
             let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
             check_guard(|error| {
@@ -572,15 +647,18 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 )
             })?;
         }
-        apply_opt_enum(&mut desc.r#type, &table, loan, "type", texture_type)?;
+        opt_texture_type(&mut desc.r#type, &table, loan, "type")?;
         desc.renderTarget = boolean(&table, loan, "renderTarget", false)?;
         desc.sampleCount = field_u32(&table, loan, "sampleCount", 1.0)?;
         check_sample_count(
             &*crate::SafeRefCell::safe_borrow(&*context)?,
             desc.sampleCount,
         )?;
-        desc.numMipmaps = field_u32(&table, loan, "mipmaps", 1.0)?;
-        desc.depthOrArrayLayers = field_u32(&table, loan, "layers", 1.0)?;
+        let mut ml = [0u32; 2];
+        read_u32_fields(&table, loan, &[("mipmaps", 1.0), ("layers", 1.0)], &mut ml)?;
+        let [mipmaps, layers] = ml;
+        desc.numMipmaps = mipmaps;
+        desc.depthOrArrayLayers = layers;
         check_gpu_size(
             "GPUTexture.new",
             desc.width,
@@ -636,13 +714,21 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let context = context(lua)?;
         let mut desc = SamplerDesc::default();
         if let Value::Table(table) = table {
-            apply_opt_enum(&mut desc.minFilter, &table, loan, "min", filter)?;
-            apply_opt_enum(&mut desc.magFilter, &table, loan, "mag", filter)?;
-            apply_opt_enum(&mut desc.mipmapFilter, &table, loan, "mipmap", filter)?;
-            apply_opt_enum(&mut desc.wrapU, &table, loan, "wrapU", wrap_mode)?;
-            apply_opt_enum(&mut desc.wrapV, &table, loan, "wrapV", wrap_mode)?;
-            apply_opt_enum(&mut desc.wrapW, &table, loan, "wrapW", wrap_mode)?;
-            apply_opt_enum(&mut desc.compare, &table, loan, "compare", compare)?;
+            for (slot, key) in [
+                (&mut desc.minFilter, "min"),
+                (&mut desc.magFilter, "mag"),
+                (&mut desc.mipmapFilter, "mipmap"),
+            ] {
+                opt_filter(slot, &table, loan, key)?;
+            }
+            for (slot, key) in [
+                (&mut desc.wrapU, "wrapU"),
+                (&mut desc.wrapV, "wrapV"),
+                (&mut desc.wrapW, "wrapW"),
+            ] {
+                opt_wrap_mode(slot, &table, loan, key)?;
+            }
+            opt_compare(&mut desc.compare, &table, loan, "compare")?;
             desc.minLod = field_f32(&table, loan, "minLod", 0.0)?;
             desc.maxLod = field_f32(&table, loan, "maxLod", 32.0)?;
             desc.maxAnisotropy = field_u32(&table, loan, "maxAnisotropy", 1.0)?;

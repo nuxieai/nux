@@ -429,6 +429,42 @@ pub(crate) fn create_guarded_host_function(
     }
 }
 
+#[inline(never)]
+pub(crate) fn register_guarded_fns(
+    vm: &mut vm::Vm,
+    table: &vm::Table,
+    fns: &[(&str, HostFn)],
+) -> std::result::Result<(), vm::Error> {
+    for &(name, function) in fns {
+        let f = create_guarded_host_function(vm, name, function)?;
+        table.set(vm, name, f)?;
+    }
+    Ok(())
+}
+
+/// Installs a global Lua table populated with direct or guarded host functions,
+/// optionally marked read-only.
+#[inline(never)]
+pub(crate) fn install_global_table(
+    vm: &mut vm::Vm,
+    global_name: &str,
+    fns: &[(&str, HostFn)],
+    readonly: bool,
+    guarded: bool,
+) -> std::result::Result<(), vm::Error> {
+    let table = vm.create_table()?;
+    if guarded {
+        register_guarded_fns(vm, &table, fns)?;
+    } else {
+        vm.register_fns(&table, fns)?;
+    }
+    if readonly {
+        table.set_readonly(vm, true)?;
+    }
+    let globals = vm.globals()?;
+    globals.set(vm, global_name, table)
+}
+
 /// Installs a read-only metatable on `tag` backed by a read-only `__index`
 /// method table plus any additional metamethods.
 #[inline(never)]
@@ -443,18 +479,12 @@ pub(crate) fn install_method_table_tag(
     }
     check_builtin_tag_available(vm, tag)?;
     let method_table = vm.create_table()?;
-    for &(name, function) in methods {
-        let f = create_guarded_host_function(vm, name, function)?;
-        method_table.set(vm, name, f)?;
-    }
+    register_guarded_fns(vm, &method_table, methods)?;
     method_table.set_readonly(vm, true)?;
 
     let metatable = vm.create_table()?;
     metatable.set(vm, "__index", method_table)?;
-    for &(name, function) in metamethods {
-        let f = create_guarded_host_function(vm, name, function)?;
-        metatable.set(vm, name, f)?;
-    }
+    register_guarded_fns(vm, &metatable, metamethods)?;
     metatable.set_readonly(vm, true)?;
     install_builtin_tag_metatable(vm, tag, &metatable)
 }
@@ -475,18 +505,12 @@ pub(crate) fn install_methods_and_meta_tag(
     }
     check_builtin_tag_available(vm, tag)?;
     let method_table = vm.create_table()?;
-    for &(name, function) in methods {
-        let f = create_guarded_host_function(vm, name, function)?;
-        method_table.set(vm, name, f)?;
-    }
+    register_guarded_fns(vm, &method_table, methods)?;
     method_table.set_readonly(vm, true)?;
     vm.set_named_registry_value(methods_key, &method_table)?;
 
     let metatable = vm.create_table()?;
-    for &(name, function) in metamethods {
-        let f = create_guarded_host_function(vm, name, function)?;
-        metatable.set(vm, name, f)?;
-    }
+    register_guarded_fns(vm, &metatable, metamethods)?;
     metatable.set_readonly(vm, true)?;
     install_builtin_tag_metatable(vm, tag, &metatable)
 }

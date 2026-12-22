@@ -264,6 +264,17 @@ fn acquire_backing_busy(
     Ok(BackingBusyGuard(Rc::clone(cell)))
 }
 
+#[inline(never)]
+fn drop_canvas_lent(
+    vm: &mut vm::Vm,
+    canvas: RenderCanvasHandle,
+) -> std::result::Result<(), HostError> {
+    with_lent_vm_result(vm, move || {
+        drop(canvas);
+        Ok(())
+    })
+}
+
 fn satisfy_pending_locked_vm(
     vm: &mut vm::Vm,
     cell: &Rc<RefCell<ScriptedCanvas>>,
@@ -315,10 +326,7 @@ fn satisfy_pending_locked_vm(
         }
     };
     if let Some(old_canvas) = old_canvas {
-        with_lent_vm_result(vm, move || {
-            drop(old_canvas);
-            Ok(())
-        })?;
+        drop_canvas_lent(vm, old_canvas)?;
     }
     Ok(())
 }
@@ -564,40 +572,34 @@ fn canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> 
             }
             Ok(1)
         }
-        b"width" => {
+        b"width" | b"height" => {
+            let is_width = bytes.as_slice() == b"width";
             let _backing_guard = acquire_backing_busy(&cell)?;
             satisfy_pending_locked_vm(ctx, &cell)?;
-            let (canvas, pending_width) = {
+            let (canvas, pending) = {
                 let this = borrow_tagged(&cell, "Canvas")?;
-                (this.canvas.clone(), this.pending_width)
+                (
+                    this.canvas.clone(),
+                    if is_width {
+                        this.pending_width
+                    } else {
+                        this.pending_height
+                    },
+                )
             };
-            let width = match canvas {
+            let dim = match canvas {
                 Some(canvas) => with_lent_vm_result(ctx, || {
-                    Ok(crate::SafeRefCell::safe_borrow(&*canvas)
-                        .map_err(Error::into_host)?
-                        .width())
+                    let canvas =
+                        crate::SafeRefCell::safe_borrow(&*canvas).map_err(Error::into_host)?;
+                    Ok(if is_width {
+                        canvas.width()
+                    } else {
+                        canvas.height()
+                    })
                 })?,
-                None => pending_width,
+                None => pending,
             };
-            ctx.push(f64::from(width))?;
-            Ok(1)
-        }
-        b"height" => {
-            let _backing_guard = acquire_backing_busy(&cell)?;
-            satisfy_pending_locked_vm(ctx, &cell)?;
-            let (canvas, pending_height) = {
-                let this = borrow_tagged(&cell, "Canvas")?;
-                (this.canvas.clone(), this.pending_height)
-            };
-            let height = match canvas {
-                Some(canvas) => with_lent_vm_result(ctx, || {
-                    Ok(crate::SafeRefCell::safe_borrow(&*canvas)
-                        .map_err(Error::into_host)?
-                        .height())
-                })?,
-                None => pending_height,
-            };
-            ctx.push(f64::from(height))?;
+            ctx.push(f64::from(dim))?;
             Ok(1)
         }
         _ => push_cached_method(ctx, CANVAS_METHODS_KEY, key),
@@ -624,10 +626,7 @@ fn canvas_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
             this.pending_height = 0;
             drop(this);
             if let Some(old_canvas) = old_canvas {
-                with_lent_vm_result(ctx, move || {
-                    drop(old_canvas);
-                    Ok(())
-                })?;
+                drop_canvas_lent(ctx, old_canvas)?;
             }
             return Ok(0);
         }

@@ -1164,6 +1164,17 @@ fn surface_drop_operations_with_live<'a>(
     instance_view: &InstanceView,
     surviving: impl IntoIterator<Item = &'a InstanceView>,
 ) -> Result<Vec<Operation>, Uncarried> {
+    let mut iter = surviving.into_iter();
+    surface_drop_operations_with_live_dyn(plan, component, instance_view, &mut iter)
+}
+
+#[inline(never)]
+fn surface_drop_operations_with_live_dyn<'a>(
+    plan: &Plan,
+    component: ComponentId,
+    instance_view: &InstanceView,
+    surviving: &mut dyn Iterator<Item = &'a InstanceView>,
+) -> Result<Vec<Operation>, Uncarried> {
     let t = plan.tables();
     let mut keep_bases: CompactSet<u64> = CompactSet::new();
     let mut keep_motions: CompactSet<u64> = CompactSet::new();
@@ -1598,6 +1609,15 @@ fn push_own_surface_roots_with_opacity(
 
 fn live_owned_bases_from<'a>(
     surviving: impl IntoIterator<Item = &'a InstanceView>,
+    exclude_instance: Instance,
+) -> CompactSet<u64> {
+    let mut iter = surviving.into_iter();
+    live_owned_bases_from_dyn(&mut iter, exclude_instance)
+}
+
+#[inline(never)]
+fn live_owned_bases_from_dyn<'a>(
+    surviving: &mut dyn Iterator<Item = &'a InstanceView>,
     exclude_instance: Instance,
 ) -> CompactSet<u64> {
     let mut keep_bases = CompactSet::new();

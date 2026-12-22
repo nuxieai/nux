@@ -7,7 +7,7 @@
 //! loop charges the loader's one work meter.
 
 use crate::ids::{FieldId, RowId, TypeId};
-use crate::load::{Malformed, Meter, Problem, Table, malformed};
+use crate::load::{LoadResult, Meter, Problem, Table};
 use crate::rules::{Holds, Read, Reading};
 use crate::tables::{RuleKind, Tables};
 
@@ -20,26 +20,26 @@ struct Seen {
     most: Option<f64>,
 }
 
-pub(crate) fn check_rule_rows(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
+pub(crate) fn check_rule_rows(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     meter.charge(t.fields.len(), Table::Rules, 0)?;
     let mut seen = vec![Seen::default(); t.fields.len()];
     for (row, rule) in t.rules.iter().enumerate() {
         meter.charge(1, Table::Rules, row)?;
         let (Some(field), Some(had)) = (t.fields.get(rule.field.index()), seen.get_mut(rule.field.index())) else {
-            return Err(malformed(Table::Rules, row, "field", Problem::OutOfRange));
+            return meter.fail(Table::Rules, row, "field", Problem::OutOfRange);
         };
         let Some(reading) = Reading::of(t, field.ty) else {
-            return Err(malformed(Table::Rules, row, "field", Problem::OutOfRange));
+            return meter.fail(Table::Rules, row, "field", Problem::OutOfRange);
         };
         if !reading.fits(rule.kind) {
-            return Err(malformed(Table::Rules, row, "kind", Problem::RuleMisfit));
+            return meter.fail(Table::Rules, row, "kind", Problem::RuleMisfit);
         }
         if let RuleKind::Least(n) | RuleKind::Most(n) = rule.kind {
             if !n.is_finite() {
-                return Err(malformed(Table::Rules, row, "number", Problem::NotFinite));
+                return meter.fail(Table::Rules, row, "number", Problem::NotFinite);
             }
             if matches!(reading.of, Read::Text | Read::List) && (n.fract() != 0.0 || n < 1.0) {
-                return Err(malformed(Table::Rules, row, "number", Problem::NotACount));
+                return meter.fail(Table::Rules, row, "number", Problem::NotACount);
             }
         }
         let twice = match rule.kind {
@@ -49,11 +49,11 @@ pub(crate) fn check_rule_rows(t: &Tables, meter: &mut Meter) -> Result<(), Malfo
             RuleKind::Most(n) => had.most.replace(n).is_some(),
         };
         if twice {
-            return Err(malformed(Table::Rules, row, "kind", Problem::RuleTwice));
+            return meter.fail(Table::Rules, row, "kind", Problem::RuleTwice);
         }
         if let (Some(least), Some(most)) = (had.least, had.most) {
             if least > most {
-                return Err(malformed(Table::Rules, row, "number", Problem::LeastAboveMost));
+                return meter.fail(Table::Rules, row, "number", Problem::LeastAboveMost);
             }
         }
     }
@@ -71,7 +71,7 @@ pub(crate) struct Judged {
 }
 
 impl Judged {
-    pub(crate) fn new(t: &Tables, meter: &mut Meter) -> Result<Judged, Malformed> {
+    pub(crate) fn new(t: &Tables, meter: &mut Meter) -> LoadResult<Judged> {
         meter.charge(
             t.rules.len().saturating_add(t.fields.len().saturating_mul(2)).saturating_add(t.types.len()),
             Table::Rules,

@@ -12,7 +12,6 @@ use super::{
     transpose,
 };
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::{Lua, Result};
 
 const MAT4_USERDATA_TAG: u8 = crate::vm::userdata_tags::MAT4;
 
@@ -23,8 +22,8 @@ const FUNCTION_NAME: &str = "luaur-rt-c-function";
 
 type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
 
-pub(in crate::vm) fn install_mat4_global(lua: &Lua) -> Result<()> {
-    lua.with_vm(|vm| install(vm).map_err(crate::luau::Error::from))
+pub(in crate::vm) fn install_mat4_vm(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
+    install(vm)
 }
 
 struct Mat4TagInstalled;

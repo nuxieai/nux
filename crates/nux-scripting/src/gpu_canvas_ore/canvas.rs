@@ -151,87 +151,49 @@ fn ore_canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
     let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"sampleCount".len())? else {
         return push_cached_method(ctx, ORE_CANVAS_METHODS_KEY, key);
     };
-    enum CanvasProp {
-        Num(f64),
-        Str(&'static str),
-        UserData(Option<vm::AnyUserData>),
-        Method,
-    }
     let key_slice = key_bytes.as_slice();
-    let prop = with_lent_lua_result(ctx, |lua| {
-        if !matches!(
-            key_slice,
-            b"width" | b"height" | b"image" | b"format" | b"sampleCount" | b"view"
-        ) {
-            return Ok(CanvasProp::Method);
-        }
-        if key_slice == b"view" {
-            let (resource, charge) = {
-                let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
-                this.satisfy_pending(lua)?;
-                (this.color_view.clone(), this.charge.clone())
-            };
-            let view = match resource {
-                Some(resource) => Some(
-                    create_texture_view(
-                        lua,
-                        TextureView {
-                            resource,
-                            retained_image: None,
-                            follows: None,
-                            charge,
-                        },
-                    )?
-                    .raw()
-                    .clone(),
-                ),
-                None => None,
-            };
-            return Ok(CanvasProp::UserData(view));
-        }
-        let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
-        this.satisfy_pending(lua)?;
-        Ok(match key_slice {
-            b"width" => CanvasProp::Num(f64::from(this.width())),
-            b"height" => CanvasProp::Num(f64::from(this.height())),
-            b"image" => CanvasProp::UserData(this.image.clone()),
-            b"format" => CanvasProp::Str(
-                this.color_view
-                    .as_ref()
-                    .map(view_format)
-                    .transpose()?
-                    .map_or("rgba8unorm", format_string),
-            ),
-            b"sampleCount" => CanvasProp::Num(f64::from(
-                this.color_view
-                    .as_ref()
-                    .map(viewed_texture)
-                    .transpose()?
-                    .and_then(|texture| texture.sampleCount())
-                    .unwrap_or(1),
-            )),
-            _ => CanvasProp::Method,
-        })
-    })?;
-    match prop {
-        CanvasProp::Num(n) => {
-            ctx.push(n)?;
+    if !matches!(
+        key_slice,
+        b"width" | b"height" | b"image" | b"format" | b"sampleCount" | b"view"
+    ) {
+        return push_cached_method(ctx, ORE_CANVAS_METHODS_KEY, key);
+    }
+    let has_pending = {
+        let this = borrow_tagged(&cell, "GPUCanvas")?;
+        this.pending_width != 0 && this.pending_height != 0
+    };
+    if has_pending {
+        with_lent_lua_result(ctx, |lua| {
+            crate::SafeRefCell::safe_borrow_mut(&*cell)?.satisfy_pending(lua)
+        })?;
+    }
+    let (width, height, color_view, image, charge) = {
+        let this = borrow_tagged(&cell, "GPUCanvas")?;
+        (
+            this.width(),
+            this.height(),
+            this.color_view.clone(),
+            this.image.clone(),
+            this.charge.clone(),
+        )
+    };
+    match key_slice {
+        b"width" => {
+            ctx.push(f64::from(width))?;
             Ok(1)
         }
-        CanvasProp::Str(s) => {
-            let s = ctx.create_string(s.as_bytes())?;
-            ctx.push(s)?;
+        b"height" => {
+            ctx.push(f64::from(height))?;
             Ok(1)
         }
-        CanvasProp::UserData(Some(ud)) => {
-            ctx.push(ud)?;
+        b"image" => {
+            match image {
+                Some(ud) => ctx.push(ud)?,
+                None => ctx.push(vm::Value::Nil)?,
+            }
             Ok(1)
         }
-        CanvasProp::UserData(None) => {
-            ctx.push(vm::Value::Nil)?;
-            Ok(1)
-        }
-        CanvasProp::Method => push_cached_method(ctx, ORE_CANVAS_METHODS_KEY, key),
+        _ => push_view_property(ctx, key_slice, color_view.as_ref(), charge, true),
     }
 }
 
@@ -271,31 +233,26 @@ fn ore_canvas_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
 
 fn ore_canvas_color_view(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_canvas(ctx)?;
-    let view = with_lent_lua_result(ctx, |lua| {
-        let (resource, charge) = {
-            let mut this = crate::SafeRefCell::safe_borrow_mut(&*cell)?;
-            this.satisfy_pending(lua)?;
-            let resource = this.color_view.clone().ok_or_else(|| {
-                Error::runtime(
-                    "GPUCanvas:colorView() has no backing texture. Call resize(w, h) with non-zero dimensions first.",
-                )
-            })?;
-            (resource, this.charge.clone())
-        };
-        Ok(create_texture_view(
-            lua,
-            TextureView {
-                resource,
-                retained_image: None,
-                follows: None,
-                charge,
-            },
-        )?
-        .raw()
-        .clone())
-    })?;
-    ctx.push(view)?;
-    Ok(1)
+    let has_pending = {
+        let this = borrow_tagged(&cell, "GPUCanvas")?;
+        this.pending_width != 0 && this.pending_height != 0
+    };
+    if has_pending {
+        with_lent_lua_result(ctx, |lua| {
+            crate::SafeRefCell::safe_borrow_mut(&*cell)?.satisfy_pending(lua)
+        })?;
+    }
+    let (resource, charge) = {
+        let this = borrow_tagged(&cell, "GPUCanvas")?;
+        let resource = this.color_view.clone().ok_or_else(|| {
+            runtime_err(
+                "GPUCanvas:colorView() has no backing texture. Call resize(w, h) with non-zero dimensions first.",
+            )
+            .into_host()
+        })?;
+        (resource, this.charge.clone())
+    };
+    push_texture_view_ud(ctx, resource, charge)
 }
 
 fn ore_canvas_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -352,6 +309,31 @@ pub(super) fn check_begin_pass(lua: &Lua, type_name: &str) -> Result<OreContextH
     drop(ctx);
     Ok(context)
 }
+#[inline(never)]
+fn record_pass_sample(
+    sample_count: &mut Option<u32>,
+    sample_label: &mut String,
+    samples: u32,
+    color_index: Option<usize>,
+) -> Result<()> {
+    let make_label = || match color_index {
+        Some(index) => format!("color[{index}]"),
+        None => "depthStencil".to_owned(),
+    };
+    if let Some(current) = *sample_count {
+        if current != samples {
+            let label = make_label();
+            return Err(Error::runtime(format!(
+                "beginRenderPass: {label} sampleCount ({samples}) does not match {sample_label} sampleCount ({current}). All render-pass attachments must share one sampleCount."
+            )));
+        }
+    } else {
+        *sample_count = Some(samples);
+        *sample_label = make_label();
+    }
+    Ok(())
+}
+
 pub(super) fn begin_pass(
     lua: &Lua,
     loan: &mut Loan<'_>,
@@ -367,29 +349,14 @@ pub(super) fn begin_pass(
     let label = string(table, loan, "label")?;
     let mut sample_count = None;
     let mut sample_label = String::new();
-    let mut record_sample = |samples: u32, label: &str| -> Result<()> {
-        if let Some(current) = sample_count {
-            if current != samples {
-                return Err(Error::runtime(format!(
-                    "beginRenderPass: {label} sampleCount ({samples}) does not match {sample_label} sampleCount ({current}). All render-pass attachments must share one sampleCount."
-                )));
-            }
-        } else {
-            sample_count = Some(samples);
-            sample_label = label.to_owned();
-        }
-        Ok(())
-    };
     let mut colors = Vec::new();
     if let Some(entries) = optional_table(table, loan, "color")? {
         for index in 1..=4 {
             let Value::Table(entry) = entries.raw_get::<Value>(index)? else {
                 break;
             };
-            let view = match entry
-                .get_field_with::<Option<AnyUserData>>(reborrow_loan(loan), "view")?
-            {
-                Some(value) => Some(value.borrow::<TextureView>()?.clone()),
+            let view = match opt_texture_view_field(&entry, loan, "view")? {
+                Some(view) => Some(view),
                 None => match target_view {
                     Some((resource, charge)) => Some(TextureView {
                         resource: resource.clone(),
@@ -409,12 +376,14 @@ pub(super) fn begin_pass(
                 },
             };
             if let Some(view) = &view {
-                record_sample(view.sample_count()?, &format!("color[{index}]"))?;
+                record_pass_sample(
+                    &mut sample_count,
+                    &mut sample_label,
+                    view.sample_count()?,
+                    Some(index),
+                )?;
             }
-            let resolve = entry
-                .get_field_with::<Option<AnyUserData>>(reborrow_loan(loan), "resolveTarget")?
-                .map(|value| value.borrow::<TextureView>().map(|view| view.clone()))
-                .transpose()?;
+            let resolve = opt_texture_view_field(&entry, loan, "resolveTarget")?;
             if let Some(resolve) = &resolve {
                 if let Some(view) = &view {
                     if view.sample_count()? == 1 {
@@ -439,18 +408,23 @@ pub(super) fn begin_pass(
                 }
             }
             let load_operation = load_op(checked_string(&entry, loan, "loadOp")?);
-            let store=checked_string(&entry, loan, "storeOp")?.ok_or_else(||Error::runtime(format!("beginRenderPass: color[{index}].storeOp is required — use 'discard' for MSAA color (after resolve) or 'store' to keep the rendered output")))?;
+            let store = checked_string(&entry, loan, "storeOp")?.ok_or_else(|| {
+                Error::runtime(format!(
+                    "beginRenderPass: color[{index}].storeOp is required — use 'discard' for MSAA color (after resolve) or 'store' to keep the rendered output"
+                ))
+            })?;
             let mut clear = ClearColor::default();
             if let Some(values) = optional_table(&entry, loan, "clearColor")? {
-                let component = |index| -> Result<f32> {
-                    Ok(number_value(lua, values.raw_get::<Value>(index)?, 0.0)? as f32)
-                };
-                clear = ClearColor {
-                    r: component(1)?,
-                    g: component(2)?,
-                    b: component(3)?,
-                    a: component(4)?,
-                };
+                let mut rgba = [0.0f32; 4];
+                for (i, slot) in rgba.iter_mut().enumerate() {
+                    *slot = number_value(
+                        lua,
+                        values.raw_get::<Value>(i.saturating_add(1))?,
+                        0.0,
+                    )? as f32;
+                }
+                let [r, g, b, a] = rgba;
+                clear = ClearColor { r, g, b, a };
             }
             colors.push((view, resolve, load_operation, store_op(&store), clear));
         }
@@ -458,17 +432,19 @@ pub(super) fn begin_pass(
     let mut depth_desc = DepthStencilAttachment::default();
     let mut depth = None;
     if let Some(entry) = optional_table(table, loan, "depthStencil")? {
-        let value = entry.get_field_value_with(reborrow_loan(loan), "view")?;
-        if matches!(value, Value::Nil) {
-            return Err(Error::runtime(
-                "beginRenderPass: depthStencil.view is required — pass GPUTexture:view()",
-            ));
-        }
-        let data = AnyUserData::from_lua(value, lua)?;
-        let view = data.borrow::<TextureView>()?.clone();
-        record_sample(view.sample_count()?, "depthStencil")?;
+        let view = opt_texture_view_field(&entry, loan, "view")?.ok_or_else(|| {
+            runtime_err("beginRenderPass: depthStencil.view is required — pass GPUTexture:view()")
+        })?;
+        record_pass_sample(
+            &mut sample_count,
+            &mut sample_label,
+            view.sample_count()?,
+            None,
+        )?;
         depth_desc.depthLoadOp = load_op(checked_string(&entry, loan, "depthLoadOp")?);
-        depth_desc.depthStoreOp=store_op(&checked_string(&entry, loan, "depthStoreOp")?.ok_or_else(||Error::runtime("beginRenderPass: depthStencil.depthStoreOp is required — use 'discard' for transient/MSAA depth or 'store' if you need to read it later"))?);
+        depth_desc.depthStoreOp = store_op(&checked_string(&entry, loan, "depthStoreOp")?.ok_or_else(|| {
+            runtime_err("beginRenderPass: depthStencil.depthStoreOp is required — use 'discard' for transient/MSAA depth or 'store' if you need to read it later")
+        })?);
         depth_desc.depthClearValue =
             match entry.get_field_value_with(reborrow_loan(loan), "depthClearValue")? {
                 Value::Nil => 1.0,
