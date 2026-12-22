@@ -10,7 +10,7 @@ use primer_plan::Tables;
 
 use super::{Example, Kind, Warned};
 use crate::check::meter::Meter;
-use crate::checked::{AttributeDecl, AttributeFrom, Checked, ElementDecl, KeyValue, Keyed, Shown, ViewNode};
+use crate::checked::{AttributeDecl, AttributeFrom, Checked, ElementDecl, ExprKind, KeyValue, Keyed, Shown, ViewNode};
 use crate::refusals::{File, Mark};
 use crate::syntax::Span;
 use crate::words;
@@ -91,8 +91,9 @@ fn is_native_only_targets(targets: &[String]) -> bool {
     !targets.is_empty() && !targets.iter().any(|t| t.starts_with("web:")) // unmetered: at most 8 supported target pairs
 }
 
-/// Returns `true` when `shown` (including any `Chosen` arm) contains a
-/// non-`"normal"` `font-variant-numeric` keyword.
+/// Returns `true` when `shown` (following only reachable `Chosen` arms for
+/// literal Boolean conditions) contains a non-`"normal"` `font-variant-numeric`
+/// keyword.
 fn shown_uses_web_numeric_variant(shown: &Shown, meter: &Meter) -> bool {
     let mut stack = vec![shown];
     while let Some(node) = stack.pop() {
@@ -101,17 +102,22 @@ fn shown_uses_web_numeric_variant(shown: &Shown, meter: &Meter) -> bool {
         }
         match node {
             Shown::Keyword(word) if word != "normal" => return true,
-            Shown::Chosen { then, otherwise, .. } => {
-                stack.push(then);
-                stack.push(otherwise);
-            }
+            Shown::Chosen { condition, then, otherwise } => match condition.kind {
+                ExprKind::Boolean(true) => stack.push(then),
+                ExprKind::Boolean(false) => stack.push(otherwise),
+                _ => {
+                    stack.push(then);
+                    stack.push(otherwise);
+                }
+            },
             _ => {}
         }
     }
     false
 }
 
-/// Returns `true` when `shown` (including any `Chosen` arm) uses `Shown::InsetShadow`.
+/// Returns `true` when `shown` (following only reachable `Chosen` arms for
+/// literal Boolean conditions) uses `Shown::InsetShadow`.
 fn shown_uses_inset_shadow(shown: &Shown, meter: &Meter) -> bool {
     let mut stack = vec![shown];
     while let Some(node) = stack.pop() {
@@ -120,10 +126,14 @@ fn shown_uses_inset_shadow(shown: &Shown, meter: &Meter) -> bool {
         }
         match node {
             Shown::InsetShadow(_) => return true,
-            Shown::Chosen { then, otherwise, .. } => {
-                stack.push(then);
-                stack.push(otherwise);
-            }
+            Shown::Chosen { condition, then, otherwise } => match condition.kind {
+                ExprKind::Boolean(true) => stack.push(then),
+                ExprKind::Boolean(false) => stack.push(otherwise),
+                _ => {
+                    stack.push(then);
+                    stack.push(otherwise);
+                }
+            },
             _ => {}
         }
     }
@@ -139,37 +149,59 @@ enum AttributeSite {
 }
 
 /// Resolves the source site where a specific reachable value of `attr` was
-/// written (`is_disabled_part` selects `attr.lines.disabled` instead of
-/// `attr.lines.value`/`base`), skipping library-owned styles.
+/// written, checking style `:disabled` / `:checked` override lines BEFORE
+/// falling back to `AttributeFrom::Element` (since `Checker::placed` preserves
+/// `AttributeFrom::Element` when a style state part overrides an inline
+/// attribute), and skipping library-owned styles.
 fn attribute_site(
     program: &Checked,
     component_file: usize,
     element: &ElementDecl,
     attr: &AttributeDecl,
+    shown: &Shown,
     is_disabled_part: bool,
+    matcher: fn(&Shown, &Meter) -> bool,
+    meter: &Meter,
 ) -> Option<AttributeSite> {
-    let (site, file) = match attr.from {
-        AttributeFrom::Element => (AttributeSite::Exact(component_file, attr.span), component_file),
-        AttributeFrom::Style => {
-            let line = if is_disabled_part {
-                attr.lines.disabled
-            } else {
-                attr.lines.value.or_else(|| {
-                    if attr.lines.checked && attr.lines.base.is_none() {
-                        attr.lines.checked_line
-                    } else {
-                        None
-                    }
-                })
-            };
-            match line {
-                Some(line) => (AttributeSite::Exact(line.file, line.span), line.file),
-                None => (
-                    AttributeSite::ClassFallback(component_file, element.class.unwrap_or(element.span)),
-                    component_file,
-                ),
-            }
+    let fallback = || AttributeSite::ClassFallback(component_file, element.class.unwrap_or(element.span));
+    let (site, file) = if is_disabled_part {
+        match attr.lines.disabled {
+            Some(line) => (AttributeSite::Exact(line.file, line.span), line.file),
+            None => (fallback(), component_file),
         }
+    } else if let Some(line) = attr.lines.value {
+        (AttributeSite::Exact(line.file, line.span), line.file)
+    } else if attr.lines.checked {
+        match shown {
+            Shown::Chosen { condition, then, otherwise } => {
+                let then_hit = !matches!(condition.kind, ExprKind::Boolean(false)) && matcher(then, meter);
+                let base_hit = !matches!(condition.kind, ExprKind::Boolean(true)) && matcher(otherwise, meter);
+                match (then_hit, base_hit) {
+                    (true, false) => match attr.lines.checked_line {
+                        Some(line) => (AttributeSite::Exact(line.file, line.span), line.file),
+                        None => (fallback(), component_file),
+                    },
+                    (false, true) => {
+                        if attr.from == AttributeFrom::Element {
+                            (AttributeSite::Exact(component_file, attr.span), component_file)
+                        } else if let Some(line) = attr.lines.base {
+                            (AttributeSite::Exact(line.file, line.span), line.file)
+                        } else {
+                            (fallback(), component_file)
+                        }
+                    }
+                    _ => (fallback(), component_file),
+                }
+            }
+            _ => match attr.lines.checked_line {
+                Some(line) => (AttributeSite::Exact(line.file, line.span), line.file),
+                None => (fallback(), component_file),
+            },
+        }
+    } else if attr.from == AttributeFrom::Element {
+        (AttributeSite::Exact(component_file, attr.span), component_file)
+    } else {
+        (fallback(), component_file)
     };
     if program.files.get(file).is_some_and(crate::checked::SourceFile::is_library) {
         return None;
@@ -282,7 +314,16 @@ fn inspect_element(program: &Checked, component_file: usize, element: &ElementDe
         for (shown, is_disabled_part) in reachable.into_iter().flatten() {
             // unmetered: fixed two-element array (primary + optional conditional :disabled)
             if is_numeric && shown_uses_web_numeric_variant(shown, meter) {
-                if let Some(site) = attribute_site(program, component_file, element, attr, is_disabled_part) {
+                if let Some(site) = attribute_site(
+                    program,
+                    component_file,
+                    element,
+                    attr,
+                    shown,
+                    is_disabled_part,
+                    shown_uses_web_numeric_variant,
+                    meter,
+                ) {
                     record_attr(
                         site,
                         "`font-variant-numeric`",
@@ -292,7 +333,16 @@ fn inspect_element(program: &Checked, component_file: usize, element: &ElementDe
                 }
             } else if is_shadow
                 && shown_uses_inset_shadow(shown, meter)
-                && let Some(site) = attribute_site(program, component_file, element, attr, is_disabled_part)
+                && let Some(site) = attribute_site(
+                    program,
+                    component_file,
+                    element,
+                    attr,
+                    shown,
+                    is_disabled_part,
+                    shown_uses_inset_shadow,
+                    meter,
+                )
             {
                 record_attr(
                     site,
