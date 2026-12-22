@@ -409,6 +409,7 @@ impl AdmissionBudget {
 /// structural limits via [`PlanLimits::for_budget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanLimits {
+    pub budget: AdmissionBudget,
     pub max_plan_size: u32,
     pub max_props: u32,
     pub max_component_slots: u32,
@@ -425,6 +426,7 @@ impl PlanLimits {
     /// Strict mobile Experience limits (the default enforced by `Plan::load`).
     pub const fn mobile() -> Self {
         Self {
+            budget: AdmissionBudget::Mobile,
             max_plan_size: MAX_PLAN_SIZE,
             max_props: MAX_PROPS,
             max_component_slots: MAX_COMPONENT_SLOTS,
@@ -441,6 +443,7 @@ impl PlanLimits {
     /// Raised structural limits for desktop applications and first-party panels.
     pub const fn desktop() -> Self {
         Self {
+            budget: AdmissionBudget::Desktop,
             max_plan_size: MAX_PLAN_SIZE,
             max_props: DESKTOP_MAX_PROPS,
             max_component_slots: DESKTOP_MAX_COMPONENT_SLOTS,
@@ -456,7 +459,10 @@ impl PlanLimits {
 
     /// Structural limits for sandboxed Workspace Tools.
     pub const fn workspace_tool() -> Self {
-        Self::desktop()
+        Self {
+            budget: AdmissionBudget::WorkspaceTool,
+            ..Self::desktop()
+        }
     }
 
     /// Returns the structural [`PlanLimits`] for `budget`.
@@ -468,27 +474,35 @@ impl PlanLimits {
         }
     }
 
-    /// Returns the matching [`AdmissionBudget`] tier for these limits.
+    /// Returns the explicit [`AdmissionBudget`] tier for these limits.
     pub const fn budget(&self) -> AdmissionBudget {
-        if self.max_props <= MAX_PROPS
-            && self.max_component_slots <= MAX_COMPONENT_SLOTS
-            && self.max_component_actions <= MAX_COMPONENT_ACTIONS
-            && self.max_bindings <= MAX_BINDINGS
-            && self.max_regions <= MAX_REGIONS
-            && self.max_inputs <= MAX_INPUTS
-            && self.max_engine_events <= MAX_ENGINE_EVENTS
-            && self.max_view_depth <= MAX_VIEW_DEPTH
-            && self.max_instances <= MAX_INSTANCES
-        {
-            AdmissionBudget::Mobile
-        } else {
-            AdmissionBudget::Desktop
-        }
+        self.budget
     }
 }
 
 impl Default for PlanLimits {
     fn default() -> Self {
         Self::mobile()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_budget_round_trips_distinct_tiers() {
+        for budget in [
+            AdmissionBudget::Mobile,
+            AdmissionBudget::Desktop,
+            AdmissionBudget::WorkspaceTool,
+        ] {
+            assert_eq!(AdmissionBudget::parse(budget.as_str()), Some(budget));
+            assert_eq!(PlanLimits::for_budget(budget).budget(), budget);
+        }
+        assert_ne!(
+            PlanLimits::for_budget(AdmissionBudget::WorkspaceTool),
+            PlanLimits::for_budget(AdmissionBudget::Desktop)
+        );
     }
 }

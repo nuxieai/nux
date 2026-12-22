@@ -2504,7 +2504,8 @@ impl<'p> Emit<'p> {
             self.meter.charge(1);
             self.b.object(id, "")
         });
-        let holds_seated_child = (element.tag.text == "scroll"
+        let overflow_scrolls = super::look::overflow_scroll_direction(self.m(), element).is_some();
+        let holds_seated_child = ((element.tag.text == "scroll" || overflow_scrolls)
             && (holds_placed_use
                 || self.m().each(&element.children).any(|child| walk.created.any_in(child) || has_direct_children(self.m(), child))))
             || (element.select.is_some() && !element.children.is_empty())

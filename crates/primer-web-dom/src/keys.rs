@@ -413,7 +413,9 @@ pub fn css_property_for_key(key: u16) -> Option<&'static str> {
             Some("border-width")
         }
         PROP_TEXT_STYLE_FONT_SIZE => Some("font-size"),
-        PROP_CSS_ROW_GAP | PROP_CSS_COLUMN_GAP => Some("gap"),
+        PROP_CSS_ROW_GAP | PROP_CSS_ROW_GAP_PERCENT => Some("row-gap"),
+        PROP_CSS_COLUMN_GAP | PROP_CSS_COLUMN_GAP_PERCENT => Some("column-gap"),
+        PROP_CSS_Z_INDEX => Some("z-index"),
         PROP_FILTER_BLUR..=PROP_FILTER_DROP_SHADOW_COLOR => Some("filter"),
         PROP_BACKDROP_BLUR..=PROP_BACKDROP_SATURATE => Some("backdrop-filter"),
         _ => None,

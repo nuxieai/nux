@@ -955,6 +955,11 @@ struct Drawn {
     /// Its box: its layout style is found by it once written.
     at: u32,
     layout: u32,
+    /// When a non-`scroll` box uses `overflow-x`/`overflow-y` `"scroll"` or
+    /// `"auto"`, the inner scroll-content `LayoutCssStyle` that mirrors
+    /// container-inner layout properties (`flex-*`, `align-*`, `justify-*`,
+    /// `gap`) for native scrolling while `layout` stays intact for DOM CSS.
+    content_layout: Option<u32>,
     background: Option<u32>,
     /// Its outer shadow's color, feather and `BoxShadow` records.
     shadow: Option<(u32, u32, u32)>,
@@ -1077,6 +1082,7 @@ impl Drawn {
         Self {
             at,
             layout,
+            content_layout: None,
             background: None,
             shadow: None,
             box_filter: None,
@@ -5387,7 +5393,7 @@ impl<'p> Emit<'p> {
             }
         }
         self.hidden_host(board, keys, viewed, used, one.object, host)?;
-        let drawn = Drawn { at: host, layout: item, background: None, shadow: None, box_filter: None, border: DrawnBorder::None, text: None, paragraph: None, run: false, field: false, hint: None, hint_colored: false, marks: None, paints: None };
+        let drawn = Drawn { at: host, layout: item, content_layout: None, background: None, shadow: None, box_filter: None, border: DrawnBorder::None, text: None, paragraph: None, run: false, field: false, hint: None, hint_colored: false, marks: None, paints: None };
         let program = self.program;
         board.host_display.insert(host, if drawing.root.is_some() { DISPLAY_FLEX } else { DISPLAY_BLOCK });
         // Where its root element is placed is the host's ([`Fit`]): each
@@ -5862,6 +5868,58 @@ impl<'p> Emit<'p> {
         (content, constraint)
     }
 
+    /// Inner scroll-content box for a non-`scroll` container (`box`, `column`,
+    /// `row`, `stack`, etc.) with `overflow-x`/`overflow-y` `"scroll"` or
+    /// `"auto"`: preserves the container's own `display` and `flex-direction`
+    /// (rather than `DISPLAY_FLOW_ROOT`, which distinguishes explicit `<scroll>`
+    /// tags) while registering a native `ScrollConstraint` so wheel/drag
+    /// scrolling works on native clients.
+    fn overflow_scroll_content(
+        board: &mut element::Writing<'p>,
+        keys: &Keys,
+        viewport: u32,
+        direction: u32,
+        display: u32,
+        flex_direction: Option<&'static str>,
+        made: bool,
+    ) -> (u32, u32, u32) {
+        let parent_id = keys.get("ComponentBase::parentIdPropertyKey");
+        let content = board.push(keys.get("LayoutComponentBase"), vec![property(parent_id, V::Uint(viewport))]);
+        board.boxed(content);
+        let mut css = vec![
+            property(parent_id, V::Uint(content)),
+            property(keys.get("LayoutCssStyleBase::displayPropertyKey"), V::Uint(display)),
+            property(keys.get("LayoutCssStyleBase::boxSizingPropertyKey"), V::Uint(look::BORDER_BOX)),
+            property(keys.get("LayoutCssStyleBase::widthKindPropertyKey"), V::Uint(SIZE_PERCENT)),
+            property(keys.get("LayoutCssStyleBase::widthPercentPropertyKey"), V::Double(look::SCROLL_CONTENT_SIZE)),
+            property(keys.get("LayoutCssStyleBase::heightKindPropertyKey"), V::Uint(SIZE_PERCENT)),
+            property(keys.get("LayoutCssStyleBase::heightPercentPropertyKey"), V::Double(look::SCROLL_CONTENT_SIZE)),
+        ];
+        if let Some(dir) = flex_direction.and_then(|word| Keywords::Direction.value(word)) {
+            css.push(property(keys.get("LayoutCssStyleBase::flexDirectionPropertyKey"), V::Uint(dir)));
+        }
+        let content_layout = board.push(keys.get("LayoutCssStyleBase"), css);
+        let physics_key = keys.get("ScrollConstraintBase::physicsIdPropertyKey");
+        let physics = if made {
+            board.push(keys.get("ElasticScrollPhysicsBase"), vec![property(parent_id, V::Uint(content))])
+        } else {
+            look::SCROLL_PHYSICS
+        };
+        let constraint = board.push(
+            keys.get("ScrollConstraintBase"),
+            vec![
+                property(parent_id, V::Uint(content)),
+                property(keys.get("DraggableConstraintBase::directionValuePropertyKey"), V::Uint(direction)),
+                property(keys.get("ScrollConstraintBase::thresholdPropertyKey"), V::Double(look::SCROLL_THRESHOLD)),
+                property(physics_key, V::Uint(physics)),
+            ],
+        );
+        if made {
+            board.refers(constraint, physics_key);
+        }
+        (content, content_layout, constraint)
+    }
+
     /// A box of the compiler's own under `content`, for text that shares
     /// its box with other boxes, or that the engine looks for two boxes
     /// under a scroll constraint: a `scroll`'s own text, first in its
@@ -6323,10 +6381,16 @@ impl<'p> Emit<'p> {
             );
         }
 
-        // What a `scroll` holds, its own text and its elements alike, is
+        // What a `scroll` (or a container with `overflow-x`/`overflow-y`
+        // `"scroll"`/`"auto"`) holds, its own text and its elements alike, is
         // in its content box, which is what moves.
+        let overflow_scroll_dir = look::overflow_scroll_direction(self.m(), element);
+        if overflow_scroll_dir.is_some() {
+            board.scrolls = true;
+        }
         let mut scroll_content_local = None;
         let mut scroll_constraint_local = None;
+        let mut content_layout_local = None;
         let mut control_bound: Vec<(&'p str, Vec<(Target, bool)>)> = Vec::new();
         let mut control_texted: Option<Texted> = None;
         let holder = if scrolls {
@@ -6341,6 +6405,13 @@ impl<'p> Emit<'p> {
             if made_at.is_none() {
                 board.follow_sources.insert(element.span, constraint);
             }
+            content
+        } else if let Some(scroll_dir) = overflow_scroll_dir {
+            let (content, content_layout, constraint) =
+                Self::overflow_scroll_content(&mut writing, keys, at, scroll_dir, display, direction, made_at.is_some());
+            scroll_content_local = Some(content);
+            scroll_constraint_local = Some(constraint);
+            content_layout_local = Some(content_layout);
             content
         } else if element.tag.text == words::BUTTON && element.is_platform_island() {
             let visual = Self::platform_visual_wrapper(&mut writing, keys, at, direction);
@@ -6461,11 +6532,13 @@ impl<'p> Emit<'p> {
                     V::String(String::new())
                 }
             };
-            // A `scroll`'s own words are in a box of their own, first in
-            // its content box: the engine moves the boxes there.
-            let words = if scrolls { Self::words_box(&mut writing, keys, holder, false) } else { holder };
+            // A `scroll`'s (or overflow-scrollable container's) own words are
+            // in a box of their own, first in its content box: the engine moves
+            // the boxes there.
+            let has_scroll_box = scrolls || overflow_scroll_dir.is_some();
+            let words = if has_scroll_box { Self::words_box(&mut writing, keys, holder, false) } else { holder };
             let shows = writing.push(keys.get("TextBase"), vec![property(parent_id, V::Uint(words))]);
-            text_base = Some(if scrolls { words } else { shows });
+            text_base = Some(if has_scroll_box { words } else { shows });
             // The run names its style, written next.
             let style = writing.next().saturating_add(1);
             let style_key = keys.get("TextValueRunBase::styleIdPropertyKey");
@@ -7327,6 +7400,7 @@ impl<'p> Emit<'p> {
         let drawn = Drawn {
             at,
             layout,
+            content_layout: content_layout_local,
             background,
             shadow,
             box_filter,
@@ -8493,6 +8567,7 @@ impl<'p> Emit<'p> {
         let drawn = Drawn {
             at: run_id,
             layout: run_id,
+            content_layout: None,
             background: None,
             shadow: None,
             box_filter: None,
@@ -10183,6 +10258,23 @@ impl<'p> Emit<'p> {
                 for local_id in drawn.locals(aim.record).into_iter().flatten() { // unmetered: at most four border sides
                     board.put(local_id, key, held.clone());
                     targets.push((Target { local_id, property: key, kind: aim.kind }, false));
+                }
+                if aim.record == Record::Layout
+                    && let Some(content_layout) = drawn.content_layout
+                    && matches!(
+                        property.name,
+                        "flex-direction"
+                            | "justify-content"
+                            | "align-items"
+                            | "flex-wrap"
+                            | "align-content"
+                            | "gap"
+                            | "row-gap"
+                            | "column-gap"
+                    )
+                {
+                    board.put(content_layout, key, held.clone());
+                    targets.push((Target { local_id: content_layout, property: key, kind: aim.kind }, false));
                 }
             }
             if let Some(local_id) = drawn.hinted(aim.record) {

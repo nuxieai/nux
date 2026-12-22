@@ -2161,11 +2161,19 @@ impl<'a> Checker<'a> {
                 if let Some(cmd) = self.app_keyword_attr(file, name, words::app::COMMAND_NAMES, &attribute.value) {
                     app_command = Some((cmd, attribute.name.span));
                 }
-            } else if self.allow_hatches && name == words::app::HATCH {
-                app_hatch = self.app_hatch_attr(file, &attribute.value);
-            } else if self.allow_hatches && words::app::is_valid_data_attr_name(name) {
-                if let Some(attr) = self.app_data_attr(component, file, attribute) {
-                    app_data_attrs.push(attr);
+            } else if name == words::app::HATCH {
+                if self.allow_hatches {
+                    app_hatch = self.app_hatch_attr(file, &attribute.value);
+                } else {
+                    self.unknown_attribute(file, tag, &attribute.name);
+                }
+            } else if words::app::is_valid_data_attr_name(name) {
+                if self.allow_hatches {
+                    if let Some(attr) = self.app_data_attr(component, file, attribute) {
+                        app_data_attrs.push(attr);
+                    }
+                } else {
+                    self.unknown_attribute(file, tag, &attribute.name);
                 }
             } else if name == primer_plan::property::words::SUBMIT && input {
                 submit = self.press(component, &attribute.value);

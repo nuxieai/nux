@@ -15727,4 +15727,99 @@ component Home
         assert_ne!(step_path_key(&s1), step_path_key(&s2));
         assert_eq!(step_path_key(&[]), "");
     }
+
+    #[test]
+    fn universal_primer_features_mount_wrap_and_scroll_in_live_native_scene() {
+        let src = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Card
+  view
+    column width=200 height=400
+      box id="pop" popover="auto" width=100 height=40 box-shadow="inset 0 2 6 #00000040"
+        text "Popover"
+      button commandfor="dlg" command="show-modal" width=100 height=30
+        text "Open"
+      box id="dlg" width=100 height=40
+        text "Dialog"
+      row id="wrap_row" width=100 height=80 flex-wrap="wrap" align-content="flex-start"
+        box id="w1" width=60 height=30
+        box id="w2" width=60 height=30
+      column id="scroll_box" width=120 height=80 gap=8 overflow-y="scroll"
+        box id="s1" width=100 height=60 flex-shrink=0
+        box id="s2" width=100 height=60 flex-shrink=0
+        box id="s3" width=100 height=60 flex-shrink=0
+"##;
+        let built = build_empty(src, "opened");
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card = component_by_name(&built.plan, "Card");
+        let (_view, _nested, init_writes) =
+            nux_machine::component_view(&built.plan, card, &[], &[], env, place).expect("Card view");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("Card init ops");
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "universal_primer_features");
+
+        // Locate named boxes (`w1`, `w2`, `scroll_box`, `s1`) in the live scene tree.
+        let created_ids: Vec<u64> = init_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let find_named_box = |scene: &nux_engine::Scene, target: &str| -> nux_engine::ObjectRef {
+            for &cid in &created_ids {
+                let obj_ref = nux_engine::ObjectRef::Id(cid);
+                if let Some(node) = scene.resolve_ref(obj_ref)
+                    && scene.tree.kind(node) == nux_engine::tree::NodeKind::Box
+                    && scene.node_name(node) == Some(target)
+                {
+                    return obj_ref;
+                }
+            }
+            panic!("missing named box `{target}` in live scene");
+        };
+
+        let w1 = live_scene.layout_rect(find_named_box(&live_scene, "w1")).expect("w1 rect");
+        let w2 = live_scene.layout_rect(find_named_box(&live_scene, "w2")).expect("w2 rect");
+        assert!(
+            w2.y >= w1.y + 29.0,
+            "flex-wrap=\"wrap\" must wrap w2 onto a second row in native layout: w1={w1:?}, w2={w2:?}"
+        );
+
+        let sb_ref = find_named_box(&live_scene, "scroll_box");
+        let sb_rect = live_scene.layout_rect(sb_ref).expect("scroll_box rect");
+        let s1_ref = find_named_box(&live_scene, "s1");
+        let s1_node = live_scene.resolve_ref(s1_ref).expect("s1 node");
+        let s1_world_y_before = live_scene.transforms.world(s1_node)[5];
+        let scrolled = live_scene.scroll_wheel(
+            sb_rect.x + sb_rect.width * 0.5,
+            sb_rect.y + sb_rect.height * 0.5,
+            0.0,
+            40.0,
+        );
+        assert!(
+            scrolled,
+            "column with overflow-y=\"scroll\" must scroll under native wheel input (rect={sb_rect:?})"
+        );
+        live_scene.advance(0.016);
+        let s1_world_y_after = live_scene.transforms.world(s1_node)[5];
+        assert!(
+            (s1_world_y_before - s1_world_y_after - 40.0).abs() < 1.0,
+            "expected scroll_wheel(+40) to shift s1 up by 40px: before={s1_world_y_before}, after={s1_world_y_after}"
+        );
+    }
 }

@@ -1294,8 +1294,15 @@ fn compile_app_source(source: &str, host_modules: &[&str]) -> primer_web_dom::We
     let plan = primer_compile::emit(&checked, &header())
         .unwrap_or_else(|e| panic!("emit failed:\n{}", e.text(&[("main.pr", source)])));
     let prmp = encode_plan(plan.tables()).expect("encode_plan");
-    primer_web_dom::compile_prmp_bytes_for_budget(&prmp, primer_plan::AdmissionBudget::Desktop)
-        .expect("compile_prmp_bytes_for_budget")
+    primer_web_dom::compile_prmp_bytes_for_budget_with_options(
+        &prmp,
+        primer_plan::AdmissionBudget::Desktop,
+        &CompileOptions {
+            allow_host_features: true,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("compile_prmp_bytes_for_budget_with_options")
 }
 
 #[test]
@@ -1773,6 +1780,140 @@ component Screen
     assert!(bundle.module_js.contains("\"--pr-focus-outline\":"));
     assert!(bundle.styles_css.contains("outline: var(--pr-focus-outline, auto);"));
     assert!(bundle.styles_css.contains("color: var(--pr-hover-color, inherit);"));
+}
+
+#[test]
+fn profileless_round1_host_admission_transitions_and_local_modal_scoping() {
+    // 1. Host features (`hatch=`, `data-*`, `[modules]`) fail closed under default
+    //    `CompileOptions` (`allow_host_features: false`) even when fitting Mobile limits.
+    let hatch_src = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Screen()
+
+component Screen
+  view
+    box hatch="sel-bar" data-kind="primary"
+      text "Host bar"
+"#;
+    let hatch_opts = primer_compile::CheckOptions {
+        catalog: primer_compile::LibraryCatalog::EditorPanel,
+        budget: primer_plan::AdmissionBudget::Mobile,
+        host_features: primer_compile::HostFeatures {
+            allow_hatches: true,
+            allow_host_modules: false,
+            host_modules: &[],
+        },
+        ..primer_compile::CheckOptions::default()
+    };
+    let hatch_checked = primer_compile::check_with_options(&[("main.pr", hatch_src)], hatch_opts, "main.pr")
+        .expect("check hatch plan");
+    let hatch_plan = primer_compile::emit(&hatch_checked, &header()).expect("emit hatch plan");
+    let hatch_prmp = encode_plan(hatch_plan.tables()).expect("encode hatch plan");
+    let err = primer_web_dom::compile_prmp_bytes(&hatch_prmp)
+        .expect_err("default compile_prmp_bytes must reject host hatch/data-* without allow_host_features");
+    assert!(matches!(err, primer_web_dom::WebDomError::Unsupported(_)), "unexpected err: {err:?}");
+    let allowed = primer_web_dom::compile_prmp_bytes_with_options(
+        &hatch_prmp,
+        &CompileOptions {
+            allow_host_features: true,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("explicit allow_host_features must succeed");
+    assert!(allowed.module_js.contains("hatch("));
+
+    // 2. Independent `row-gap`/`column-gap` transitions, `z-index` transitions,
+    //    explicit `overflow-y="scroll"` vs `<scroll>`, and local modal ID scoping.
+    let universal_src = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Screen()
+
+component LocalDialog
+  view
+    column
+      button commandfor="details" command="show-modal"
+        text "Open local"
+      box id="details"
+        text "Local modal body"
+
+component UnrelatedPanel
+  view
+    box id="details"
+      text "Plain unrelated box"
+
+component Screen
+  state wide = false
+  state raised = false
+  view
+    column
+      row row-gap=(wide ? 12 : 4) column-gap=(wide ? 24 : 8) transition="row-gap 250ms ease, column-gap 1s ease"
+        text "A"
+        text "B"
+      box z-index=(raised ? 10 : 1) transition="z-index 250ms ease"
+        text "Layered"
+      box height=100 overflow-y="scroll"
+        text "Overflow scroll box"
+      scroll height=100
+        text "Explicit scroll element"
+      LocalDialog()
+      UnrelatedPanel()
+"#;
+    let plan = compile_source(&[("main.pr", universal_src)], "main.pr");
+    let bundle = compile_plan(&plan).expect("compile universal plan");
+    assert!(
+        bundle.styles_css.contains("row-gap 250ms ") && bundle.styles_css.contains("column-gap 1000ms "),
+        "expected independent row-gap and column-gap transitions in:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.styles_css.contains("z-index 250ms "),
+        "expected z-index transition in:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.styles_css.contains("overflow-y: scroll;"),
+        "explicit overflow-y=\"scroll\" on box must emit CSS scroll, not auto:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.module_js.contains("pr-scroll") && bundle.styles_css.contains("overflow-y: auto;"),
+        "expected pr-scroll + overflow-y: auto for explicit <scroll> element"
+    );
+    assert!(
+        !bundle.module_js.contains("pr-scroll pr-s5"),
+        "box with overflow-y=\"scroll\" must not receive the <scroll>-only pr-scroll base class:\n{}",
+        bundle.module_js
+    );
+    // LocalDialog turns its local `id="details"` into `<dialog>`, while UnrelatedPanel's
+    // `id="details"` stays a plain `<div>`.
+    assert_eq!(
+        bundle.module_js.matches("h(\"dialog\",").count(),
+        1,
+        "only LocalDialog's local `details` must become a <dialog>, not UnrelatedPanel's:\n{}",
+        bundle.module_js
+    );
 }
 
 #[test]
