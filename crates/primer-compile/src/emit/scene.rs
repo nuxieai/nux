@@ -1165,6 +1165,29 @@ impl Drawn {
         }
     }
 
+    /// Like [`Self::locals`], also mirroring container-inner layout properties
+    /// (`flex-*`, `justify-*`, `align-*`, `gap`, `row-gap`, `column-gap`) onto
+    /// `content_layout` when the element uses an overflow-scroll inner content box.
+    pub(super) fn locals_for_property(self, record: Record, property_name: &str) -> [Option<u32>; 4] {
+        if record == Record::Layout
+            && let Some(content_layout) = self.content_layout
+            && matches!(
+                property_name,
+                "flex-direction"
+                    | "justify-content"
+                    | "align-items"
+                    | "flex-wrap"
+                    | "align-content"
+                    | "gap"
+                    | "row-gap"
+                    | "column-gap"
+            )
+        {
+            return [Some(self.layout), Some(content_layout), None, None];
+        }
+        self.locals(record)
+    }
+
     /// Whether `record` is one of its records a property lands in: one it
     /// has ([`Self::local`]), or a text's color on a `symbol` with a paint
     /// that follows its `color`, which lands in each such paint. A drawing
@@ -10255,26 +10278,9 @@ impl<'p> Emit<'p> {
                 board.put_style(drawn.at, key, held);
                 targets.push((Target { local_id: drawn.at, property: key, kind: aim.kind }, true));
             } else {
-                for local_id in drawn.locals(aim.record).into_iter().flatten() { // unmetered: at most four border sides
+                for local_id in drawn.locals_for_property(aim.record, property.name).into_iter().flatten() { // unmetered: at most four border sides
                     board.put(local_id, key, held.clone());
                     targets.push((Target { local_id, property: key, kind: aim.kind }, false));
-                }
-                if aim.record == Record::Layout
-                    && let Some(content_layout) = drawn.content_layout
-                    && matches!(
-                        property.name,
-                        "flex-direction"
-                            | "justify-content"
-                            | "align-items"
-                            | "flex-wrap"
-                            | "align-content"
-                            | "gap"
-                            | "row-gap"
-                            | "column-gap"
-                    )
-                {
-                    board.put(content_layout, key, held.clone());
-                    targets.push((Target { local_id: content_layout, property: key, kind: aim.kind }, false));
                 }
             }
             if let Some(local_id) = drawn.hinted(aim.record) {

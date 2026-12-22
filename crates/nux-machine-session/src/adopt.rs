@@ -15731,6 +15731,10 @@ component Home
     #[test]
     fn universal_primer_features_mount_wrap_and_scroll_in_live_native_scene() {
         let src = r##"
+keyframes widen_gap
+  0% gap=4
+  100% gap=20
+
 routes nav
   card "/"
 
@@ -15746,8 +15750,9 @@ component App
       Card presentation="cover"
 
 component Card
+  state allow_scroll = false
   view
-    column width=200 height=400
+    column width=200 height=600
       box id="pop" popover="auto" width=100 height=40 box-shadow="inset 0 2 6 #00000040"
         text "Popover"
       button commandfor="dlg" command="show-modal" width=100 height=30
@@ -15761,6 +15766,15 @@ component Card
         box id="s1" width=100 height=60 flex-shrink=0
         box id="s2" width=100 height=60 flex-shrink=0
         box id="s3" width=100 height=60 flex-shrink=0
+      column id="hidden_x_auto_y" width=120 height=80 overflow-x="hidden"
+        box id="hx1" width=100 height=60 flex-shrink=0
+        box id="hx2" width=100 height=60 flex-shrink=0
+      column id="dyn_scroll" width=120 height=80 overflow-x="hidden" overflow-y=(allow_scroll ? "scroll" : "hidden")
+        box id="ds1" width=100 height=60 flex-shrink=0
+        box id="ds2" width=100 height=60 flex-shrink=0
+      column id="anim_scroll" width=120 height=80 overflow-y="auto" animation="widen_gap 300ms linear"
+        box id="as1" width=100 height=20 flex-shrink=0
+        box id="as2" width=100 height=20 flex-shrink=0
 "##;
         let built = build_empty(src, "opened");
         let env = nux_machine::Environment::default();
@@ -15820,6 +15834,47 @@ component Card
         assert!(
             (s1_world_y_before - s1_world_y_after - 40.0).abs() < 1.0,
             "expected scroll_wheel(+40) to shift s1 up by 40px: before={s1_world_y_before}, after={s1_world_y_after}"
+        );
+
+        // `overflow-x="hidden"` computes Y to `auto` per CSS Overflow 3 -> wheel scrolls Y.
+        let hx_rect = live_scene
+            .layout_rect(find_named_box(&live_scene, "hidden_x_auto_y"))
+            .expect("hidden_x_auto_y rect");
+        assert!(
+            live_scene.scroll_wheel(
+                hx_rect.x + hx_rect.width * 0.5,
+                hx_rect.y + hx_rect.height * 0.5,
+                0.0,
+                30.0,
+            ),
+            "column with overflow-x=\"hidden\" must compute Y to auto and scroll under wheel input (rect={hx_rect:?})"
+        );
+
+        // `overflow-y=(allow_scroll ? "scroll" : "hidden")` starts `hidden` -> wheel must NOT scroll.
+        let dyn_rect = live_scene
+            .layout_rect(find_named_box(&live_scene, "dyn_scroll"))
+            .expect("dyn_scroll rect");
+        assert!(
+            !live_scene.scroll_wheel(
+                dyn_rect.x + dyn_rect.width * 0.5,
+                dyn_rect.y + dyn_rect.height * 0.5,
+                0.0,
+                30.0,
+            ),
+            "column whose reactive overflow-y currently evaluates to hidden must not scroll under wheel input (rect={dyn_rect:?})"
+        );
+
+        // Animated `gap` on an `overflow-y="auto"` column must move `as2` further from `as1` as time advances.
+        let as1_ref = find_named_box(&live_scene, "as1");
+        let as2_ref = find_named_box(&live_scene, "as2");
+        let gap_before = live_scene.layout_rect(as2_ref).expect("as2").y
+            - (live_scene.layout_rect(as1_ref).expect("as1").y + 20.0);
+        live_scene.advance(0.15);
+        let gap_mid = live_scene.layout_rect(as2_ref).expect("as2 mid").y
+            - (live_scene.layout_rect(as1_ref).expect("as1 mid").y + 20.0);
+        assert!(
+            (gap_mid - gap_before - 8.0).abs() < 0.5,
+            "gap animation on overflow-y=\"auto\" column must animate content_layout spacing linearly (+8px over 150ms of 4px->20px/300ms): before={gap_before}, mid={gap_mid}"
         );
     }
 }

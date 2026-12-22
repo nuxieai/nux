@@ -1423,6 +1423,21 @@ impl LayoutTable {
         }
     }
 
+    /// Whether `id`'s computed CSS `overflow-x` and `overflow-y` permit user
+    /// scrolling `(scroll_x, scroll_y)` (`scroll` or `auto`, including `visible`
+    /// promoted to `auto` when the opposite axis is `hidden`, `scroll`, or
+    /// `auto` per CSS Overflow 3).
+    #[inline]
+    pub fn box_scroll_axes(&self, id: BoxId) -> (bool, bool) {
+        let ox = self.css_slot_value(id, keys::OVERFLOW_X) as u8;
+        let oy = self.css_slot_value(id, keys::OVERFLOW_Y) as u8;
+        let x_container = matches!(ox, 2..=4);
+        let y_container = matches!(oy, 2..=4);
+        let sx = matches!(ox, 3 | 4) || (ox == 0 && y_container);
+        let sy = matches!(oy, 3 | 4) || (oy == 0 && x_container);
+        (sx, sy)
+    }
+
     /// Whether `id`'s CSS `overflow-x` or `overflow-y` clips its children.
     pub fn box_clips_overflow(&self, id: BoxId) -> bool {
         let (cx, cy) = self.box_overflow_axes(id);

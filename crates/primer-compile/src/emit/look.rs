@@ -189,30 +189,77 @@ pub(super) fn overflow_scroll_direction(meter: &Meter, element: &ElementDecl) ->
     {
         return None;
     }
-    fn shown_scrolls(meter: &Meter, shown: &Shown) -> bool {
+    #[derive(Default, Clone, Copy)]
+    struct AxisFlags {
+        visible: bool,
+        hidden: bool,
+        scroll_or_auto: bool,
+    }
+    fn scan_overflow(meter: &Meter, shown: &Shown, flags: &mut AxisFlags) {
         meter.charge(1);
         match shown {
-            Shown::Keyword(w) => matches!(w.as_str(), "scroll" | "auto"),
-            Shown::Fixed(Expr { kind: ExprKind::Text(w), .. }) => matches!(w.as_str(), "scroll" | "auto"),
-            Shown::Chosen { then, otherwise, .. } => shown_scrolls(meter, then) || shown_scrolls(meter, otherwise),
-            Shown::Bound(_) => true,
-            _ => false,
+            Shown::Keyword(w) => match w.as_str() {
+                "visible" => flags.visible = true,
+                "hidden" => flags.hidden = true,
+                "scroll" | "auto" => flags.scroll_or_auto = true,
+                _ => {}
+            },
+            Shown::Fixed(Expr { kind: ExprKind::Text(w), .. }) => match w.as_str() {
+                "visible" => flags.visible = true,
+                "hidden" => flags.hidden = true,
+                "scroll" | "auto" => flags.scroll_or_auto = true,
+                _ => {}
+            },
+            Shown::Unset => flags.visible = true,
+            Shown::Chosen { then, otherwise, .. } => {
+                scan_overflow(meter, then, flags);
+                scan_overflow(meter, otherwise, flags);
+            }
+            Shown::Bound(_) => {
+                flags.visible = true;
+                flags.hidden = true;
+                flags.scroll_or_auto = true;
+            }
+            _ => {}
         }
     }
-    let mut scroll_x = false;
-    let mut scroll_y = false;
+    let mut x = AxisFlags::default();
+    let mut y = AxisFlags::default();
+    let mut saw_x = false;
+    let mut saw_y = false;
     for attr in meter.each(&element.attributes) {
-        let axis = match attr.name.text.as_str() {
-            "overflow-x" => &mut scroll_x,
-            "overflow-y" => &mut scroll_y,
-            _ => continue,
-        };
-        if shown_scrolls(meter, &attr.value)
-            || attr.disabled.as_ref().is_some_and(|d| shown_scrolls(meter, d))
-        {
-            *axis = true;
+        match attr.name.text.as_str() {
+            "overflow-x" => {
+                saw_x = true;
+                scan_overflow(meter, &attr.value, &mut x);
+                if let Some(d) = &attr.disabled {
+                    scan_overflow(meter, d, &mut x);
+                }
+            }
+            "overflow-y" => {
+                saw_y = true;
+                scan_overflow(meter, &attr.value, &mut y);
+                if let Some(d) = &attr.disabled {
+                    scan_overflow(meter, d, &mut y);
+                }
+            }
+            _ => {}
         }
     }
+    // Unspecified axes default to `visible` (or `clip` on replaced elements,
+    // which already returned `None` above).
+    if !saw_x {
+        x.visible = true;
+    }
+    if !saw_y {
+        y.visible = true;
+    }
+    // CSS Overflow 3: `hidden`, `scroll`, or `auto` on either axis promotes
+    // `visible` on the other axis to `auto` (user-scrollable).
+    let x_container = x.hidden || x.scroll_or_auto;
+    let y_container = y.hidden || y.scroll_or_auto;
+    let scroll_x = x.scroll_or_auto || (x.visible && y_container);
+    let scroll_y = y.scroll_or_auto || (y.visible && x_container);
     match (scroll_x, scroll_y) {
         (true, true) => Some(SCROLL_BOTH),
         (true, false) => Some(SCROLL_HORIZONTAL),

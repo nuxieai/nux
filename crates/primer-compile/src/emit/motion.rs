@@ -1438,7 +1438,7 @@ impl<'p> Emit<'p> {
                 if aim.record == Record::Style {
                     places.push((Aimed::StyleOf(drawn.at), aim.kind));
                 } else {
-                    let locals = drawn.locals(aim.record);
+                    let locals = drawn.locals_for_property(aim.record, property.name);
                     let mut any = false;
                     for local_id in locals.into_iter().flatten() { // unmetered: at most four border sides
                         places.push((Aimed::Record(local_id), aim.kind));
@@ -4858,7 +4858,7 @@ impl<'p> Emit<'p> {
                         places.push((drawn.at, pos, aim.kind));
                     }
                 } else {
-                    for local_id in drawn.locals(aim.record).into_iter().flatten() { // unmetered: at most four border sides
+                    for local_id in drawn.locals_for_property(aim.record, property.name).into_iter().flatten() { // unmetered: at most four border sides
                         if let Some(pos) = local_id.checked_sub(base) {
                             places.push((local_id, pos, aim.kind));
                         }
