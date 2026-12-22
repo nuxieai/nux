@@ -30,34 +30,28 @@ use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
 use crate::video::VideoTable;
 
-/// Reserved `profile = "app"` CSS `cursor` keyword property on `LayoutCssStyle`.
+/// Reserved extended CSS `cursor` keyword property on `LayoutCssStyle`.
 pub const PROP_APP_CURSOR_STYLE: u16 = 64020;
-/// Reserved `profile = "app"` CSS `backdrop-blur` points property on `LayoutCssStyle`.
+/// Reserved extended CSS `backdrop-blur` points property on `LayoutCssStyle`.
 pub const PROP_APP_BACKDROP_BLUR: u16 = 64021;
-/// Reserved `profile = "app"` CSS `font-variant-numeric` keyword on `LayoutCssStyle`.
+/// Reserved extended CSS `font-variant-numeric` keyword on `LayoutCssStyle`.
 pub const PROP_APP_FONT_VARIANT_NUMERIC: u16 = 64022;
-/// Reserved `profile = "app"` CSS `flex-wrap` keyword on `LayoutCssStyle`.
+/// Reserved extended CSS `flex-wrap` keyword on `LayoutCssStyle`.
 pub const PROP_APP_FLEX_WRAP: u16 = 64024;
-/// Reserved `profile = "app"` CSS `align-content` keyword on `LayoutCssStyle`.
+/// Reserved extended CSS `align-content` keyword on `LayoutCssStyle`.
 pub const PROP_APP_ALIGN_CONTENT: u16 = 64025;
-/// Reserved `profile = "app"` CSS `overflow-x` keyword on `LayoutCssStyle`.
-pub const PROP_APP_OVERFLOW_X: u16 = 64026;
-/// Reserved `profile = "app"` CSS `overflow-y` keyword on `LayoutCssStyle`.
-pub const PROP_APP_OVERFLOW_Y: u16 = 64027;
-/// Reserved `profile = "app"` CSS `z-index` text property on `LayoutCssStyle`.
-pub const PROP_APP_Z_INDEX: u16 = 64028;
-/// Reserved `profile = "app"` `:hover` `background-color` (ARGB) on `LayoutCssStyle`.
+/// Reserved extended `:hover` `background-color` (ARGB) on `LayoutCssStyle`.
 pub const PROP_APP_HOVER_BACKGROUND_COLOR: u16 = 64030;
-/// Reserved `profile = "app"` `:hover` `opacity` (`0.0..=1.0`, `< 0` clears) on `LayoutCssStyle`.
+/// Reserved extended `:hover` `opacity` (`0.0..=1.0`, `< 0` clears) on `LayoutCssStyle`.
 pub const PROP_APP_HOVER_OPACITY: u16 = 64031;
-/// Reserved `profile = "app"` `:hover` text `color` (ARGB) on `LayoutCssStyle`.
+/// Reserved extended `:hover` text `color` (ARGB) on `LayoutCssStyle`.
 pub const PROP_APP_HOVER_COLOR: u16 = 64032;
-/// Reserved `profile = "app"` `:hover` `border-color` (ARGB) on `LayoutCssStyle`.
+/// Reserved extended `:hover` `border-color` (ARGB) on `LayoutCssStyle`.
 pub const PROP_APP_HOVER_BORDER_COLOR: u16 = 64033;
-/// Reserved `profile = "app"` `:focus-visible` ring color (ARGB) on `LayoutCssStyle`.
+/// Reserved extended `:focus-visible` ring color (ARGB) on `LayoutCssStyle`.
 pub const PROP_APP_FOCUS_RING_COLOR: u16 = 64035;
 
-/// Desktop pointer cursor keyword matching Primer's `profile = "app"` vocabulary.
+/// Pointer cursor keyword matching Primer's `cursor` property vocabulary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum CursorStyle {
@@ -1406,9 +1400,9 @@ impl LayoutTable {
     pub fn box_overflow_axes(&self, id: BoxId) -> (bool, bool) {
         let ox = self.css_slot_value(id, keys::OVERFLOW_X) as u8;
         let oy = self.css_slot_value(id, keys::OVERFLOW_Y) as u8;
-        // 0 = visible; 1 = clip, 2 = hidden, 3 = scroll.
-        // CSS Overflow 3: `scroll` on either axis promotes `visible` on the other to `auto` (clips).
-        if ox == 3 || oy == 3 {
+        // 0 = visible; 1 = clip, 2 = hidden, 3 = scroll, 4 = auto.
+        // CSS Overflow 3: `scroll` or `auto` on either axis promotes `visible` on the other to `auto` (clips).
+        if ox == 3 || oy == 3 || ox == 4 || oy == 4 {
             (true, true)
         } else {
             (ox != 0, oy != 0)

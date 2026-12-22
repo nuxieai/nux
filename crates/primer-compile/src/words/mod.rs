@@ -71,10 +71,14 @@ pub const LOOK_INITIAL: &[(&str, &str)] = &[
     ("margin-bottom", "0"),
     ("margin-left", "0"),
     ("gap", "0"),
+    ("row-gap", "0"),
+    ("column-gap", "0"),
     ("flex", "auto"),
     ("flex-direction", "column"),
     ("justify-content", "normal"),
     ("align-items", "normal"),
+    ("flex-wrap", "nowrap"),
+    ("align-content", "normal"),
     ("background-color", "#00000000"),
     (BACKGROUND_IMAGE, NONE),
     (BOX_SHADOW, NONE),
@@ -113,6 +117,7 @@ pub const LOOK_INITIAL: &[(&str, &str)] = &[
     (TEXT_OVERFLOW, "clip"),
     (WHITE_SPACE, "normal"),
     (TEXT_TRANSFORM, NONE),
+    (FONT_VARIANT_NUMERIC, "normal"),
     ("min-width", "auto"),
     ("min-height", "auto"),
     ("max-width", "auto"),
@@ -126,12 +131,16 @@ pub const LOOK_INITIAL: &[(&str, &str)] = &[
     ("right", "auto"),
     ("bottom", "auto"),
     ("left", "auto"),
+    ("z-index", "auto"),
     (TRANSLATE, "0 0"),
     (ROTATE, "0"),
     (SCALE, "1"),
     (TRANSITION, NONE),
     (VISIBILITY, "visible"),
     (OVERFLOW, "visible"),
+    ("overflow-x", "visible"),
+    ("overflow-y", "visible"),
+    ("cursor", "default"),
 ];
 
 /// Text-only look properties (refused on elements that show no text).
@@ -148,10 +157,20 @@ const TEXT_ONLY_LOOKS: &[&str] = &[
     TEXT_OVERFLOW,
     WHITE_SPACE,
     TEXT_TRANSFORM,
+    FONT_VARIANT_NUMERIC,
 ];
 
 /// Flex-container layout properties.
-const FLEX_CONTAINER_LOOKS: &[&str] = &["flex-direction", "justify-content", "align-items", "gap"];
+const FLEX_CONTAINER_LOOKS: &[&str] = &[
+    "flex-direction",
+    "justify-content",
+    "align-items",
+    "flex-wrap",
+    "align-content",
+    "gap",
+    "row-gap",
+    "column-gap",
+];
 
 /// Drawn view tags (the language's drawn tags plus library `canvas`, `shader`, `model3d`, `scene3d`).
 const DRAWN_VIEW_TAGS: &[&str] = &[
@@ -166,7 +185,16 @@ pub fn look_initial(tag: &str, property: &str) -> Option<&'static str> {
     match (tag, property) {
         ("row", "flex-direction") => Some("row"),
         (SPACER, "flex-grow") => Some("1"),
-        (IMAGE | SYMBOL | SVG | crate::library::CANVAS | crate::library::SHADER | crate::library::MODEL3D | crate::library::SCENE3D, OVERFLOW) => Some("clip"),
+        (
+            IMAGE
+            | SYMBOL
+            | SVG
+            | crate::library::CANVAS
+            | crate::library::SHADER
+            | crate::library::MODEL3D
+            | crate::library::SCENE3D,
+            OVERFLOW | "overflow-x" | "overflow-y",
+        ) => Some("clip"),
         _ => LOOK_INITIAL.iter().find(|(name, _)| *name == property).map(|(_, value)| *value), // unmetered: fixed table
     }
 }
@@ -333,7 +361,7 @@ macro_rules! animation_cue_word {
 }
 
 /// The parts a style holds, each written `:` and its name.
-pub(crate) const STYLE_PARTS: &[&str] = &[DISABLED, CHECKED, ACTIVE];
+pub(crate) const STYLE_PARTS: &[&str] = &[DISABLED, CHECKED, ACTIVE, app::HOVER, app::FOCUS_VISIBLE];
 
 /// The style properties a component used in a view takes where it has no
 /// prop of that name: where it is placed in what holds it, its sizes and

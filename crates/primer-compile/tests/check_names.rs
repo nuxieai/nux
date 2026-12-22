@@ -249,6 +249,11 @@ fn refused_as(site: Site, kind: Kind) -> &'static str {
     if shipped(site, kind).is_some() {
         return "use.missing";
     }
+    if site == Site::Call && kind == Kind::Word("map") {
+        // `map` is also a built-in call (`map(xs, x => …)`), so `map()` is
+        // refused for its arguments rather than as an unknown name.
+        return "syntax.expected";
+    }
     if site != Site::Type && !in_values(kind) {
         return "name.unknown";
     }

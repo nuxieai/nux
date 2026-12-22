@@ -96,15 +96,15 @@ pub enum Wrong<E> {
 
 type Read<T, E> = Result<T, Problem<E>>;
 
-/// `text` read as one `box-shadow` or `none`, refusing `inset` (customer
-/// `profile = "experience"`).
+/// `text` read as one outer `box-shadow` or `none`, refusing `inset` (used by
+/// runtime paths that store the `inset` flag separately via `PROP_SHADOW_INSET`).
 pub fn read<C, E>(text: &str, color: impl FnMut(&str, Range<usize>) -> Result<C, E>) -> Read<Parsed<C>, E> {
     let (parsed, _) = read_inner(text, false, color)?;
     Ok(parsed)
 }
 
-/// `text` read as one `box-shadow` or `none`, allowing an `inset` keyword
-/// (`profile = "app"`). Returns `(parsed, inset)`.
+/// `text` read as one `box-shadow` or `none`, allowing an optional `inset`
+/// keyword. Returns `(parsed, inset)`.
 pub fn read_allowing_inset<C, E>(text: &str, color: impl FnMut(&str, Range<usize>) -> Result<C, E>) -> Read<(Parsed<C>, bool), E> {
     read_inner(text, true, color)
 }

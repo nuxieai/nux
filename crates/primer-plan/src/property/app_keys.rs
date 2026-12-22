@@ -1,9 +1,9 @@
 //! Reserved object type and property keys (`64000..=64099`) used by
-//! `profile = "app"` targets (`primer-compile` and `primer-web-dom`).
+//! extended Primer styling, overlays, and host escape hatches (`primer-compile`
+//! and `primer-web-dom`).
 //!
-//! These keys sit outside the engine's published schema range and carry
-//! zero changes to `PLAN_FORMAT_VERSION` (`30`) or customer `experience`
-//! plans.
+//! These keys sit outside the engine's published schema range and require zero
+//! changes to `PLAN_FORMAT_VERSION` (`36`).
 
 /// Child object marking a registered host module tag (e.g. `<nuxie-canvas>`)
 /// attached under its root `LayoutComponent`.
@@ -30,14 +30,8 @@ pub const PROP_FONT_VARIANT_NUMERIC: u16 = 64022;
 pub const PROP_BOX_SHADOW_INSET: u16 = 64023;
 /// CSS `flex-wrap` keyword (`"nowrap"` | `"wrap"` | `"wrap-reverse"`) on `LayoutCssStyle`.
 pub const PROP_FLEX_WRAP: u16 = 64024;
-/// CSS `align-content` keyword on `LayoutCssStyle` (isolated from `profile = "experience"` `Keywords::Justify`).
+/// CSS `align-content` keyword on `LayoutCssStyle`.
 pub const PROP_ALIGN_CONTENT: u16 = 64025;
-/// CSS `overflow-x` keyword on `LayoutCssStyle` (isolated from `profile = "experience"` `Keywords::Overflow`).
-pub const PROP_OVERFLOW_X: u16 = 64026;
-/// CSS `overflow-y` keyword on `LayoutCssStyle` (isolated from `profile = "experience"` `Keywords::Overflow`).
-pub const PROP_OVERFLOW_Y: u16 = 64027;
-/// CSS `z-index` (`"auto"` or integer text) on `LayoutCssStyle` so conditional styles restore `auto`.
-pub const PROP_Z_INDEX: u16 = 64028;
 
 /// `:hover` `background-color` (ARGB `Color`) on `LayoutCssStyle`.
 pub const PROP_HOVER_BACKGROUND_COLOR: u16 = 64030;

@@ -52,6 +52,8 @@ pub use publication::{
 };
 pub use scripted_resource_compiler::{RstbTargetProfile, ShaderGeometryKind, ShaderHookKind};
 pub use nux_machine::{HOLDOUT_VARIANT_ID, PlanExperiment, PlanExperimentVariant};
+pub use primer_compile::{HostFeatures, LibraryCatalog};
+pub use primer_plan::AdmissionBudget;
 pub use primer_plan::Goal;
 /// A file the views draw, as [`Built::scene_assets`] lists them.
 pub use primer_plan::SceneAsset;
@@ -1159,12 +1161,12 @@ pub fn compile_with_media(folder: &Folder<'_>, media: &[ResolvedMedia<'_>]) -> C
 pub struct CompileOptions<'a> {
     pub media: &'a [ResolvedMedia<'a>],
     pub packages: ExternalPackages<'a>,
-    /// Enforces the standalone compile-time gate (`--standalone` / `platform = "standalone"`).
-    pub standalone: bool,
-    /// Enables `profile = "app"` language and UI-kit library extensions.
-    pub app_profile: bool,
-    /// Registered custom host module tag names from `nux.toml` `[modules]`.
-    pub host_modules: &'a [&'a str],
+    /// Closed library catalog selecting cloud vs standalone mode and admissible libraries.
+    pub catalog: LibraryCatalog,
+    /// Structural admission budget (`Mobile`, `Desktop`, `WorkspaceTool`).
+    pub budget: AdmissionBudget,
+    /// Trusted host-only escape hatches (`hatch=`, `data-*`, and `[modules]`).
+    pub host_features: HostFeatures<'a>,
 }
 
 /// Like [`compile_with_media`], handing configured external `.pr` declaration
@@ -1239,9 +1241,9 @@ fn compile_with_options_inner(
             drawings: folder.drawings,
             media: options.media,
             external: options.packages,
-            standalone: options.standalone,
-            app_profile: options.app_profile,
-            host_modules: options.host_modules,
+            catalog: options.catalog,
+            budget: options.budget,
+            host_features: options.host_features,
             ..CheckOptions::default()
         },
         folder.root,

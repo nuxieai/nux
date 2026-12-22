@@ -1291,10 +1291,6 @@ fn place(by: Written) -> Case {
         W::PartSelection => Row::main("view.part", beside_title("      text \"Hi\"\n        ::selection\n          color=#000000\n"))
             .or(&[("        ::selection\n          color=#000000\n", "")])
             .into(),
-        W::OverflowAxis => Row::main("style.property", beside_title("      box overflow-x=\"hidden\"\n"))
-            .or(&[("overflow-x=\"hidden\"", "overflow=\"hidden\"")])
-            .or(&[("box overflow-x=\"hidden\"", "scroll height=200")])
-            .into(),
         W::LineClampAttribute => Case::Rows(vec![
             Row::main("view.unknown_attribute", beside_title("      text \"Welcome to Stillwater Pro.\" lines=2\n"))
                 .what("lines")
@@ -3065,7 +3061,7 @@ fn general_rows() -> Vec<(&'static str, Row)> {
         ("test.devices", kind_row("test.devices").or(&[("  on watch\n", "  on ipad\n")])),
         ("view.event", kind_row("view.event").or(&[("change=close", "press=close")])),
         ("style.unknown_property", kind_row("style.unknown_property").or(&[("colour=#151c1f", "background-color=#151c1f")])),
-        ("style.property", kind_row("style.property").or(&[("z-index=1", "border-width=4")])),
+        ("style.property", kind_row("style.property").or(&[("box-sizing=\"border-box\"", "border-width=4")])),
         ("color.dark_word", kind_row("color.dark_word").or(&[("#432D25 dark #F3E9E0", "\"light-dark(#432D25, #F3E9E0)\"")])),
         ("color.light_dark", kind_row("color.light_dark").or(&[("light-dark(#16211d)", "light-dark(#16211d, #eef3f1)")])),
         ("color_scheme.value", kind_row("color_scheme.value").or(&[("color-scheme=shade", "color-scheme=\"dark\"")])),

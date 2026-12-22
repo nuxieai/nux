@@ -103,6 +103,8 @@ pub(crate) mod internal {
     pub(crate) use super::border::BORDER_WIDTH_SIDES;
     pub(crate) use super::filter::BACKDROP_FILTER;
     pub(crate) use super::filter::FILTER;
+    pub(crate) use super::flex::ALIGN_CONTENT_WORDS;
+    pub(crate) use super::flex::FLEX_WRAP_WORDS;
     pub(crate) use super::motion::MILLISECONDS;
     pub(crate) use super::motion::NORMAL_DIRECTION;
     pub(crate) use super::motion::SECONDS;
@@ -113,6 +115,8 @@ pub(crate) mod internal {
     pub(crate) use super::shadow::BOX_SHADOW;
     pub(crate) use super::text::FACE_SUFFIXES;
     pub(crate) use super::text::FONT_SIZE;
+    pub(crate) use super::text::FONT_VARIANT_NUMERIC;
+    pub(crate) use super::text::FONT_VARIANT_NUMERIC_WORDS;
     pub(crate) use super::text::FONT_WEIGHT;
     pub(crate) use super::text::STYLE_WORDS;
     pub(crate) use super::text::TEXT_DECORATION;
@@ -126,6 +130,8 @@ pub(crate) mod internal {
     pub(crate) use super::text::WHITE_SPACE;
     pub(crate) use super::text::WHITE_SPACE_WORDS;
     pub(crate) use super::visibility::COLLAPSE;
+    pub(crate) use super::visibility::CURSOR_WORDS;
+    pub(crate) use super::visibility::OVERFLOW_AXIS_WORDS;
     pub(crate) use super::visibility::OVERFLOW_SCROLL_WORDS;
     pub(crate) use super::visibility::OVERFLOW_WORDS;
     pub(crate) use super::visibility::VISIBILITY_WORDS;
@@ -151,7 +157,6 @@ pub(crate) const EXTRA_STYLE_SLICES: &[&[&str]] = &[
     border::EXTRA_STYLE_PROPERTIES,
     box_layout::EXTRA_STYLE_PROPERTIES,
     flex::EXTRA_STYLE_PROPERTIES,
-    opacity::EXTRA_STYLE_PROPERTIES,
     sizing::EXTRA_STYLE_PROPERTIES,
     text::EXTRA_STYLE_PROPERTIES,
     visibility::EXTRA_STYLE_PROPERTIES,

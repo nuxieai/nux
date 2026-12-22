@@ -29,11 +29,11 @@ use crate::{WasmIslandNode, WebDomError};
 /// Validates that every `HandlerRow` attached to a non-island DOM element uses
 /// an event kind lowered by `primer-web-dom` (rather than silently dropping
 /// gesture handlers such as `swiperight` / `swipeleft` / `swipeup` / `swipedown`).
-pub(crate) fn validate_supported_view_handlers(tables: &Tables, app_profile: bool) -> Result<(), WebDomError> {
+pub(crate) fn validate_supported_view_handlers(tables: &Tables) -> Result<(), WebDomError> {
     let empty_modals = BTreeSet::new();
     for (idx, comp) in tables.components.iter().enumerate() {
         let comp_id = ComponentId(u32::try_from(idx).unwrap_or(0));
-        let comp_idx = ComponentIndex::build(tables, comp_id, comp, &empty_modals, app_profile);
+        let comp_idx = ComponentIndex::build(tables, comp_id, comp, &empty_modals);
         let is_complex_animator = tables
             .motions
             .iter()
@@ -135,12 +135,12 @@ pub(crate) fn validate_supported_view_handlers(tables: &Tables, app_profile: boo
             if detect_canvas_island_object(objects).is_some() {
                 continue;
             }
-            let supported = if app_profile && detect_host_module_tag(tables, objects).is_some() {
+            let supported = if detect_host_module_tag(tables, objects).is_some() {
                 is_host_module_event(ev_name)
                     || is_app_desktop_event(ev_name)
                     || ev_name == primer_plan::TAP_EVENT
             } else if let Some(island) = comp_idx.island_for_element(el_id) {
-                (app_profile && is_app_desktop_event(ev_name))
+                is_app_desktop_event(ev_name)
                     || match island.control_kind {
                         IslandRow::CONTROL_INPUT => matches!(
                             ev_name,
@@ -159,9 +159,9 @@ pub(crate) fn validate_supported_view_handlers(tables: &Tables, app_profile: boo
                     || o.kind == keys::TYPE_SHAPE
                     || o.kind == keys::TYPE_POINTS_PATH
             }) {
-                app_profile && is_app_desktop_event(ev_name)
+                is_app_desktop_event(ev_name)
             } else if objects.iter().any(|o| o.kind == keys::TYPE_VIDEO) {
-                (app_profile && is_app_desktop_event(ev_name))
+                is_app_desktop_event(ev_name)
                     || matches!(
                         ev_name,
                         words::VIDEO_ENDED
@@ -171,7 +171,7 @@ pub(crate) fn validate_supported_view_handlers(tables: &Tables, app_profile: boo
                             | words::VIDEO_DURATIONCHANGE
                     )
             } else {
-                ev_name == primer_plan::TAP_EVENT || (app_profile && is_app_desktop_event(ev_name))
+                ev_name == primer_plan::TAP_EVENT || is_app_desktop_event(ev_name)
             };
             if !supported {
                 return Err(WebDomError::Unsupported(format!(
@@ -373,26 +373,23 @@ pub fn emit_components(
     css: &mut CssEmitter,
     collector: &mut ViewManifestCollector,
     ctx: &mut EmitCtx,
-    app_profile: bool,
 ) -> String {
     let mut plan_modal_targets: BTreeSet<&str> = BTreeSet::new();
-    if app_profile {
-        for el in &tables.elements {
-            let css_consts = layout_css_consts(tables, element_objects(tables, el));
-            if let Some(target) = find_text(tables, css_consts, keys::PROP_COMMAND_FOR) {
-                if matches!(
-                    find_text(tables, css_consts, keys::PROP_COMMAND_NAME),
-                    Some("show-modal" | "close")
-                ) {
-                    plan_modal_targets.insert(target);
-                }
+    for el in &tables.elements {
+        let css_consts = layout_css_consts(tables, element_objects(tables, el));
+        if let Some(target) = find_text(tables, css_consts, keys::PROP_COMMAND_FOR) {
+            if matches!(
+                find_text(tables, css_consts, keys::PROP_COMMAND_NAME),
+                Some("show-modal" | "close")
+            ) {
+                plan_modal_targets.insert(target);
             }
         }
     }
     let mut out = String::new();
     for (idx, comp) in tables.components.iter().enumerate() {
         let comp_id = ComponentId(u32::try_from(idx).unwrap_or(0));
-        emit_component(tables, comp_id, comp, &plan_modal_targets, app_profile, css, collector, ctx, &mut out);
+        emit_component(tables, comp_id, comp, &plan_modal_targets, css, collector, ctx, &mut out);
     }
     out
 }
@@ -459,9 +456,6 @@ struct ComponentIndex<'a> {
     /// `command="close"` (either locally or from another component in the plan),
     /// emitted as native `<dialog>` elements.
     modal_target_ids: BTreeSet<&'a str>,
-    /// Whether `profile = "app"` lowering is active (`false` preserves
-    /// byte-identical `profile = "experience"` output).
-    app_profile: bool,
 }
 
 impl<'a> ComponentIndex<'a> {
@@ -470,7 +464,6 @@ impl<'a> ComponentIndex<'a> {
         comp_id: ComponentId,
         comp: &'a ComponentRow,
         plan_modal_targets: &BTreeSet<&'a str>,
-        app_profile: bool,
     ) -> Self {
         let comp_name = tables.string(comp.name).unwrap_or("Component");
         let mut idx = Self {
@@ -489,7 +482,6 @@ impl<'a> ComponentIndex<'a> {
             obj_inputs: BTreeMap::new(),
             scoped_overlay_ids: BTreeSet::new(),
             modal_target_ids: BTreeSet::new(),
-            app_profile,
         };
 
         let mut local_ids: BTreeSet<&'a str> = BTreeSet::new();
@@ -501,21 +493,19 @@ impl<'a> ComponentIndex<'a> {
             }
             let el_id = ElementId(u32::try_from(e_i).unwrap_or(0));
             let objs = element_objects(tables, el);
-            if app_profile {
-                if let Some(root) = objs.first() {
-                    if let Some(name) = find_text(tables, object_constants(tables, root), keys::PROP_COMPONENT_NAME) {
-                        if !name.is_empty() {
-                            local_ids.insert(name);
-                        }
+            if let Some(root) = objs.first() {
+                if let Some(name) = find_text(tables, object_constants(tables, root), keys::PROP_COMPONENT_NAME) {
+                    if !name.is_empty() {
+                        local_ids.insert(name);
                     }
                 }
-                let css_consts = layout_css_consts(tables, objs);
-                if let Some(target) = find_text(tables, css_consts, keys::PROP_POPOVER_TARGET) {
-                    overlay_refs.insert(target);
-                }
-                if let Some(target) = find_text(tables, css_consts, keys::PROP_COMMAND_FOR) {
-                    overlay_refs.insert(target);
-                }
+            }
+            let css_consts = layout_css_consts(tables, objs);
+            if let Some(target) = find_text(tables, css_consts, keys::PROP_POPOVER_TARGET) {
+                overlay_refs.insert(target);
+            }
+            if let Some(target) = find_text(tables, css_consts, keys::PROP_COMMAND_FOR) {
+                overlay_refs.insert(target);
             }
             let mut owned_ids = Vec::new();
             for obj in objs {
@@ -538,14 +528,12 @@ impl<'a> ComponentIndex<'a> {
                 }
             }
         }
-        if app_profile {
-            for id in local_ids {
-                if overlay_refs.contains(id) {
-                    idx.scoped_overlay_ids.insert(id);
-                }
-                if plan_modal_targets.contains(id) {
-                    idx.modal_target_ids.insert(id);
-                }
+        for id in local_ids {
+            if overlay_refs.contains(id) {
+                idx.scoped_overlay_ids.insert(id);
+            }
+            if plan_modal_targets.contains(id) {
+                idx.modal_target_ids.insert(id);
             }
         }
         idx.root_elements.sort_by_key(|(_, order, el_id)| (*order, el_id.0));
@@ -659,13 +647,12 @@ fn emit_component(
     comp_id: ComponentId,
     comp: &ComponentRow,
     plan_modal_targets: &BTreeSet<&str>,
-    app_profile: bool,
     css: &mut CssEmitter,
     collector: &mut ViewManifestCollector,
     ctx: &mut EmitCtx,
     out: &mut String,
 ) {
-    let idx = ComponentIndex::build(tables, comp_id, comp, plan_modal_targets, app_profile);
+    let idx = ComponentIndex::build(tables, comp_id, comp, plan_modal_targets);
     let c_num = comp_id.index();
     if !idx.scoped_overlay_ids.is_empty() {
         let _ = writeln!(out, "let _ovSeq_{c_num} = 0;");
@@ -958,7 +945,7 @@ fn emit_element(
     let bindings = idx.bindings_for_element(el_id);
     let handlers = idx.handlers_for_element(el_id);
     let is_specialized = detect_canvas_island_object(objects).is_some()
-        || (idx.app_profile && detect_host_module_tag(tables, objects).is_some())
+        || detect_host_module_tag(tables, objects).is_some()
         || idx.island_for_element(el_id).is_some()
         || has_binding_key(tables, &bindings, words::CONTROL_OPTION_VALUE)
         || has_binding_key(tables, &bindings, words::CONTROL_OPTION_LABEL)
@@ -971,8 +958,8 @@ fn emit_element(
             )
         });
     let is_modal_dialog =
-        idx.app_profile && !is_specialized && el_name.is_some_and(|n| idx.modal_target_ids.contains(n));
-    let css_class = css.class_for_element_with_options(tables, el_id, &bindings, is_modal_dialog, idx.app_profile);
+        !is_specialized && el_name.is_some_and(|n| idx.modal_target_ids.contains(n));
+    let css_class = css.class_for_element_with_options(tables, el_id, &bindings, is_modal_dialog);
 
     // 1. Lazy WASM <canvas> islands: `canvas` (ScriptedDrawable), `shader`,
     //    `shader-effect`, `shader-paint`, `model3d`, and `text-motion`.
@@ -994,23 +981,21 @@ fn emit_element(
         return maybe_wrap_app_wrappers(tables, idx, el_id, objects, island_js, ctx);
     }
 
-    // 1b. App-profile typed host module (`TYPE_HOST_MODULE`, e.g. `<nuxie-canvas>`).
-    if idx.app_profile {
-        if let Some(module_tag) = detect_host_module_tag(tables, objects) {
-            let mod_js = emit_host_module_element(
-                tables,
-                idx,
-                el_id,
-                objects,
-                module_tag,
-                el_name,
-                css_class.as_deref(),
-                &bindings,
-                &handlers,
-                ctx,
-            );
-            return maybe_wrap_app_wrappers(tables, idx, el_id, objects, mod_js, ctx);
-        }
+    // 1b. Typed host module (`TYPE_HOST_MODULE`, e.g. `<nuxie-canvas>`).
+    if let Some(module_tag) = detect_host_module_tag(tables, objects) {
+        let mod_js = emit_host_module_element(
+            tables,
+            idx,
+            el_id,
+            objects,
+            module_tag,
+            el_name,
+            css_class.as_deref(),
+            &bindings,
+            &handlers,
+            ctx,
+        );
+        return maybe_wrap_app_wrappers(tables, idx, el_id, objects, mod_js, ctx);
     }
 
     // 2. Native HTML form controls (`IslandRow`)
@@ -1163,7 +1148,7 @@ fn emit_element(
     if !is_modal_dialog
         && (has_tap
             || semantic_role == Some(semantics::ROLE_BUTTON)
-            || (idx.app_profile && has_popover_or_command_trigger(tables, objects)))
+            || has_popover_or_command_trigger(tables, objects))
     {
         let expr = emit_button_element(tables, idx, el_id, objects, el_name, css_class.as_deref(), &bindings, &handlers, css, collector, ctx);
         return maybe_wrap_app_wrappers(tables, idx, el_id, objects, expr, ctx);
@@ -3455,17 +3440,15 @@ fn collect_app_only_dynamic_style_entries(
 
 fn collect_dynamic_style_entries_filtered(
     tables: &Tables,
-    idx: &ComponentIndex<'_>,
+    _idx: &ComponentIndex<'_>,
     objects: &[ElementObjectRow],
     bindings: &[BindingId],
     app_only: bool,
     ctx: &mut EmitCtx,
 ) -> Vec<String> {
-    let app_profile = idx.app_profile;
-    let has_pseudo_opacity = app_profile
-        && (has_binding_key(tables, bindings, "hover-opacity")
-            || has_binding_key(tables, bindings, "active-opacity"));
-    let shadow_inset = app_profile && has_inset_shadow(tables, objects);
+    let has_pseudo_opacity = has_binding_key(tables, bindings, "hover-opacity")
+        || has_binding_key(tables, bindings, "active-opacity");
+    let shadow_inset = has_inset_shadow(tables, objects);
     let mut style_entries: Vec<String> = Vec::new();
     for &b_id in bindings {
         let Some(b) = tables.bindings.get(b_id.index()) else {
@@ -3529,7 +3512,7 @@ fn collect_dynamic_style_entries_filtered(
                     js_string(key)
                 ));
             }
-            "box-shadow" if app_profile && (!app_only || shadow_inset) => {
+            "box-shadow" if !app_only || shadow_inset => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 let inset_prefix = if shadow_inset { "inset " } else { "" };
                 style_entries.push(format!(
@@ -3541,17 +3524,15 @@ fn collect_dynamic_style_entries_filtered(
             | "align-content"
             | "overflow-x"
             | "overflow-y"
-            | "font-variant-numeric"
-                if app_profile =>
-            {
+            | "font-variant-numeric" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!("{}: () => String({expr})", js_string(key)));
             }
-            "cursor" if app_profile => {
+            "cursor" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!("cursor: () => String({expr})"));
             }
-            "row-gap" | "column-gap" if app_profile => {
+            "row-gap" | "column-gap" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
                     "{}: () => {{ const _s = String({expr}); return /^-?\\d+(?:\\.\\d+)?$/.test(_s) ? _s + \"px\" : _s; }}",
@@ -3568,43 +3549,43 @@ fn collect_dynamic_style_entries_filtered(
                 style_entries.push(format!("\"backdrop-filter\": {bf_fn}"));
                 style_entries.push(format!("\"-webkit-backdrop-filter\": {bf_fn}"));
             }
-            "hover-background-color" if app_profile => {
+            "hover-background-color" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!("\"--pr-hover-bg\": () => ({expr})"));
             }
-            "hover-opacity" if app_profile => {
+            "hover-opacity" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
                     "\"--pr-hover-opacity\": () => {{ const _o = Number({expr}); return _o >= 0 ? String(_o) : \"\"; }}"
                 ));
             }
-            "hover-color" if app_profile => {
+            "hover-color" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
                     "\"--pr-hover-color\": () => {{ const _c = ({expr}); return _c && _c !== \"#00000000\" ? _c : \"\"; }}"
                 ));
             }
-            "hover-border-color" if app_profile => {
+            "hover-border-color" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!("\"--pr-hover-border\": () => ({expr})"));
             }
-            "active-background-color" if app_profile => {
+            "active-background-color" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!("\"--pr-active-bg\": () => ({expr})"));
             }
-            "active-opacity" if app_profile => {
+            "active-opacity" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
                     "\"--pr-active-opacity\": () => {{ const _o = Number({expr}); return _o >= 0 ? String(_o) : \"\"; }}"
                 ));
             }
-            "active-press-scale" if app_profile => {
+            "active-press-scale" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
                     "\"--pr-active-scale\": () => {{ const _s = Number({expr}); return _s > 0 ? String(_s) : \"\"; }}"
                 ));
             }
-            "focus-ring-color" if app_profile => {
+            "focus-ring-color" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
                     "\"--pr-focus-outline\": () => {{ const _c = ({expr}); return _c && _c !== \"#00000000\" ? \"2px solid \" + _c : \"\"; }}"
@@ -3641,7 +3622,7 @@ fn push_app_element_props_inner(
     ctx: &mut EmitCtx,
 ) {
     push_haptic_track_props(tables, el_id, props);
-    if idx.app_profile {
+    {
         let css_consts = layout_css_consts(tables, objects);
         if let Some(mode) = find_text(tables, css_consts, keys::PROP_POPOVER_MODE) {
             props.push(format!("popover: {}", js_string(mode)));
@@ -3723,9 +3704,6 @@ fn maybe_wrap_app_wrappers(
     mut expr: String,
     ctx: &mut EmitCtx,
 ) -> String {
-    if !idx.app_profile {
-        return expr;
-    }
     let css_consts = layout_css_consts(tables, objects);
     if let (Some(target_id), Some(cmd_name)) = (
         find_text(tables, css_consts, keys::PROP_COMMAND_FOR),

@@ -446,15 +446,19 @@ fn conflicting_or_invalid_platform_flags_exit_wrong() {
 }
 
 #[test]
-fn app_profile_checks_builds_web_dom_and_refuses_delivery() {
-    let dir = TempDir::new("app-profile");
+fn editor_panel_catalog_checks_builds_web_dom_and_enforces_budgets_and_delivery() {
+    let dir = TempDir::new("editor-panel");
     dir.write(
         "nux.toml",
         r#"[experience]
 root = "main"
 bundle_id = "ai.nuxie.editor.slice"
 platform = "standalone"
-profile = "app"
+catalog = "editor-panel"
+budget = "desktop"
+
+[host]
+hatches = true
 
 [libraries]
 "nuxie-kit" = "./libs/nuxie-kit"
@@ -507,22 +511,22 @@ component Home
     );
     let dir_s = dir.path.to_str().unwrap();
 
-    // 1. `nux check` accepts `profile = "app"`, `[modules]`, and UI-kit `[libraries]`.
+    // 1. `nux check` accepts `catalog = "editor-panel"`, `[host]`, `[modules]`, and UI-kit `[libraries]`.
     let (code, out) = call(&["check", dir_s]);
-    assert_eq!(code, CLEAN, "app-profile nux check failed:\n{out}");
+    assert_eq!(code, CLEAN, "editor-panel nux check failed:\n{out}");
 
     // 2. `nux build --web-dom` defaults to `nux.bundle.v2` (standalone) and writes `web-dom/`.
-    let out_root = TempDir::new("app-profile-out");
+    let out_root = TempDir::new("editor-panel-out");
     let bundle_dir = out_root.path.join("app.nux");
     let (code, out) = call(&["build", dir_s, bundle_dir.to_str().unwrap(), "--web-dom"]);
-    assert_eq!(code, CLEAN, "app-profile nux build --web-dom failed:\n{out}");
+    assert_eq!(code, CLEAN, "editor-panel nux build --web-dom failed:\n{out}");
     let manifest_raw = fs::read_to_string(bundle_dir.join("manifest.json")).unwrap();
     let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
     assert_eq!(manifest["schema"].as_str(), Some("nux.bundle.v2"));
     assert_eq!(manifest["bundleId"].as_str(), Some("ai.nuxie.editor.slice"));
     assert!(bundle_dir.join("web-dom").is_dir());
 
-    // 3. Delivery format, `--experience`, and `--platform nuxie` are refused for `profile = "app"`.
+    // 3. Delivery format, `--experience`, and `--platform nuxie` are refused for `editor-panel`.
     let delivery_dir = out_root.path.join("delivery");
     let delivery_s = delivery_dir.to_str().unwrap();
     for args in [
@@ -535,24 +539,32 @@ component Home
         let (code, out) = call(args);
         assert_eq!(
             code, WRONG,
-            "app-profile invocation {args:?} must exit WRONG (2), got {code}: {out}"
+            "editor-panel invocation {args:?} must exit WRONG (2), got {code}: {out}"
         );
     }
 
-    // 4. Switching to `profile = "experience"` refuses `[modules]` and UI-kit `[libraries]`.
+    // 4. UI-kit `[libraries]` work universally even under default standalone-client / customer-cloud catalogs.
     dir.write(
         "nux.toml",
-        "[experience]\nplatform = \"standalone\"\nprofile = \"experience\"\n\n[libraries]\n\"nuxie-kit\" = \"./libs/nuxie-kit\"\n",
+        "[experience]\nplatform = \"standalone\"\n\n[libraries]\n\"nuxie-kit\" = \"./libs/nuxie-kit\"\n",
     );
     let (code, out) = call(&["check", dir_s]);
     assert_eq!(
-        code, REFUSED,
-        "experience profile must refuse UI-kit component/style/theme libraries:\n{out}"
+        code, CLEAN,
+        "universal Primer must accept UI-kit component/style/theme libraries under standalone-client:\n{out}"
     );
 
-    // 5. App profile applies raised PlanLimits end-to-end across `nux check` and
-    //    `nux build --web-dom` (9-level nested component tree exceeds experience cap of 8).
-    let deep_dir = TempDir::new("app-profile-deep");
+    // 5. Legacy `profile = "app"` is rejected as an unknown key.
+    dir.write("nux.toml", "[experience]\nprofile = \"app\"\n");
+    let (code, out) = call(&["check", dir_s]);
+    assert_eq!(
+        code, WRONG,
+        "legacy profile = \"app\" must exit WRONG (2), got {code}:\n{out}"
+    );
+
+    // 6. Desktop budget applies raised PlanLimits end-to-end across `nux check` and
+    //    `nux build --web-dom` (9-level nested component tree exceeds mobile cap of 8).
+    let deep_dir = TempDir::new("desktop-budget-deep");
     let mut deep_src = String::from("routes nav\n  home \"/\"\n\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      L0\n\n");
     for i in 0..9 {
         deep_src.push_str(&format!(
@@ -562,21 +574,24 @@ component Home
     }
     deep_src.push_str("component L9\n  view\n    text \"Deep\"\n");
     deep_dir.write("main.pr", &deep_src);
-    deep_dir.write("nux.toml", "[experience]\nprofile = \"app\"\n");
+    deep_dir.write(
+        "nux.toml",
+        "[experience]\ncatalog = \"editor-panel\"\nbudget = \"desktop\"\n",
+    );
     let deep_s = deep_dir.path.to_str().unwrap();
 
     let (code, out) = call(&["check", deep_s]);
-    assert_eq!(code, CLEAN, "9-level deep app must pass nux check under profile=app:\n{out}");
+    assert_eq!(code, CLEAN, "9-level deep tree must pass nux check under desktop budget:\n{out}");
 
     let deep_out = out_root.path.join("deep-app.nux");
     let (code, out) = call(&["build", deep_s, deep_out.to_str().unwrap(), "--web-dom"]);
-    assert_eq!(code, CLEAN, "9-level deep app must pass nux build --web-dom under profile=app:\n{out}");
+    assert_eq!(code, CLEAN, "9-level deep tree must pass nux build --web-dom under desktop budget:\n{out}");
     assert!(deep_out.join("web-dom/bundle.mjs").is_file());
 
-    // Under default experience profile, the same 9-level tree is refused (`limit.plan`).
-    deep_dir.write("nux.toml", "[experience]\nplatform = \"standalone\"\nprofile = \"experience\"\n");
+    // Under default mobile budget, the same 9-level tree is refused (`limit.plan`).
+    deep_dir.write("nux.toml", "[experience]\nplatform = \"standalone\"\n");
     let (code, out) = call(&["check", deep_s]);
-    assert_eq!(code, REFUSED, "9-level deep tree must still be refused under profile=experience:\n{out}");
+    assert_eq!(code, REFUSED, "9-level deep tree must still be refused under mobile budget:\n{out}");
 }
 
 #[test]

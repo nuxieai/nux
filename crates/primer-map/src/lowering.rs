@@ -81,10 +81,14 @@ fn validate_component_map(
 }
 
 impl LoweredInsertPlan {
-    /// Whether [`Self::plan`] was validated under raised `profile = "app"`
-    /// structural limits ([`PlanLimits::app`]).
-    pub fn is_app_profile(&self) -> bool {
-        self.plan.limits() == PlanLimits::app()
+    /// The structural [`PlanLimits`] under which [`Self::plan`] was validated.
+    pub fn limits(&self) -> PlanLimits {
+        self.plan.limits()
+    }
+
+    /// The [`primer_plan::AdmissionBudget`] corresponding to [`Self::limits`].
+    pub fn budget(&self) -> primer_plan::AdmissionBudget {
+        self.plan.limits().budget()
     }
 
     /// Encodes [`Self::plan`] into canonical PRMP bytes for transport across
@@ -1111,7 +1115,8 @@ mod tests {
         let Ok(original) = built else {
             return;
         };
-        assert!(!original.is_app_profile());
+        assert_eq!(original.limits(), PlanLimits::mobile());
+        assert_eq!(original.budget(), primer_plan::AdmissionBudget::Mobile);
         assert_eq!(original.validate(), Ok(()));
         assert_eq!(original.rows.len(), 3);
 
@@ -1126,7 +1131,7 @@ mod tests {
             comp_b,
             vec![b_root, b_child, b_grandchild],
             comp_map.clone(),
-            PlanLimits::experience(),
+            PlanLimits::mobile(),
         );
         assert_eq!(decoded, Ok(original.clone()));
 
@@ -1136,7 +1141,7 @@ mod tests {
             comp_b,
             vec![b_root, b_child, b_grandchild],
             comp_map.clone(),
-            PlanLimits::experience(),
+            PlanLimits::mobile(),
         );
         assert_eq!(decoded_with_rows, Ok(original.clone()));
 
@@ -1150,7 +1155,7 @@ mod tests {
                 comp_b,
                 vec![b_root, b_child, b_grandchild],
                 comp_map.clone(),
-                PlanLimits::experience(),
+                PlanLimits::mobile(),
             )
             .is_err()
         );
@@ -1238,17 +1243,17 @@ mod tests {
                 comp_b,
                 vec![b_sibling],
                 comp_map,
-                PlanLimits::experience(),
+                PlanLimits::mobile(),
             )
             .is_err()
         );
     }
 
     #[test]
-    fn lowered_insert_plan_roundtrips_app_profile_limits() {
-        let mut b = Builder::new("app", "app-profile-insert", 1);
+    fn lowered_insert_plan_roundtrips_desktop_budget_limits() {
+        let mut b = Builder::new("app", "desktop-budget-insert", 1);
         let num_ty = b.number();
-        let root = b.component("AppRoot");
+        let root = b.component("DesktopRoot");
         for idx in 0..=MAX_PROPS {
             b.value_prop(root, &format!("p{idx}"), num_ty);
         }
@@ -1268,39 +1273,49 @@ mod tests {
                 constants: &[(1, primer_plan::EngineValue::Number(1.0))],
             }],
         );
-        let loaded = Plan::load_app(b.finish(), &Provides::nothing());
-        assert!(loaded.is_ok(), "app plan must load: {loaded:?}");
-        let Ok(app_plan) = loaded else {
+        let loaded = Plan::load_for_budget(
+            b.finish(),
+            &Provides::nothing(),
+            primer_plan::AdmissionBudget::Desktop,
+        );
+        assert!(loaded.is_ok(), "desktop plan must load: {loaded:?}");
+        let Ok(desktop_plan) = loaded else {
             return;
         };
         let mut comp_map = BTreeMap::new();
         comp_map.insert(ComponentId(0), root);
-        let built = LoweredInsertPlan::from_plan(app_plan, root, vec![el], comp_map.clone());
-        assert!(built.is_ok(), "from_plan app failed: {built:?}");
+        let built = LoweredInsertPlan::from_plan(desktop_plan, root, vec![el], comp_map.clone());
+        assert!(built.is_ok(), "from_plan desktop failed: {built:?}");
         let Ok(insert_plan) = built else {
             return;
         };
-        assert!(insert_plan.is_app_profile());
+        assert_eq!(insert_plan.limits(), PlanLimits::desktop());
+        assert_eq!(insert_plan.budget(), primer_plan::AdmissionBudget::Desktop);
 
         let encoded = insert_plan.encode_plan_bytes();
-        assert!(encoded.is_ok(), "encode app plan failed: {encoded:?}");
+        assert!(encoded.is_ok(), "encode desktop plan failed: {encoded:?}");
         let Ok(bytes) = encoded else {
             return;
         };
 
-        // Standard experience limits reject > MAX_PROPS, while app limits roundtrip identically.
+        // Mobile limits reject > MAX_PROPS, while desktop limits roundtrip identically.
         assert!(
             LoweredInsertPlan::from_plan_bytes(
                 &bytes,
                 root,
                 vec![el],
                 comp_map.clone(),
-                PlanLimits::experience(),
+                PlanLimits::mobile(),
             )
             .is_err()
         );
-        let roundtripped =
-            LoweredInsertPlan::from_plan_bytes(&bytes, root, vec![el], comp_map, PlanLimits::app());
+        let roundtripped = LoweredInsertPlan::from_plan_bytes(
+            &bytes,
+            root,
+            vec![el],
+            comp_map,
+            PlanLimits::desktop(),
+        );
         assert_eq!(roundtripped, Ok(insert_plan));
     }
 }

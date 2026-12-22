@@ -1767,7 +1767,7 @@ impl<'a> Checker<'a> {
         // unmetered: a fixed list of words
         let tag: &'static str = if let Some(known) = words::TAGS.iter().copied().find(|known| *known == written) {
             known
-        } else if self.app_profile && self.host_modules.contains(written) {
+        } else if self.allow_host_modules && self.host_modules.contains(written) {
             host_module_tag = Some(written.to_owned());
             "box"
         } else if let Some(declared) = self.library_tag_of(component, element) {
@@ -2122,48 +2122,48 @@ impl<'a> Checker<'a> {
                     ChangeKind::Text
                 };
                 change = self.changed(component, &attribute.value, change_kind);
-            } else if self.app_profile
+            } else if self.allow_host_modules
                 && is_host_module
                 && let Some(&ev_name) = words::app::HOST_MODULE_EVENTS.iter().find(|known| **known == name) // unmetered: five words
             {
                 if let Some(ev) = self.app_event(component, name, ev_name, Some(Ty::Text), &attribute.value) {
                     app_events.push(ev);
                 }
-            } else if self.app_profile && name == words::app::EVENT_HOVER {
+            } else if name == words::app::EVENT_HOVER {
                 if let Some(ev) = self.app_event(component, name, words::app::PLAN_EVENT_HOVER, Some(Ty::Boolean), &attribute.value) {
                     app_events.push(ev);
                 }
-            } else if self.app_profile && name == words::app::EVENT_CONTEXTMENU {
+            } else if name == words::app::EVENT_CONTEXTMENU {
                 if let Some(ev) = self.app_event(component, name, words::app::PLAN_EVENT_CONTEXTMENU, None, &attribute.value) {
                     app_events.push(ev);
                 }
-            } else if self.app_profile && name == words::app::EVENT_DBLCLICK {
+            } else if name == words::app::EVENT_DBLCLICK {
                 if let Some(ev) = self.app_event(component, name, words::app::PLAN_EVENT_DBLCLICK, None, &attribute.value) {
                     app_events.push(ev);
                 }
-            } else if self.app_profile && name == words::app::EVENT_KEY {
+            } else if name == words::app::EVENT_KEY {
                 if let Some(ev) = self.app_event(component, name, words::app::PLAN_EVENT_KEYDOWN, Some(Ty::Text), &attribute.value) {
                     app_events.push(ev);
                 }
-            } else if self.app_profile && name == words::app::EVENT_KEYUP {
+            } else if name == words::app::EVENT_KEYUP {
                 if let Some(ev) = self.app_event(component, name, words::app::PLAN_EVENT_KEYUP, Some(Ty::Text), &attribute.value) {
                     app_events.push(ev);
                 }
-            } else if self.app_profile && !is_host_module && name == words::app::POPOVER {
+            } else if !is_host_module && name == words::app::POPOVER {
                 app_popover = self.app_keyword_attr(file, name, words::app::POPOVER_MODES, &attribute.value);
-            } else if self.app_profile && !is_host_module && name == words::app::POPOVER_TARGET {
+            } else if !is_host_module && name == words::app::POPOVER_TARGET {
                 app_popover_target = self.app_nonempty_string_attr(file, name, &attribute.value);
-            } else if self.app_profile && !is_host_module && name == words::app::COMMAND_FOR {
+            } else if !is_host_module && name == words::app::COMMAND_FOR {
                 if let Some(target_id) = self.app_nonempty_string_attr(file, name, &attribute.value) {
                     app_command_for = Some((target_id, attribute.name.span));
                 }
-            } else if self.app_profile && !is_host_module && name == words::app::COMMAND {
+            } else if !is_host_module && name == words::app::COMMAND {
                 if let Some(cmd) = self.app_keyword_attr(file, name, words::app::COMMAND_NAMES, &attribute.value) {
                     app_command = Some((cmd, attribute.name.span));
                 }
-            } else if self.app_profile && name == words::app::HATCH {
+            } else if self.allow_hatches && name == words::app::HATCH {
                 app_hatch = self.app_hatch_attr(file, &attribute.value);
-            } else if self.app_profile && words::app::is_valid_data_attr_name(name) {
+            } else if self.allow_hatches && words::app::is_valid_data_attr_name(name) {
                 if let Some(attr) = self.app_data_attr(component, file, attribute) {
                     app_data_attrs.push(attr);
                 }
@@ -2483,12 +2483,6 @@ impl<'a> Checker<'a> {
                 if let Some(value) = self.look_value(file, Within::Tag(component), name, takes, &attribute.value) {
                     attributes.push(AttributeDecl { span: attribute.span, name: attribute.name.clone(), value, from: AttributeFrom::Element, disabled: None, lines: StyleLines::default() });
                 }
-            } else if self.app_profile
-                && let Some(takes) = words::app::app_takes(name)
-            {
-                if let Some(value) = self.look_value(file, Within::Tag(component), name, takes, &attribute.value) {
-                    attributes.push(AttributeDecl { span: attribute.span, name: attribute.name.clone(), value, from: AttributeFrom::Element, disabled: None, lines: StyleLines::default() });
-                }
             } else if name == words::LABEL {
                 // A label refused is refused once, and not again as
                 // naming nothing.
@@ -2527,7 +2521,7 @@ impl<'a> Checker<'a> {
                 if let Some(loaded) = scene3d_loaded.as_ref().filter(|loaded| loaded.cached.analysis.contract_known) {
                     self.scene3d_unknown_input(file, tag, loaded, &attribute.name);
                 }
-            } else if self.app_profile && is_host_module {
+            } else if self.allow_host_modules && is_host_module {
                 if let Some(attr) = self.app_data_attr(component, file, attribute) {
                     app_data_attrs.push(attr);
                 }
@@ -2613,9 +2607,7 @@ impl<'a> Checker<'a> {
         // `:disabled` part changes as the view runs is refused here.
         // unmetered: `zip` joins two options, not lists
         self.gradient_held(file, class_at, disabled.as_ref().zip(disabled_at.map(|attribute| attribute.span)), &attributes);
-        if self.app_profile {
-            self.shadow_inset_consistent(file, disabled.as_ref(), &attributes);
-        }
+        self.shadow_inset_consistent(file, disabled.as_ref(), &attributes);
         if is_run {
             self.apply_run_looks(file, element, class_at, run, &mut attributes);
         }
@@ -2625,7 +2617,7 @@ impl<'a> Checker<'a> {
         if class.is_some() && pressable {
             self.active_bg_chosen(&mut attributes);
         }
-        if self.app_profile && class.is_some() {
+        if class.is_some() {
             self.hover_colors_chosen(&mut attributes);
         }
         let words_and_runs = !is_run && tag == words::TEXT && given.contains_key(words::CONTENT_KEY) && !element.children.is_empty();
@@ -7964,11 +7956,7 @@ impl<'a> Checker<'a> {
             }
             ViewNode::Use(one) | ViewNode::For(ForDecl { row: one, .. }) => {
                 let component = one.component.0;
-                let max_depth = if self.app_profile {
-                    primer_plan::limits::APP_MAX_VIEW_DEPTH
-                } else {
-                    primer_plan::limits::MAX_VIEW_DEPTH
-                } as usize;
+                let max_depth = primer_plan::PlanLimits::for_budget(self.budget).max_view_depth as usize;
                 self.meter.charge(used.len());
                 if !used.contains(&component) && used.len() <= max_depth
                     && let Some(info) = self.components.get(component)
@@ -8022,11 +8010,7 @@ impl<'a> Checker<'a> {
             }
             ViewNode::Use(one) | ViewNode::For(ForDecl { row: one, .. }) => {
                 let component = one.component.0;
-                let max_depth = if self.app_profile {
-                    primer_plan::limits::APP_MAX_VIEW_DEPTH
-                } else {
-                    primer_plan::limits::MAX_VIEW_DEPTH
-                } as usize;
+                let max_depth = primer_plan::PlanLimits::for_budget(self.budget).max_view_depth as usize;
                 self.meter.charge(used.len());
                 if used.contains(&component) || used.len() > max_depth {
                     return;

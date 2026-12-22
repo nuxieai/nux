@@ -479,25 +479,32 @@ pub fn aot_provides_for(tables: &Tables) -> Provides {
 }
 
 /// Decodes raw `PRMP` bytes, verifies them via [`Plan::load`] using
-/// [`aot_provides_for`], and compiles to a [`WebDomBundle`] under `profile = "experience"`.
+/// [`aot_provides_for`], and compiles to a [`WebDomBundle`].
 pub fn compile_prmp_bytes(bytes: &[u8]) -> Result<WebDomBundle, WebDomError> {
     compile_prmp_bytes_with_options(bytes, &CompileOptions::default())
 }
 
 /// Decodes raw `PRMP` bytes, verifies them via [`Plan::load`] using
 /// [`aot_provides_for`], and compiles to a [`WebDomBundle`] with custom
-/// [`CompileOptions`] under `profile = "experience"`.
+/// [`CompileOptions`].
 pub fn compile_prmp_bytes_with_options(
     bytes: &[u8],
     options: &CompileOptions,
 ) -> Result<WebDomBundle, WebDomError> {
-    compile_prmp_bytes_inner(bytes, primer_plan::PlanLimits::experience(), options, false)
+    compile_prmp_bytes_inner(bytes, primer_plan::PlanLimits::mobile(), options)
 }
 
-/// Decodes raw `PRMP` bytes, verifies them via [`Plan::load_app`] using
-/// [`aot_provides_for`], and compiles to a [`WebDomBundle`] under `profile = "app"`.
-pub fn compile_prmp_bytes_app(bytes: &[u8]) -> Result<WebDomBundle, WebDomError> {
-    compile_prmp_bytes_inner(bytes, primer_plan::PlanLimits::app(), &CompileOptions::default(), true)
+/// Decodes raw `PRMP` bytes, verifies them via [`Plan::load_for_budget`] using
+/// [`aot_provides_for`], and compiles to a [`WebDomBundle`].
+pub fn compile_prmp_bytes_for_budget(
+    bytes: &[u8],
+    budget: primer_plan::AdmissionBudget,
+) -> Result<WebDomBundle, WebDomError> {
+    compile_prmp_bytes_inner(
+        bytes,
+        primer_plan::PlanLimits::for_budget(budget),
+        &CompileOptions::default(),
+    )
 }
 
 /// Decodes raw `PRMP` bytes, verifies them via [`Plan::load_with_limits`] using
@@ -506,20 +513,19 @@ pub fn compile_prmp_bytes_with_limits(
     bytes: &[u8],
     limits: primer_plan::PlanLimits,
 ) -> Result<WebDomBundle, WebDomError> {
-    compile_prmp_bytes_inner(bytes, limits, &CompileOptions::default(), false)
+    compile_prmp_bytes_inner(bytes, limits, &CompileOptions::default())
 }
 
 fn compile_prmp_bytes_inner(
     bytes: &[u8],
     limits: primer_plan::PlanLimits,
     options: &CompileOptions,
-    app_profile: bool,
 ) -> Result<WebDomBundle, WebDomError> {
     let tables = decode_plan(bytes).map_err(|err| WebDomError::Decode(format!("{err:?}")))?;
     let provides = aot_provides_for(&tables);
     let plan = Plan::load_with_limits(tables, &provides, limits)
         .map_err(|err| WebDomError::Load(format!("{err:?}")))?;
-    compile_plan_inner(&plan, options, app_profile)
+    compile_plan_with_options(&plan, options)
 }
 
 /// Decodes raw `PRMP` bytes, verifies them against an explicit [`Provides`],
@@ -534,30 +540,16 @@ pub fn compile_prmp_bytes_with_provides(
     compile_plan(&plan)
 }
 
-/// Compiles a verified [`primer_plan::Plan`] into a [`WebDomBundle`] with default options
-/// (`profile = "experience"`).
+/// Compiles a verified [`primer_plan::Plan`] into a [`WebDomBundle`] with default options.
 pub fn compile_plan(plan: &Plan) -> Result<WebDomBundle, WebDomError> {
     compile_plan_with_options(plan, &CompileOptions::default())
-}
-
-/// Compiles a verified `profile = "app"` [`primer_plan::Plan`] into a [`WebDomBundle`].
-pub fn compile_plan_app(plan: &Plan) -> Result<WebDomBundle, WebDomError> {
-    compile_plan_inner(plan, &CompileOptions::default(), true)
-}
-
-/// Compiles a verified `profile = "app"` [`primer_plan::Plan`] with custom [`CompileOptions`].
-pub fn compile_plan_with_options_app(
-    plan: &Plan,
-    options: &CompileOptions,
-) -> Result<WebDomBundle, WebDomError> {
-    compile_plan_inner(plan, options, true)
 }
 
 /// Validates that `tables` stays within `primer-web-dom`'s verified DOM and
 /// lazy `<canvas>` island lowering subset. Plans using constructs that cannot
 /// execute faithfully in AOT DOM fail closed with [`WebDomError::Unsupported`]
 /// so the publish pipeline can emit a Phase 1 Slim WASM fallback descriptor.
-fn validate_supported_dom_subset(tables: &Tables, app_profile: bool) -> Result<(), WebDomError> {
+fn validate_supported_dom_subset(tables: &Tables) -> Result<(), WebDomError> {
     if tables
         .follows
         .iter()
@@ -612,17 +604,18 @@ fn validate_supported_dom_subset(tables: &Tables, app_profile: bool) -> Result<(
         ));
     }
 
-    validate_supported_view_handlers(tables, app_profile)?;
+    validate_supported_view_handlers(tables)?;
 
     Ok(())
 }
 
-/// Compiles a verified [`primer_plan::Plan`] into a [`WebDomBundle`] (`profile = "experience"`).
+/// Compiles a verified [`primer_plan::Plan`] into a [`WebDomBundle`] with custom
+/// [`CompileOptions`].
 pub fn compile_plan_with_options(
     plan: &Plan,
     options: &CompileOptions,
 ) -> Result<WebDomBundle, WebDomError> {
-    compile_plan_inner(plan, options, false)
+    compile_plan_inner(plan, options)
 }
 
 const MAX_DECLARED_ENTRY_TYPE_DEPTH: usize = 32;
@@ -889,16 +882,15 @@ fn collect_packaged_fonts(
 fn compile_plan_inner(
     plan: &Plan,
     options: &CompileOptions,
-    app_profile: bool,
 ) -> Result<WebDomBundle, WebDomError> {
     let tables = plan.tables();
-    validate_supported_dom_subset(tables, app_profile)?;
+    validate_supported_dom_subset(tables)?;
     let asset_digests = normalize_asset_digests(&options.asset_digests)?;
     let mut css = CssEmitter::with_asset_digests(asset_digests.clone());
     let mut collector = ViewManifestCollector::default();
     let mut emit_ctx = EmitCtx::new();
 
-    let components_js = emit_components(tables, &mut css, &mut collector, &mut emit_ctx, app_profile);
+    let components_js = emit_components(tables, &mut css, &mut collector, &mut emit_ctx);
     css.emit_motion_keyframes(tables);
     let styles_css = css.finish();
 

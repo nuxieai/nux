@@ -2,10 +2,10 @@
 //! library-qualified client extern dispatch (`UNIV-8656`).
 
 use primer_compile::{
-    CheckOptions, ExternalPackages, Header, check_in_with_packages, check_with_options,
-    compile_with_tests_in_packages, emit, emit_for_host,
+    CheckOptions, ExternalPackages, Header, HostFeatures, LibraryCatalog, check_in_with_packages,
+    check_with_options, compile_with_tests_in_packages, emit, emit_for_host,
 };
-use primer_plan::{AnsweredBy, Place};
+use primer_plan::{AdmissionBudget, AnsweredBy, Place};
 
 const HEADER: Header<'static> = Header { app: "app", experience: "extlibs", version: 1 };
 
@@ -264,9 +264,7 @@ fn external_package_refuses_shadowing_local_imports_and_disallowed_declarations(
             ("acme/bad_source", "source server lookup(id: string): string\n"),
             ("acme/bad_res", "resource server secret: string\n"),
             ("acme/bad_event", "event server pinged()\n"),
-            ("acme/bad_comp", "component Widget\n  view\n    text \"hi\"\n"),
-            ("acme/bad_style", "style card\n  padding=8\n"),
-            ("acme/bad_theme", "theme\n  ink = #111111\n"),
+            ("acme/bad_font", "font \"Acme\" = \"assets/acme.ttf\"\n"),
             ("acme/bad_tag", "tag spark  engine=\"Ellipse\"\n  size: number\n"),
             ("acme/bad_local_import", "use Helper from \"helper\"\nshape Box\n  v: Helper\n"),
         ],
@@ -310,8 +308,6 @@ fn external_package_refuses_shadowing_local_imports_and_disallowed_declarations(
         ("acme/bad_source", "lookup"),
         ("acme/bad_res", "secret"),
         ("acme/bad_event", "pinged"),
-        ("acme/bad_comp", "Widget"),
-        ("acme/bad_style", "card"),
     ] {
         let main = format!("use {symbol} from \"{module}\"\ncomponent App\n");
         let err = check_in_with_packages(&[("main.pr", main.as_str())], &[], &[], &[], external, "main")
@@ -322,13 +318,13 @@ fn external_package_refuses_shadowing_local_imports_and_disallowed_declarations(
         );
     }
 
-    // Theme in external package refuses with `library.declaration` too.
-    let theme_main = "use X from \"acme/bad_theme\"\ncomponent App\n";
-    let theme_err = check_in_with_packages(&[("main.pr", theme_main)], &[], &[], &[], external, "main")
-        .expect_err("theme in external library must refuse");
+    // Font declarations in external package still refuse with `library.declaration`.
+    let font_main = "use X from \"acme/bad_font\"\ncomponent App\n";
+    let font_err = check_in_with_packages(&[("main.pr", font_main)], &[], &[], &[], external, "main")
+        .expect_err("font in external library must refuse");
     assert!(
-        theme_err.refusals.iter().any(|r| r.id == "library.declaration"),
-        "{theme_err:#?}"
+        font_err.refusals.iter().any(|r| r.id == "library.declaration"),
+        "{font_err:#?}"
     );
 
     // 4. `tag ... engine="..."` in external package refuses with `tag.place`.
@@ -355,7 +351,7 @@ fn external_package_refuses_shadowing_local_imports_and_disallowed_declarations(
 }
 
 #[test]
-fn app_profile_admits_ui_kit_external_libraries_while_experience_still_refuses() {
+fn ui_kit_external_libraries_are_universal_while_catalogs_and_budgets_enforce_boundaries() {
     let kit_theme = "\
 theme
   ink = #111111
@@ -405,39 +401,41 @@ component Home
         ],
     };
 
-    // 1. Default experience profile refuses UI-kit external libraries.
-    let exp_err = check_with_options(
+    // 1. Default CustomerCloud + Mobile options admit UI-kit external libraries universally.
+    let cloud_checked = check_with_options(
         &[("main.pr", main)],
-        CheckOptions { external, standalone: true, ..CheckOptions::default() },
+        CheckOptions { external, ..CheckOptions::default() },
         "main",
     )
-    .expect_err("experience profile must refuse component/style/theme/keyframes in external libraries");
-    assert!(
-        exp_err.refusals.iter().any(|r| r.id == "library.declaration"),
-        "expected library.declaration under experience profile: {exp_err:#?}"
-    );
+    .unwrap_or_else(|r| panic!("universal Primer must allow UI-kit external libraries: {r:#?}"));
+    assert_eq!(cloud_checked.budget, AdmissionBudget::Mobile);
+    emit(&cloud_checked, &HEADER).unwrap_or_else(|r| panic!("cloud UI-kit emit failed: {r:#?}"));
 
-    // 2. App profile compiles, emits plan, and builds editor map cleanly.
+    // 2. EditorPanel catalog + Desktop budget + host modules compiles, emits plan, and builds editor map cleanly.
     let checked = check_with_options(
         &[("main.pr", main)],
         CheckOptions {
             external,
-            standalone: true,
-            app_profile: true,
-            host_modules: &["nuxie-canvas"],
+            catalog: LibraryCatalog::EditorPanel,
+            budget: AdmissionBudget::Desktop,
+            host_features: HostFeatures {
+                allow_hatches: true,
+                allow_host_modules: true,
+                host_modules: &["nuxie-canvas"],
+            },
             ..CheckOptions::default()
         },
         "main",
     )
-    .unwrap_or_else(|r| panic!("app profile must allow UI-kit external libraries: {r:#?}"));
-    let plan = emit(&checked, &HEADER).unwrap_or_else(|r| panic!("app profile emit failed: {r:#?}"));
+    .unwrap_or_else(|r| panic!("editor-panel must allow UI-kit external libraries: {r:#?}"));
+    let plan = emit(&checked, &HEADER).unwrap_or_else(|r| panic!("editor-panel emit failed: {r:#?}"));
     assert!(plan.tables().components.len() >= 2);
     let host = emit_for_host(&checked, &[("main.pr", main)], &HEADER)
-        .unwrap_or_else(|r| panic!("app profile emit_for_host failed: {r:#?}"));
+        .unwrap_or_else(|r| panic!("editor-panel emit_for_host failed: {r:#?}"));
     assert!(host.map.files.iter().any(|f| f.path == "kit/controls" && f.shipped));
 
-    // 3. Even under app profile, external libraries still refuse server declarations,
-    //    `tag ... engine="..."`, and importing local app files.
+    // 3. External libraries still refuse server declarations, `tag ... engine="..."`,
+    //    and importing local app files across every catalog.
     let bad_ext = ExternalPackages {
         prefixes: &["kit"],
         modules: &[
@@ -446,26 +444,26 @@ component Home
             ("kit/bad_local", "use Helper from \"helper\"\ncomponent Bad\n  view\n    text \"x\"\n"),
         ],
     };
-    let app_opts = CheckOptions {
+    let panel_opts = CheckOptions {
         external: bad_ext,
-        standalone: true,
-        app_profile: true,
+        catalog: LibraryCatalog::EditorPanel,
+        budget: AdmissionBudget::Desktop,
         ..CheckOptions::default()
     };
     let srv_err = check_with_options(
         &[("main.pr", "use sync from \"kit/bad_server\"\ncomponent App\n")],
-        app_opts,
+        panel_opts,
         "main",
     )
-    .expect_err("app profile external lib must still refuse server declarations");
+    .expect_err("external lib must still refuse server declarations");
     assert!(srv_err.refusals.iter().any(|r| r.id == "library.declaration"), "{srv_err:#?}");
 
     let tag_err = check_with_options(
         &[("main.pr", "use spark from \"kit/bad_tag\"\ncomponent App\n")],
-        app_opts,
+        panel_opts,
         "main",
     )
-    .expect_err("app profile external lib must still refuse engine tags");
+    .expect_err("external lib must still refuse engine tags");
     assert!(tag_err.refusals.iter().any(|r| r.id == "tag.place"), "{tag_err:#?}");
 
     let local_err = check_with_options(
@@ -473,27 +471,32 @@ component Home
             ("main.pr", "use Bad from \"kit/bad_local\"\ncomponent App\n"),
             ("helper.pr", "shape Helper\n  v: string\n"),
         ],
-        app_opts,
+        panel_opts,
         "main",
     )
-    .expect_err("app profile external lib must still refuse importing local app files");
+    .expect_err("external lib must still refuse importing local app files");
     assert!(local_err.refusals.iter().any(|r| r.id == "use.not_found"), "{local_err:#?}");
 
-    // 4. Direct `CheckOptions { app_profile: true, ..Default::default() }` implies
-    //    standalone restrictions (refuses server declarations even when `standalone` is omitted).
-    let direct_server_err = check_with_options(
-        &[("main.pr", "send server sync(id: string)\ncomponent App\n")],
-        CheckOptions { app_profile: true, ..CheckOptions::default() },
-        "main",
-    )
-    .expect_err("app_profile must imply standalone restrictions for direct callers");
-    assert!(
-        direct_server_err.refusals.iter().any(|r| r.id == "standalone.server_declaration"),
-        "expected standalone.server_declaration: {direct_server_err:#?}"
-    );
+    // 4. Every non-cloud catalog enforces standalone restrictions (refuses server declarations).
+    for catalog in [
+        LibraryCatalog::StandaloneClient,
+        LibraryCatalog::WorkspaceTool,
+        LibraryCatalog::EditorPanel,
+    ] {
+        let direct_server_err = check_with_options(
+            &[("main.pr", "send server sync(id: string)\ncomponent App\n")],
+            CheckOptions { catalog, ..CheckOptions::default() },
+            "main",
+        )
+        .expect_err("standalone catalogs must refuse server declarations");
+        assert!(
+            direct_server_err.refusals.iter().any(|r| r.id == "standalone.server_declaration"),
+            "expected standalone.server_declaration for {catalog:?}: {direct_server_err:#?}"
+        );
+    }
 
     // 5. Theme-only and keyframes-only UI-kit modules are independently importable via
-    //    `use theme from "..."` and `use <keyframes> from "..."` under `app_profile: true`.
+    //    `use theme from "..."` and `use <keyframes> from "..."`.
     let split_ext = ExternalPackages {
         prefixes: &["kit"],
         modules: &[
@@ -520,11 +523,15 @@ component Home
 ";
     let split_checked = check_with_options(
         &[("main.pr", split_main)],
-        CheckOptions { external: split_ext, app_profile: true, ..CheckOptions::default() },
+        CheckOptions {
+            external: split_ext,
+            budget: AdmissionBudget::Desktop,
+            ..CheckOptions::default()
+        },
         "main",
     )
     .unwrap_or_else(|r| panic!("theme-only & keyframes-only external modules should check clean: {r:#?}"));
-    assert!(split_checked.app_profile);
+    assert_eq!(split_checked.budget, AdmissionBudget::Desktop);
     emit(&split_checked, &HEADER)
         .unwrap_or_else(|r| panic!("split UI-kit emit failed: {r:#?}"));
 
@@ -555,23 +562,23 @@ component Home
 ";
     let shared_checked = check_with_options(
         &[("main.pr", shared_name_main)],
-        CheckOptions { external: shared_name_ext, app_profile: true, ..CheckOptions::default() },
+        CheckOptions { external: shared_name_ext, ..CheckOptions::default() },
         "main",
     )
     .unwrap_or_else(|r| panic!("same-name style + keyframes in external lib should check clean: {r:#?}"));
     emit(&shared_checked, &HEADER)
         .unwrap_or_else(|r| panic!("same-name style + keyframes emit failed: {r:#?}"));
 
-    // 7. Empty starter preserves requested `app_profile: true`.
+    // 7. Empty starter preserves requested `budget`.
     let empty_checked = check_with_options(
         &[("main.pr", "")],
-        CheckOptions { app_profile: true, ..CheckOptions::default() },
+        CheckOptions { budget: AdmissionBudget::Desktop, ..CheckOptions::default() },
         "main",
     )
     .unwrap_or_else(|r| panic!("empty starter should check clean: {r:#?}"));
-    assert!(empty_checked.app_profile);
+    assert_eq!(empty_checked.budget, AdmissionBudget::Desktop);
 
-    // 8. App profile resolves 9 single-use wrappers for placed `id=` / `width=` and
+    // 8. Desktop budget resolves 9 single-use wrappers for placed `id=` / `width=` and
     //    still enforces nested control placement (`input.in_button`) past depth 8.
     let mut wrap_src = String::from(
         "routes nav\n  home \"/\"\n\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      Host\n\ncomponent Host\n  view\n    column\n      W0 id=\"hi\" width=42\n\n",
@@ -582,10 +589,10 @@ component Home
     wrap_src.push_str("component W9\n  view\n    text \"Leaf\"\n");
     let wrap_checked = check_with_options(
         &[("main.pr", &wrap_src)],
-        CheckOptions { app_profile: true, ..CheckOptions::default() },
+        CheckOptions { budget: AdmissionBudget::Desktop, ..CheckOptions::default() },
         "main",
     )
-    .unwrap_or_else(|r| panic!("9-wrapper app should check clean: {r:#?}"));
+    .unwrap_or_else(|r| panic!("9-wrapper desktop plan should check clean: {r:#?}"));
     emit(&wrap_checked, &HEADER)
         .unwrap_or_else(|r| panic!("9-wrapper placed id/width emit failed: {r:#?}"));
 
@@ -598,7 +605,7 @@ component Home
     deep_ctrl.push_str("component C9\n  state v = \"\"\n  view\n    input value=v\n");
     let ctrl_err = check_with_options(
         &[("main.pr", &deep_ctrl)],
-        CheckOptions { app_profile: true, ..CheckOptions::default() },
+        CheckOptions { budget: AdmissionBudget::Desktop, ..CheckOptions::default() },
         "main",
     )
     .expect_err("input nested 9 wrappers deep inside pressed button must still refuse");

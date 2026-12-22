@@ -14,4 +14,5 @@ pub(crate) const LOOK: &[(&str, Takes)] = &[
     ("right", Takes::Length(Sign::Any)),
     ("bottom", Takes::Length(Sign::Any)),
     ("left", Takes::Length(Sign::Any)),
+    ("z-index", Takes::Points(Sign::Any)),
 ];

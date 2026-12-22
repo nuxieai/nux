@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use primer_compile::{CheckOptions, Header, check_with_options, emit};
+use primer_compile::{CheckOptions, Header, HostFeatures, LibraryCatalog, check_with_options, emit};
 use primer_plan::property::app_keys;
-use primer_plan::{EngineValue, Plan, Tables};
+use primer_plan::{AdmissionBudget, EngineValue, Plan, Tables};
 
 const HEADER: Header<'static> = Header { app: "app", experience: "editor_shell", version: 1 };
 
@@ -27,18 +27,28 @@ fn with_root(body: &str) -> String {
 }
 
 fn app_opts<'a>(host_modules: &'a [&'a str]) -> CheckOptions<'a> {
-    CheckOptions { app_profile: true, host_modules, ..CheckOptions::default() }
+    CheckOptions {
+        catalog: LibraryCatalog::EditorPanel,
+        budget: AdmissionBudget::Desktop,
+        host_features: HostFeatures {
+            allow_hatches: true,
+            allow_host_modules: !host_modules.is_empty(),
+            host_modules,
+        },
+        ..CheckOptions::default()
+    }
 }
 
 fn compile_app(body: &str, host_modules: &[&str]) -> Plan {
     let source = with_root(body);
     let checked = check_with_options(&[("main.pr", &source)], app_opts(host_modules), "main.pr")
-        .unwrap_or_else(|e| panic!("expected app-profile program to check, got:\n{}", e.text(&[("main.pr", &source)])));
+        .unwrap_or_else(|e| panic!("expected program to check, got:\n{}", e.text(&[("main.pr", &source)])));
     let plan = emit(&checked, &HEADER)
-        .unwrap_or_else(|e| panic!("expected app-profile program to emit, got:\n{}", e.text(&[("main.pr", &source)])));
-    let bytes = primer_plan::encode_plan(plan.tables()).expect("PRMP v30 encode");
-    let decoded = primer_plan::decode_plan(&bytes).expect("PRMP v30 decode");
-    Plan::load_app(decoded, &primer_plan::Provides::default()).expect("Plan::load_app")
+        .unwrap_or_else(|e| panic!("expected program to emit, got:\n{}", e.text(&[("main.pr", &source)])));
+    let bytes = primer_plan::encode_plan(plan.tables()).expect("PRMP encode");
+    let decoded = primer_plan::decode_plan(&bytes).expect("PRMP decode");
+    Plan::load_for_budget(decoded, &primer_plan::Provides::default(), AdmissionBudget::Desktop)
+        .expect("Plan::load_for_budget(Desktop)")
 }
 
 fn find_constant<'a>(tables: &'a Tables, prop_key: u16) -> Option<&'a EngineValue> {
@@ -110,21 +120,34 @@ component Screen
     assert_eq!(find_constant(tables, app_keys::PROP_HOVER_BORDER_COLOR), Some(&EngineValue::Color(0xFF63_66F1)));
     assert_eq!(find_constant(tables, app_keys::PROP_FOCUS_RING_COLOR), Some(&EngineValue::Color(0xFF63_66F1)));
 
-    // Verify z-index emits both constant (row = "10") and reactive binding target (active pill restoring "auto").
-    let has_z_binding = tables.binding_targets.iter().any(|t| t.property == app_keys::PROP_Z_INDEX);
-    assert!(has_z_binding, "expected reactive z-index binding target on conditional style");
-    assert_eq!(constant_text(tables, app_keys::PROP_Z_INDEX), Some("10"));
-    // Verify align-content, overflow-x, overflow-y use isolated app-profile keys.
+    // Verify z-index emits native LayoutCssStyleBase::zIndexKind (61099) + zIndex (61100)
+    // both as constants (row = 10) and reactive binding targets (active pill restoring "auto").
+    const PROP_CSS_Z_INDEX_KIND: u16 = 61099;
+    const PROP_CSS_Z_INDEX: u16 = 61100;
+    const PROP_CSS_OVERFLOW_X: u16 = 61003;
+    const PROP_CSS_OVERFLOW_Y: u16 = 61004;
+    let has_z_binding = tables
+        .binding_targets
+        .iter()
+        .any(|t| t.property == PROP_CSS_Z_INDEX_KIND)
+        && tables
+            .binding_targets
+            .iter()
+            .any(|t| t.property == PROP_CSS_Z_INDEX);
+    assert!(has_z_binding, "expected reactive native z-index binding targets on conditional style");
+    assert_eq!(find_constant(tables, PROP_CSS_Z_INDEX_KIND), Some(&EngineValue::Unsigned(1)));
+    assert_eq!(find_constant(tables, PROP_CSS_Z_INDEX), Some(&EngineValue::Number(10.0)));
+    // Verify align-content uses extended key, while overflow-x/y emit native CSS overflow keys.
     assert_eq!(constant_text(tables, app_keys::PROP_ALIGN_CONTENT), Some("stretch"));
-    assert_eq!(constant_text(tables, app_keys::PROP_OVERFLOW_X), Some("hidden"));
-    assert_eq!(constant_text(tables, app_keys::PROP_OVERFLOW_Y), Some("auto"));
+    assert_eq!(find_constant(tables, PROP_CSS_OVERFLOW_X), Some(&EngineValue::Unsigned(2)));
+    assert_eq!(find_constant(tables, PROP_CSS_OVERFLOW_Y), Some(&EngineValue::Unsigned(4)));
     // Verify row-gap (61075 = 6.0) and column-gap (61077 = 8.0).
     assert_eq!(find_constant(tables, 61075), Some(&EngineValue::Number(6.0)));
     assert_eq!(find_constant(tables, 61077), Some(&EngineValue::Number(8.0)));
 
-    // Verify experience-profile Keywords tables stay completely isolated.
-    assert_eq!(primer_plan::property::Keywords::Overflow.value("auto"), None);
-    assert_eq!(primer_plan::property::Keywords::Overflow.value("scroll"), None);
+    // Verify native Overflow keyword table supports scroll=3 and auto=4.
+    assert_eq!(primer_plan::property::Keywords::Overflow.value("scroll"), Some(3));
+    assert_eq!(primer_plan::property::Keywords::Overflow.value("auto"), Some(4));
     assert_eq!(primer_plan::property::Keywords::Justify.value("stretch"), None);
 }
 
@@ -358,8 +381,8 @@ component Screen
 }
 
 #[test]
-fn experience_profile_refuses_every_app_profile_construct() {
-    let cases: &[(&str, &str)] = &[
+fn universal_primer_admits_language_constructs_while_host_features_stay_strictly_gated() {
+    let universal_cases: &[(&str, &str)] = &[
         ("z-index", "component Screen\n  view\n    box z-index=10\n"),
         ("flex-wrap", "component Screen\n  view\n    row flex-wrap=\"wrap\"\n"),
         ("align-content", "component Screen\n  view\n    row align-content=\"center\"\n"),
@@ -375,36 +398,99 @@ fn experience_profile_refuses_every_app_profile_construct() {
         ("popover", "component Screen\n  view\n    box popover=\"auto\"\n"),
         ("popovertarget", "component Screen\n  view\n    button popovertarget=\"m\"\n      text \"Hi\"\n"),
         ("commandfor+command", "component Screen\n  view\n    button commandfor=\"m\" command=\"toggle-popover\"\n      text \"Hi\"\n"),
-        ("hatch", "component Screen\n  view\n    box hatch=\"bar\"\n"),
-        ("data-attr", "component Screen\n  view\n    box data-id=\"a\"\n"),
         ("hover event", "component Screen\n  state n = 0\n  action go\n    n = n + 1\n  view\n    box hover=go\n"),
         ("contextmenu event", "component Screen\n  state n = 0\n  action go\n    n = n + 1\n  view\n    box contextmenu=go\n"),
         ("dblclick event", "component Screen\n  state n = 0\n  action go\n    n = n + 1\n  view\n    box dblclick=go\n"),
         ("key event", "component Screen\n  state n = 0\n  action go\n    n = n + 1\n  view\n    box key=go\n"),
         ("keyup event", "component Screen\n  state n = 0\n  action go\n    n = n + 1\n  view\n    box keyup=go\n"),
-        ("host module tag", "component Screen\n  view\n    nuxie-canvas\n"),
         ("length builtin", "component Screen\n  state xs: number[] = [1, 2]\n  derive n = length(xs)\n  view\n    text `${n}`\n"),
         ("abs builtin", "component Screen\n  derive n = abs(-1)\n  view\n    text `${n}`\n"),
         ("map builtin", "component Screen\n  state xs: number[] = [1]\n  derive ys = map(xs, x => x + 1)\n  derive n = length(ys)\n  view\n    text `${n}`\n"),
         ("filter builtin", "component Screen\n  state xs: number[] = [1]\n  derive ys = filter(xs, x => x > 0)\n  derive n = length(ys)\n  view\n    text `${n}`\n"),
     ];
 
-    let exp_opts = CheckOptions { host_modules: &["nuxie-canvas"], ..CheckOptions::default() };
-    let app = app_opts(&["nuxie-canvas"]);
-    for (label, body) in cases {
+    // 1. All 24 universal constructs check and emit cleanly under default options (CustomerCloud + Mobile).
+    for (label, body) in universal_cases {
         let src = with_root(body);
+        let checked = check_with_options(&[("main.pr", &src)], CheckOptions::default(), "main.pr")
+            .unwrap_or_else(|e| {
+                panic!(
+                    "expected universal Primer to accept `{label}`, got:\n{}",
+                    e.text(&[("main.pr", &src)])
+                )
+            });
+        emit(&checked, &HEADER).unwrap_or_else(|e| {
+            panic!(
+                "expected universal Primer to emit `{label}`, got:\n{}",
+                e.text(&[("main.pr", &src)])
+            )
+        });
+    }
+
+    // 2. Trusted host escape hatches (`hatch`, `data-*`) and custom `[modules]` tags stay strictly gated.
+    let hatch_cases: &[(&str, &str)] = &[
+        ("hatch", "component Screen\n  view\n    box hatch=\"bar\"\n"),
+        ("data-attr", "component Screen\n  view\n    box data-id=\"a\"\n"),
+    ];
+    let module_src = with_root("component Screen\n  view\n    nuxie-canvas\n");
+
+    let all_host = HostFeatures {
+        allow_hatches: true,
+        allow_host_modules: true,
+        host_modules: &["nuxie-canvas"],
+    };
+
+    // Refused under default options, AND refused under CustomerCloud / WorkspaceTool even if HostFeatures is passed.
+    for denied_opts in [
+        CheckOptions::default(),
+        CheckOptions {
+            catalog: LibraryCatalog::CustomerCloud,
+            host_features: all_host,
+            ..CheckOptions::default()
+        },
+        CheckOptions {
+            catalog: LibraryCatalog::WorkspaceTool,
+            host_features: all_host,
+            ..CheckOptions::default()
+        },
+    ] {
+        for (label, body) in hatch_cases {
+            let src = with_root(body);
+            assert!(
+                check_with_options(&[("main.pr", &src)], denied_opts, "main.pr").is_err(),
+                "expected `{label}` to be refused under {:?}",
+                denied_opts.catalog
+            );
+        }
         assert!(
-            check_with_options(&[("main.pr", &src)], app.clone(), "main.pr").is_ok(),
-            "expected app profile to accept `{label}`, got: {}",
-            check_with_options(&[("main.pr", &src)], app.clone(), "main.pr")
-                .unwrap_err()
-                .text(&[("main.pr", &src)])
-        );
-        assert!(
-            check_with_options(&[("main.pr", &src)], exp_opts.clone(), "main.pr").is_err(),
-            "expected experience profile to refuse `{label}`, but it succeeded"
+            check_with_options(&[("main.pr", &module_src)], denied_opts, "main.pr").is_err(),
+            "expected host module tag to be refused under {:?}",
+            denied_opts.catalog
         );
     }
+
+    // Under EditorPanel, hatches and host modules are independently gated.
+    let hatches_only = CheckOptions {
+        catalog: LibraryCatalog::EditorPanel,
+        host_features: HostFeatures { allow_hatches: true, ..HostFeatures::default() },
+        ..CheckOptions::default()
+    };
+    let modules_only = CheckOptions {
+        catalog: LibraryCatalog::EditorPanel,
+        host_features: HostFeatures {
+            allow_host_modules: true,
+            host_modules: &["nuxie-canvas"],
+            ..HostFeatures::default()
+        },
+        ..CheckOptions::default()
+    };
+    for (label, body) in hatch_cases {
+        let src = with_root(body);
+        assert!(check_with_options(&[("main.pr", &src)], hatches_only, "main.pr").is_ok(), "{label} should pass with allow_hatches");
+        assert!(check_with_options(&[("main.pr", &src)], modules_only, "main.pr").is_err(), "{label} must fail without allow_hatches");
+    }
+    assert!(check_with_options(&[("main.pr", &module_src)], modules_only, "main.pr").is_ok());
+    assert!(check_with_options(&[("main.pr", &module_src)], hatches_only, "main.pr").is_err());
 }
 
 #[test]

@@ -235,13 +235,16 @@ impl Plan {
     /// machine's `load_plan`, which also works out that start and refuses a
     /// plan whose new record would fail ([`Problem::StartTrips`]).
     pub fn load(draft: Tables, provides: &Provides) -> Result<Plan, LoadError> {
-        Self::load_with_limits(draft, provides, PlanLimits::experience())
+        Self::load_with_limits(draft, provides, PlanLimits::mobile())
     }
 
-    /// Loads a plan under raised `profile = "app"` structural limits
-    /// ([`PlanLimits::app`]).
-    pub fn load_app(draft: Tables, provides: &Provides) -> Result<Plan, LoadError> {
-        Self::load_with_limits(draft, provides, PlanLimits::app())
+    /// Loads a plan under the structural limits for `budget`.
+    pub fn load_for_budget(
+        draft: Tables,
+        provides: &Provides,
+        budget: crate::AdmissionBudget,
+    ) -> Result<Plan, LoadError> {
+        Self::load_with_limits(draft, provides, PlanLimits::for_budget(budget))
     }
 
     /// Loads a plan enforcing explicit structural [`PlanLimits`].
@@ -3612,20 +3615,25 @@ mod tests {
     }
 
     #[test]
-    fn plan_limits_experience_unchanged_and_app_admits_raised_caps() {
+    fn plan_limits_mobile_unchanged_and_desktop_admits_raised_caps() {
         use super::{LoadError, Problem, Table};
-        use crate::limits::{APP_MAX_PROPS, APP_MAX_VIEW_DEPTH, MAX_PROPS, MAX_VIEW_DEPTH, PlanLimits};
+        use crate::limits::{
+            AdmissionBudget, DESKTOP_MAX_PROPS, DESKTOP_MAX_VIEW_DEPTH, MAX_PROPS, MAX_VIEW_DEPTH,
+            PlanLimits,
+        };
         use crate::Arm;
 
-        let exp = PlanLimits::experience();
-        let app = PlanLimits::app();
-        assert_eq!(exp.max_props, MAX_PROPS);
-        assert_eq!(exp.max_view_depth, MAX_VIEW_DEPTH);
-        assert_eq!(app.max_props, APP_MAX_PROPS);
-        assert_eq!(app.max_view_depth, APP_MAX_VIEW_DEPTH);
+        let mobile = PlanLimits::mobile();
+        let desktop = PlanLimits::desktop();
+        assert_eq!(mobile.max_props, MAX_PROPS);
+        assert_eq!(mobile.max_view_depth, MAX_VIEW_DEPTH);
+        assert_eq!(desktop.max_props, DESKTOP_MAX_PROPS);
+        assert_eq!(desktop.max_view_depth, DESKTOP_MAX_VIEW_DEPTH);
+        assert_eq!(mobile.budget(), AdmissionBudget::Mobile);
+        assert_eq!(desktop.budget(), AdmissionBudget::Desktop);
 
-        // Component with MAX_PROPS + 1 props: refused by Plan::load, admitted by Plan::load_app.
-        let mut b = Builder::new("app", "app-props-cap", 1);
+        // Component with MAX_PROPS + 1 props: refused by mobile `Plan::load`, admitted by desktop budget.
+        let mut b = Builder::new("app", "desktop-props-cap", 1);
         let root = b.component("Root");
         let num_ty = b.number();
         for idx in 0..=MAX_PROPS {
@@ -3633,16 +3641,16 @@ mod tests {
         }
         let tables = b.finish();
         let err = Plan::load(tables.clone(), &Provides::nothing())
-            .expect_err("Plan::load must keep experience MAX_PROPS cap");
+            .expect_err("Plan::load must keep mobile MAX_PROPS cap");
         assert!(
             matches!(&err, LoadError::Malformed(m) if m.table == Table::Components && m.field == "props" && m.problem == Problem::TooLarge),
             "unexpected error: {err:?}"
         );
-        Plan::load_app(tables, &Provides::nothing())
-            .expect("Plan::load_app must admit props up to APP_MAX_PROPS");
+        Plan::load_for_budget(tables, &Provides::nothing(), AdmissionBudget::Desktop)
+            .expect("desktop budget must admit props up to DESKTOP_MAX_PROPS");
 
-        // Component tree of depth MAX_VIEW_DEPTH + 1: refused by Plan::load, admitted by Plan::load_app.
-        let mut depth_b = Builder::new("app", "app-depth-cap", 1);
+        // Component tree of depth MAX_VIEW_DEPTH + 1: refused by mobile `Plan::load`, admitted by desktop budget.
+        let mut depth_b = Builder::new("app", "desktop-depth-cap", 1);
         let levels = MAX_VIEW_DEPTH.saturating_add(2);
         let mut comps = Vec::new();
         for idx in 0..levels {
@@ -3654,12 +3662,12 @@ mod tests {
         }
         let depth_tables = depth_b.finish();
         let depth_err = Plan::load(depth_tables.clone(), &Provides::nothing())
-            .expect_err("Plan::load must keep experience MAX_VIEW_DEPTH cap");
+            .expect_err("Plan::load must keep mobile MAX_VIEW_DEPTH cap");
         assert!(
             matches!(&depth_err, LoadError::Malformed(m) if m.table == Table::Components && m.field == "regions" && m.problem == Problem::TooDeep),
             "unexpected depth error: {depth_err:?}"
         );
-        Plan::load_app(depth_tables, &Provides::nothing())
-            .expect("Plan::load_app must admit view depth up to APP_MAX_VIEW_DEPTH");
+        Plan::load_for_budget(depth_tables, &Provides::nothing(), AdmissionBudget::Desktop)
+            .expect("desktop budget must admit view depth up to DESKTOP_MAX_VIEW_DEPTH");
     }
 }

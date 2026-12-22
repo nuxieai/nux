@@ -105,6 +105,76 @@ pub fn is_valid_host_module_tag(tag: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Closed library catalog selecting which shipped platform/device/workspace
+/// libraries are admissible for a program.
+///
+/// Primer itself is one unified profile-less language across all catalogs; the
+/// catalog controls only library availability, cloud vs standalone mode, and
+/// whether trusted host escape hatches may be enabled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum LibraryCatalog {
+    /// Hosted customer Experience delivered via Nuxie Cloud (`nux/*` + `nuxie/*`).
+    #[default]
+    CustomerCloud,
+    /// Standalone client app bundle (`nux/*`, no `nuxie/*` cloud runtime).
+    StandaloneClient,
+    /// Sandboxed Workspace Tool running inside an App Workspace.
+    WorkspaceTool,
+    /// First-party desktop/web editor panel (`nux/*` standalone + optional host features).
+    EditorPanel,
+}
+
+impl LibraryCatalog {
+    /// Canonical `nux.toml` and manifest identifier for this catalog.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CustomerCloud => "customer-cloud",
+            Self::StandaloneClient => "standalone-client",
+            Self::WorkspaceTool => "workspace-tool",
+            Self::EditorPanel => "editor-panel",
+        }
+    }
+
+    /// Parse a canonical catalog name from `nux.toml` or CLI flags.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "customer-cloud" => Some(Self::CustomerCloud),
+            "standalone-client" => Some(Self::StandaloneClient),
+            "workspace-tool" => Some(Self::WorkspaceTool),
+            "editor-panel" => Some(Self::EditorPanel),
+            _ => None,
+        }
+    }
+
+    /// Whether this catalog runs without the Nuxie Cloud server runtime
+    /// (refuses `nuxie/*`, `server` declarations, top-level `goal`, and
+    /// background/away root `task`s).
+    pub const fn is_standalone(self) -> bool {
+        !matches!(self, Self::CustomerCloud)
+    }
+
+    /// Whether this catalog permits trusted host escape hatches (`[host]`
+    /// `hatch=` / `data-*` and `[modules]` custom host element tags).
+    pub const fn allows_host_features(self) -> bool {
+        matches!(self, Self::StandaloneClient | Self::EditorPanel)
+    }
+}
+
+/// Trusted host-only escape hatches explicitly opted into by a host build
+/// (`[host]` and `[modules]` in `nux.toml`).
+///
+/// All fields default to `false` / empty so customer Experiences and sandboxed
+/// Workspace Tools fail closed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostFeatures<'a> {
+    /// Admits `hatch="..."` and `data-*` attributes for 120Hz host DOM overlays.
+    pub allow_hatches: bool,
+    /// Admits custom hyphenated host module element tags declared in `host_modules`.
+    pub allow_host_modules: bool,
+    /// Registered custom host module tag names (ignored unless `allow_host_modules` is `true`).
+    pub host_modules: &'a [&'a str],
+}
+
 /// External pure-Primer declaration packages supplied beside an Experience's
 /// own files (from `nux.toml`'s `[libraries]` table and/or `--lib <pkg>=<dir>`).
 ///

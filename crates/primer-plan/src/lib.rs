@@ -77,7 +77,7 @@ pub use ids::{
 };
 pub use instr::{Builtin, Code, EnvField, Instr, RouterOp, TextStyle};
 pub use known::{FactCall, FactRef, FactRow, ResourceRow, Schedule, TaskRow};
-pub use limits::PlanLimits;
+pub use limits::{AdmissionBudget, PlanLimits};
 pub use load::{LoadError, MACHINE_LEVEL, Malformed, Needs, Plan, Problem, Provides, Read, SlotCarrierKind, Table};
 pub use load_view::{ArmAt, check_animated};
 pub use scene::{

@@ -45,8 +45,8 @@ pub const HIDDEN: u32 = 1;
 /// `none` maps to 0 because its side's border width is held at 0.
 const BORDER_STYLE: &[(&str, u32)] = &[("solid", 0), ("dashed", 1), ("dotted", 2), ("none", 0)];
 /// `overflowX` and `overflowY` of a layout record (`LayoutCssStyle`):
-/// 0 visible, 1 clip, 2 hidden.
-const OVERFLOW: &[(&str, u32)] = &[("visible", 0), ("clip", 1), ("hidden", 2)];
+/// 0 visible, 1 clip, 2 hidden, 3 scroll, 4 auto.
+const OVERFLOW: &[(&str, u32)] = &[("visible", 0), ("clip", 1), ("hidden", 2), ("scroll", 3), ("auto", 4)];
 /// A text's decoration `line` (`TextStyleDecoration.line`): 0 none,
 /// 1 underline, 2 line-through.
 const TEXT_DECORATION: &[(&str, u32)] = &[("none", 0), ("underline", 1), ("line-through", 2)];

@@ -19,6 +19,8 @@ pub(crate) const LOOK: &[(&str, Takes)] = &[
     ("margin-bottom", Takes::Length(Sign::Any)),
     ("margin-left", Takes::Length(Sign::Any)),
     ("gap", Takes::Length(Sign::AtLeastZero)),
+    ("row-gap", Takes::Length(Sign::AtLeastZero)),
+    ("column-gap", Takes::Length(Sign::AtLeastZero)),
 ];
 
-pub(crate) const EXTRA_STYLE_PROPERTIES: &[&str] = &["box-sizing", "row-gap", "column-gap"];
+pub(crate) const EXTRA_STYLE_PROPERTIES: &[&str] = &["box-sizing"];

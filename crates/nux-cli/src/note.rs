@@ -135,19 +135,20 @@ pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &d
         Ok(cfg) => cfg,
         Err(said) => return said::say(out, asked.json, &[said]),
     };
-    let app_profile = config
+    let catalog = match &config {
+        Some(cfg) => match cfg.resolve_catalog(asked.platform) {
+            Ok(catalog) => catalog,
+            Err(msg) => return said::say(out, asked.json, &[Said::about_line(&said::BAD_VALUE, msg)]),
+        },
+        None => match asked.platform {
+            Some(TargetPlatform::Standalone) => primer_folder::LibraryCatalog::StandaloneClient,
+            Some(TargetPlatform::Nuxie) | None => primer_folder::LibraryCatalog::CustomerCloud,
+        },
+    };
+    let budget = config
         .as_ref()
-        .is_some_and(|c| c.profile == crate::manifest_config::CompileProfile::App);
-    if app_profile && asked.platform == Some(TargetPlatform::Nuxie) {
-        return said::say(
-            out,
-            asked.json,
-            &[Said::about_line(
-                &said::BAD_VALUE,
-                "`--platform nuxie` cannot be combined with `[experience].profile = \"app\"` in `nux.toml`".to_owned(),
-            )],
-        );
-    }
+        .map_or(primer_folder::AdmissionBudget::Mobile, |c| c.budget);
+    let allow_hatches = config.as_ref().is_some_and(|c| c.host_hatches);
     let libraries = match check::load_external_libraries(&asked.folder, config.as_ref(), &[]) {
         Ok(libs) => libs,
         Err(said) => return said::say(out, asked.json, &said),
@@ -156,12 +157,6 @@ pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &d
         Ok(loaded) => loaded,
         Err(said) => return said::say(out, asked.json, &said),
     };
-    let standalone = app_profile
-        || asked
-            .platform
-            .or_else(|| config.as_ref().and_then(|c| c.platform))
-            .unwrap_or(TargetPlatform::Nuxie)
-            == TargetPlatform::Standalone;
     let host_modules: Vec<String> = config
         .as_ref()
         .map(|c| c.modules.keys().cloned().collect())
@@ -180,8 +175,9 @@ pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &d
         libraries,
         &asked.folder,
         &root_name,
-        standalone,
-        app_profile,
+        catalog,
+        budget,
+        allow_hatches,
         &host_modules,
         false,
         None,

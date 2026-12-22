@@ -455,6 +455,22 @@ pub(super) const PROPERTIES: &[Property] = &[
         ],
         Initial::Number(0.0),
     ),
+    look(
+        "row-gap",
+        &[
+            aim(Layout, "LayoutCssStyleBase::rowGapPropertyKey", points(0, true)),
+            aim(Layout, "LayoutCssStyleBase::rowGapPercentPropertyKey", percent(0, true)),
+        ],
+        Initial::Number(0.0),
+    ),
+    look(
+        "column-gap",
+        &[
+            aim(Layout, "LayoutCssStyleBase::columnGapPropertyKey", points(0, true)),
+            aim(Layout, "LayoutCssStyleBase::columnGapPercentPropertyKey", percent(0, true)),
+        ],
+        Initial::Number(0.0),
+    ),
     // CSS's `flex: 1`: a grow of 1, a shrink of 1 and a basis of 0%. A
     // shorthand sets every longhand it stands for, so it holds each key of
     // `flex-grow`, `flex-shrink` and `flex-basis`, and a value one of them
@@ -473,6 +489,8 @@ pub(super) const PROPERTIES: &[Property] = &[
     look("flex-direction", &[aim(Layout, "LayoutCssStyleBase::flexDirectionPropertyKey", ValueKind::Keyword(Keywords::Direction))], Initial::Direction),
     look("justify-content", &[aim(Layout, "LayoutCssStyleBase::justifyContentPropertyKey", ValueKind::Keyword(Keywords::Justify))], Initial::Word("normal")),
     look("align-items", &[aim(Layout, "LayoutCssStyleBase::alignItemsPropertyKey", ValueKind::Keyword(Keywords::Align))], Initial::Word("normal")),
+    look("flex-wrap", &[aim(Layout, "App::flexWrap", ValueKind::Text)], Initial::Word("nowrap")),
+    look("align-content", &[aim(Layout, "App::alignContent", ValueKind::Text)], Initial::Word("normal")),
     look("background-color", &[aim(Background, "SolidColorBase::colorValuePropertyKey", ValueKind::Color)], Initial::Word("#00000000")),
     // A gradient's records are its own, one stop record for each stop
     // it draws, written beside the background's paint
@@ -565,6 +583,12 @@ pub(super) const PROPERTIES: &[Property] = &[
     look(words::ACTIVE_BACKGROUND_COLOR, &[aim(Layout, "LayoutCssStyleBase::pressBackgroundColorPropertyKey", ValueKind::Color)], Initial::Word("#00000000")),
     look(words::ACTIVE_OPACITY, &[aim(Layout, "LayoutCssStyleBase::pressOpacityPropertyKey", ValueKind::Number)], Initial::Number(-1.0)),
     look(words::ACTIVE_PRESS_SCALE, &[aim(Layout, "LayoutCssStyleBase::pressScalePropertyKey", ValueKind::Number)], Initial::Number(-1.0)),
+    // Placed by the checker from a style's `:hover` and `:focus-visible` parts, never written directly.
+    look(words::app::HOVER_BACKGROUND_COLOR, &[aim(Layout, "App::hoverBackgroundColor", ValueKind::Color)], Initial::Word("#00000000")),
+    look(words::app::HOVER_OPACITY, &[aim(Layout, "App::hoverOpacity", ValueKind::Number)], Initial::Number(-1.0)),
+    look(words::app::HOVER_COLOR, &[aim(Layout, "App::hoverColor", ValueKind::Color)], Initial::Word("#00000000")),
+    look(words::app::HOVER_BORDER_COLOR, &[aim(Layout, "App::hoverBorderColor", ValueKind::Color)], Initial::Word("#00000000")),
+    look(words::app::FOCUS_RING_COLOR, &[aim(Layout, "App::focusRingColor", ValueKind::Color)], Initial::Word("#00000000")),
     look("color", &[aim(TextColor, "SolidColorBase::colorValuePropertyKey", ValueKind::Color)], Initial::Inherited),
     // A face with an `opsz` axis is drawn for the size, as CSS's
     // `font-optical-sizing: auto` draws it. A text with no size is `1rem`,
@@ -609,6 +633,11 @@ pub(super) const PROPERTIES: &[Property] = &[
         words::TEXT_TRANSFORM,
         &[aim(TextCss, "TextStyleCssTextBase::textTransformPropertyKey", ValueKind::Keyword(Keywords::TextTransform))],
         Initial::Word(words::NONE),
+    ),
+    look(
+        words::FONT_VARIANT_NUMERIC,
+        &[aim(Layout, "App::fontVariantNumeric", ValueKind::Text)],
+        Initial::Word("normal"),
     ),
     limit(
         "min-width",
@@ -690,6 +719,14 @@ pub(super) const PROPERTIES: &[Property] = &[
             aim(Layout, "LayoutCssStyleBase::insetLeftPercentPropertyKey", percent(0, false)),
         ],
     ),
+    look(
+        "z-index",
+        &[
+            aim(Layout, "LayoutCssStyleBase::zIndexKindPropertyKey", ValueKind::InsetKind),
+            aim(Layout, "LayoutCssStyleBase::zIndexPropertyKey", points(0, false)),
+        ],
+        Initial::Word("auto"),
+    ),
     // Where the box is drawn, never where it is laid out: the engine draws
     // a box's own `x` and `y` outside its turn and scale, as CSS draws
     // `translate`, `rotate` and then `scale`. The checker writes `translate`
@@ -719,6 +756,21 @@ pub(super) const PROPERTIES: &[Property] = &[
             aim(Layout, "LayoutCssStyleBase::overflowYPropertyKey", ValueKind::Keyword(Keywords::Overflow)),
         ],
         Initial::Overflow,
+    ),
+    look(
+        "overflow-x",
+        &[aim(Layout, "LayoutCssStyleBase::overflowXPropertyKey", ValueKind::Keyword(Keywords::Overflow))],
+        Initial::Overflow,
+    ),
+    look(
+        "overflow-y",
+        &[aim(Layout, "LayoutCssStyleBase::overflowYPropertyKey", ValueKind::Keyword(Keywords::Overflow))],
+        Initial::Overflow,
+    ),
+    look(
+        "cursor",
+        &[aim(Layout, "App::cursorStyle", ValueKind::Text)],
+        Initial::Word("default"),
     ),
     look(
         words::FILTER,
@@ -763,96 +815,12 @@ pub(super) const ORIGIN: (f32, f32) = (0.5, 0.5);
 /// ([`ORIGIN`]).
 pub(super) const ABOUT_ORIGIN: [&str; 2] = [words::ROTATE, words::SCALE];
 
-/// App-profile-only look properties (`profile = "app"`), kept separate from
-/// [`PROPERTIES`] so customer `experience` tables and invariants stay untouched.
-pub(super) const APP_PROPERTIES: &[Property] = &[
-    look(
-        "z-index",
-        &[aim(Layout, "App::zIndex", ValueKind::Text)],
-        Initial::Word("auto"),
-    ),
-    look(
-        "flex-wrap",
-        &[aim(Layout, "App::flexWrap", ValueKind::Text)],
-        Initial::Word("nowrap"),
-    ),
-    look(
-        "align-content",
-        &[aim(Layout, "App::alignContent", ValueKind::Text)],
-        Initial::Word("normal"),
-    ),
-    look(
-        "row-gap",
-        &[
-            aim(Layout, "LayoutCssStyleBase::rowGapPropertyKey", points(0, true)),
-            aim(Layout, "LayoutCssStyleBase::rowGapPercentPropertyKey", percent(0, true)),
-        ],
-        Initial::Number(0.0),
-    ),
-    look(
-        "column-gap",
-        &[
-            aim(Layout, "LayoutCssStyleBase::columnGapPropertyKey", points(0, true)),
-            aim(Layout, "LayoutCssStyleBase::columnGapPercentPropertyKey", percent(0, true)),
-        ],
-        Initial::Number(0.0),
-    ),
-    look(
-        "overflow-x",
-        &[aim(Layout, "App::overflowX", ValueKind::Text)],
-        Initial::Word("visible"),
-    ),
-    look(
-        "overflow-y",
-        &[aim(Layout, "App::overflowY", ValueKind::Text)],
-        Initial::Word("visible"),
-    ),
-    look(
-        "font-variant-numeric",
-        &[aim(Layout, "App::fontVariantNumeric", ValueKind::Text)],
-        Initial::Word("normal"),
-    ),
-    look(
-        "cursor",
-        &[aim(Layout, "App::cursorStyle", ValueKind::Text)],
-        Initial::Word("default"),
-    ),
-    look(
-        words::app::HOVER_BACKGROUND_COLOR,
-        &[aim(Layout, "App::hoverBackgroundColor", ValueKind::Color)],
-        Initial::Word("#00000000"),
-    ),
-    look(
-        words::app::HOVER_OPACITY,
-        &[aim(Layout, "App::hoverOpacity", ValueKind::Number)],
-        Initial::Number(-1.0),
-    ),
-    look(
-        words::app::HOVER_COLOR,
-        &[aim(Layout, "App::hoverColor", ValueKind::Color)],
-        Initial::Word("#00000000"),
-    ),
-    look(
-        words::app::HOVER_BORDER_COLOR,
-        &[aim(Layout, "App::hoverBorderColor", ValueKind::Color)],
-        Initial::Word("#00000000"),
-    ),
-    look(
-        words::app::FOCUS_RING_COLOR,
-        &[aim(Layout, "App::focusRingColor", ValueKind::Color)],
-        Initial::Word("#00000000"),
-    ),
-];
-
 /// Reserved numeric property keys (`64000..=64099`) resolved directly by [`Keys`].
-const APP_KEY_ENTRIES: &[(&str, u16)] = &[
-    ("App::zIndex", app_keys::PROP_Z_INDEX),
+const EXTENDED_KEY_ENTRIES: &[(&str, u16)] = &[
     ("App::cursorStyle", app_keys::PROP_CURSOR_STYLE),
     ("App::fontVariantNumeric", app_keys::PROP_FONT_VARIANT_NUMERIC),
     ("App::flexWrap", app_keys::PROP_FLEX_WRAP),
     ("App::alignContent", app_keys::PROP_ALIGN_CONTENT),
-    ("App::overflowX", app_keys::PROP_OVERFLOW_X),
-    ("App::overflowY", app_keys::PROP_OVERFLOW_Y),
     ("App::hoverBackgroundColor", app_keys::PROP_HOVER_BACKGROUND_COLOR),
     ("App::hoverOpacity", app_keys::PROP_HOVER_OPACITY),
     ("App::hoverColor", app_keys::PROP_HOVER_COLOR),
@@ -862,10 +830,7 @@ const APP_KEY_ENTRIES: &[(&str, u16)] = &[
 
 /// The property named `name`, if the look has one.
 pub(crate) fn property(name: &str) -> Option<&'static Property> {
-    if let Some(found) = PROPERTIES.iter().find(|known| known.name == name) { // unmetered: fixed static table
-        return Some(found);
-    }
-    APP_PROPERTIES.iter().find(|known| known.name == name) // unmetered: fixed static table
+    PROPERTIES.iter().find(|known| known.name == name) // unmetered: fixed static table
 }
 
 impl Property {
@@ -2194,13 +2159,13 @@ impl Keys {
                 for name in NAMES.iter().copied() { // unmetered: fixed static table, built once per process
                     wanted_set.insert(name, name);
                 }
-                for property in PROPERTIES.iter().chain(APP_PROPERTIES.iter()) { // unmetered: fixed static tables, built once per process
+                for property in PROPERTIES { // unmetered: fixed static table, built once per process
                     for aim in property.aims { // unmetered: fixed static table, built once per process
                         wanted_set.insert(aim.key, aim.key);
                     }
                 }
                 let mut keys = BTreeMap::new();
-                for &(name, key) in APP_KEY_ENTRIES { // unmetered: fixed static table, built once per process
+                for &(name, key) in EXTENDED_KEY_ENTRIES { // unmetered: fixed static table, built once per process
                     keys.insert(name, key);
                 }
                 // unmetered: static engine registry, built once per process
@@ -2213,7 +2178,7 @@ impl Keys {
                     }
                 }
                 // unmetered: fixed static tables, built once per process
-                let missing = NAMES.iter().copied().chain(PROPERTIES.iter().chain(APP_PROPERTIES.iter()).flat_map(|property| property.aims.iter().map(|aim| aim.key))).find(|name| !keys.contains_key(*name));
+                let missing = NAMES.iter().copied().chain(PROPERTIES.iter().flat_map(|property| property.aims.iter().map(|aim| aim.key))).find(|name| !keys.contains_key(*name));
                 match missing {
                     Some(missing) => Err(missing),
                     None => Ok(keys),
@@ -2265,28 +2230,16 @@ mod tests {
     /// placeholder's color is placed by the checker, never written.
     #[test]
     fn every_property_with_a_value_between_two_eases() {
-        for property in PROPERTIES.iter().filter(|property| property.name != words::PLACEHOLDER_COLOR && !words::ACTIVE_KEYS.contains(&property.name)) {
+        for property in PROPERTIES.iter().filter(|property| {
+            property.name != words::PLACEHOLDER_COLOR
+                && !words::ACTIVE_KEYS.contains(&property.name)
+                && !words::app::HOVER_KEYS.contains(&property.name)
+                && property.name != words::app::FOCUS_RING_COLOR
+        }) {
             if property.aims.iter().any(|aim| super::super::scene::eases_kind(aim.kind)) {
                 assert!(words::eased(property.name).is_some(), "`{}` has a value between two and is not in `words::EASED`", property.name);
             }
         }
-    }
-
-    #[test]
-    fn every_app_profile_property_has_valid_keys_and_records() {
-        let keys = Keys::find().expect("every key");
-        for property in APP_PROPERTIES {
-            for aim in property.aims {
-                assert_ne!(keys.get(aim.key), 0, "missing app property key: {}", aim.key);
-            }
-        }
-        let expected: Vec<&str> = words::app::APP_LOOK
-            .iter()
-            .map(|(name, _)| *name)
-            .chain(words::app::APP_PART_KEYS.iter().copied())
-            .collect();
-        let actual: Vec<&str> = APP_PROPERTIES.iter().map(|property| property.name).collect();
-        assert_eq!(expected, actual);
     }
 
     #[test]
@@ -2314,15 +2267,20 @@ mod tests {
         let face = [words::FONT, words::FONT_FAMILY, words::FONT_STYLE, words::TRANSITION];
         let expand_only = ["padding", "margin"];
         let taken: Vec<&str> = words::LOOK.iter().map(|(name, _)| *name).filter(|name| !expand_only.contains(name) && !face.contains(name)).collect();
-        // A placeholder's color and a style's `:active` look are placed by the
-        // checker, never written directly.
+        // A placeholder's color and a style's `:active`/`:hover`/`:focus-visible`
+        // looks are placed by the checker, never written directly.
         let drawn: Vec<&str> = PROPERTIES
             .iter()
             .map(|property| property.name)
-            .filter(|name| *name != words::PLACEHOLDER_COLOR && !words::ACTIVE_KEYS.contains(name))
+            .filter(|name| {
+                *name != words::PLACEHOLDER_COLOR
+                    && !words::ACTIVE_KEYS.contains(name)
+                    && !words::app::HOVER_KEYS.contains(name)
+                    && *name != words::app::FOCUS_RING_COLOR
+            })
             .collect();
         assert_eq!(taken, drawn);
-        assert_eq!(drawn.len(), 69);
+        assert_eq!(drawn.len(), 78);
         for name in face {
             assert!(property(name).is_none(), "`{name}` has no records of its own");
         }

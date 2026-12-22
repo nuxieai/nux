@@ -47,12 +47,13 @@ use primer_compile::refusals::Refused;
 use primer_compile::warnings::Warnings;
 use primer_compile::{Asset, AssetKind, ExternalPackages, Header, MediaSummaryRow, ResolvedMedia, ResolvedPoster};
 use primer_folder::{
-    CompileOptions, Compiled, Folder, HEADER_BYTES, MEDIA_LOCK_PATH, ROOT, SCRIPT, SHADER, SOURCE,
-    TestRunner, Tested, asset_kind, asset_kind_from_offset, media_asset_hash, media_asset_path,
-    media_video_poster_hash, reads_header, video_tail_offset,
+    AdmissionBudget, CompileOptions, Compiled, Folder, HEADER_BYTES, HostFeatures, LibraryCatalog,
+    MEDIA_LOCK_PATH, ROOT, SCRIPT, SHADER, SOURCE, TestRunner, Tested, asset_kind,
+    asset_kind_from_offset, media_asset_hash, media_asset_path, media_video_poster_hash,
+    reads_header, video_tail_offset,
 };
 
-use crate::manifest_config::{CompileProfile, TargetPlatform};
+use crate::manifest_config::TargetPlatform;
 use crate::said::{self, Said};
 use crate::tested;
 use crate::{CLEAN, JSON, REFUSED, asks_help, json_asked, lossy, usage};
@@ -402,17 +403,18 @@ fn run_command_with_runner(
         Ok(cfg) => cfg,
         Err(said) => return said::say(out, asked.json, &[said]),
     };
-    let app_profile = config.as_ref().is_some_and(|c| c.profile == CompileProfile::App);
-    if app_profile && asked.platform == Some(TargetPlatform::Nuxie) {
-        return said::say(
-            out,
-            asked.json,
-            &[Said::about_line(
-                &said::BAD_VALUE,
-                "`--platform nuxie` cannot be combined with `[experience].profile = \"app\"` in `nux.toml`".to_owned(),
-            )],
-        );
-    }
+    let catalog = match &config {
+        Some(cfg) => match cfg.resolve_catalog(asked.platform) {
+            Ok(catalog) => catalog,
+            Err(msg) => return said::say(out, asked.json, &[Said::about_line(&said::BAD_VALUE, msg)]),
+        },
+        None => match asked.platform {
+            Some(TargetPlatform::Standalone) => LibraryCatalog::StandaloneClient,
+            Some(TargetPlatform::Nuxie) | None => LibraryCatalog::CustomerCloud,
+        },
+    };
+    let budget = config.as_ref().map_or(AdmissionBudget::Mobile, |c| c.budget);
+    let allow_hatches = config.as_ref().is_some_and(|c| c.host_hatches);
     let libraries = match load_external_libraries(&asked.folder, config.as_ref(), &asked.libs) {
         Ok(libraries) => libraries,
         Err(said) => return said::say(out, asked.json, &said),
@@ -421,12 +423,6 @@ fn run_command_with_runner(
         Ok(loaded) => loaded,
         Err(said) => return said::say(out, asked.json, &said),
     };
-    let standalone = app_profile
-        || asked
-            .platform
-            .or_else(|| config.as_ref().and_then(|c| c.platform))
-            .unwrap_or(TargetPlatform::Nuxie)
-            == TargetPlatform::Standalone;
     let host_modules: Vec<String> = config
         .as_ref()
         .map(|c| c.modules.keys().cloned().collect())
@@ -440,8 +436,9 @@ fn run_command_with_runner(
         libraries,
         &asked.folder,
         &root_name,
-        standalone,
-        app_profile,
+        catalog,
+        budget,
+        allow_hatches,
         &host_modules,
         asked.json,
         asked.filter.as_deref(),
@@ -590,9 +587,11 @@ pub(crate) fn checked(folder: &Path, root_name: &str) -> Result<Checked, Vec<Sai
     let config = crate::manifest_config::load_project_config(folder).map_err(|said| vec![said])?;
     let libraries = load_external_libraries(folder, config.as_ref(), &[])?;
     let loaded = load_excluding(folder, &libraries.excluded_dirs)?;
-    let app_profile = config.as_ref().is_some_and(|c| c.profile == CompileProfile::App);
-    let standalone = app_profile
-        || config.as_ref().and_then(|c| c.platform) == Some(TargetPlatform::Standalone);
+    let catalog = config
+        .as_ref()
+        .map_or(LibraryCatalog::CustomerCloud, |c| c.effective_catalog());
+    let budget = config.as_ref().map_or(AdmissionBudget::Mobile, |c| c.budget);
+    let allow_hatches = config.as_ref().is_some_and(|c| c.host_hatches);
     let host_modules: Vec<String> = config
         .as_ref()
         .map(|c| c.modules.keys().cloned().collect())
@@ -602,8 +601,9 @@ pub(crate) fn checked(folder: &Path, root_name: &str) -> Result<Checked, Vec<Sai
         libraries,
         folder,
         root_name,
-        standalone,
-        app_profile,
+        catalog,
+        budget,
+        allow_hatches,
         &host_modules,
         false,
     ))
@@ -614,7 +614,17 @@ pub(crate) fn checked(folder: &Path, root_name: &str) -> Result<Checked, Vec<Sai
 /// tests when they compile.
 #[allow(dead_code)]
 pub(crate) fn compiled(loaded: Loaded, folder: &Path, root_name: &str) -> Checked {
-    compiled_with_libraries(loaded, LoadedLibraries::default(), folder, root_name, false, false, &[], false)
+    compiled_with_libraries(
+        loaded,
+        LoadedLibraries::default(),
+        folder,
+        root_name,
+        LibraryCatalog::CustomerCloud,
+        AdmissionBudget::Mobile,
+        false,
+        &[],
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]
@@ -623,8 +633,9 @@ pub(crate) fn compiled_with_libraries(
     libraries: LoadedLibraries,
     folder: &Path,
     root_name: &str,
-    standalone: bool,
-    app_profile: bool,
+    catalog: LibraryCatalog,
+    budget: AdmissionBudget,
+    allow_hatches: bool,
     host_modules: &[String],
     collect_properties: bool,
 ) -> Checked {
@@ -633,8 +644,9 @@ pub(crate) fn compiled_with_libraries(
         libraries,
         folder,
         root_name,
-        standalone,
-        app_profile,
+        catalog,
+        budget,
+        allow_hatches,
         host_modules,
         collect_properties,
         None,
@@ -873,8 +885,9 @@ pub(crate) fn compiled_with_libraries_and_runner(
     libraries: LoadedLibraries,
     folder: &Path,
     root_name: &str,
-    standalone: bool,
-    app_profile: bool,
+    catalog: LibraryCatalog,
+    budget: AdmissionBudget,
+    allow_hatches: bool,
     host_modules: &[String],
     collect_properties: bool,
     filter: Option<&str>,
@@ -891,6 +904,11 @@ pub(crate) fn compiled_with_libraries_and_runner(
     let lib_prefixes: Vec<&str> = libraries.prefixes.iter().map(String::as_str).collect();
     let lib_modules: Vec<(&str, &str)> = libraries.modules.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
     let module_tags: Vec<&str> = host_modules.iter().map(String::as_str).collect();
+    let host_features = HostFeatures {
+        allow_hatches,
+        allow_host_modules: !module_tags.is_empty(),
+        host_modules: &module_tags,
+    };
     let external = ExternalPackages { prefixes: &lib_prefixes, modules: &lib_modules };
     let folder_input = Folder { root: root_name, header: HEADER, files: &handed, assets: &rows, drawings: &drawings };
     let outcome = match primer_folder::compile_with_options(
@@ -898,9 +916,9 @@ pub(crate) fn compiled_with_libraries_and_runner(
         CompileOptions {
             media: &resolved_media,
             packages: external,
-            standalone,
-            app_profile,
-            host_modules: &module_tags,
+            catalog,
+            budget,
+            host_features,
         },
     ) {
         Compiled::Built(built) => {
@@ -983,9 +1001,9 @@ pub(crate) fn compiled_with_libraries_and_runner(
                         CompileOptions {
                             media: &[],
                             packages: external,
-                            standalone,
-                            app_profile,
-                            host_modules: &module_tags,
+                            catalog,
+                            budget,
+                            host_features,
                         },
                     )
                 } else {

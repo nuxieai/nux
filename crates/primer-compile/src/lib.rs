@@ -132,7 +132,7 @@ pub use emit::{
     ForHost, Header, PreviewBuilt, checked_uses_haptics, compile, compile_with_names, compile_with_scene, compile_with_scene_components_in_file, compile_with_scene_in, compile_with_scene_in_page_file, compile_with_server,
     compile_with_tests, compile_with_tests_in, compile_with_tests_in_packages, compile_with_tests_options, emit, emit_editor_map_and_lowering, emit_for_host, emit_preview, emit_tests_with_work, emit_with_names, emit_with_scene, emit_with_server, emit_with_tests, emit_with_warnings, emit_with_work,
 };
-pub use library::{ExternalPackages, library, with_libraries};
+pub use library::{ExternalPackages, HostFeatures, LibraryCatalog, library, with_libraries};
 pub use read::read;
 pub use symbols::symbols_named;
 pub use take_clock::{StepTiming, SwipeDirection};

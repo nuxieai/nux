@@ -3368,11 +3368,7 @@ component Card
             let plan_bytes = live_plan
                 .encode_plan_bytes()
                 .unwrap_or_else(|e| panic!("encode_plan_bytes failed for `{snippet}`: {e:?}"));
-            let limits = if live_plan.is_app_profile() {
-                primer_plan::PlanLimits::app()
-            } else {
-                primer_plan::PlanLimits::experience()
-            };
+            let limits = live_plan.limits();
             let decoded = LoweredInsertPlan::from_plan_bytes(
                 &plan_bytes,
                 live_plan.target_component,

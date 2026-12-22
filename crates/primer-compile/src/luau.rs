@@ -1757,7 +1757,6 @@ pub(crate) fn is_reserved_canvas_input(name: &str) -> bool {
 /// Primer events that cannot be dispatched as custom script events.
 pub(crate) fn is_reserved_canvas_event(name: &str) -> bool {
     is_reserved_canvas_input(name)
-        || words::app::APP_LOOK.iter().any(|(k, _)| *k == name)
         || name.starts_with(words::app::DATA_PREFIX)
         || matches!(
             name,
