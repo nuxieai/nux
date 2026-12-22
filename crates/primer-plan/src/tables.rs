@@ -1679,9 +1679,18 @@ impl Tables {
     /// Whether `values` are the fields of the shape `shape`: one per field,
     /// each of its type. Walks as [`Tables::fits`] does.
     pub fn fits_fields(&self, values: &[Value], shape: TypeId) -> bool {
+        self.fits_fields_with(values, shape, MAX_VALUE_SIZE)
+    }
+
+    /// Like [`Self::fits_fields`], stepping up to an explicit `max_value_size` budget.
+    pub fn fits_fields_with(&self, values: &[Value], shape: TypeId, max_value_size: u32) -> bool {
         match self.fields_of(shape) {
             Some(fields) => {
-                values.len() == fields.len() && values.iter().zip(fields).all(|(value, field)| self.fits(value, field.ty))
+                values.len() == fields.len()
+                    && values
+                        .iter()
+                        .zip(fields)
+                        .all(|(value, field)| self.fits_with(value, field.ty, max_value_size))
             }
             None => false,
         }
@@ -1757,13 +1766,18 @@ impl Tables {
     /// value of the location type ([`Tables::location_type`]) fits only
     /// when its route and parameters are as an entry's must be.
     pub fn fits(&self, value: &Value, ty: TypeId) -> bool {
+        self.fits_with(value, ty, MAX_VALUE_SIZE)
+    }
+
+    /// Like [`Self::fits`], stepping up to an explicit `max_value_size` budget.
+    pub fn fits_with(&self, value: &Value, ty: TypeId, max_value_size: u32) -> bool {
         let entry = self.entry_type();
         let location = self.location_type();
         let mut steps: u32 = 0;
         let mut pending: Vec<(&Value, TypeId)> = vec![(value, ty)];
         while let Some((value, ty)) = pending.pop() {
             steps = steps.saturating_add(1);
-            if steps > MAX_VALUE_SIZE {
+            if steps > max_value_size {
                 return false;
             }
             let Some(kind) = self.type_kind(ty) else {
@@ -1828,6 +1842,11 @@ impl Tables {
     /// value one more), and gives `None` for a value that is not of its
     /// type. In a plan with no router it is `Some(0)` for every value.
     pub fn largest_kept(&self, value: &Value, ty: TypeId) -> Option<u64> {
+        self.largest_kept_with(value, ty, MAX_VALUE_SIZE)
+    }
+
+    /// Like [`Self::largest_kept`], stepping up to an explicit `max_value_size` budget.
+    pub fn largest_kept_with(&self, value: &Value, ty: TypeId, max_value_size: u32) -> Option<u64> {
         let Some(types) = router_types(self) else {
             return Some(0);
         };
@@ -1836,7 +1855,7 @@ impl Tables {
         let mut pending: Vec<(&Value, TypeId)> = vec![(value, ty)];
         while let Some((value, ty)) = pending.pop() {
             steps = steps.saturating_add(1);
-            if steps > MAX_VALUE_SIZE {
+            if steps > max_value_size {
                 return None;
             }
             if ty == types.router {
@@ -1848,7 +1867,7 @@ impl Tables {
                     _ => 0,
                 };
                 steps = steps.saturating_add(u32::try_from(entries).unwrap_or(u32::MAX));
-                if steps > MAX_VALUE_SIZE || !stack_holds(value) {
+                if steps > max_value_size || !stack_holds(value) {
                     return None;
                 }
                 continue;

@@ -447,6 +447,7 @@ fn parse_policy_json(bytes: &[u8]) -> Result<VerifyPolicy, VerifyError> {
                 | "supportedEngineApi"
                 | "sizePolicy"
                 | "allowedCapabilities"
+                | "allowedWidgets"
         ) {
             return Err(VerifyError::PolicyRejected(format!(
                 "unexpected policy field `{field}`"
@@ -548,6 +549,25 @@ fn parse_policy_json(bytes: &[u8]) -> Result<VerifyPolicy, VerifyError> {
         }
     };
 
+    let allowed_widgets = match obj.get("allowedWidgets") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                VerifyError::PolicyRejected("`allowedWidgets` must be an array".to_owned())
+            })?;
+            let mut widgets = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    VerifyError::PolicyRejected(
+                        "`allowedWidgets[]` entries must be strings".to_owned(),
+                    )
+                })?;
+                widgets.push(s.to_owned());
+            }
+            Some(widgets)
+        }
+    };
+
     Ok(VerifyPolicy {
         expected_bundle_id,
         expected_host,
@@ -559,6 +579,7 @@ fn parse_policy_json(bytes: &[u8]) -> Result<VerifyPolicy, VerifyError> {
         supported_engine_api,
         size_policy,
         allowed_capabilities,
+        allowed_widgets,
     })
 }
 
@@ -692,6 +713,14 @@ fn serialize_manifest(manifest: &ParsedManifest) -> OutValue {
             .map(|c| OutValue::String(c.clone()))
             .collect();
         obj.insert("requiredCapabilities".to_owned(), OutValue::Array(caps));
+    }
+    if !manifest.required_widgets.is_empty() {
+        let widgets: Vec<OutValue> = manifest
+            .required_widgets
+            .iter()
+            .map(|w| OutValue::String(w.clone()))
+            .collect();
+        obj.insert("requiredWidgets".to_owned(), OutValue::Array(widgets));
     }
     if !manifest.libraries.is_empty() {
         let libs: Vec<OutValue> = manifest

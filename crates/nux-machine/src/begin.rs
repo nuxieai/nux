@@ -422,7 +422,7 @@ pub fn begin_on_platform(
     };
     // What the host hands in, under the budget a saved record's loading has
     // for what it knows and a `start`'s fields.
-    let mut budget = Budget::for_load();
+    let mut budget = Budget::for_load_with_limits(plan.limits());
     if !is_on(t, row.on, trigger, &mut budget) {
         return Err(Declined::NotItsTrigger);
     }
@@ -554,7 +554,7 @@ pub fn begin_at_rest(
     if !t.entries.iter().enumerate().any(|(row, _)| rests_on(t, EntryId(u32::try_from(row).unwrap_or(u32::MAX)), side)) {
         return Err(Declined::NotItsTrigger);
     }
-    let known = &handed(t, known, held, side, now, &mut Budget::for_load())?;
+    let known = &handed(t, known, held, side, now, &mut Budget::for_load_with_limits(plan.limits()))?;
     // A join of the side's record at rest, whichever of its `on rest`
     // entries started it.
     if let Some((row, offered)) = out
@@ -608,7 +608,7 @@ fn judged(plan: &Plan, record: &Record, side: Side, now: Moment) -> Option<Vec<O
         known: &record.known,
     };
     let reads = record.state.reads(Some(env), &[], &[]);
-    judged_at_rest(plan.tables(), &reads, place(side), &mut Budget::new()).ok()
+    judged_at_rest(plan.tables(), &reads, place(side), &mut Budget::for_limits(plan.limits())).ok()
 }
 
 /// The entry a judging at rest starts through, and the marks after it.
@@ -678,7 +678,7 @@ pub fn rested(plan: &Plan, counts: &Counts, marks: &Marks, known: &Known, held: 
     if !counts_hold(plan, counts) || !marks_hold(plan, marks) || counts.any_open() {
         return None;
     }
-    known.holds(t, Some(now), &mut Budget::for_load())?;
+    known.holds(t, Some(now), &mut Budget::for_load_with_limits(plan.limits()))?;
     let record = Record::make(plan, RecordId(0), known, held, now).ok()?;
     let judged = judged(plan, &record, side, now)?;
     let mut after = marks.clone();
@@ -729,7 +729,7 @@ fn join(
 ) -> Result<Begun, Declined> {
     here_and_clear(known, needs_client, row.within.is_some())?;
     let items = crate::known::holders_items(plan.tables(), known);
-    let mut budget = Budget::new();
+    let mut budget = Budget::for_limits(plan.limits());
     items_carried(&items, 0, &mut budget).ok_or(Declined::Known)?;
     let mut record = offered.record.clone();
     if let Some(owed) = record.owed.entry.as_mut() {

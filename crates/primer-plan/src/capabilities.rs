@@ -229,12 +229,103 @@ impl Plan {
     ) -> Vec<String> {
         self.tables().required_capability_ids(extra)
     }
+
+    /// Sorted, deduplicated typed external-library host widget tags required by
+    /// this plan (derived from `TYPE_HOST_MODULE` objects carrying
+    /// `PROP_HOST_MODULE_KIND == HOST_MODULE_KIND_LIBRARY_WIDGET`).
+    pub fn required_widgets(&self) -> Vec<String> {
+        self.tables().required_widgets()
+    }
+}
+
+impl Tables {
+    /// Sorted, deduplicated typed external-library host widget tags instantiated
+    /// in this plan's elements (`TYPE_HOST_MODULE` objects tagged with
+    /// `PROP_HOST_MODULE_KIND == HOST_MODULE_KIND_LIBRARY_WIDGET`). Untyped
+    /// trusted `[modules]` (`HOST_MODULE_KIND_CUSTOM`) are excluded.
+    pub fn required_widgets(&self) -> Vec<String> {
+        use std::collections::BTreeSet;
+        use crate::EngineValue;
+        use crate::property::app_keys;
+
+        let mut tags: BTreeSet<String> = BTreeSet::new();
+        for obj in &self.element_objects {
+            if obj.kind != app_keys::TYPE_HOST_MODULE {
+                continue;
+            }
+            let start = obj.constants.start as usize;
+            let end = start.saturating_add(obj.constants.len as usize);
+            let Some(consts) = self.constants.get(start..end) else {
+                continue;
+            };
+            let is_library_widget = consts.iter().any(|c| {
+                c.property == app_keys::PROP_HOST_MODULE_KIND
+                    && c.value == EngineValue::Unsigned(app_keys::HOST_MODULE_KIND_LIBRARY_WIDGET)
+            });
+            if !is_library_widget {
+                continue;
+            }
+            for c in consts {
+                if c.property == app_keys::PROP_HOST_MODULE_TAG
+                    && let EngineValue::Text(s_id) = c.value
+                    && let Some(tag) = self.string(s_id)
+                    && !tag.is_empty()
+                {
+                    tags.insert(tag.to_owned());
+                }
+            }
+        }
+        tags.into_iter().collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Builder, Provides};
+
+    #[test]
+    fn required_widgets_extracts_sorted_deduplicated_library_widget_tags_only() -> Result<(), crate::LoadError> {
+        use crate::property::app_keys;
+        use crate::{ElementAt, EngineValue, MadeObject, Seat};
+
+        let mut b = Builder::new("sample", "widgets", 1);
+        let comp = b.component("App");
+        let root_obj = b.object(comp, "root");
+        let s_grid = b.string("ui-data-grid");
+        let s_chart = b.string("ui-chart");
+        let s_canvas = b.string("nuxie-canvas");
+        let c_grid = [
+            (app_keys::PROP_HOST_MODULE_TAG, EngineValue::Text(s_grid)),
+            (app_keys::PROP_HOST_MODULE_KIND, EngineValue::Unsigned(app_keys::HOST_MODULE_KIND_LIBRARY_WIDGET)),
+        ];
+        let c_chart = [
+            (app_keys::PROP_HOST_MODULE_TAG, EngineValue::Text(s_chart)),
+            (app_keys::PROP_HOST_MODULE_KIND, EngineValue::Unsigned(app_keys::HOST_MODULE_KIND_LIBRARY_WIDGET)),
+        ];
+        let c_custom = [
+            (app_keys::PROP_HOST_MODULE_TAG, EngineValue::Text(s_canvas)),
+            (app_keys::PROP_HOST_MODULE_KIND, EngineValue::Unsigned(app_keys::HOST_MODULE_KIND_CUSTOM)),
+        ];
+        b.element(
+            comp,
+            ElementAt::Instance {
+                holder: root_obj,
+                seat: Seat { after: None, order: 0 },
+            },
+            &[
+                MadeObject { kind: 409, parent: None, constants: &[], object: None },
+                MadeObject { kind: app_keys::TYPE_HOST_MODULE, parent: Some(0), constants: &c_grid, object: None },
+                MadeObject { kind: app_keys::TYPE_HOST_MODULE, parent: Some(0), constants: &c_chart, object: None },
+                MadeObject { kind: app_keys::TYPE_HOST_MODULE, parent: Some(0), constants: &c_grid, object: None },
+                MadeObject { kind: app_keys::TYPE_HOST_MODULE, parent: Some(0), constants: &c_custom, object: None },
+            ],
+        );
+
+        let plan = Plan::load(b.finish(), &Provides::nothing())?;
+        assert_eq!(plan.required_widgets(), vec!["ui-chart", "ui-data-grid"]);
+        Ok(())
+    }
 
     #[test]
     fn required_capabilities_excludes_server_externs() -> Result<(), crate::LoadError> {

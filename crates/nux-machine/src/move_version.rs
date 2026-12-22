@@ -33,7 +33,9 @@ use crate::eval::{Budget, Env};
 use crate::event::Moment;
 use crate::fault::Fault;
 use crate::known::{FactKnown, Known, KnownFact, KnownItem, ResourceKnown, ResourceState, fact_holds, is_boolean};
-use crate::record::{Cause, HeldExposure, Owed, OwedEntry, Record, Sent, send_size};
+use crate::record::{Cause, HeldExposure, Owed, OwedEntry, Record, Sent, send_size_with};
+#[cfg(test)]
+use crate::record::send_size;
 use crate::state::{Held, MutationRecord, Out, ReadRecord, Waiting, build, starting_value};
 use crate::tasks::{self, TaskRecord, TaskState, is_key, next_due};
 use crate::time::earliest;
@@ -105,7 +107,7 @@ pub fn preview_move(old_plan: &Plan, new_plan: &Plan, record: &Record) -> Vec<Se
     let mut set_aside = Vec::new();
     collect_slot_set_asides(old_plan, new_plan, record, &mut set_aside);
     collect_task_set_asides(old_t, new_t, record, &mut set_aside);
-    collect_owed_set_asides(old_t, new_t, record, &mut set_aside);
+    collect_owed_set_asides(old_t, new_t, record, new_plan.limits().max_value_size, &mut set_aside);
     set_aside
 }
 
@@ -160,13 +162,14 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
 
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
+    let new_limits = new_plan.limits();
     let move_now = record.now().map_or(now, |prev| prev.max(now));
 
-    let known = remap_known(old_t, new_t, record.known(), Some(move_now))?;
+    let known = remap_known_with(old_t, new_t, record.known(), Some(move_now), new_limits.max_value_size)?;
 
     // Unstarted records carry no user-mutated slots, tasks, or owed work.
     let Some(old_entry) = record.entry() else {
-        let mut budget = Budget::for_load();
+        let mut budget = Budget::for_load_with_limits(new_limits);
         let unstarted_now = record.now().map(|prev| prev.max(now));
         let known_size = known.holds(new_t, unstarted_now, &mut budget).ok_or_else(Fault::mismatch)?;
         let mut moved = Record::built(
@@ -177,7 +180,7 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
             &Held::default(),
             unstarted_now,
             true,
-            &mut Budget::new(),
+            &mut Budget::for_limits(new_limits),
         )?;
         moved.generation = next_generation;
         return Ok(MoveOutcome {
@@ -187,7 +190,7 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
     };
 
     let mut set_aside = Vec::new();
-    let mut budget = Budget::new();
+    let mut budget = Budget::for_limits(new_limits);
 
     // 1. Entry identity
     let matched_entry = remap_entry(old_t, new_t, old_entry);
@@ -208,16 +211,16 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
     let new_mutations = adapt_mutations(old_plan, new_plan, record);
 
     // 4. Reads (matched by name)
-    let new_reads = adapt_reads(old_t, new_t, record);
+    let new_reads = adapt_reads(old_t, new_plan, record);
 
     // 5. Derives' fact stamps (matched by name)
     let new_stamps = adapt_stamps(old_t, new_t, record);
 
     // 6. Tasks (matched by name)
-    let new_tasks = adapt_tasks(old_t, new_t, record, &mut set_aside);
+    let new_tasks = adapt_tasks(old_t, new_plan, record, &mut set_aside);
 
     // 7. Owed entry (matched by entry identity + adapted arguments)
-    let new_owed = adapt_owed(old_t, new_t, record, matched_entry, &mut set_aside);
+    let new_owed = adapt_owed(old_t, new_t, record, matched_entry, new_limits.max_value_size, &mut set_aside);
 
     // 8. Sends & held exposures (matched by extern/task/read name)
     let (new_sends, sends_size) = adapt_sends(old_t, new_plan, record);
@@ -229,7 +232,7 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
         now: move_now,
         known: &known,
     };
-    let mut load_budget = Budget::for_load();
+    let mut load_budget = Budget::for_load_with_limits(new_limits);
     let known_size = known.holds(new_t, Some(move_now), &mut load_budget).ok_or_else(Fault::mismatch)?;
     let built = build(
         new_t,
@@ -245,12 +248,12 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
     );
     let mut state = load_budget.finish(built)?;
     // Stamp any fact derives that are true now and not open.
-    let mut rework_budget = Budget::new();
+    let mut rework_budget = Budget::for_limits(new_limits);
     let reworked = state.rework(new_t, Some(env), true, &mut rework_budget);
     rework_budget.finish(reworked)?;
 
     // 10. Recompute `wake` against `new_plan`
-    let mut exit_budget = Budget::new();
+    let mut exit_budget = Budget::for_limits(new_limits);
     let exited = exit_holds(new_t, &state, new_entry, Some(env), &mut exit_budget);
     let (_, exit_horizon) = exit_budget.finish(exited)?;
     let later = |m: Option<Moment>| m.filter(|m| *m > move_now);
@@ -411,6 +414,18 @@ fn remap_entry_inner(old_t: &Tables, new_t: &Tables, old_entry: EntryId, require
 /// Adapt `old_known` from `old_t` to `new_t` by matching facts and resources
 /// by name and carrying `here` and `clear`.
 pub fn remap_known(old_t: &Tables, new_t: &Tables, old_known: &Known, now: Option<Moment>) -> Result<Known, Fault> {
+    remap_known_with(old_t, new_t, old_known, now, MAX_VALUE_SIZE)
+}
+
+/// Like [`remap_known`], enforcing an explicit `max_value_size` cap (such as
+/// `PlanLimits::workspace_tool().max_value_size`).
+pub fn remap_known_with(
+    old_t: &Tables,
+    new_t: &Tables,
+    old_known: &Known,
+    now: Option<Moment>,
+    max_value_size: u32,
+) -> Result<Known, Fault> {
     let mut next = Known::start(new_t).ok_or_else(Fault::mismatch)?;
     let clamp = |m: Option<Moment>| match (m, now) {
         (Some(m), Some(cap)) => Some(m.min(cap)),
@@ -436,7 +451,7 @@ pub fn remap_known(old_t: &Tables, new_t: &Tables, old_known: &Known, now: Optio
         .saturating_add(u32::try_from(new_t.facts.len()).unwrap_or(u32::MAX))
         .saturating_add(u32::try_from(new_t.resources.len()).unwrap_or(u32::MAX));
     for fact in &next.facts {
-        total_size = total_size.saturating_add(fact.value.size().unwrap_or(1));
+        total_size = total_size.saturating_add(fact.value.size_with(max_value_size).unwrap_or(1));
     }
 
     for (new_idx, new_row) in new_t.facts.iter().enumerate() {
@@ -458,10 +473,10 @@ pub fn remap_known(old_t: &Tables, new_t: &Tables, old_known: &Known, now: Optio
         let Some(adapted) = adapt_value(old_t, old_row.ty, new_t, new_row.ty, &old_fact.value, name, &mut ignored) else {
             continue;
         };
-        let Some(measure) = adapted.measure() else {
+        let Some(measure) = adapted.measure_with(max_value_size) else {
             continue;
         };
-        if !new_t.fits(&adapted, new_row.ty) {
+        if !new_t.fits_with(&adapted, new_row.ty, max_value_size) {
             continue;
         }
         let changed = clamp(old_fact.changed);
@@ -473,7 +488,7 @@ pub fn remap_known(old_t: &Tables, new_t: &Tables, old_known: &Known, now: Optio
             continue;
         }
         if let Some(dst) = next.facts.get_mut(new_idx) {
-            let old_size = dst.value.size().unwrap_or(1);
+            let old_size = dst.value.size_with(max_value_size).unwrap_or(1);
             let candidate = total_size.saturating_sub(old_size).saturating_add(measure.size);
             if candidate <= MAX_KNOWN_SIZE {
                 total_size = candidate;
@@ -511,10 +526,10 @@ pub fn remap_known(old_t: &Tables, new_t: &Tables, old_known: &Known, now: Optio
                 let Some(adapted) = adapt_value(old_t, old_row.ty, new_t, new_row.ty, val, name, &mut ignored) else {
                     continue;
                 };
-                let Some(measure) = adapted.measure() else {
+                let Some(measure) = adapted.measure_with(max_value_size) else {
                     continue;
                 };
-                if !new_t.fits(&adapted, new_row.ty) {
+                if !new_t.fits_with(&adapted, new_row.ty, max_value_size) {
                     continue;
                 }
                 let candidate = total_size.saturating_add(measure.size);
@@ -758,6 +773,7 @@ fn adapt_slots(
 ) -> Result<Vec<(Value, Measure)>, Fault> {
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
+    let max_value_size = new_plan.limits().max_value_size;
     let old_router = old_plan.router_slot();
     let new_router = new_plan.router_slot();
 
@@ -804,10 +820,10 @@ fn adapt_slots(
         if new_router.is_some_and(|slot| slot.index() == new_idx) {
             if let Some(old_slot) = old_router
                 && let Some(old_val) = record.state().slots().get(old_slot.index())
-                && new_t.fits(old_val, new_row.ty)
+                && new_t.fits_with(old_val, new_row.ty, max_value_size)
                 && crate::router::holds(old_val)
                 && crate::router::count(old_val) == 0
-                && let Some(measure) = old_val.measure()
+                && let Some(measure) = old_val.measure_with(max_value_size)
                 && let Some(dst) = kept.get_mut(new_idx)
             {
                 let candidate = total_size.saturating_sub(dst.1.size).saturating_add(measure.size);
@@ -831,8 +847,8 @@ fn adapt_slots(
 
         let mut local_cuts = Vec::new();
         let adapted = adapt_value(old_t, old_row.ty, new_t, new_row.ty, old_val, name, &mut local_cuts)
-            .filter(|val| new_t.fits(val, new_row.ty))
-            .and_then(|val| val.measure().map(|m| (val, m)));
+            .filter(|val| new_t.fits_with(val, new_row.ty, max_value_size))
+            .and_then(|val| val.measure_with(max_value_size).map(|m| (val, m)));
 
         let Some((new_val, measure)) = adapted else {
             set_aside.push(SetAsideEntry {
@@ -870,7 +886,7 @@ fn adapt_slots(
             let invalid = kept
                 .get(idx)
                 .zip(new_t.slots.get(idx))
-                .is_some_and(|((val, _), row)| !new_t.largest_kept(val, row.ty).is_some_and(|largest| largest < next_id));
+                .is_some_and(|((val, _), row)| !new_t.largest_kept_with(val, row.ty, max_value_size).is_some_and(|largest| largest < next_id));
             if invalid {
                 let res = starting_value(new_t, idx, budget);
                 let start = budget.finish(res)?;
@@ -914,6 +930,7 @@ fn adapt_slots(
 fn collect_slot_set_asides(old_plan: &Plan, new_plan: &Plan, record: &Record, set_aside: &mut Vec<SetAsideEntry>) {
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
+    let max_value_size = new_plan.limits().max_value_size;
     let old_router = old_plan.router_slot();
     let new_router = new_plan.router_slot();
 
@@ -957,8 +974,8 @@ fn collect_slot_set_asides(old_plan: &Plan, new_plan: &Plan, record: &Record, se
         };
         let mut local_cuts = Vec::new();
         let fits = adapt_value(old_t, old_row.ty, new_t, new_row.ty, old_val, name, &mut local_cuts)
-            .filter(|val| new_t.fits(val, new_row.ty))
-            .and_then(|val| val.measure())
+            .filter(|val| new_t.fits_with(val, new_row.ty, max_value_size))
+            .and_then(|val| val.measure_with(max_value_size))
             .is_some();
         if fits {
             set_aside.extend(local_cuts);
@@ -974,10 +991,12 @@ fn collect_slot_set_asides(old_plan: &Plan, new_plan: &Plan, record: &Record, se
 
 fn adapt_tasks(
     old_t: &Tables,
-    new_t: &Tables,
+    new_plan: &Plan,
     record: &Record,
     set_aside: &mut Vec<SetAsideEntry>,
 ) -> Vec<TaskRecord> {
+    let new_t = new_plan.tables();
+    let max_value_size = new_plan.limits().max_value_size;
     collect_task_set_asides(old_t, new_t, record, set_aside);
 
     let mut out = Vec::with_capacity(new_t.tasks.len());
@@ -1051,7 +1070,7 @@ fn adapt_tasks(
             old_rec
                 .key
                 .as_ref()
-                .filter(|k| is_key(k) && k.measure().is_some_and(|m| m.size <= MAX_VALUE_SIZE))
+                .filter(|k| is_key(k) && k.measure_with(max_value_size).is_some_and(|m| m.size <= max_value_size))
                 .cloned()
         } else {
             None
@@ -1098,6 +1117,7 @@ fn adapt_owed(
     new_t: &Tables,
     record: &Record,
     matched_entry: Option<EntryId>,
+    max_value_size: u32,
     set_aside: &mut Vec<SetAsideEntry>,
 ) -> Owed {
     let Some(owed_entry) = &record.owed().entry else {
@@ -1149,7 +1169,7 @@ fn adapt_owed(
         return drop_owed(set_aside);
     };
     let adapted_args = adapted_args.clone();
-    if !new_t.fits_fields(&adapted_args, new_action.params) {
+    if !new_t.fits_fields_with(&adapted_args, new_action.params, max_value_size) {
         return drop_owed(set_aside);
     }
     set_aside.extend(local_cuts);
@@ -1161,14 +1181,15 @@ fn adapt_owed(
     }
 }
 
-fn collect_owed_set_asides(old_t: &Tables, new_t: &Tables, record: &Record, set_aside: &mut Vec<SetAsideEntry>) {
+fn collect_owed_set_asides(old_t: &Tables, new_t: &Tables, record: &Record, max_value_size: u32, set_aside: &mut Vec<SetAsideEntry>) {
     let matched_entry = record.entry().and_then(|entry| remap_entry(old_t, new_t, entry));
-    let _ = adapt_owed(old_t, new_t, record, matched_entry, set_aside);
+    let _ = adapt_owed(old_t, new_t, record, matched_entry, max_value_size, set_aside);
 }
 
 fn adapt_mutations(old_plan: &Plan, new_plan: &Plan, record: &Record) -> Vec<MutationRecord> {
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
+    let max_value_size = new_plan.limits().max_value_size;
     let mut held_total: usize = 0;
     let mut out = Vec::with_capacity(new_t.mutations.len());
 
@@ -1194,8 +1215,8 @@ fn adapt_mutations(old_plan: &Plan, new_plan: &Plan, record: &Record) -> Vec<Mut
         if let Some(old_val) = &old_rec.value {
             let mut ignored = Vec::new();
             if let Some(adapted) = adapt_value(old_t, old_row.ty, new_t, new_row.ty, old_val, name, &mut ignored)
-                && adapted.measure().is_some_and(Measure::admitted_inside_some)
-                && new_t.fits(&adapted, new_row.ty)
+                && adapted.measure_with(max_value_size).is_some_and(|m| m.admitted_inside_some_with(max_value_size))
+                && new_t.fits_with(&adapted, new_row.ty, max_value_size)
             {
                 rec.value = Some(adapted);
             }
@@ -1253,8 +1274,8 @@ fn adapt_mutations(old_plan: &Plan, new_plan: &Plan, record: &Record) -> Vec<Mut
                             &Value::Record(wait.arguments.clone()),
                             name,
                             &mut ignored,
-                        ) && new_t.fits_fields(args, new_ext_row.params)
-                            && send_size(args).is_some_and(|s| s <= MAX_VALUE_SIZE)
+                        ) && new_t.fits_fields_with(args, new_ext_row.params, max_value_size)
+                            && send_size_with(args, max_value_size).is_some_and(|s| s <= max_value_size)
                         {
                             rec.waiting.push(Waiting {
                                 ext: new_ext,
@@ -1271,7 +1292,9 @@ fn adapt_mutations(old_plan: &Plan, new_plan: &Plan, record: &Record) -> Vec<Mut
     out
 }
 
-fn adapt_reads(old_t: &Tables, new_t: &Tables, record: &Record) -> Vec<ReadRecord> {
+fn adapt_reads(old_t: &Tables, new_plan: &Plan, record: &Record) -> Vec<ReadRecord> {
+    let new_t = new_plan.tables();
+    let max_value_size = new_plan.limits().max_value_size;
     let mut out = Vec::with_capacity(new_t.reads.len());
     for (new_idx, new_row) in new_t.reads.iter().enumerate() {
         let mut rec = ReadRecord::default();
@@ -1317,12 +1340,12 @@ fn adapt_reads(old_t: &Tables, new_t: &Tables, record: &Record) -> Vec<ReadRecor
         if let (Some(old_val), Some(old_args)) = (&old_rec.value, &old_rec.answers) {
             let mut ignored = Vec::new();
             if let Some(new_val) = adapt_value(old_t, old_ans_ty, new_t, new_ans_ty, old_val, name, &mut ignored)
-                && new_val.measure().is_some_and(Measure::admitted_inside_some)
-                && new_t.fits(&new_val, new_ans_ty)
+                && new_val.measure_with(max_value_size).is_some_and(|m| m.admitted_inside_some_with(max_value_size))
+                && new_t.fits_with(&new_val, new_ans_ty, max_value_size)
                 && let Some(new_args) =
                     adapt_value(old_t, old_source.params, new_t, new_source.params, old_args, name, &mut ignored)
-                && new_args.measure().is_some()
-                && matches!(&new_args, Value::Record(fields) if new_t.fits_fields(fields, new_source.params))
+                && new_args.measure_with(max_value_size).is_some()
+                && matches!(&new_args, Value::Record(fields) if new_t.fits_fields_with(fields, new_source.params, max_value_size))
             {
                 rec.value = Some(new_val);
                 rec.answers = Some(new_args);
@@ -1334,8 +1357,8 @@ fn adapt_reads(old_t: &Tables, new_t: &Tables, record: &Record) -> Vec<ReadRecor
             let mut ignored = Vec::new();
             if let Some(new_args) =
                 adapt_value(old_t, old_source.params, new_t, new_source.params, old_args, name, &mut ignored)
-                && new_args.measure().is_some()
-                && matches!(&new_args, Value::Record(fields) if new_t.fits_fields(fields, new_source.params))
+                && new_args.measure_with(max_value_size).is_some()
+                && matches!(&new_args, Value::Record(fields) if new_t.fits_fields_with(fields, new_source.params, max_value_size))
             {
                 rec.failure = Some(failure.clone());
                 rec.failed_for = Some(new_args);
@@ -1374,6 +1397,17 @@ fn adapt_stamps(old_t: &Tables, new_t: &Tables, record: &Record) -> Vec<Option<M
 /// Returns `None` if the named fact or resource no longer exists in `new_t` or
 /// its value no longer fits `new_t`.
 pub fn adapt_known_item(old_t: &Tables, new_t: &Tables, item: &KnownItem) -> Option<KnownItem> {
+    adapt_known_item_with(old_t, new_t, item, MAX_VALUE_SIZE)
+}
+
+/// Like [`adapt_known_item`], enforcing an explicit `max_value_size` cap (such
+/// as `PlanLimits::workspace_tool().max_value_size`).
+pub fn adapt_known_item_with(
+    old_t: &Tables,
+    new_t: &Tables,
+    item: &KnownItem,
+    max_value_size: u32,
+) -> Option<KnownItem> {
     match item {
         KnownItem::Fact {
             fact: KnownFact::Here | KnownFact::Clear,
@@ -1394,10 +1428,10 @@ pub fn adapt_known_item(old_t: &Tables, new_t: &Tables, item: &KnownItem) -> Opt
                 .find(|(_, row)| new_t.string(row.name) == Some(name))?;
             let new_fact = FactId(u32::try_from(new_idx).ok()?);
             let mut ignored = Vec::new();
-            let mut budget = MAX_VALUE_SIZE;
+            let mut budget = max_value_size;
             let adapted = adapt_value_within(old_t, old_row.ty, new_t, new_row.ty, value, name, &mut ignored, &mut budget)?;
-            let _ = adapted.measure()?;
-            if !new_t.fits(&adapted, new_row.ty) {
+            let _ = adapted.measure_with(max_value_size)?;
+            if !new_t.fits_with(&adapted, new_row.ty, max_value_size) {
                 return None;
             }
             let boolean = is_boolean(new_t, new_row.ty);
@@ -1435,10 +1469,10 @@ pub fn adapt_known_item(old_t: &Tables, new_t: &Tables, item: &KnownItem) -> Opt
                 ResourceState::Open => ResourceState::Open,
                 ResourceState::Ready(val) => {
                     let mut ignored = Vec::new();
-                    let mut budget = MAX_VALUE_SIZE;
+                    let mut budget = max_value_size;
                     let adapted = adapt_value_within(old_t, old_row.ty, new_t, new_row.ty, val, name, &mut ignored, &mut budget)?;
-                    let _ = adapted.measure()?;
-                    if !new_t.fits(&adapted, new_row.ty) {
+                    let _ = adapted.measure_with(max_value_size)?;
+                    if !new_t.fits_with(&adapted, new_row.ty, max_value_size) {
                         return None;
                     }
                     ResourceState::Ready(adapted)
@@ -1460,6 +1494,7 @@ pub fn adapt_known_item(old_t: &Tables, new_t: &Tables, item: &KnownItem) -> Opt
 pub fn adapt_saved_slots(old_plan: &Plan, new_plan: &Plan, slots: &[(SlotId, Value)]) -> Vec<(SlotId, Value)> {
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
+    let max_value_size = new_plan.limits().max_value_size;
     let old_router = old_plan.router_slot();
     let new_router = new_plan.router_slot();
     let mut seen = vec![false; old_t.slots.len()];
@@ -1490,7 +1525,7 @@ pub fn adapt_saved_slots(old_plan: &Plan, new_plan: &Plan, slots: &[(SlotId, Val
         };
         let new_slot = SlotId(new_idx_u32);
         let mut ignored = Vec::new();
-        let mut budget = MAX_VALUE_SIZE;
+        let mut budget = max_value_size;
         let Some(adapted) = adapt_value_within(old_t, old_row.ty, new_t, new_row.ty, val, name, &mut ignored, &mut budget) else {
             continue;
         };
@@ -1631,19 +1666,20 @@ pub fn adapt_sent(old_t: &Tables, new_plan: &Plan, sent: &Sent) -> Option<Sent> 
             continue;
         };
         let fields = fields.clone();
-        if !new_t.fits_fields(&fields, new_row.params) {
+        let max_value_size = new_plan.limits().max_value_size;
+        if !new_t.fits_fields_with(&fields, new_row.params, max_value_size) {
             continue;
         }
-        // Each field must fit `MAX_VALUE_SIZE` individually, while the aggregate
+        // Each field must fit `max_value_size` individually, while the aggregate
         // across all fields of a send is bounded by `MAX_SENDS_SIZE` (matching
-        // `send_size` and the machine's send queue rules).
+        // `send_size_with` and the machine's send queue rules).
         if !fields
             .iter()
-            .all(|field| field.measure().is_some_and(|m| m.size <= MAX_VALUE_SIZE))
+            .all(|field| field.measure_with(max_value_size).is_some_and(|m| m.size <= max_value_size))
         {
             continue;
         }
-        if send_size(&fields).is_none_or(|size| size > MAX_SENDS_SIZE) {
+        if send_size_with(&fields, max_value_size).is_none_or(|size| size > MAX_SENDS_SIZE) {
             continue;
         }
 
@@ -1675,6 +1711,7 @@ pub fn adapt_sent(old_t: &Tables, new_plan: &Plan, sent: &Sent) -> Option<Sent> 
 }
 
 fn adapt_sends(old_t: &Tables, new_plan: &Plan, record: &Record) -> (Vec<Sent>, u32) {
+    let max_value_size = new_plan.limits().max_value_size;
     let mut out = Vec::new();
     let mut total_size: u32 = 0;
     for sent in record.sends() {
@@ -1684,7 +1721,7 @@ fn adapt_sends(old_t: &Tables, new_plan: &Plan, record: &Record) -> (Vec<Sent>, 
         let Some(adapted) = adapt_sent(old_t, new_plan, sent) else {
             continue;
         };
-        let Some(size) = send_size(&adapted.fields) else {
+        let Some(size) = send_size_with(&adapted.fields, max_value_size) else {
             continue;
         };
         let next_total = total_size.saturating_add(size);
@@ -1705,6 +1742,7 @@ fn adapt_held_exposures(
     sends_size: u32,
 ) -> (Vec<HeldExposure>, u32) {
     let new_t = new_plan.tables();
+    let max_value_size = new_plan.limits().max_value_size;
     let mut out = Vec::new();
     let mut held_size: u32 = 0;
     for entry in record.held_exposures() {
@@ -1736,10 +1774,10 @@ fn adapt_held_exposures(
             continue;
         };
         let fields = fields.clone();
-        if !new_t.fits_fields(&fields, new_row.params) {
+        if !new_t.fits_fields_with(&fields, new_row.params, max_value_size) {
             continue;
         }
-        let Some(size) = send_size(&fields) else {
+        let Some(size) = send_size_with(&fields, max_value_size) else {
             continue;
         };
         if sends_size.saturating_add(held_size).saturating_add(size) > MAX_SENDS_SIZE {

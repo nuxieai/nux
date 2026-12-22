@@ -345,3 +345,153 @@ fn transitive_packages_exports_aliases_host_contracts_and_package_lock_work_end_
     assert_eq!(phantom_code, REFUSED);
     assert!(phantom_out.contains("not a direct dependency"), "{phantom_out}");
 }
+
+#[test]
+fn typed_host_widgets_build_web_dom_without_host_features_and_emit_required_widgets_manifest() {
+    let tmp = TempDir::new("typed_host_widgets_e2e");
+    let dir = &tmp.path;
+    let ui_dir = dir.join("packages/workspace-ui");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("dist");
+    fs::create_dir_all(&ui_dir).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+
+    fs::write(
+        ui_dir.join("nux.toml"),
+        "[lib]\nname = \"workspace/ui\"\nversion = \"1.0.0\"\nhost = \"nuxie/workspace@1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ui_dir.join("main.pr"),
+        "\
+shape GridColumn
+  key: string
+  label: string
+
+shape GridRow
+  id: string
+  cells: string[]
+
+tag ui-data-grid host=\"workspace-ui\"
+  columns: GridColumn[]
+  rows: GridRow[]
+  selected_id: option<string>
+  sort_dir: enum<\"asc\", \"desc\">
+  loading: boolean
+  has_more: boolean
+  event on_select(id: string)
+  event on_sort(key: string, dir: string)
+  event on_load_more()
+
+tag ui-chart host=\"workspace-ui\"
+  kind: enum<\"line\", \"bar\", \"area\">
+  empty_label: string
+",
+    )
+    .unwrap();
+
+    fs::write(
+        app_dir.join("nux.toml"),
+        "\
+[app]
+name = \"experiments-dashboard\"
+version = \"0.1.0\"
+catalog = \"standalone\"
+host = \"nuxie/workspace@1\"
+budget = \"workspace-tool\"
+
+[dependencies]
+\"workspace/ui\" = { path = \"../packages/workspace-ui\" }
+",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("main.pr"),
+        "\
+use GridColumn, GridRow, ui-data-grid, ui-chart from \"workspace/ui\"
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Screen
+
+component Screen
+  state cols: GridColumn[] = [GridColumn(key = \"name\", label = \"Name\")]
+  state rows: GridRow[] = [GridRow(id = \"exp_1\", cells = [\"Paywall Test\"])]
+  state selected: option<string> = none
+  state sort_dir: enum<\"asc\", \"desc\"> = \"asc\"
+  action on_pick(id: string)
+    selected = some(id)
+  action on_resort(key: string, dir: string)
+    if dir == \"desc\"
+      sort_dir = \"desc\"
+    else
+      sort_dir = \"asc\"
+  action on_more
+    selected = none
+  view
+    column flex=1
+      ui-data-grid flex=1 columns=cols rows=rows selected_id=selected sort_dir=sort_dir loading=false has_more=false on_select=on_pick on_sort=on_resort on_load_more=on_more
+      ui-chart height=220 kind=\"line\" empty_label=\"No metrics\"
+",
+    )
+    .unwrap();
+
+    let (check_code, check_out) = call(&["check", app_dir.to_str().unwrap()]);
+    assert_eq!(check_code, CLEAN, "workspace widget tool check failed:\n{check_out}");
+
+    let (build_code, build_out) = call(&[
+        "build",
+        app_dir.to_str().unwrap(),
+        out_dir.to_str().unwrap(),
+        "--web-dom",
+        "--created-at",
+        "2026-12-22T00:00:00Z",
+    ]);
+    assert_eq!(build_code, CLEAN, "workspace widget tool --web-dom build failed:\n{build_out}");
+
+    let manifest_bytes = fs::read(out_dir.join("manifest.json")).unwrap();
+    let parsed = nux_bundle_verify::parse_manifest(&manifest_bytes).expect("parse manifest");
+    assert_eq!(parsed.host.as_deref(), Some("nuxie/workspace@1"));
+    assert_eq!(parsed.required_widgets, vec!["ui-chart", "ui-data-grid"]);
+
+    // Verify `allowed_widgets` policy enforcement.
+    assert!(nux_bundle_verify::enforce_policy(
+        &parsed,
+        &nux_bundle_verify::VerifyPolicy {
+            expected_host: Some("nuxie/workspace@1".to_owned()),
+            allowed_widgets: Some(vec!["ui-chart".to_owned(), "ui-data-grid".to_owned()]),
+            ..Default::default()
+        }
+    )
+    .is_ok());
+    assert!(nux_bundle_verify::enforce_policy(
+        &parsed,
+        &nux_bundle_verify::VerifyPolicy {
+            expected_host: Some("nuxie/workspace@1".to_owned()),
+            allowed_widgets: Some(vec!["ui-data-grid".to_owned()]),
+            ..Default::default()
+        }
+    )
+    .is_err());
+
+    // Verify Web DOM bundle emitted `hostModule("ui-data-grid", ...)` with native structured props and multi-arg handlers
+    // WITHOUT requiring `[modules]` or `allow_host_features`.
+    let module_js = fs::read_to_string(out_dir.join("web-dom/bundle.mjs")).unwrap();
+    assert!(module_js.contains("hostModule(\"ui-data-grid\""), "{module_js}");
+    assert!(module_js.contains("hostModule(\"ui-chart\""), "{module_js}");
+    assert!(module_js.contains("\"columns\": () => ("), "{module_js}");
+    assert!(module_js.contains("\"on_select\": (e) =>"), "{module_js}");
+    assert!(module_js.contains("\"on_sort\": (e) =>"), "{module_js}");
+    assert!(module_js.contains("Array.isArray(e) ? e : (e === undefined ? [] : [e])"), "{module_js}");
+    assert!(module_js.contains("\"on_load_more\": (e) =>"), "{module_js}");
+}

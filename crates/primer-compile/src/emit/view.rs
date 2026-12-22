@@ -74,7 +74,6 @@ use super::{Cx, Emit, Gen, Leaves};
 use crate::check::meter::Meter;
 use super::scene::ForViewed;
 use crate::checked::{AnimatorDecl, AttributeDecl, Calc, Colors, ComponentDecl, ElementDecl, Environed, Expr, ExprKind, FaceDecl, Fill, ForDecl, Inset, Press, Read, Scheme, Shown, TokenDecl, Ty, UseDecl, ViewNode};
-use crate::limits::MAX_ROWS;
 use crate::refusals as ids;
 use crate::syntax::Span;
 use crate::words;
@@ -4238,11 +4237,12 @@ impl<'p> Emit<'p> {
     /// more than [`MAX_ROWS`] items is refused (`limit.rows`).
     fn for_region(&mut self, id: ComponentId, rows: &Rows<'p>, inks: &Inks<'p>, heard: &Heard<'p>, cx: &Cx<'p>) -> Option<RegionId> {
         let decl = rows.decl;
+        let max_rows = primer_plan::PlanLimits::for_budget(self.program.budget).max_rows as usize;
         if let Some(count) = self.fixed_rows(cx, &decl.list)
-            && count > MAX_ROWS
+            && count > max_rows
         {
             self.at = (cx.file, decl.list.span);
-            let message = format!("a `{}` shows at most {MAX_ROWS} rows, and this list holds {count} items", words::FOR);
+            let message = format!("a `{}` shows at most {max_rows} rows, and this list holds {count} items", words::FOR);
             let _ = self.refuse_here(ids::LIMIT_ROWS, message, ids::LIMIT_ROWS.remedy());
             return None;
         }

@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use primer_compile::{CatalogSpec, CheckOptions, Header, HostFeatures, check_with_options, emit};
+use primer_compile::{CatalogSpec, CheckOptions, ExternalPackages, Header, HostFeatures, check_with_options, emit};
 use primer_plan::property::app_keys;
-use primer_plan::{AdmissionBudget, EngineValue, Plan, Tables};
+use primer_plan::{AdmissionBudget, EngineValue, Plan, Provides, Tables};
 
 const HEADER: Header<'static> = Header { app: "app", experience: "editor_shell", version: 1 };
 
@@ -781,4 +781,151 @@ fn host_modules_without_allow_hatches_refuses_hatch_and_data_attrs() {
             err.refusals
         );
     }
+}
+
+#[test]
+fn library_widget_wrapper_single_root_reserved_events_and_required_widgets() {
+    let ui_lib = "\
+shape GridColumn
+  key: string
+  label: string
+
+shape GridRow
+  id: string
+  cells: string[]
+
+tag ui-data-grid host=\"workspace-ui\"
+  columns: GridColumn[]
+  rows: GridRow[]
+  sort_dir: enum<\"asc\", \"desc\">
+  loading: boolean
+  has_more: boolean
+  event on_select(id: string)
+  event on_sort(key: string, dir: string)
+";
+    let external = ExternalPackages {
+        prefixes: &["workspace"],
+        modules: &[("workspace/ui", ui_lib)],
+        ..ExternalPackages::default()
+    };
+    let opts = CheckOptions {
+        catalog: CatalogSpec::STANDALONE,
+        budget: AdmissionBudget::WorkspaceTool,
+        host_features: HostFeatures::default(),
+        external,
+        ..CheckOptions::default()
+    };
+
+    // Wrapper component whose sole root is a library widget counts as one root element (accepts height/id).
+    let wrapper_src = format!(
+        "use GridColumn, GridRow, ui-data-grid from \"workspace/ui\"\n\n{ROOT_HARNESS}\n\
+component GridWrapper
+  state cols: GridColumn[] = []
+  state rows: GridRow[] = []
+  view
+    ui-data-grid columns=cols rows=rows sort_dir=\"asc\" loading=false has_more=false
+
+component Screen
+  view
+    column flex=1
+      GridWrapper id=\"grid\" height=240
+"
+    );
+    let checked = check_with_options(&[("main.pr", &wrapper_src)], opts, "main.pr")
+        .expect("typed host widget wrapper component must count as a single root element");
+    let emitted = emit(&checked, &HEADER).expect("widget wrapper emits cleanly");
+    let plan = Plan::load_for_budget(
+        emitted.tables().clone(),
+        &Provides::nothing(),
+        AdmissionBudget::WorkspaceTool,
+    )
+    .expect("plan loads under WorkspaceTool");
+    assert_eq!(plan.required_widgets(), vec!["ui-data-grid"]);
+
+    // Reserved internal DOM and swipe event names are refused on widget tags.
+    for reserved in [
+        "tap",
+        "keydown",
+        "keyup",
+        "hover",
+        "contextmenu",
+        "dblclick",
+        "swiperight",
+        "swipeleft",
+        "swipeup",
+        "swipedown",
+    ] {
+        let bad_lib = format!("tag ui-bad host=\"workspace-ui\"\n  event {reserved}(x: string)\n");
+        let bad_ext = ExternalPackages {
+            prefixes: &["workspace"],
+            modules: &[("workspace/ui", bad_lib.as_str())],
+            ..ExternalPackages::default()
+        };
+        let bad_app = format!(
+            "use ui-bad from \"workspace/ui\"\n\n{ROOT_HARNESS}\ncomponent Screen\n  view\n    ui-bad\n"
+        );
+        let bad_opts = CheckOptions {
+            catalog: CatalogSpec::STANDALONE,
+            budget: AdmissionBudget::WorkspaceTool,
+            host_features: HostFeatures::default(),
+            external: bad_ext,
+            ..CheckOptions::default()
+        };
+        let err = check_with_options(&[("main.pr", &bad_app)], bad_opts, "main.pr")
+            .expect_err(&format!("expected refusal for reserved widget event `{reserved}`"));
+        assert!(
+            err.refusals.iter().any(|r| r.id == "tag.attribute"),
+            "expected tag.attribute for reserved widget event `{reserved}`, got: {:?}",
+            err.refusals
+        );
+    }
+}
+
+#[test]
+fn workspace_tool_budget_raises_static_for_row_limit_above_mobile() {
+    let items: String = (0..300).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    let src = with_root(&format!(
+        "component Screen\n  view\n    column\n      for n in [{items}] key=n\n        text `${{n}}`\n"
+    ));
+    let mobile_opts = CheckOptions {
+        catalog: CatalogSpec::STANDALONE,
+        budget: AdmissionBudget::Mobile,
+        ..CheckOptions::default()
+    };
+    let mobile_err = check_with_options(&[("main.pr", &src)], mobile_opts, "main.pr")
+        .expect_err("300 rows must exceed Mobile MAX_ROWS (256)");
+    assert!(
+        mobile_err.refusals.iter().any(|r| r.id == "limit.rows"),
+        "expected limit.rows, got: {:?}",
+        mobile_err.refusals
+    );
+
+    let tool_opts = CheckOptions {
+        catalog: CatalogSpec::STANDALONE,
+        budget: AdmissionBudget::WorkspaceTool,
+        ..CheckOptions::default()
+    };
+    let checked = check_with_options(&[("main.pr", &src)], tool_opts, "main.pr")
+        .expect("300 rows must be accepted by checker under WorkspaceTool budget (max 1024)");
+    assert_eq!(checked.budget, AdmissionBudget::WorkspaceTool);
+    let emitted = emit(&checked, &HEADER).expect("300-row fixed list emits via constant pool without exceeding MAX_STACK");
+    let plan = Plan::load_for_budget(
+        emitted.tables().clone(),
+        &Provides::nothing(),
+        AdmissionBudget::WorkspaceTool,
+    )
+    .expect("300-row fixed list plan loads cleanly under WorkspaceTool");
+    assert_eq!(plan.limits().max_rows, primer_plan::limits::WORKSPACE_TOOL_MAX_ROWS);
+
+    let too_many: String = (0..1025).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    let over_src = with_root(&format!(
+        "component Screen\n  view\n    column\n      for n in [{too_many}] key=n\n        text `${{n}}`\n"
+    ));
+    let over_err = check_with_options(&[("main.pr", &over_src)], tool_opts, "main.pr")
+        .expect_err("1025 rows must exceed WorkspaceTool MAX_ROWS (1024)");
+    assert!(
+        over_err.refusals.iter().any(|r| r.id == "limit.rows"),
+        "expected limit.rows, got: {:?}",
+        over_err.refusals
+    );
 }

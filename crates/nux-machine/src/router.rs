@@ -284,7 +284,7 @@ fn page_query(query: &str, own: bool) -> &str {
 /// measured by one text length per value, at most `MAX_ROUTE_PARAMS` per
 /// page, counted by the chain's length. All of it is in what the caller
 /// already charged: the stack's size, the place's and the chain's length.
-pub(crate) fn open_measure(router: &Value, place_value: &Value, chain: &[Page]) -> Result<(usize, Measure), TripKind> {
+pub(crate) fn open_measure(router: &Value, place_value: &Value, chain: &[Page], max_value_size: u32) -> Result<(usize, Measure), TripKind> {
     let (entries, next) = parts(router).ok_or_else(|| not_router(router))?;
     let (_, params, query) = place(place_value).ok_or(TripKind::WrongKind {
         expected: "place",
@@ -306,17 +306,21 @@ pub(crate) fn open_measure(router: &Value, place_value: &Value, chain: &[Page]) 
     }
     let mut measures: Vec<Measure> = Vec::with_capacity(chain.len());
     for entry in entries.iter().take(shared) {
-        measures.push(entry.measure().ok_or(TripKind::ValueLimit)?);
+        measures.push(entry.measure_with(max_value_size).ok_or(TripKind::ValueLimit)?);
     }
     for (_, positions, own) in chain.iter().skip(shared) {
         let values = page_values(params, positions)
-            .map(|value| value.and_then(Value::measure).ok_or(TripKind::BadIndex { table: "stack_routes" }))
+            .map(|value| {
+                value
+                    .and_then(|v| v.measure_with(max_value_size))
+                    .ok_or(TripKind::BadIndex { table: "stack_routes" })
+            })
             .collect::<Result<Vec<Measure>, TripKind>>()?;
         let query = Measure::text(page_query(query, *own).len());
         measures.push(Measure::holding([Measure::LEAF, Measure::LEAF, Measure::holding(values), query]));
     }
     let measure = Measure::holding([Measure::holding(measures), Measure::LEAF]);
-    if !measure.admitted() {
+    if !measure.admitted_with(max_value_size) {
         return Err(TripKind::ValueLimit);
     }
     Ok((shared, measure))
@@ -592,9 +596,10 @@ pub(crate) fn given_out(
     let Some(next) = router.and_then(next_of) else {
         return Ok(true);
     };
+    let max_val = budget.max_value_size();
     for ((value, measure), field) in values.iter().zip(measures).zip(fields) {
         budget.spend_value(*measure, 0)?;
-        if !t.largest_kept(value, field.ty).is_some_and(|largest| largest < next) {
+        if !t.largest_kept_with(value, field.ty, max_val).is_some_and(|largest| largest < next) {
             return Ok(false);
         }
     }

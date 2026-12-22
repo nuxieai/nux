@@ -782,14 +782,25 @@ impl Publication {
             })
             .collect();
 
+        let required_widgets_json: Vec<String> = tables
+            .required_widgets()
+            .into_iter()
+            .map(|tag| json_string(&tag))
+            .collect();
+
         let has_haptics_field = if built.has_haptics { "\"hasHaptics\":true," } else { "" };
         let required_capabilities_field = if required_capabilities_json.is_empty() {
             String::new()
         } else {
             format!("\"requiredCapabilities\":[{}],", required_capabilities_json.join(","))
         };
+        let required_widgets_field = if required_widgets_json.is_empty() {
+            String::new()
+        } else {
+            format!(",\"requiredWidgets\":[{}]", required_widgets_json.join(","))
+        };
         format!(
-            "{{\"clientExterns\":[{}],\"entryEvents\":[{}],{has_haptics_field}\"hasModel3d\":{has_model3d},\"hasNativeShaders\":{has_native_shaders},\"hasScripts\":{has_scripts},\"libraries\":[{}],{required_capabilities_field}\"requiredClientResources\":[{}]}}",
+            "{{\"clientExterns\":[{}],\"entryEvents\":[{}],{has_haptics_field}\"hasModel3d\":{has_model3d},\"hasNativeShaders\":{has_native_shaders},\"hasScripts\":{has_scripts},\"libraries\":[{}],{required_capabilities_field}\"requiredClientResources\":[{}]{required_widgets_field}}}",
             externs_json.join(","),
             entries_json.join(","),
             libraries_json.join(","),

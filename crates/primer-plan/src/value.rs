@@ -105,9 +105,19 @@ impl Value {
         self.measure().is_some()
     }
 
+    /// Whether this value is inside `max_value_size` and [`MAX_VALUE_DEPTH`].
+    pub fn within_limits_with(&self, max_value_size: u32) -> bool {
+        self.measure_with(max_value_size).is_some()
+    }
+
     /// This value's size, when it is inside the limits.
     pub fn size(&self) -> Option<u32> {
         self.measure().map(|m| m.size)
+    }
+
+    /// This value's size under an explicit `max_value_size` cap.
+    pub fn size_with(&self, max_value_size: u32) -> Option<u32> {
+        self.measure_with(max_value_size).map(|m| m.size)
     }
 
     /// This value's measure, or `None` when it is past the limits. Walks
@@ -115,6 +125,11 @@ impl Value {
     /// safe on any value. Gives exactly what building the value up from its
     /// parts with [`Measure`] gives.
     pub fn measure(&self) -> Option<Measure> {
+        self.measure_with(MAX_VALUE_SIZE)
+    }
+
+    /// Like [`Self::measure`], enforcing an explicit `max_value_size` cap.
+    pub fn measure_with(&self, max_value_size: u32) -> Option<Measure> {
         let mut size: u32 = 1;
         let mut depth: u32 = 1;
         let mut pending: Vec<(&Value, u32)> = vec![(self, 1)];
@@ -129,12 +144,12 @@ impl Value {
                 Value::Record(items) | Value::List(items) => items,
                 _ => &[],
             };
-            if !(Measure { size, depth }).admitted() {
+            if !(Measure { size, depth }).admitted_with(max_value_size) {
                 return None;
             }
             for child in children {
                 size = size.saturating_add(1);
-                if !(Measure { size, depth }).admitted() {
+                if !(Measure { size, depth }).admitted_with(max_value_size) {
                     return None;
                 }
                 pending.push((child, at.saturating_add(1)));
@@ -211,6 +226,11 @@ impl Plain {
     /// limits. Walks without recursion and stops as soon as a limit is
     /// passed.
     pub fn measure(&self) -> Option<Measure> {
+        self.measure_with(MAX_VALUE_SIZE)
+    }
+
+    /// Like [`Self::measure`], enforcing an explicit `max_value_size` cap.
+    pub fn measure_with(&self, max_value_size: u32) -> Option<Measure> {
         let mut size: u32 = 1;
         let mut depth: u32 = 1;
         let mut pending: Vec<(&Plain, u32)> = vec![(self, 1)];
@@ -223,12 +243,12 @@ impl Plain {
                 Plain::Fields(fields) => children.extend(fields.iter().map(|(_, value)| value)),
                 Plain::Bool(_) | Plain::Number(_) | Plain::Duration(_) | Plain::None => {}
             }
-            if !(Measure { size, depth }).admitted() {
+            if !(Measure { size, depth }).admitted_with(max_value_size) {
                 return None;
             }
             for child in children {
                 size = size.saturating_add(1);
-                if !(Measure { size, depth }).admitted() {
+                if !(Measure { size, depth }).admitted_with(max_value_size) {
                     return None;
                 }
                 pending.push((child, at.saturating_add(1)));
@@ -304,12 +324,22 @@ impl Measure {
     /// an answer or a failure it takes can always be read; the compiler
     /// holds a test's `answers` and `fails` steps to it.
     pub fn admitted_inside_some(self) -> bool {
-        Measure::holding([self]).admitted()
+        self.admitted_inside_some_with(MAX_VALUE_SIZE)
+    }
+
+    /// Like [`Self::admitted_inside_some`], enforcing an explicit `max_value_size` cap.
+    pub fn admitted_inside_some_with(self, max_value_size: u32) -> bool {
+        Measure::holding([self]).admitted_with(max_value_size)
     }
 
     /// The size rule: inside [`MAX_VALUE_SIZE`] and [`MAX_VALUE_DEPTH`].
     pub fn admitted(self) -> bool {
-        self.size <= MAX_VALUE_SIZE && self.depth <= MAX_VALUE_DEPTH
+        self.admitted_with(MAX_VALUE_SIZE)
+    }
+
+    /// Like [`Self::admitted`], enforcing an explicit `max_value_size` cap.
+    pub fn admitted_with(self, max_value_size: u32) -> bool {
+        self.size <= max_value_size && self.depth <= MAX_VALUE_DEPTH
     }
 }
 

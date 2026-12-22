@@ -230,8 +230,8 @@ pub(crate) fn is_boolean(t: &Tables, ty: primer_plan::TypeId) -> bool {
 
 /// The size a value counts for in what a record knows, or `None` past the
 /// size rule. A walk that stops at the rule.
-fn value_size(value: &Value) -> Option<u32> {
-    value.measure().map(|m: Measure| m.size)
+fn value_size_with(value: &Value, max_value_size: u32) -> Option<u32> {
+    value.measure_with(max_value_size).map(|m: Measure| m.size)
 }
 
 impl Known {
@@ -327,10 +327,10 @@ impl Known {
     /// ([`Known::give_back_holders_own`]), and its size, from `size`, the
     /// size before: each row given back counts its start in place of what
     /// it held. `None` past the size rule.
-    pub(crate) fn given_back(&self, t: &Tables, side: Side, size: u32) -> Option<(Known, u32)> {
+    pub(crate) fn given_back(&self, t: &Tables, side: Side, size: u32, max_value_size: u32) -> Option<(Known, u32)> {
         let mut back = self.clone();
         back.give_back_holders_own(t, side);
-        let size = self.resized(&back, size)?;
+        let size = self.resized(&back, size, max_value_size)?;
         Some((back, size))
     }
 
@@ -338,42 +338,46 @@ impl Known {
     /// ([`Known::open_holders_own`]), and its size, from `size`, the size
     /// before: the server's step of a `start` holds it so. `None` past the
     /// size rule.
-    pub(crate) fn opened(&self, t: &Tables, size: u32) -> Option<(Known, u32)> {
+    pub(crate) fn opened(&self, t: &Tables, size: u32, max_value_size: u32) -> Option<(Known, u32)> {
         let mut open = self.clone();
         open.open_holders_own(t);
-        let size = self.resized(&open, size)?;
+        let size = self.resized(&open, size, max_value_size)?;
         Some((open, size))
     }
 
     /// The size of `after`, from `size`, this one's: each entry that differs
     /// counts its own in place of this one's. `None` past the size rule.
-    fn resized(&self, after: &Known, size: u32) -> Option<u32> {
+    fn resized(&self, after: &Known, size: u32, max_value_size: u32) -> Option<u32> {
         let mut size = size;
         let facts = [(&self.here, &after.here), (&self.clear, &after.clear)].into_iter().chain(self.facts.iter().zip(&after.facts));
         for (before, after) in facts {
             if before != after {
-                size = size.saturating_sub(Known::fact_size(before)?).saturating_add(Known::fact_size(after)?);
+                size = size
+                    .saturating_sub(Known::fact_size_with(before, max_value_size)?)
+                    .saturating_add(Known::fact_size_with(after, max_value_size)?);
             }
         }
         for (before, after) in self.resources.iter().zip(&after.resources) {
             if before != after {
-                size = size.saturating_sub(Known::resource_size(before)?).saturating_add(Known::resource_size(after)?);
+                size = size
+                    .saturating_sub(Known::resource_size_with(before, max_value_size)?)
+                    .saturating_add(Known::resource_size_with(after, max_value_size)?);
             }
         }
         Some(size)
     }
 
-    /// The size of one resource's entry.
-    pub(crate) fn resource_size(known: &ResourceKnown) -> Option<u32> {
+    /// The size of one resource's entry under an explicit `max_value_size`.
+    pub(crate) fn resource_size_with(known: &ResourceKnown, max_value_size: u32) -> Option<u32> {
         match &known.state {
-            ResourceState::Ready(value) => value_size(value).map(|size| size.saturating_add(1)),
+            ResourceState::Ready(value) => value_size_with(value, max_value_size).map(|size| size.saturating_add(1)),
             ResourceState::Loading | ResourceState::Failed | ResourceState::Open => Some(1),
         }
     }
 
-    /// The size of one fact's entry.
-    pub(crate) fn fact_size(known: &FactKnown) -> Option<u32> {
-        value_size(&known.value).map(|size| size.saturating_add(1))
+    /// The size of one fact's entry under an explicit `max_value_size`.
+    pub(crate) fn fact_size_with(known: &FactKnown, max_value_size: u32) -> Option<u32> {
+        value_size_with(&known.value, max_value_size).map(|size| size.saturating_add(1))
     }
 
     /// The fact a `known` item names.
@@ -442,10 +446,11 @@ impl Known {
             budget.take_opt(size.saturating_mul(2))?;
             (total <= MAX_KNOWN_SIZE).then_some(())
         };
+        let max_val = budget.max_value_size();
         for (known, row) in self.resources.iter().zip(&t.resources) {
-            add(Known::resource_size(known)?, budget)?;
+            add(Known::resource_size_with(known, max_val)?, budget)?;
             let fits = match &known.state {
-                ResourceState::Ready(value) => t.fits(value, row.ty),
+                ResourceState::Ready(value) => t.fits_with(value, row.ty, max_val),
                 ResourceState::Loading | ResourceState::Failed | ResourceState::Open => true,
             };
             // Open only as an `arrive` leaves it: never changed.
@@ -459,15 +464,15 @@ impl Known {
             }
         }
         for (known, row) in self.facts.iter().zip(&t.facts) {
-            add(Known::fact_size(known)?, budget)?;
+            add(Known::fact_size_with(known, max_val)?, budget)?;
             let start = t.data.get(row.start.index())?;
             if known.changed.is_none() {
-                budget.take_opt(value_size(start)?)?;
+                budget.take_opt(value_size_with(start, max_val)?)?;
                 if known.value != *start {
                     return None;
                 }
             }
-            if !t.fits(&known.value, row.ty)
+            if !t.fits_with(&known.value, row.ty, max_val)
                 || !fact_holds(is_boolean(t, row.ty), &known.value, known.changed, known.became_true)
                 || !by_now(known.changed)
             {

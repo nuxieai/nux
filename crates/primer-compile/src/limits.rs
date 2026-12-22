@@ -66,15 +66,24 @@ pub const MAX_ELSE_IFS: usize = 64;
 /// tree a few levels deeper takes a few frames more.
 pub const MAX_DEPTH: usize = 128;
 
-/// The most calls one part of a task's `when` waits on: as many as a plan
-/// holds, its mutations and its reads, each a call (`primer_plan::limits`).
-/// One more is refused as `limit.work`.
+/// The most calls one part of a task's `when` waits on under the default
+/// (`Mobile` / `Desktop`) budget: as many as a plan holds, its mutations and
+/// its reads, each a call (`primer_plan::limits`). One more is refused as
+/// `limit.work`.
 pub const MAX_CALLS: usize = primer_plan::limits::MAX_MUTATIONS as usize + primer_plan::limits::MAX_READS as usize;
+
+/// Budget-aware call cap for one part of a task's `when`: `MAX_MUTATIONS +
+/// PlanLimits::for_budget(budget).max_reads` (96 for `Mobile`/`Desktop`, 128
+/// for `WorkspaceTool`).
+pub(crate) const fn max_calls_for_budget(budget: primer_plan::AdmissionBudget) -> usize {
+    primer_plan::limits::MAX_MUTATIONS as usize + primer_plan::PlanLimits::for_budget(budget).max_reads as usize
+}
 
 /// The most levels a task's waiting condition adds to its `when`'s tree:
 /// the `if` that wraps a call part, over its test, a balanced `or` of one
-/// `pending` for each call the part reads, at most [`MAX_CALLS`] of them,
-/// which is a `pending` under one `or` for each halving.
+/// `pending` for each call the part reads, at most [`MAX_CALLS`] of them
+/// (and note `96.next_power_of_two() == 128 == WORKSPACE_TOOL max_calls`, so
+/// this depth bound holds for all budgets).
 pub const MAX_GUARD_DEPTH: usize = 1 + MAX_CALLS.next_power_of_two().trailing_zeros() as usize + 1;
 
 /// The checker's work budget: this many units for each byte of every file a

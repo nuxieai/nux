@@ -180,7 +180,7 @@
 
 use primer_plan::compact_map::{EncodedMap, EncodedSet};
 
-use primer_plan::limits::{MAX_EVENT_SIZE, MAX_GENERATION, MAX_KNOWN_SIZE, MAX_OPEN_COUNTER, MAX_PRESENTED, MAX_STATE_SIZE, MAX_STEPS, MAX_STEP_NUMBERS, MAX_VALUE_SIZE};
+use primer_plan::limits::{MAX_EVENT_SIZE, MAX_GENERATION, MAX_KNOWN_SIZE, MAX_OPEN_COUNTER, MAX_PRESENTED, MAX_STATE_SIZE, MAX_STEPS};
 use primer_plan::{
     ActionId, ActionRow, EntryId, Frequency, Measure, MutationId, On, Place, Plan, PlanKind, PlanName, ReadId, RouteId, RouteSurface, RouterOp, RowId, SlotId, StackRouteId, Tables, TaskId,
     Value,
@@ -274,7 +274,7 @@ fn run(
     watch_armed_tasks: &[TaskId],
 ) -> (StepResult, Option<FaultCode>, bool) {
     // The budget comes first; everything after charges it.
-    let mut budget = Budget::new();
+    let mut budget = Budget::for_limits(plan.limits());
     let client = event.side == Side::Client;
     // The server has no view and no environment: it steps over the default
     // view, whatever it is handed, and hands that back. A standalone local
@@ -439,7 +439,7 @@ pub enum Reach {
 
 pub fn scene_reach(plan: &Plan, record: &Record, view: View, event: &Event) -> Reach {
     let t = plan.tables();
-    let mut budget = Budget::new();
+    let mut budget = Budget::for_limits(plan.limits());
     if event.side != Side::Client {
         return Reach::Refused;
     }
@@ -502,7 +502,7 @@ pub fn accepts(plan: &Plan, record: &Record, view: &View, event: &Event) -> bool
     } else {
         View::default()
     };
-    check(plan, record, &view, event, &mut Budget::new()).is_some()
+    check(plan, record, &view, event, &mut Budget::for_limits(plan.limits())).is_some()
 }
 
 /// Whether step 1 takes a `carried`, for a model that has no view: the
@@ -512,7 +512,7 @@ pub fn carried_taken(plan: &Plan, record: &Record, view: View, event: &Event) ->
         return false;
     }
     let view = settle(plan, record, view);
-    matches!(check(plan, record, &view, event, &mut Budget::new()), Some(Found::Carried(_)))
+    matches!(check(plan, record, &view, event, &mut Budget::for_limits(plan.limits())), Some(Found::Carried(_)))
 }
 
 /// The first step of a record whose start faulted before its action ran:
@@ -789,7 +789,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
             // it.
             let rows = t.facts.len().saturating_add(t.resources.len()).saturating_add(2);
             budget.take_opt(u32::try_from(rows).unwrap_or(u32::MAX).saturating_add(record.known_size))?;
-            let (known, size) = record.known.given_back(t, event.side, record.known_size)?;
+            let (known, size) = record.known.given_back(t, event.side, record.known_size, plan.limits().max_value_size)?;
             let size = known_holds(t, &known, size, event.now, items, budget)?;
             Some(Found::Arrive { size, carried })
         }
@@ -865,12 +865,13 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
                 u32::try_from(params.len().saturating_add(persisted_state.len()).saturating_add(slots_len))
                     .unwrap_or(u32::MAX),
             )?;
+            let max_val = budget.max_value_size();
             let mut carried: u32 = 0;
             for param in params {
                 if !matches!(param, Value::Text(_)) {
                     return None;
                 }
-                let measure = param.measure()?;
+                let measure = param.measure_with(max_val)?;
                 budget.take_opt(measure.size)?;
                 carried = carried.saturating_add(measure.size);
                 if carried > MAX_EVENT_SIZE {
@@ -889,13 +890,13 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
                 if !row.persist || core::mem::replace(seen.get_mut(idx)?, true) {
                     return None;
                 }
-                let measure = value.measure()?;
+                let measure = value.measure_with(max_val)?;
                 budget.take_opt(measure.size)?;
                 carried = carried.saturating_add(measure.size);
                 if carried > MAX_EVENT_SIZE {
                     return None;
                 }
-                if !t.fits(value, row.ty) {
+                if !t.fits_with(value, row.ty, max_val) {
                     return None;
                 }
                 let old = record.state.slot_measures.get(idx).map_or(0, |m| m.size);
@@ -914,7 +915,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
             if entries.len() > MAX_PRESENTED as usize {
                 return None;
             }
-            let router_measure = new_router.measure()?;
+            let router_measure = new_router.measure_with(max_val)?;
             budget.take_opt(router_measure.size)?;
             let old_router = record.state.slot_measures.get(router_slot.index()).map_or(0, |m| m.size);
             slot_size = slot_size.saturating_sub(old_router).saturating_add(router_measure.size);
@@ -938,13 +939,14 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
             }
             budget.take_opt(u32::try_from(wait.rollback_slots.len()).unwrap_or(u32::MAX))?;
             let mut projected_size = record.state.slot_size;
+            let max_val = budget.max_value_size();
             for entry in &wait.rollback_slots {
                 let idx = entry.slot.index();
                 if idx >= t.slots.len() {
                     return None;
                 }
-                let before_m = entry.before.measure()?;
-                let after_m = entry.after.measure()?;
+                let before_m = entry.before.measure_with(max_val)?;
+                let after_m = entry.after.measure_with(max_val)?;
                 budget.take_opt(before_m.size)?;
                 budget.take_opt(after_m.size)?;
                 if record.state.slots.get(idx) == Some(&entry.after) && entry.before != entry.after {
@@ -1022,9 +1024,10 @@ fn answer_size(answer: &ReadAnswer, budget: &mut Budget) -> Option<u32> {
         Reply::Value(parts) => parts,
         Reply::Failure(_) => &[],
     };
+    let max_val = budget.max_value_size();
     let mut size: u32 = 0;
     for value in answer.arguments.iter().chain(parts) {
-        let measure = value.measure()?;
+        let measure = value.measure_with(max_val)?;
         budget.take_opt(measure.size)?;
         size = size.saturating_add(measure.size);
     }
@@ -1050,6 +1053,7 @@ fn known_holds(t: &Tables, known: &Known, size: u32, now: Moment, items: &[Known
     let facts = t.facts.len();
     let mut named = vec![false; facts.saturating_add(t.resources.len()).saturating_add(2)];
     budget.take_opt(u32::try_from(named.len()).unwrap_or(u32::MAX))?;
+    let max_val = budget.max_value_size();
     let mut size = size;
     for item in items {
         let (slot, old, new) = match item {
@@ -1060,7 +1064,7 @@ fn known_holds(t: &Tables, known: &Known, size: u32, now: Moment, items: &[Known
             } => {
                 let row = t.resources.get(resource.index())?;
                 let fits = match state {
-                    ResourceState::Ready(value) => t.fits(value, row.ty),
+                    ResourceState::Ready(value) => t.fits_with(value, row.ty, max_val),
                     ResourceState::Loading | ResourceState::Failed => true,
                     // A host never hands in `open`: only an `arrive` on the
                     // server leaves a resource so.
@@ -1069,9 +1073,9 @@ fn known_holds(t: &Tables, known: &Known, size: u32, now: Moment, items: &[Known
                 if !fits || *changed > now {
                     return None;
                 }
-                let old = Known::resource_size(known.resources.get(resource.index())?)?;
+                let old = Known::resource_size_with(known.resources.get(resource.index())?, max_val)?;
                 let new = match state {
-                    ResourceState::Ready(value) => value.measure()?.size.saturating_add(1),
+                    ResourceState::Ready(value) => value.measure_with(max_val)?.size.saturating_add(1),
                     ResourceState::Loading | ResourceState::Failed | ResourceState::Open => 1,
                 };
                 (facts.saturating_add(2).saturating_add(resource.index()), old, new)
@@ -1087,14 +1091,14 @@ fn known_holds(t: &Tables, known: &Known, size: u32, now: Moment, items: &[Known
                     KnownFact::Clear => (1, matches!(value, Value::Bool(_)), true),
                     KnownFact::Fact(id) => {
                         let row = t.facts.get(id.index())?;
-                        (id.index().saturating_add(2), t.fits(value, row.ty), is_boolean(t, row.ty))
+                        (id.index().saturating_add(2), t.fits_with(value, row.ty, max_val), is_boolean(t, row.ty))
                     }
                 };
                 if !fits || *changed > now || !fact_holds(boolean, value, Some(*changed), *became_true) {
                     return None;
                 }
-                let old = Known::fact_size(known.fact(*fact)?)?;
-                (slot, old, value.measure()?.size.saturating_add(1))
+                let old = Known::fact_size_with(known.fact(*fact)?, max_val)?;
+                (slot, old, value.measure_with(max_val)?.size.saturating_add(1))
             }
         };
         // The old entry is walked to size it, the new one to fit it.
@@ -1115,15 +1119,16 @@ fn known_holds(t: &Tables, known: &Known, size: u32, now: Moment, items: &[Known
 /// items, which `known_holds` and a join (`begin::join`) both make.
 pub(crate) fn items_carried(items: &[KnownItem], carried: u32, budget: &mut Budget) -> Option<u32> {
     budget.take_opt(u32::try_from(items.len()).unwrap_or(u32::MAX))?;
+    let max_val = budget.max_value_size();
     let mut carried = carried;
     for item in items {
         let size = match item {
             KnownItem::Resource {
                 state: ResourceState::Ready(value),
                 ..
-            } => value.measure()?.size,
+            } => value.measure_with(max_val)?.size,
             KnownItem::Resource { .. } => 0,
-            KnownItem::Fact { value, .. } => value.measure()?.size,
+            KnownItem::Fact { value, .. } => value.measure_with(max_val)?.size,
         };
         carried = carried.saturating_add(size);
         if carried > MAX_EVENT_SIZE {
@@ -1146,7 +1151,10 @@ pub(crate) fn items_carried(items: &[KnownItem], carried: u32, budget: &mut Budg
 /// (`given_kept`), which only the device knows.
 pub fn could_be_given(plan: &Plan, slot: SlotId, value: &Value) -> bool {
     let t = plan.tables();
-    t.slots.get(slot.index()).is_some_and(|row| row.saved && value.measure().is_some() && t.fits(value, row.ty))
+    let max_val = plan.limits().max_value_size;
+    t.slots
+        .get(slot.index())
+        .is_some_and(|row| row.saved && value.measure_with(max_val).is_some() && t.fits_with(value, row.ty, max_val))
 }
 
 /// Budget held back in an `arrive` step before `given_kept` runs, for the
@@ -1200,6 +1208,7 @@ pub(crate) fn given_kept(
     let mut seen = vec![false; t.slots.len()];
     let mut carried = carried;
     let mut size = state.slot_size;
+    let max_val = budget.max_value_size();
     for value in given {
         if !budget.take_steps(1) {
             break;
@@ -1211,8 +1220,8 @@ pub(crate) fn given_kept(
         if core::mem::replace(seen, true) || !row.saved {
             continue;
         }
-        let Some(measure) = value.value.measure() else {
-            if !budget.take_steps(MAX_VALUE_SIZE.saturating_add(1)) {
+        let Some(measure) = value.value.measure_with(max_val) else {
+            if !budget.take_steps(max_val.saturating_add(1)) {
                 budget.drain();
                 break;
             }
@@ -1231,7 +1240,7 @@ pub(crate) fn given_kept(
         if !budget.take_steps(measure.size) {
             break;
         }
-        if !t.fits(&value.value, row.ty) {
+        if !t.fits_with(&value.value, row.ty, max_val) {
             continue;
         }
         if !budget.take_steps(old) {
@@ -1862,7 +1871,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         // (`Record::load`). A step takes at most `MAX_STEP_NUMBERS`; one with
         // less room than that ends in a fault, which takes at most the two
         // kept back, so its record still loads.
-        let full = self.record.counter.saturating_add(MAX_STEP_NUMBERS) > MAX_OPEN_COUNTER;
+        let full = self.record.counter.saturating_add(self.plan.limits().max_step_numbers()) > MAX_OPEN_COUNTER;
         // A `start` begins the record whatever follows, so the record that
         // ends has an entry. On the server what only her device knows is
         // open from it (`Known::open_holders_own`), as the server's side of
@@ -1872,7 +1881,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         // so what loaded stays inside the size rule.
         if let Found::Start { entry, .. } = found {
             if self.side == Side::Server
-                && let Some((known, size)) = self.record.known.opened(self.t, self.record.known_size)
+                && let Some((known, size)) = self.record.known.opened(self.t, self.record.known_size, self.plan.limits().max_value_size)
             {
                 self.record.known = known;
                 self.record.known_size = size;
@@ -2087,7 +2096,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         let moments_work = if self.t.tasks.is_empty() { 0 } else { self.plan.given_moments_work() };
         let reserve = GIVEN_RESERVE.saturating_add(moments_work);
         let allowed = budget.left().saturating_sub(reserve);
-        let mut sub = Budget::with(allowed);
+        let mut sub = budget.sub(allowed);
         let kept = given_kept(self.t, &self.record.state, given, carried, &mut sub);
         let spent = allowed.saturating_sub(sub.left());
         let _ = budget.take_steps(spent);
@@ -2207,7 +2216,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
             admitting: false,
             reevaluate_own: false,
         };
-        let mut budget = Budget::new();
+        let mut budget = Budget::for_limits(self.plan.limits());
         match bindings.work_out(&mut view, &mut budget) {
             Ok(batches) => {
                 self.view = view;
@@ -2386,7 +2395,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         let Some(slot) = self.record.router else {
             return false;
         };
-        self.record.state.change_router(slot, |value| router::closed_at(value, instance));
+        self.record.state.change_router(slot, self.plan.limits().max_value_size, |value| router::closed_at(value, instance));
         if let Some(mark) = self.changed.slots.get_mut(slot.index()) {
             *mark = true;
         }
@@ -2486,7 +2495,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                         };
                         if current == entry.after
                             && entry.before != entry.after
-                            && let Some(measure) = entry.before.measure()
+                            && let Some(measure) = entry.before.measure_with(budget.max_value_size())
                         {
                             if self.t.slots.get(idx).is_some_and(|row| row.saved) {
                                 let _ = self.saved.get_or_insert(entry.slot, current);
@@ -3472,7 +3481,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         for entry in held {
             if entry.read == read {
                 released = true;
-                let size = crate::record::send_size(&entry.fields).unwrap_or(0);
+                let size = crate::record::send_size_with(&entry.fields, self.plan.limits().max_value_size).unwrap_or(0);
                 let id = self.record.next_id();
                 self.record.held_exposures_size = self.record.held_exposures_size.saturating_sub(size);
                 self.record.sends_size = self.record.sends_size.saturating_add(size);
@@ -3497,9 +3506,10 @@ impl<'p, 'o> Stepping<'p, 'o> {
 /// are of: each measured (a walk that stops at the size rule) and charged,
 /// their total inside `MAX_EVENT_SIZE`. `None` when the budget runs out.
 fn carried(values: &[Value], budget: &mut Budget) -> Option<bool> {
+    let max_val = budget.max_value_size();
     let mut total: u32 = 0;
     for value in values {
-        let Some(measure) = value.measure() else { return Some(false) };
+        let Some(measure) = value.measure_with(max_val) else { return Some(false) };
         budget.take_opt(measure.size)?;
         total = total.saturating_add(measure.size);
         if total > MAX_EVENT_SIZE {

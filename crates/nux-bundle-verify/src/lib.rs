@@ -54,7 +54,8 @@ pub mod __wasm_json {
 pub use manifest::{
     BUNDLE_MANIFEST_SCHEMA_V2, DEFAULT_CLOCK_SKEW_SECS, LEGACY_PUBLICATION_SCHEMA_V1,
     MAX_CLOUD_MEDIA_BYTES, MAX_MANIFEST_BYTES, MAX_MANIFEST_PACKAGE_DEPS,
-    MAX_MANIFEST_PACKAGE_LOCK, MAX_STANDALONE_FILE_BYTES, MAX_STANDALONE_TOTAL_BYTES,
+    MAX_MANIFEST_PACKAGE_LOCK, MAX_MANIFEST_WIDGET_BYTES, MAX_MANIFEST_WIDGETS,
+    MAX_STANDALONE_FILE_BYTES, MAX_STANDALONE_TOTAL_BYTES,
     ManifestAsset, ManifestFile, ManifestLockedPackage, ManifestSizePolicy, ParsedManifest,
     VerifiedManifest, VerifyPolicy, enforce_policy, parse_manifest,
     parse_manifest_with_size_policy, parse_rfc3339_timestamp_secs, parse_rfc3339_utc_secs,

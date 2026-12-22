@@ -17,8 +17,8 @@
 
 use primer_plan::limits::{
     ADMISSION_BYTES_PER_UNIT, MAX_EVAL_SIZE, MAX_EVENT_SIZE, MAX_KNOWN_SIZE, MAX_LOCALS, MAX_MUTATIONS, MAX_NESTING,
-    MAX_OUT, MAX_VALUE_DEPTH, MAX_VALUE_SIZE, MAX_PLAN_SIZE, MAX_PRESENTED, MAX_READS, MAX_REQUESTS, MAX_SENDS,
-    MAX_SENDS_SIZE, MAX_STACK, MAX_STATE_SIZE, MAX_STEPS, MAX_TASKS,
+    MAX_OUT, MAX_VALUE_DEPTH, MAX_VALUE_SIZE, MAX_PLAN_SIZE, MAX_PRESENTED, MAX_REQUESTS, MAX_SENDS,
+    MAX_SENDS_SIZE, MAX_STACK, MAX_STATE_SIZE, MAX_STEPS, MAX_TASKS, PlanLimits,
 };
 use primer_plan::{
     ActionId, Builtin, Code, DeriveId, ExternId, FactRef, Instr, Measure, MutationId, Number, ObjectId, ReadId, RouteId, RouterOp,
@@ -279,43 +279,48 @@ pub(crate) type RunResult<T> = Result<T, Failed>;
 /// multi-word `Fault` or `Trip` across every `?`.
 pub(crate) struct Budget {
     steps: u32,
+    max_value_size: u32,
     error: Option<Fault>,
 }
 
 impl Budget {
     pub(crate) fn new() -> Budget {
+        Self::for_limits(PlanLimits::mobile())
+    }
+
+    pub(crate) fn for_limits(limits: PlanLimits) -> Budget {
         Budget {
             steps: MAX_STEPS,
+            max_value_size: limits.max_value_size,
             error: None,
         }
     }
 
-    /// The budget for loading a saved record: a transaction's, plus room to
-    /// measure, type check and keep every slot, check every send, and sort
-    /// the numbers it holds. What loading evaluates is what the
-    /// step that left the record (or `Record::new`) evaluated last over the
-    /// same values: the derives, charged the same, inside that step's one
-    /// budget of `MAX_STEPS`. Everything else loading does is a check whose
-    /// work these fixed terms bound for any record of any plan that loads.
-    /// So a record a step returned always has the budget to load. The
-    /// schedule (`record::schedule`) is worked out under a fresh step budget
-    /// of its own, as the step paid for it out of one.
     pub(crate) fn for_load() -> Budget {
+        Self::for_load_with_limits(PlanLimits::mobile())
+    }
+
+    /// The budget for loading a saved record under `limits`: a transaction's,
+    /// plus room to measure, type check and keep every slot, check every send,
+    /// and sort the numbers it holds.
+    pub(crate) fn for_load_with_limits(limits: PlanLimits) -> Budget {
+        let max_val = limits.max_value_size;
+        let max_reads = limits.max_reads;
         let numbers = MAX_PRESENTED
             .saturating_mul(2)
             .saturating_add(MAX_SENDS)
             .saturating_add(MAX_OUT)
-            .saturating_add(MAX_READS);
+            .saturating_add(max_reads);
         // Each mutation looked at, its value measured and fitted; each send
         // out or waiting looked at, a waiting one's arguments measured and
         // fitted.
         let mutations = MAX_MUTATIONS
-            .saturating_mul(MAX_VALUE_SIZE.saturating_mul(2).saturating_add(1))
-            .saturating_add(MAX_OUT.saturating_mul(MAX_VALUE_SIZE.saturating_mul(2).saturating_add(1)));
+            .saturating_mul(max_val.saturating_mul(2).saturating_add(1))
+            .saturating_add(MAX_OUT.saturating_mul(max_val.saturating_mul(2).saturating_add(1)));
         // Each read looked at; its answer, the arguments it answers, the
         // arguments its failure is for and those of its ask out each
         // measured and fitted; its failure measured.
-        let reads = MAX_READS.saturating_mul(MAX_VALUE_SIZE.saturating_mul(9).saturating_add(1));
+        let reads = max_reads.saturating_mul(max_val.saturating_mul(9).saturating_add(1));
         // What it knows is measured and fitted, and a fact never changed
         // compared with its start; each stamp checked; each derive
         // looked at again for its stamp; each task checked and its key
@@ -323,7 +328,7 @@ impl Budget {
         let known = MAX_KNOWN_SIZE
             .saturating_mul(3)
             .saturating_add(MAX_PLAN_SIZE.saturating_mul(2))
-            .saturating_add(MAX_TASKS.saturating_mul(MAX_VALUE_SIZE.saturating_add(1)));
+            .saturating_add(MAX_TASKS.saturating_mul(max_val.saturating_add(1)));
         let checks = MAX_STATE_SIZE
             .saturating_mul(3)
             .saturating_add(known)
@@ -339,13 +344,38 @@ impl Budget {
             .saturating_add(reads);
         Budget {
             steps: MAX_STEPS.saturating_add(checks),
+            max_value_size: max_val,
             error: None,
         }
     }
 
     /// A budget of `steps`, for a part of a larger budget's work.
+    #[cfg(test)]
     pub(crate) fn with(steps: u32) -> Budget {
-        Budget { steps, error: None }
+        Self::with_limits(steps, PlanLimits::mobile())
+    }
+
+    /// A budget of `steps` enforcing `limits.max_value_size`.
+    pub(crate) fn with_limits(steps: u32, limits: PlanLimits) -> Budget {
+        Budget {
+            steps,
+            max_value_size: limits.max_value_size,
+            error: None,
+        }
+    }
+
+    /// A sub-budget of `steps` inheriting this budget's `max_value_size`.
+    pub(crate) fn sub(&self, steps: u32) -> Budget {
+        Budget {
+            steps,
+            max_value_size: self.max_value_size,
+            error: None,
+        }
+    }
+
+    /// The per-value size ceiling enforced under this budget.
+    pub(crate) fn max_value_size(&self) -> u32 {
+        self.max_value_size
     }
 
     /// The work it may still do.
@@ -1001,7 +1031,7 @@ impl Machine<'_, '_> {
 
     #[inline(never)]
     fn measure_and_spend(&mut self, value: &Value, pc: usize) -> EvalResult<Measure> {
-        let Some(measure) = value.measure() else {
+        let Some(measure) = value.measure_with(self.budget.max_value_size()) else {
             return self.fail(pc, TripKind::ValueLimit);
         };
         self.spend(measure.size, pc)?;
@@ -1031,7 +1061,7 @@ impl Machine<'_, '_> {
     #[inline(never)]
     fn check_and_spend_text(&mut self, len: usize, pc: usize) -> EvalResult<Measure> {
         let measure = Measure::text(len);
-        if !measure.admitted() {
+        if !measure.admitted_with(self.budget.max_value_size()) {
             return self.fail(pc, TripKind::ValueLimit);
         }
         self.spend(measure.size, pc)?;
@@ -1104,7 +1134,7 @@ impl Machine<'_, '_> {
 
     #[inline(never)]
     fn push_marked(&mut self, value: Value, measure: Measure, mark: Option<Mark>, pc: usize) -> EvalResult<()> {
-        if !measure.admitted() {
+        if !measure.admitted_with(self.budget.max_value_size()) {
             return self.fail(pc, TripKind::ValueLimit);
         }
         if self.stack.len() >= MAX_STACK {
@@ -1151,7 +1181,7 @@ impl Machine<'_, '_> {
     fn push_copy(&mut self, value: &Value, known: Option<Measure>, pc: usize) -> EvalResult<()> {
         let measure = match known {
             Some(measure) => measure,
-            None => match value.measure() {
+            None => match value.measure_with(self.budget.max_value_size()) {
                 Some(measure) => measure,
                 None => return self.fail(pc, TripKind::ValueLimit),
             },
@@ -1163,7 +1193,7 @@ impl Machine<'_, '_> {
     /// Push a value taken out of one being taken apart, measuring it.
     #[inline(never)]
     fn push_part(&mut self, value: Value, pc: usize) -> EvalResult<()> {
-        let Some(measure) = value.measure() else {
+        let Some(measure) = value.measure_with(self.budget.max_value_size()) else {
             return self.fail(pc, TripKind::ValueLimit);
         };
         self.spend(measure.size, pc)?;
@@ -1919,7 +1949,7 @@ impl Machine<'_, '_> {
                     Err(kind) => return self.fail(pc, kind),
                 };
                 self.spend(u32::try_from(chain.len()).unwrap_or(u32::MAX), pc)?;
-                let (shared, measure) = match router::open_measure(&stack.value, &place.value, &chain) {
+                let (shared, measure) = match router::open_measure(&stack.value, &place.value, &chain, self.budget.max_value_size()) {
                     Ok(v) => v,
                     Err(kind) => return self.fail(pc, kind),
                 };
@@ -2058,7 +2088,7 @@ impl Machine<'_, '_> {
                         size,
                         depth: depth.saturating_add(1),
                     };
-                    if !made.admitted() {
+                    if !made.admitted_with(self.budget.max_value_size()) {
                         result = self.fail(pc, TripKind::ValueLimit);
                         break;
                     }
@@ -2104,7 +2134,7 @@ impl Machine<'_, '_> {
         inner: u32,
         pc: usize,
     ) -> EvalResult<Option<Entry>> {
-        let Some(measure) = value.measure() else {
+        let Some(measure) = value.measure_with(self.budget.max_value_size()) else {
             return self.fail(pc, TripKind::ValueLimit);
         };
         self.spend(measure.size, pc)?;

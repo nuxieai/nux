@@ -162,6 +162,38 @@ impl<'a> Checker<'a> {
             let mut seen_events: HashMap<&'a str, Span> = HashMap::new();
             for ev in self.meter.each(&syntax.events) {
                 let ev_name = ev.name.text.as_str();
+                if matches!(
+                    ev_name,
+                    words::ID
+                        | words::SHARED_ELEMENT
+                        | words::CLASS
+                        | words::PRESS
+                        | words::CONTENT_KEY
+                        | words::app::HATCH
+                        | words::app::POPOVER
+                        | words::app::POPOVER_TARGET
+                        | words::app::COMMAND_FOR
+                        | words::app::COMMAND
+                        | words::app::EVENT_HOVER
+                        | words::app::EVENT_CONTEXTMENU
+                        | words::app::EVENT_DBLCLICK
+                        | words::app::EVENT_KEY
+                        | words::app::EVENT_KEYUP
+                        | words::SWIPERIGHT
+                        | words::SWIPELEFT
+                        | words::SWIPEUP
+                        | words::SWIPEDOWN
+                        | primer_plan::TAP_EVENT
+                        | "keydown"
+                ) || ev_name.starts_with("data-")
+                {
+                    let message = format!(
+                        "host widget `{}` cannot declare event `{ev_name}`: that event or attribute name is reserved by Primer elements",
+                        syntax.name.text
+                    );
+                    self.refuse(file, ev.name.span, ids::TAG_ATTRIBUTE, message, ids::TAG_ATTRIBUTE.remedy());
+                    continue;
+                }
                 if seen_events.insert(ev_name, ev.name.span).is_some() {
                     let message = format!(
                         "event `{ev_name}` is declared twice on `{}`",

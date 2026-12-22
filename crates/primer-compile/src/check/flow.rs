@@ -34,7 +34,7 @@ use crate::checked::{
 use crate::refusals::{self as ids, Edit, Raised, Remedy, Seen, Written};
 use crate::syntax::{self as syn, Pos, Side, Span};
 use crate::words;
-use crate::limits::MAX_CALLS;
+use crate::limits::max_calls_for_budget;
 
 /// Extract a compile-time numeric literal (including unary minus) from a syntax expression.
 fn haptic_number_literal(value: &syn::Expr) -> Option<f64> {
@@ -3386,20 +3386,20 @@ impl<'a> Checker<'a> {
                 }
             }
             out::ExprKind::Read(read) => match read {
-                out::Read::Mutation(index) => found.add(Open::Mutation(*index), &self.meter),
+                out::Read::Mutation(index) => found.add(Open::Mutation(*index), max_calls_for_budget(self.budget), &self.meter),
                 // A count is never asked, so nothing is out for it.
                 out::Read::Asked(index) if self.is_count_read(root, *index) => {}
-                out::Read::Asked(index) => found.add(Open::Read(*index), &self.meter),
+                out::Read::Asked(index) => found.add(Open::Read(*index), max_calls_for_budget(self.budget), &self.meter),
                 out::Read::Derive(index) => {
                     if let Some(known) = Self::walked_known(Walked::Derive(*index), walk) {
-                        found.join(known, &self.meter); // unmetered: `join` charges the size it copies
+                        found.join(known, max_calls_for_budget(self.budget), &self.meter); // unmetered: `join` charges the size it copies
                     }
                 }
                 out::Read::Matched(id) => {
                     if self.matched_subject(*id).is_some()
                         && let Some(known) = Self::walked_known(Walked::Matched(*id), walk)
                     {
-                        found.join(known, &self.meter); // unmetered: `join` charges the size it copies
+                        found.join(known, max_calls_for_budget(self.budget), &self.meter); // unmetered: `join` charges the size it copies
                     }
                 }
                 out::Read::Prop(_)
@@ -3455,10 +3455,10 @@ impl<'a> Checker<'a> {
                     self.calls_into(root, body, walk, found);
                 }
                 out::Call::Pending(index) | out::Call::Failed(index) | out::Call::Failure(index) => {
-                    found.add(Open::Mutation(*index), &self.meter);
+                    found.add(Open::Mutation(*index), max_calls_for_budget(self.budget), &self.meter);
                 }
                 out::Call::ReadPending(index) | out::Call::ReadFailed(index) | out::Call::ReadFailure(index) | out::Call::Current(index) => {
-                    found.add(Open::Read(*index), &self.meter);
+                    found.add(Open::Read(*index), max_calls_for_budget(self.budget), &self.meter);
                 }
                 out::Call::Env(_) => {}
                 // A router is a value handed on: the calls a call on one
@@ -4452,29 +4452,29 @@ pub(super) struct Calls(BTreeSet<Open>);
 
 impl Calls {
     /// Adds `open`, charging a unit.
-    fn add(&mut self, open: Open, meter: &Meter) {
+    fn add(&mut self, open: Open, max_calls: usize, meter: &Meter) {
         if meter.charge(1) {
-            self.keep(open, meter);
+            self.keep(open, max_calls, meter);
         }
     }
 
     /// Adds each of `other`'s, charging its size first.
-    fn join(&mut self, other: &Calls, meter: &Meter) {
+    fn join(&mut self, other: &Calls, max_calls: usize, meter: &Meter) {
         if !meter.charge(other.0.len()) {
             return;
         }
         for open in other.0.iter() { // unmetered: charged above, one unit for each
-            self.keep(*open, meter);
+            self.keep(*open, max_calls, meter);
         }
     }
 
     /// Keeps `open`, or spends the checker's work if that would pass
-    /// [`MAX_CALLS`].
-    fn keep(&mut self, open: Open, meter: &Meter) {
+    /// `max_calls`.
+    fn keep(&mut self, open: Open, max_calls: usize, meter: &Meter) {
         if self.0.contains(&open) || meter.out() {
             return;
         }
-        if self.0.len() >= MAX_CALLS {
+        if self.0.len() >= max_calls {
             // More calls than a plan holds: every charge from here fails,
             // and the program is refused as `limit.work`.
             meter.charge(usize::MAX);

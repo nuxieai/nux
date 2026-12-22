@@ -321,6 +321,7 @@ fn manifest_v1_v2_and_policy_enforcement() {
         supported_engine_api: Some(4),
         size_policy: None,
         allowed_capabilities: None,
+        allowed_widgets: None,
     };
     let verified = verify_signed_manifest(v2_manifest.as_bytes(), sig.as_bytes(), &keys, &ok_policy).unwrap();
     assert_eq!(verified.manifest.assets.len(), 1);
@@ -1472,6 +1473,62 @@ fn v2_manifest_parses_host_and_package_lock_and_enforces_expected_host_policy() 
     );
     assert!(matches!(
         parse_manifest(cycle_lock.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn v2_manifest_parses_required_widgets_and_enforces_allowed_widgets_policy() {
+    let kp = SigningKeyPair::from_seed([0x77; 32]).unwrap();
+    let plan = b"PRMP-widgets";
+    let plan_sha = sha256_hex(plan);
+    let v2 = format!(
+        "{{\"assets\":[],\"bundleId\":\"com.acme.tool\",\"capabilities\":{{\"clientExterns\":[],\"entryEvents\":[],\"hasModel3d\":false,\"hasNativeShaders\":false,\"hasScripts\":false,\"libraries\":[\"workspace/ui\"],\"requiredClientResources\":[],\"requiredWidgets\":[\"ui-chart\",\"ui-data-grid\"]}},\"compiler\":{{\"name\":\"nux\",\"shaderTargets\":[\"all\"],\"version\":\"0.16.0\"}},\"createdAt\":\"2026-12-22T00:00:00Z\",\"expiresAt\":null,\"host\":\"nuxie/workspace@1\",\"minRuntime\":{{\"engineApi\":4,\"planFormat\":36}},\"mode\":\"standalone\",\"program\":{{\"contentType\":\"application/octet-stream\",\"key\":\"plan.bin\",\"sha256\":\"{plan_sha}\",\"sizeBytes\":{}}},\"schema\":\"{BUNDLE_MANIFEST_SCHEMA_V2}\",\"version\":1}}",
+        plan.len()
+    );
+    let sig = SignatureEnvelope::sign_manifest(v2.as_bytes(), &kp, Some("k1"), "2026-12-22T00:00:00Z")
+        .unwrap()
+        .to_canonical_json();
+    let keys = [PinnedKey::with_id("k1", kp.public_key())];
+
+    let allowed = VerifyPolicy {
+        allowed_widgets: Some(vec![
+            "ui-chart".to_owned(),
+            "ui-data-grid".to_owned(),
+            "ui-diff-viewer".to_owned(),
+        ]),
+        ..VerifyPolicy::default()
+    };
+    let verified = verify_signed_manifest(v2.as_bytes(), sig.as_bytes(), &keys, &allowed).unwrap();
+    assert_eq!(
+        verified.manifest.required_widgets,
+        vec!["ui-chart", "ui-data-grid"]
+    );
+
+    // Missing widget from host allowlist fails closed.
+    let subset = VerifyPolicy {
+        allowed_widgets: Some(vec!["ui-data-grid".to_owned()]),
+        ..VerifyPolicy::default()
+    };
+    assert!(matches!(
+        verify_signed_manifest(v2.as_bytes(), sig.as_bytes(), &keys, &subset),
+        Err(VerifyError::PolicyRejected(_))
+    ));
+
+    // Malformed (unhyphenated or uppercase) or duplicate widget tags fail manifest validation.
+    let bad_widget = v2.replace("\"ui-chart\"", "\"BadWidget\"");
+    assert!(matches!(
+        parse_manifest(bad_widget.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+    let unhyphenated = v2.replace("\"ui-chart\"", "\"chart\"");
+    assert!(matches!(
+        parse_manifest(unhyphenated.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+    let dup_widget = v2.replace("\"ui-chart\"", "\"ui-data-grid\"");
+    assert!(matches!(
+        parse_manifest(dup_widget.as_bytes()),
         Err(VerifyError::InvalidManifest(_))
     ));
 }

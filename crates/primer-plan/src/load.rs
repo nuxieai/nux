@@ -1932,7 +1932,7 @@ fn check_tables(draft: &mut Tables, meter: &mut Meter, limits: PlanLimits) -> Lo
     check_flow(t, meter, limits)?;
     check_router_rows(t, meter)?;
     check_router_handing(t, meter)?;
-    check_extern_rows(t, meter)?;
+    check_extern_rows(t, meter, limits)?;
     check_known_rows(t, meter)?;
     Ok(())
 }

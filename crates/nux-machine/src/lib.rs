@@ -71,8 +71,9 @@ pub use events::{
 pub use fault::{Body, Fault, FaultCode};
 pub use known::{FactKnown, Known, KnownFact, KnownItem, ResourceKnown, ResourceState, holders_items, holders_own, news_of};
 pub use move_version::{
-    MoveOutcome, SetAsideEntry, SetAsideKind, adapt_known_item, adapt_saved_slots, adapt_sent, adapt_start_fields,
-    can_move, move_record, move_record_unsettled, preview_move, remap_entry, remap_entry_unambiguous, remap_known,
+    MoveOutcome, SetAsideEntry, SetAsideKind, adapt_known_item, adapt_known_item_with, adapt_saved_slots, adapt_sent,
+    adapt_start_fields, can_move, move_record, move_record_unsettled, preview_move, remap_entry,
+    remap_entry_unambiguous, remap_known, remap_known_with,
 };
 pub use record::{
     Cause, HeldExposure, OnStack, Owed, OwedEntry, Presented, Record, RecordId, Saved, Sent, Shown, Taken, WebRollbackSlot, WebSurfaceWait, admission_work, ends, load_plan,
