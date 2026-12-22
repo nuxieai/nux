@@ -1635,11 +1635,16 @@ impl<'p, 'o> Stepping<'p, 'o> {
     fn restore_held_router(
         &mut self,
         router_slot: SlotId,
-        prev_val: &Value,
-        prev_measure: Measure,
         before_writes: Vec<(SlotId, Value, Measure)>,
         budget: &mut Budget,
-    ) -> Result<Vec<(SlotId, Value, Measure)>, ()> {
+    ) -> Result<(Vec<(SlotId, Value, Measure)>, bool), ()> {
+        let Some(pos) = before_writes.iter().position(|(slot, _, _)| *slot == router_slot) else {
+            return Ok((before_writes, false));
+        };
+        let Some((_, _, prev_measure)) = before_writes.get(pos) else {
+            return Ok((before_writes, false));
+        };
+        let prev_measure = *prev_measure;
         let cur_router_size = self
             .record
             .state
@@ -1658,6 +1663,9 @@ impl<'p, 'o> Stepping<'p, 'o> {
             self.end(Ending::Fault(FaultCode::ActionCheck));
             return Err(());
         }
+        let Some((_, prev_val, _)) = before_writes.get(pos) else {
+            return Ok((before_writes, false));
+        };
         let restored = self
             .record
             .state
@@ -1666,7 +1674,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
             .and_then(|curr| router::restore_with_watermark(prev_val, curr))
             .unwrap_or_else(|| prev_val.clone());
         self.record.state.set_slot(router_slot, restored, prev_measure);
-        Ok(before_writes)
+        Ok((before_writes, true))
     }
 
     /// In a plan with a router, compare its stack as the step began (or as
@@ -2997,17 +3005,9 @@ impl<'p, 'o> Stepping<'p, 'o> {
                     }
                     let route = top.route;
                     let (params, query) = self.top_web_route_location(router_slot, route);
-                    let mut before_writes = before_writes;
-                    if let Some((prev_val, prev_measure)) = before_writes
-                        .iter()
-                        .find(|(slot, _, _)| *slot == router_slot)
-                        .map(|(_, v, m)| (v.clone(), *m))
-                    {
-                        let Ok(kept) = self.restore_held_router(router_slot, &prev_val, prev_measure, before_writes, budget) else {
-                            return true;
-                        };
-                        before_writes = kept;
-                    }
+                    let Ok((before_writes, _)) = self.restore_held_router(router_slot, before_writes, budget) else {
+                        return true;
+                    };
                     for (slot, old, _) in before_writes {
                         if slot != router_slot {
                             let _ = self.step_writes.get_or_insert(slot, old);
@@ -3044,21 +3044,15 @@ impl<'p, 'o> Stepping<'p, 'o> {
                     }
                     return false;
                 }
-            } else if !terminal
-                && self.record.web_wait.is_some()
-                && let Some((prev_val, prev_measure)) = before_writes
-                    .iter()
-                    .find(|(slot, _, _)| *slot == router_slot)
-                    .map(|(_, v, m)| (v.clone(), *m))
-            {
+            } else if !terminal && self.record.web_wait.is_some() {
                 // Keep the held native router intact while a web session is
                 // active so same-step or in-flight tasks cannot silently replace
                 // or pop the held native stack beneath the hosted web overlay.
-                let Ok(kept) = self.restore_held_router(router_slot, &prev_val, prev_measure, before_writes, budget) else {
+                let Ok((kept, restored)) = self.restore_held_router(router_slot, before_writes, budget) else {
                     return true;
                 };
                 before_writes = kept;
-                restored_held_router = true;
+                restored_held_router = restored;
             }
         }
         // The commit point: nothing from here on can fail. The owed action
