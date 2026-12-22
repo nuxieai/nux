@@ -10,7 +10,7 @@ use crate::crypto::{
     PinnedKey, PublicKey, SIGNATURE_BYTES, SigningKeyPair, build_signing_input,
     decode_signature_base64_strict, is_lowercase_sha256_hex, sha256_hex, verify_ed25519_strict,
 };
-use crate::json_strict::{JsonValue, json_escape_string, parse_strict_json};
+use crate::json_strict::{JsonValue, json_escape_string, parse_lenient_json, parse_strict_json};
 use crate::manifest::MAX_MANIFEST_BYTES;
 
 /// Schema version for detached Nux bundle signature envelopes (`signature.json`).
@@ -382,7 +382,7 @@ pub fn is_nux_signature_envelope_bytes(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > MAX_SIGNATURE_BYTES {
         return false;
     }
-    let Ok(JsonValue::Object(obj)) = parse_strict_json(bytes, false) else {
+    let Ok(JsonValue::Object(obj)) = parse_lenient_json(bytes) else {
         return false;
     };
     obj.get("schema").and_then(JsonValue::as_str) == Some(SIGNATURE_SCHEMA)
@@ -390,4 +390,27 @@ pub fn is_nux_signature_envelope_bytes(bytes: &[u8]) -> bool {
 
 pub(crate) fn json_escape(text: &str) -> String {
     json_escape_string(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ownership_check_recognizes_malformed_nux_sidecars_with_duplicate_keys() {
+        assert!(is_nux_signature_envelope_bytes(
+            br#"{"schema":"nux.signature.v1","extra":1,"extra":2}"#
+        ));
+        assert!(is_nux_signature_envelope_bytes(
+            br#"{"schema":"nux.signature.v1","nested":{"a":1,"a":2}}"#
+        ));
+        assert!(is_nux_signature_envelope_bytes(
+            br#"{"schema":"other","schema":"nux.signature.v1"}"#
+        ));
+        assert!(!is_nux_signature_envelope_bytes(
+            br#"{"schema":"nux.signature.v1","schema":"other"}"#
+        ));
+        assert!(!is_nux_signature_envelope_bytes(br#"["nux.signature.v1"]"#));
+        assert!(!is_nux_signature_envelope_bytes(br#"{"schema":"nux.signature.v1""#));
+    }
 }

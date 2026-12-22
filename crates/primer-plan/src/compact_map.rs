@@ -1763,10 +1763,53 @@ impl RawKeyIndex<(u64, u64)> for PairU64KeyIndex {
 
     #[inline(never)]
     fn retain_dyn(&mut self, keep: &mut dyn FnMut((u64, u64), u32) -> bool) {
-        let buckets = &mut self.buckets;
-        let free_buckets = &mut self.free_buckets;
-        let mut removed = 0usize;
-        self.outer.retain_dyn(&mut |&hi, bi| {
+        // Restore cached `len` and prune any emptied outer buckets if `keep`
+        // panics mid-traversal and the caller catches the unwind.
+        struct RetainGuard<'a> {
+            index: &'a mut PairU64KeyIndex,
+            completed: bool,
+        }
+
+        impl Drop for RetainGuard<'_> {
+            #[inline(never)]
+            fn drop(&mut self) {
+                if self.completed {
+                    return;
+                }
+                let buckets = &mut self.index.buckets;
+                let free_buckets = &mut self.index.free_buckets;
+                let mut count = 0usize;
+                self.index.outer.retain_dyn(&mut |_, bi| {
+                    let Some(idx) = usize::try_from(bi).ok() else {
+                        return false;
+                    };
+                    let Some(cell) = buckets.get_mut(idx) else {
+                        return false;
+                    };
+                    let Some(inner) = cell.as_mut() else {
+                        return false;
+                    };
+                    if inner.is_empty() {
+                        *cell = None;
+                        push_free(free_buckets, bi);
+                        false
+                    } else {
+                        count = count.saturating_add(inner.len());
+                        true
+                    }
+                });
+                self.index.len = count;
+            }
+        }
+
+        let mut guard = RetainGuard {
+            index: self,
+            completed: false,
+        };
+        let buckets = &mut guard.index.buckets;
+        let free_buckets = &mut guard.index.free_buckets;
+        let len = &mut guard.index.len;
+        guard.index.outer.retain_dyn(&mut |&hi, bi| {
             let Some(idx) = usize::try_from(bi).ok() else {
                 return false;
             };
@@ -1778,7 +1821,7 @@ impl RawKeyIndex<(u64, u64)> for PairU64KeyIndex {
             };
             let before = inner.len();
             inner.retain_dyn(&mut |&lo, slot| keep((hi, lo), slot));
-            removed = removed.saturating_add(before.saturating_sub(inner.len()));
+            *len = len.saturating_sub(before.saturating_sub(inner.len()));
             if inner.is_empty() {
                 *cell = None;
                 push_free(free_buckets, bi);
@@ -1787,7 +1830,7 @@ impl RawKeyIndex<(u64, u64)> for PairU64KeyIndex {
                 true
             }
         });
-        self.len = self.len.saturating_sub(removed);
+        guard.completed = true;
     }
 
     #[inline(never)]
@@ -3782,5 +3825,71 @@ mod tests {
             set.into_iter().collect::<Vec<_>>(),
             ref_map.keys().copied().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn encoded_pair_retain_unwind_preserves_len_and_iterator_invariants() {
+        // Case 1: panic on a later entry in the same outer bucket after dropping
+        // the earlier entry (tests inner-bucket unwind reconciliation).
+        let mut map: EncodedMap<(Option<u32>, u32), u32> = EncodedMap::new();
+        map.insert((Some(1), 1), 10);
+        map.insert((Some(1), 2), 20);
+        map.insert((Some(2), 1), 30);
+        map.insert((Some(2), 2), 40);
+        map.insert((Some(3), 1), 50);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.retain(|k, _| match k {
+                (Some(1), 1) => false,
+                (Some(1), 2) => false,
+                (Some(2), 1) => false,
+                (Some(2), 2) => panic!("boom during retain"),
+                _ => true,
+            });
+        }));
+        assert!(panicked.is_err());
+
+        // `len()`, `is_empty()`, `iter().len()`, `first_key_value()`, and `last_key_value()`
+        // must all agree with the actual surviving entries after unwind.
+        let collected: Vec<((Option<u32>, u32), u32)> =
+            map.iter().map(|(k, &v)| (k, v)).collect();
+        assert_eq!(map.len(), collected.len());
+        assert_eq!(map.is_empty(), collected.is_empty());
+        assert_eq!(map.iter().len(), collected.len());
+        assert_eq!(
+            map.first_key_value().map(|(k, &v)| (k, v)),
+            collected.first().copied()
+        );
+        assert_eq!(
+            map.last_key_value().map(|(k, &v)| (k, v)),
+            collected.last().copied()
+        );
+        // The dropped entries must be gone and the untouched outer bucket must remain.
+        assert!(!map.contains_key(&(Some(1), 1)));
+        assert!(!map.contains_key(&(Some(1), 2)));
+        assert!(!map.contains_key(&(Some(2), 1)));
+        assert_eq!(map.get(&(Some(3), 1)), Some(&50));
+
+        // Case 2: removing every entry before panicking on the last entry leaves
+        // no dangling empty outer buckets.
+        let mut set: EncodedSet<(Option<u32>, u32)> = EncodedSet::new();
+        set.insert((Some(9), 1));
+        set.insert((Some(9), 2));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            set.retain(|k| {
+                if k == (Some(9), 1) {
+                    false
+                } else {
+                    panic!("boom in set retain")
+                }
+            });
+        }));
+        assert!(panicked.is_err());
+        let surviving: Vec<_> = set.iter().collect();
+        assert_eq!(set.len(), surviving.len());
+        assert_eq!(set.is_empty(), surviving.is_empty());
+        assert_eq!(set.iter().len(), surviving.len());
+        assert_eq!(set.first(), surviving.first().copied());
+        assert_eq!(set.last(), surviving.last().copied());
     }
 }
