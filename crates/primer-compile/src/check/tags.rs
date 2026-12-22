@@ -73,6 +73,8 @@ pub(super) struct TagInfo<'a> {
     inside: Vec<&'a str>,
     /// The attributes it takes, in the order declared.
     fields: Vec<TagField<'a>>,
+    /// Parsed `// @capability` annotation on a library `tag` declaration.
+    pub(super) capability: Option<crate::capabilities::CapabilityAnnotation>,
 }
 
 impl<'a> TagInfo<'a> {
@@ -306,7 +308,7 @@ impl<'a> Checker<'a> {
             fields.push(TagField { name: field.name.text.as_str(), is, optional, keyable, property });
         }
         let id = self.tags.len();
-        self.tags.push(TagInfo { file, syntax: tag, kind, inside, fields });
+        self.tags.push(TagInfo { file, syntax: tag, kind, inside, fields, capability: None });
         Item::Tag(id)
     }
 

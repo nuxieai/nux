@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use primer_compile::{
-    CheckOptions, ExternalPackages, Header, LibraryCatalog, check, check_with_options,
+    CatalogSpec, CheckOptions, ExternalPackages, Header, check, check_with_options,
     emit_with_server,
 };
 use primer_plan::Place;
@@ -9,7 +9,7 @@ use primer_plan::Place;
 const HEADER: Header<'static> = Header { app: "app", experience: "standalone", version: 1 };
 
 fn standalone_opts<'a>() -> CheckOptions<'a> {
-    CheckOptions { catalog: LibraryCatalog::StandaloneClient, ..CheckOptions::default() }
+    CheckOptions { catalog: CatalogSpec::STANDALONE, ..CheckOptions::default() }
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn helper(n: number): number = n + 1
     };
     let refused = check_with_options(
         &[("main.pr", main)],
-        CheckOptions { external, catalog: LibraryCatalog::StandaloneClient, ..CheckOptions::default() },
+        CheckOptions { external, catalog: CatalogSpec::STANDALONE, ..CheckOptions::default() },
         "main",
     )
     .expect_err("external library importing nuxie/* must be refused in standalone mode");
@@ -472,7 +472,7 @@ send client save_profile(profile: Profile)
     };
     let checked = check_with_options(
         &[("main.pr", main)],
-        CheckOptions { external, catalog: LibraryCatalog::StandaloneClient, ..CheckOptions::default() },
+        CheckOptions { external, catalog: CatalogSpec::STANDALONE, ..CheckOptions::default() },
         "main",
     )
     .expect("client-only program with nux/* + external package + persist + here task must pass standalone");

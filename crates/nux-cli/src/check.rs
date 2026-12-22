@@ -47,7 +47,7 @@ use primer_compile::refusals::Refused;
 use primer_compile::warnings::Warnings;
 use primer_compile::{Asset, AssetKind, ExternalPackages, Header, MediaSummaryRow, ResolvedMedia, ResolvedPoster};
 use primer_folder::{
-    AdmissionBudget, CompileOptions, Compiled, Folder, HEADER_BYTES, HostFeatures, LibraryCatalog,
+    AdmissionBudget, CatalogSpec, CompileOptions, Compiled, Folder, HEADER_BYTES, HostFeatures,
     MEDIA_LOCK_PATH, ROOT, SCRIPT, SHADER, SOURCE, TestRunner, Tested, asset_kind,
     asset_kind_from_offset, media_asset_hash, media_asset_path, media_video_poster_hash,
     reads_header, video_tail_offset,
@@ -409,8 +409,8 @@ fn run_command_with_runner(
             Err(msg) => return said::say(out, asked.json, &[Said::about_line(&said::BAD_VALUE, msg)]),
         },
         None => match asked.platform {
-            Some(TargetPlatform::Standalone) => LibraryCatalog::StandaloneClient,
-            Some(TargetPlatform::Nuxie) | None => LibraryCatalog::CustomerCloud,
+            Some(TargetPlatform::Standalone) => CatalogSpec::STANDALONE,
+            Some(TargetPlatform::Nuxie) | None => CatalogSpec::HOSTED,
         },
     };
     let budget = config.as_ref().map_or(AdmissionBudget::Mobile, |c| c.budget);
@@ -431,6 +431,9 @@ fn run_command_with_runner(
         .as_ref()
         .and_then(|c| c.targets.clone())
         .unwrap_or_default();
+    let declared_capabilities: Option<Vec<String>> = config
+        .as_ref()
+        .and_then(|c| c.required_capabilities.clone());
     let root_name = asked
         .root
         .or_else(|| config.and_then(|c| c.root))
@@ -445,6 +448,7 @@ fn run_command_with_runner(
         allow_hatches,
         &host_modules,
         &targets,
+        declared_capabilities.as_deref(),
         asked.json,
         asked.filter.as_deref(),
         list_tests,
@@ -594,7 +598,7 @@ pub(crate) fn checked(folder: &Path, root_name: &str) -> Result<Checked, Vec<Sai
     let loaded = load_excluding(folder, &libraries.excluded_dirs)?;
     let catalog = config
         .as_ref()
-        .map_or(LibraryCatalog::CustomerCloud, |c| c.effective_catalog());
+        .map_or(CatalogSpec::HOSTED, |c| c.effective_catalog());
     let budget = config.as_ref().map_or(AdmissionBudget::Mobile, |c| c.budget);
     let allow_hatches = config.as_ref().is_some_and(|c| c.host_hatches);
     let host_modules: Vec<String> = config
@@ -605,6 +609,9 @@ pub(crate) fn checked(folder: &Path, root_name: &str) -> Result<Checked, Vec<Sai
         .as_ref()
         .and_then(|c| c.targets.clone())
         .unwrap_or_default();
+    let declared_capabilities: Option<Vec<String>> = config
+        .as_ref()
+        .and_then(|c| c.required_capabilities.clone());
     Ok(compiled_with_libraries(
         loaded,
         libraries,
@@ -615,6 +622,7 @@ pub(crate) fn checked(folder: &Path, root_name: &str) -> Result<Checked, Vec<Sai
         allow_hatches,
         &host_modules,
         &targets,
+        declared_capabilities.as_deref(),
         false,
     ))
 }
@@ -629,11 +637,12 @@ pub(crate) fn compiled(loaded: Loaded, folder: &Path, root_name: &str) -> Checke
         LoadedLibraries::default(),
         folder,
         root_name,
-        LibraryCatalog::CustomerCloud,
+        CatalogSpec::HOSTED,
         AdmissionBudget::Mobile,
         false,
         &[],
         &[],
+        None,
         false,
     )
 }
@@ -644,11 +653,12 @@ pub(crate) fn compiled_with_libraries(
     libraries: LoadedLibraries,
     folder: &Path,
     root_name: &str,
-    catalog: LibraryCatalog,
+    catalog: CatalogSpec<'_>,
     budget: AdmissionBudget,
     allow_hatches: bool,
     host_modules: &[String],
     targets: &[String],
+    declared_capabilities: Option<&[String]>,
     collect_properties: bool,
 ) -> Checked {
     compiled_with_libraries_and_runner(
@@ -661,6 +671,7 @@ pub(crate) fn compiled_with_libraries(
         allow_hatches,
         host_modules,
         targets,
+        declared_capabilities,
         collect_properties,
         None,
         false,
@@ -898,11 +909,12 @@ pub(crate) fn compiled_with_libraries_and_runner(
     libraries: LoadedLibraries,
     folder: &Path,
     root_name: &str,
-    catalog: LibraryCatalog,
+    catalog: CatalogSpec<'_>,
     budget: AdmissionBudget,
     allow_hatches: bool,
     host_modules: &[String],
     targets: &[String],
+    declared_capabilities: Option<&[String]>,
     collect_properties: bool,
     filter: Option<&str>,
     list_tests: bool,
@@ -919,6 +931,9 @@ pub(crate) fn compiled_with_libraries_and_runner(
     let lib_modules: Vec<(&str, &str)> = libraries.modules.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
     let module_tags: Vec<&str> = host_modules.iter().map(String::as_str).collect();
     let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+    let cap_refs_storage: Option<Vec<&str>> = declared_capabilities
+        .map(|caps| caps.iter().map(String::as_str).collect());
+    let cap_refs = cap_refs_storage.as_deref();
     let host_features = HostFeatures {
         allow_hatches,
         allow_host_modules: !module_tags.is_empty(),
@@ -935,6 +950,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
             budget,
             host_features,
             targets: &target_refs,
+            declared_capabilities: cap_refs,
         },
     ) {
         Compiled::Built(built) => {
@@ -1021,6 +1037,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             budget,
                             host_features,
                             targets: &target_refs,
+                            declared_capabilities: cap_refs,
                         },
                     )
                 } else {

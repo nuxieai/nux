@@ -20,6 +20,8 @@ pub const CANVAS_SHADER_PATH: Kind = Kind {
         drawings: &[],
         libraries: &[],
         standalone: false,
+        catalog: None,
+        declared_capabilities: None,
     },
     right: MAIN_LITERAL_SHADER,
 };

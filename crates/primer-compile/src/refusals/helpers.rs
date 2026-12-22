@@ -28,19 +28,19 @@ pub(crate) const fn wrong(files: &'static [File], text: &'static str, nth: usize
 /// A wrong program whose root is `main`, refused at the `nth` `text` of
 /// `file`, at `stage`.
 pub(crate) const fn wrong_in(files: &'static [File], file: &'static str, text: &'static str, nth: usize, stage: Stage) -> Example {
-    Example { files, root: "main", at: Mark { file, text, nth }, stage, padding: 0, assets: &[], drawings: &[], libraries: &[], standalone: false }
+    Example { files, root: "main", at: Mark { file, text, nth }, stage, padding: 0, assets: &[], drawings: &[], libraries: &[], standalone: false, catalog: None, declared_capabilities: None }
 }
 
 /// [`wrong`], in a folder that also holds `assets`, which its right
 /// program is handed too.
 pub(crate) const fn wrong_with(files: &'static [File], assets: &'static [crate::Asset<'static>], text: &'static str, nth: usize, stage: Stage) -> Example {
-    Example { files, root: "main", at: Mark { file: "main", text, nth }, stage, padding: 0, assets, drawings: &[], libraries: &[], standalone: false }
+    Example { files, root: "main", at: Mark { file: "main", text, nth }, stage, padding: 0, assets, drawings: &[], libraries: &[], standalone: false, catalog: None, declared_capabilities: None }
 }
 
 /// [`wrong`], with `drawings` handed in beside it, which its right
 /// program is handed too.
 pub(crate) const fn wrong_drawn(files: &'static [File], drawings: &'static [crate::Drawing<'static>], text: &'static str, nth: usize, stage: Stage) -> Example {
-    Example { files, root: "main", at: Mark { file: "main", text, nth }, stage, padding: 0, assets: &[], drawings, libraries: &[], standalone: false }
+    Example { files, root: "main", at: Mark { file: "main", text, nth }, stage, padding: 0, assets: &[], drawings, libraries: &[], standalone: false, catalog: None, declared_capabilities: None }
 }
 
 /// [`wrong_in`], with external declaration library modules handed in beside it.
@@ -52,12 +52,39 @@ pub(crate) const fn wrong_with_libraries(
     nth: usize,
     stage: Stage,
 ) -> Example {
-    Example { files, root: "main", at: Mark { file, text, nth }, stage, padding: 0, assets: &[], drawings: &[], libraries, standalone: false }
+    Example { files, root: "main", at: Mark { file, text, nth }, stage, padding: 0, assets: &[], drawings: &[], libraries, standalone: false, catalog: None, declared_capabilities: None }
 }
 
 /// [`wrong`], checked under the standalone target platform (`--standalone`).
 pub(crate) const fn wrong_standalone(files: &'static [File], text: &'static str, nth: usize, stage: Stage) -> Example {
-    Example { files, root: "main", at: Mark { file: "main", text, nth }, stage, padding: 0, assets: &[], drawings: &[], libraries: &[], standalone: true }
+    Example { files, root: "main", at: Mark { file: "main", text, nth }, stage, padding: 0, assets: &[], drawings: &[], libraries: &[], standalone: true, catalog: None, declared_capabilities: None }
+}
+
+/// [`wrong_with_libraries`], checked under an explicit [`crate::CatalogSpec`]
+/// and optional `[capabilities].required` allowlist.
+pub(crate) const fn wrong_with_catalog(
+    files: &'static [File],
+    libraries: &'static [File],
+    catalog: crate::CatalogSpec<'static>,
+    declared_capabilities: Option<&'static [&'static str]>,
+    file: &'static str,
+    text: &'static str,
+    nth: usize,
+    stage: Stage,
+) -> Example {
+    Example {
+        files,
+        root: "main",
+        at: Mark { file, text, nth },
+        stage,
+        padding: 0,
+        assets: &[],
+        drawings: &[],
+        libraries,
+        standalone: catalog.standalone,
+        catalog: Some(catalog),
+        declared_capabilities,
+    }
 }
 
 /// What `view.unknown_attribute` says for `appearance=` on a non-control tag.

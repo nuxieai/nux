@@ -1280,7 +1280,7 @@ component Second
 
 fn compile_app_source(source: &str, host_modules: &[&str]) -> primer_web_dom::WebDomBundle {
     let opts = primer_compile::CheckOptions {
-        catalog: primer_compile::LibraryCatalog::EditorPanel,
+        catalog: primer_compile::CatalogSpec::STANDALONE,
         budget: primer_plan::AdmissionBudget::Desktop,
         host_features: primer_compile::HostFeatures {
             allow_hatches: true,
@@ -1807,7 +1807,7 @@ component Screen
       text "Host bar"
 "#;
     let hatch_opts = primer_compile::CheckOptions {
-        catalog: primer_compile::LibraryCatalog::EditorPanel,
+        catalog: primer_compile::CatalogSpec::STANDALONE,
         budget: primer_plan::AdmissionBudget::Mobile,
         host_features: primer_compile::HostFeatures {
             allow_hatches: true,

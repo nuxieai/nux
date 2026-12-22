@@ -52,7 +52,10 @@ pub use publication::{
 };
 pub use scripted_resource_compiler::{RstbTargetProfile, ShaderGeometryKind, ShaderHookKind};
 pub use nux_machine::{HOLDOUT_VARIANT_ID, PlanExperiment, PlanExperimentVariant};
-pub use primer_compile::{HostFeatures, LibraryCatalog};
+pub use primer_compile::{
+    CapabilityAnnotation, CapabilityEffect, CatalogSpec, HostFeatures, PORTABLE_NUX_APP_ITEMS,
+    ShippedAdmission, is_valid_capability_id,
+};
 pub use primer_plan::AdmissionBudget;
 pub use primer_plan::Goal;
 /// A file the views draw, as [`Built::scene_assets`] lists them.
@@ -975,6 +978,11 @@ pub struct Built {
     pub entry_events: Vec<(String, Vec<String>)>,
     /// Hosted web entry event name (`event web <name>`), if declared.
     pub web_entry_event: Option<String>,
+    /// Deterministic, deduplicated, sorted capability identifiers statically
+    /// derived from all production library externs and resources used by this
+    /// folder (covering built-in `nux/*` capabilities and external `@capability`
+    /// metadata).
+    pub required_capabilities: Vec<String>,
     /// Whether this Experience uses any Phase 1 haptic feature (`haptic`
     /// action statements, `keyframes` `haptic` tracks, `hapticPrepare`, or
     /// `device.supportsHaptics`), requiring PRMP v34 and native/web haptic support.
@@ -1161,14 +1169,17 @@ pub fn compile_with_media(folder: &Folder<'_>, media: &[ResolvedMedia<'_>]) -> C
 pub struct CompileOptions<'a> {
     pub media: &'a [ResolvedMedia<'a>],
     pub packages: ExternalPackages<'a>,
-    /// Closed library catalog selecting cloud vs standalone mode and admissible libraries.
-    pub catalog: LibraryCatalog,
+    /// Closed data-driven catalog specification governing standalone mode,
+    /// library admission, capability enforcement, and trusted host escape hatches.
+    pub catalog: CatalogSpec<'a>,
     /// Structural admission budget (`Mobile`, `Desktop`, `WorkspaceTool`).
     pub budget: AdmissionBudget,
     /// Trusted host-only escape hatches (`hatch=`, `data-*`, and `[modules]`).
     pub host_features: HostFeatures<'a>,
     /// Declared deployment targets from `nux.toml` `[experience].targets`.
     pub targets: &'a [&'a str],
+    /// Declared required capability allowlist from `nux.toml` `[capabilities].required`.
+    pub declared_capabilities: Option<&'a [&'a str]>,
 }
 
 /// Like [`compile_with_media`], handing configured external `.pr` declaration
@@ -1247,6 +1258,7 @@ fn compile_with_options_inner(
             budget: options.budget,
             host_features: options.host_features,
             targets: options.targets,
+            declared_capabilities: options.declared_capabilities,
             ..CheckOptions::default()
         },
         folder.root,
@@ -1385,6 +1397,7 @@ fn finish_compile(
         builtin_client_resources,
         entry_events,
         web_entry_event,
+        required_capabilities: program.required_capabilities.clone(),
         has_haptics,
         warnings: host.warnings,
         tests: host.tests,

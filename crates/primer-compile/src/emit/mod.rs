@@ -4546,6 +4546,7 @@ fn covered(program: &Checked) {
         assets: _,       // preserved for incremental editor lowering (`Lowering::new_element`)
         drawings: _,     // preserved for incremental editor lowering (`Lowering::new_element`)
         targets: _,      // deployment targets used by target-compatibility warnings (`warnings::target_web_only`)
+        required_capabilities: _, // statically derived capability IDs carried to `primer-folder` & bundle manifests
     } = program;
     for component in components { // unmetered: a check the compiler makes, never run
         let ComponentDecl {

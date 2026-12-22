@@ -454,7 +454,7 @@ fn editor_panel_catalog_checks_builds_web_dom_and_enforces_budgets_and_delivery(
 root = "main"
 bundle_id = "ai.nuxie.editor.slice"
 platform = "standalone"
-catalog = "editor-panel"
+catalog = "standalone"
 budget = "desktop"
 
 [host]
@@ -511,7 +511,7 @@ component Home
     );
     let dir_s = dir.path.to_str().unwrap();
 
-    // 1. `nux check` accepts `catalog = "editor-panel"`, `[host]`, `[modules]`, and UI-kit `[libraries]`.
+    // 1. `nux check` accepts `catalog = "standalone"`, `[host]`, `[modules]`, and UI-kit `[libraries]`.
     let (code, out) = call(&["check", dir_s]);
     assert_eq!(code, CLEAN, "editor-panel nux check failed:\n{out}");
 
@@ -576,7 +576,7 @@ component Home
     deep_dir.write("main.pr", &deep_src);
     deep_dir.write(
         "nux.toml",
-        "[experience]\ncatalog = \"editor-panel\"\nbudget = \"desktop\"\n",
+        "[experience]\ncatalog = \"standalone\"\nbudget = \"desktop\"\n",
     );
     let deep_s = deep_dir.path.to_str().unwrap();
 
@@ -592,6 +592,74 @@ component Home
     deep_dir.write("nux.toml", "[experience]\nplatform = \"standalone\"\n");
     let (code, out) = call(&["check", deep_s]);
     assert_eq!(code, REFUSED, "9-level deep tree must still be refused under mobile budget:\n{out}");
+}
+
+#[test]
+fn sandboxed_catalog_enforces_capabilities_required_in_nux_toml_and_manifest() {
+    let dir = TempDir::new("sandboxed-caps");
+    dir.write(
+        "libs/ops/tools.pr",
+        r#"shape Result
+  ok: boolean
+
+// @capability ops.read effect=read draft_required=false
+source client status(): Result
+"#,
+    );
+    dir.write(
+        "main.pr",
+        r#"use Result, status from "ops/tools"
+
+event client opened()
+
+component App
+  resource current = status()
+  on opened
+    done
+  action done
+    exit
+"#,
+    );
+    // 1. Omitted `[capabilities]` under `catalog = "sandboxed"` fails closed with `capability.undeclared`.
+    dir.write(
+        "nux.toml",
+        r#"[experience]
+catalog = "sandboxed"
+
+[libraries]
+ops = "./libs/ops"
+"#,
+    );
+    let dir_s = dir.path.to_str().unwrap();
+    let (code, out) = call(&["check", dir_s, "--json"]);
+    assert_eq!(code, REFUSED, "missing capability must refuse check:\n{out}");
+    assert!(out.contains("capability.undeclared"), "expected capability.undeclared:\n{out}");
+
+    // 2. Declaring `ops.read` in `[capabilities].required` passes `nux check` and writes `requiredCapabilities` into `nux.bundle.v2`.
+    dir.write(
+        "nux.toml",
+        r#"[experience]
+bundle_id = "com.acme.sandboxed"
+catalog = "sandboxed"
+
+[capabilities]
+required = ["ops.read"]
+
+[libraries]
+ops = "./libs/ops"
+"#,
+    );
+    let (code, out) = call(&["check", dir_s]);
+    assert_eq!(code, CLEAN, "declared capability should pass check:\n{out}");
+
+    let out_root = TempDir::new("sandboxed-caps-out");
+    let bundle_dir = out_root.path.join("tool.nux");
+    let (code, out) = call(&["build", dir_s, bundle_dir.to_str().unwrap()]);
+    assert_eq!(code, CLEAN, "sandboxed build failed:\n{out}");
+    let manifest_bytes = fs::read(bundle_dir.join("manifest.json")).unwrap();
+    let parsed = nux_bundle_verify::parse_manifest(&manifest_bytes).expect("parse manifest");
+    assert_eq!(parsed.required_capabilities, vec!["ops.read"]);
+    assert_eq!(parsed.libraries, vec!["ops/tools"]);
 }
 
 #[test]

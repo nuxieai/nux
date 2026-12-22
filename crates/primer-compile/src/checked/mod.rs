@@ -152,6 +152,11 @@ pub struct Checked {
     /// Declared deployment targets from `nux.toml` `[experience].targets`
     /// (`CheckOptions::targets`), empty when omitted or unset.
     pub targets: Vec<String>,
+    /// Deterministic, deduplicated, sorted capability identifiers statically
+    /// derived from all production library externs and resources used by this
+    /// program (covering built-in `nux/*` capabilities and `@capability`
+    /// metadata on external library packages).
+    pub required_capabilities: Vec<String>,
     /// The steps of each `send server` that has lines beneath it, in the
     /// order the sends are declared: what the server program is written
     /// from ([`StepsDecl`]).

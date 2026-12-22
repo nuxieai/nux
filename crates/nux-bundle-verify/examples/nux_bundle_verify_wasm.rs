@@ -445,6 +445,7 @@ fn parse_policy_json(bytes: &[u8]) -> Result<VerifyPolicy, VerifyError> {
                 | "supportedPlanFormat"
                 | "supportedEngineApi"
                 | "sizePolicy"
+                | "allowedCapabilities"
         ) {
             return Err(VerifyError::PolicyRejected(format!(
                 "unexpected policy field `{field}`"
@@ -513,6 +514,24 @@ fn parse_policy_json(bytes: &[u8]) -> Result<VerifyPolicy, VerifyError> {
             Some(parse_size_policy_str(s)?)
         }
     };
+    let allowed_capabilities = match obj.get("allowedCapabilities") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                VerifyError::PolicyRejected("`allowedCapabilities` must be an array".to_owned())
+            })?;
+            let mut caps = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    VerifyError::PolicyRejected(
+                        "`allowedCapabilities[]` entries must be strings".to_owned(),
+                    )
+                })?;
+                caps.push(s.to_owned());
+            }
+            Some(caps)
+        }
+    };
 
     Ok(VerifyPolicy {
         expected_bundle_id,
@@ -523,6 +542,7 @@ fn parse_policy_json(bytes: &[u8]) -> Result<VerifyPolicy, VerifyError> {
         supported_plan_format,
         supported_engine_api,
         size_policy,
+        allowed_capabilities,
     })
 }
 
@@ -629,6 +649,22 @@ fn serialize_manifest(manifest: &ParsedManifest) -> OutValue {
     obj.insert("program".to_owned(), serialize_manifest_file(&manifest.program));
     obj.insert("assets".to_owned(), OutValue::Array(assets));
     obj.insert("webDomFiles".to_owned(), OutValue::Array(web_dom_files));
+    if !manifest.required_capabilities.is_empty() {
+        let caps: Vec<OutValue> = manifest
+            .required_capabilities
+            .iter()
+            .map(|c| OutValue::String(c.clone()))
+            .collect();
+        obj.insert("requiredCapabilities".to_owned(), OutValue::Array(caps));
+    }
+    if !manifest.libraries.is_empty() {
+        let libs: Vec<OutValue> = manifest
+            .libraries
+            .iter()
+            .map(|l| OutValue::String(l.clone()))
+            .collect();
+        obj.insert("libraries".to_owned(), OutValue::Array(libs));
+    }
     OutValue::Object(obj)
 }
 

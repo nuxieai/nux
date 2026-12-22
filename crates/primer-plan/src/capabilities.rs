@@ -179,6 +179,39 @@ impl Tables {
         caps.dedup();
         caps
     }
+    /// Deterministic, deduplicated, sorted string capability IDs required by
+    /// `tables.externs`, combining built-in `nux/*` capabilities with any
+    /// host-supplied `(library, extern_name) -> Option<&str>` capability
+    /// metadata lookup.
+    pub fn required_capability_ids<'a>(
+        &self,
+        extra: impl Fn(&str, &str) -> Option<&'a str>,
+    ) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for ext in &self.externs {
+            if ext.place != Place::Client {
+                continue;
+            }
+            let AnsweredBy::Library(lib_id) = ext.by else {
+                continue;
+            };
+            let Some(lib) = self.string(lib_id) else {
+                continue;
+            };
+            let Some(name) = self.string(ext.name) else {
+                continue;
+            };
+            if let Some(cap) = RequiredCapability::from_extern(lib, name) {
+                ids.push(cap.id().to_owned());
+            }
+            if let Some(custom) = extra(lib, name) {
+                ids.push(custom.to_owned());
+            }
+        }
+        crate::compact_sort::sort_unstable(&mut ids);
+        ids.dedup();
+        ids
+    }
 }
 
 impl Plan {
@@ -186,6 +219,15 @@ impl Plan {
     /// by the `nux/*` externs referenced in this plan.
     pub fn required_capabilities(&self) -> Vec<RequiredCapability> {
         self.tables().required_capabilities()
+    }
+
+    /// Deterministic, deduplicated, sorted string capability IDs combining
+    /// built-in `nux/*` capabilities with host-supplied extern metadata.
+    pub fn required_capability_ids<'a>(
+        &self,
+        extra: impl Fn(&str, &str) -> Option<&'a str>,
+    ) -> Vec<String> {
+        self.tables().required_capability_ids(extra)
     }
 }
 

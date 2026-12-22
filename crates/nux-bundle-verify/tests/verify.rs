@@ -319,6 +319,7 @@ fn manifest_v1_v2_and_policy_enforcement() {
         supported_plan_format: Some(29),
         supported_engine_api: Some(4),
         size_policy: None,
+        allowed_capabilities: None,
     };
     let verified = verify_signed_manifest(v2_manifest.as_bytes(), sig.as_bytes(), &keys, &ok_policy).unwrap();
     assert_eq!(verified.manifest.assets.len(), 1);
@@ -1306,6 +1307,58 @@ fn parses_and_verifies_identity_bound_cloud_delivery_v1_manifests() {
     );
     assert!(matches!(
         parse_manifest(null_identity.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn v2_manifest_parses_capabilities_and_enforces_allowed_capabilities_policy() {
+    let kp = SigningKeyPair::generate().unwrap();
+    let plan = b"PRMP-caps";
+    let plan_sha = sha256_hex(plan);
+    let v2 = format!(
+        "{{\"assets\":[],\"bundleId\":\"com.acme.tool\",\"capabilities\":{{\"clientExterns\":[],\"entryEvents\":[],\"hasModel3d\":false,\"hasNativeShaders\":false,\"hasScripts\":false,\"libraries\":[\"workspace/drafts\"],\"requiredCapabilities\":[\"drafts.read\",\"experiments.read\"],\"requiredClientResources\":[]}},\"compiler\":{{\"name\":\"nux\",\"shaderTargets\":[\"all\"],\"version\":\"0.16.0\"}},\"createdAt\":\"2026-12-22T00:00:00Z\",\"expiresAt\":null,\"minRuntime\":{{\"engineApi\":4,\"planFormat\":36}},\"mode\":\"standalone\",\"program\":{{\"contentType\":\"application/octet-stream\",\"key\":\"plan.bin\",\"sha256\":\"{plan_sha}\",\"sizeBytes\":{}}},\"schema\":\"{BUNDLE_MANIFEST_SCHEMA_V2}\",\"version\":1}}",
+        plan.len()
+    );
+    let sig = SignatureEnvelope::sign_manifest(v2.as_bytes(), &kp, Some("k1"), "2026-12-22T00:00:00Z")
+        .unwrap()
+        .to_canonical_json();
+    let keys = [PinnedKey::with_id("k1", kp.public_key())];
+
+    let allowed = VerifyPolicy {
+        allowed_capabilities: Some(vec![
+            "drafts.read".to_owned(),
+            "experiments.read".to_owned(),
+            "experiences.read".to_owned(),
+        ]),
+        ..VerifyPolicy::default()
+    };
+    let verified = verify_signed_manifest(v2.as_bytes(), sig.as_bytes(), &keys, &allowed).unwrap();
+    assert_eq!(
+        verified.manifest.required_capabilities,
+        vec!["drafts.read", "experiments.read"]
+    );
+    assert_eq!(verified.manifest.libraries, vec!["workspace/drafts"]);
+
+    // Missing required capability from host allowlist fails closed.
+    let read_only = VerifyPolicy {
+        allowed_capabilities: Some(vec!["drafts.read".to_owned()]),
+        ..VerifyPolicy::default()
+    };
+    assert!(matches!(
+        verify_signed_manifest(v2.as_bytes(), sig.as_bytes(), &keys, &read_only),
+        Err(VerifyError::PolicyRejected(_))
+    ));
+
+    // Malformed or duplicate capability entries fail manifest validation.
+    let bad_cap = v2.replace("\"experiments.read\"", "\"Bad.Cap\"");
+    assert!(matches!(
+        parse_manifest(bad_cap.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+    let dup_cap = v2.replace("\"experiments.read\"", "\"drafts.read\"");
+    assert!(matches!(
+        parse_manifest(dup_cap.as_bytes()),
         Err(VerifyError::InvalidManifest(_))
     ));
 }

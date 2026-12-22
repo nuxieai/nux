@@ -711,10 +711,16 @@ impl Publication {
         let has_scripts = self.drawn.iter().any(|d| d.kind == DrawnKind::Script);
 
         let libraries_json: Vec<String> = libraries.into_iter().map(json_string).collect();
-        let required_capabilities_json: Vec<String> = tables
-            .required_capabilities()
+        let mut required_caps: BTreeSet<&str> = BTreeSet::new();
+        for cap in tables.required_capabilities() {
+            required_caps.insert(cap.id());
+        }
+        for cap in &built.required_capabilities {
+            required_caps.insert(cap.as_str());
+        }
+        let required_capabilities_json: Vec<String> = required_caps
             .into_iter()
-            .map(|cap| json_string(cap.id()))
+            .map(json_string)
             .collect();
 
         let mut required_resources: BTreeSet<(&str, &str)> = BTreeSet::new();

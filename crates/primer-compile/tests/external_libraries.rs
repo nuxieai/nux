@@ -2,7 +2,7 @@
 //! library-qualified client extern dispatch (`UNIV-8656`).
 
 use primer_compile::{
-    CheckOptions, ExternalPackages, Header, HostFeatures, LibraryCatalog, check_in_with_packages,
+    CatalogSpec, CheckOptions, ExternalPackages, Header, HostFeatures, check_in_with_packages,
     check_with_options, compile_with_tests_in_packages, emit, emit_for_host,
 };
 use primer_plan::{AdmissionBudget, AnsweredBy, Place};
@@ -416,7 +416,7 @@ component Home
         &[("main.pr", main)],
         CheckOptions {
             external,
-            catalog: LibraryCatalog::EditorPanel,
+            catalog: CatalogSpec::STANDALONE,
             budget: AdmissionBudget::Desktop,
             host_features: HostFeatures {
                 allow_hatches: true,
@@ -446,7 +446,7 @@ component Home
     };
     let panel_opts = CheckOptions {
         external: bad_ext,
-        catalog: LibraryCatalog::EditorPanel,
+        catalog: CatalogSpec::STANDALONE,
         budget: AdmissionBudget::Desktop,
         ..CheckOptions::default()
     };
@@ -479,9 +479,9 @@ component Home
 
     // 4. Every non-cloud catalog enforces standalone restrictions (refuses server declarations).
     for catalog in [
-        LibraryCatalog::StandaloneClient,
-        LibraryCatalog::WorkspaceTool,
-        LibraryCatalog::EditorPanel,
+        CatalogSpec::STANDALONE,
+        CatalogSpec::SANDBOXED,
+        CatalogSpec::CLOSED,
     ] {
         let direct_server_err = check_with_options(
             &[("main.pr", "send server sync(id: string)\ncomponent App\n")],
@@ -613,4 +613,356 @@ component Home
         ctrl_err.refusals.iter().any(|r| r.id == "input.in_button"),
         "expected input.in_button at depth 9: {ctrl_err:#?}"
     );
+}
+
+#[test]
+fn closed_catalog_spec_isolates_libraries_items_and_enforces_metadata_capabilities() {
+    use primer_compile::ShippedAdmission;
+
+    // 1. `CatalogSpec::SANDBOXED` admits portable `nux/app` primitives (`device`, `open_link`),
+    //    `nux/text`, and `nux/graphics`, while rejecting mobile permissions in `nux/app`,
+    //    device side-effect libraries (`nux/store`, `nux/health`, `nux/auth`, `nux/system`),
+    //    and `nuxie/*` platform libraries (both directly and transitively via external libs).
+    let portable_main = r#"use device, open_link from "nux/app"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path("home"))
+  action go
+    open_link(url="https://example.com")
+  view
+    for e in stack(nav) key=e.id
+      Home(go=go)
+
+component Home
+  props
+    go: action
+  view
+    column
+      text `${device.platform}`
+      button "Visit" press=go
+"#;
+    let portable_checked = check_with_options(
+        &[("main.pr", portable_main)],
+        CheckOptions {
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("portable nux/app must compile under SANDBOXED: {r:#?}"));
+    assert!(portable_checked.required_capabilities.is_empty());
+
+    // Item-level denial inside `nux/app`: `requestCameraPermission` is blocked under SANDBOXED.
+    let camera_err = check_with_options(
+        &[(
+            "main.pr",
+            "use requestCameraPermission from \"nux/app\"\ncomponent App\n",
+        )],
+        CheckOptions {
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["nux/app.camera"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("nux/app.requestCameraPermission must be refused under SANDBOXED");
+    assert!(
+        camera_err
+            .refusals
+            .iter()
+            .any(|r| r.id == "catalog.library_disallowed"),
+        "expected catalog.library_disallowed for camera permission: {camera_err:#?}"
+    );
+
+    // Whole-library denials under SANDBOXED (including `nux/store`, `nux/health`, `nux/auth`, `nux/system`, `nuxie/person`).
+    for (lib, sym) in [
+        ("nux/store", "product"),
+        ("nux/health", "healthAvailability"),
+        ("nux/auth", "signInWithApple"),
+        ("nux/system", "share"),
+        ("nuxie/person", "track"),
+    ] {
+        let src = format!("use {sym} from \"{lib}\"\ncomponent App\n");
+        let err = check_with_options(
+            &[("main.pr", &src)],
+            CheckOptions {
+                catalog: CatalogSpec::SANDBOXED,
+                ..CheckOptions::default()
+            },
+            "main",
+        )
+        .expect_err("disallowed library must fail under SANDBOXED");
+        assert!(
+            err.refusals
+                .iter()
+                .any(|r| r.id == "catalog.library_disallowed"),
+            "expected catalog.library_disallowed for {lib} under SANDBOXED: {err:#?}"
+        );
+    }
+
+    // Transitive isolation: an external library importing `nux/store` is refused under SANDBOXED.
+    let sneaky_ext = ExternalPackages {
+        prefixes: &["helper"],
+        modules: &[(
+            "helper/sneaky",
+            "use Product, product from \"nux/store\"\nshape Wrap\n  p: Product\n",
+        )],
+    };
+    let transitive_err = check_with_options(
+        &[("main.pr", "use Wrap from \"helper/sneaky\"\ncomponent App\n")],
+        CheckOptions {
+            external: sneaky_ext,
+            catalog: CatalogSpec::SANDBOXED,
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("transitive import of nux/store via external library must be refused");
+    assert!(
+        transitive_err
+            .refusals
+            .iter()
+            .any(|r| r.id == "catalog.library_disallowed"),
+        "{transitive_err:#?}"
+    );
+
+    // 2. Host-defined closed catalog (zero shipped libraries, only `workspace/*` external prefix)
+    //    with `@capability` metadata on resource, source, answered send, unanswered send,
+    //    and parameterized `<alias>.<operation>` templates.
+    const HOST_CATALOG: CatalogSpec<'static> = CatalogSpec {
+        name: "acme/workspace@1",
+        standalone: true,
+        allow_host_features: false,
+        require_declared_capabilities: true,
+        shipped: ShippedAdmission::Allowlist {
+            libraries: &[],
+            items: &[],
+        },
+        allowed_external_prefixes: Some(&["workspace"]),
+    };
+    let ws_drafts = r#"shape Scope
+  head: number
+
+// @capability drafts.read effect=read draft_required=false
+resource client scope: Scope
+
+// @capability drafts.review_ui effect=host_ui draft_required=true
+send client open_review()
+"#;
+    let ws_ops = r#"shape Item
+  id: string
+
+// @capability items.read effect=read draft_required=false
+source client list_items(head: number): Item[]
+
+// @capability sibling.<alias>.<op> effect=stage_draft draft_required=true
+send client call_sibling(alias: string, op: string): Item
+"#;
+    let ext = ExternalPackages {
+        prefixes: &["workspace", "other"],
+        modules: &[
+            ("workspace/drafts", ws_drafts),
+            ("workspace/ops", ws_ops),
+            ("other/extra", "shape Extra\n  x: number\n"),
+        ],
+    };
+
+    // Disallowed external prefix (`other/*`) is refused by `allowed_external_prefixes`.
+    let other_err = check_with_options(
+        &[("main.pr", "use Extra from \"other/extra\"\ncomponent App\n")],
+        CheckOptions {
+            external: ext,
+            catalog: HOST_CATALOG,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("other/extra must be refused outside allowed_external_prefixes");
+    assert!(
+        other_err
+            .refusals
+            .iter()
+            .any(|r| r.id == "catalog.library_disallowed"),
+        "{other_err:#?}"
+    );
+
+    // Program using scope (resource), list_items (source), open_review (send), and call_sibling (template).
+    let tool_main = r#"use scope, open_review from "workspace/drafts"
+use Item, list_items, call_sibling from "workspace/ops"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  resource items = list_items(head=scope.head)
+  mutation result: Item
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action run_all
+    open_review()
+    send result = call_sibling(alias="offer_review", op="summarize")
+  view
+    for e in stack(nav) key=e.id
+      Home(run_all=run_all)
+
+component Home
+  props
+    run_all: action
+  view
+    button "Run" press=run_all
+"#;
+
+    // Missing capabilities fail closed (even when `declared_capabilities` is `None`!).
+    let missing_err = check_with_options(
+        &[("main.pr", tool_main)],
+        CheckOptions {
+            external: ext,
+            catalog: HOST_CATALOG,
+            declared_capabilities: None,
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("missing capabilities must fail closed when require_declared_capabilities is true");
+    assert!(
+        missing_err
+            .refusals
+            .iter()
+            .any(|r| r.id == "capability.undeclared"),
+        "{missing_err:#?}"
+    );
+
+    // Supplying the exact 4 required capabilities succeeds and records them sorted & deduplicated.
+    let ok = check_with_options(
+        &[("main.pr", tool_main)],
+        CheckOptions {
+            external: ext,
+            catalog: HOST_CATALOG,
+            declared_capabilities: Some(&[
+                "drafts.read",
+                "drafts.review_ui",
+                "items.read",
+                "sibling.offer_review.summarize",
+            ]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("tool with declared capabilities should compile: {r:#?}"));
+    assert_eq!(
+        ok.required_capabilities,
+        vec![
+            "drafts.read",
+            "drafts.review_ui",
+            "items.read",
+            "sibling.offer_review.summarize",
+        ]
+    );
+
+    // Did-you-mean suggestions under SANDBOXED must not leak forbidden `nux/store` or `nux/app` permissions.
+    let lacking_err = check_with_options(
+        &[(
+            "main.pr",
+            "event client started()\ncomponent App\n  resource p = product(ios=\"pro\")\n  on started\n    go\n  action go\n    exit\n",
+        )],
+        CheckOptions {
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("unimported product must fail");
+    assert!(
+        !lacking_err
+            .refusals
+            .iter()
+            .any(|r| r.message.contains("nux/store") || r.fix.contains("nux/store")),
+        "did-you-mean must never suggest disallowed nux/store under SANDBOXED: {lacking_err:#?}"
+    );
+}
+
+#[test]
+fn wrapper_component_in_external_library_cannot_bypass_capability_enforcement() {
+    let ops_lib = r#"shape Scope
+  head: number
+
+// @capability drafts.read effect=read draft_required=false
+resource client scope: Scope
+"#;
+    let kit_lib = r#"use scope from "workspace/drafts"
+
+component StageBanner
+  view
+    column
+      text `head=${scope.head}`
+"#;
+    let main_src = r#"use StageBanner from "kit/banner"
+
+routes nav
+  home "/"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      StageBanner
+"#;
+    let ext = ExternalPackages {
+        prefixes: &["workspace", "kit"],
+        modules: &[
+            ("workspace/drafts", ops_lib),
+            ("kit/banner", kit_lib),
+        ],
+    };
+
+    // Omitting capabilities must fail closed even though `scope` is read
+    // inside the external UI-kit wrapper component `kit/banner`.
+    let err = check_with_options(
+        &[("main.pr", main_src)],
+        CheckOptions {
+            external: ext,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("wrapped library resource capability must fail closed");
+    assert!(
+        err.refusals.iter().any(|r| r.id == "capability.undeclared" && r.message.contains("drafts.read")),
+        "expected capability.undeclared for drafts.read: {err:#?}"
+    );
+
+    // Declaring `drafts.read` succeeds and records it in `required_capabilities`.
+    let ok = check_with_options(
+        &[("main.pr", main_src)],
+        CheckOptions {
+            external: ext,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["drafts.read"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("declared wrapped capability should pass: {r:#?}"));
+    assert_eq!(ok.required_capabilities, vec!["drafts.read"]);
 }

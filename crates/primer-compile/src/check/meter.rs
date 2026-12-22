@@ -163,8 +163,9 @@ mod tests {
     use super::*;
 
     /// The checker's sources, each up to its tests.
-    const SOURCES: [(&str, &str); 19] = [
+    const SOURCES: [(&str, &str); 20] = [
         ("mod.rs", include_str!("mod.rs")),
+        ("capabilities.rs", include_str!("capabilities.rs")),
         ("expr.rs", include_str!("expr.rs")),
         ("flow.rs", include_str!("flow.rs")),
         ("graph.rs", include_str!("graph.rs")),

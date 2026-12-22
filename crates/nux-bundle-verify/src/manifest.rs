@@ -5,7 +5,7 @@
 //! standalone `nux.bundle.v2` schema, and enforces signature verification
 //! **before** JSON parsing when invoked through [`verify_signed_manifest`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::VerifyError;
 use crate::archive::{MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES};
@@ -18,6 +18,13 @@ pub const BUNDLE_MANIFEST_SCHEMA_V2: &str = "nux.bundle.v2";
 
 /// Existing Nux publication manifest schema (`nuxie.nux-publication.v1`).
 pub const LEGACY_PUBLICATION_SCHEMA_V1: &str = "nuxie.nux-publication.v1";
+
+/// Maximum number of capability or library identifiers accepted in a single
+/// `nux.bundle.v2` manifest `capabilities` section.
+pub const MAX_MANIFEST_CAPABILITIES: usize = 256;
+
+/// Maximum byte length of a single capability identifier inside a manifest.
+pub const MAX_MANIFEST_CAPABILITY_BYTES: usize = 128;
 
 /// Maximum accepted byte length of `manifest.json` (`1 MiB`).
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -122,6 +129,8 @@ pub struct ParsedManifest {
     pub program: ManifestFile,
     pub assets: Vec<ManifestAsset>,
     pub web_dom_files: Vec<ManifestFile>,
+    pub required_capabilities: Vec<String>,
+    pub libraries: Vec<String>,
 }
 
 /// Policy checks enforced after Ed25519 signature verification succeeds.
@@ -137,6 +146,10 @@ pub struct VerifyPolicy {
     /// Optional size policy override; when `None`, uses
     /// [`ManifestSizePolicy::for_schema`].
     pub size_policy: Option<ManifestSizePolicy>,
+    /// Optional allowlist of capabilities permitted by the host; when `Some`,
+    /// any capability in `manifest.required_capabilities` outside this list is
+    /// rejected fail-closed.
+    pub allowed_capabilities: Option<Vec<String>>,
 }
 
 impl Default for VerifyPolicy {
@@ -150,6 +163,7 @@ impl Default for VerifyPolicy {
             supported_plan_format: None,
             supported_engine_api: None,
             size_policy: None,
+            allowed_capabilities: None,
         }
     }
 }
@@ -429,6 +443,8 @@ fn parse_v1(
         program,
         assets,
         web_dom_files,
+        required_capabilities: Vec::new(),
+        libraries: Vec::new(),
     })
 }
 
@@ -662,6 +678,7 @@ fn parse_v2(
             parsed
         }
     };
+    let (required_capabilities, libraries) = parse_v2_capabilities(obj.get("capabilities"))?;
     Ok(ParsedManifest {
         schema: schema.to_owned(),
         bundle_id,
@@ -680,7 +697,133 @@ fn parse_v2(
         program,
         assets,
         web_dom_files,
+        required_capabilities,
+        libraries,
     })
+}
+
+fn is_valid_manifest_capability_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if bytes.len() > MAX_MANIFEST_CAPABILITY_BYTES || !first.is_ascii_lowercase() {
+        return false;
+    }
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if matches!(last, b'.' | b'/' | b'-') {
+        return false;
+    }
+    let mut has_dot = false;
+    let mut prev = 0u8;
+    for &b in bytes {
+        let ok = b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'/');
+        if !ok {
+            return false;
+        }
+        if b == b'.' {
+            has_dot = true;
+            if matches!(prev, b'.' | b'/') {
+                return false;
+            }
+        }
+        if b == b'/' && matches!(prev, b'/' | b'.') {
+            return false;
+        }
+        prev = b;
+    }
+    has_dot
+}
+
+fn parse_v2_capabilities(
+    value: Option<&JsonValue>,
+) -> Result<(Vec<String>, Vec<String>), VerifyError> {
+    let Some(value) = value else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    if matches!(value, JsonValue::Null) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let caps = value.as_object().ok_or_else(|| {
+        VerifyError::InvalidManifest("`capabilities` must be an object".to_owned())
+    })?;
+    let required_capabilities = match caps.get("requiredCapabilities") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(raw) => {
+            let arr = raw.as_array().ok_or_else(|| {
+                VerifyError::InvalidManifest(
+                    "`capabilities.requiredCapabilities` must be an array".to_owned(),
+                )
+            })?;
+            if arr.len() > MAX_MANIFEST_CAPABILITIES {
+                return Err(VerifyError::LimitExceeded {
+                    what: "capabilities.requiredCapabilities",
+                    limit: MAX_MANIFEST_CAPABILITIES as u64,
+                    actual: arr.len() as u64,
+                });
+            }
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let id = item.as_str().ok_or_else(|| {
+                    VerifyError::InvalidManifest(
+                        "`capabilities.requiredCapabilities[]` entries must be strings".to_owned(),
+                    )
+                })?;
+                if !is_valid_manifest_capability_id(id) {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "invalid capability identifier `{id}` in `capabilities.requiredCapabilities`"
+                    )));
+                }
+                if !seen.insert(id.to_owned()) {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "duplicate capability `{id}` in `capabilities.requiredCapabilities`"
+                    )));
+                }
+                out.push(id.to_owned());
+            }
+            out
+        }
+    };
+    let libraries = match caps.get("libraries") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(raw) => {
+            let arr = raw.as_array().ok_or_else(|| {
+                VerifyError::InvalidManifest("`capabilities.libraries` must be an array".to_owned())
+            })?;
+            if arr.len() > MAX_MANIFEST_CAPABILITIES {
+                return Err(VerifyError::LimitExceeded {
+                    what: "capabilities.libraries",
+                    limit: MAX_MANIFEST_CAPABILITIES as u64,
+                    actual: arr.len() as u64,
+                });
+            }
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let lib = item.as_str().ok_or_else(|| {
+                    VerifyError::InvalidManifest(
+                        "`capabilities.libraries[]` entries must be strings".to_owned(),
+                    )
+                })?;
+                if lib.trim().is_empty() || lib.len() > MAX_MANIFEST_CAPABILITY_BYTES {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "invalid library identifier `{lib}` in `capabilities.libraries`"
+                    )));
+                }
+                if !seen.insert(lib.to_owned()) {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "duplicate library `{lib}` in `capabilities.libraries`"
+                    )));
+                }
+                out.push(lib.to_owned());
+            }
+            out
+        }
+    };
+    Ok((required_capabilities, libraries))
 }
 
 fn optional_non_empty_string(
@@ -893,6 +1036,16 @@ pub fn enforce_policy(manifest: &ParsedManifest, policy: &VerifyPolicy) -> Resul
         return Err(VerifyError::PolicyRejected(format!(
             "bundle requires engineApi {required}, runtime supports {supported}"
         )));
+    }
+    if let Some(allowed) = &policy.allowed_capabilities {
+        let allowed_set: BTreeSet<&str> = allowed.iter().map(String::as_str).collect();
+        for cap in &manifest.required_capabilities {
+            if !allowed_set.contains(cap.as_str()) {
+                return Err(VerifyError::PolicyRejected(format!(
+                    "bundle requires disallowed capability `{cap}`"
+                )));
+            }
+        }
     }
     Ok(())
 }

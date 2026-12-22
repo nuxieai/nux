@@ -152,18 +152,24 @@ impl<'a> Checker<'a> {
         for &file in self.meter.each(&by_path) {
             let Some(info) = self.files.get(file) else { continue };
             // `Failure` is in every file's reach: no `use` brings it.
-            // In standalone mode, Nuxie Cloud libraries under `nuxie/` are
-            // unavailable and must never be suggested as `use.missing` fixes.
+            // Libraries outside the active closed `CatalogSpec` must never be
+            // suggested as `use.missing` fixes.
             if info.shipped
                 && (info.path == super::BUILT_IN_PATH
-                    || (self.standalone && info.path.starts_with(crate::library::NUXIE_NAMESPACE_PREFIX)))
+                    || !self.catalog.admits_shipped_library(info.path))
             {
+                continue;
+            }
+            if info.external && !self.catalog.admits_external_library(info.path) {
                 continue;
             }
             order.push(file);
             for declaration in self.meter.each(&info.syntax.declarations) {
                 let Some(name) = near::declared_name(declaration) else { continue };
                 let name = name.text.as_str();
+                if info.shipped && !self.catalog.admits_shipped_item(info.path, name) {
+                    continue;
+                }
                 // A name declared twice in a file is its first declaration.
                 let Some(&item) = info.declared.get(name) else { continue };
                 let Some(class) = self.class(item) else { continue };
@@ -193,9 +199,7 @@ impl<'a> Checker<'a> {
         libraries.sort_unstable_by_key(|&(path, _)| path); // unmetered: the libraries, a fixed list
         let read_already: HashSet<&str> = self.meter.each(&self.files).filter(|info| info.shipped).map(|info| info.path).collect();
         for (path, text) in self.meter.each(libraries) {
-            if read_already.contains(path)
-                || (self.standalone && path.starts_with(crate::library::NUXIE_NAMESPACE_PREFIX))
-            {
+            if read_already.contains(path) || !self.catalog.admits_shipped_library(path) {
                 continue;
             }
             // Read as any file is: its bytes give the budget their share,
@@ -210,6 +214,9 @@ impl<'a> Checker<'a> {
             let mut seen: HashSet<String> = HashSet::new();
             for declaration in self.meter.each(&parsed.file.declarations) {
                 let (Some(name), Some(class)) = (near::declared_name(declaration), declared_class(declaration)) else { continue };
+                if !self.catalog.admits_shipped_item(path, &name.text) {
+                    continue;
+                }
                 let name = name.text.clone();
                 // A name declared twice is its first declaration.
                 if !seen.insert(name.clone()) {

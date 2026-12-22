@@ -108,6 +108,12 @@ pub struct Example {
     /// Whether this example is checked under the standalone target platform
     /// (`--standalone` / `platform = "standalone"`). False for most kinds.
     pub standalone: bool,
+    /// Optional explicit [`crate::CatalogSpec`] override for this example.
+    /// When `None`, falls back to `CatalogSpec::STANDALONE` if `standalone` is
+    /// `true`, else `CatalogSpec::HOSTED`.
+    pub catalog: Option<crate::CatalogSpec<'static>>,
+    /// Optional explicit `[capabilities].required` list for this example.
+    pub declared_capabilities: Option<&'static [&'static str]>,
 }
 
 /// The text a refusal covers, written by hand, never worked out by the

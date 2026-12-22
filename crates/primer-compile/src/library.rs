@@ -105,58 +105,204 @@ pub fn is_valid_host_module_tag(tag: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Closed library catalog selecting which shipped platform/device/workspace
-/// libraries are admissible for a program.
-///
-/// Primer itself is one unified profile-less language across all catalogs; the
-/// catalog controls only library availability, cloud vs standalone mode, and
-/// whether trusted host escape hatches may be enabled.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum LibraryCatalog {
-    /// Hosted customer Experience delivered via Nuxie Cloud (`nux/*` + `nuxie/*`).
-    #[default]
-    CustomerCloud,
-    /// Standalone client app bundle (`nux/*`, no `nuxie/*` cloud runtime).
-    StandaloneClient,
-    /// Sandboxed Workspace Tool running inside an App Workspace.
-    WorkspaceTool,
-    /// First-party desktop/web editor panel (`nux/*` standalone + optional host features).
-    EditorPanel,
+/// Portable declarations inside `nux/app` that carry no native OS permission
+/// or device-settings entitlement and are safe inside sandboxed hosts.
+pub const PORTABLE_NUX_APP_ITEMS: &[&str] = &[
+    "Device",
+    "device",
+    "app_opened",
+    "app_backgrounded",
+    "navigate",
+    "open_link",
+];
+
+/// Closed admission policy for built-in shipped libraries inside a [`CatalogSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShippedAdmission<'a> {
+    /// Admits every shipped built-in library (`nux/*` and `nuxie/*`).
+    All,
+    /// Admits only shipped built-in libraries whose path begins with one of
+    /// these namespace prefixes (for example `&["nux/"]`).
+    Prefixes(&'a [&'a str]),
+    /// Closed allowlist of built-in libraries and/or specific declarations
+    /// inside a built-in library.
+    ///
+    /// Any library or declaration not explicitly listed — including future
+    /// additions to shipped libraries — is denied fail-closed.
+    Allowlist {
+        /// Built-in library paths admitted in full (for example `&["nux/text", "nux/graphics"]`).
+        libraries: &'a [&'a str],
+        /// Per-library declaration allowlists: `(library_path, allowed_declaration_names)`.
+        items: &'a [(&'a str, &'a [&'a str])],
+    },
 }
 
-impl LibraryCatalog {
-    /// Canonical `nux.toml` and manifest identifier for this catalog.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CustomerCloud => "customer-cloud",
-            Self::StandaloneClient => "standalone-client",
-            Self::WorkspaceTool => "workspace-tool",
-            Self::EditorPanel => "editor-panel",
-        }
-    }
+/// Open-source-neutral, data-driven closed package catalog specification
+/// governing library admission, standalone execution mode, capability
+/// enforcement, and trusted host escape hatches.
+///
+/// Primer itself is one unified profile-less language across all catalogs;
+/// embedding hosts supply a [`CatalogSpec`] describing their runtime surface
+/// with zero product-specific enum variants baked into the compiler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatalogSpec<'a> {
+    /// Human-readable catalog identifier for diagnostics and manifests
+    /// (for example `"hosted"`, `"standalone"`, `"sandboxed"`, `"closed"`,
+    /// or a host contract such as `"nuxie/workspace@1"`).
+    pub name: &'a str,
+    /// When `true`, runs without a remote server runtime (refuses `server`
+    /// resources/sends/events, top-level `goal`, and background/away root `task`s).
+    pub standalone: bool,
+    /// When `true`, permits trusted host escape hatches (`[host]` `hatches` /
+    /// `data-*` and `[modules]` custom host element tags) when opted into via
+    /// [`HostFeatures`].
+    pub allow_host_features: bool,
+    /// When `true`, enforces `used_capabilities ⊆ declared_capabilities` even
+    /// if `[capabilities]` is omitted from `nux.toml` (treating omitted as empty).
+    pub require_declared_capabilities: bool,
+    /// Closed admission policy for shipped built-in libraries.
+    pub shipped: ShippedAdmission<'a>,
+    /// Optional closed allowlist of external package prefixes (for example
+    /// `Some(&["workspace"])`). `None` admits all configured [`ExternalPackages`].
+    pub allowed_external_prefixes: Option<&'a [&'a str]>,
+}
 
-    /// Parse a canonical catalog name from `nux.toml` or CLI flags.
-    pub fn parse(value: &str) -> Option<Self> {
+impl CatalogSpec<'static> {
+    /// Full hosted runtime catalog admitting all shipped libraries (`nux/*` +
+    /// `nuxie/*`) and remote server runtime features, with host escape hatches
+    /// disabled.
+    pub const HOSTED: Self = Self {
+        name: "hosted",
+        standalone: false,
+        allow_host_features: false,
+        require_declared_capabilities: false,
+        shipped: ShippedAdmission::All,
+        allowed_external_prefixes: None,
+    };
+
+    /// Standalone client/device catalog admitting open-core `nux/*` libraries
+    /// (refusing `nuxie/*` and server runtime features) and permitting opted-in
+    /// trusted host features (`[host]` / `[modules]`).
+    pub const STANDALONE: Self = Self {
+        name: "standalone",
+        standalone: true,
+        allow_host_features: true,
+        require_declared_capabilities: false,
+        shipped: ShippedAdmission::Prefixes(&[NUX_NAMESPACE_PREFIX]),
+        allowed_external_prefixes: None,
+    };
+
+    /// Fail-closed sandboxed catalog admitting only portable built-in
+    /// primitives (`nux/text`, `nux/graphics`, and [`PORTABLE_NUX_APP_ITEMS`]
+    /// from `nux/app`), blocking all device side-effect libraries (`nux/store`,
+    /// `nux/health`, `nux/auth`, `nux/system`, `nux/recording`, native OS
+    /// permission APIs in `nux/app`, and `nuxie/*`), forbidding host escape
+    /// hatches, and requiring explicit `[capabilities].required` declarations.
+    pub const SANDBOXED: Self = Self {
+        name: "sandboxed",
+        standalone: true,
+        allow_host_features: false,
+        require_declared_capabilities: true,
+        shipped: ShippedAdmission::Allowlist {
+            libraries: &[TEXT, GRAPHICS],
+            items: &[("nux/app", PORTABLE_NUX_APP_ITEMS)],
+        },
+        allowed_external_prefixes: None,
+    };
+
+    /// Completely closed built-in catalog admitting zero shipped `nux/*` or
+    /// `nuxie/*` libraries (only explicitly supplied external packages),
+    /// forbidding host escape hatches, and requiring explicit
+    /// `[capabilities].required` declarations.
+    pub const CLOSED: Self = Self {
+        name: "closed",
+        standalone: true,
+        allow_host_features: false,
+        require_declared_capabilities: true,
+        shipped: ShippedAdmission::Allowlist {
+            libraries: &[],
+            items: &[],
+        },
+        allowed_external_prefixes: None,
+    };
+
+    /// Parses a built-in open-source catalog preset name from `nux.toml` or CLI flags.
+    pub fn from_preset(value: &str) -> Option<Self> {
         match value {
-            "customer-cloud" => Some(Self::CustomerCloud),
-            "standalone-client" => Some(Self::StandaloneClient),
-            "workspace-tool" => Some(Self::WorkspaceTool),
-            "editor-panel" => Some(Self::EditorPanel),
+            "hosted" => Some(Self::HOSTED),
+            "standalone" => Some(Self::STANDALONE),
+            "sandboxed" => Some(Self::SANDBOXED),
+            "closed" => Some(Self::CLOSED),
             _ => None,
         }
     }
+}
 
-    /// Whether this catalog runs without the Nuxie Cloud server runtime
-    /// (refuses `nuxie/*`, `server` declarations, top-level `goal`, and
-    /// background/away root `task`s).
-    pub const fn is_standalone(self) -> bool {
-        !matches!(self, Self::CustomerCloud)
+impl Default for CatalogSpec<'static> {
+    fn default() -> Self {
+        Self::HOSTED
+    }
+}
+
+impl<'a> CatalogSpec<'a> {
+    /// Canonical catalog name for diagnostics, `nux.toml`, and manifests.
+    pub const fn as_str(&self) -> &'a str {
+        self.name
     }
 
-    /// Whether this catalog permits trusted host escape hatches (`[host]`
-    /// `hatch=` / `data-*` and `[modules]` custom host element tags).
-    pub const fn allows_host_features(self) -> bool {
-        matches!(self, Self::StandaloneClient | Self::EditorPanel)
+    /// Whether this catalog runs without a remote server runtime.
+    pub const fn is_standalone(&self) -> bool {
+        self.standalone
+    }
+
+    /// Whether this catalog permits trusted host escape hatches (`[host]` and `[modules]`).
+    pub const fn allows_host_features(&self) -> bool {
+        self.allow_host_features
+    }
+
+    /// Whether built-in shipped library `path` is admitted (in whole or in part).
+    pub fn admits_shipped_library(&self, path: &str) -> bool {
+        match self.shipped {
+            ShippedAdmission::All => true,
+            ShippedAdmission::Prefixes(prefixes) => {
+                prefixes.iter().any(|prefix| path.starts_with(prefix))
+            }
+            ShippedAdmission::Allowlist { libraries, items } => {
+                libraries.contains(&path) || items.iter().any(|(lib, _)| *lib == path)
+            }
+        }
+    }
+
+    /// Whether a specific declaration `item_name` inside built-in shipped
+    /// library `path` is admitted by this catalog.
+    pub fn admits_shipped_item(&self, path: &str, item_name: &str) -> bool {
+        match self.shipped {
+            ShippedAdmission::All => true,
+            ShippedAdmission::Prefixes(prefixes) => {
+                prefixes.iter().any(|prefix| path.starts_with(prefix))
+            }
+            ShippedAdmission::Allowlist { libraries, items } => {
+                if libraries.contains(&path) {
+                    return true;
+                }
+                items
+                    .iter()
+                    .find(|(lib, _)| *lib == path)
+                    .is_some_and(|(_, allowed)| allowed.contains(&item_name))
+            }
+        }
+    }
+
+    /// Whether an external package module `path` (e.g. `"workspace/drafts"`)
+    /// is admitted by [`Self::allowed_external_prefixes`].
+    pub fn admits_external_library(&self, path: &str) -> bool {
+        let Some(allowed_prefixes) = self.allowed_external_prefixes else {
+            return true;
+        };
+        let Some((prefix, _)) = path.split_once('/') else {
+            return false;
+        };
+        allowed_prefixes.contains(&prefix)
     }
 }
 

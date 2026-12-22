@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use primer_compile::{CheckOptions, Header, HostFeatures, LibraryCatalog, check_with_options, emit};
+use primer_compile::{CatalogSpec, CheckOptions, Header, HostFeatures, check_with_options, emit};
 use primer_plan::property::app_keys;
 use primer_plan::{AdmissionBudget, EngineValue, Plan, Tables};
 
@@ -28,7 +28,7 @@ fn with_root(body: &str) -> String {
 
 fn app_opts<'a>(host_modules: &'a [&'a str]) -> CheckOptions<'a> {
     CheckOptions {
-        catalog: LibraryCatalog::EditorPanel,
+        catalog: CatalogSpec::STANDALONE,
         budget: AdmissionBudget::Desktop,
         host_features: HostFeatures {
             allow_hatches: true,
@@ -444,12 +444,17 @@ fn universal_primer_admits_language_constructs_while_host_features_stay_strictly
     for denied_opts in [
         CheckOptions::default(),
         CheckOptions {
-            catalog: LibraryCatalog::CustomerCloud,
+            catalog: CatalogSpec::HOSTED,
             host_features: all_host,
             ..CheckOptions::default()
         },
         CheckOptions {
-            catalog: LibraryCatalog::WorkspaceTool,
+            catalog: CatalogSpec::SANDBOXED,
+            host_features: all_host,
+            ..CheckOptions::default()
+        },
+        CheckOptions {
+            catalog: CatalogSpec::CLOSED,
             host_features: all_host,
             ..CheckOptions::default()
         },
@@ -471,12 +476,12 @@ fn universal_primer_admits_language_constructs_while_host_features_stay_strictly
 
     // Under EditorPanel, hatches and host modules are independently gated.
     let hatches_only = CheckOptions {
-        catalog: LibraryCatalog::EditorPanel,
+        catalog: CatalogSpec::STANDALONE,
         host_features: HostFeatures { allow_hatches: true, ..HostFeatures::default() },
         ..CheckOptions::default()
     };
     let modules_only = CheckOptions {
-        catalog: LibraryCatalog::EditorPanel,
+        catalog: CatalogSpec::STANDALONE,
         host_features: HostFeatures {
             allow_host_modules: true,
             host_modules: &["nuxie-canvas"],
@@ -748,7 +753,7 @@ fn host_modules_without_allow_hatches_refuses_hatch_and_data_attrs() {
         )
     };
     let opts = CheckOptions {
-        catalog: LibraryCatalog::EditorPanel,
+        catalog: CatalogSpec::STANDALONE,
         budget: AdmissionBudget::Desktop,
         host_features: HostFeatures {
             allow_hatches: false,

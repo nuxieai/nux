@@ -1458,7 +1458,7 @@ component App
     );
     assert!(
         manifest.contains(
-            "\"requiredCapabilities\":[\"nux/app.notifications\",\"nux/app.location\",\"nux/app.settings\",\"nux/store.review\"]"
+            "\"requiredCapabilities\":[\"nux/app.location\",\"nux/app.notifications\",\"nux/app.settings\",\"nux/store.review\"]"
         ),
         "expected exact requiredCapabilities in manifest: {manifest}"
     );
@@ -1521,12 +1521,101 @@ component App
     );
     assert!(
         manifest.contains(
-            "\"requiredCapabilities\":[\"nux/health.health\",\"nux/auth.web\",\"nux/system.share\"]"
+            "\"requiredCapabilities\":[\"nux/auth.web\",\"nux/health.health\",\"nux/system.share\"]"
         ),
         "expected exact requiredCapabilities in manifest: {manifest}"
     );
     assert!(!manifest.contains("nux/auth.apple"), "{manifest}");
     assert!(!manifest.contains("nux/system.pick_media"), "{manifest}");
+    assert_all_json_object_keys_sorted(&manifest);
+}
+
+#[test]
+fn bundle_manifest_v2_publishes_external_metadata_and_template_capabilities() {
+    use primer_compile::{CatalogSpec, ExternalPackages, ShippedAdmission};
+    use primer_folder::{CompileOptions, compile_with_options};
+
+    const CLOSED_HOST: CatalogSpec<'static> = CatalogSpec {
+        name: "acme/workspace@1",
+        standalone: true,
+        allow_host_features: false,
+        require_declared_capabilities: true,
+        shipped: ShippedAdmission::Allowlist {
+            libraries: &[],
+            items: &[],
+        },
+        allowed_external_prefixes: Some(&["workspace"]),
+    };
+    let drafts_lib = r#"shape Scope
+  head: number
+
+// @capability drafts.read effect=read draft_required=false
+resource client scope: Scope
+
+// @capability sibling.<alias>.<op> effect=read draft_required=false
+source client query_sibling(head: number, alias: string, op: string): string
+"#;
+    let main = r#"use scope, query_sibling from "workspace/drafts"
+
+event client opened()
+
+component App
+  resource answer = query_sibling(head=scope.head, alias="offer_review", op="summary")
+  on opened
+    done
+  action done
+    exit
+"#;
+    let files = [("main.pr", main)];
+    let built = match compile_with_options(
+        &Folder {
+            root: "main",
+            header: HEADER,
+            files: &files,
+            assets: &[],
+            drawings: &[],
+        },
+        CompileOptions {
+            packages: ExternalPackages {
+                prefixes: &["workspace"],
+                modules: &[("workspace/drafts", drafts_lib)],
+            },
+            catalog: CLOSED_HOST,
+            declared_capabilities: Some(&["drafts.read", "sibling.offer_review.summary"]),
+            ..CompileOptions::default()
+        },
+    ) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("{}", r.text(&files)),
+    };
+    assert_eq!(
+        built.required_capabilities,
+        vec!["drafts.read", "sibling.offer_review.summary"]
+    );
+    let stored = publication(&built, |_| Ok(Vec::new())).expect("publication");
+    let manifest = stored.bundle_manifest_v2(
+        &built,
+        |role, file| match role {
+            Role::Plan => "plan.bin".to_owned(),
+            Role::Drawn => format!("sha256/{}", file.sha256),
+        },
+        &primer_folder::BundleManifestOptions {
+            bundle_id: Some("com.acme.tool"),
+            version: Some(1),
+            mode: "standalone",
+            created_at: "2026-12-22T00:00:00Z",
+            expires_at: None,
+            compiler_version: "0.16.0",
+            compiler_commit: None,
+            web_dom: &[],
+        },
+    );
+    assert!(
+        manifest.contains(
+            "\"requiredCapabilities\":[\"drafts.read\",\"sibling.offer_review.summary\"]"
+        ),
+        "expected external capabilities in manifest: {manifest}"
+    );
     assert_all_json_object_keys_sorted(&manifest);
 }
 
