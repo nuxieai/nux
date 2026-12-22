@@ -446,18 +446,20 @@ impl Model3dGpuCache {
                     || existing_imgs < params.images.len()
                     || existing_texs < params.textures.len());
             if needs_full || needs_tail {
-                let total_asset_bytes =
-                    estimate_model_asset_gpu_bytes(params.primitives, params.images);
+                let tail_primitives = params.primitives.get(existing_prims..).unwrap_or(&[]);
+                let tail_images = params.images.get(existing_imgs..).unwrap_or(&[]);
+                let tail_textures = params.textures.get(existing_texs..).unwrap_or(&[]);
+                let existing_bytes = assets_map
+                    .get(&params.asset_id)
+                    .map_or(0u64, |a| a.gpu_bytes);
+                let delta_bytes = estimate_model_asset_gpu_bytes(tail_primitives, tail_images);
+                let total_asset_bytes = existing_bytes.saturating_add(delta_bytes);
                 let single_limit = shared_model3d_cache_limit(true);
                 if total_asset_bytes > single_limit {
                     return Err(format!(
                         "model3d static GPU cache budget exceeded ({total_asset_bytes} > {single_limit} bytes)"
                     ));
                 }
-                let existing_bytes = assets_map
-                    .get(&params.asset_id)
-                    .map_or(0u64, |a| a.gpu_bytes);
-                let delta_bytes = total_asset_bytes.saturating_sub(existing_bytes);
                 let mut cache_bytes: u64 = assets_map.values().map(|a| a.gpu_bytes).sum();
                 if cache_bytes.saturating_add(delta_bytes) > MAX_SHARED_MODEL3D_GPU_CACHE_BYTES {
                     let evict_ids: Vec<u32> = assets_map
@@ -489,9 +491,9 @@ impl Model3dGpuCache {
                     .map_or(&[][..], |e| e.images.as_slice());
                 let (new_primitives, new_images, new_textures) = upload_model_asset_slices(
                     &mut *ctx,
-                    &params.primitives[existing_prims..],
-                    &params.images[existing_imgs..],
-                    &params.textures[existing_texs..],
+                    tail_primitives,
+                    tail_images,
+                    tail_textures,
                     existing_images,
                     "nux.model3d.vb",
                     "model3d vertex buffer",
@@ -1751,5 +1753,443 @@ mod tests {
             "identical deformed slices must upload a single shared GPU vertex buffer"
         );
         assert_eq!(slots, vec![Some(0), None, Some(0), Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn execute_pass_mixed_grow_shrink_tail_does_not_panic() {
+        use crate::{
+            ColorInt, FillRule, ImageDecodeError, NullFactory, RawPath, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderCanvas, RenderCanvasError,
+            RenderCanvasFrame, RenderCanvasFrameMode, RenderImage, RenderImageSizeState,
+            RenderPaint, RenderPath, RenderShader,
+        };
+        use nux_ore_metal::context::{Context, ContextApi, FrameDescriptor, ShaderTarget};
+        use nux_ore_metal::gpu_resource::ResourceHandle;
+        use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+            DeferredBindGroup, DeferredBuffer, DeferredSampler, DeferredTexture,
+            DeferredTextureView,
+        };
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc, RenderPassDesc,
+            SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use std::any::Any;
+        use std::ffi::c_void;
+
+        #[derive(Clone)]
+        struct StubRenderImage {
+            size_state: RenderImageSizeState,
+            identity: Rc<()>,
+            width: u32,
+            height: u32,
+        }
+
+        impl RenderImage for StubRenderImage {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size_state
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(self.clone())
+            }
+            fn image_identity(&self) -> usize {
+                Rc::as_ptr(&self.identity) as usize
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn width(&self) -> u32 {
+                self.size_state.visible_width(self.width)
+            }
+            fn height(&self) -> u32 {
+                self.size_state.visible_height(self.height)
+            }
+        }
+
+        struct StubRenderCanvas {
+            width: u32,
+            height: u32,
+            image: Rc<dyn RenderImage>,
+        }
+
+        impl RenderCanvas for StubRenderCanvas {
+            fn width(&self) -> u32 {
+                self.width
+            }
+            fn height(&self) -> u32 {
+                self.height
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.image)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+
+        struct StubOreContext {
+            base: Context,
+        }
+
+        impl StubOreContext {
+            fn new() -> Self {
+                Self {
+                    base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+                }
+            }
+        }
+
+        impl ContextApi for StubOreContext {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, message: &str) {
+                self.base.setLastError(message);
+            }
+            fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new_buffer(
+                        None,
+                        DeferredBuffer::new(0, 0, None, None, desc.size, desc.usage),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new_texture(
+                        None,
+                        DeferredTexture::new(0, 0, None, None, desc),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(0, 0, None, None, desc.texture.cloned(), desc),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                Some(ResourceHandle::new(None, DeferredSampler::new(0, 0, None, None)).erase())
+            }
+            fn makeShaderModule(
+                &mut self,
+                desc: &ShaderModuleDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let mut module = nux_ore_metal::new_shader_module_backend_base();
+                module.applyBindingMapFromDesc(desc);
+                Some(ResourceHandle::new(None, module).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new(None, nux_ore_metal::new_bind_group_layout_backend_base())
+                        .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                let base = nux_ore_metal::new_pipeline_backend_base_without_manager(desc)?;
+                Some(ResourceHandle::new(None, base).erase())
+            }
+            fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroup::new(0, 0, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(0, 0, None, None, None, &TextureViewDesc::default()),
+                    )
+                    .erase(),
+                )
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+        }
+
+        struct StubOreFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+
+        impl Factory for StubOreFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                Ok(Box::new(StubRenderCanvas {
+                    width,
+                    height,
+                    image: Rc::new(StubRenderImage {
+                        size_state: RenderImageSizeState::default(),
+                        identity: Rc::new(()),
+                        width,
+                        height,
+                    }),
+                }))
+            }
+            fn make_render_buffer(
+                &mut self,
+                buffer_type: RenderBufferType,
+                flags: RenderBufferFlags,
+                size_in_bytes: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner
+                    .make_render_buffer(buffer_type, flags, size_in_bytes)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                raw_path: RawPath,
+                fill_rule: FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(raw_path, fill_rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+        }
+
+        let ore: OreContextHandle = Rc::new(RefCell::new(StubOreContext::new()));
+        let mut factory = StubOreFactory {
+            inner: NullFactory::new(),
+            ore,
+        };
+        let mut cache = Model3dGpuCache::new();
+        let mut state = Model3dSurfaceState::default();
+
+        let vb = [0u8; MODEL3D_VERTEX_STRIDE as usize * 3];
+        let ib = [0u8; 12];
+        let prim = || Model3dMeshPrimitiveData {
+            vertex_bytes: &vb,
+            index_bytes: &ib,
+            index_count: 3,
+        };
+        let px = [255u8, 128, 64, 255];
+        let img = || Model3dImageData {
+            width: 1,
+            height: 1,
+            rgba_pixels: &px,
+        };
+        let tex = |image_index: usize| Model3dTextureData {
+            image_index,
+            sampler: Model3dSamplerSpec::default(),
+        };
+        let ubo = [0u8; MODEL3D_UBO_BYTE_SIZE];
+        let draws = [Model3dPassDraw {
+            primitive_index: 0,
+            ubo_bytes: &ubo,
+            alpha_blend: false,
+            double_sided: false,
+            mirrored: false,
+            sort_depth: 0.0,
+            dynamic_vertex_bytes: None,
+            base_color_texture: Some(0),
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+        }];
+        let asset_id = 77;
+        let pbr = nux_model3d::RAW_MODEL3D_PBR_RSTB;
+
+        let run_pass = |cache: &mut Model3dGpuCache,
+                        factory: &mut StubOreFactory,
+                        state: &mut Model3dSurfaceState,
+                        primitives: &[Model3dMeshPrimitiveData<'_>],
+                        images: &[Model3dImageData<'_>],
+                        textures: &[Model3dTextureData]| {
+            let params = Model3dPassParams {
+                asset_id,
+                pbr_shader_rstb: pbr,
+                primitives,
+                images,
+                textures,
+                draws: &draws,
+                width: 8,
+                height: 8,
+            };
+            let res = cache.execute_pass(factory, state, &params);
+            assert!(
+                matches!(res, Ok(Some(_))),
+                "execute_pass should succeed: {:?}",
+                res.err()
+            );
+            let map = cache.uploaded_assets.0.borrow();
+            let entry = map.get(&asset_id);
+            assert!(entry.is_some(), "cached asset entry must exist");
+            entry.map_or((0, 0, 0, 0), |e| {
+                (
+                    e.primitives.len(),
+                    e.images.len(),
+                    e.textures.len(),
+                    e.gpu_bytes,
+                )
+            })
+        };
+
+        let prim_bytes = (vb.len() + ib.len()) as u64;
+        let img_bytes = px.len() as u64;
+
+        // Seed cache with 2 primitives, 2 images, 2 textures.
+        let p2 = [prim(), prim()];
+        let i2 = [img(), img()];
+        let t2 = [tex(0), tex(1)];
+        assert_eq!(
+            run_pass(&mut cache, &mut factory, &mut state, &p2, &i2, &t2),
+            (2, 2, 2, prim_bytes * 2 + img_bytes * 2)
+        );
+
+        // Grow images (2 -> 3) while primitives (2 -> 1) and textures (2 -> 1) shrink.
+        // Retained primitives must stay counted in `gpu_bytes`.
+        let p1 = [prim()];
+        let i3 = [img(), img(), img()];
+        let t1 = [tex(0)];
+        assert_eq!(
+            run_pass(&mut cache, &mut factory, &mut state, &p1, &i3, &t1),
+            (2, 3, 2, prim_bytes * 2 + img_bytes * 3)
+        );
+
+        // Grow primitives (2 -> 3) while images (3 -> 1) and textures (2 -> 0) shrink.
+        // Retained images must stay counted in `gpu_bytes`.
+        let p3 = [prim(), prim(), prim()];
+        let i1 = [img()];
+        assert_eq!(
+            run_pass(&mut cache, &mut factory, &mut state, &p3, &i1, &[]),
+            (3, 3, 2, prim_bytes * 3 + img_bytes * 3)
+        );
+
+        // Grow textures (2 -> 3) while primitives (3 -> 1) and images (3 -> 1) shrink.
+        // Retained primitives and images must stay counted in `gpu_bytes`.
+        let t3 = [tex(0), tex(1), tex(2)];
+        assert_eq!(
+            run_pass(&mut cache, &mut factory, &mut state, &p1, &i1, &t3),
+            (3, 3, 3, prim_bytes * 3 + img_bytes * 3)
+        );
+
+        // Every uploaded slot across primitives, images, and textures must be populated.
+        {
+            let map = cache.uploaded_assets.0.borrow();
+            assert!(map.get(&asset_id).is_some_and(|uploaded| {
+                uploaded.primitives.iter().all(Option::is_some)
+                    && uploaded.images.iter().all(Option::is_some)
+                    && uploaded.textures.iter().all(Option::is_some)
+            }));
+        }
+
+        // Shrinking primitives must not allow a new image tail to bypass the
+        // single-asset GPU cache limit when retained allocations are already at cap.
+        if let Some(entry) = cache.uploaded_assets.0.borrow_mut().get_mut(&asset_id) {
+            entry.gpu_bytes = MAX_SINGLE_MODEL3D_ASSET_GPU_BYTES;
+        }
+        let i4 = [img(), img(), img(), img()];
+        let over_budget_params = Model3dPassParams {
+            asset_id,
+            pbr_shader_rstb: pbr,
+            primitives: &p1,
+            images: &i4,
+            textures: &t1,
+            draws: &draws,
+            width: 8,
+            height: 8,
+        };
+        let over_budget = cache.execute_pass(&mut factory, &mut state, &over_budget_params);
+        assert!(
+            matches!(&over_budget, Err(msg) if msg.contains("budget exceeded")),
+            "mixed shrink/grow tail exceeding single-asset cap must fail budget check"
+        );
+        let map = cache.uploaded_assets.0.borrow();
+        assert!(map.get(&asset_id).is_some_and(|uploaded| {
+            uploaded.primitives.len() == 3
+                && uploaded.images.len() == 3
+                && uploaded.textures.len() == 3
+                && uploaded.gpu_bytes == MAX_SINGLE_MODEL3D_ASSET_GPU_BYTES
+        }));
     }
 }
