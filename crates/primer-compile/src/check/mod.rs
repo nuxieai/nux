@@ -1115,6 +1115,8 @@ enum UseResolution {
     NotDirectDependency { importer: String, target: String },
     /// External package module attempted to import a local Experience file.
     BlockedLocal,
+    /// Target is a public specifier ambiguously claimed by two external modules.
+    Ambiguous { first_package: String, second_package: String },
     /// Target path does not match any known module or shipped library.
     NotFound,
 }
@@ -1124,6 +1126,7 @@ enum UseResolution {
 /// a single source of truth.
 struct ModuleIndex {
     resolved_uses: Vec<Vec<UseResolution>>,
+    direct_deps: HashMap<String, HashSet<String>>,
 }
 
 impl ModuleIndex {
@@ -1237,8 +1240,34 @@ fn load<'e>(
 
     let mut ext_defs: Vec<ExtDef<'e>> = Vec::new();
     let mut ext_public_def: HashMap<String, usize> = HashMap::new();
+    let mut ext_ambiguous_spec: HashMap<String, (String, String)> = HashMap::new();
     let mut ext_internal_def: HashMap<(String, String), usize> = HashMap::new();
     let mut ext_private_spec: HashMap<String, String> = HashMap::new();
+
+    fn register_public_spec<'e>(
+        spec: String,
+        def_idx: usize,
+        pkg: &str,
+        ext_defs: &[ExtDef<'e>],
+        ext_public_def: &mut HashMap<String, usize>,
+        ext_ambiguous_spec: &mut HashMap<String, (String, String)>,
+    ) {
+        if ext_ambiguous_spec.contains_key(&spec) {
+            return;
+        }
+        if let Some(&existing_idx) = ext_public_def.get(&spec) {
+            if existing_idx != def_idx {
+                let first_pkg = ext_defs
+                    .get(existing_idx)
+                    .map_or("", |d| d.package)
+                    .to_owned();
+                ext_public_def.remove(&spec);
+                ext_ambiguous_spec.insert(spec, (first_pkg, pkg.to_owned()));
+            }
+        } else {
+            ext_public_def.insert(spec, def_idx);
+        }
+    }
 
     // 1. Package-scoped external modules (from `primer_folder::package_graph`).
     for module in external.package_modules { // unmetered: configured package modules handed in by caller
@@ -1258,9 +1287,23 @@ fn load<'e>(
             .entry((module.package.to_owned(), module.internal_path.to_owned()))
             .or_insert(def_idx);
         if module.public {
-            ext_public_def.entry(module.specifier.to_owned()).or_insert(def_idx);
+            register_public_spec(
+                module.specifier.to_owned(),
+                def_idx,
+                module.package,
+                &ext_defs,
+                &mut ext_public_def,
+                &mut ext_ambiguous_spec,
+            );
             for &alias in module.aliases { // unmetered: public export aliases of one module
-                ext_public_def.entry(alias.to_owned()).or_insert(def_idx);
+                register_public_spec(
+                    alias.to_owned(),
+                    def_idx,
+                    module.package,
+                    &ext_defs,
+                    &mut ext_public_def,
+                    &mut ext_ambiguous_spec,
+                );
             }
         } else {
             ext_private_spec
@@ -1282,7 +1325,7 @@ fn load<'e>(
         .collect();
     ordered_flat.sort_unstable(); // unmetered: deterministic order for flat external modules
     for (specifier, text) in ordered_flat { // unmetered: deduplicating configured flat external modules
-        if ext_public_def.contains_key(specifier) {
+        if ext_public_def.contains_key(specifier) || ext_ambiguous_spec.contains_key(specifier) {
             continue;
         }
         let (package, internal_path) = match specifier.split_once('/') {
@@ -1298,17 +1341,24 @@ fn load<'e>(
             public: true,
             text,
         });
-        ext_public_def.insert(specifier.to_owned(), def_idx);
+        register_public_spec(
+            specifier.to_owned(),
+            def_idx,
+            package,
+            &ext_defs,
+            &mut ext_public_def,
+            &mut ext_ambiguous_spec,
+        );
         ext_internal_def
             .entry((package.to_owned(), internal_path.to_owned()))
             .or_insert(def_idx);
     }
 
-    let mut direct_deps: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut direct_deps: HashMap<String, HashSet<String>> = HashMap::new();
     for &(importer, deps) in external.direct_dependencies { // unmetered: direct dependency allowlists
-        let entry = direct_deps.entry(importer).or_default();
+        let entry = direct_deps.entry(importer.to_owned()).or_default();
         for &dep in deps { // unmetered: direct deps of one package
-            entry.insert(dep);
+            entry.insert(dep.to_owned());
         }
     }
 
@@ -1506,7 +1556,16 @@ fn load<'e>(
                 continue;
             }
 
-            // 4. Public external package module lookup (with direct-dependency check).
+            // 4. Ambiguous public external module specifier across packages.
+            if let Some((first_package, second_package)) = ext_ambiguous_spec.get(&spec) {
+                file_resolutions.push(UseResolution::Ambiguous {
+                    first_package: first_package.clone(),
+                    second_package: second_package.clone(),
+                });
+                continue;
+            }
+
+            // 5. Public external package module lookup (with direct-dependency check).
             if let Some(&def_idx) = ext_public_def.get(&spec)
                 && let Some(def) = ext_defs.get(def_idx)
             {
@@ -1654,7 +1713,7 @@ fn load<'e>(
         held,
     });
     resolved_uses.push(Vec::new());
-    (sources, paths, ModuleIndex { resolved_uses }, external_texts, bytes)
+    (sources, paths, ModuleIndex { resolved_uses, direct_deps }, external_texts, bytes)
 }
 
 /// Where the built-in declarations are, as a shipped library's path: no
@@ -1900,6 +1959,8 @@ struct FileInfo<'a> {
     shipped: bool,
     /// An external `.pr` declaration library module.
     external: bool,
+    /// Owning external package name (`Some("workspace/ui")` for package files, `None` for local/shipped).
+    package: Option<&'a str>,
     /// Whether this external module is package-private (not exposed in `[exports]`).
     private_module: bool,
     /// A Luau drawing script (`.luau`), never read as `.pr`.
@@ -2392,8 +2453,8 @@ struct StyleInfo<'a> {
 }
 
 /// A token of the theme.
-struct TokenInfo<'a> {
-    syntax: &'a syn::ThemeToken,
+pub(super) struct TokenInfo<'a> {
+    pub(super) syntax: &'a syn::ThemeToken,
 }
 
 /// A font, declared with `font` in any file and known in every file of
@@ -2491,6 +2552,12 @@ pub(crate) struct Checker<'a> {
     /// The file and the word of the first `theme`, which every other is
     /// refused beside.
     theme: Option<(usize, Span)>,
+    /// Whether the declared `theme` is visible outside its declaring file/package.
+    theme_exported: bool,
+    /// Whether the declared `theme` is visible to sibling modules in its owning package.
+    theme_package_visible: bool,
+    /// Direct dependency allowlist per package (`""` = root app), copied from [`ModuleIndex`].
+    direct_deps: HashMap<String, HashSet<String>>,
     /// The Experience's fonts, in the order declared, and each by its
     /// name as written: one declared alike in two files is one.
     fonts: Vec<FontInfo<'a>>,
@@ -2985,6 +3052,7 @@ impl<'a> Checker<'a> {
                     path: source.path.as_str(),
                     shipped: source.shipped,
                     external: source.external,
+                    package: source.package.as_deref(),
                     private_module: source.private_module,
                     script: source.script,
                     shader: source.shader,
@@ -3043,6 +3111,9 @@ impl<'a> Checker<'a> {
             tokens: Vec::new(),
             token_names: HashMap::new(),
             theme: None,
+            theme_exported: false,
+            theme_package_visible: false,
+            direct_deps: HashMap::new(),
             fonts: Vec::new(),
             font_names: HashMap::new(),
             keyframes: Vec::new(),
@@ -3160,6 +3231,96 @@ impl<'a> Checker<'a> {
             analyzed_shaders: HashMap::new(),
             goal: None,
         })
+    }
+
+    /// Whether `importer_file` is allowed to import public exports from `provider_file`
+    /// under catalog, package-privacy, and direct-dependency rules.
+    pub(super) fn file_can_import(&self, importer_file: usize, provider_file: usize) -> bool {
+        if importer_file == provider_file {
+            return false;
+        }
+        let (Some(importer), Some(provider)) = (self.files.get(importer_file), self.files.get(provider_file)) else {
+            return false;
+        };
+        if provider.shipped {
+            return provider.path != BUILT_IN_PATH && self.catalog.admits_shipped_library(provider.path);
+        }
+        if provider.external {
+            if !self.catalog.admits_external_library(provider.path) {
+                return false;
+            }
+            let importer_pkg = importer.package.unwrap_or("");
+            let provider_pkg = provider.package.unwrap_or("");
+            if provider.private_module && importer_pkg != provider_pkg {
+                return false;
+            }
+            if !self.direct_deps.is_empty()
+                && importer_pkg != provider_pkg
+                && !self
+                    .direct_deps
+                    .get(importer_pkg)
+                    .is_some_and(|allowed| allowed.contains(provider_pkg))
+            {
+                return false;
+            }
+            return true;
+        }
+        !importer.external
+    }
+
+    fn same_external_package(&self, file_a: usize, file_b: usize) -> bool {
+        matches!(
+            (self.files.get(file_a).and_then(|f| f.package), self.files.get(file_b).and_then(|f| f.package)),
+            (Some(a), Some(b)) if a == b
+        )
+    }
+
+    /// Whether the program's declared `theme` tokens are visible in `file`.
+    pub(super) fn theme_visible_in(&self, file: usize) -> bool {
+        let Some((theme_file, _)) = self.theme else {
+            return false;
+        };
+        self.theme_exported
+            || theme_file == file
+            || (self.theme_package_visible && self.same_external_package(theme_file, file))
+    }
+
+    /// Looks up a theme color token visible from `file`.
+    pub(super) fn visible_token(&self, file: usize, word: &str) -> Option<(usize, &TokenInfo<'a>)> {
+        if !self.theme_visible_in(file) {
+            return None;
+        }
+        let &id = self.token_names.get(word)?;
+        let info = self.tokens.get(id)?;
+        Some((id, info))
+    }
+
+    /// Looks up a `keyframes` block visible from `file`.
+    pub(super) fn visible_keyframes_id(&self, file: usize, name: &str) -> Option<usize> {
+        let &id = self.keyframes_names.get(name)?;
+        let info = self.keyframes.get(id)?;
+        if info.exported
+            || info.file == file
+            || (info.package_visible && self.same_external_package(info.file, file))
+        {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    /// Looks up a top-level `haptic` declaration visible from `file`.
+    pub(super) fn visible_haptic_id(&self, file: usize, name: &str) -> Option<usize> {
+        let &id = self.haptic_names.get(name)?;
+        let info = self.haptics.get(id)?;
+        if info.exported
+            || info.file == file
+            || (info.package_visible && self.same_external_package(info.file, file))
+        {
+            Some(id)
+        } else {
+            None
+        }
     }
 
     /// Refuses a program at a place, with what to do about it there. Each
@@ -3425,7 +3586,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     syn::Declaration::Theme(theme) => {
-                        self.declare_theme(file, theme);
+                        self.declare_theme(file, theme, is_exported && !source.private_module, is_exported);
                         declared_globals.insert(words::THEME);
                         if is_exported {
                             own_exports.entry(words::THEME).or_insert(Exported::Theme(file));
@@ -3443,7 +3604,7 @@ impl<'a> Checker<'a> {
                     }
                     syn::Declaration::Keyframes(keyframes) => {
                         let id = self.keyframes.len();
-                        self.declare_keyframes(file, keyframes);
+                        self.declare_keyframes(file, keyframes, is_exported && !source.private_module, is_exported);
                         declared_globals.insert(keyframes.name.text.as_str());
                         if is_exported {
                             own_exports
@@ -3454,7 +3615,7 @@ impl<'a> Checker<'a> {
                     }
                     syn::Declaration::Haptic(haptic) => {
                         let id = self.haptics.len();
-                        self.declare_haptic(file, haptic);
+                        self.declare_haptic(file, haptic, is_exported && !source.private_module, is_exported);
                         declared_globals.insert(haptic.name.text.as_str());
                         if is_exported {
                             own_exports
@@ -4165,6 +4326,7 @@ impl<'a> Checker<'a> {
     /// topological dependency order.
     #[inline(never)]
     fn bring_in(&mut self, index: &ModuleIndex) {
+        self.direct_deps = index.direct_deps.clone();
         let order = self.circles(index);
         let mut exports: Vec<HashMap<&'a str, Exported>> = Vec::new();
         for file in self.meter.each(0..self.files.len()) {
@@ -4265,6 +4427,13 @@ impl<'a> Checker<'a> {
                             );
                             self.refuse(file, used.from.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
                         }
+                        UseResolution::Ambiguous { first_package, second_package } => {
+                            let message = format!(
+                                "`{}` is ambiguous: exported by both `{first_package}` and `{second_package}`",
+                                used.from.text
+                            );
+                            self.refuse(file, used.from.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                        }
                         _ if used.from.text == crate::library::REMOVED_GOALS => {
                             let message = format!(
                                 "`{}` was removed: an Experience's goal is one line at the top of the root file, `{} \"$purchase_completed\" {} 14d`",
@@ -4326,6 +4495,23 @@ impl<'a> Checker<'a> {
                                 }
                                 if used.exported {
                                     file_exports.entry(imported.text.as_str()).or_insert(global);
+                                    let reexporter_public = self.files.get(file).is_some_and(|info| !info.private_module);
+                                    if reexporter_public {
+                                        match global {
+                                            Exported::Theme(_) => self.theme_exported = true,
+                                            Exported::Keyframes(id) => {
+                                                if let Some(info) = self.keyframes.get_mut(id) {
+                                                    info.exported = true;
+                                                }
+                                            }
+                                            Exported::Haptic(id) => {
+                                                if let Some(info) = self.haptics.get_mut(id) {
+                                                    info.exported = true;
+                                                }
+                                            }
+                                            Exported::Item(_) => {}
+                                        }
+                                    }
                                 }
                                 None
                             }
@@ -4407,7 +4593,7 @@ impl<'a> Checker<'a> {
                 info.brings_broken = brings_broken;
             }
         }
-        self.index_tops();
+        self.index_tops(exports);
     }
 
     // ---- Declared types ---------------------------------------------------
@@ -6942,10 +7128,25 @@ impl<'a> Checker<'a> {
     /// The checked program, which read `bytes` bytes of files.
     fn assemble(self, bytes: usize) -> Checked {
         let meter = self.meter;
-        let files = meter
-            .each(self.files.iter())
-            .map(|info| out::SourceFile { path: info.path.to_string(), shipped: info.shipped, external: info.external, handed: info.handed })
-            .collect();
+        let mut files = Vec::new();
+        let mut shape_in_files: Vec<Vec<FileId>> = meter.each(0..self.shapes.len()).map(|_| Vec::new()).collect();
+        for (file_index, info) in meter.each(self.files.into_iter().enumerate()) {
+            let is_lib = info.is_library();
+            files.push(out::SourceFile { path: info.path.to_string(), shipped: info.shipped, external: info.external, handed: info.handed });
+            if is_lib {
+                continue;
+            }
+            let fid = FileId(file_index);
+            meter.charge(info.scope.len());
+            for (_, item) in meter.each(info.scope.into_sorted_by(|a, b| a.0.cmp(b.0))) {
+                if let Item::Shape(shape_idx) = item
+                    && let Some(slot) = shape_in_files.get_mut(shape_idx)
+                    && slot.last() != Some(&fid)
+                {
+                    slot.push(fid);
+                }
+            }
+        }
         let enums = meter.each(self.enums).map(|info| out::EnumDecl { values: info.members, set: info.set }).collect();
         let sets = meter.each(self.sets).map(|info| out::EnumSet { values: info.members, positions: info.values }).collect();
         let shape_entries = self.shape_entries;
@@ -6960,6 +7161,7 @@ impl<'a> Checker<'a> {
                 fields: info.fields,
                 holds_entry: shape_entries.get(index).copied().unwrap_or(false),
                 depth: shape_depths.get(index).copied().unwrap_or(1),
+                in_files: shape_in_files.get_mut(index).map(std::mem::take).unwrap_or_default(),
             })
             .collect();
         let resources = meter

@@ -207,7 +207,7 @@ impl<'a> Checker<'a> {
                 None => Err(Hue::Hex),
             };
         }
-        if let Some(token) = self.token_names.get(color).and_then(|&token| self.tokens.get(token)) {
+        if let Some((_, token)) = self.visible_token(file, color) {
             let token = token.syntax;
             let light = token.light.text.clone();
             let dark = token.dark.as_ref().map_or_else(|| light.clone(), |dark| dark.text.clone());
@@ -243,7 +243,7 @@ impl<'a> Checker<'a> {
             self.look_unquoted(file, property, words::Takes::Gradient, value.span, Some(value));
             return;
         }
-        let token = matches!(&value.kind, syn::ExprKind::Name(word) if self.token_names.contains_key(word.as_str()));
+        let token = matches!(&value.kind, syn::ExprKind::Name(word) if self.visible_token(file, word.as_str()).is_some());
         let message = if matches!(value.kind, syn::ExprKind::Color(_)) || syn::is_light_dark(value) || token {
             format!("`{property}` takes one gradient in quotes: one color alone is `background-color`")
         } else if matches!(value.kind, syn::ExprKind::None) {

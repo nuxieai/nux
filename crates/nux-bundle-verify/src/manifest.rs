@@ -722,7 +722,7 @@ fn parse_v2(
         }
     };
     let (required_capabilities, libraries) = parse_v2_capabilities(obj.get("capabilities"))?;
-    let package_lock = parse_v2_package_lock(obj.get("packageLock"))?;
+    let package_lock = parse_v2_package_lock(obj.get("packageLock"), host.as_deref())?;
     Ok(ParsedManifest {
         schema: schema.to_owned(),
         bundle_id,
@@ -805,8 +805,65 @@ fn is_valid_manifest_package_name(name: &str) -> bool {
     }
 }
 
+fn is_valid_strict_semver(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 128 {
+        return false;
+    }
+    let (without_build, build) = match raw.split_once('+') {
+        Some((before, after)) => (before, Some(after)),
+        None => (raw, None),
+    };
+    if let Some(build) = build {
+        if build.is_empty()
+            || !build.split('.').all(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return false;
+        }
+    }
+    let (core, pre) = match without_build.split_once('-') {
+        Some((before, after)) => (before, Some(after)),
+        None => (without_build, None),
+    };
+    if let Some(pre) = pre {
+        if pre.is_empty() {
+            return false;
+        }
+        for id in pre.split('.') {
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return false;
+            }
+            if id.bytes().all(|b| b.is_ascii_digit()) && id.len() > 1 && id.starts_with('0') {
+                return false;
+            }
+        }
+    }
+    let mut parts = core.split('.');
+    let (Some(maj), Some(min), Some(pat), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let valid_num = |s: &str| {
+        !s.is_empty()
+            && !(s.len() > 1 && s.starts_with('0'))
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u64>().is_ok()
+    };
+    valid_num(maj) && valid_num(min) && valid_num(pat)
+}
+
 fn parse_v2_package_lock(
     value: Option<&JsonValue>,
+    bundle_host: Option<&str>,
 ) -> Result<Vec<ManifestLockedPackage>, VerifyError> {
     let Some(value) = value else {
         return Ok(Vec::new());
@@ -859,19 +916,25 @@ fn parse_v2_package_lock(
         let version = obj
             .get("version")
             .and_then(JsonValue::as_str)
-            .filter(|v| !v.trim().is_empty() && v.len() <= 128)
+            .filter(|v| is_valid_strict_semver(v))
             .ok_or_else(|| {
                 VerifyError::InvalidManifest(format!(
-                    "`packageLock` entry `{name}` missing valid `version`"
+                    "`packageLock` entry `{name}` missing valid SemVer `version`"
                 ))
             })?;
         let host = optional_non_empty_string(obj, "host")?;
-        if let Some(h) = &host
-            && !is_valid_manifest_host_contract(h)
-        {
-            return Err(VerifyError::InvalidManifest(format!(
-                "`packageLock` entry `{name}` has invalid `host` `{h}`"
-            )));
+        if let Some(h) = &host {
+            if !is_valid_manifest_host_contract(h) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`packageLock` entry `{name}` has invalid `host` `{h}`"
+                )));
+            }
+            if bundle_host != Some(h.as_str()) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`packageLock` entry `{name}` requires host `{h}`, which is incompatible with bundle host `{}`",
+                    bundle_host.unwrap_or("<none>")
+                )));
+            }
         }
         let sha256 = obj
             .get("sha256")
@@ -932,6 +995,65 @@ fn parse_v2_package_lock(
             dependencies,
         });
     }
+
+    // Validate dependency closure and acyclicity across the entire `packageLock` graph.
+    let mut name_to_idx: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (idx, pkg) in out.iter().enumerate() {
+        name_to_idx.insert(pkg.name.as_str(), idx);
+    }
+    let mut edges: Vec<Vec<usize>> = Vec::with_capacity(out.len());
+    for (idx, pkg) in out.iter().enumerate() {
+        let mut adj = Vec::with_capacity(pkg.dependencies.len());
+        for dep in &pkg.dependencies {
+            let Some(&dep_idx) = name_to_idx.get(dep.as_str()) else {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`packageLock` entry `{}` depends on `{dep}`, which is missing from `packageLock`",
+                    pkg.name
+                )));
+            };
+            if dep_idx == idx {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`packageLock` entry `{}` cannot depend on itself",
+                    pkg.name
+                )));
+            }
+            adj.push(dep_idx);
+        }
+        edges.push(adj);
+    }
+    // Iterative 3-color DFS (0 = unvisited, 1 = visiting, 2 = done).
+    let mut color = vec![0u8; out.len()];
+    for start in 0..out.len() {
+        if color[start] != 0 {
+            continue;
+        }
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        color[start] = 1;
+        while let Some((node, edge_pos)) = stack.last_mut() {
+            let cur = *node;
+            if *edge_pos < edges[cur].len() {
+                let next = edges[cur][*edge_pos];
+                *edge_pos += 1;
+                match color[next] {
+                    0 => {
+                        color[next] = 1;
+                        stack.push((next, 0));
+                    }
+                    1 => {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`packageLock` contains a dependency cycle involving `{}`",
+                            out[next].name
+                        )));
+                    }
+                    _ => {}
+                }
+            } else {
+                color[cur] = 2;
+                stack.pop();
+            }
+        }
+    }
+
     Ok(out)
 }
 

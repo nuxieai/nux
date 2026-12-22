@@ -1887,7 +1887,7 @@ impl<'a> Checker<'a> {
         let Some((name, what)) = reads(name) else {
             return false;
         };
-        let Ok(text) = self.painted(name, text) else {
+        let Ok(text) = self.painted(file, name, text) else {
             return false;
         };
         match what {
@@ -2052,7 +2052,7 @@ impl<'a> Checker<'a> {
     /// theme is where a color goes, and as what `name` does not take
     /// (`svg.value`) otherwise. `root` when it is the `svg`'s own.
     fn part_unquoted(&mut self, file: usize, name: &str, word: &str, value: &syn::Expr, root: bool) {
-        let token = reads(name).is_some_and(|(_, what)| what == Reads::Color) && self.token_names.contains_key(word);
+        let token = reads(name).is_some_and(|(_, what)| what == Reads::Color) && self.visible_token(file, word).is_some();
         if token || self.reads_back(file, value.span, Reading::Part { name, text: word, root }) {
             self.unquoted(file, name, value.span, Reading::Part { name, text: word, root });
             return;
@@ -2075,9 +2075,9 @@ impl<'a> Checker<'a> {
     /// `text`, written in quotes as the value of `name`, as SVG writes it:
     /// where a color goes, a token of the theme is its color, and wins
     /// over a CSS color of the same name.
-    fn painted(&self, name: &str, text: &str) -> Result<String, Bad> {
+    fn painted(&self, file: usize, name: &str, text: &str) -> Result<String, Bad> {
         if reads(name).is_some_and(|(_, what)| what == Reads::Color)
-            && let Some(token) = self.token_names.get(text).and_then(|&token| self.tokens.get(token))
+            && let Some((_, token)) = self.visible_token(file, text)
         {
             let token = token.syntax;
             return match &token.dark {
@@ -2102,7 +2102,7 @@ impl<'a> Checker<'a> {
                 syn::ExprKind::Percent(percent) => return Err(Bad::Bare(format!("{}%", spelled(-percent)))),
                 _ => return Err(Bad::Not),
             },
-            syn::ExprKind::Text(text) => return self.painted(name, text),
+            syn::ExprKind::Text(text) => return self.painted(self.site_file(site), name, text),
             syn::ExprKind::Color(color) => color.clone(),
             syn::ExprKind::None => return Err(Bad::Bare(words::NONE.to_owned())),
             syn::ExprKind::Rem(_) => return Err(Bad::Rem),

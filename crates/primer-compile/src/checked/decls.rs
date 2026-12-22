@@ -177,6 +177,9 @@ pub struct ShapeDecl {
     /// How deep its deepest value is, as the machine counts a value: 1
     /// more than its deepest field ([`Checked::depth`]).
     pub depth: u32,
+    /// Non-library files where this shape is in scope (either declared locally,
+    /// brought in via `use` / re-export / alias, or built-in and unshadowed).
+    pub in_files: Vec<FileId>,
 }
 
 /// `resource client|server <name>: <Type>`: a value a host hands in.

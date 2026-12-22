@@ -168,12 +168,12 @@ fn a_call_with_named_arguments_and_a_choice() {
 fn a_use_brings_in_names_from_a_path() {
     let file = clean("use product, purchase from \"nux/store\"\n");
     let [declared] = file.uses.as_slice() else { panic!() };
-    let names: Vec<&str> = declared.names.iter().map(|name| name.text.as_str()).collect();
+    let names: Vec<&str> = declared.names.iter().map(|name| name.name.text.as_str()).collect();
     assert_eq!(names, ["product", "purchase"]);
-    assert_eq!(declared.names[1].span, span(1, 14, 1, 22));
+    assert_eq!(declared.names[1].name.span, span(1, 14, 1, 22));
     assert_eq!(declared.from.text, "nux/store");
-    assert_eq!(declared.from.span, span(1, 28, 1, 41));
-    assert_eq!(declared.span, span(1, 1, 1, 41));
+    assert_eq!(declared.from.span, span(1, 28, 1, 39));
+    assert_eq!(declared.span, span(1, 1, 1, 39));
 }
 
 #[test]

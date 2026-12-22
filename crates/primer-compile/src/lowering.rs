@@ -1373,68 +1373,197 @@ impl Lowering {
         let Some(root_file) = self.parsed_sources().iter().find(|p| p.path == file_path) else {
             return Vec::new();
         };
-        let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
         let mut emitted_names: BTreeSet<String> = BTreeSet::new();
         let mut out: Vec<String> = Vec::new();
 
         // Collect local styles first (with their transitive bases).
         for decl in &root_file.file.declarations {
             if let Declaration::Style(style) = decl {
-                self.emit_style_with_bases(file_path, &style.name.text, &mut visited, &mut emitted_names, &mut out);
+                let mut stack = BTreeSet::new();
+                self.emit_style_binding(
+                    file_path,
+                    &style.name.text,
+                    &style.name.text,
+                    &mut stack,
+                    &mut emitted_names,
+                    &mut out,
+                );
             }
         }
-        // Collect imported styles from `use ... from "..."`.
+        // Collect imported styles from `use ... [as ...] from "..."`, preserving
+        // local aliases and following `export use` re-exports + relative paths.
         for used in &root_file.file.uses {
-            let from_path = strip_nux_suffix(&used.from.text);
+            let Some(from_path) = self.resolve_use_target(file_path, &used.from.text) else {
+                continue;
+            };
             for item in &used.names {
-                self.emit_style_with_bases(from_path, &item.name.text, &mut visited, &mut emitted_names, &mut out);
+                let mut stack = BTreeSet::new();
+                self.emit_style_binding(
+                    &from_path,
+                    &item.name.text,
+                    &item.local().text,
+                    &mut stack,
+                    &mut emitted_names,
+                    &mut out,
+                );
             }
         }
         out
     }
 
-    fn emit_style_with_bases(
+    fn resolve_use_target(&self, from_file: &str, raw_spec: &str) -> Option<String> {
+        let spec = strip_nux_suffix(raw_spec);
+        if spec.starts_with("./") || spec.starts_with("../") {
+            let mut parts: Vec<&str> = match from_file.rsplit_once('/') {
+                Some((dir, _)) => dir.split('/').filter(|s| !s.is_empty()).collect(),
+                None => Vec::new(),
+            };
+            for seg in spec.split('/') {
+                match seg {
+                    "" => return None,
+                    "." => continue,
+                    ".." => {
+                        parts.pop()?;
+                    }
+                    other => parts.push(other),
+                }
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            let joined = parts.join("/");
+            return self
+                .parsed_sources()
+                .iter()
+                .find(|p| p.path == joined)
+                .map(|p| p.path.clone());
+        }
+        self.parsed_sources()
+            .iter()
+            .find(|p| p.path == spec)
+            .map(|p| p.path.clone())
+    }
+
+    fn resolve_style_decl(
         &self,
         file_path: &str,
         style_name: &str,
+        allow_private: bool,
         visited: &mut BTreeSet<(String, String)>,
+    ) -> Option<(String, usize)> {
+        if !visited.insert((file_path.to_owned(), style_name.to_owned())) {
+            return None;
+        }
+        let parsed = self.parsed_sources().iter().find(|p| p.path == file_path)?;
+        let explicit_exports = parsed.file.has_explicit_exports();
+        for (decl_idx, decl) in parsed.file.declarations.iter().enumerate() {
+            if let Declaration::Style(style) = decl
+                && style.name.text == style_name
+            {
+                if allow_private || !explicit_exports || parsed.file.is_declaration_exported(decl_idx) {
+                    return Some((file_path.to_owned(), decl_idx));
+                }
+                return None;
+            }
+        }
+        for used in &parsed.file.uses {
+            if !allow_private && !used.exported {
+                continue;
+            }
+            if let Some(item) = used.names.iter().find(|n| n.local().text == style_name)
+                && let Some(target_file) = self.resolve_use_target(file_path, &used.from.text)
+            {
+                return self.resolve_style_decl(&target_file, &item.name.text, false, visited);
+            }
+        }
+        None
+    }
+
+    fn emit_style_binding(
+        &self,
+        lookup_file: &str,
+        lookup_name: &str,
+        emit_name: &str,
+        stack: &mut BTreeSet<(String, String)>,
         emitted_names: &mut BTreeSet<String>,
         out: &mut Vec<String>,
-    ) {
-        let key = (file_path.to_owned(), style_name.to_owned());
-        if !visited.insert(key) {
-            return;
+    ) -> bool {
+        if emitted_names.contains(emit_name) {
+            return true;
         }
-        let Some(parsed) = self.parsed_sources().iter().find(|p| p.path == file_path) else {
-            return;
+        let mut resolve_seen = BTreeSet::new();
+        let Some((decl_file, decl_idx)) =
+            self.resolve_style_decl(lookup_file, lookup_name, true, &mut resolve_seen)
+        else {
+            return false;
         };
-        let Some(style) = parsed.file.declarations.iter().find_map(|d| match d {
-            Declaration::Style(s) if s.name.text == style_name => Some(s),
-            _ => None,
-        }) else {
-            return;
+        if !stack.insert((decl_file.clone(), emit_name.to_owned())) {
+            return false;
+        }
+        let Some(parsed) = self.parsed_sources().iter().find(|p| p.path == decl_file) else {
+            return false;
         };
-        if let Some(base) = &style.from {
-            // Base may be local in `file_path` or imported into `file_path`.
-            let local_base = parsed.file.declarations.iter().any(|d| matches!(d, Declaration::Style(s) if s.name.text == base.text));
-            if local_base {
-                self.emit_style_with_bases(file_path, &base.text, visited, emitted_names, out);
+        let Some(Declaration::Style(style)) = parsed.file.declarations.get(decl_idx) else {
+            return false;
+        };
+        let base_emit_name = if let Some(base) = &style.from {
+            let local_base = parsed
+                .file
+                .declarations
+                .iter()
+                .any(|d| matches!(d, Declaration::Style(s) if s.name.text == base.text));
+            let base_name = if local_base {
+                self.emit_style_binding(
+                    &decl_file,
+                    &base.text,
+                    &base.text,
+                    stack,
+                    emitted_names,
+                    out,
+                );
+                base.text.clone()
             } else if let Some((used, item)) = parsed.file.uses.iter().find_map(|u| {
                 u.names
                     .iter()
                     .find(|n| n.local().text == base.text)
                     .map(|n| (u, n))
             }) {
-                let base_file = strip_nux_suffix(&used.from.text);
-                self.emit_style_with_bases(base_file, &item.name.text, visited, emitted_names, out);
-            }
-        }
-        if emitted_names.insert(style.name.text.clone())
+                if let Some(base_file) = self.resolve_use_target(&decl_file, &used.from.text) {
+                    let candidate = item.local().text.clone();
+                    self.emit_style_binding(
+                        &base_file,
+                        &item.name.text,
+                        &candidate,
+                        stack,
+                        emitted_names,
+                        out,
+                    );
+                    candidate
+                } else {
+                    base.text.clone()
+                }
+            } else {
+                base.text.clone()
+            };
+            Some(base_name)
+        } else {
+            None
+        };
+        if emitted_names.insert(emit_name.to_owned())
             && let Some((start, end)) = byte_range(&parsed.source, style.span)
             && let Some(slice) = parsed.source.get(start..end)
         {
-            out.push(slice.to_owned());
+            let header = match base_emit_name {
+                Some(base) => format!("style {emit_name} from {base}"),
+                None => format!("style {emit_name}"),
+            };
+            let rewritten = match slice.find('\n') {
+                Some(nl) => format!("{header}{}", &slice[nl..]),
+                None => header,
+            };
+            out.push(rewritten);
         }
+        true
     }
 
     /// Returns `target` first, followed by every other element in the same

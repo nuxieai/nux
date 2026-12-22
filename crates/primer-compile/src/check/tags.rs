@@ -396,7 +396,7 @@ impl<'a> Checker<'a> {
         named: &mut Named<'a>,
     ) {
         let path = self.tag_path(declared);
-        let Some(fields) = self.tags.get(declared).map(|info| info.fields.clone()) else { return };
+        let Some((canonical_tag, fields)) = self.tags.get(declared).map(|info| (info.syntax.name.text.as_str(), info.fields.clone())) else { return };
         let tag = element.tag.text.as_str();
         let mut takes: Vec<&'a str> = std::iter::once(words::ID).chain(fields.iter().map(|field| field.name)).collect(); // unmetered: the attributes its library declares
         let own_takes_said = listed(&takes, "and", |name| format!("`{name}`"));
@@ -438,7 +438,7 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if let Some(field) = fields.iter().find(|field| field.name == name) { // unmetered: the attributes its library declares
-                if let Some(value) = self.check_host_field_value(file, component, declared, path, tag, field, &attribute.value) {
+                if let Some(value) = self.check_host_field_value(file, component, declared, path, canonical_tag, field, &attribute.value) {
                     attributes.push(HostTagAttribute { span: attribute.span, name: name.to_string(), value });
                 }
                 continue;
@@ -492,7 +492,7 @@ impl<'a> Checker<'a> {
         }
         // Children beneath a host tag: currently none of the host tags hold
         // child tags, so any line beneath one is refused (`tag.inside`).
-        let holds: Vec<&'a str> = self.tags.iter().filter(|other| other.inside.contains(&tag)).map(|other| other.syntax.name.text.as_str()).collect(); // unmetered: the tags the shipped libraries declare
+        let holds: Vec<&'a str> = self.tags.iter().filter(|other| other.inside.contains(&canonical_tag)).map(|other| other.syntax.name.text.as_str()).collect(); // unmetered: the tags the shipped libraries declare
         for node in self.meter.each(&element.children) {
             let (at, word) = super::view::node_word(node);
             let holds_said = if holds.is_empty() { "holds nothing".to_string() } else { format!("holds only {}", listed(&holds, "and", |name| format!("`{name}`s"))) };
@@ -507,7 +507,7 @@ impl<'a> Checker<'a> {
         if let Some(info) = self.components.get_mut(component) {
             info.host_tags.push(HostTagDecl {
                 span: element.span,
-                tag: element.tag.clone(),
+                tag: syn::Name { text: canonical_tag.to_owned(), span: element.tag.span },
                 library: path.to_string(),
                 host: host.to_string(),
                 boxed,
@@ -1069,6 +1069,7 @@ impl<'a> Checker<'a> {
         let path = self.tag_path(declared);
         let info = self.tags.get(declared)?;
         let TagKind::Engine(engine) = info.kind else { return None };
+        let canonical_tag = info.syntax.name.text.as_str();
         let fields = info.fields.clone();
         let tag = element.tag.text.as_str();
         let takes: Vec<&'a str> = std::iter::once(words::ID).chain(fields.iter().map(|field| field.name)).collect(); // unmetered: the attributes its library declares
@@ -1124,7 +1125,7 @@ impl<'a> Checker<'a> {
                 self.refuse(file, attribute.name.span, ids::TAG_ATTRIBUTE, message, attribute_fix());
                 continue;
             };
-            let own = own_kind(path, tag, name);
+            let own = own_kind(path, canonical_tag, name);
             let value = &attribute.value;
             match &field.is {
                 TagType::Number => {
@@ -1149,7 +1150,7 @@ impl<'a> Checker<'a> {
                 }
                 TagType::Choice(choices) => {
                     let chosen = match &value.kind {
-                        syn::ExprKind::Text(word) => choices.iter().find(|choice| **choice == word.as_str()).and_then(|word| choice_value(path, tag, name, choices, word)), // unmetered: the words of a choice its library declares
+                        syn::ExprKind::Text(word) => choices.iter().find(|choice| **choice == word.as_str()).and_then(|word| choice_value(path, canonical_tag, name, choices, word)), // unmetered: the words of a choice its library declares
                         _ => None,
                     };
                     match chosen {
@@ -1179,11 +1180,11 @@ impl<'a> Checker<'a> {
         }
         // The tags beneath it: each a tag whose `inside=` names it.
         let mut children = Vec::new();
-        let holds: Vec<&'a str> = self.tags.iter().filter(|other| other.inside.contains(&tag)).map(|other| other.syntax.name.text.as_str()).collect(); // unmetered: the tags the shipped libraries declare
+        let holds: Vec<&'a str> = self.tags.iter().filter(|other| other.inside.contains(&canonical_tag)).map(|other| other.syntax.name.text.as_str()).collect(); // unmetered: the tags the shipped libraries declare
         for node in self.meter.each(&element.children) {
             let (at, word) = super::view::node_word(node);
             let child = match node {
-                syn::Node::Element(child) => self.library_tag_of(component, child).filter(|child| self.tags.get(*child).is_some_and(|info| info.inside.contains(&tag))).map(|declared| (declared, child)),
+                syn::Node::Element(child) => self.library_tag_of(component, child).filter(|child| self.tags.get(*child).is_some_and(|info| info.inside.contains(&canonical_tag))).map(|declared| (declared, child)),
                 _ => None,
             };
             let Some((child_declared, child)) = child else {
@@ -1212,7 +1213,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         self.meter.charge(engine.len());
-        Some((TagDecl { span: element.span, tag: element.tag.clone(), id, engine: engine.to_string(), declared, settings, joins: Vec::new(), children }, target))
+        Some((TagDecl { span: element.span, tag: syn::Name { text: canonical_tag.to_owned(), span: element.tag.span }, id, engine: engine.to_string(), declared, settings, joins: Vec::new(), children }, target))
     }
 
     /// A tag's setting that is not written out as its type says

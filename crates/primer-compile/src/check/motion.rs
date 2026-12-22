@@ -88,6 +88,10 @@ enum AnimationAttr {
 pub(super) struct KeyframesInfo<'a> {
     pub(super) file: usize,
     pub(super) syntax: &'a syn::Keyframes,
+    /// Whether this block is visible outside its declaring file/package.
+    pub(super) exported: bool,
+    /// Whether this block is visible to other files within its owning package.
+    pub(super) package_visible: bool,
     /// The block checked ([`Checker::keyframes_blocks`]): none when
     /// anything in it was refused, so an `animation=` that names it is not
     /// refused again.
@@ -99,6 +103,10 @@ pub(super) struct KeyframesInfo<'a> {
 pub(super) struct HapticInfo<'a> {
     pub(super) file: usize,
     pub(super) syntax: &'a syn::Haptic,
+    /// Whether this declaration is visible outside its declaring file/package.
+    pub(super) exported: bool,
+    /// Whether this declaration is visible to other files within its owning package.
+    pub(super) package_visible: bool,
     /// The declaration checked ([`Checker::declare_haptic`]): none when
     /// anything in it was refused, so callers naming it are not refused again.
     pub(super) checked: Option<HapticDecl>,
@@ -134,7 +142,7 @@ struct Part<'t> {
 impl<'a> Checker<'a> {
     /// `keyframes name`: a block by its name, known in every file. A name
     /// another block has is refused at the later (`keyframes.twice`).
-    pub(super) fn declare_keyframes(&mut self, file: usize, keyframes: &'a syn::Keyframes) {
+    pub(super) fn declare_keyframes(&mut self, file: usize, keyframes: &'a syn::Keyframes, exported: bool, package_visible: bool) {
         let name = keyframes.name.text.as_str();
         self.meter.charge(name.len());
         if let Some(&first) = self.keyframes_names.get(name) {
@@ -148,12 +156,12 @@ impl<'a> Checker<'a> {
             return;
         }
         self.keyframes_names.insert(name, self.keyframes.len());
-        self.keyframes.push(KeyframesInfo { file, syntax: keyframes, checked: None });
+        self.keyframes.push(KeyframesInfo { file, syntax: keyframes, exported, package_visible, checked: None });
     }
 
     /// `haptic name = "success" [intensity=0.8]` or `haptic name\n  <pulses...>`:
     /// program-global haptic preset alias or reusable multi-pulse pattern.
-    pub(super) fn declare_haptic(&mut self, file: usize, haptic: &'a syn::Haptic) {
+    pub(super) fn declare_haptic(&mut self, file: usize, haptic: &'a syn::Haptic, exported: bool, package_visible: bool) {
         let name = haptic.name.text.as_str();
         self.meter.charge(name.len());
         if words::HAPTIC_PRESETS.contains(&name) {
@@ -185,7 +193,7 @@ impl<'a> Checker<'a> {
                 self.meter.charge(preset.text.len());
                 if !words::HAPTIC_PRESETS.contains(&preset.text.as_str()) {
                     let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
-                    let message = if self.haptic_names.contains_key(preset.text.as_str()) {
+                    let message = if self.visible_haptic_id(file, preset.text.as_str()).is_some() {
                         format!(
                             "`\"{}\"` is not a built-in haptic preset: a `{}` preset alias must reference one of the 11 built-in presets ({presets})",
                             preset.text,
@@ -259,7 +267,7 @@ impl<'a> Checker<'a> {
             }
         };
         self.haptic_names.insert(name, self.haptics.len());
-        self.haptics.push(HapticInfo { file, syntax: haptic, checked });
+        self.haptics.push(HapticInfo { file, syntax: haptic, exported, package_visible, checked });
     }
 
     /// Resolve a quoted preset name written in an action `haptic "<name>"` or
@@ -270,7 +278,7 @@ impl<'a> Checker<'a> {
         if words::HAPTIC_PRESETS.contains(&lit) {
             return Some((lit.to_string(), None));
         }
-        if let Some(&idx) = self.haptic_names.get(lit) {
+        if let Some(idx) = self.visible_haptic_id(file, lit) {
             let (decl_file, name_span, resolved) = {
                 let info = self.haptics.get(idx)?;
                 let resolved = match info.checked.as_ref() {
@@ -341,9 +349,9 @@ impl<'a> Checker<'a> {
         if !self.tags.iter().any(super::tags::TagInfo::has_keyable) { // unmetered: tags declared by shipped libraries
             return scoped;
         }
-        let record_blocks = |written: &'a str, blocks: &mut HashSet<&'a str>, has_blocks: &mut bool| {
+        let record_blocks = |comp_file: usize, written: &'a str, blocks: &mut HashSet<&'a str>, has_blocks: &mut bool| {
             for part in parts(written, Span::default(), false) { // unmetered: charged as the attribute text was read
-                if self.keyframes_names.contains_key(part.text) {
+                if self.visible_keyframes_id(comp_file, part.text).is_some() {
                     blocks.insert(part.text);
                     *has_blocks = true;
                 }
@@ -386,7 +394,7 @@ impl<'a> Checker<'a> {
                                 && let syn::ExprKind::Text(written) = &attr.value.kind
                             {
                                 self.meter.charge(written.len());
-                                record_blocks(written.as_str(), &mut blocks, &mut has_blocks);
+                                record_blocks(info.file, written.as_str(), &mut blocks, &mut has_blocks);
                             }
                         }
                         stack.extend(el.children.iter()); // unmetered: charged as popped above
@@ -416,7 +424,7 @@ impl<'a> Checker<'a> {
                                 && let syn::ExprKind::Text(written) = &attr.value.kind
                             {
                                 self.meter.charge(written.len());
-                                record_blocks(written.as_str(), &mut blocks, &mut has_blocks);
+                                record_blocks(info.file, written.as_str(), &mut blocks, &mut has_blocks);
                             }
                         }
                         for entry in self.meter.each(&line.entries) {
@@ -425,7 +433,7 @@ impl<'a> Checker<'a> {
                                     && let syn::ExprKind::Text(written) = &attr.value.kind
                                 {
                                     self.meter.charge(written.len());
-                                    record_blocks(written.as_str(), &mut blocks, &mut has_blocks);
+                                    record_blocks(info.file, written.as_str(), &mut blocks, &mut has_blocks);
                                 }
                             }
                         }
@@ -463,7 +471,7 @@ impl<'a> Checker<'a> {
                 .haptics
                 .first()
                 .and_then(|track| track.reference.as_ref())
-                .and_then(|target| self.haptic_names.get(target.text.as_str()).copied())
+                .and_then(|target| self.visible_haptic_id(file, target.text.as_str()))
                 .and_then(|idx| self.haptics.get(idx))
                 .and_then(|info| info.checked.as_ref())
                 .is_some_and(|decl| matches!(decl.body, HapticDeclBody::Pattern { timed: true, .. })),
@@ -557,7 +565,7 @@ impl<'a> Checker<'a> {
         }
         if let Some(target) = &first.reference {
             self.meter.charge(target.text.len());
-            let Some(&idx) = self.haptic_names.get(target.text.as_str()) else {
+            let Some(idx) = self.visible_haptic_id(file, target.text.as_str()) else {
                 if self.tops_lost || self.broken_tops.contains(target.text.as_str()) {
                     return (None, true);
                 }
@@ -1361,7 +1369,7 @@ impl<'a> Checker<'a> {
     fn key_value(&mut self, file: usize, property: &str, value: &'a syn::Expr) -> Option<Keyed> {
         let takes = words::takes(property)?;
         let written = match &value.kind {
-            syn::ExprKind::Name(word) => self.word_value(takes, word).is_some(),
+            syn::ExprKind::Name(word) => self.word_value(file, takes, word).is_some(),
             syn::ExprKind::Call { .. } => syn::is_light_dark(value),
             syn::ExprKind::Number(_) | syn::ExprKind::Percent(_) | syn::ExprKind::Color(_) | syn::ExprKind::Text(_) => true,
             syn::ExprKind::None if matches!(takes, words::Takes::Shadow | words::Takes::Filter | words::Takes::BackdropFilter) => true,
@@ -1378,7 +1386,7 @@ impl<'a> Checker<'a> {
         // another in dark is refused as it varies, the refusal it would get
         // written in quotes, rather than sent to quotes first.
         let bare = match &value.kind {
-            syn::ExprKind::Name(word) => self.word_value(takes, word),
+            syn::ExprKind::Name(word) => self.word_value(file, takes, word),
             syn::ExprKind::Call { .. } if syn::is_light_dark(value) => {
                 let before = self.refusals.len();
                 let shown = self.color_form(file, property, takes, value);
@@ -2433,7 +2441,7 @@ impl<'a> Checker<'a> {
                 },
                 // A block's name the author declared wins over Nux's own
                 // curve words while no name is read; CSS's own do not.
-                _ if name.is_none() && NUX_CURVES.contains(&word.to_ascii_lowercase().as_str()) && self.keyframes_names.contains_key(word) => {
+                _ if name.is_none() && NUX_CURVES.contains(&word.to_ascii_lowercase().as_str()) && self.visible_keyframes_id(file, word).is_some() => {
                     name = Some(part);
                     None
                 }
@@ -2489,7 +2497,7 @@ impl<'a> Checker<'a> {
             }
             return None;
         };
-        let Some(&index) = self.keyframes_names.get(name.text) else {
+        let Some(index) = self.visible_keyframes_id(file, name.text) else {
             // A line the reader refused may have declared it.
             if !self.tops_lost && !self.broken_tops.contains(name.text) {
                 let message = format!("no `{}` block is named `{}`", words::KEYFRAMES, name.text);

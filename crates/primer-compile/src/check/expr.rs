@@ -1195,7 +1195,7 @@ impl<'a> Checker<'a> {
                     if checker.foreign(cx.file(), name, || crate::foreign::name(name, span, None)) {
                         return Unknown::Answered;
                     }
-                    if checker.token_names.contains_key(name) {
+                    if checker.visible_token(cx.file(), name).is_some() {
                         let (message, fix) = checker.theme_color_read(cx, name);
                         return Unknown::Whole(message, fix);
                     }

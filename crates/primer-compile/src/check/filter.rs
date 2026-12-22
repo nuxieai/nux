@@ -153,7 +153,7 @@ impl<'a> Checker<'a> {
                 None => Err(Hue::Hex),
             };
         }
-        if let Some(token) = self.token_names.get(color).and_then(|&token| self.tokens.get(token)) {
+        if let Some((_, token)) = self.visible_token(file, color) {
             let token = token.syntax;
             let light = token.light.text.clone();
             let dark = token.dark.as_ref().map_or_else(|| light.clone(), |dark| dark.text.clone());

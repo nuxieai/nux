@@ -262,32 +262,33 @@ impl SemVerComp {
         Some(Self::Exact(SemVer::parse(s)?))
     }
 
+    fn req_version(&self) -> Option<&SemVer> {
+        match self {
+            Self::Any => None,
+            Self::Caret(r)
+            | Self::Tilde(r)
+            | Self::Exact(r)
+            | Self::Gt(r)
+            | Self::Ge(r)
+            | Self::Lt(r)
+            | Self::Le(r) => Some(r),
+        }
+    }
+
     fn matches(&self, v: &SemVer) -> bool {
         match self {
-            Self::Any => v.prerelease.is_none(),
+            Self::Any => true,
             Self::Exact(req) => v.cmp_precedence(req) == std::cmp::Ordering::Equal,
             Self::Gt(req) => v.cmp_precedence(req) == std::cmp::Ordering::Greater,
             Self::Ge(req) => v.cmp_precedence(req) != std::cmp::Ordering::Less,
             Self::Lt(req) => v.cmp_precedence(req) == std::cmp::Ordering::Less,
             Self::Le(req) => v.cmp_precedence(req) != std::cmp::Ordering::Greater,
             Self::Tilde(req) => {
-                if v.prerelease.is_some()
-                    && (req.prerelease.is_none()
-                        || (v.major, v.minor, v.patch) != (req.major, req.minor, req.patch))
-                {
-                    return false;
-                }
                 v.cmp_precedence(req) != std::cmp::Ordering::Less
                     && v.major == req.major
                     && v.minor == req.minor
             }
             Self::Caret(req) => {
-                if v.prerelease.is_some()
-                    && (req.prerelease.is_none()
-                        || (v.major, v.minor, v.patch) != (req.major, req.minor, req.patch))
-                {
-                    return false;
-                }
                 if v.cmp_precedence(req) == std::cmp::Ordering::Less {
                     return false;
                 }
@@ -319,6 +320,11 @@ pub fn is_valid_semver_req(raw: &str) -> bool {
 }
 
 /// Evaluates whether strict SemVer `version` satisfies SemVer requirement `req`.
+///
+/// Prerelease versions (`1.2.3-rc.1`) only match when at least one comparator in
+/// `req` explicitly specifies a prerelease on the same `(major, minor, patch)`
+/// tuple, preventing unrequested prereleases from matching ranges like
+/// `>=1.0.0, <2.0.0` or `*`.
 pub fn semver_matches(version: &str, req: &str) -> bool {
     let Some(parsed) = SemVer::parse(version) else {
         return false;
@@ -326,8 +332,25 @@ pub fn semver_matches(version: &str, req: &str) -> bool {
     if req.trim().is_empty() {
         return false;
     }
-    req.split(',')
-        .all(|part| SemVerComp::parse(part).is_some_and(|comp| comp.matches(&parsed)))
+    let mut comps = Vec::new();
+    for part in req.split(',') {
+        let Some(comp) = SemVerComp::parse(part) else {
+            return false;
+        };
+        comps.push(comp);
+    }
+    if parsed.prerelease.is_some() {
+        let opted_in = comps.iter().any(|comp| {
+            comp.req_version().is_some_and(|r| {
+                r.prerelease.is_some()
+                    && (r.major, r.minor, r.patch) == (parsed.major, parsed.minor, parsed.patch)
+            })
+        });
+        if !opted_in {
+            return false;
+        }
+    }
+    comps.iter().all(|comp| comp.matches(&parsed))
 }
 
 fn is_lowercase_sha256_hex(raw: &str) -> bool {
@@ -489,7 +512,10 @@ pub struct ProjectConfig {
     pub version: Option<u64>,
     pub required_capabilities: Option<Vec<String>>,
     pub dependencies: BTreeMap<String, DependencySpec>,
-    pub exports: BTreeMap<String, String>,
+    /// Explicit `[exports]` map on `[lib]` manifests: `None` when `[exports]` is
+    /// omitted (implicit export of all `.pr` files); `Some(map)` when `[exports]`
+    /// was explicitly declared (an empty map exports zero public modules).
+    pub exports: Option<BTreeMap<String, String>>,
     pub modules: BTreeMap<String, HostModuleConfig>,
     pub signing_key_env: Option<String>,
     pub signing_key_id: Option<String>,
@@ -661,14 +687,21 @@ impl ProjectConfig {
                 opt_str(spec.sha256.as_deref()),
             );
         }
-        out.push_str("},\"exports\":{");
-        for (idx, (subpath, target)) in self.exports.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
+        out.push_str("},\"exports\":");
+        match &self.exports {
+            None => out.push_str("null"),
+            Some(exports) => {
+                out.push('{');
+                for (idx, (subpath, target)) in exports.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{}:{}", json_string(subpath), json_string(target));
+                }
+                out.push('}');
             }
-            let _ = write!(out, "{}:{}", json_string(subpath), json_string(target));
         }
-        out.push_str("},\"modules\":{");
+        out.push_str(",\"modules\":{");
         for (idx, (tag, module)) in self.modules.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
@@ -985,6 +1018,9 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
         if saw_signing_section {
             return Err("`nux.toml`: `[signing]` is only allowed in `[app]` manifests, not `[lib]`".to_owned());
         }
+        if saw_exports_section && cfg.exports.is_none() {
+            cfg.exports = Some(BTreeMap::new());
+        }
         return Ok(cfg);
     }
 
@@ -1286,7 +1322,8 @@ fn apply_section_entry(
             cfg.dependencies.insert(key.to_owned(), spec);
         }
         Section::Exports => {
-            if cfg.exports.len() >= MAX_EXPORTS {
+            let exports = cfg.exports.get_or_insert_with(BTreeMap::new);
+            if exports.len() >= MAX_EXPORTS {
                 return Err(format!(
                     "`nux.toml` line {line_no}: `[exports]` exceeds the maximum of {MAX_EXPORTS} entries"
                 ));
@@ -1298,7 +1335,7 @@ fn apply_section_entry(
             }
             let raw_target = parse_toml_string(raw_val, line_no)?;
             let target = normalize_export_target(key, &raw_target, line_no)?;
-            cfg.exports.insert(key.to_owned(), target);
+            exports.insert(key.to_owned(), target);
         }
         Section::Host => match key {
             "hatches" => {
@@ -2745,9 +2782,10 @@ host = "nuxie/workspace@1"
         assert_eq!(cfg.name.as_deref(), Some("workspace/ui"));
         assert_eq!(cfg.package_version.as_deref(), Some("1.2.3-rc.1"));
         assert_eq!(cfg.host.as_deref(), Some("nuxie/workspace@1"));
-        assert_eq!(cfg.exports.get(".").map(String::as_str), Some("main.pr"));
+        let exports = cfg.exports.as_ref().expect("explicit exports");
+        assert_eq!(exports.get(".").map(String::as_str), Some("main.pr"));
         assert_eq!(
-            cfg.exports.get("easing").map(String::as_str),
+            exports.get("easing").map(String::as_str),
             Some("src/easing.pr")
         );
         assert_eq!(
@@ -2759,11 +2797,23 @@ host = "nuxie/workspace@1"
             })
         );
 
-        // Portable pure library omits `host`.
+        // Portable pure library omits `host` and `[exports]` (`None` = implicit exports).
         let pure = "[lib]\nname = \"panelkit\"\nversion = \"0.1.0\"\n";
         let pure_cfg = parse_project_config(pure).expect("pure lib");
         assert_eq!(pure_cfg.kind, ProjectKind::Lib);
         assert_eq!(pure_cfg.host, None);
+        assert_eq!(pure_cfg.exports, None);
+
+        // Explicitly empty `[exports]` is preserved as `Some(empty)` (zero public exports).
+        let empty_exports = "[lib]\nname = \"panelkit\"\nversion = \"0.1.0\"\n[exports]\n";
+        let empty_cfg = parse_project_config(empty_exports).expect("empty exports lib");
+        assert_eq!(empty_cfg.exports, Some(BTreeMap::new()));
+
+        // Prerelease opt-in semantics across comparison ranges.
+        assert!(!semver_matches("2.0.0-rc.1", ">=1.0.0, <2.0.0"));
+        assert!(!semver_matches("1.5.0-alpha.1", ">=1.0.0, <2.0.0"));
+        assert!(semver_matches("1.2.3-alpha.2", ">=1.2.3-alpha.1, <2.0.0"));
+        assert!(!semver_matches("1.2.4-alpha.1", ">=1.2.3-alpha.1, <2.0.0"));
 
         // Mutually exclusive `[app]` + `[lib]`, missing required `[lib]` keys, forbidden sections on `[lib]`.
         assert!(parse_project_config("[app]\nroot = \"main\"\n[lib]\nname = \"a\"\nversion = \"1.0.0\"\n").is_err());
@@ -3278,7 +3328,7 @@ key_id = "acme-2026"
                 r#""budget":"desktop","hostHatches":true,"targets":["web:web","macos:direct"],"#,
                 r#""version":42,"requiredCapabilities":["nux/app.camera"],"#,
                 r#""dependencies":{"panelkit":{"path":"../shared","version":"^1.0.0","sha256":null}},"#,
-                r#""exports":{},"modules":{"mini-view":{"web":"./mini.mjs","apple":null},"#,
+                r#""exports":null,"modules":{"mini-view":{"web":"./mini.mjs","apple":null},"#,
                 r#""nuxie-canvas":{"web":"./canvas.mjs","apple":"CanvasHost"}},"#,
                 r#""signingKeyEnv":"NUX_SIGNING_KEY","signingKeyId":"acme-2026"}}"#
             )

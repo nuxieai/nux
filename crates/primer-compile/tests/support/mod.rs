@@ -438,7 +438,7 @@ pub fn placeholders(program: &Checked) -> Vec<String> {
     for EnumDecl { values: _, set: _ } in enums {}
     // Past `values`, a set holds only the index of them the crate keeps.
     for EnumSet { values: _, .. } in sets {}
-    for ShapeDecl { file: _, span: _, name, label: _, fields, holds_entry: _, depth: _ } in shapes {
+    for ShapeDecl { file: _, span: _, name, label: _, fields, holds_entry: _, depth: _, in_files: _ } in shapes {
         walk.fields(&format!("shape {}", name.text), fields);
     }
     for ResourceDecl { file: _, span: _, name, ty, from: _, capability: _ } in resources {
