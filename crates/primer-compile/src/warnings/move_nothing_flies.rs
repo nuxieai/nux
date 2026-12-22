@@ -126,7 +126,7 @@ pub(crate) const KIND: Kind = Kind {
     id: "move.nothing_flies",
     rule: "A `custom` row flies elements sharing `shared-element=` or runs `animation-timeline=\"-primer-presentation\"` choreography. A `custom` component with neither fades in, as a `fade` row shows it.",
     fix: "Write `\"fade\"`, or add `shared-element=` or `animation-timeline=\"-primer-presentation\"`.",
-    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "\"custom\"", nth: 0 }, assets: &[] },
+    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "\"custom\"", nth: 0 }, assets: &[], targets: &[] },
     quiet: &[File { path: "main.pr", text: QUIET }],
 };
 

@@ -149,6 +149,9 @@ pub struct Checked {
     pub needs_server: bool,
     /// Structural admission budget under which this program was checked (`CheckOptions::budget`).
     pub budget: primer_plan::AdmissionBudget,
+    /// Declared deployment targets from `nux.toml` `[experience].targets`
+    /// (`CheckOptions::targets`), empty when omitted or unset.
+    pub targets: Vec<String>,
     /// The steps of each `send server` that has lines beneath it, in the
     /// order the sends are declared: what the server program is written
     /// from ([`StepsDecl`]).

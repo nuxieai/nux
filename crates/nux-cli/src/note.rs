@@ -161,6 +161,10 @@ pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &d
         .as_ref()
         .map(|c| c.modules.keys().cloned().collect())
         .unwrap_or_default();
+    let targets: Vec<String> = config
+        .as_ref()
+        .and_then(|c| c.targets.clone())
+        .unwrap_or_default();
     let root_name = asked
         .root
         .or_else(|| config.and_then(|c| c.root))
@@ -179,6 +183,7 @@ pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &d
         budget,
         allow_hatches,
         &host_modules,
+        &targets,
         false,
         None,
         false,

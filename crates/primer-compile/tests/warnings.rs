@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use primer_compile::refusals::{self, Edit, File, Mark, Place, Refusal, Refused, Stage};
 use primer_compile::syntax::{Pos, Span};
 use primer_compile::warnings::{self, Example, Kind, Warning, Warnings};
-use primer_compile::{Header, check_in, emit_with_names, emit_with_server, emit_with_warnings};
+use primer_compile::{CheckOptions, Header, check_in, check_with_options, emit_with_names, emit_with_server, emit_with_warnings};
 
 const HEADER: Header<'static> = Header { app: "app", experience: "warnings", version: 1 };
 
@@ -221,7 +221,12 @@ fn marked(files: &[File], mark: &Mark) -> Option<Span> {
 /// refused it.
 fn warned(files: &[File], example: &Example) -> Result<Warnings, String> {
     let handed = handed(files);
-    let program = check_in(&handed, example.assets, &[], example.root).map_err(|refused| format!("refused: {}", refused.text(&handed)))?;
+    let program = check_with_options(
+        &handed,
+        CheckOptions { assets: example.assets, targets: example.targets, ..CheckOptions::default() },
+        example.root,
+    )
+    .map_err(|refused| format!("refused: {}", refused.text(&handed)))?;
     let (written, warnings) = emit_with_warnings(&program, &handed, &HEADER);
     written.map_err(|refused| format!("refused: {}", refused.text(&handed)))?;
     Ok(warnings)
@@ -304,7 +309,7 @@ fn a_row_no_finder_earns_is_found_out() {
         id: "foreign.semicolon",
         rule: "A rule.",
         fix: "A fix.",
-        warned: Example { files: &[File { path: "main.pr", text: MAIN }], root: "main", at: Mark { file: "main", text: "plan", nth: 0 }, assets: &[] },
+        warned: Example { files: &[File { path: "main.pr", text: MAIN }], root: "main", at: Mark { file: "main", text: "plan", nth: 0 }, assets: &[], targets: &[] },
         quiet: &[File { path: "main.pr", text: QUIET }],
     };
     let problems = table_problems(&[row, row]);
@@ -1473,4 +1478,101 @@ component Home
         hk_w.warnings.iter().any(|w| w.id == "system.fake_os_sheet"),
         "HealthKit 'Would Like to Access Your Health Data' sheet must trigger system.fake_os_sheet: {hk_w:#?}"
     );
+}
+
+#[test]
+fn target_web_only_warns_only_on_native_only_targets() {
+    let src = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+style TabularLabel
+  font-variant-numeric=\"tabular-nums\"
+
+keyframes inset_pulse
+  0% box-shadow=\"inset 0 1 2 #00000040\"
+  100% box-shadow=\"inset 0 2 4 #00000080\"
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+
+component Home
+  props
+    close: action
+  state hovering = false
+  action on_hover(active: boolean)
+    hovering = active
+  action on_key(k: string)
+    hovering = k == \"Escape\"
+  action on_dbl
+    close
+  view
+    column
+      column id=\"tip\" popover=\"auto\" box-shadow=\"inset 0 1 2 #00000040\" animation=\"inset_pulse 200ms\"
+        text \"123\" class=TabularLabel
+        text \"Normal\" font-variant-numeric=\"normal\"
+      button popovertarget=\"tip\" commandfor=\"tip\" command=\"toggle-popover\" hover=on_hover dblclick=on_dbl key=on_key press=close
+        text \"Open\"
+";
+    let files = [("main.pr", src)];
+
+    // 1. Omitted targets (default): zero target.web_only warnings.
+    let prog_default = check_with_options(&files, CheckOptions::default(), "main").unwrap();
+    let (res, w_default) = emit_with_warnings(&prog_default, &files, &HEADER);
+    res.unwrap();
+    assert!(
+        w_default.warnings.iter().all(|w| w.id != "target.web_only"),
+        "omitted targets must not emit target.web_only: {w_default:#?}"
+    );
+
+    // 2. Native + web targets: zero target.web_only warnings.
+    let prog_mixed = check_with_options(
+        &files,
+        CheckOptions { targets: &["ios:apple_app_store", "web:web"], ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap();
+    let (res, w_mixed) = emit_with_warnings(&prog_mixed, &files, &HEADER);
+    res.unwrap();
+    assert!(
+        w_mixed.warnings.iter().all(|w| w.id != "target.web_only"),
+        "targets including web:web must not emit target.web_only: {w_mixed:#?}"
+    );
+
+    // 3. Native-only targets: warns on popover, popovertarget, commandfor,
+    //    font-variant-numeric (from style, not "normal"), inset box-shadow
+    //    (inline + keyframes), dblclick, and key — never on native-supported hover.
+    let prog_native = check_with_options(
+        &files,
+        CheckOptions { targets: &["ios:apple_app_store", "android:google_play"], ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap();
+    let (res, w_native) = emit_with_warnings(&prog_native, &files, &HEADER);
+    res.unwrap();
+    let web_only: Vec<&Warning> = w_native.warnings.iter().filter(|w| w.id == "target.web_only").collect();
+    assert!(web_only.iter().any(|w| w.message.contains("`popover`")), "{web_only:#?}");
+    assert!(web_only.iter().any(|w| w.message.contains("`popovertarget`")), "{web_only:#?}");
+    assert!(web_only.iter().any(|w| w.message.contains("`commandfor`")), "{web_only:#?}");
+    assert!(web_only.iter().any(|w| w.message.contains("`font-variant-numeric`")), "{web_only:#?}");
+    assert!(web_only.iter().any(|w| w.message.contains("`box-shadow` with `inset`")), "{web_only:#?}");
+    assert!(web_only.iter().any(|w| w.message.contains("`dblclick=`")), "{web_only:#?}");
+    assert!(web_only.iter().any(|w| w.message.contains("`key=`")), "{web_only:#?}");
+    assert!(
+        web_only.iter().all(|w| !w.message.contains("`hover=`")),
+        "hover is supported natively and must not warn: {web_only:#?}"
+    );
+    // Exactly one font-variant-numeric warning (the style line; "normal" is quiet).
+    let numeric_count = web_only.iter().filter(|w| w.message.contains("`font-variant-numeric`")).count();
+    assert_eq!(numeric_count, 1, "expected exactly 1 font-variant-numeric warning: {web_only:#?}");
 }

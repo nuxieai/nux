@@ -97,7 +97,7 @@ pub(crate) const KIND: Kind = Kind {
     id: "svg.group_opacity",
     rule: "`opacity` on a `g` fades each part under it on its own, and on a shape with both a fill and a stroke it fades each of them on its own, so where they overlap the one beneath shows through.",
     fix: "Put the `opacity` on each part that does not overlap another, or give the parts colors that already hold their fade, such as `fill-opacity=0.5`, where they overlap.",
-    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "opacity=0.5", nth: 0 }, assets: &[] },
+    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "opacity=0.5", nth: 0 }, assets: &[], targets: &[] },
     quiet: &[File { path: "main.pr", text: QUIET }],
 };
 

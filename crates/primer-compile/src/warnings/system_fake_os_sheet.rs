@@ -96,6 +96,7 @@ pub(crate) const KIND: Kind = Kind {
             nth: 0,
         },
         assets: &[],
+        targets: &[],
     },
     quiet: &[File { path: "main.pr", text: QUIET }],
 };

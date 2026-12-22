@@ -460,9 +460,8 @@ pub enum Shown {
     /// its hex digits, once in light and once in dark where the color
     /// differs between them.
     Shadow(Colors),
-    /// An `inset` shadow (`profile = "app"` only), carrying the same canonical
-    /// `shadow::text` geometry/color without changing `primer-plan`'s outer
-    /// shadow parser for `profile = "experience"`.
+    /// An `inset` shadow, carrying the same canonical `shadow::text`
+    /// geometry/color alongside `PROP_APP_BOX_SHADOW_INSET`.
     InsetShadow(Colors),
     /// A CSS element `filter:` chain in canonical CSS text (once for light and
     /// once for dark when a `drop-shadow(...)` color differs by scheme).

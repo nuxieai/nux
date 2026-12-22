@@ -129,7 +129,7 @@ pub(crate) const KIND: Kind = Kind {
     id: "move.transfer_breaks",
     rule: "A `transferable` component is carried as one living instance only between two uses of it with the same `shared-element=`, each outside every other element that flies. Paired any other way, two copies fly and the arriving one starts fresh.",
     fix: "Use the component with the same `shared-element=` on both pages, outside every other element that flies, or remove `transferable` from it.",
-    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "transferable", nth: 0 }, assets: &[] },
+    warned: Example { files: &[File { path: "main.pr", text: WARNED }], root: "main", at: Mark { file: "main", text: "transferable", nth: 0 }, assets: &[], targets: &[] },
     quiet: &[File { path: "main.pr", text: QUIET }],
 };
 

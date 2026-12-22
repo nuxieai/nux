@@ -111,6 +111,7 @@ pub(crate) const KIND: Kind = Kind {
         root: "main",
         at: Mark { file: "main", text: "image \"\" width=40 height=40", nth: 0 },
         assets: EXAMPLE_ASSETS,
+        targets: &[],
     },
     quiet: &[File { path: "main.pr", text: QUIET }],
 };

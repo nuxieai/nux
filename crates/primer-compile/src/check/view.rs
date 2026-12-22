@@ -2041,10 +2041,10 @@ impl<'a> Checker<'a> {
         let mut animation_timeline_at = None;
         let mut animation_range_at = None;
         let mut app_hatch: Option<String> = None;
-        let mut app_popover: Option<String> = None;
-        let mut app_popover_target: Option<String> = None;
-        let mut app_command_for: Option<(String, Span)> = None;
-        let mut app_command: Option<(String, Span)> = None;
+        let mut app_popover: Option<(String, Span)> = None;
+        let mut app_popover_target: Option<(String, Span)> = None;
+        let mut app_command_for: Option<(String, Span, Span)> = None;
+        let mut app_command: Option<(String, Span, Span)> = None;
         let mut app_data_attrs: Vec<out::AppDataAttr> = Vec::new();
         let mut app_events: Vec<out::AppEventDecl> = Vec::new();
         let mut attributes = Vec::new();
@@ -2126,40 +2126,44 @@ impl<'a> Checker<'a> {
                 && is_host_module
                 && let Some(&ev_name) = words::app::HOST_MODULE_EVENTS.iter().find(|known| **known == name) // unmetered: five words
             {
-                if let Some(ev) = self.app_event(component, name, ev_name, Some(Ty::Text), &attribute.value) {
+                if let Some(ev) = self.app_event(component, attribute.span, ev_name, ev_name, Some(Ty::Text), &attribute.value) {
                     app_events.push(ev);
                 }
             } else if name == words::app::EVENT_HOVER {
-                if let Some(ev) = self.app_event(component, name, words::app::PLAN_EVENT_HOVER, Some(Ty::Boolean), &attribute.value) {
+                if let Some(ev) = self.app_event(component, attribute.span, words::app::EVENT_HOVER, words::app::PLAN_EVENT_HOVER, Some(Ty::Boolean), &attribute.value) {
                     app_events.push(ev);
                 }
             } else if name == words::app::EVENT_CONTEXTMENU {
-                if let Some(ev) = self.app_event(component, name, words::app::PLAN_EVENT_CONTEXTMENU, None, &attribute.value) {
+                if let Some(ev) = self.app_event(component, attribute.span, words::app::EVENT_CONTEXTMENU, words::app::PLAN_EVENT_CONTEXTMENU, None, &attribute.value) {
                     app_events.push(ev);
                 }
             } else if name == words::app::EVENT_DBLCLICK {
-                if let Some(ev) = self.app_event(component, name, words::app::PLAN_EVENT_DBLCLICK, None, &attribute.value) {
+                if let Some(ev) = self.app_event(component, attribute.span, words::app::EVENT_DBLCLICK, words::app::PLAN_EVENT_DBLCLICK, None, &attribute.value) {
                     app_events.push(ev);
                 }
             } else if name == words::app::EVENT_KEY {
-                if let Some(ev) = self.app_event(component, name, words::app::PLAN_EVENT_KEYDOWN, Some(Ty::Text), &attribute.value) {
+                if let Some(ev) = self.app_event(component, attribute.span, words::app::EVENT_KEY, words::app::PLAN_EVENT_KEYDOWN, Some(Ty::Text), &attribute.value) {
                     app_events.push(ev);
                 }
             } else if name == words::app::EVENT_KEYUP {
-                if let Some(ev) = self.app_event(component, name, words::app::PLAN_EVENT_KEYUP, Some(Ty::Text), &attribute.value) {
+                if let Some(ev) = self.app_event(component, attribute.span, words::app::EVENT_KEYUP, words::app::PLAN_EVENT_KEYUP, Some(Ty::Text), &attribute.value) {
                     app_events.push(ev);
                 }
             } else if !is_host_module && name == words::app::POPOVER {
-                app_popover = self.app_keyword_attr(file, name, words::app::POPOVER_MODES, &attribute.value);
+                if let Some(mode) = self.app_keyword_attr(file, name, words::app::POPOVER_MODES, &attribute.value) {
+                    app_popover = Some((mode, attribute.span));
+                }
             } else if !is_host_module && name == words::app::POPOVER_TARGET {
-                app_popover_target = self.app_nonempty_string_attr(file, name, &attribute.value);
+                if let Some(target_id) = self.app_nonempty_string_attr(file, name, &attribute.value) {
+                    app_popover_target = Some((target_id, attribute.span));
+                }
             } else if !is_host_module && name == words::app::COMMAND_FOR {
                 if let Some(target_id) = self.app_nonempty_string_attr(file, name, &attribute.value) {
-                    app_command_for = Some((target_id, attribute.name.span));
+                    app_command_for = Some((target_id, attribute.name.span, attribute.span));
                 }
             } else if !is_host_module && name == words::app::COMMAND {
                 if let Some(cmd) = self.app_keyword_attr(file, name, words::app::COMMAND_NAMES, &attribute.value) {
-                    app_command = Some((cmd, attribute.name.span));
+                    app_command = Some((cmd, attribute.name.span, attribute.span));
                 }
             } else if name == words::app::HATCH {
                 if self.allow_hatches {
@@ -2819,11 +2823,11 @@ impl<'a> Checker<'a> {
             let message = format!("this `{display_tag}` host module holds `{word}` beneath it, and a host module holds nothing");
             self.refuse(file, at, ids::CONTROL_CHILDREN, message, ids::CONTROL_CHILDREN.remedy());
         }
-        if let (Some((_, at)), None) = (&app_command, &app_command_for) {
+        if let (Some((_, at, _)), None) = (&app_command, &app_command_for) {
             let message = format!("`{}=` requires `{}=` on the same element", words::app::COMMAND, words::app::COMMAND_FOR);
             self.refuse(file, *at, ids::VIEW_UNKNOWN_ATTRIBUTE, message, ids::VIEW_UNKNOWN_ATTRIBUTE.remedy());
         }
-        if let (Some((_, at)), None) = (&app_command_for, &app_command) {
+        if let (Some((_, at, _)), None) = (&app_command_for, &app_command) {
             let message = format!("`{}=` requires `{}=` on the same element", words::app::COMMAND_FOR, words::app::COMMAND);
             self.refuse(file, *at, ids::VIEW_UNKNOWN_ATTRIBUTE, message, ids::VIEW_UNKNOWN_ATTRIBUTE.remedy());
         }
@@ -3195,13 +3199,33 @@ impl<'a> Checker<'a> {
                 has_haptics: loaded.cached.analysis.has_haptics,
             })
         });
+        let (popover, popover_span) = match app_popover {
+            Some((mode, span)) => (Some(mode), Some(span)),
+            None => (None, None),
+        };
+        let (popover_target, popover_target_span) = match app_popover_target {
+            Some((target, span)) => (Some(target), Some(span)),
+            None => (None, None),
+        };
+        let (command_for, command_for_span) = match app_command_for {
+            Some((id, _, span)) => (Some(id), Some(span)),
+            None => (None, None),
+        };
+        let (command, command_span) = match app_command {
+            Some((cmd, _, span)) => (Some(cmd), Some(span)),
+            None => (None, None),
+        };
         let app_decl = out::AppElementDecl {
             host_module_tag,
             hatch: app_hatch,
-            popover: app_popover,
-            popover_target: app_popover_target,
-            command_for: app_command_for.map(|(id, _)| id),
-            command: app_command.map(|(cmd, _)| cmd),
+            popover,
+            popover_span,
+            popover_target,
+            popover_target_span,
+            command_for,
+            command_for_span,
+            command,
+            command_span,
             data_attrs: app_data_attrs,
             events: app_events,
         };
@@ -8157,7 +8181,8 @@ impl<'a> Checker<'a> {
     fn app_event(
         &mut self,
         component: usize,
-        attr_name: &str,
+        attr_span: Span,
+        attr_name: &'static str,
         plan_event: &'static str,
         payload_ty: Option<Ty>,
         value: &'a syn::Expr,
@@ -8197,6 +8222,8 @@ impl<'a> Checker<'a> {
                     (checker.receive(Some(component), action, index), checker.receives_why(Some(component), action, index))
                 });
                 Some(out::AppEventDecl {
+                    span: attr_span,
+                    attr_name,
                     event: plan_event,
                     press: Press::Action { span, action, arguments },
                     has_payload: wants_payload,
@@ -8228,6 +8255,8 @@ impl<'a> Checker<'a> {
                     (takes.get(index).cloned().unwrap_or_else(poison), expected)
                 });
                 Some(out::AppEventDecl {
+                    span: attr_span,
+                    attr_name,
                     event: plan_event,
                     press: Press::Prop { span, prop, arguments },
                     has_payload: wants_payload,
