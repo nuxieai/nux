@@ -217,6 +217,91 @@ impl ResourceLimitTracker {
     }
 }
 
+enum GuardedCall {
+    Simple {
+        registry_key: &'static str,
+        tracker: ResourceLimitTracker,
+    },
+    Xpcall {
+        handlers: Rc<HandlerStack>,
+        tracker: ResourceLimitTracker,
+    },
+    XpcallHandler {
+        handlers: Rc<HandlerStack>,
+        id: u64,
+        tracker: ResourceLimitTracker,
+    },
+}
+
+#[inline(never)]
+fn invoke_guarded_call(
+    lua: &Lua,
+    loan: crate::luau::Loan<'_>,
+    mut args: MultiValue,
+    kind: &GuardedCall,
+) -> Result<MultiValue> {
+    match kind {
+        GuardedCall::Simple {
+            registry_key,
+            tracker,
+        } => {
+            tracker.reject_if_tripped()?;
+            let original: Function = lua.named_registry_value(registry_key)?;
+            let results: MultiValue = original.call_with(loan, args)?;
+            tracker.record_protected_memory_result(&results)?;
+            tracker.reject_if_tripped()?;
+            Ok(results)
+        }
+        GuardedCall::Xpcall { handlers, tracker } => {
+            tracker.reject_if_tripped()?;
+            let original: Function = lua.named_registry_value(ORIGINAL_XPCALL)?;
+            // A function handler runs behind a guard made for this xpcall;
+            // anything else reaches the original xpcall as it is.
+            let mut active = None;
+            if let Some(slot) = args.get_mut(1)
+                && let Value::Function(handler) = slot
+            {
+                let entry = ActiveHandler::push(handlers, handler.clone())?;
+                *slot = Value::Function(create_guarded_call(
+                    lua,
+                    GuardedCall::XpcallHandler {
+                        handlers: Rc::clone(handlers),
+                        id: entry.id,
+                        tracker: tracker.clone(),
+                    },
+                )?);
+                active = Some(entry);
+            }
+            let results = original.call_with::<MultiValue>(loan, args);
+            drop(active);
+            let results = results?;
+            tracker.record_protected_memory_result(&results)?;
+            tracker.reject_if_tripped()?;
+            Ok(results)
+        }
+        GuardedCall::XpcallHandler {
+            handlers,
+            id,
+            tracker,
+        } => {
+            let error = args.into_iter().next().unwrap_or(Value::Nil);
+            let handler = handlers
+                .handler(*id)
+                .ok_or_else(|| Error::runtime("xpcall error handler called outside its xpcall"))?;
+            tracker.record_protected_memory_error(&error)?;
+            tracker.reject_if_tripped()?;
+            handler.call_with::<MultiValue>(loan, error)
+        }
+    }
+}
+
+#[inline(never)]
+fn create_guarded_call(lua: &Lua, kind: GuardedCall) -> Result<Function> {
+    lua.create_function_lent(move |lua, loan, args: MultiValue| {
+        invoke_guarded_call(lua, loan, args, &kind)
+    })
+}
+
 /// Keep VM and per-cycle resource exhaustion terminal across Luau's protected
 /// call surfaces. Ordinary validation/runtime errors remain ordinary false
 /// results from `pcall`, `xpcall`, and `coroutine.resume`.
@@ -226,17 +311,15 @@ pub(super) fn install_protected_call_guards(
 ) -> Result<()> {
     let original: Function = lua.globals().get("pcall")?;
     lua.set_named_registry_value(ORIGINAL_PCALL, original)?;
-    let pcall_tracker = tracker.clone();
     // Each guard passes on the loan its call carries (a draw call's
     // renderer), so the protected body reaches what the caller could.
-    let guarded = lua.create_function_lent(move |lua, loan, args: MultiValue| {
-        pcall_tracker.reject_if_tripped()?;
-        let original: Function = lua.named_registry_value(ORIGINAL_PCALL)?;
-        let results: MultiValue = original.call_with(loan, args)?;
-        pcall_tracker.record_protected_memory_result(&results)?;
-        pcall_tracker.reject_if_tripped()?;
-        Ok(results)
-    })?;
+    let guarded = create_guarded_call(
+        lua,
+        GuardedCall::Simple {
+            registry_key: ORIGINAL_PCALL,
+            tracker: tracker.clone(),
+        },
+    )?;
     lua.globals().set("pcall", guarded)?;
 
     let original: Function = lua.globals().get("xpcall")?;
@@ -244,45 +327,25 @@ pub(super) fn install_protected_call_guards(
     // The script's handlers for the xpcalls in progress, each under the id
     // of the xpcall that passed it.
     let handlers = Rc::new(HandlerStack::default());
-    let xpcall_tracker = tracker.clone();
-    let guarded = lua.create_function_lent(move |lua, loan, mut args: MultiValue| {
-        xpcall_tracker.reject_if_tripped()?;
-        let original: Function = lua.named_registry_value(ORIGINAL_XPCALL)?;
-        // A function handler runs behind a guard made for this xpcall;
-        // anything else reaches the original xpcall as it is.
-        let mut active = None;
-        if let Some(slot) = args.get_mut(1)
-            && let Value::Function(handler) = slot
-        {
-            let entry = ActiveHandler::push(&handlers, handler.clone())?;
-            *slot = Value::Function(guarded_handler(
-                lua,
-                &handlers,
-                entry.id,
-                xpcall_tracker.clone(),
-            )?);
-            active = Some(entry);
-        }
-        let results = original.call_with::<MultiValue>(loan, args);
-        drop(active);
-        let results = results?;
-        xpcall_tracker.record_protected_memory_result(&results)?;
-        xpcall_tracker.reject_if_tripped()?;
-        Ok(results)
-    })?;
+    let guarded = create_guarded_call(
+        lua,
+        GuardedCall::Xpcall {
+            handlers,
+            tracker: tracker.clone(),
+        },
+    )?;
     lua.globals().set("xpcall", guarded)?;
 
     let coroutine: Table = lua.globals().get("coroutine")?;
     let original: Function = coroutine.get("resume")?;
     lua.set_named_registry_value(ORIGINAL_RESUME, original)?;
-    let guarded = lua.create_function_lent(move |lua, loan, args: MultiValue| {
-        tracker.reject_if_tripped()?;
-        let original: Function = lua.named_registry_value(ORIGINAL_RESUME)?;
-        let results: MultiValue = original.call_with(loan, args)?;
-        tracker.record_protected_memory_result(&results)?;
-        tracker.reject_if_tripped()?;
-        Ok(results)
-    })?;
+    let guarded = create_guarded_call(
+        lua,
+        GuardedCall::Simple {
+            registry_key: ORIGINAL_RESUME,
+            tracker,
+        },
+    )?;
     coroutine.set("resume", guarded)
 }
 
@@ -302,30 +365,6 @@ impl HandlerStack {
             .rev()
             .find_map(|(entry, handler)| (*entry == id).then(|| handler.clone()))
     }
-}
-
-/// The handler one guarded xpcall gives the original xpcall. It is made for
-/// that call and never scoped: it reaches the script's handler while that
-/// xpcall runs, and a script that keeps it (through `debug.info`) and calls
-/// it later gets an ordinary error, not a destructed-callback error object.
-/// It is a host function, as the scoped one was, so the frames a handler sees
-/// are unchanged. It holds the stack and an id, never a Lua handle, so it
-/// cannot keep the VM alive.
-fn guarded_handler(
-    lua: &Lua,
-    handlers: &Rc<HandlerStack>,
-    id: u64,
-    tracker: ResourceLimitTracker,
-) -> Result<Function> {
-    let handlers = Rc::clone(handlers);
-    lua.create_function_lent(move |_, loan, error: Value| {
-        let handler = handlers
-            .handler(id)
-            .ok_or_else(|| Error::runtime("xpcall error handler called outside its xpcall"))?;
-        tracker.record_protected_memory_error(&error)?;
-        tracker.reject_if_tripped()?;
-        handler.call_with::<MultiValue>(loan, error)
-    })
 }
 
 /// A script handler on the stack of xpcalls in progress, removed when the

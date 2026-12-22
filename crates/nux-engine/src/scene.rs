@@ -21,7 +21,7 @@ use crate::filter::{FilterTable, TYPE_BOX_FILTER};
 use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
 use crate::haptic::{EngineHapticCommand, HapticQueue};
 use crate::id::{
-    BoneId, BoxId, CommandId, ConstraintId, DragId, FastMap, FastSet, FilterId, ImageId, Model3dId,
+    BoneId, BoxId, CommandId, ConstraintId, DragId, FilterId, ImageId, Model3dId,
     NodeId, NodeIdx, ObjectRef, PaintId, PathId, Scene3dId, ScriptId, ScrollId, SemanticId,
     ShaderId, ShapeId, SkinId, StackingCtxId, TendonId, TextId, TextInputId, TextRunId,
     TextStyleId, VertexId, VideoId,
@@ -786,9 +786,10 @@ pub struct Scene {
     /// cached `.glb` assets lazily right after an `NXCB` batch creates the first
     /// `<model3d>` / `<scene3d>` node and strictly before Scene3D controllers run.
     lazy_model3d_sync: Option<Rc<dyn Fn(&mut Scene)>>,
-    /// Maps `(parent_script_id, nested_scope_id, child_owner_id)` -> parent-allocated
-    /// `owner_id` for haptic commands forwarded from nested `Input<Component>` sub-scenes.
-    nested_script_haptic_owners: FastMap<(ScriptId, u64, u64), u64>,
+    /// Maps `parent_script_id -> nested_scope_id -> child_owner_id -> parent-allocated owner_id`
+    /// for haptic commands forwarded from nested `Input<Component>` sub-scenes.
+    nested_script_haptic_owners:
+        CompactFastU64HashMap<ScriptId, CompactFastU64HashMap<u64, CompactFastU64HashMap<u64, u64>>>,
 }
 
 /// Expected schema field kind for a host driver property write.
@@ -937,7 +938,7 @@ impl Scene {
             last_hover_hit: None,
             declined_script_overlays: CompactFastU64HashMap::new(),
             lazy_model3d_sync: None,
-            nested_script_haptic_owners: FastMap::default(),
+            nested_script_haptic_owners: CompactFastU64HashMap::new(),
         }
     }
 
@@ -4407,42 +4408,68 @@ impl Scene {
         next
     }
 
-    fn stop_nested_owners_for_script(&mut self, sid: ScriptId) {
-        if self.nested_script_haptic_owners.is_empty() {
-            return;
-        }
-        let mut to_stop = Vec::new();
-        self.nested_script_haptic_owners
-            .retain(|&(s, _, _), &mut parent_owner| {
-                if s == sid {
-                    to_stop.push(parent_owner);
-                    false
-                } else {
-                    true
+    fn stop_nested_owners_in(
+        nested: &mut CompactFastU64HashMap<
+            ScriptId,
+            CompactFastU64HashMap<u64, CompactFastU64HashMap<u64, u64>>,
+        >,
+        haptics: &mut crate::haptic::HapticQueue,
+        sid: ScriptId,
+    ) {
+        if let Some(scopes) = nested.remove(&sid) {
+            for (_, owners) in scopes.iter() {
+                for (_, &parent_owner) in owners.iter() {
+                    haptics.stop_owner(parent_owner);
                 }
-            });
+            }
+        }
+    }
+
+    fn stop_nested_owners_for_script(&mut self, sid: ScriptId) {
+        Self::stop_nested_owners_in(&mut self.nested_script_haptic_owners, &mut self.haptics, sid);
+    }
+
+    fn stop_nested_owners_for_scope(&mut self, sid: ScriptId, scope_id: u64) {
+        let mut to_stop = Vec::new();
+        let mut remove_script = false;
+        if let Some(scopes) = self.nested_script_haptic_owners.get_mut(&sid) {
+            if let Some(owners) = scopes.remove(&scope_id) {
+                for (_, &parent_owner) in owners.iter() {
+                    to_stop.push(parent_owner);
+                }
+            }
+            remove_script = scopes.is_empty();
+        }
+        if remove_script {
+            self.nested_script_haptic_owners.remove(&sid);
+        }
         for owner_id in to_stop {
             self.haptics.stop_owner(owner_id);
         }
     }
 
-    fn stop_nested_owners_for_scope(&mut self, sid: ScriptId, scope_id: u64) {
-        if self.nested_script_haptic_owners.is_empty() {
-            return;
+    fn alloc_or_get_nested_haptic_owner(
+        &mut self,
+        sid: ScriptId,
+        scope_id: u64,
+        child_owner: u64,
+    ) -> u64 {
+        if let Some(parent_owner) = self
+            .nested_script_haptic_owners
+            .get(&sid)
+            .and_then(|scopes| scopes.get(&scope_id))
+            .and_then(|owners| owners.get(&child_owner))
+            .copied()
+        {
+            return parent_owner;
         }
-        let mut to_stop = Vec::new();
-        self.nested_script_haptic_owners
-            .retain(|&(s, sc, _), &mut parent_owner| {
-                if s == sid && sc == scope_id {
-                    to_stop.push(parent_owner);
-                    false
-                } else {
-                    true
-                }
-            });
-        for owner_id in to_stop {
-            self.haptics.stop_owner(owner_id);
+        let parent_owner = self.haptics.alloc_owner();
+        if let Some(scopes) = self.nested_script_haptic_owners.get_or_default(sid)
+            && let Some(owners) = scopes.get_or_default(scope_id)
+        {
+            owners.insert(child_owner, parent_owner);
         }
+        parent_owner
     }
 
     fn stop_invisible_script_haptics(&mut self) {
@@ -4467,16 +4494,20 @@ impl Scene {
         }
         if !self.nested_script_haptic_owners.is_empty() {
             let mut to_stop = Vec::new();
-            for (&(sid, _, _), &parent_owner) in &self.nested_script_haptic_owners {
-                if !self.haptics.has_live_owner(parent_owner) {
-                    continue;
-                }
+            for (sid, scopes) in self.nested_script_haptic_owners.iter() {
                 let visible = self
                     .scripts
                     .script(sid)
                     .is_some_and(|s| crate::haptic::is_haptic_owner_visible(&self.tree, s.node));
-                if !visible {
-                    to_stop.push(parent_owner);
+                if visible {
+                    continue;
+                }
+                for (_, owners) in scopes.iter() {
+                    for (_, &parent_owner) in owners.iter() {
+                        if self.haptics.has_live_owner(parent_owner) {
+                            to_stop.push(parent_owner);
+                        }
+                    }
                 }
             }
             for owner_id in to_stop {
@@ -4540,7 +4571,9 @@ impl Scene {
                             } => {
                                 if let Some(parent_owner) = self
                                     .nested_script_haptic_owners
-                                    .get(&(sid, scope_id, child_owner))
+                                    .get(&sid)
+                                    .and_then(|scopes| scopes.get(&scope_id))
+                                    .and_then(|owners| owners.get(&child_owner))
                                     .copied()
                                 {
                                     self.haptics.stop_owner(parent_owner);
@@ -4552,10 +4585,11 @@ impl Scene {
                                 intensity,
                             } => {
                                 if visible {
-                                    let parent_owner = *self
-                                        .nested_script_haptic_owners
-                                        .entry((sid, scope_id, child_owner))
-                                        .or_insert_with(|| self.haptics.alloc_owner());
+                                    let parent_owner = self.alloc_or_get_nested_haptic_owner(
+                                        sid,
+                                        scope_id,
+                                        child_owner,
+                                    );
                                     self.haptics.queue_preset(
                                         parent_owner,
                                         command.offset_ms,
@@ -4569,10 +4603,11 @@ impl Scene {
                                 pulses,
                             } => {
                                 if visible {
-                                    let parent_owner = *self
-                                        .nested_script_haptic_owners
-                                        .entry((sid, scope_id, child_owner))
-                                        .or_insert_with(|| self.haptics.alloc_owner());
+                                    let parent_owner = self.alloc_or_get_nested_haptic_owner(
+                                        sid,
+                                        scope_id,
+                                        child_owner,
+                                    );
                                     self.haptics.queue_forwarded_pulses(
                                         parent_owner,
                                         command.offset_ms,
@@ -7162,7 +7197,10 @@ impl Scene {
         let mut moved_parents: CompactFastU64HashMap<NodeIdx, ObjectRef> =
             CompactFastU64HashMap::new();
         // Parent references that already received a `BoxFilter` in this batch.
-        let mut batch_filter_parents: FastSet<ObjectRef> = FastSet::default();
+        let mut batch_filter_id_parents: CompactFastU64HashSet<CommandId> =
+            CompactFastU64HashSet::new();
+        let mut batch_filter_loaded_parents: CompactFastU64HashSet<u32> =
+            CompactFastU64HashSet::new();
         let mut box_count = 0usize;
 
         #[inline]
@@ -7337,7 +7375,11 @@ impl Scene {
                             .and_then(|p| self.filters.owner_filter(p))
                             .and_then(|fid| self.filters.entry(fid))
                             .is_some_and(|e| is_dropped(e.node, &dropped_roots).is_none());
-                        if existing_filter_alive || !batch_filter_parents.insert(parent_ref) {
+                        let inserted_filter_parent = match parent_ref {
+                            ObjectRef::Id(cid) => batch_filter_id_parents.insert(cid),
+                            ObjectRef::Loaded(idx) => batch_filter_loaded_parents.insert(idx),
+                        };
+                        if existing_filter_alive || !inserted_filter_parent {
                             return Err(err(BatchProblem::RefusedKind {
                                 kind,
                                 reason: "owner already has a BoxFilter",
@@ -8918,18 +8960,11 @@ impl Scene {
                         self.haptics.stop_owner(owner_id);
                     }
                     for sid in self.scripts.take_stopped_nested_scripts() {
-                        if !self.nested_script_haptic_owners.is_empty() {
-                            let haptics = &mut self.haptics;
-                            self.nested_script_haptic_owners
-                                .retain(|&(s, _, _), &mut parent_owner| {
-                                    if s == sid {
-                                        haptics.stop_owner(parent_owner);
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                });
-                        }
+                        Self::stop_nested_owners_in(
+                            &mut self.nested_script_haptic_owners,
+                            &mut self.haptics,
+                            sid,
+                        );
                     }
                     if self.script_cursor_owner == Some(r_idx) {
                         self.script_cursor_owner = None;

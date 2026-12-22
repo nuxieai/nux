@@ -565,5 +565,3 @@ impl std::hash::Hasher for FastHasher {
 }
 
 pub(crate) type FastBuildHasher = std::hash::BuildHasherDefault<FastHasher>;
-pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
-pub(crate) type FastSet<K> = std::collections::HashSet<K, FastBuildHasher>;

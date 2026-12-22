@@ -770,7 +770,8 @@ impl<'a> ContourMeasureIter<'a> {
 
     /// One step of [`Self::next_admitted`]: `None` both at an empty
     /// contour and when `admit` returns false, which leaves the cursor.
-    fn try_next(&mut self, admit: &mut impl FnMut(usize) -> bool) -> Option<Rc<ContourMeasure>> {
+    #[inline(never)]
+    fn try_next(&mut self, admit: &mut dyn FnMut(usize) -> bool) -> Option<Rc<ContourMeasure>> {
         let path = self.path.as_ref();
         let mut iter = path.iter_from(self.cursor);
         let end = path.end();

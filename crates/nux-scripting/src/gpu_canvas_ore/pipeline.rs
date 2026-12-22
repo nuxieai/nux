@@ -71,6 +71,10 @@ struct BindGroupInputs {
     samplers: Vec<(u32, AnyResourceHandle)>,
 }
 impl BindGroup {
+    pub(super) fn has_remake(&self) -> bool {
+        self.remake.is_some()
+    }
+
     /// Make the group again if a video it samples shows a new frame.
     pub(super) fn follow_cell(lua: &Lua, group: &Rc<RefCell<BindGroup>>) -> Result<()> {
         let views = match &crate::SafeRefCell::safe_borrow(&**group)?.remake {

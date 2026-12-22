@@ -6200,7 +6200,7 @@ impl Session {
             // causal order before pre-sleep/wake adjustments and leaving-row
             // teardown so a leaving row's older forward `MoveId` never executes
             // after the returning row's back-carry `MoveId`.
-            scheduled.sort_by_key(|(seq, _)| *seq);
+            primer_plan::compact_sort::sort_by_key(&mut scheduled, |(seq, _)| *seq);
             for (w_row, comp) in pre_flushed_now {
                 if let Some(iv) = self.device.alive.view.of(Instance(w_row))
                     && !iv.asleep

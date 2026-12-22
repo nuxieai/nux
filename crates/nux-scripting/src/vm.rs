@@ -58,7 +58,7 @@ pub(crate) mod userdata_tags;
 mod view_model;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -3107,9 +3107,9 @@ impl ScriptVm {
             .gpu_canvas_shaders
             .try_borrow()
             .map_err(|_| ScriptError::new("shader catalog is already borrowed"))?;
-        let mut requested_aliases = BTreeSet::new();
-        for alias in aliases {
-            if !requested_aliases.insert(*alias) || shaders.iter().any(|entry| entry.name == *alias)
+        for (idx, alias) in aliases.iter().enumerate() {
+            if aliases.get(..idx).is_some_and(|prev| prev.contains(alias))
+                || shaders.iter().any(|entry| entry.name == *alias)
             {
                 return Err(ScriptError::new(format!(
                     "ShaderAsset name '{alias}' is duplicated"

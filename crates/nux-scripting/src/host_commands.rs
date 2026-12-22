@@ -571,7 +571,7 @@ fn table_value(table: Table, depth: usize, conversion: &mut Conversion) -> Resul
         if !object.is_empty() {
             return Ok(HostValue::Object(object));
         }
-        list.sort_by_key(|(index, _)| *index);
+        nux_render_api::compact_sort::sort_by_key(&mut list, |(index, _)| *index);
         for (expected, (actual, _)) in (1..=list.len()).zip(&list) {
             if expected != *actual {
                 return Err(Error::runtime("sparse host lists are not supported"));

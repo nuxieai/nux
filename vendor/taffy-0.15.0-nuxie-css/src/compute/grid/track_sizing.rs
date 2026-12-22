@@ -462,7 +462,9 @@ fn resolve_item_baselines<Tree: LayoutPartialTree>(
     // are in the same track in the other axis (row)
     let other_axis = axis.other();
     let mut items: Vec<&mut GridItem> = items.iter_mut().collect();
-    items.sort_by_key(|item| item.placement(other_axis).start);
+    // nuxie-css: sort via non-generic heapsort to avoid monomorphizing
+    // core::slice::sort on `&mut GridItem` (order within equal rows is irrelevant).
+    sort_grid_items_by_i32(&mut items, &|item| i32::from(item.placement(other_axis).start.0));
 
     // Iterate over grid rows
     let mut remaining_items = &mut items[0..];
@@ -597,7 +599,9 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     }
     let (mut items, non_flex_item_count) = partitioned_items.into_vec();
     if needs_sort {
-        items[..non_flex_item_count].sort_by_key(|item| item.span(axis));
+        // nuxie-css: sort via non-generic heapsort to avoid monomorphizing
+        // core::slice::sort on `&mut GridItem` (order within equal spans is irrelevant).
+        sort_grid_items_by_i32(&mut items[..non_flex_item_count], &|item| i32::from(item.span(axis)));
     }
     let items = items.as_mut_slice();
 
@@ -794,26 +798,21 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                         .definite_value(axis_inner_node_size, |val, basis| item_sizer.calc(val, basis))
                         .is_none()
                 };
-                if item.overflow.get(axis).is_scroll_container() {
-                    let fit_content_limit = move |track: &GridTrack| track.fit_content_limited_growth_limit();
-                    distribute_item_space_to_base_size(
-                        is_flex,
-                        space,
-                        tracks,
-                        has_intrinsic_min_track_sizing_function,
-                        fit_content_limit,
-                        IntrinsicContributionType::Minimum,
-                    );
+                // nuxie-css: pass track predicate as trait object and limit as fn pointer
+                // to avoid 185x monomorphization of distribute_* helpers.
+                let track_limit: fn(&GridTrack) -> f32 = if item.overflow.get(axis).is_scroll_container() {
+                    |track| track.fit_content_limited_growth_limit()
                 } else {
-                    distribute_item_space_to_base_size(
-                        is_flex,
-                        space,
-                        tracks,
-                        has_intrinsic_min_track_sizing_function,
-                        |track| track.growth_limit,
-                        IntrinsicContributionType::Minimum,
-                    );
-                }
+                    |track| track.growth_limit
+                };
+                distribute_item_space_to_base_size(
+                    is_flex,
+                    space,
+                    tracks,
+                    &has_intrinsic_min_track_sizing_function,
+                    track_limit,
+                    IntrinsicContributionType::Minimum,
+                );
             }
         }
         flush_planned_base_size_increases(axis_tracks);
@@ -830,26 +829,20 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
             let space = item_sizer.min_content_contribution(item, axis_tracks);
             let tracks = &mut axis_tracks[item.track_range_excluding_lines(axis)];
             if space > 0.0 {
-                if item.overflow.get(axis).is_scroll_container() {
-                    let fit_content_limit = move |track: &GridTrack| track.fit_content_limited_growth_limit();
-                    distribute_item_space_to_base_size(
-                        is_flex,
-                        space,
-                        tracks,
-                        has_min_or_max_content_min_track_sizing_function,
-                        fit_content_limit,
-                        IntrinsicContributionType::Minimum,
-                    );
+                // nuxie-css: pass track predicate as trait object and limit as fn pointer.
+                let track_limit: fn(&GridTrack) -> f32 = if item.overflow.get(axis).is_scroll_container() {
+                    |track| track.fit_content_limited_growth_limit()
                 } else {
-                    distribute_item_space_to_base_size(
-                        is_flex,
-                        space,
-                        tracks,
-                        has_min_or_max_content_min_track_sizing_function,
-                        |track| track.growth_limit,
-                        IntrinsicContributionType::Minimum,
-                    );
-                }
+                    |track| track.growth_limit
+                };
+                distribute_item_space_to_base_size(
+                    is_flex,
+                    space,
+                    tracks,
+                    &has_min_or_max_content_min_track_sizing_function,
+                    track_limit,
+                    IntrinsicContributionType::Minimum,
+                );
             }
         }
         flush_planned_base_size_increases(axis_tracks);
@@ -923,19 +916,17 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                             is_flex,
                             space,
                             tracks,
-                            has_max_content_min_track_sizing_function,
+                            &has_max_content_min_track_sizing_function,
                             |_| f32::INFINITY,
                             IntrinsicContributionType::Maximum,
                         );
                     } else {
-                        let fit_content_limited_growth_limit =
-                            move |track: &GridTrack| track.fit_content_limited_growth_limit();
                         distribute_item_space_to_base_size(
                             is_flex,
                             space,
                             tracks,
-                            has_auto_min_track_sizing_function,
-                            fit_content_limited_growth_limit,
+                            &has_auto_min_track_sizing_function,
+                            |track| track.fit_content_limited_growth_limit(),
                             IntrinsicContributionType::Maximum,
                         );
                     }
@@ -960,7 +951,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                     is_flex,
                     space,
                     tracks,
-                    has_max_content_min_track_sizing_function,
+                    &has_max_content_min_track_sizing_function,
                     |track| track.growth_limit,
                     IntrinsicContributionType::Maximum,
                 );
@@ -990,7 +981,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                 let space = axis_min_content_size;
                 let tracks = &mut axis_tracks[item.track_range_excluding_lines(axis)];
                 if space > 0.0 {
-                    distribute_item_space_to_growth_limit(space, tracks, has_intrinsic_max_track_sizing_function);
+                    distribute_item_space_to_growth_limit(space, tracks, &has_intrinsic_max_track_sizing_function);
                 }
             }
             // Mark any tracks whose growth limit changed from infinite to finite in this step as infinitely growable for the next step.
@@ -1011,7 +1002,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                 let space = axis_max_content_size;
                 let tracks = &mut axis_tracks[item.track_range_excluding_lines(axis)];
                 if space > 0.0 {
-                    distribute_item_space_to_growth_limit(space, tracks, has_max_content_max_track_sizing_function);
+                    distribute_item_space_to_growth_limit(space, tracks, &has_max_content_max_track_sizing_function);
                 }
             }
             // Mark any tracks whose growth limit changed from infinite to finite in this step as infinitely growable for the next step.
@@ -1034,15 +1025,54 @@ fn crossed_flex_factor_sum(tracks: &[GridTrack]) -> f32 {
     tracks.iter().filter(|track| track.is_flexible()).map(|track| track.flex_factor()).sum()
 }
 
+/// nuxie-css: compact zero-unsafe O(n log n) heapsort for `&mut GridItem` slices keyed by `i32`.
+#[inline(never)]
+fn sort_grid_items_by_i32(items: &mut [&mut GridItem], key: &dyn Fn(&GridItem) -> i32) {
+    let len = items.len();
+    if len <= 1 {
+        return;
+    }
+    let sift_down = |slice: &mut [&mut GridItem], mut root: usize, end: usize| {
+        loop {
+            let left = root * 2 + 1;
+            if left >= end {
+                break;
+            }
+            let right = left + 1;
+            let mut largest = root;
+            if key(slice[left]) > key(slice[largest]) {
+                largest = left;
+            }
+            if right < end && key(slice[right]) > key(slice[largest]) {
+                largest = right;
+            }
+            if largest == root {
+                break;
+            }
+            slice.swap(root, largest);
+            root = largest;
+        }
+    };
+    for start in (0..len / 2).rev() {
+        sift_down(items, start, len);
+    }
+    for end in (1..len).rev() {
+        items.swap(0, end);
+        sift_down(items, 0, end);
+    }
+}
+
 /// 11.5.1. Distributing Extra Space Across Spanned Tracks
 /// https://www.w3.org/TR/css-grid-1/#extra-space
-#[inline(always)]
+// nuxie-css: type-erase closure parameters and avoid `#[inline(always)]` to eliminate
+// combinatorial monomorphization bloat (~46 KB across 185 instantiations in WASM).
+#[inline(never)]
 fn distribute_item_space_to_base_size(
     is_flex: bool,
     space: f32,
     tracks: &mut [GridTrack],
-    track_is_affected: impl Fn(&GridTrack) -> bool,
-    track_limit: impl Fn(&GridTrack) -> f32,
+    track_is_affected: &dyn Fn(&GridTrack) -> bool,
+    track_limit: fn(&GridTrack) -> f32,
     intrinsic_contribution_type: IntrinsicContributionType,
 ) {
     if is_flex {
@@ -1056,25 +1086,19 @@ fn distribute_item_space_to_base_size(
         // computes the sum over only the affected tracks and uses pure flex-factor ratios whenever
         // that sum is non-zero, so we do the same for compatibility.
         let flex_factor_sum: f32 = tracks.iter().filter(|track| filter(track)).map(|track| track.flex_factor()).sum();
-        if flex_factor_sum > 0.0 {
-            distribute_item_space_to_base_size_inner(
-                space,
-                tracks,
-                filter,
-                |track| track.flex_factor(),
-                track_limit,
-                intrinsic_contribution_type,
-            )
+        let proportion: fn(&GridTrack) -> f32 = if flex_factor_sum > 0.0 {
+            |track| track.flex_factor()
         } else {
-            distribute_item_space_to_base_size_inner(
-                space,
-                tracks,
-                filter,
-                |_| 1.0,
-                track_limit,
-                intrinsic_contribution_type,
-            )
-        }
+            |_| 1.0
+        };
+        distribute_item_space_to_base_size_inner(
+            space,
+            tracks,
+            &filter,
+            proportion,
+            track_limit,
+            intrinsic_contribution_type,
+        );
     } else {
         distribute_item_space_to_base_size_inner(
             space,
@@ -1083,29 +1107,30 @@ fn distribute_item_space_to_base_size(
             |_| 1.0,
             track_limit,
             intrinsic_contribution_type,
-        )
+        );
     }
 
     /// Inner function that doesn't account for differences due to distributing to flex items
     /// This difference is handled by the closure passed in above
+    #[inline(never)]
     fn distribute_item_space_to_base_size_inner(
         space: f32,
         tracks: &mut [GridTrack],
-        track_is_affected: impl Fn(&GridTrack) -> bool,
-        track_distribution_proportion: impl Fn(&GridTrack) -> f32,
-        track_limit: impl Fn(&GridTrack) -> f32,
+        track_is_affected: &dyn Fn(&GridTrack) -> bool,
+        track_distribution_proportion: fn(&GridTrack) -> f32,
+        track_limit: fn(&GridTrack) -> f32,
         intrinsic_contribution_type: IntrinsicContributionType,
     ) {
         // Skip this distribution if there is either
         //   - no space to distribute
         //   - no affected tracks to distribute space to
-        if space == 0.0 || !tracks.iter().any(&track_is_affected) {
+        if space == 0.0 || !tracks.iter().any(|track| track_is_affected(track)) {
             return;
         }
 
         // Define get_base_size function. This is passed to the distribute_space_up_to_limits helper function
         // to indicate that it is the base size that is being distributed to.
-        let get_base_size = |track: &GridTrack| track.base_size;
+        let get_base_size: fn(&GridTrack) -> f32 = |track| track.base_size;
 
         // 1. Find the space to distribute
         let track_sizes: f32 = tracks.iter().map(|track| track.base_size).sum();
@@ -1123,10 +1148,10 @@ fn distribute_item_space_to_base_size(
         let extra_space = distribute_space_up_to_limits(
             extra_space,
             tracks,
-            &track_is_affected,
-            &track_distribution_proportion,
+            track_is_affected,
+            track_distribution_proportion,
             get_base_size,
-            &track_limit,
+            track_limit,
         );
 
         // 3. Distribute remaining span beyond limits (if any)
@@ -1154,11 +1179,12 @@ fn distribute_item_space_to_base_size(
 
             // When distributing beyond limits, growth limits are ignored, but the argument
             // to any fit-content() max track sizing function still caps growth.
+            let combined = |track: &GridTrack| track_is_affected(track) && filter(track);
             distribute_space_up_to_limits(
                 extra_space,
                 tracks,
-                |track| track_is_affected(track) && filter(track),
-                &track_distribution_proportion,
+                &combined,
+                track_distribution_proportion,
                 get_base_size,
                 |track| track.fit_content_limit(),
             );
@@ -1180,10 +1206,12 @@ fn distribute_item_space_to_base_size(
 /// 11.5.1. Distributing Extra Space Across Spanned Tracks
 /// This is simplified (and faster) version of the algorithm for growth limits
 /// https://www.w3.org/TR/css-grid-1/#extra-space
+// nuxie-css: type-erase `track_is_affected` to share one copy across callers.
+#[inline(never)]
 fn distribute_item_space_to_growth_limit(
     space: f32,
     tracks: &mut [GridTrack],
-    track_is_affected: impl Fn(&GridTrack) -> bool,
+    track_is_affected: &dyn Fn(&GridTrack) -> bool,
 ) {
     // Skip this distribution if there is either
     //   - no space to distribute
@@ -1204,15 +1232,17 @@ fn distribute_item_space_to_growth_limit(
     // growth limit is still infinite), in which case it is the track's fit-content() argument if it has one, or
     // infinity if it does not. As the affected size of a track that isn't growable is its growth limit, those
     // tracks won't receive any space in this step.
-    let growth_limit_or_base_size =
-        |track: &GridTrack| if track.growth_limit == f32::INFINITY { track.base_size } else { track.growth_limit };
+    let growth_limit_or_base_size: fn(&GridTrack) -> f32 =
+        |track| if track.growth_limit == f32::INFINITY { track.base_size } else { track.growth_limit };
+    let growable_affected =
+        |track: &GridTrack| track_is_affected(track) && (track.infinitely_growable || track.growth_limit == f32::INFINITY);
     let extra_space = distribute_space_up_to_limits(
         extra_space,
         tracks,
-        |track| track_is_affected(track) && (track.infinitely_growable || track.growth_limit == f32::INFINITY),
+        &growable_affected,
         |_| 1.0,
         growth_limit_or_base_size,
-        move |track| track.fit_content_limit(),
+        |track| track.fit_content_limit(),
     );
 
     // 3. Distribute space beyond limits
@@ -1225,7 +1255,7 @@ fn distribute_item_space_to_growth_limit(
             track_is_affected,
             |_| 1.0,
             growth_limit_or_base_size,
-            move |track| track.fit_content_limit(),
+            |track| track.fit_content_limit(),
         );
     }
 
@@ -1253,10 +1283,10 @@ fn maximise_tracks(axis_tracks: &mut [GridTrack], axis_available_grid_space: Ava
         distribute_space_up_to_limits(
             free_space,
             axis_tracks,
-            |_| true,
+            &|_| true,
             |_| 1.0,
             |track| track.base_size,
-            move |track: &GridTrack| track.fit_content_limited_growth_limit(),
+            |track| track.fit_content_limited_growth_limit(),
         );
         for track in axis_tracks.iter_mut() {
             track.base_size += track.item_incurred_increase;
@@ -1373,7 +1403,8 @@ fn expand_flexible_tracks<Tree: LayoutPartialTree>(
 /// 11.7.1. Find the Size of an fr
 /// This algorithm finds the largest size that an fr unit can be without exceeding the target size.
 /// It must be called with a set of grid tracks and some quantity of space to fill.
-#[inline(always)]
+// nuxie-css: avoid duplicating four copies in expand_flexible_tracks.
+#[inline(never)]
 fn find_size_of_fr(tracks: &[GridTrack], space_to_fill: f32) -> f32 {
     // Handle the trivial case where there is no space to fill
     // Do not remove as otherwise the loop below will loop infinitely
@@ -1470,14 +1501,15 @@ fn stretch_auto_tracks(
 
 /// Helper function for distributing space to tracks evenly
 /// Used by both distribute_item_space_to_base_size and maximise_tracks steps
-#[inline(always)]
+// nuxie-css: type-erase closures and remove `#[inline(always)]` to share one copy across all callers.
+#[inline(never)]
 fn distribute_space_up_to_limits(
     space_to_distribute: f32,
     tracks: &mut [GridTrack],
-    track_is_affected: impl Fn(&GridTrack) -> bool,
-    track_distribution_proportion: impl Fn(&GridTrack) -> f32,
-    track_affected_property: impl Fn(&GridTrack) -> f32,
-    track_limit: impl Fn(&GridTrack) -> f32,
+    track_is_affected: &dyn Fn(&GridTrack) -> bool,
+    track_distribution_proportion: fn(&GridTrack) -> f32,
+    track_affected_property: fn(&GridTrack) -> f32,
+    track_limit: fn(&GridTrack) -> f32,
 ) -> f32 {
     /// Define a small constant to avoid infinite loops due to rounding errors. Rather than stopping distributing
     /// extra space when it gets to exactly zero, we will stop when it falls below this amount

@@ -745,7 +745,7 @@ pub fn verify_and_extract_unsigned_archive_bundle(
         Some(&mut collected),
     )?;
     for (key, entry) in &index {
-        if key == "manifest.json" || verified_keys.contains(key.as_str()) {
+        if key == "manifest.json" || verified_keys.contains_key(key.as_str()) {
             continue;
         }
         let _ = inflate_indexed_entry(key, entry, default_limits.max_entry_bytes)?;
@@ -801,7 +801,7 @@ fn verify_archive_bundle_inner(
     for (key, entry) in &index {
         if key == "manifest.json"
             || key == "signature.json"
-            || verified_keys.contains(key.as_str())
+            || verified_keys.contains_key(key.as_str())
         {
             continue;
         }
@@ -835,22 +835,22 @@ fn load_bounded_entry(
     })
 }
 
-fn verify_manifest_files<'a>(
-    manifest: &'a ParsedManifest,
+fn verify_manifest_files(
+    manifest: &ParsedManifest,
     size_policy: ManifestSizePolicy,
     load: impl FnMut(&str, usize) -> Result<Vec<u8>, VerifyError>,
-) -> Result<(usize, std::collections::HashSet<&'a str>), VerifyError> {
+) -> Result<(usize, std::collections::HashMap<String, u32>), VerifyError> {
     verify_manifest_files_inner(manifest, size_policy, load, None)
 }
 
-fn verify_manifest_files_inner<'a>(
-    manifest: &'a ParsedManifest,
+fn verify_manifest_files_inner(
+    manifest: &ParsedManifest,
     size_policy: ManifestSizePolicy,
     mut load: impl FnMut(&str, usize) -> Result<Vec<u8>, VerifyError>,
     mut collected: Option<&mut BTreeMap<String, Vec<u8>>>,
-) -> Result<(usize, std::collections::HashSet<&'a str>), VerifyError> {
+) -> Result<(usize, std::collections::HashMap<String, u32>), VerifyError> {
     let mut count = 0usize;
-    let mut verified_keys: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    let mut verified_keys: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
 
     let plan_bytes = load_bounded_entry(
         &manifest.program.key,
@@ -868,7 +868,7 @@ fn verify_manifest_files_inner<'a>(
     if let Some(files) = collected.as_deref_mut() {
         files.insert(manifest.program.key.clone(), plan_bytes);
     }
-    verified_keys.insert(manifest.program.key.as_str());
+    verified_keys.insert(manifest.program.key.clone(), 0);
     count = count.saturating_add(1);
 
     for asset in &manifest.assets {
@@ -883,7 +883,7 @@ fn verify_manifest_files_inner<'a>(
                 ),
             });
         }
-        if verified_keys.insert(asset.key.as_str()) {
+        if verified_keys.insert(asset.key.clone(), 0).is_none() {
             let bytes = load_bounded_entry(
                 &asset.key,
                 &asset.path,
@@ -904,7 +904,7 @@ fn verify_manifest_files_inner<'a>(
     }
 
     for web_file in &manifest.web_dom_files {
-        if verified_keys.insert(web_file.key.as_str()) {
+        if verified_keys.insert(web_file.key.clone(), 0).is_none() {
             let bytes = load_bounded_entry(
                 &web_file.key,
                 &web_file.key,
@@ -1006,13 +1006,12 @@ fn ensure_all_web_dom_files_bound(
                 .to_owned(),
         ));
     }
-    let declared: std::collections::HashSet<&str> = manifest
-        .web_dom_files
-        .iter()
-        .map(|entry| entry.key.as_str())
-        .collect();
+    let mut declared: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for entry in &manifest.web_dom_files {
+        declared.insert(entry.key.clone(), 0);
+    }
     for path in actual_paths {
-        if !declared.contains(path.as_str()) {
+        if !declared.contains_key(path.as_str()) {
             return Err(VerifyError::InvalidManifest(format!(
                 "cannot sign bundle containing unbound Web DOM artifact `{path}` not listed in `manifest.json`"
             )));

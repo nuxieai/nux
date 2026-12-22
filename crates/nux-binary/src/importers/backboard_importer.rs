@@ -91,8 +91,9 @@ fn normalize_file_asset_ids_for_imported_assets(
     file_asset_ids: &[usize],
 ) {
     // C++ uses unordered_set only for membership, so ordered Rust storage does
-    // not change observable iteration or duplicate selection.
-    let mut ids = BTreeSet::new();
+    // not change observable iteration or duplicate selection. Reuse the shared
+    // `BTreeMap<u64, u32>` key index instead of monomorphizing `BTreeSet<u32>`.
+    let mut ids: BTreeMap<u64, u32> = BTreeMap::new();
     let mut next_id = 1u32;
 
     for object_id in file_asset_ids {
@@ -100,7 +101,7 @@ fn normalize_file_asset_ids_for_imported_assets(
             .as_mut()
             .expect("file_asset_ids only contains present objects");
         let asset_id = object.uint_property("assetId").unwrap_or(0) as u32;
-        if ids.contains(&asset_id) {
+        if ids.insert(u64::from(asset_id), 0).is_some() {
             upsert_runtime_property(
                 &mut object.properties,
                 RuntimeProperty {
@@ -110,11 +111,8 @@ fn normalize_file_asset_ids_for_imported_assets(
                     value: FieldValue::Uint(u64::from(next_id)),
                 },
             );
-        } else {
-            ids.insert(asset_id);
-            if asset_id >= next_id {
-                next_id = asset_id.wrapping_add(1);
-            }
+        } else if asset_id >= next_id {
+            next_id = asset_id.wrapping_add(1);
         }
     }
 }
@@ -197,7 +195,7 @@ impl RuntimeFile {
         let artboard_index = usize::try_from(cpp_artboard_referencer_index(referencer)?).ok()?;
         if self
             .cpp_cyclic_artboard_referencers(referencer)
-            .contains(&referencer.id)
+            .contains_key(&u64::from(referencer.id))
         {
             return None;
         }
@@ -206,11 +204,11 @@ impl RuntimeFile {
 
     // This immutable record projection already reconstructs importer assignments
     // at lookup. Keep the source's iterative SCC filter at that same boundary.
-    fn cpp_cyclic_artboard_referencers(&self, owner: &RuntimeObject) -> BTreeSet<u32> {
+    fn cpp_cyclic_artboard_referencers(&self, owner: &RuntimeObject) -> std::collections::HashMap<u64, u32> {
         let Some((start, end)) = self.cpp_backboard_range_for_object(owner) else {
-            return BTreeSet::new();
+            return std::collections::HashMap::new();
         };
-        let mut nodes = BTreeMap::new();
+        let mut nodes: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
         let mut references = Vec::new();
         for (offset, object) in self.objects[start + 1..end].iter().enumerate() {
             if self.import_status(start + 1 + offset) != Some(RuntimeImportStatus::Imported) {
@@ -234,10 +232,10 @@ impl RuntimeFile {
             else {
                 continue;
             };
-            let next = nodes.len();
-            let from = *nodes.entry(nesting).or_insert(next);
-            let next = nodes.len();
-            let to = *nodes.entry(target.id as usize).or_insert(next);
+            let next = nodes.len() as u32;
+            let from = *nodes.entry(nesting as u64).or_insert(next) as usize;
+            let next = nodes.len() as u32;
+            let to = *nodes.entry(u64::from(target.id)).or_insert(next) as usize;
             references.push((object.id, from, to));
         }
         let count = nodes.len();
@@ -292,10 +290,13 @@ impl RuntimeFile {
                 }
             }
         }
-        references
-            .into_iter()
-            .filter_map(|(id, from, to)| (component[from] == component[to]).then_some(id))
-            .collect()
+        let mut cyclic = std::collections::HashMap::new();
+        for (id, from, to) in references {
+            if component[from] == component[to] {
+                cyclic.insert(u64::from(id), 0);
+            }
+        }
+        cyclic
     }
 
     /// Reconstructs `m_ArtboardLookup` for the BackboardImporter that accepted

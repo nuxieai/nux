@@ -69,8 +69,7 @@ fn ore_buffer_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
     };
     match key_bytes.as_slice() {
         b"size" => {
-            let resource = borrow_tagged(&cell, "GPUBuffer")?.resource.clone();
-            let size = with_lent_vm_result(ctx, move || Ok(resource.size().unwrap_or(0)))?;
+            let size = borrow_tagged(&cell, "GPUBuffer")?.resource.size().unwrap_or(0);
             ctx.push(f64::from(size))?;
             Ok(1)
         }
@@ -85,61 +84,59 @@ fn ore_buffer_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
 fn ore_buffer_write(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_buffer(ctx)?;
     let data = ctx.get::<vm::Buffer>(2)?;
-    let dst_val = ctx.value(3)?;
-    let src_val = ctx.value(4)?;
-    let length_val = ctx.value(5)?;
     let (resource, immutable) = {
         let this = borrow_tagged(&cell, "GPUBuffer")?;
         (this.resource.clone(), this.immutable)
     };
-    with_lent_lua_result(ctx, |lua| {
-        if immutable {
-            return Err(Error::runtime(
-                "GPUBuffer:write: buffer was created with immutable=true; its contents are fixed at construction",
-            ));
-        }
-        let data = LuaBuffer::wrap(lua, data);
-        let dst = vm_num_default(lua, dst_val, 0.0)? as u32;
-        let src = vm_num_default(lua, src_val, 0.0)? as u32;
-        let data_len = data.len();
-        let Some(available) = data_len.checked_sub(src as usize) else {
+    if immutable {
+        return Err(Error::runtime(
+            "GPUBuffer:write: buffer was created with immutable=true; its contents are fixed at construction",
+        )
+        .into_host());
+    }
+    let dst = userdata_tags::coerce_num_default_ctx(ctx, 3, 0.0)? as u32;
+    let src = userdata_tags::coerce_num_default_ctx(ctx, 4, 0.0)? as u32;
+    let data_len = data.len(ctx)?;
+    let Some(available) = data_len.checked_sub(src as usize) else {
+        return Err(Error::runtime(format!(
+            "GPUBuffer:write: srcOffset({src}) exceeds source buffer size({data_len})"
+        ))
+        .into_host());
+    };
+    let length = userdata_tags::coerce_num_default_ctx(ctx, 5, available as f64)? as u32;
+    if u64::from(length) > available as u64 {
+        return Err(Error::runtime(
+            "GPUBuffer:write: source range exceeds source buffer size",
+        )
+        .into_host());
+    }
+    let size = resource.size().unwrap_or(0);
+    // Both operands are widened u32s, so the sum cannot overflow u64.
+    if u64::from(dst).saturating_add(u64::from(length)) > u64::from(size) {
+        return Err(Error::runtime(
+            "GPUBuffer:write: destination range exceeds buffer size",
+        )
+        .into_host());
+    }
+    // A recorder keeps a copy of the written bytes until its frame is reset.
+    let copy = charge_gpu_bytes_vm(ctx, u64::from(length)).map_err(Error::into_host)?;
+    data.with_bytes(ctx, |bytes| {
+        let Some(source) = bytes.get(src as usize..) else {
             return Err(Error::runtime(format!(
-                "GPUBuffer:write: srcOffset({src}) exceeds source buffer size({data_len})"
-            )));
+                "GPUBuffer:write: srcOffset({src}) exceeds source buffer size({})",
+                bytes.len()
+            ))
+            .into_host());
         };
-        let length = vm_num_default(lua, length_val, available as f64)? as u32;
-        if u64::from(length) > available as u64 {
-            return Err(Error::runtime(
-                "GPUBuffer:write: source range exceeds source buffer size",
-            ));
-        }
-        let size = resource.size().unwrap_or(0);
-        // Both operands are widened u32s, so the sum cannot overflow u64.
-        if u64::from(dst).saturating_add(u64::from(length)) > u64::from(size) {
-            return Err(Error::runtime(
-                "GPUBuffer:write: destination range exceeds buffer size",
-            ));
-        }
-        // A recorder keeps a copy of the written bytes until its frame is reset.
-        let copy = charge_gpu_bytes(lua, u64::from(length))?;
-        data.with_bytes(|bytes| {
-            let Some(source) = bytes.get(src as usize..) else {
-                return Err(Error::runtime(format!(
-                    "GPUBuffer:write: srcOffset({src}) exceeds source buffer size({})",
-                    bytes.len()
-                )));
-            };
-            resource
-                .update(source, length, dst)
-                .map_err(|error| Error::runtime(format!("GPUBuffer:write: {error:?}")))
-        })??;
-        let ctx = context(lua)?;
-        let ctx = ctx
-            .try_borrow()
-            .map_err(|_| Error::runtime("GPUBuffer:write: GPU context is busy"))?;
-        keep_with_recording(&*ctx, &copy);
-        Ok(())
-    })?;
+        resource
+            .update(source, length, dst)
+            .map_err(|error| Error::runtime(format!("GPUBuffer:write: {error:?}")).into_host())
+    })??;
+    let ore_ctx = context_vm(ctx)?;
+    let ore_ctx = ore_ctx
+        .try_borrow()
+        .map_err(|_| Error::runtime("GPUBuffer:write: GPU context is busy").into_host())?;
+    keep_with_recording(&*ore_ctx, &copy);
     Ok(0)
 }
 #[derive(Clone)]
@@ -224,33 +221,24 @@ fn ore_texture_view_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, H
         ctx.push(vm::Value::Nil)?;
         return Ok(1);
     }
-    enum ViewProp {
-        Num(f64),
-        Str(&'static str),
-    }
     let resource = borrow_tagged(&cell, "GPUTextureView")?.resource.clone();
-    let prop = with_lent_vm_result(ctx, move || {
-        Ok(match key_slice {
-            b"width" => ViewProp::Num(f64::from(
-                viewed_texture(&resource)
-                    .map_err(Error::into_host)?
-                    .width()
-                    .unwrap_or(0),
-            )),
-            b"height" => ViewProp::Num(f64::from(
-                viewed_texture(&resource)
-                    .map_err(Error::into_host)?
-                    .height()
-                    .unwrap_or(0),
-            )),
-            _ => ViewProp::Str(format_string(
-                view_format(&resource).map_err(Error::into_host)?,
-            )),
-        })
-    })?;
-    match prop {
-        ViewProp::Num(n) => ctx.push(n)?,
-        ViewProp::Str(fmt) => {
+    match key_slice {
+        b"width" => {
+            let n = viewed_texture(&resource)
+                .map_err(Error::into_host)?
+                .width()
+                .unwrap_or(0);
+            ctx.push(f64::from(n))?;
+        }
+        b"height" => {
+            let n = viewed_texture(&resource)
+                .map_err(Error::into_host)?
+                .height()
+                .unwrap_or(0);
+            ctx.push(f64::from(n))?;
+        }
+        _ => {
+            let fmt = format_string(view_format(&resource).map_err(Error::into_host)?);
             let s = ctx.create_string(fmt.as_bytes())?;
             ctx.push(s)?;
         }
@@ -665,57 +653,46 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             userdata_tags::ORE_TEXTURE,
         )
     })?;
-    let sampler = lua.create_table();
-    sampler.set(
-        "new",
-        lua.create_function_lent(|lua, mut loan, table: Value| {
-            let loan = &mut loan;
-            let context = context(lua)?;
-            let mut desc = SamplerDesc::default();
-            if let Value::Table(table) = table {
-                if let Some(value) = string(&table, loan, "min")? {
-                    desc.minFilter = filter(&value)?;
-                }
-                if let Some(value) = string(&table, loan, "mag")? {
-                    desc.magFilter = filter(&value)?;
-                }
-                if let Some(value) = string(&table, loan, "mipmap")? {
-                    desc.mipmapFilter = filter(&value)?;
-                }
-                if let Some(value) = string(&table, loan, "wrapU")? {
-                    desc.wrapU = wrap_mode(&value)?;
-                }
-                if let Some(value) = string(&table, loan, "wrapV")? {
-                    desc.wrapV = wrap_mode(&value)?;
-                }
-                if let Some(value) = string(&table, loan, "wrapW")? {
-                    desc.wrapW = wrap_mode(&value)?;
-                }
-                if let Some(value) = string(&table, loan, "compare")? {
-                    desc.compare = compare(&value)?;
-                }
-                desc.minLod = number(&table, loan, "minLod", 0.0)? as f32;
-                desc.maxLod = number(&table, loan, "maxLod", 32.0)? as f32;
-                desc.maxAnisotropy = number(&table, loan, "maxAnisotropy", 1.0)? as u32;
-                let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
-                check_guard(|error| {
-                    nux_ore_metal::script_guards::validateSamplerDesc(
-                        Some(&*ctx),
-                        &desc,
-                        Some(error),
-                    )
-                })?;
+    constructor_value(lua, "GPUSampler", |lua, loan, table| {
+        let context = context(lua)?;
+        let mut desc = SamplerDesc::default();
+        if let Value::Table(table) = table {
+            if let Some(value) = string(&table, loan, "min")? {
+                desc.minFilter = filter(&value)?;
             }
-            let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
-            ctx.clearLastError();
-            let value = ctx.makeSampler(&desc);
-            let resource = resource_result(&*ctx, value, "GPUSampler.new", "sampler")?;
-            // Release the context before allocating in the VM: a collection step there
-            // can drop other GPU userdata, which must find the context free.
-            drop(ctx);
-            create_ore_userdata(lua, Sampler { resource }, userdata_tags::ORE_SAMPLER)
-        })?,
-    )?;
-    sampler.set_readonly(true);
-    lua.globals().set("GPUSampler", sampler)
+            if let Some(value) = string(&table, loan, "mag")? {
+                desc.magFilter = filter(&value)?;
+            }
+            if let Some(value) = string(&table, loan, "mipmap")? {
+                desc.mipmapFilter = filter(&value)?;
+            }
+            if let Some(value) = string(&table, loan, "wrapU")? {
+                desc.wrapU = wrap_mode(&value)?;
+            }
+            if let Some(value) = string(&table, loan, "wrapV")? {
+                desc.wrapV = wrap_mode(&value)?;
+            }
+            if let Some(value) = string(&table, loan, "wrapW")? {
+                desc.wrapW = wrap_mode(&value)?;
+            }
+            if let Some(value) = string(&table, loan, "compare")? {
+                desc.compare = compare(&value)?;
+            }
+            desc.minLod = number(&table, loan, "minLod", 0.0)? as f32;
+            desc.maxLod = number(&table, loan, "maxLod", 32.0)? as f32;
+            desc.maxAnisotropy = number(&table, loan, "maxAnisotropy", 1.0)? as u32;
+            let ctx = crate::SafeRefCell::safe_borrow(&*context)?;
+            check_guard(|error| {
+                nux_ore_metal::script_guards::validateSamplerDesc(Some(&*ctx), &desc, Some(error))
+            })?;
+        }
+        let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
+        ctx.clearLastError();
+        let value = ctx.makeSampler(&desc);
+        let resource = resource_result(&*ctx, value, "GPUSampler.new", "sampler")?;
+        // Release the context before allocating in the VM: a collection step there
+        // can drop other GPU userdata, which must find the context free.
+        drop(ctx);
+        create_ore_userdata(lua, Sampler { resource }, userdata_tags::ORE_SAMPLER)
+    })
 }

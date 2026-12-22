@@ -1,4 +1,8 @@
-use crate::luau::{Buffer, Error, Lua, Result, Table};
+use crate::luau::vm::{self, HostCtx, HostError};
+use crate::luau::{Error, Lua, Result};
+use crate::vm::userdata_tags::{
+    HostFn, create_guarded_host_function, get_arg, get_string_arg,
+};
 
 const OUT_OF_BOUNDS: &str = "buffer access out of bounds";
 
@@ -49,67 +53,94 @@ impl BufferFormat {
     }
 }
 
+const BUFFER_EXT_FNS: &[(&str, HostFn)] = &[
+    ("readf16", buffer_readf16),
+    ("writef16", buffer_writef16),
+    ("stridedcopy", buffer_stridedcopy),
+    ("convert", buffer_convert),
+];
+
 pub(super) fn install_buffer_extensions(lua: &Lua) -> Result<()> {
-    let buffer: Table = lua.globals().get("buffer")?;
+    lua.with_vm(|vm| {
+        let buffer: vm::Table = vm.globals()?.get(vm, "buffer")?;
+        for &(name, function) in BUFFER_EXT_FNS {
+            let f = create_guarded_host_function(vm, name, function)?;
+            buffer.set(vm, name, f)?;
+        }
+        Ok(())
+    })
+}
 
-    buffer.set(
-        "readf16",
-        lua.create_function(|_, (buffer, offset): (Buffer, i32)| {
-            let offset = checked_range(offset, buffer.len(), 2)?;
-            let bits = u16::from_ne_bytes(buffer.read_bytes(offset));
-            Ok(f64::from(half_to_float(bits)))
-        })?,
-    )?;
-    buffer.set(
-        "writef16",
-        lua.create_function(|_, (buffer, offset, value): (Buffer, i32, f64)| {
-            let offset = checked_range(offset, buffer.len(), 2)?;
-            buffer.write_bytes(offset, &float_to_half(value as f32).to_ne_bytes());
-            Ok(())
-        })?,
-    )?;
-    buffer.set(
-        "stridedcopy",
-        lua.create_function(
-            |_,
-             (
-                destination,
-                destination_offset,
-                destination_stride,
-                source,
-                source_offset,
-                source_stride,
-                element_size,
-                count,
-            ): (Buffer, i32, i32, Buffer, i32, i32, i32, i32)| {
-                strided_copy(
-                    Strided {
-                        buffer: &destination,
-                        offset: destination_offset,
-                        stride: destination_stride,
-                    },
-                    Strided {
-                        buffer: &source,
-                        offset: source_offset,
-                        stride: source_stride,
-                    },
-                    element_size,
-                    count,
-                )
-            },
-        )?,
-    )?;
-    buffer.set(
-        "convert",
-        lua.create_function(|_, arguments: ConvertArguments| convert(arguments))?,
-    )?;
+fn buffer_readf16(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let buffer = get_arg::<vm::Buffer>(ctx, 1)?;
+    let offset = get_arg::<i32>(ctx, 2)?;
+    let len = buffer.len(ctx)?;
+    let offset = checked_range(offset, len, 2).map_err(Error::into_host)?;
+    let mut raw = [0u8; 2];
+    buffer.copy_range(ctx, offset, &mut raw)?;
+    let bits = u16::from_ne_bytes(raw);
+    ctx.push(f64::from(half_to_float(bits)))?;
+    Ok(1)
+}
 
-    Ok(())
+fn buffer_writef16(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let buffer = get_arg::<vm::Buffer>(ctx, 1)?;
+    let offset = get_arg::<i32>(ctx, 2)?;
+    let value = get_arg::<f64>(ctx, 3)?;
+    let len = buffer.len(ctx)?;
+    let offset = checked_range(offset, len, 2).map_err(Error::into_host)?;
+    buffer.write_bytes(ctx, offset, &float_to_half(value as f32).to_ne_bytes())?;
+    Ok(0)
+}
+
+fn buffer_stridedcopy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let destination = get_arg::<vm::Buffer>(ctx, 1)?;
+    let destination_offset = get_arg::<i32>(ctx, 2)?;
+    let destination_stride = get_arg::<i32>(ctx, 3)?;
+    let source = get_arg::<vm::Buffer>(ctx, 4)?;
+    let source_offset = get_arg::<i32>(ctx, 5)?;
+    let source_stride = get_arg::<i32>(ctx, 6)?;
+    let element_size = get_arg::<i32>(ctx, 7)?;
+    let count = get_arg::<i32>(ctx, 8)?;
+    strided_copy(
+        ctx,
+        Strided {
+            buffer: &destination,
+            offset: destination_offset,
+            stride: destination_stride,
+        },
+        Strided {
+            buffer: &source,
+            offset: source_offset,
+            stride: source_stride,
+        },
+        element_size,
+        count,
+    )
+    .map_err(Error::into_host)?;
+    Ok(0)
+}
+
+fn buffer_convert(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let arguments = ConvertArguments {
+        destination: get_arg::<vm::Buffer>(ctx, 1)?,
+        destination_offset: get_arg::<i32>(ctx, 2)?,
+        destination_format: get_string_arg(ctx, 3)?,
+        source: get_arg::<vm::Buffer>(ctx, 4)?,
+        source_offset: get_arg::<i32>(ctx, 5)?,
+        source_format: get_string_arg(ctx, 6)?,
+        count: get_arg::<i32>(ctx, 7)?,
+        components: get_arg::<Option<i32>>(ctx, 8)?,
+        destination_stride: get_arg::<Option<i32>>(ctx, 9)?,
+        source_stride: get_arg::<Option<i32>>(ctx, 10)?,
+    };
+    convert(ctx, arguments).map_err(Error::into_host)?;
+    Ok(0)
 }
 
 /// One side of a strided operation, as the script passed it.
 struct Strided<'a> {
-    buffer: &'a Buffer,
+    buffer: &'a vm::Buffer,
     offset: i32,
     stride: i32,
 }
@@ -123,6 +154,7 @@ struct Strided<'a> {
 /// buffer length. Within one buffer the copies run on a local copy of it,
 /// written back once ([`Target`]).
 fn strided_copy(
+    vm: &mut vm::Vm,
     destination: Strided<'_>,
     source: Strided<'_>,
     element_size: i32,
@@ -140,47 +172,53 @@ fn strided_copy(
     if source.stride < element_size || destination.stride < element_size {
         return Err(Error::runtime("stride must be >= elementSize"));
     }
-    let source_span = strided_span(&source, i64::from(element_size), count)?;
-    let destination_span = strided_span(&destination, i64::from(element_size), count)?;
+    let source_len = source.buffer.len(vm).unwrap_or(0);
+    let destination_len = destination.buffer.len(vm).unwrap_or(0);
+    let source_span = strided_span(&source, source_len, i64::from(element_size), count)?;
+    let destination_span =
+        strided_span(&destination, destination_len, i64::from(element_size), count)?;
     if element_size == 0 {
         // C++ runs `count` empty copies.
         return Ok(());
     }
     let element_size = to_index(element_size)?;
-    let mut target = Target::new(source.buffer, destination.buffer);
+    let mut target = Target::new(vm, source.buffer, destination.buffer);
     let positions = positions(source_span.start, source.stride)?
         .zip(positions(destination_span.start, destination.stride)?)
         .take(to_index(count)?);
     for (from, to) in positions {
         let element = bytes_at(target.readable(), from, element_size)?.to_vec();
-        target.write(to, &element)?;
+        target.write(vm, to, &element)?;
     }
-    target.finish(destination_span)
+    target.finish(vm, destination_span)
 }
 
 /// Where an operation reads and writes while it runs.
 enum Target<'a> {
     /// Source and destination are one buffer: a local copy of it, read and
     /// written in order (reads see earlier writes), written back once.
-    Shared { bytes: Vec<u8>, buffer: &'a Buffer },
+    Shared {
+        bytes: Vec<u8>,
+        buffer: &'a vm::Buffer,
+    },
     /// Two buffers: reads from a copy of the source, writes straight to the
     /// destination (nothing written can be read back).
     Apart {
         source: Vec<u8>,
-        destination: &'a Buffer,
+        destination: &'a vm::Buffer,
     },
 }
 
 impl<'a> Target<'a> {
-    fn new(source: &Buffer, destination: &'a Buffer) -> Self {
-        if source == destination {
+    fn new(vm: &vm::Vm, source: &vm::Buffer, destination: &'a vm::Buffer) -> Self {
+        if source.to_pointer(vm).unwrap_or(0) == destination.to_pointer(vm).unwrap_or(0) {
             Self::Shared {
-                bytes: destination.to_vec(),
+                bytes: destination.to_vec(vm).unwrap_or_default(),
                 buffer: destination,
             }
         } else {
             Self::Apart {
-                source: source.to_vec(),
+                source: source.to_vec(vm).unwrap_or_default(),
                 destination,
             }
         }
@@ -194,14 +232,14 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn write(&mut self, at: usize, written: &[u8]) -> Result<()> {
+    fn write(&mut self, vm: &mut vm::Vm, at: usize, written: &[u8]) -> Result<()> {
         match self {
             Self::Shared { bytes, .. } => {
                 bytes_at_mut(bytes, at, written.len())?.copy_from_slice(written);
             }
             Self::Apart { destination, .. } => {
                 // In range: the bounds check covered every element.
-                destination.write_bytes(at, written);
+                let _ = destination.write_bytes(vm, at, written);
             }
         }
         Ok(())
@@ -209,7 +247,7 @@ impl<'a> Target<'a> {
 
     /// Writes a shared buffer's local copy back over `range`, the bytes the
     /// operation may have changed.
-    fn finish(self, range: std::ops::Range<usize>) -> Result<()> {
+    fn finish(self, vm: &mut vm::Vm, range: std::ops::Range<usize>) -> Result<()> {
         let Self::Shared { bytes, buffer } = self else {
             return Ok(());
         };
@@ -217,23 +255,23 @@ impl<'a> Target<'a> {
         let changed = bytes
             .get(range)
             .ok_or_else(|| Error::runtime(OUT_OF_BOUNDS))?;
-        buffer.write_bytes(start, changed);
+        let _ = buffer.write_bytes(vm, start, changed);
         Ok(())
     }
 }
 
-type ConvertArguments = (
-    Buffer,
-    i32,
-    String,
-    Buffer,
-    i32,
-    String,
-    i32,
-    Option<i32>,
-    Option<i32>,
-    Option<i32>,
-);
+struct ConvertArguments {
+    destination: vm::Buffer,
+    destination_offset: i32,
+    destination_format: String,
+    source: vm::Buffer,
+    source_offset: i32,
+    source_format: String,
+    count: i32,
+    components: Option<i32>,
+    destination_stride: Option<i32>,
+    source_stride: Option<i32>,
+}
 
 /// Most scalar conversions `buffer.convert` repeats, with both strides zero,
 /// while looking for the destination bytes to repeat (see [`convert`]).
@@ -256,7 +294,8 @@ const MAX_REPEATED_CONVERSIONS: usize = 1 << 22;
 /// hang (in one buffer only: between two, one conversion is the result).
 /// See [`Target`] for where reads and writes go.
 fn convert(
-    (
+    vm: &mut vm::Vm,
+    ConvertArguments {
         destination,
         destination_offset,
         destination_format,
@@ -267,7 +306,7 @@ fn convert(
         components,
         destination_stride,
         source_stride,
-    ): ConvertArguments,
+    }: ConvertArguments,
 ) -> Result<()> {
     let destination_format = BufferFormat::parse(&destination_format)?;
     let source_format = BufferFormat::parse(&source_format)?;
@@ -308,24 +347,24 @@ fn convert(
         source_stride,
         source_span,
         i64::from(count),
-        source.len(),
+        source.len(vm).unwrap_or(0),
     )?;
     let destination_range = checked_strided_range(
         i64::from(destination_offset),
         destination_stride,
         destination_span,
         i64::from(count),
-        destination.len(),
+        destination.len(vm).unwrap_or(0),
     )?;
 
     let packed = source_stride == source_span && destination_stride == destination_span;
     if source_format == destination_format && packed {
         // One copy of the whole run (both ranges are `count * span` long).
-        let bytes = source.to_vec();
+        let bytes = source.to_vec(vm).unwrap_or_default();
         let run = bytes
             .get(source_range)
             .ok_or_else(|| Error::runtime(OUT_OF_BOUNDS))?;
-        destination.write_bytes(destination_range.start, run);
+        let _ = destination.write_bytes(vm, destination_range.start, run);
         return Ok(());
     }
 
@@ -338,7 +377,7 @@ fn convert(
             .map_err(|_| Error::runtime(OUT_OF_BOUNDS))?,
     };
     let count = to_index(count)?;
-    let mut target = Target::new(&source, &destination);
+    let mut target = Target::new(vm, &source, &destination);
     if elements.source_stride == 0 && elements.destination_stride == 0 {
         let element = Element {
             source: source_range.start,
@@ -346,7 +385,7 @@ fn convert(
         };
         match &mut target {
             // Every repeat reads the same source and writes the same bytes.
-            Target::Apart { .. } => elements.convert(element, &mut target)?,
+            Target::Apart { .. } => elements.convert(vm, element, &mut target)?,
             Target::Shared { bytes, .. } => {
                 repeat_until_settled(&elements, element, count, bytes, &destination_range)?;
             }
@@ -363,10 +402,10 @@ fn convert(
                 source: from,
                 destination: to,
             };
-            elements.convert(element, &mut target)?;
+            elements.convert(vm, element, &mut target)?;
         }
     }
-    target.finish(destination_range)
+    target.finish(vm, destination_range)
 }
 
 /// What every element of one `buffer.convert` call shares.
@@ -387,11 +426,11 @@ struct Element {
 
 impl Elements {
     /// Converts one element's scalars in order.
-    fn convert(&self, element: Element, target: &mut Target<'_>) -> Result<()> {
+    fn convert(&self, vm: &mut vm::Vm, element: Element, target: &mut Target<'_>) -> Result<()> {
         for (from, to) in self.scalars(element)? {
             let value = read_element(target.readable(), from, self.source_format)?;
             encode(self.destination_format, value, |bytes| {
-                target.write(to, bytes)
+                target.write(vm, to, bytes)
             })?;
         }
         Ok(())
@@ -484,6 +523,7 @@ fn positions(offset: usize, stride: impl TryInto<usize>) -> Result<impl Iterator
 /// The byte range one side of a strided copy covers, after the bounds check.
 fn strided_span(
     side: &Strided<'_>,
+    buffer_len: usize,
     element_size: i64,
     count: i32,
 ) -> Result<std::ops::Range<usize>> {
@@ -492,7 +532,7 @@ fn strided_span(
         i64::from(side.stride),
         element_size,
         i64::from(count),
-        side.buffer.len(),
+        buffer_len,
     )
 }
 
@@ -877,18 +917,23 @@ mod tests {
             } else {
                 lua.create_buffer(&other).unwrap()
             };
-            convert((
-                destination.clone(),
-                dst_offset as i32,
-                NAMES[df].to_owned(),
-                source,
-                src_offset as i32,
-                NAMES[sf].to_owned(),
-                count as i32,
-                Some(components as i32),
-                Some(dst_stride as i32),
-                Some(src_stride as i32),
-            ))
+            lua.with_vm(|vm| {
+                convert(
+                    vm,
+                    ConvertArguments {
+                        destination: destination.raw().unwrap().clone(),
+                        destination_offset: dst_offset as i32,
+                        destination_format: NAMES[df].to_owned(),
+                        source: source.raw().unwrap().clone(),
+                        source_offset: src_offset as i32,
+                        source_format: NAMES[sf].to_owned(),
+                        count: count as i32,
+                        components: Some(components as i32),
+                        destination_stride: Some(dst_stride as i32),
+                        source_stride: Some(src_stride as i32),
+                    },
+                )
+            })
             .unwrap();
             assert_eq!(
                 destination.to_vec(),
@@ -941,20 +986,23 @@ mod tests {
             } else {
                 lua.create_buffer(&other).unwrap()
             };
-            strided_copy(
-                Strided {
-                    buffer: &destination,
-                    offset: dst_offset as i32,
-                    stride: dst_stride as i32,
-                },
-                Strided {
-                    buffer: &source,
-                    offset: src_offset as i32,
-                    stride: src_stride as i32,
-                },
-                element as i32,
-                count as i32,
-            )
+            lua.with_vm(|vm| {
+                strided_copy(
+                    vm,
+                    Strided {
+                        buffer: destination.raw().unwrap(),
+                        offset: dst_offset as i32,
+                        stride: dst_stride as i32,
+                    },
+                    Strided {
+                        buffer: source.raw().unwrap(),
+                        offset: src_offset as i32,
+                        stride: src_stride as i32,
+                    },
+                    element as i32,
+                    count as i32,
+                )
+            })
             .unwrap();
             assert_eq!(destination.to_vec(), expected);
         }
@@ -968,18 +1016,23 @@ mod tests {
         let components = MAX_REPEATED_CONVERSIONS + 1;
         let buffer = lua.create_buffer(vec![7u8; components + 1]).unwrap();
         for count in [1, 2] {
-            convert((
-                buffer.clone(),
-                1,
-                "u8".to_owned(),
-                buffer.clone(),
-                0,
-                "u8".to_owned(),
-                count,
-                Some(components as i32),
-                Some(0),
-                Some(0),
-            ))
+            lua.with_vm(|vm| {
+                convert(
+                    vm,
+                    ConvertArguments {
+                        destination: buffer.raw().unwrap().clone(),
+                        destination_offset: 1,
+                        destination_format: "u8".to_owned(),
+                        source: buffer.raw().unwrap().clone(),
+                        source_offset: 0,
+                        source_format: "u8".to_owned(),
+                        count,
+                        components: Some(components as i32),
+                        destination_stride: Some(0),
+                        source_stride: Some(0),
+                    },
+                )
+            })
             .unwrap();
         }
     }
@@ -1025,18 +1078,23 @@ mod tests {
             let mut expected = initial.clone();
             step(&mut expected, 400 + (big - 400) % period);
             let buffer = lua.create_buffer(&initial).unwrap();
-            convert((
-                buffer.clone(),
-                dof as i32,
-                NAMES[df].to_owned(),
-                buffer.clone(),
-                so as i32,
-                NAMES[sf].to_owned(),
-                i32::MAX,
-                Some(components as i32),
-                Some(0),
-                Some(0),
-            ))
+            lua.with_vm(|vm| {
+                convert(
+                    vm,
+                    ConvertArguments {
+                        destination: buffer.raw().unwrap().clone(),
+                        destination_offset: dof as i32,
+                        destination_format: NAMES[df].to_owned(),
+                        source: buffer.raw().unwrap().clone(),
+                        source_offset: so as i32,
+                        source_format: NAMES[sf].to_owned(),
+                        count: i32::MAX,
+                        components: Some(components as i32),
+                        destination_stride: Some(0),
+                        source_stride: Some(0),
+                    },
+                )
+            })
             .unwrap();
             assert_eq!(buffer.to_vec(), expected, "period {period}");
             return;

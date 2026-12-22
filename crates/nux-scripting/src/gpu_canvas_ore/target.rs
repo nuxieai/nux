@@ -24,24 +24,6 @@ pub(crate) fn target_userdata(lua: &Lua) -> Result<Option<AnyUserData>> {
     Ok(Some(target))
 }
 
-fn view(lua: &Lua) -> Result<Option<AnyResourceHandle>> {
-    let Some(context) = RendererBindings::for_lua(lua).and_then(|b| b.ore_context()) else {
-        return Ok(None);
-    };
-    Ok(context.safe_borrow_mut()?.targetView())
-}
-
-/// Read the target view's texture; `None` when the host exposes no view.
-fn read_texture<R>(
-    lua: &Lua,
-    read: impl FnOnce(&AnyResourceHandle) -> Option<R>,
-) -> Result<Option<R>> {
-    let Some(view) = view(lua)? else {
-        return Ok(None);
-    };
-    Ok(read(viewed_texture(&view)?))
-}
-
 const ORE_TARGET_METHODS_KEY: &str = "nuxie.ore.target.methods";
 const ORE_TARGET_METHODS: &[(&str, HostFn)] = &[("beginRenderPass", ore_target_begin_render_pass)];
 
@@ -62,72 +44,81 @@ fn check_target(ctx: &mut HostCtx<'_>) -> std::result::Result<Rc<RefCell<Target>
     check_tagged_userdata::<Target>(ctx, 1, userdata_tags::ORE_TARGET, "GPUTarget")
 }
 
+fn view_vm(vm: &mut vm::Vm) -> std::result::Result<Option<AnyResourceHandle>, HostError> {
+    let Some(context) = optional_context_vm(vm)? else {
+        return Ok(None);
+    };
+    Ok(context.safe_borrow_mut().map_err(Error::into_host)?.targetView())
+}
+
 fn ore_target_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let _cell = check_target(ctx)?;
     let key = ctx.value(2)?;
     let Some(key_bytes) = userdata_tags::short_key_bytes(ctx, &key, b"sampleCount".len())? else {
         return push_cached_method(ctx, ORE_TARGET_METHODS_KEY, key);
     };
-    enum TargetProp {
-        Num(f64),
-        Str(&'static str),
-        View(Option<vm::AnyUserData>),
-        Method,
-    }
-    let key_slice = key_bytes.as_slice();
-    let prop = with_lent_lua_result(ctx, |lua| {
-        Ok(match key_slice {
-            b"width" => TargetProp::Num(f64::from(
-                read_texture(lua, |texture| texture.width())?.unwrap_or(0),
-            )),
-            b"height" => TargetProp::Num(f64::from(
-                read_texture(lua, |texture| texture.height())?.unwrap_or(0),
-            )),
-            b"format" => TargetProp::Str(format_string(
-                read_texture(lua, |texture| texture.format())?
-                    .unwrap_or(TextureFormat::rgba8unorm),
-            )),
-            b"sampleCount" => TargetProp::Num(f64::from(
-                read_texture(lua, |texture| texture.sampleCount())?.unwrap_or(1),
-            )),
-            b"view" => TargetProp::View(match view(lua)? {
-                Some(resource) => Some(
-                    create_texture_view(
-                        lua,
-                        TextureView {
-                            resource,
-                            retained_image: None,
-                            follows: None,
-                            charge: None,
-                        },
-                    )?
-                    .raw()
-                    .clone(),
-                ),
-                None => None,
-            }),
-            _ => TargetProp::Method,
-        })
-    })?;
-    match prop {
-        TargetProp::Num(n) => {
-            ctx.push(n)?;
+    match key_bytes.as_slice() {
+        b"width" => {
+            let n = match view_vm(ctx)? {
+                Some(v) => viewed_texture(&v).map_err(Error::into_host)?.width().unwrap_or(0),
+                None => 0,
+            };
+            ctx.push(f64::from(n))?;
             Ok(1)
         }
-        TargetProp::Str(s) => {
-            let s = ctx.create_string(s.as_bytes())?;
+        b"height" => {
+            let n = match view_vm(ctx)? {
+                Some(v) => viewed_texture(&v).map_err(Error::into_host)?.height().unwrap_or(0),
+                None => 0,
+            };
+            ctx.push(f64::from(n))?;
+            Ok(1)
+        }
+        b"format" => {
+            let fmt = match view_vm(ctx)? {
+                Some(v) => viewed_texture(&v)
+                    .map_err(Error::into_host)?
+                    .format()
+                    .unwrap_or(TextureFormat::rgba8unorm),
+                None => TextureFormat::rgba8unorm,
+            };
+            let s = ctx.create_string(format_string(fmt).as_bytes())?;
             ctx.push(s)?;
             Ok(1)
         }
-        TargetProp::View(Some(ud)) => {
-            ctx.push(ud)?;
+        b"sampleCount" => {
+            let n = match view_vm(ctx)? {
+                Some(v) => viewed_texture(&v)
+                    .map_err(Error::into_host)?
+                    .sampleCount()
+                    .unwrap_or(1),
+                None => 1,
+            };
+            ctx.push(f64::from(n))?;
             Ok(1)
         }
-        TargetProp::View(None) => {
-            ctx.push(vm::Value::Nil)?;
-            Ok(1)
-        }
-        TargetProp::Method => push_cached_method(ctx, ORE_TARGET_METHODS_KEY, key),
+        b"view" => match view_vm(ctx)? {
+            Some(resource) => {
+                super::ensure_ore_tags(ctx)?;
+                let ud = userdata_tags::create_tagged_userdata(
+                    ctx,
+                    TextureView {
+                        resource,
+                        retained_image: None,
+                        follows: None,
+                        charge: None,
+                    },
+                    userdata_tags::ORE_TEXTURE_VIEW,
+                )?;
+                ctx.push(ud)?;
+                Ok(1)
+            }
+            None => {
+                ctx.push(vm::Value::Nil)?;
+                Ok(1)
+            }
+        },
+        _ => push_cached_method(ctx, ORE_TARGET_METHODS_KEY, key),
     }
 }
 

@@ -17,7 +17,10 @@
 )]
 
 mod compact_map;
-mod compact_sort;
+#[doc(hidden)]
+pub use nux_render_api::compact_hash_map;
+#[doc(hidden)]
+pub use nux_render_api::compact_sort;
 pub mod draw_order;
 pub mod filter;
 pub mod flight;

@@ -755,6 +755,15 @@ impl FacadeArg for Vec<u8> {
     }
 }
 
+impl FacadeArg for vm::Buffer {
+    fn from_vm_arg(_vm: &mut vm::Vm, value: vm::Value) -> std::result::Result<Self, HostError> {
+        match value {
+            vm::Value::Buffer(b) => Ok(b),
+            other => Err(conversion_host_error(other.type_name(), "Buffer", None)),
+        }
+    }
+}
+
 impl<T: FacadeArg> FacadeArg for Option<T> {
     fn from_vm_arg(vm: &mut vm::Vm, value: vm::Value) -> std::result::Result<Self, HostError> {
         match value {
@@ -762,6 +771,19 @@ impl<T: FacadeArg> FacadeArg for Option<T> {
             other => T::from_vm_arg(vm, other).map(Some),
         }
     }
+}
+
+/// Coerces the stack argument at 1-based `index` to `f64` using Lua's
+/// `lua_isnumber`/`lua_tonumber` semantics (numbers and numeric strings),
+/// returning `default` when not convertible.
+#[inline(never)]
+pub(crate) fn coerce_num_default_ctx(
+    ctx: &mut HostCtx<'_>,
+    index: isize,
+    default: f64,
+) -> std::result::Result<f64, HostError> {
+    let value = ctx.value(index)?;
+    Ok(ctx.coerce_number(&value)?.unwrap_or(default))
 }
 
 /// Extracts a string argument at 1-based stack position `index`, matching the

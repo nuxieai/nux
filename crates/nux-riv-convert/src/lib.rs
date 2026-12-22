@@ -25,7 +25,7 @@
     )
 )]
 
-use std::collections::{HashMap, HashSet};
+use nux_engine::compact_hash_map::{CompactU64HashMap, CompactU64HashSet};
 
 use nux_binary::{FieldValue, RuntimeFile, RuntimeObject};
 use nux_engine::motion::{MotionPart, PROP_KEYED_OBJECT_ID};
@@ -311,12 +311,10 @@ fn converted_asset_key(obj: &RuntimeObject) -> u32 {
 }
 
 fn extract_assets(file: &RuntimeFile) -> Vec<ConvertedAsset> {
-    let public_ordinals: HashMap<u32, usize> = file
-        .file_assets()
-        .into_iter()
-        .enumerate()
-        .map(|(ordinal, asset)| (asset.id, ordinal))
-        .collect();
+    let mut public_ordinals: CompactU64HashMap<u32, usize> = CompactU64HashMap::new();
+    for (ordinal, asset) in file.file_assets().into_iter().enumerate() {
+        public_ordinals.insert(asset.id, ordinal);
+    }
     let mut out = Vec::new();
     for asset in file.imported_file_assets_with_contents() {
         let obj = asset.asset;
@@ -470,9 +468,9 @@ fn convert_artboard(
     }
 
     // Classify every artboard-local object (`slots[1..]`).
-    let mut component_children: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut component_children: CompactU64HashMap<usize, Vec<usize>> = CompactU64HashMap::new();
     let mut motion_indices: Vec<usize> = Vec::new();
-    let mut retired_slots: HashSet<usize> = HashSet::new();
+    let mut retired_slots: CompactU64HashSet<usize> = CompactU64HashSet::new();
     let mut layer_mask_parents: Vec<u32> = Vec::new();
 
     for (local_idx, slot) in slots.iter().enumerate().skip(1) {
@@ -521,14 +519,13 @@ fn convert_artboard(
             continue;
         }
         let parent_local = read_u32_prop(obj, PROP_PARENT_ID).unwrap_or(0) as usize;
-        component_children
-            .entry(parent_local)
-            .or_default()
-            .push(local_idx);
+        if let Some(children) = component_children.get_or_insert_with(parent_local, Vec::new) {
+            children.push(local_idx);
+        }
     }
 
     // 1. Emit scene components topologically starting from local slot 0 (Artboard -> wrapper_id).
-    let mut local_to_cmd: HashMap<usize, CommandId> = HashMap::new();
+    let mut local_to_cmd: CompactU64HashMap<usize, CommandId> = CompactU64HashMap::new();
     local_to_cmd.insert(0, wrapper_id);
     let mut emitted_components: Vec<(usize, CommandId)> = Vec::new();
 
@@ -604,7 +601,7 @@ fn convert_artboard(
     }
 
     // 3. Emit motion definitions (`Interpolator`s first, then `LinearAnimation`s & `StateMachine`s).
-    let mut interp_local_to_cmd: HashMap<usize, CommandId> = HashMap::new();
+    let mut interp_local_to_cmd: CompactU64HashMap<usize, CommandId> = CompactU64HashMap::new();
     for &local_idx in &motion_indices {
         let Some(obj) = slots.get(local_idx).copied().flatten() else {
             continue;
@@ -634,7 +631,7 @@ fn convert_artboard(
     let mut animations: Vec<ConvertedMotion> = Vec::new();
     let mut state_machines: Vec<ConvertedMotion> = Vec::new();
     let mut shared_targets: Vec<CommandId> = Vec::new();
-    let mut shared_target_map: HashMap<CommandId, u32> = HashMap::new();
+    let mut shared_target_map: CompactU64HashMap<CommandId, u32> = CompactU64HashMap::new();
 
     for anim in file.artboard_linear_animations(artboard_index) {
         let anim_cmd = alloc_id();
@@ -840,10 +837,10 @@ fn convert_artboard(
 
     let mut local_slot_to_id: Vec<(u32, CommandId)> = local_to_cmd
         .iter()
-        .filter_map(|(&slot, &cmd)| u32::try_from(slot).ok().map(|s| (s, cmd)))
+        .filter_map(|(slot, &cmd)| u32::try_from(slot).ok().map(|s| (s, cmd)))
         .collect();
-    local_slot_to_id.sort_unstable_by_key(|&(slot, _)| slot);
-    layer_mask_parents.sort_unstable();
+    nux_engine::compact_sort::sort_unstable_by_key(&mut local_slot_to_id, |&(slot, _)| slot);
+    nux_engine::compact_sort::sort_unstable(&mut layer_mask_parents);
     layer_mask_parents.dedup();
 
     Some(ConvertedArtboard {
@@ -868,7 +865,7 @@ fn emit_object_properties(
     file: &RuntimeFile,
     obj: &RuntimeObject,
     cmd_id: CommandId,
-    local_to_cmd: &HashMap<usize, CommandId>,
+    local_to_cmd: &CompactU64HashMap<usize, CommandId>,
     artboard_index: usize,
     local_idx: usize,
     diagnostics: &mut Vec<ConvertDiagnostic>,
@@ -970,7 +967,7 @@ fn emit_motion_properties(
     builder: &mut NxcbBuilder,
     obj: &RuntimeObject,
     cmd_id: CommandId,
-    motion_local_to_cmd: &HashMap<usize, CommandId>,
+    motion_local_to_cmd: &CompactU64HashMap<usize, CommandId>,
     keyed_object_slot_override: Option<u32>,
 ) {
     let target = ObjectRef::Id(cmd_id);

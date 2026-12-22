@@ -190,6 +190,21 @@ fn font_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     }
 }
 
+#[inline]
+fn or_drop_font<T>(
+    ctx: &mut HostCtx<'_>,
+    font: FontRef,
+    result: std::result::Result<T, HostError>,
+) -> std::result::Result<(FontRef, T), HostError> {
+    match result {
+        Ok(value) => Ok((font, value)),
+        Err(error) => {
+            drop_font_lent(ctx, font);
+            Err(error)
+        }
+    }
+}
+
 fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let method = ctx.namecall_method().unwrap_or_default();
     let cell = check_font(ctx)?;
@@ -198,41 +213,25 @@ fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
         .map_err(Error::into_host)?;
     match method.as_slice() {
         b"lineHeight" => {
-            let size = match get_arg::<f32>(ctx, 2) {
-                Ok(size) => size,
-                Err(error) => {
-                    drop_font_lent(ctx, font);
-                    return Err(error);
-                }
-            };
+            let size = get_arg::<f32>(ctx, 2);
+            let (font, size) = or_drop_font(ctx, font, size)?;
             let height =
                 with_lent_vm_result(ctx, move || Ok(font.descent(size) - font.ascent(size)))?;
             ctx.push(f64::from(height))?;
             Ok(1)
         }
         b"hasGlyph" => {
-            let codepoint = match ctx
+            let codepoint = ctx
                 .value(2)
-                .and_then(|v| super::lua_color::required_unsigned_vm(ctx, Some(&v), "codepoint"))
-            {
-                Ok(codepoint) => codepoint,
-                Err(error) => {
-                    drop_font_lent(ctx, font);
-                    return Err(error);
-                }
-            };
+                .and_then(|v| super::lua_color::required_unsigned_vm(ctx, Some(&v), "codepoint"));
+            let (font, codepoint) = or_drop_font(ctx, font, codepoint)?;
             let has = with_lent_vm_result(ctx, move || Ok(font.has_glyph(codepoint)))?;
             ctx.push(has)?;
             Ok(1)
         }
         b"axisValue" => {
-            let axis_tag = match get_arg::<Vec<u8>>(ctx, 2).and_then(|b| tag_from_bytes(&b)) {
-                Ok(axis_tag) => axis_tag,
-                Err(error) => {
-                    drop_font_lent(ctx, font);
-                    return Err(error);
-                }
-            };
+            let axis_tag = get_arg::<Vec<u8>>(ctx, 2).and_then(|b| tag_from_bytes(&b));
+            let (font, axis_tag) = or_drop_font(ctx, font, axis_tag)?;
             let axis_val = with_lent_vm_result(ctx, move || Ok(font.get_axis_value(axis_tag)))?;
             ctx.push(f64::from(axis_val))?;
             Ok(1)
@@ -265,27 +264,15 @@ fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
                     .collect();
                 Ok((coords, features))
             })();
-            let (coords, features) = match parsed {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    drop_font_lent(ctx, font);
-                    return Err(error);
-                }
-            };
+            let (font, (coords, features)) = or_drop_font(ctx, font, parsed)?;
             let variant_bytes = font
                 .as_any()
                 .downcast_ref::<HbFont>()
                 .map(|hb| hb.variant_bytes_bound(coords.len(), features.len()));
-            let charge = match variant_bytes {
-                Some(bytes) => match HostMemoryCharge::for_vm(ctx, bytes) {
-                    Ok(charge) => Some(charge),
-                    Err(error) => {
-                        drop_font_lent(ctx, font);
-                        return Err(error.into_host());
-                    }
-                },
-                None => None,
-            };
+            let charge_res = variant_bytes
+                .map(|bytes| HostMemoryCharge::for_vm(ctx, bytes).map_err(Error::into_host))
+                .transpose();
+            let (font, charge) = or_drop_font(ctx, font, charge_res)?;
             let variant = with_lent_vm_result(ctx, || {
                 let variant = match (font.as_any().downcast_ref::<HbFont>(), charge) {
                     // The variant's own axis and feature tables are charged
@@ -304,16 +291,10 @@ fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
             Ok(1)
         }
         b"glyphPath" => {
-            let glyph = match ctx
+            let glyph = ctx
                 .value(2)
-                .and_then(|v| super::lua_color::required_unsigned_vm(ctx, Some(&v), "glyph"))
-            {
-                Ok(glyph) => glyph,
-                Err(error) => {
-                    drop_font_lent(ctx, font);
-                    return Err(error);
-                }
-            };
+                .and_then(|v| super::lua_color::required_unsigned_vm(ctx, Some(&v), "glyph"));
+            let (font, glyph) = or_drop_font(ctx, font, glyph)?;
             let raw_path = with_lent_vm_result(ctx, || {
                 let path = font.get_path(glyph as u16);
                 let raw = to_render_raw_path(&path);

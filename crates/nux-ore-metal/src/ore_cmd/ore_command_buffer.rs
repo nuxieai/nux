@@ -39,8 +39,9 @@ pub struct OreCommandBuffer {
     /// Opaque owners kept beside what the recording captured, keyed by
     /// address so each is kept once, dropped by `reset`. The recorder never
     /// looks inside them.
-    owners: HashMap<usize, Rc<dyn Any>>,
-    resourceIds: HashMap<usize, ResourceHandle>,
+    ownerIndex: HashMap<u64, u32>,
+    owners: Vec<Rc<dyn Any>>,
+    resourceIds: HashMap<u64, ResourceHandle>,
     pub realHandleProvider: Option<Box<dyn FnMut(&AnyResourceHandle) -> ResourceHandle>>,
 }
 impl Deref for OreCommandBuffer {
@@ -72,7 +73,7 @@ impl OreCommandBuffer {
         if let Some(provider) = &mut self.realHandleProvider {
             return provider(resource);
         }
-        let identity = resource.allocation_identity();
+        let identity = resource.allocation_identity() as u64;
         if let Some(handle) = self.resourceIds.get(&identity) {
             return *handle;
         }
@@ -188,6 +189,7 @@ impl OreCommandBuffer {
         self.recordingThread.check();
         self.bytes.clear_bytes();
         self.keepAlive.clear();
+        self.ownerIndex.clear();
         self.owners.clear();
         self.resourceIds.clear();
     }
@@ -198,8 +200,12 @@ impl OreCommandBuffer {
     pub fn keep(&mut self, owner: Rc<dyn Any>) {
         self.recordingThread.check();
         // The address identifies the owner while the map holds it.
-        let key = Rc::as_ptr(&owner).cast::<()>() as usize;
-        self.owners.entry(key).or_insert(owner);
+        let key = Rc::as_ptr(&owner).cast::<()>() as usize as u64;
+        if !self.ownerIndex.contains_key(&key) {
+            let slot = self.owners.len() as u32;
+            self.owners.push(owner);
+            self.ownerIndex.insert(key, slot);
+        }
     }
     pub fn keptOwners(&self) -> usize {
         self.owners.len()

@@ -6,7 +6,6 @@
 //! behind this module's interface.
 
 use super::*;
-use std::collections::BTreeSet;
 
 const MAX_CATALOG_ITEMS: usize = 4_096;
 #[allow(dead_code)]
@@ -1472,13 +1471,15 @@ pub unsafe extern "C" fn nux_view_model_mutate(
             resolved.push(mutation);
         }
 
-        let mut addresses = BTreeSet::new();
+        let mut addresses = Vec::with_capacity(resolved.len().saturating_mul(2));
         for mutation in &resolved {
-            addresses.insert(mutation.instance);
+            addresses.push(mutation.instance);
             if let Some(related) = mutation.related {
-                addresses.insert(related);
+                addresses.push(related);
             }
         }
+        nux::render_api::compact_sort::sort(&mut addresses);
+        addresses.dedup();
         let mut guards = Vec::with_capacity(addresses.len());
         for address in &addresses {
             match enter_handle(

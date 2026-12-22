@@ -1383,11 +1383,8 @@ impl Lua {
         });
     }
 
-    pub fn scoped_interrupt<F>(&self, callback: F) -> InterruptGuard
-    where
-        F: Fn(&Lua) -> Result<VmState> + 'static,
-    {
-        let interrupt = self.interrupt_fn(callback);
+    #[inline(never)]
+    fn scoped_interrupt_boxed(&self, interrupt: Box<vm::InterruptFn>) -> InterruptGuard {
         let previous = self
             .0
             .with_vm(|vm| Ok(vm.replace_interrupt(Some(interrupt))))
@@ -1397,6 +1394,13 @@ impl Lua {
             lua: self.clone(),
             previous,
         }
+    }
+
+    pub fn scoped_interrupt<F>(&self, callback: F) -> InterruptGuard
+    where
+        F: Fn(&Lua) -> Result<VmState> + 'static,
+    {
+        self.scoped_interrupt_boxed(self.interrupt_fn(callback))
     }
 
     pub fn remove_interrupt(&self) {

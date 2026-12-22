@@ -8,7 +8,7 @@ use nux_scripting::vm::{ScriptExecutionLimits, ScriptVm};
 use std::{
     any::Any,
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     rc::Rc,
     sync::Arc,
 };
@@ -936,8 +936,8 @@ struct NestedArtboardHaptics {
     next_scope_id: u64,
     next_seq: u64,
     pending_prepare: Option<u64>,
-    dropped_scopes: BTreeSet<u64>,
-    stopped_owners: BTreeSet<(u64, u64)>,
+    dropped_scopes: BTreeMap<u64, u32>,
+    stopped_owners: BTreeMap<(u64, u64), u32>,
     pending_play_index: BTreeMap<(u64, u64), u32>,
     pending_play_slots: Vec<Option<(u64, nux_engine::EngineHapticCommand)>>,
     pending_play_free: Vec<u32>,
@@ -949,8 +949,8 @@ impl NestedArtboardHaptics {
             next_scope_id: 1,
             next_seq: 0,
             pending_prepare: None,
-            dropped_scopes: BTreeSet::new(),
-            stopped_owners: BTreeSet::new(),
+            dropped_scopes: BTreeMap::new(),
+            stopped_owners: BTreeMap::new(),
             pending_play_index: BTreeMap::new(),
             pending_play_slots: Vec::new(),
             pending_play_free: Vec::new(),
@@ -970,7 +970,7 @@ impl NestedArtboardHaptics {
             }
             nux_engine::EngineHapticCommandKind::Stop { owner_id } => {
                 let key = (scope_id, *owner_id);
-                self.stopped_owners.insert(key);
+                self.stopped_owners.insert(key, 0);
                 // Tombstone the slot instead of removing from the BTreeMap so
                 // `(u64, u64)` does not monomorphize B-tree rebalancing/remove
                 // machinery; `drain_events` clears the map every frame.
@@ -1018,7 +1018,7 @@ impl NestedArtboardHaptics {
     }
 
     fn push_scope_dropped(&mut self, scope_id: u64) {
-        self.dropped_scopes.insert(scope_id);
+        self.dropped_scopes.insert(scope_id, 0);
     }
 
     /// Discard all unpublished nested plays/prepares/stops on enclosing callback
@@ -1040,7 +1040,7 @@ impl NestedArtboardHaptics {
         let pending_prepare = self
             .pending_prepare
             .take()
-            .filter(|sid| !dropped_scopes.contains(sid));
+            .filter(|sid| !dropped_scopes.contains_key(sid));
         let mut out = Vec::with_capacity(
             dropped_scopes
                 .len()
@@ -1048,7 +1048,7 @@ impl NestedArtboardHaptics {
                 .saturating_add(stopped_owners.len())
                 .saturating_add(pending_play_index.len()),
         );
-        for &scope_id in &dropped_scopes {
+        for &scope_id in dropped_scopes.keys() {
             out.push(nux_engine::NestedHapticEvent::ScopeDropped { scope_id });
         }
         if let Some(scope_id) = pending_prepare {
@@ -1060,8 +1060,8 @@ impl NestedArtboardHaptics {
                 },
             });
         }
-        for (scope_id, owner_id) in stopped_owners {
-            if dropped_scopes.contains(&scope_id) {
+        for (scope_id, owner_id) in stopped_owners.into_keys() {
+            if dropped_scopes.contains_key(&scope_id) {
                 continue;
             }
             out.push(nux_engine::NestedHapticEvent::Command {
@@ -1075,7 +1075,7 @@ impl NestedArtboardHaptics {
         let mut plays: Vec<(u64, u64, nux_engine::EngineHapticCommand)> = pending_play_index
             .into_iter()
             .filter_map(|((scope_id, _), slot)| {
-                if dropped_scopes.contains(&scope_id) {
+                if dropped_scopes.contains_key(&scope_id) {
                     return None;
                 }
                 let idx = usize::try_from(slot).ok()?;
@@ -1083,7 +1083,7 @@ impl NestedArtboardHaptics {
                 Some((seq, scope_id, command))
             })
             .collect();
-        plays.sort_by_key(|(seq, _, _)| *seq);
+        nux_render_api::compact_sort::sort_by_key(&mut plays, |(seq, _, _)| *seq);
         for (_, scope_id, command) in plays {
             out.push(nux_engine::NestedHapticEvent::Command { scope_id, command });
         }

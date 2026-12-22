@@ -104,7 +104,7 @@ impl RuntimeFile {
                         has_contents_record: false,
                         contents: None,
                         signature: None,
-                        verified: verified_text_assets.contains(&asset.id),
+                        verified: verified_text_assets.contains_key(&u64::from(asset.id)),
                     });
                     if creates_importer {
                         latest_ordinal = Some(ordinal);
@@ -189,11 +189,33 @@ impl RuntimeFile {
     ) -> Vec<RuntimeFileAssetContents<'a>> {
         let verified_text_assets =
             crate::importers::text_asset_importer::verified_text_asset_ids(self);
-        let ordinals_by_global = assets
+        let mut ordinals_by_global: Vec<(u32, usize)> = assets
             .iter()
             .enumerate()
             .map(|(ordinal, asset)| (asset.id, ordinal))
-            .collect::<BTreeMap<_, _>>();
+            .collect();
+        sort_u32_usize_pairs(&mut ordinals_by_global);
+        // Keep the last ordinal for duplicate IDs, matching `BTreeMap::from_iter`.
+        let mut unique_len = 0usize;
+        for read in 0..ordinals_by_global.len() {
+            if let Some(&entry) = ordinals_by_global.get(read) {
+                if unique_len > 0
+                    && ordinals_by_global
+                        .get(unique_len.saturating_sub(1))
+                        .is_some_and(|&(prev_id, _)| prev_id == entry.0)
+                {
+                    if let Some(slot) = ordinals_by_global.get_mut(unique_len.saturating_sub(1)) {
+                        *slot = entry;
+                    }
+                } else {
+                    if let Some(slot) = ordinals_by_global.get_mut(unique_len) {
+                        *slot = entry;
+                    }
+                    unique_len = unique_len.saturating_add(1);
+                }
+            }
+        }
+        ordinals_by_global.truncate(unique_len);
         let mut contents = vec![None; assets.len()];
         let mut signatures = vec![None; assets.len()];
         let mut has_contents_record = vec![false; assets.len()];
@@ -209,7 +231,10 @@ impl RuntimeFile {
                     // intentionally absent from the public dense catalog. They
                     // still delimit contents ownership, so reset the candidate
                     // even when there is no ordinal to publish.
-                    latest_ordinal = ordinals_by_global.get(&asset.id).copied();
+                    latest_ordinal = ordinals_by_global
+                        .binary_search_by_key(&asset.id, |&(id, _)| id)
+                        .ok()
+                        .and_then(|idx| ordinals_by_global.get(idx).map(|&(_, ord)| ord));
                 }
                 ImportedFileAssetRecord::Asset {
                     creates_importer: false,
@@ -238,8 +263,43 @@ impl RuntimeFile {
                 has_contents_record: has_contents_record.get(ordinal).copied().unwrap_or(false),
                 contents: contents.get(ordinal).copied().flatten(),
                 signature: signatures.get(ordinal).copied().flatten(),
-                verified: verified_text_assets.contains(&asset.id),
+                verified: verified_text_assets.contains_key(&u64::from(asset.id)),
             })
             .collect()
+    }
+}
+
+fn sort_u32_usize_pairs(slice: &mut [(u32, usize)]) {
+    fn sift_down(slice: &mut [(u32, usize)], mut root: usize, end: usize) {
+        loop {
+            let left = root.saturating_mul(2).saturating_add(1);
+            if left >= end {
+                break;
+            }
+            let right = left.saturating_add(1);
+            let child = if right < end && slice.get(left) < slice.get(right) {
+                right
+            } else {
+                left
+            };
+            if slice.get(root) < slice.get(child) {
+                slice.swap(root, child);
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let len = slice.len();
+    if len < 2 {
+        return;
+    }
+    for start in (0..(len >> 1)).rev() {
+        sift_down(slice, start, len);
+    }
+    for end in (1..len).rev() {
+        slice.swap(0, end);
+        sift_down(slice, 0, end);
     }
 }

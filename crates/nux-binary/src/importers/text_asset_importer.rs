@@ -67,7 +67,7 @@ impl<'a> TextAssetImporter<'a> {
     fn resolve(
         self,
         verification_set: &mut Vec<InBandContent<'a>>,
-        verified_text_assets: &mut BTreeSet<u32>,
+        verified_text_assets: &mut std::collections::HashMap<u64, u32>,
     ) {
         // FileAssetImporter::resolve is infallible at this pin. Loader/decode
         // dispatch remains the separately approved Rust-native asset path.
@@ -97,10 +97,11 @@ impl<'a> TextAssetImporter<'a> {
         );
 
         for in_band in verification_set.iter() {
+            let key = u64::from(in_band.text_asset.id);
             if is_verified {
-                verified_text_assets.insert(in_band.text_asset.id);
+                verified_text_assets.insert(key, 0);
             } else {
-                verified_text_assets.remove(&in_band.text_asset.id);
+                verified_text_assets.remove(&key);
             }
         }
         verification_set.clear();
@@ -110,10 +111,10 @@ impl<'a> TextAssetImporter<'a> {
 /// Replay the pinned shared FileAsset importer key and aggregate verification
 /// set. This is the existing immutable two-pass import adaptation: verification
 /// is projected onto catalog entries instead of mutating schema objects.
-pub(crate) fn verified_text_asset_ids(file: &RuntimeFile) -> BTreeSet<u32> {
+pub(crate) fn verified_text_asset_ids(file: &RuntimeFile) -> std::collections::HashMap<u64, u32> {
     let mut current = None::<TextAssetImporter<'_>>;
     let mut verification_set = Vec::<InBandContent<'_>>::new();
-    let mut verified_text_assets = BTreeSet::new();
+    let mut verified_text_assets = std::collections::HashMap::new();
 
     for record in file.imported_file_asset_records() {
         match record {

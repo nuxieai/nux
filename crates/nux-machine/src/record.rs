@@ -1695,7 +1695,7 @@ fn numbers_hold(saved: &Saved, budget: &mut Budget) -> Result<bool, Fault> {
     if numbers.iter().any(|n| *n < 1 || *n >= below) {
         return Ok(false);
     }
-    numbers.sort_unstable();
+    primer_plan::compact_sort::sort_unstable(&mut numbers);
     Ok(increasing(&numbers))
 }
 

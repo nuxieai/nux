@@ -126,13 +126,81 @@ fn nominal_has_glyph(font: &OutlineFont<'_>, cp: u32) -> bool {
     nominal_cmap(font).is_some_and(|table| cmap_has_glyph(&table, cp))
 }
 
+/// Bounded Unicode codepoint bitset (`0..=0x10ffff`, <= 136 KiB peak even for
+/// Format 13 full-plane ranges) replacing `BTreeSet<u32>` with O(1) insert/remove
+/// and ascending iteration via `trailing_zeros`.
+struct CodepointBitset {
+    words: Vec<u64>,
+}
+
+impl CodepointBitset {
+    const MAX_CP: u32 = 0x10ffff;
+
+    fn new() -> Self {
+        Self { words: Vec::new() }
+    }
+
+    fn insert(&mut self, cp: u32) {
+        if cp > Self::MAX_CP {
+            return;
+        }
+        let word_idx = (cp >> 6) as usize;
+        if word_idx >= self.words.len() {
+            self.words.resize(word_idx + 1, 0);
+        }
+        self.words[word_idx] |= 1u64 << (cp & 63);
+    }
+
+    fn remove(&mut self, cp: u32) {
+        if cp > Self::MAX_CP {
+            return;
+        }
+        let word_idx = (cp >> 6) as usize;
+        if let Some(word) = self.words.get_mut(word_idx) {
+            *word &= !(1u64 << (cp & 63));
+        }
+    }
+
+    fn insert_range_inclusive(&mut self, start: u32, end: u32) {
+        let end = end.min(Self::MAX_CP);
+        if start > end {
+            return;
+        }
+        let end_word = (end >> 6) as usize;
+        if end_word >= self.words.len() {
+            self.words.resize(end_word + 1, 0);
+        }
+        let start_word = (start >> 6) as usize;
+        let start_mask = !0u64 << (start & 63);
+        let end_mask = !0u64 >> (63 - (end & 63));
+        if start_word == end_word {
+            self.words[start_word] |= start_mask & end_mask;
+        } else {
+            self.words[start_word] |= start_mask;
+            for word in &mut self.words[start_word + 1..end_word] {
+                *word = !0u64;
+            }
+            self.words[end_word] |= end_mask;
+        }
+    }
+
+    fn union_with(&mut self, other: &Self) {
+        if other.words.len() > self.words.len() {
+            self.words.resize(other.words.len(), 0);
+        }
+        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
+            *dst |= src;
+        }
+    }
+}
+
 fn nominal_codepoints(font: &OutlineFont<'_>) -> Vec<u32> {
     let Some(table) = nominal_cmap(font) else {
         return Vec::new();
     };
     // Like hb_set_t, union during collection: repeated or overlapping cmap
     // ranges must not allocate one copy per encoded group before deduplication.
-    let mut coverage = std::collections::BTreeSet::new();
+    let mut coverage = CodepointBitset::new();
     match &table {
         CmapSubtable::Format4(table) => {
             let seg_count = table.start_code().len();
@@ -143,7 +211,7 @@ fn nominal_codepoints(font: &OutlineFont<'_>) -> Vec<u32> {
                         .last()
                         .is_some_and(|start| start.get() == 0xffff),
                 );
-            let mut points = std::collections::BTreeSet::new();
+            let mut points = CodepointBitset::new();
             // Skip the sentinel segment, not the U+FFFF codepoint: an earlier
             // overlapping segment may legitimately contribute it. Preserve
             // HarfBuzz's per-segment insertion followed by missing-glyph removal.
@@ -151,7 +219,7 @@ fn nominal_codepoints(font: &OutlineFont<'_>) -> Vec<u32> {
                 let start = u32::from(table.start_code()[i].get());
                 let end = u32::from(table.end_code()[i].get());
                 let range_offset = usize::from(table.id_range_offsets()[i].get());
-                points.extend(start..=end);
+                points.insert_range_inclusive(start, end);
                 for cp in start..=end {
                     let glyph = if range_offset == 0 {
                         Some((cp as u16).wrapping_add(table.id_delta()[i].get() as u16))
@@ -163,36 +231,30 @@ fn nominal_codepoints(font: &OutlineFont<'_>) -> Vec<u32> {
                     };
                     let Some(glyph) = glyph else {
                         for missing in cp..=end {
-                            points.remove(&missing);
+                            points.remove(missing);
                         }
                         break;
                     };
                     if glyph == 0 {
-                        points.remove(&cp);
+                        points.remove(cp);
                     }
                 }
             }
-            coverage.extend(points);
+            coverage.union_with(&points);
         }
         CmapSubtable::Format0(table) => {
-            coverage.extend(
-                table
-                    .glyph_id_array()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(cp, &gid)| (gid != 0).then_some(cp as u32)),
-            );
+            for (cp, &gid) in table.glyph_id_array().iter().enumerate() {
+                if gid != 0 {
+                    coverage.insert(cp as u32);
+                }
+            }
         }
         CmapSubtable::Format10(table) => {
-            coverage.extend(
-                table
-                    .glyph_id_array()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, glyph)| {
-                        (glyph.get() != 0).then_some(table.start_char_code().wrapping_add(i as u32))
-                    }),
-            );
+            for (i, glyph) in table.glyph_id_array().iter().enumerate() {
+                if glyph.get() != 0 {
+                    coverage.insert(table.start_char_code().wrapping_add(i as u32));
+                }
+            }
         }
         CmapSubtable::Format12(_) | CmapSubtable::Format13(_) => {
             let num_glyphs = font.maxp().map_or(0, |maxp| u32::from(maxp.num_glyphs()));
@@ -214,7 +276,7 @@ fn nominal_codepoints(font: &OutlineFont<'_>) -> Vec<u32> {
                 if gid.wrapping_add(end).wrapping_sub(start) >= num_glyphs {
                     end = start.wrapping_add(num_glyphs).wrapping_sub(gid);
                 }
-                coverage.extend(start..=end.min(0x10ffff));
+                coverage.insert_range_inclusive(start, end);
             };
             match &table {
                 CmapSubtable::Format12(table) => {
@@ -240,14 +302,27 @@ fn nominal_codepoints(font: &OutlineFont<'_>) -> Vec<u32> {
                 _ => unreachable!(),
             }
         }
-        _ => coverage.extend(
-            table
-                .iter()
-                .filter_map(|(cp, gid)| (gid.to_u32() != 0).then_some(cp)),
-        ),
+        _ => {
+            for (cp, gid) in table.iter() {
+                if gid.to_u32() != 0 {
+                    coverage.insert(cp);
+                }
+            }
+        }
     }
-    coverage.retain(|&cp| char::from_u32(cp).is_some() && cmap_has_glyph(&table, cp));
-    coverage.into_iter().collect()
+    let mut out = Vec::new();
+    for (word_idx, &word) in coverage.words.iter().enumerate() {
+        let mut w = word;
+        while w != 0 {
+            let tz = w.trailing_zeros();
+            let cp = ((word_idx as u32) << 6) | tz;
+            if char::from_u32(cp).is_some() && cmap_has_glyph(&table, cp) {
+                out.push(cp);
+            }
+            w &= w - 1;
+        }
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -1771,7 +1846,7 @@ fn shape_run(text: &[Unichar], text_run: &TextRun, text_offset: u32) -> GlyphRun
             .map(|i| (*i - text_offset) as usize)
             .collect();
         boundaries.push(text_run.unichar_count as usize);
-        boundaries.sort_unstable();
+        nux_render_api::compact_sort::sort_unstable(&mut boundaries);
         boundaries.dedup();
         let mut cluster_texts: SmallU64Map<Arc<[Unichar]>> = SmallU64Map::default();
         let mut leaders: SmallU64Map<GlyphId> = SmallU64Map::default();
@@ -2252,7 +2327,7 @@ impl<'a> PaintState<'a> {
                 is_foreground: stop.palette_index == 0xffff,
             })
             .collect();
-        stops.sort_by(|a, b| {
+        nux_render_api::compact_sort::sort_by(&mut stops, |a, b| {
             a.offset
                 .partial_cmp(&b.offset)
                 .unwrap_or(std::cmp::Ordering::Equal)

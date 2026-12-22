@@ -496,14 +496,51 @@ impl<S: CheapCloneStr> NamedLineResolver<S> {
                 }
             }
         }
+        // nuxie-css: compact zero-unsafe O(n log n) heapsort for u32 line indices
+        // to avoid monomorphizing core::slice::sort on u32 in WASM.
+        #[inline(never)]
+        fn sort_u32_slice(slice: &mut [u32]) {
+            let len = slice.len();
+            if len <= 1 {
+                return;
+            }
+            let sift_down = |s: &mut [u32], mut root: usize, end: usize| {
+                loop {
+                    let left = root * 2 + 1;
+                    if left >= end {
+                        break;
+                    }
+                    let right = left + 1;
+                    let mut largest = root;
+                    if s[left] > s[largest] {
+                        largest = left;
+                    }
+                    if right < end && s[right] > s[largest] {
+                        largest = right;
+                    }
+                    if largest == root {
+                        break;
+                    }
+                    s.swap(root, largest);
+                    root = largest;
+                }
+            };
+            for start in (0..len / 2).rev() {
+                sift_down(slice, start, len);
+            }
+            for end in (1..len).rev() {
+                slice.swap(0, end);
+                sift_down(slice, 0, end);
+            }
+        }
         // Sort and dedup lines for each column name
         for lines in column_lines.values_mut() {
-            lines.sort_unstable();
+            sort_u32_slice(lines);
             lines.dedup();
         }
         // Sort and dedup lines for each row name
         for lines in row_lines.values_mut() {
-            lines.sort_unstable();
+            sort_u32_slice(lines);
             lines.dedup();
         }
 
@@ -538,20 +575,20 @@ impl<S: CheapCloneStr> NamedLineResolver<S> {
             return GridLineNames::default();
         }
 
-        // Stable sort by line number preserves the source order of names within each line
-        let mut sorted_pairs: Vec<&(u32, S)> = pairs.iter().collect();
-        sorted_pairs.sort_by_key(|(line, _)| *line);
-
+        // nuxie-css: bucket pairs directly by 1-based explicit line number (preserving source order
+        // within each line) instead of monomorphizing core::slice::sort on `&(u32, S)`.
         let line_count = explicit_track_count as usize + 1;
-        let mut line_names = GridLineNames::with_capacity(sorted_pairs.len(), line_count + 1);
-        let mut pair_iter = sorted_pairs.into_iter().peekable();
-        for line in 1..=(line_count as u32) {
+        let mut buckets: Vec<Vec<&S>> = Vec::with_capacity(line_count);
+        buckets.resize_with(line_count, Vec::new);
+        for (pair_line, name) in pairs {
+            if let Some(bucket) = pair_line.checked_sub(1).and_then(|idx| buckets.get_mut(idx as usize)) {
+                bucket.push(name);
+            }
+        }
+        let mut line_names = GridLineNames::with_capacity(pairs.len(), line_count + 1);
+        for bucket in buckets {
             line_names.start_line();
-            while let Some(&&(pair_line, ref name)) = pair_iter.peek() {
-                if pair_line != line {
-                    break;
-                }
-                pair_iter.next();
+            for name in bucket {
                 if !line_names.current_line_contains(name.as_ref()) {
                     line_names.push_name(name.clone());
                 }

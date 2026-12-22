@@ -1034,7 +1034,7 @@ where
                     metadata: super::FileMetadataCatalog { artboards, assets },
                     view_model_catalog,
                     #[cfg(feature = "scripting")]
-                    pending_native_shader_payloads: std::collections::HashMap::new(),
+                    pending_native_shader_payloads: Vec::new(),
                     owner_thread: thread::current().id(),
                     data_binding_provenance: Arc::new(()),
                     renderer_domain,

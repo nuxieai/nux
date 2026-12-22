@@ -496,7 +496,7 @@ impl ShaderHookSurfaceState {
     /// Returns sorted names of currently retained intermediate multi-pass targets.
     pub fn retained_named_pass_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self.named_pass_targets.keys().map(String::as_str).collect();
-        names.sort_unstable();
+        crate::compact_sort::sort_unstable(&mut names);
         names
     }
 
@@ -507,7 +507,7 @@ impl ShaderHookSurfaceState {
             .keys()
             .map(String::as_str)
             .collect();
-        names.sort_unstable();
+        crate::compact_sort::sort_unstable(&mut names);
         names
     }
 
@@ -1169,7 +1169,7 @@ impl ShaderHookGpuCache {
                             }
                         }
                     }
-                    tex_bindings.sort_unstable();
+                    crate::compact_sort::sort_unstable(&mut tex_bindings);
                     for (read_idx, binding) in tex_bindings.into_iter().enumerate() {
                         let view = owned_read_views
                             .get(read_idx)

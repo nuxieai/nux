@@ -255,7 +255,7 @@ pub struct NuxFile {
     view_model_catalog: Arc<NuxViewModelCatalog>,
     #[cfg(feature = "scripting")]
     #[allow(dead_code)]
-    pending_native_shader_payloads: HashMap<u32, Arc<[u8]>>,
+    pending_native_shader_payloads: Vec<(u32, Arc<[u8]>)>,
     owner_thread: ThreadId,
     data_binding_provenance: Arc<()>,
     renderer_domain: RendererDomainBinding,
@@ -2256,7 +2256,7 @@ fn import_callback_file(
         metadata: FileMetadataCatalog { artboards, assets },
         view_model_catalog,
         #[cfg(feature = "scripting")]
-        pending_native_shader_payloads: HashMap::new(),
+        pending_native_shader_payloads: Vec::new(),
         owner_thread: thread::current().id(),
         data_binding_provenance: Arc::new(()),
         renderer_domain: RendererDomainBinding::Callbacks { table, factory },
@@ -2321,7 +2321,7 @@ pub(crate) fn create_empty_file_with_factory(
         metadata: empty_surface_metadata(),
         view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
         #[cfg(feature = "scripting")]
-        pending_native_shader_payloads: HashMap::new(),
+        pending_native_shader_payloads: Vec::new(),
         owner_thread: thread::current().id(),
         data_binding_provenance: Arc::new(()),
         renderer_domain,
@@ -2352,7 +2352,7 @@ fn create_empty_callback_file(
         metadata: empty_surface_metadata(),
         view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
         #[cfg(feature = "scripting")]
-        pending_native_shader_payloads: HashMap::new(),
+        pending_native_shader_payloads: Vec::new(),
         owner_thread: thread::current().id(),
         data_binding_provenance: Arc::new(()),
         renderer_domain: RendererDomainBinding::Callbacks { table, factory },

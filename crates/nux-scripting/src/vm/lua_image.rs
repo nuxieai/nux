@@ -1,7 +1,7 @@
 //! Direct owner for pinned `src/lua/renderer/lua_image.cpp`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use nux_render_api::compact_hash_map::CompactStringHashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -341,7 +341,7 @@ pub(super) fn script_image_asset_named(lua: &Lua, name: &str) -> Option<ScriptIm
 }
 
 #[derive(Clone, Default)]
-struct ImageLookupReports(Rc<RefCell<BTreeSet<(String, bool)>>>);
+struct ImageLookupReports(Rc<RefCell<CompactStringHashSet>>);
 
 /// Report a nil `context:image(name)` once per name through the VM log, so a
 /// host can show why a drawable drew nothing. An undecoded image is logged at
@@ -360,7 +360,7 @@ pub(super) fn report_image_lookup_miss(lua: &Lua, name: &str, undecoded: bool) {
     if !reports
         .0
         .try_borrow_mut()
-        .is_ok_and(|mut reports| reports.insert((name.to_owned(), undecoded)))
+        .is_ok_and(|mut reports| reports.insert(format!("{}:{name}", u8::from(undecoded))))
     {
         return;
     }
@@ -400,7 +400,7 @@ pub(super) fn report_image_lookup_miss(lua: &Lua, name: &str, undecoded: bool) {
 }
 
 #[derive(Clone, Default)]
-struct ShaderLookupReports(Rc<RefCell<BTreeSet<(String, String)>>>);
+struct ShaderLookupReports(Rc<RefCell<CompactStringHashSet>>);
 
 /// Report a nil `context:shader(name)` once per name and reason through the
 /// VM log, so a host can show why a GPU drawable drew nothing. Upstream
@@ -417,7 +417,7 @@ pub(crate) fn report_shader_lookup_miss(lua: &Lua, name: &str, reason: &str) {
     if !reports
         .0
         .try_borrow_mut()
-        .is_ok_and(|mut reports| reports.insert((name.to_owned(), reason.to_owned())))
+        .is_ok_and(|mut reports| reports.insert(format!("{name}\0{reason}")))
     {
         return;
     }

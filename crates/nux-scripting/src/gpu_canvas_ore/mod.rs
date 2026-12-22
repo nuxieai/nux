@@ -203,6 +203,19 @@ fn context(lua: &Lua) -> Result<OreContextHandle> {
         .and_then(|bindings| bindings.ore_context())
         .ok_or_else(|| Error::runtime("GPU context not initialized"))
 }
+#[inline(never)]
+fn optional_context_vm(
+    vm: &mut vm::Vm,
+) -> std::result::Result<Option<OreContextHandle>, HostError> {
+    let Some(bindings) = RendererBindings::for_vm(vm) else {
+        return Ok(None);
+    };
+    with_lent_vm_result(vm, || Ok(bindings.ore_context()))
+}
+#[inline(never)]
+fn context_vm(vm: &mut vm::Vm) -> std::result::Result<OreContextHandle, HostError> {
+    optional_context_vm(vm)?.ok_or_else(|| HostError::new("GPU context not initialized"))
+}
 // Descriptor reads honor `__index`, and pass on the loan of the call that
 // reads them, so a metamethod reached during a draw can still draw.
 #[inline(never)]
@@ -217,22 +230,6 @@ fn number(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> Result
 fn number_value(lua: &Lua, value: Value, default: f64) -> Result<f64> {
     // lua_isnumber/lua_tonumber accept integral numbers and Lua numeric strings.
     Ok(lua.coerce_number(value)?.unwrap_or(default))
-}
-#[inline(never)]
-fn vm_f32(lua: &Lua, value: vm::Value) -> Result<f32> {
-    <f32 as crate::luau::FromLua>::from_lua(lua.from_vm_value(value)?, lua)
-}
-#[inline(never)]
-fn vm_u32(lua: &Lua, value: vm::Value) -> Result<u32> {
-    <u32 as crate::luau::FromLua>::from_lua(lua.from_vm_value(value)?, lua)
-}
-#[inline(never)]
-fn vm_ud(lua: &Lua, value: vm::Value) -> Result<AnyUserData> {
-    <AnyUserData as crate::luau::FromLua>::from_lua(lua.from_vm_value(value)?, lua)
-}
-#[inline(never)]
-fn vm_num_default(lua: &Lua, value: vm::Value, default: f64) -> Result<f64> {
-    number_value(lua, lua.from_vm_value(value)?, default)
 }
 #[inline(never)]
 fn optional_table(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<Table>> {
@@ -333,21 +330,44 @@ fn check_guard(guard: impl FnOnce(&mut String) -> bool) -> Result<()> {
     let ok = guard(&mut error);
     check_guard_result(ok, error)
 }
+enum ConstructorFn {
+    Table(fn(&Lua, &mut Loan<'_>, Table) -> Result<AnyUserData>),
+    Value(fn(&Lua, &mut Loan<'_>, Value) -> Result<AnyUserData>),
+}
+
+#[inline(never)]
+fn install_constructor_fn(lua: &Lua, name: &str, function: ConstructorFn) -> Result<()> {
+    let table = lua.create_table();
+    table.set(
+        "new",
+        lua.create_function_lent(move |lua, mut loan, descriptor: Value| match function {
+            ConstructorFn::Table(build) => {
+                let descriptor = <Table as crate::luau::FromLua>::from_lua(descriptor, lua)?;
+                build(lua, &mut loan, descriptor)
+            }
+            ConstructorFn::Value(build) => build(lua, &mut loan, descriptor),
+        })?,
+    )?;
+    table.set_readonly(true);
+    lua.globals().set(name, table)
+}
+
 #[inline(never)]
 fn constructor(
     lua: &Lua,
     name: &str,
     function: fn(&Lua, &mut Loan<'_>, Table) -> Result<AnyUserData>,
 ) -> Result<()> {
-    let table = lua.create_table();
-    table.set(
-        "new",
-        lua.create_function_lent(move |lua, mut loan, descriptor: Table| {
-            function(lua, &mut loan, descriptor)
-        })?,
-    )?;
-    table.set_readonly(true);
-    lua.globals().set(name, table)
+    install_constructor_fn(lua, name, ConstructorFn::Table(function))
+}
+
+#[inline(never)]
+fn constructor_value(
+    lua: &Lua,
+    name: &str,
+    function: fn(&Lua, &mut Loan<'_>, Value) -> Result<AnyUserData>,
+) -> Result<()> {
+    install_constructor_fn(lua, name, ConstructorFn::Value(function))
 }
 pub(super) fn install(lua: &Lua) -> Result<()> {
     resources::install(lua)?;

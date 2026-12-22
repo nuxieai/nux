@@ -79,20 +79,35 @@ fn check_scripted_image_arg(
     Err(Error::runtime("expected Image userdata").into_host())
 }
 
-fn with_scripted_image_cell<R>(
+#[inline(never)]
+fn with_scripted_image_cell_dyn(
     image: &ScriptedImageCell,
-    callback: impl FnOnce(&dyn nux_render_api::RenderImage) -> Result<R>,
-) -> Result<R> {
+    callback: &mut dyn FnMut(&dyn nux_render_api::RenderImage) -> Result<()>,
+) -> Result<()> {
     match image {
         ScriptedImageCell::Image(cell) => {
             let image = crate::SafeRefCell::safe_borrow(cell)?;
-            image.with_render_image(callback)?
+            image.with_render_image(|img| callback(img))?
         }
         ScriptedImageCell::GpuCanvas(cell) => {
             let image = crate::SafeRefCell::safe_borrow(cell)?;
-            with_gpu_canvas_image(&image, callback)?
+            with_gpu_canvas_image(&image, |img| callback(img))?
         }
     }
+}
+
+fn with_scripted_image_cell(
+    image: &ScriptedImageCell,
+    callback: impl FnOnce(&dyn nux_render_api::RenderImage) -> Result<()>,
+) -> Result<()> {
+    let mut callback = Some(callback);
+    with_scripted_image_cell_dyn(image, &mut |img| {
+        if let Some(cb) = callback.take() {
+            cb(img)
+        } else {
+            Ok(())
+        }
+    })
 }
 
 impl RendererBindings {
@@ -324,14 +339,12 @@ impl ScriptedRenderer {
         balanced
     }
 
-    /// Runs `callback` with the renderer this userdata targets: the
-    /// canvas frame's, or, for a call-scoped target, the one `loan` lends
-    /// to its scope.
-    pub(super) fn with_renderer_mut<R>(
+    #[inline(never)]
+    fn with_renderer_mut_dyn(
         &self,
         loan: Loan<'_>,
-        callback: impl FnOnce(&mut dyn Renderer) -> Result<R>,
-    ) -> Result<R> {
+        callback: &mut dyn FnMut(&mut dyn Renderer) -> Result<()>,
+    ) -> Result<()> {
         let target = self
             .target
             .try_borrow()
@@ -355,8 +368,28 @@ impl ScriptedRenderer {
         }
     }
 
+    /// Runs `callback` with the renderer this userdata targets: the
+    /// canvas frame's, or, for a call-scoped target, the one `loan` lends
+    /// to its scope.
+    pub(super) fn with_renderer_mut<R>(
+        &self,
+        loan: Loan<'_>,
+        callback: impl FnOnce(&mut dyn Renderer) -> Result<R>,
+    ) -> Result<R> {
+        let mut callback = Some(callback);
+        let mut out = None;
+        self.with_renderer_mut_dyn(loan, &mut |renderer| {
+            if let Some(cb) = callback.take() {
+                out = Some(cb(renderer)?);
+            }
+            Ok(())
+        })?;
+        out.ok_or_else(no_longer_valid)
+    }
+
+    #[inline(never)]
     fn save(&self, loan: Loan<'_>) -> Result<()> {
-        self.with_renderer_mut(loan, |renderer| {
+        self.with_renderer_mut_dyn(loan, &mut |renderer| {
             renderer.save();
             Ok(())
         })?;
@@ -364,11 +397,12 @@ impl ScriptedRenderer {
         Ok(())
     }
 
+    #[inline(never)]
     fn restore(&self, loan: Loan<'_>) -> Result<()> {
         if self.save_count.get() == 0 {
             return Err(Error::runtime("Renderer save/restore stack was unbalanced"));
         }
-        self.with_renderer_mut(loan, |renderer| {
+        self.with_renderer_mut_dyn(loan, &mut |renderer| {
             renderer.restore();
             Ok(())
         })?;
@@ -706,6 +740,40 @@ fn update_mesh_buffers(
         .map_err(Error::into_host)
 }
 
+#[inline(never)]
+fn draw_image_mesh_with_buffers(
+    vm: &mut vm::Vm,
+    loan: Loan<'_>,
+    args: &MeshDrawArgs,
+    draw: &mut dyn FnMut(
+        &mut dyn Renderer,
+        &dyn nux_render_api::RenderImage,
+        Option<&dyn nux_render_api::RenderBuffer>,
+        Option<&dyn nux_render_api::RenderBuffer>,
+        Option<&dyn nux_render_api::RenderBuffer>,
+    ) -> Result<()>,
+) -> std::result::Result<(), HostError> {
+    with_lent_vm_result(vm, || {
+        let this = borrow_tagged(&args.cell, "Renderer")?;
+        update_mesh_buffers(&this, args)?;
+        let vertices = borrow_tagged(&args.vertices_cell, "VertexBuffer")?;
+        let uvs = borrow_tagged(&args.uvs_cell, "VertexBuffer")?;
+        let indices = borrow_tagged(&args.indices_cell, "TriangleBuffer")?;
+        with_scripted_image_cell(&args.image_cell, |image| {
+            this.with_renderer_mut(loan, |renderer| {
+                draw(
+                    renderer,
+                    image,
+                    vertices.render_buffer(),
+                    uvs.render_buffer(),
+                    indices.render_buffer(),
+                )
+            })
+        })
+        .map_err(Error::into_host)
+    })
+}
+
 fn renderer_draw_image_mesh(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let mut args = parse_mesh_draw_args(ctx)?;
     let blend_mode = get_string_arg(ctx, 7)?;
@@ -721,29 +789,19 @@ fn renderer_draw_image_mesh(ctx: &mut HostCtx<'_>) -> std::result::Result<usize,
     if let Some(what) = non_finite {
         return skip_with_valid_renderer(vm, &args.cell, loan, "renderer:drawImageMesh", &what);
     }
-    with_lent_vm_result(vm, || {
-        let this = borrow_tagged(&args.cell, "Renderer")?;
-        update_mesh_buffers(&this, &args)?;
-        let vertices = borrow_tagged(&args.vertices_cell, "VertexBuffer")?;
-        let uvs = borrow_tagged(&args.uvs_cell, "VertexBuffer")?;
-        let indices = borrow_tagged(&args.indices_cell, "TriangleBuffer")?;
-        with_scripted_image_cell(&args.image_cell, |image| {
-            this.with_renderer_mut(loan, |renderer| {
-                renderer.draw_image_mesh(
-                    Some(image),
-                    args.sampler,
-                    vertices.render_buffer(),
-                    uvs.render_buffer(),
-                    indices.render_buffer(),
-                    args.vertex_count,
-                    args.index_count,
-                    blend_mode,
-                    opacity,
-                );
-                Ok(())
-            })
-        })
-        .map_err(Error::into_host)
+    draw_image_mesh_with_buffers(vm, loan, &args, &mut |renderer, image, verts, uvs, indices| {
+        renderer.draw_image_mesh(
+            Some(image),
+            args.sampler,
+            verts,
+            uvs,
+            indices,
+            args.vertex_count,
+            args.index_count,
+            blend_mode,
+            opacity,
+        );
+        Ok(())
     })?;
     Ok(0)
 }
@@ -758,10 +816,12 @@ fn renderer_draw_image_mesh_instanced(
     // Hold the exclusive `MeshInstances` borrow from finite-value validation
     // through `commit()` so a re-entrant factory upload cannot mutate staged
     // instances after they have been validated.
-    let mut instances = borrow_tagged_mut(&instances_cell, "MeshInstances")?;
+    let mut instances = Some(borrow_tagged_mut(&instances_cell, "MeshInstances")?);
     let non_finite = match non_finite_mesh_vertices(&args)? {
         Some(what) => Some(what),
-        None => instances.non_finite_instance(),
+        None => instances
+            .as_ref()
+            .and_then(|i| i.non_finite_instance()),
     };
     let (vm, loan) = ctx.vm_and_loan();
     if let Some(what) = non_finite {
@@ -774,35 +834,29 @@ fn renderer_draw_image_mesh_instanced(
             &what,
         );
     }
-    with_lent_vm_result(vm, || {
-        let this = borrow_tagged(&args.cell, "Renderer")?;
-        update_mesh_buffers(&this, &args)?;
-        let vertices = borrow_tagged(&args.vertices_cell, "VertexBuffer")?;
-        let uvs = borrow_tagged(&args.uvs_cell, "VertexBuffer")?;
-        let indices = borrow_tagged(&args.indices_cell, "TriangleBuffer")?;
-        with_scripted_image_cell(&args.image_cell, |image| {
-            this.with_renderer_mut(loan, |renderer| {
-                // Validation above must succeed before staged writes reach
-                // the renderer, once for all writes since its last draw.
-                instances.commit();
-                let committed_instances = instances.instances.clone();
-                // The renderer may re-enter scripting. Its retained data
-                // is independent of subsequent writes to the staging vec.
-                drop(instances);
-                renderer.draw_image_mesh_instanced(
-                    Some(image),
-                    args.sampler,
-                    vertices.render_buffer(),
-                    uvs.render_buffer(),
-                    indices.render_buffer(),
-                    args.vertex_count,
-                    args.index_count,
-                    Some(&committed_instances),
-                );
-                Ok(())
-            })
-        })
-        .map_err(Error::into_host)
+    draw_image_mesh_with_buffers(vm, loan, &args, &mut |renderer, image, verts, uvs, indices| {
+        let committed_instances = {
+            let mut guard = instances
+                .take()
+                .ok_or_else(|| Error::runtime("MeshInstances borrow missing"))?;
+            // Validation above must succeed before staged writes reach
+            // the renderer, once for all writes since its last draw.
+            guard.commit();
+            guard.instances.clone()
+            // The renderer may re-enter scripting. Its retained data
+            // is independent of subsequent writes to the staging vec.
+        };
+        renderer.draw_image_mesh_instanced(
+            Some(image),
+            args.sampler,
+            verts,
+            uvs,
+            indices,
+            args.vertex_count,
+            args.index_count,
+            Some(&committed_instances),
+        );
+        Ok(())
     })?;
     Ok(0)
 }

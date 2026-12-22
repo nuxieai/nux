@@ -14,10 +14,11 @@ pub(crate) struct ImportContext {
 
 #[derive(Default)]
 pub(crate) struct CppImportStack {
-    latest: BTreeSet<ImportStackKey>,
+    latest: u32,
     last_added: Vec<ImportStackKey>,
 }
 
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ImportStackKey {
     Backboard,
@@ -143,7 +144,7 @@ mod viewmodel_instance_list_importer;
 
 impl CppImportStack {
     fn latest(&self, key: ImportStackKey) -> bool {
-        self.latest.contains(&key)
+        (self.latest & (1u32 << (key as u8))) != 0
     }
 
     fn make_latest(&mut self, key: ImportStackKey) {
@@ -154,7 +155,7 @@ impl CppImportStack {
         {
             self.last_added.remove(index);
         }
-        self.latest.insert(key);
+        self.latest |= 1u32 << (key as u8);
         self.last_added.push(key);
     }
 

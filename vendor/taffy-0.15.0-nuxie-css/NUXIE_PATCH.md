@@ -2202,3 +2202,19 @@ picture with `height: 100%` and a 120 by 60 box. Chrome: the picture is 60 by 60
 40 by 40. With `height: 150px` on the column in place of the ratio, both already agreed.
 
 Twenty recorded Chrome layouts now match; none that matched stops matching. Guard rows: 20.
+
+## Grid track-sizing code-size deduplication (behavior-preserving)
+
+`src/compute/grid/track_sizing.rs` previously marked `distribute_item_space_to_base_size`,
+`distribute_space_up_to_limits`, and `find_size_of_fr` `#[inline(always)]` with generic
+`impl Fn(&GridTrack) -> bool` / `impl Fn(&GridTrack) -> f32` parameters, producing 185
+monomorphized copies (~46.6 KB in WASM `-Oz`). All three functions plus
+`distribute_item_space_to_base_size_inner` and `distribute_item_space_to_growth_limit` are
+now `#[inline(never)]` taking `&dyn Fn(&GridTrack) -> bool` and `fn(&GridTrack) -> f32`
+with identical semantics.
+
+`src/compute/grid/track_sizing.rs` (`resolve_item_baselines`, `resolve_intrinsic_track_sizes`)
+and `src/compute/grid/types/named.rs` (`NamedLineResolver::new`, `detailed_line_names`)
+also avoid monomorphizing `core::slice::sort` on `&mut GridItem`, `u32`, and `&(u32, S)` via
+compact zero-unsafe O(n log n) heapsorts and direct 1-based line bucketing (preserving exact
+source order of named lines within each explicit line).

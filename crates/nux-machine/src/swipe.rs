@@ -205,7 +205,7 @@ fn pressed(t: &Tables, view: &View, instance: Instance, component: ComponentId, 
             let pos = side.region.number().checked_sub(slot_range.regions.start)? as usize;
             required.push((pos, side.arm));
         }
-        required.sort_unstable();
+        primer_plan::compact_sort::sort_unstable(&mut required);
         required.dedup();
         if required.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
             return None;

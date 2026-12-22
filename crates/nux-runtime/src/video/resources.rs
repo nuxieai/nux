@@ -33,7 +33,7 @@ pub enum Allocation {
 /// pixel rates; every admitted implementation also consumes the total limit.
 pub fn allocate(requests: &[DecoderRequest], mut budget: DecoderBudget) -> Vec<(u64, Allocation)> {
     let mut sorted: Vec<_> = requests.iter().collect();
-    sorted.sort_by_key(|r| (std::cmp::Reverse(r.priority), r.id));
+    nux_render_api::compact_sort::sort_by_key(&mut sorted, |r| (std::cmp::Reverse(r.priority), r.id));
     sorted
         .into_iter()
         .map(|r| {

@@ -3438,7 +3438,7 @@ impl<'a> TreeOrderCtx<'a> {
                                     }
                                 }
                                 seated_by_after.for_each_mut(|_, items| {
-                                    items.sort_by_key(|(order, _)| *order);
+                                    primer_plan::compact_sort::sort_by_key(items, |(order, _)| *order);
                                 });
 
                                 // Build ordered sequence of inline steps left-to-right, then push
@@ -4047,7 +4047,7 @@ fn preserve_written_bindings(
             }
         }
         if let Some(mut sig) = sig {
-            sig.sort_unstable();
+            primer_plan::compact_sort::sort_unstable(&mut sig);
             old_by_targets_entries.push((sig, val));
         }
     }
@@ -4095,7 +4095,7 @@ fn preserve_written_bindings(
             }
         }
         if let Some(mut sig) = sig {
-            sig.sort_unstable();
+            primer_plan::compact_sort::sort_unstable(&mut sig);
             if let Some(&val) = old_by_targets.get(&sig)
                 && let Some(slot) = written.get_mut(offset as usize)
             {
@@ -4233,7 +4233,7 @@ fn reconcile_inline_arms(
 
     // Process outer enclosing inline arms strictly before enclosed inner arms.
     let mut order: Vec<usize> = (0..old_regions.len()).collect();
-    order.sort_by_key(|&old_k| {
+    primer_plan::compact_sort::sort_by_key(&mut order, |&old_k| {
         let depth = region_map.get(&old_k).copied().map_or_else(
             || region_nesting_depth(old_plan, old_comp, old_k),
             |new_k| region_nesting_depth(new_plan, new_comp, new_k),

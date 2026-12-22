@@ -11,7 +11,7 @@
 //! events in one frame.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use nux_render_api::compact_hash_map::CompactStringHashSet;
 use std::rc::Rc;
 
 use nux_render_api::Mat2D;
@@ -42,7 +42,7 @@ pub(super) fn non_finite_matrix(matrix: &Mat2D) -> Option<String> {
 const MAX_REPORTED_CALLS: usize = 256;
 
 #[derive(Clone, Default)]
-struct NonFiniteReports(Rc<RefCell<BTreeSet<(String, &'static str)>>>);
+struct NonFiniteReports(Rc<RefCell<CompactStringHashSet>>);
 
 /// Logs, once per script line and call, that `call` was skipped
 /// because `what` holds a number that is not finite.
@@ -114,7 +114,9 @@ fn prepare_non_finite_warning(
         let Ok(mut reports) = reports.0.try_borrow_mut() else {
             return None;
         };
-        if reports.len() >= MAX_REPORTED_CALLS || !reports.insert((location.clone(), call)) {
+        if reports.len() >= MAX_REPORTED_CALLS
+            || !reports.insert(format!("{location}\0{call}"))
+        {
             return None;
         }
     }

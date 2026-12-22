@@ -46,7 +46,14 @@ impl ContextState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for row in rows {
-            *profile.totals.entry(row.label.clone()).or_default() += row.milliseconds;
+            if let Some(&slot) = profile.totalIndex.get(&row.label) {
+                if let Some((_, total)) = profile.totals.get_mut(slot as usize) {
+                    *total += row.milliseconds;
+                }
+            } else if let Ok(slot) = u32::try_from(profile.totals.len()) {
+                profile.totalIndex.insert(row.label.clone(), slot);
+                profile.totals.push((row.label.clone(), row.milliseconds));
+            }
         }
         profile.frames += 1;
         if profile.frames < kGpuProfileReportFrames {
@@ -60,11 +67,19 @@ impl ContextState {
                 milliseconds: ms / f64::from(profile.frames),
             })
             .collect();
-        report.sort_unstable_by(|a, b| {
-            b.milliseconds
-                .partial_cmp(&a.milliseconds)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        for i in 1..report.len() {
+            let mut j = i;
+            while j > 0
+                && report[j]
+                    .milliseconds
+                    .partial_cmp(&report[j - 1].milliseconds)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    == std::cmp::Ordering::Greater
+            {
+                report.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         for row in report {
             println!(
                 "[ore gpu] {:8.3} ms  {}",
@@ -73,6 +88,7 @@ impl ContextState {
             );
         }
         profile.totals.clear();
+        profile.totalIndex.clear();
         profile.frames = 0;
     }
 }

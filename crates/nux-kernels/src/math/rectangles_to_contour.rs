@@ -1,35 +1,45 @@
 use core::cmp::Ordering;
-use core::hash::{Hash, Hasher};
 #[cfg(any(test, feature = "tools"))]
 use std::collections::BTreeMap;
-use std::collections::{HashMap, HashSet};
+
+use nux_render_api::compact_hash_map::CompactU64HashMap;
 
 use super::aabb::Aabb;
 use super::vec2d::Vec2D;
 
 #[derive(Clone, Copy, Debug)]
 struct PointKey(Vec2D);
+impl PointKey {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        let x = if self.0.x == 0.0 {
+            0
+        } else {
+            self.0.x.to_bits()
+        };
+        let y = if self.0.y == 0.0 {
+            0
+        } else {
+            self.0.y.to_bits()
+        };
+        (u64::from(x) << 32) | u64::from(y)
+    }
+
+    #[cfg(not(any(test, feature = "tools")))]
+    #[inline]
+    fn from_u64(packed: u64) -> Self {
+        Self(Vec2D::new(
+            f32::from_bits((packed >> 32) as u32),
+            f32::from_bits(packed as u32),
+        ))
+    }
+}
 impl PartialEq for PointKey {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
 impl Eq for PointKey {}
-impl Hash for PointKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        let x = if self.0.x == 0.0 {
-            0
-        } else {
-            self.0.x.to_bits()
-        } as usize;
-        let y = if self.0.y == 0.0 {
-            0
-        } else {
-            self.0.y.to_bits()
-        } as usize;
-        (x ^ y.wrapping_shl(1)).hash(state);
-    }
-}
 impl PartialOrd for PointKey {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -44,7 +54,31 @@ impl Ord for PointKey {
 #[cfg(any(test, feature = "tools"))]
 type EdgeMap = BTreeMap<PointKey, Vec2D>;
 #[cfg(not(any(test, feature = "tools")))]
-type EdgeMap = HashMap<PointKey, Vec2D>;
+type EdgeMap = CompactU64HashMap<u64, Vec2D>;
+
+#[inline]
+fn edge_insert(map: &mut EdgeMap, key: PointKey, value: Vec2D) {
+    #[cfg(any(test, feature = "tools"))]
+    {
+        map.insert(key, value);
+    }
+    #[cfg(not(any(test, feature = "tools")))]
+    {
+        map.insert(key.to_u64(), value);
+    }
+}
+
+#[inline]
+fn edge_remove(map: &mut EdgeMap, key: PointKey) -> Option<Vec2D> {
+    #[cfg(any(test, feature = "tools"))]
+    {
+        map.remove(&key)
+    }
+    #[cfg(not(any(test, feature = "tools")))]
+    {
+        map.remove(&key.to_u64())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContourPoint {
@@ -160,12 +194,12 @@ impl PointLess {
 // Keep one sort instantiation per element type; the axis is comparator data.
 fn sort_events_by_axis(events: &mut [RectEvent], axis: u8) {
     let compare = RectEventAxisLess { axis };
-    events.sort_unstable_by(|a, b| compare.compare(a, b));
+    nux_render_api::compact_sort::sort_unstable_by(events, |a, b| compare.compare(a, b));
 }
 
 fn sort_points_by_axis(points: &mut [Vec2D], major: usize) {
     let compare = PointLess { major };
-    points.sort_unstable_by(|a, b| compare.compare(a, b));
+    nux_render_api::compact_sort::sort_unstable_by(points, |a, b| compare.compare(a, b));
 }
 
 #[derive(Debug, Default)]
@@ -173,7 +207,7 @@ pub struct RectanglesToContour {
     rect_events: Vec<RectEvent>,
     edges_horizontal: EdgeMap,
     edges_vertical: EdgeMap,
-    unique_points: HashSet<PointKey>,
+    unique_points: CompactU64HashMap<u64, Vec2D>,
     rectangles: Vec<Aabb>,
     subdivided_rectangles: Vec<Aabb>,
     rectangle_inclusion_bits: Vec<u8>,
@@ -283,9 +317,9 @@ impl RectanglesToContour {
         }
     }
     fn add_unique_point(&mut self, point: Vec2D) {
-        let key = PointKey(point);
-        if !self.unique_points.insert(key) {
-            self.unique_points.remove(&key);
+        let key = PointKey(point).to_u64();
+        if self.unique_points.remove(&key).is_none() {
+            self.unique_points.insert(key, point);
         }
     }
     pub fn compute_contours(&mut self) {
@@ -299,9 +333,9 @@ impl RectanglesToContour {
         }
         self.sorted_points_x.clear();
         self.sorted_points_y.clear();
-        for point in &self.unique_points {
-            self.sorted_points_x.push(point.0);
-            self.sorted_points_y.push(point.0);
+        for &point in self.unique_points.values() {
+            self.sorted_points_x.push(point);
+            self.sorted_points_y.push(point);
         }
         sort_points_by_axis(&mut self.sorted_points_x, 0);
         sort_points_by_axis(&mut self.sorted_points_y, 1);
@@ -313,8 +347,8 @@ impl RectanglesToContour {
             while index < self.sorted_points_y.len() && self.sorted_points_y[index].y == current_y {
                 let a = self.sorted_points_y[index];
                 let b = self.sorted_points_y[index + 1];
-                self.edges_horizontal.insert(PointKey(a), b);
-                self.edges_horizontal.insert(PointKey(b), a);
+                edge_insert(&mut self.edges_horizontal, PointKey(a), b);
+                edge_insert(&mut self.edges_horizontal, PointKey(b), a);
                 index += 2;
             }
         }
@@ -324,8 +358,8 @@ impl RectanglesToContour {
             while index < self.sorted_points_x.len() && self.sorted_points_x[index].x == current_x {
                 let a = self.sorted_points_x[index];
                 let b = self.sorted_points_x[index + 1];
-                self.edges_vertical.insert(PointKey(a), b);
-                self.edges_vertical.insert(PointKey(b), a);
+                edge_insert(&mut self.edges_vertical, PointKey(a), b);
+                edge_insert(&mut self.edges_vertical, PointKey(b), a);
                 index += 2;
             }
         }
@@ -395,7 +429,7 @@ fn first_horizontal_key(map: &EdgeMap) -> Option<PointKey> {
     }
     #[cfg(not(any(test, feature = "tools")))]
     {
-        map.keys().next().copied()
+        map.keys().next().map(PointKey::from_u64)
     }
 }
 fn extract_polygons(
@@ -406,7 +440,7 @@ fn extract_polygons(
 ) {
     while let Some(start) = first_horizontal_key(horizontal) {
         let contour_start = points.len();
-        horizontal.remove(&start);
+        edge_remove(horizontal, start);
         let first = ContourPoint::new(start.0, 0);
         points.push(first);
         loop {
@@ -416,7 +450,7 @@ fn extract_polygons(
             } else {
                 &mut *horizontal
             };
-            let Some(next) = map.remove(&PointKey(current.vector)) else {
+            let Some(next) = edge_remove(map, PointKey(current.vector)) else {
                 break;
             };
             points.push(ContourPoint::new(
@@ -430,8 +464,8 @@ fn extract_polygons(
         }
         offsets.push(points.len());
         for point in &points[contour_start..] {
-            horizontal.remove(&PointKey(point.vector));
-            vertical.remove(&PointKey(point.vector));
+            edge_remove(horizontal, PointKey(point.vector));
+            edge_remove(vertical, PointKey(point.vector));
         }
     }
 }

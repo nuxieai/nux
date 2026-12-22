@@ -12,6 +12,7 @@
 
 use crate::call::{CallMode, Outcome, Resume};
 use crate::error::VmResult;
+use crate::heap::{Arena, StrObj};
 use crate::meta::Meta;
 use crate::native::Args;
 use crate::value::{TableId, Value};
@@ -77,20 +78,7 @@ fn sort_homogeneous(vm: &mut Core, t: TableId, n: usize) -> Option<()> {
                 }
             }
             let (slice, _) = vm.heap.table_array_for_sort(t, n)?;
-            if !has_special {
-                slice.sort_unstable_by(|a, b| {
-                    let na = match *a {
-                        Value::Number(x) => x,
-                        _ => 0.0,
-                    };
-                    let nb = match *b {
-                        Value::Number(x) => x,
-                        _ => 0.0,
-                    };
-                    na.total_cmp(&nb)
-                });
-                Some(())
-            } else if introsort_numbers_raw(slice) {
+            if introsort_homogeneous(slice, None, !has_special) {
                 Some(())
             } else {
                 None
@@ -104,27 +92,23 @@ fn sort_homogeneous(vm: &mut Core, t: TableId, n: usize) -> Option<()> {
                 return None;
             }
             let (slice, strings) = vm.heap.table_array_for_sort(t, n)?;
-            slice.sort_unstable_by(|a, b| {
-                let sa = match *a {
-                    Value::String(id) => strings.get(id.index).bytes.as_bytes(),
-                    _ => b"",
-                };
-                let sb = match *b {
-                    Value::String(id) => strings.get(id.index).bytes.as_bytes(),
-                    _ => b"",
-                };
-                sa.cmp(sb)
-            });
-            Some(())
+            if introsort_homogeneous(slice, Some(strings), true) {
+                Some(())
+            } else {
+                None
+            }
         }
         _ => None,
     }
 }
 
 #[inline(always)]
-fn num_lt(a: &[Value], i: usize, j: usize) -> bool {
-    match (a.get(i), a.get(j)) {
-        (Some(Value::Number(x)), Some(Value::Number(y))) => x < y,
+fn homogeneous_lt(a: &[Value], i: usize, j: usize, strings: Option<&Arena<StrObj>>) -> bool {
+    match (a.get(i), a.get(j), strings) {
+        (Some(Value::Number(x)), Some(Value::Number(y)), None) => x < y,
+        (Some(Value::String(x)), Some(Value::String(y)), Some(strings)) => {
+            strings.get(x.index).bytes.as_bytes() < strings.get(y.index).bytes.as_bytes()
+        }
         _ => false,
     }
 }
@@ -136,16 +120,22 @@ fn swap_safe(a: &mut [Value], i: usize, j: usize) {
     }
 }
 
-fn sift_down_num(a: &mut [Value], l: usize, u: usize, mut root: usize) {
+fn sift_down_homogeneous(
+    a: &mut [Value],
+    l: usize,
+    u: usize,
+    mut root: usize,
+    strings: Option<&Arena<StrObj>>,
+) {
     let count = u.saturating_sub(l).saturating_add(1);
     while root.saturating_mul(2).saturating_add(2) < count {
         let left = root.saturating_mul(2).saturating_add(1);
         let right = left.saturating_add(1);
         let mut next = root;
-        if num_lt(a, l.saturating_add(next), l.saturating_add(left)) {
+        if homogeneous_lt(a, l.saturating_add(next), l.saturating_add(left), strings) {
             next = left;
         }
-        if num_lt(a, l.saturating_add(next), l.saturating_add(right)) {
+        if homogeneous_lt(a, l.saturating_add(next), l.saturating_add(right), strings) {
             next = right;
         }
         if next == root {
@@ -156,17 +146,27 @@ fn sift_down_num(a: &mut [Value], l: usize, u: usize, mut root: usize) {
     }
     let last_left = root.saturating_mul(2).saturating_add(1);
     if last_left == count.saturating_sub(1)
-        && num_lt(a, l.saturating_add(root), l.saturating_add(last_left))
+        && homogeneous_lt(
+            a,
+            l.saturating_add(root),
+            l.saturating_add(last_left),
+            strings,
+        )
     {
         swap_safe(a, l.saturating_add(root), l.saturating_add(last_left));
     }
 }
 
-fn heap_sort_num(a: &mut [Value], l: usize, u: usize) {
+fn heap_sort_homogeneous(
+    a: &mut [Value],
+    l: usize,
+    u: usize,
+    strings: Option<&Arena<StrObj>>,
+) {
     let count = u.saturating_sub(l).saturating_add(1);
     if let Some(mut r) = (count / 2).checked_sub(1) {
         loop {
-            sift_down_num(a, l, u, r);
+            sift_down_homogeneous(a, l, u, r, strings);
             match r.checked_sub(1) {
                 Some(prev) => r = prev,
                 None => break,
@@ -177,17 +177,49 @@ fn heap_sort_num(a: &mut [Value], l: usize, u: usize) {
     while i > 0 {
         let top = l.saturating_add(i);
         swap_safe(a, l, top);
-        sift_down_num(a, l, top.saturating_sub(1), 0);
+        sift_down_homogeneous(a, l, top.saturating_sub(1), 0, strings);
         i = i.saturating_sub(1);
     }
 }
 
-/// Direct non-state-machine Luau introsort for numeric arrays containing `NaN`
-/// or `-0.0`, preserving exact IEEE `<` behavior and `-0.0` sign bits.
-fn introsort_numbers_raw(a: &mut [Value]) -> bool {
+/// Direct non-state-machine Luau introsort for homogeneous numeric or string
+/// arrays, preserving exact IEEE `<` behavior (including `NaN` rejection and
+/// `-0.0` sign bits) and Luau byte-lexicographic string ordering without
+/// monomorphizing `core::slice::sort`.
+///
+/// When `allow_monotonic_fast_path` is true (ordinary non-NaN, non-`-0.0`
+/// numbers or strings), already non-decreasing and non-increasing arrays finish
+/// in O(n) comparisons.
+fn introsort_homogeneous(
+    a: &mut [Value],
+    strings: Option<&Arena<StrObj>>,
+    allow_monotonic_fast_path: bool,
+) -> bool {
     let n = a.len();
     if n <= 1 {
         return true;
+    }
+    if allow_monotonic_fast_path {
+        let mut non_decreasing = true;
+        let mut non_increasing = true;
+        for idx in 1..n {
+            let prev = idx.saturating_sub(1);
+            if homogeneous_lt(a, idx, prev, strings) {
+                non_decreasing = false;
+            } else if homogeneous_lt(a, prev, idx, strings) {
+                non_increasing = false;
+            }
+            if !non_decreasing && !non_increasing {
+                break;
+            }
+        }
+        if non_decreasing {
+            return true;
+        }
+        if non_increasing {
+            a.reverse();
+            return true;
+        }
     }
     let mut stack = [(0usize, 0usize, 0usize); 64];
     let mut sp = 0usize;
@@ -208,11 +240,11 @@ fn introsort_numbers_raw(a: &mut [Value]) -> bool {
             continue;
         }
         if limit == 0 {
-            heap_sort_num(a, l, u);
+            heap_sort_homogeneous(a, l, u, strings);
             l = u;
             continue;
         }
-        if num_lt(a, u, l) {
+        if homogeneous_lt(a, u, l, strings) {
             swap_safe(a, u, l);
         }
         if u.saturating_sub(l) == 1 {
@@ -220,9 +252,9 @@ fn introsort_numbers_raw(a: &mut [Value]) -> bool {
             continue;
         }
         let m = l.saturating_add(u.saturating_sub(l) >> 1);
-        if num_lt(a, m, l) {
+        if homogeneous_lt(a, m, l, strings) {
             swap_safe(a, m, l);
-        } else if num_lt(a, u, m) {
+        } else if homogeneous_lt(a, u, m, strings) {
             swap_safe(a, m, u);
         }
         if u.saturating_sub(l) == 2 {
@@ -236,7 +268,7 @@ fn introsort_numbers_raw(a: &mut [Value]) -> bool {
         loop {
             loop {
                 i = i.saturating_add(1);
-                if !num_lt(a, i, p) {
+                if !homogeneous_lt(a, i, p, strings) {
                     break;
                 }
                 if i >= u {
@@ -245,7 +277,7 @@ fn introsort_numbers_raw(a: &mut [Value]) -> bool {
             }
             loop {
                 j = j.saturating_sub(1);
-                if !num_lt(a, p, j) {
+                if !homogeneous_lt(a, p, j, strings) {
                     break;
                 }
                 if j <= l {

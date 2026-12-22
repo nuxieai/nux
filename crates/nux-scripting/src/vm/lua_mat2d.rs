@@ -85,6 +85,7 @@ fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     globals.set(vm, "Mat2D", table)
 }
 
+#[inline(never)]
 pub(super) fn push_mat2d(
     ctx: &mut HostCtx<'_>,
     matrix: Mat2D,
@@ -93,6 +94,7 @@ pub(super) fn push_mat2d(
     ctx.push(ud)
 }
 
+#[inline(never)]
 fn check_mat2d(
     ctx: &mut HostCtx<'_>,
     n: usize,

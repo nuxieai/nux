@@ -861,7 +861,7 @@ where
     for anim in &mut timelines {
         for obj in &mut anim.keyed_objects {
             for prop in &mut obj.properties {
-                prop.frames.sort_by_key(|f| f.frame);
+                primer_plan::compact_sort::sort_by_key(&mut prop.frames, |f| f.frame);
             }
         }
     }
