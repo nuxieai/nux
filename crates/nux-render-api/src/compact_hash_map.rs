@@ -957,3 +957,60 @@ impl CompactStringHashSet {
         inner.retain_dyn(&mut |key, _| f(key));
     }
 }
+
+struct SliceSlotBucket {
+    first: (usize, usize),
+    extra: Vec<(usize, usize)>,
+}
+
+/// Deduplicates borrowed byte slices by `(ptr, len)` using the shared
+/// `CompactU64HashMap<u64, _>` index to avoid a separate `HashMap<(usize, usize), usize>`
+/// monomorphization in GPU upload runners. Stores the first `(len, slot)` inline
+/// so distinct buffer pointers incur zero extra heap allocations.
+#[derive(Default)]
+pub(crate) struct SliceSlotInterner<'a> {
+    unique: Vec<&'a [u8]>,
+    by_ptr: CompactU64HashMap<u64, SliceSlotBucket>,
+}
+
+#[allow(dead_code)]
+impl<'a> SliceSlotInterner<'a> {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline(never)]
+    pub(crate) fn intern(&mut self, bytes: &'a [u8]) -> usize {
+        let ptr = bytes.as_ptr() as usize as u64;
+        let len = bytes.len();
+        if let Some(bucket) = self.by_ptr.get_mut(&ptr) {
+            if bucket.first.0 == len {
+                return bucket.first.1;
+            }
+            for &(existing_len, slot) in &bucket.extra {
+                if existing_len == len {
+                    return slot;
+                }
+            }
+            let slot = self.unique.len();
+            self.unique.push(bytes);
+            bucket.extra.push((len, slot));
+            slot
+        } else {
+            let slot = self.unique.len();
+            self.unique.push(bytes);
+            self.by_ptr.insert(
+                ptr,
+                SliceSlotBucket {
+                    first: (len, slot),
+                    extra: Vec::new(),
+                },
+            );
+            slot
+        }
+    }
+
+    pub(crate) fn into_unique(self) -> Vec<&'a [u8]> {
+        self.unique
+    }
+}

@@ -723,23 +723,43 @@ fn write_id<I: RowId>(w: &mut W, id: I) {
     w.u32(id.number());
 }
 
+#[inline(never)]
+fn read_id_raw(r: &mut R<'_>) -> Result<u32, BytesError> {
+    r.u32()
+}
+
+#[inline]
 fn read_id<I: RowId>(r: &mut R<'_>) -> Result<I, BytesError> {
-    Ok(I::from_number(r.u32()?))
+    Ok(I::from_number(read_id_raw(r)?))
 }
 
 /// A range of rows: its first row, then how many.
-fn write_rows<I: RowId>(w: &mut W, rows: Rows<I>) {
-    w.u32(rows.start);
-    w.u32(rows.len);
+#[inline(never)]
+fn write_rows_raw(w: &mut W, start: u32, len: u32) {
+    w.u32(start);
+    w.u32(len);
 }
 
-fn read_rows<I: RowId>(r: &mut R<'_>) -> Result<Rows<I>, BytesError> {
+#[inline]
+fn write_rows<I: RowId>(w: &mut W, rows: Rows<I>) {
+    write_rows_raw(w, rows.start, rows.len);
+}
+
+#[inline(never)]
+fn read_rows_raw(r: &mut R<'_>) -> Result<(u32, u32), BytesError> {
     let start = r.u32()?;
     let len = r.u32()?;
+    Ok((start, len))
+}
+
+#[inline]
+fn read_rows<I: RowId>(r: &mut R<'_>) -> Result<Rows<I>, BytesError> {
+    let (start, len) = read_rows_raw(r)?;
     Ok(Rows::new(start, len))
 }
 
 /// A code body: its first instruction, how many, and its locals.
+#[inline(never)]
 fn write_code(w: &mut W, code: Code) {
     // A new field? Write it here and in the reader below, then see README.md in this folder.
     let Code { start, len, locals } = code;
@@ -748,6 +768,7 @@ fn write_code(w: &mut W, code: Code) {
     w.u16(locals);
 }
 
+#[inline(never)]
 fn read_code(r: &mut R<'_>) -> Result<Code, BytesError> {
     let start = r.u32()?;
     let len = r.u32()?;

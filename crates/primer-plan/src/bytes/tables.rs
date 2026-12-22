@@ -183,160 +183,83 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables) -> Result<(), BytesError> {
 
 pub(super) fn read_plan(r: &mut R<'_>) -> Result<Tables, BytesError> {
     let header = header::read_header(r)?;
-    let types = r.list("types", MOST_ROWS, TYPE_BYTES, read_type)?;
-    let fields = r.list("fields", MOST_ROWS, ROW_BYTES, read_field)?;
-    let rules = r.list("rules", MOST_ROWS, ROW_BYTES, read_rule)?;
-    let enum_values = r.list("enum_values", MOST_ROWS, ROW_BYTES, read_enum_value)?;
-    let features = r.list("features", MOST_ROWS, ROW_BYTES, read_feature)?;
-    let slots = r.list("slots", MOST_ROWS, ROW_BYTES, read_slot)?;
-    let derives = r.list("derives", MOST_ROWS, ROW_BYTES, read_derive)?;
-    let actions = r.list("actions", MOST_ROWS, ROW_BYTES, read_action)?;
-    let writes = r.list("writes", MOST_ROWS, ROW_BYTES, read_write)?;
-    let components = r.list("components", MOST_ROWS, ROW_BYTES, flow::read_component)?;
-    let props = r.list("props", MOST_ROWS, ROW_BYTES, flow::read_prop)?;
-    let component_slots = r.list("component_slots", MOST_ROWS, ROW_BYTES, flow::read_own_slot)?;
-    let component_actions = r.list("component_actions", MOST_ROWS, ROW_BYTES, flow::read_component_action)?;
-    let bindings = r.list("bindings", MOST_ROWS, ROW_BYTES, flow::read_binding)?;
-    let regions = r.list("regions", MOST_ROWS, ROW_BYTES, flow::read_region)?;
-    let arms = r.list("arms", MOST_ROWS, ROW_BYTES, flow::read_arm)?;
-    let object_arms = r.list("object_arms", MOST_ROWS, ROW_BYTES, flow::read_object_arm)?;
-    let elements = r.list("elements", MOST_ROWS, ROW_BYTES, flow::read_element)?;
-    let element_objects = r.list("element_objects", MOST_ROWS, ROW_BYTES, flow::read_element_object)?;
-    let constants = r.list("constants", MOST_ROWS, ROW_BYTES, flow::read_constant)?;
-    let binding_targets = r.list("binding_targets", MOST_ROWS, ROW_BYTES, flow::read_binding_target)?;
-    let site_constants = r.list("site_constants", MOST_ROWS, ROW_BYTES, flow::read_site_constant)?;
-    let site_targets = r.list("site_targets", MOST_ROWS, ROW_BYTES, flow::read_site_target)?;
-    let exit_animations = r.list("exit_animations", MOST_ROWS, ROW_BYTES, flow::read_exit_animation)?;
-    let exit_objects = r.list("exit_objects", MOST_ROWS, ROW_BYTES, flow::read_exit_object)?;
-    let exit_constants = r.list("exit_constants", MOST_ROWS, ROW_BYTES, flow::read_constant)?;
-    let exit_targets = r.list("exit_targets", MOST_ROWS, ROW_BYTES, flow::read_exit_target)?;
-    let faces = r.list("faces", MOST_ROWS, ROW_BYTES, flow::read_face)?;
-    let face_slots = r.list("face_slots", MOST_ROWS, ROW_BYTES, flow::read_face_slot)?;
-    let follows = r.list("follows", MOST_ROWS, ROW_BYTES, flow::read_follow)?;
-    let follow_parts = r.list("follow_parts", MOST_ROWS, ROW_BYTES, flow::read_follow_part)?;
-    let follow_constants = r.list("follow_constants", MOST_ROWS, ROW_BYTES, flow::read_constant)?;
-    let follow_targets = r.list("follow_targets", MOST_ROWS, ROW_BYTES, flow::read_follow_target)?;
-    let motions = r.list("motions", MOST_ROWS, ROW_BYTES, flow::read_motion)?;
-    let motion_parts = r.list("motion_parts", MOST_ROWS, ROW_BYTES, flow::read_motion_part)?;
-    let motion_constants = r.list("motion_constants", MOST_ROWS, ROW_BYTES, flow::read_constant)?;
-    let motion_targets = r.list("motion_targets", MOST_ROWS, ROW_BYTES, flow::read_motion_target)?;
-    let motion_inputs = r.list("motion_inputs", MOST_ROWS, ROW_BYTES, flow::read_motion_input)?;
-    let motion_triggers = r.list("motion_triggers", MOST_ROWS, ROW_BYTES, flow::read_motion_trigger)?;
-    let arm_props = r.list("arm_props", MOST_ROWS, ROW_BYTES, flow::read_arm_prop)?;
-    let handed = r.list("handed", MOST_ROWS, ROW_BYTES, flow::read_handed)?;
-    let inputs = r.list("inputs", MOST_ROWS, ROW_BYTES, flow::read_input)?;
-    let engine_events = r.list("engine_events", MOST_ROWS, ROW_BYTES, flow::read_engine_event)?;
-    let event_arguments = r.list("event_arguments", MOST_ROWS, ROW_BYTES, flow::read_event_argument)?;
-    let routes = r.list("routes", MOST_ROWS, ROW_BYTES, flow::read_route)?;
-    let route_props = r.list("route_props", MOST_ROWS, ROW_BYTES, flow::read_route_prop)?;
-    let router = r.optional(flow::read_router)?;
-    let stack_routes = r.list("stack_routes", MOST_ROWS, ROW_BYTES, flow::read_stack_route)?;
-    let path_params = r.list("path_params", MOST_ROWS, ROW_BYTES, flow::read_path_param)?;
-    let detents = r.list("detents", MOST_ROWS, ROW_BYTES, flow::read_detent_row)?;
-    let stack_props = r.list("stack_props", MOST_ROWS, ROW_BYTES, flow::read_stack_prop)?;
-    let swipe_controls = r.list("swipe_controls", MOST_ROWS, ROW_BYTES, flow::read_swipe_control)?;
-    let swipe_sides = r.list("swipe_sides", MOST_ROWS, ROW_BYTES, flow::read_swipe_side)?;
-    let islands = r.list("islands", MOST_ROWS, ROW_BYTES, flow::read_island)?;
-    let handlers = r.list("handlers", MOST_ROWS, ROW_BYTES, flow::read_handler)?;
-    let arguments = r.list("arguments", MOST_ROWS, ROW_BYTES, flow::read_argument)?;
-    let entries = r.list("entries", MOST_ROWS, ROW_BYTES, flow::read_entry)?;
-    let exits = r.list("exits", MOST_ROWS, ROW_BYTES, flow::read_exit)?;
-    let entry_wait_reads = r.list("entry_wait_reads", MOST_ROWS, ROW_BYTES, flow::read_entry_wait_read)?;
-    let goal = r.optional(flow::read_goal)?;
-    let externs = r.list("externs", MOST_ROWS, ROW_BYTES, read_extern)?;
-    let mutations = r.list("mutations", MOST_ROWS, ROW_BYTES, read_mutation)?;
-    let refreshes = r.list("refreshes", MOST_ROWS, ROW_BYTES, read_refresh)?;
-    let reads = r.list("reads", MOST_ROWS, ROW_BYTES, read_read)?;
-    let prepared = r.list("prepared", MOST_ROWS, ROW_BYTES, read_prepared)?;
-    let resources = r.list("resources", MOST_ROWS, ROW_BYTES, known::read_resource)?;
-    let facts = r.list("facts", MOST_ROWS, ROW_BYTES, known::read_fact)?;
-    let tasks = r.list("tasks", MOST_ROWS, ROW_BYTES, known::read_task)?;
-    let hearings = r.list("hearings", MOST_ROWS, scene::HEARING_BYTES, scene::read_hearing)?;
-    let assets = r.list("assets", MOST_ROWS, scene::ASSET_BYTES, scene::read_asset)?;
-    let transitions = r.list("transitions", MOST_ROWS, scene::TRANSITION_BYTES, scene::read_transition)?;
-    let shared_elements = r.list("shared_elements", MOST_ROWS, scene::SHARED_ELEMENT_BYTES, scene::read_shared_element)?;
-    let strings = r.list("strings", MOST_ROWS, TEXT_BYTES, |r| r.text("string", MAX_VALUE_SIZE))?;
-    let code = r.list("code", MOST_ROWS, instr::INSTR_BYTES, instr::read_instr)?;
-    let data = r.list("data", MOST_ROWS, value::VALUE_BYTES, value::read)?;
-    Ok(Tables {
-        header,
-        types,
-        fields,
-        rules,
-        enum_values,
-        word_order: Vec::new(),
-        features,
-        slots,
-        derives,
-        actions,
-        writes,
-        components,
-        props,
-        component_slots,
-        component_actions,
-        bindings,
-        regions,
-        arms,
-        object_arms,
-        elements,
-        element_objects,
-        constants,
-        binding_targets,
-        site_constants,
-        site_targets,
-        exit_animations,
-        exit_objects,
-        exit_constants,
-        exit_targets,
-        faces,
-        face_slots,
-        follows,
-        follow_parts,
-        follow_constants,
-        follow_targets,
-        motions,
-        motion_parts,
-        motion_constants,
-        motion_targets,
-        motion_inputs,
-        motion_triggers,
-        arm_props,
-        handed,
-        inputs,
-        engine_events,
-        event_arguments,
-        routes,
-        route_props,
-        router,
-        stack_routes,
-        path_params,
-        detents,
-        stack_props,
-        swipe_controls,
-        swipe_sides,
-        islands,
-        handlers,
-        arguments,
-        entries,
-        exits,
-        entry_wait_reads,
-        goal,
-        externs,
-        mutations,
-        refreshes,
-        reads,
-        prepared,
-        resources,
-        facts,
-        tasks,
-        hearings,
-        assets,
-        transitions,
-        shared_elements,
-        strings,
-        code,
-        data,
-    })
+    let mut t = Tables::empty(header);
+    t.types = r.list("types", MOST_ROWS, TYPE_BYTES, read_type)?;
+    t.fields = r.list("fields", MOST_ROWS, ROW_BYTES, read_field)?;
+    t.rules = r.list("rules", MOST_ROWS, ROW_BYTES, read_rule)?;
+    t.enum_values = r.list("enum_values", MOST_ROWS, ROW_BYTES, read_enum_value)?;
+    t.features = r.list("features", MOST_ROWS, ROW_BYTES, read_feature)?;
+    t.slots = r.list("slots", MOST_ROWS, ROW_BYTES, read_slot)?;
+    t.derives = r.list("derives", MOST_ROWS, ROW_BYTES, read_derive)?;
+    t.actions = r.list("actions", MOST_ROWS, ROW_BYTES, read_action)?;
+    t.writes = r.list("writes", MOST_ROWS, ROW_BYTES, read_write)?;
+    t.components = r.list("components", MOST_ROWS, ROW_BYTES, flow::read_component)?;
+    t.props = r.list("props", MOST_ROWS, ROW_BYTES, flow::read_prop)?;
+    t.component_slots = r.list("component_slots", MOST_ROWS, ROW_BYTES, flow::read_own_slot)?;
+    t.component_actions = r.list("component_actions", MOST_ROWS, ROW_BYTES, flow::read_component_action)?;
+    t.bindings = r.list("bindings", MOST_ROWS, ROW_BYTES, flow::read_binding)?;
+    t.regions = r.list("regions", MOST_ROWS, ROW_BYTES, flow::read_region)?;
+    t.arms = r.list("arms", MOST_ROWS, ROW_BYTES, flow::read_arm)?;
+    t.object_arms = r.list("object_arms", MOST_ROWS, ROW_BYTES, flow::read_object_arm)?;
+    t.elements = r.list("elements", MOST_ROWS, ROW_BYTES, flow::read_element)?;
+    t.element_objects = r.list("element_objects", MOST_ROWS, ROW_BYTES, flow::read_element_object)?;
+    t.constants = r.list("constants", MOST_ROWS, ROW_BYTES, flow::read_constant)?;
+    t.binding_targets = r.list("binding_targets", MOST_ROWS, ROW_BYTES, flow::read_binding_target)?;
+    t.site_constants = r.list("site_constants", MOST_ROWS, ROW_BYTES, flow::read_site_constant)?;
+    t.site_targets = r.list("site_targets", MOST_ROWS, ROW_BYTES, flow::read_site_target)?;
+    t.exit_animations = r.list("exit_animations", MOST_ROWS, ROW_BYTES, flow::read_exit_animation)?;
+    t.exit_objects = r.list("exit_objects", MOST_ROWS, ROW_BYTES, flow::read_exit_object)?;
+    t.exit_constants = r.list("exit_constants", MOST_ROWS, ROW_BYTES, flow::read_constant)?;
+    t.exit_targets = r.list("exit_targets", MOST_ROWS, ROW_BYTES, flow::read_exit_target)?;
+    t.faces = r.list("faces", MOST_ROWS, ROW_BYTES, flow::read_face)?;
+    t.face_slots = r.list("face_slots", MOST_ROWS, ROW_BYTES, flow::read_face_slot)?;
+    t.follows = r.list("follows", MOST_ROWS, ROW_BYTES, flow::read_follow)?;
+    t.follow_parts = r.list("follow_parts", MOST_ROWS, ROW_BYTES, flow::read_follow_part)?;
+    t.follow_constants = r.list("follow_constants", MOST_ROWS, ROW_BYTES, flow::read_constant)?;
+    t.follow_targets = r.list("follow_targets", MOST_ROWS, ROW_BYTES, flow::read_follow_target)?;
+    t.motions = r.list("motions", MOST_ROWS, ROW_BYTES, flow::read_motion)?;
+    t.motion_parts = r.list("motion_parts", MOST_ROWS, ROW_BYTES, flow::read_motion_part)?;
+    t.motion_constants = r.list("motion_constants", MOST_ROWS, ROW_BYTES, flow::read_constant)?;
+    t.motion_targets = r.list("motion_targets", MOST_ROWS, ROW_BYTES, flow::read_motion_target)?;
+    t.motion_inputs = r.list("motion_inputs", MOST_ROWS, ROW_BYTES, flow::read_motion_input)?;
+    t.motion_triggers = r.list("motion_triggers", MOST_ROWS, ROW_BYTES, flow::read_motion_trigger)?;
+    t.arm_props = r.list("arm_props", MOST_ROWS, ROW_BYTES, flow::read_arm_prop)?;
+    t.handed = r.list("handed", MOST_ROWS, ROW_BYTES, flow::read_handed)?;
+    t.inputs = r.list("inputs", MOST_ROWS, ROW_BYTES, flow::read_input)?;
+    t.engine_events = r.list("engine_events", MOST_ROWS, ROW_BYTES, flow::read_engine_event)?;
+    t.event_arguments = r.list("event_arguments", MOST_ROWS, ROW_BYTES, flow::read_event_argument)?;
+    t.routes = r.list("routes", MOST_ROWS, ROW_BYTES, flow::read_route)?;
+    t.route_props = r.list("route_props", MOST_ROWS, ROW_BYTES, flow::read_route_prop)?;
+    t.router = r.optional(flow::read_router)?;
+    t.stack_routes = r.list("stack_routes", MOST_ROWS, ROW_BYTES, flow::read_stack_route)?;
+    t.path_params = r.list("path_params", MOST_ROWS, ROW_BYTES, flow::read_path_param)?;
+    t.detents = r.list("detents", MOST_ROWS, ROW_BYTES, flow::read_detent_row)?;
+    t.stack_props = r.list("stack_props", MOST_ROWS, ROW_BYTES, flow::read_stack_prop)?;
+    t.swipe_controls = r.list("swipe_controls", MOST_ROWS, ROW_BYTES, flow::read_swipe_control)?;
+    t.swipe_sides = r.list("swipe_sides", MOST_ROWS, ROW_BYTES, flow::read_swipe_side)?;
+    t.islands = r.list("islands", MOST_ROWS, ROW_BYTES, flow::read_island)?;
+    t.handlers = r.list("handlers", MOST_ROWS, ROW_BYTES, flow::read_handler)?;
+    t.arguments = r.list("arguments", MOST_ROWS, ROW_BYTES, flow::read_argument)?;
+    t.entries = r.list("entries", MOST_ROWS, ROW_BYTES, flow::read_entry)?;
+    t.exits = r.list("exits", MOST_ROWS, ROW_BYTES, flow::read_exit)?;
+    t.entry_wait_reads = r.list("entry_wait_reads", MOST_ROWS, ROW_BYTES, flow::read_entry_wait_read)?;
+    t.goal = r.optional(flow::read_goal)?;
+    t.externs = r.list("externs", MOST_ROWS, ROW_BYTES, read_extern)?;
+    t.mutations = r.list("mutations", MOST_ROWS, ROW_BYTES, read_mutation)?;
+    t.refreshes = r.list("refreshes", MOST_ROWS, ROW_BYTES, read_refresh)?;
+    t.reads = r.list("reads", MOST_ROWS, ROW_BYTES, read_read)?;
+    t.prepared = r.list("prepared", MOST_ROWS, ROW_BYTES, read_prepared)?;
+    t.resources = r.list("resources", MOST_ROWS, ROW_BYTES, known::read_resource)?;
+    t.facts = r.list("facts", MOST_ROWS, ROW_BYTES, known::read_fact)?;
+    t.tasks = r.list("tasks", MOST_ROWS, ROW_BYTES, known::read_task)?;
+    t.hearings = r.list("hearings", MOST_ROWS, scene::HEARING_BYTES, scene::read_hearing)?;
+    t.assets = r.list("assets", MOST_ROWS, scene::ASSET_BYTES, scene::read_asset)?;
+    t.transitions = r.list("transitions", MOST_ROWS, scene::TRANSITION_BYTES, scene::read_transition)?;
+    t.shared_elements = r.list("shared_elements", MOST_ROWS, scene::SHARED_ELEMENT_BYTES, scene::read_shared_element)?;
+    t.strings = r.list("strings", MOST_ROWS, TEXT_BYTES, |r| r.text("string", MAX_VALUE_SIZE))?;
+    t.code = r.list("code", MOST_ROWS, instr::INSTR_BYTES, instr::read_instr)?;
+    t.data = r.list("data", MOST_ROWS, value::VALUE_BYTES, value::read)?;
+    Ok(t)
 }
 
 /// A type: its case's number, then what the case carries.

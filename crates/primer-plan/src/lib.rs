@@ -28,6 +28,7 @@ mod builder;
 pub mod bytes;
 pub mod capabilities;
 pub mod compact_map;
+pub(crate) mod compact_sort;
 mod dump;
 pub mod field;
 mod flow;

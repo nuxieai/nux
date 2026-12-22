@@ -3095,7 +3095,7 @@ fn hit_test_subtree(
                 &mut neg_ctxs,
             );
             if !pos_above.is_empty() {
-                pos_above.sort_by(|a, b| {
+                crate::compact_sort::sort_by(&mut pos_above, |a, b| {
                     b.0.cmp(&a.0)
                         .then_with(|| b.1.total_cmp(&a.1))
                         .then_with(|| b.2.cmp(&a.2))
@@ -3134,7 +3134,7 @@ fn hit_test_subtree(
 
     // 1. `fadeOutside == 3` above-list stacking contexts (front-to-back).
     if !pos_above.is_empty() {
-        pos_above.sort_by(|a, b| {
+        crate::compact_sort::sort_by(&mut pos_above, |a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.total_cmp(&a.1))
                 .then_with(|| b.2.cmp(&a.2))
@@ -3150,7 +3150,9 @@ fn hit_test_subtree(
 
     // 2. Positive z-index stacking contexts (front-to-back).
     if !pos_gt0.is_empty() {
-        pos_gt0.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        crate::compact_sort::sort_by(&mut pos_gt0, |a, b| {
+            b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+        });
         for &(_, _, child_ctx) in &pos_gt0 {
             if let Some(hit) = hit_test_subtree(
                 tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
@@ -3201,7 +3203,9 @@ fn hit_test_subtree(
         }
         // 6a. Negative z-index stacking contexts (front-to-back; painted behind owner).
         if !neg_ctxs.is_empty() {
-            neg_ctxs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            crate::compact_sort::sort_by(&mut neg_ctxs, |a, b| {
+                b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+            });
             for &(_, _, child_ctx) in &neg_ctxs {
                 if let Some(hit) = hit_test_subtree(
                     tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
@@ -3214,7 +3218,9 @@ fn hit_test_subtree(
         // 5b. Isolated non-stacking container paints negative z-index children
         //     after its own box paint and inside its isolation scope.
         if !neg_ctxs.is_empty() {
-            neg_ctxs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            crate::compact_sort::sort_by(&mut neg_ctxs, |a, b| {
+                b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+            });
             for &(_, _, child_ctx) in &neg_ctxs {
                 if let Some(hit) = hit_test_subtree(
                     tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
@@ -3460,7 +3466,7 @@ fn collect_hits_subtree(
                 &mut neg_ctxs,
             );
             if !pos_above.is_empty() {
-                pos_above.sort_by(|a, b| {
+                crate::compact_sort::sort_by(&mut pos_above, |a, b| {
                     b.0.cmp(&a.0)
                         .then_with(|| b.1.total_cmp(&a.1))
                         .then_with(|| b.2.cmp(&a.2))
@@ -3496,7 +3502,7 @@ fn collect_hits_subtree(
     );
 
     if !pos_above.is_empty() {
-        pos_above.sort_by(|a, b| {
+        crate::compact_sort::sort_by(&mut pos_above, |a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.total_cmp(&a.1))
                 .then_with(|| b.2.cmp(&a.2))
@@ -3508,7 +3514,9 @@ fn collect_hits_subtree(
         }
     }
     if !pos_gt0.is_empty() {
-        pos_gt0.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        crate::compact_sort::sort_by(&mut pos_gt0, |a, b| {
+            b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+        });
         for &(_, _, child_ctx) in &pos_gt0 {
             collect_hits_subtree(
                 tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true, out,
@@ -3544,7 +3552,9 @@ fn collect_hits_subtree(
     if neg_behind_self {
         collect_hits_self(tree, transforms, layout, texts, node, point, out);
         if !neg_ctxs.is_empty() {
-            neg_ctxs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            crate::compact_sort::sort_by(&mut neg_ctxs, |a, b| {
+                b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+            });
             for &(_, _, child_ctx) in &neg_ctxs {
                 collect_hits_subtree(
                     tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
@@ -3554,7 +3564,9 @@ fn collect_hits_subtree(
         }
     } else {
         if !neg_ctxs.is_empty() {
-            neg_ctxs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            crate::compact_sort::sort_by(&mut neg_ctxs, |a, b| {
+                b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+            });
             for &(_, _, child_ctx) in &neg_ctxs {
                 collect_hits_subtree(
                     tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,

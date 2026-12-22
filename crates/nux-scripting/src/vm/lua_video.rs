@@ -6,8 +6,28 @@ use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{AnyUserData, Error, Lua, Result, with_lent_vm_result};
 
 use super::userdata_tags::{
-    self, HostFn, borrow_tagged, check_tagged_userdata, get_arg, install_method_table_tag,
+    self, HostFn, borrow_tagged, check_tagged_userdata, dispatch_namecall, get_arg,
+    install_method_table_tag,
 };
+
+const VIDEO_METHODS: &[(&str, HostFn)] = &[
+    ("duration", video_duration),
+    ("play", video_play),
+    ("pause", video_pause),
+    ("seek", video_seek),
+    ("setRate", video_set_rate),
+    ("setVolume", video_set_volume),
+    ("setMuted", video_set_muted),
+    ("setLooping", video_set_looping),
+    ("setLoopRange", video_set_loop_range),
+    ("image", video_image),
+    ("caption", video_caption),
+    ("position", video_position),
+    ("state", video_state),
+    ("isResourceLimited", video_is_resource_limited),
+    ("wantsPlay", video_wants_play),
+    ("nextEvent", video_next_event),
+];
 
 struct VideoControllerTagInstalled;
 
@@ -18,24 +38,7 @@ fn ensure_video_controller_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::E
     install_method_table_tag(
         vm,
         userdata_tags::VIDEO_CONTROLLER,
-        &[
-            ("duration", video_duration as HostFn),
-            ("play", video_play),
-            ("pause", video_pause),
-            ("seek", video_seek),
-            ("setRate", video_set_rate),
-            ("setVolume", video_set_volume),
-            ("setMuted", video_set_muted),
-            ("setLooping", video_set_looping),
-            ("setLoopRange", video_set_loop_range),
-            ("image", video_image),
-            ("caption", video_caption),
-            ("position", video_position),
-            ("state", video_state),
-            ("isResourceLimited", video_is_resource_limited),
-            ("wantsPlay", video_wants_play),
-            ("nextEvent", video_next_event),
-        ],
+        VIDEO_METHODS,
         &[("__namecall", video_namecall)],
     )?;
     vm.set_app_data(VideoControllerTagInstalled);
@@ -114,31 +117,7 @@ fn extract_live_controller(
 }
 
 fn video_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"duration" => video_duration(ctx),
-        b"play" => video_play(ctx),
-        b"pause" => video_pause(ctx),
-        b"seek" => video_seek(ctx),
-        b"setRate" => video_set_rate(ctx),
-        b"setVolume" => video_set_volume(ctx),
-        b"setMuted" => video_set_muted(ctx),
-        b"setLooping" => video_set_looping(ctx),
-        b"setLoopRange" => video_set_loop_range(ctx),
-        b"image" => video_image(ctx),
-        b"caption" => video_caption(ctx),
-        b"position" => video_position(ctx),
-        b"state" => video_state(ctx),
-        b"isResourceLimited" => video_is_resource_limited(ctx),
-        b"wantsPlay" => video_wants_play(ctx),
-        b"nextEvent" => video_next_event(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of VideoController",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    dispatch_namecall(ctx, "VideoController", VIDEO_METHODS)
 }
 
 fn video_duration(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

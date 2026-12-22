@@ -345,7 +345,7 @@ fn check_islands(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
     // One row for an object: a host places one field over a box.
     meter.charge(t.islands.len(), Table::Islands, 0)?;
     let mut pairs: Vec<(u32, u32, usize)> = t.islands.iter().enumerate().map(|(row, island)| (island.component.0, island.object.0, row)).collect();
-    pairs.sort_unstable();
+    crate::compact_sort::sort_unstable(&mut pairs);
     if let Some(pair) = pairs.windows(2).find(|pair| matches!(pair, [one, two] if one.0 == two.0 && one.1 == two.1)) {
         let row = pair.iter().map(|(_, _, row)| *row).max().unwrap_or(0);
         return Err(malformed(Table::Islands, row, "object", Problem::Duplicate));

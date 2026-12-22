@@ -217,6 +217,12 @@ pub(crate) fn push_tagged_userdata<T: 'static>(
     push_tagged_userdata_erased(ctx, vm::ErasedUserData::new(data), tag)
 }
 
+#[cold]
+#[inline(never)]
+fn type_error_cold(ctx: &mut HostCtx<'_>, n: usize, expected: &str) -> HostError {
+    ctx.type_error(n, expected)
+}
+
 /// Validates and extracts a tagged userdata at 1-based argument index `n`.
 pub(crate) fn check_tagged_userdata<T: 'static>(
     ctx: &mut HostCtx<'_>,
@@ -226,13 +232,70 @@ pub(crate) fn check_tagged_userdata<T: 'static>(
 ) -> std::result::Result<Rc<RefCell<T>>, HostError> {
     match ctx.to_userdata_tagged::<T>(n, tag) {
         Some(cell) => Ok(cell),
-        None => Err(ctx.type_error(n, expected)),
+        None => Err(type_error_cold(ctx, n, expected)),
     }
 }
 
+#[cold]
 #[inline(never)]
 fn in_use_error(name: &str) -> HostError {
     HostError::new(format!("{name} is in use"))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn missing_method_error(type_name: &str, method: &[u8]) -> HostError {
+    HostError::new(format!(
+        "attempt to call missing method '{}' of {type_name}",
+        String::from_utf8_lossy(method)
+    ))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn invalid_index_error(type_name: &str, key: &[u8]) -> HostError {
+    HostError::new(format!(
+        "'{}' is not a valid index of {type_name}",
+        String::from_utf8_lossy(key)
+    ))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn cannot_assign_error(type_name: &str, key: &[u8]) -> HostError {
+    HostError::new(format!(
+        "cannot assign to field '{}' of {type_name}",
+        String::from_utf8_lossy(key)
+    ))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn runtime_host_err(msg: &str) -> HostError {
+    crate::luau::Error::runtime(msg).into_host()
+}
+
+/// Table-driven `__namecall` dispatcher shared across built-in tagged userdata
+/// types so each type registers its method table once and avoids duplicating
+/// name matching, missing-method formatting, and inlined method bodies.
+#[inline(never)]
+pub(crate) fn dispatch_namecall(
+    ctx: &mut HostCtx<'_>,
+    type_name: &str,
+    methods: &[(&str, HostFn)],
+) -> std::result::Result<usize, HostError> {
+    let handler: std::result::Result<HostFn, HostError> = ctx.with_namecall_method(|method| {
+        let Some(method) = method else {
+            return Err(HostError::new("missing method name"));
+        };
+        for &(name, func) in methods {
+            if name.as_bytes() == method {
+                return Ok(func);
+            }
+        }
+        Err(missing_method_error(type_name, method))
+    });
+    handler?(ctx)
 }
 
 /// Non-panicking shared borrow of a userdata cell.
@@ -314,6 +377,7 @@ pub(crate) fn check_builtin_tag_available(
 /// Installs a built-in userdata tag's metatable after verifying that `tag` has
 /// not already been claimed by a host extension. Idempotent for tags already
 /// installed by `nux-scripting` so partial initialization can be retried.
+#[inline(never)]
 pub(crate) fn install_builtin_tag_metatable(
     vm: &mut vm::Vm,
     tag: u8,
@@ -330,6 +394,7 @@ pub(crate) fn install_builtin_tag_metatable(
 
 /// Installs a read-only metatable on `tag` whose `__index` points to the shared
 /// empty read-only table.
+#[inline(never)]
 pub(crate) fn install_marker_tag(vm: &mut vm::Vm, tag: u8) -> std::result::Result<(), vm::Error> {
     if is_builtin_tag_installed(vm, tag) {
         return Ok(());
@@ -346,6 +411,7 @@ pub(crate) fn install_marker_tag(vm: &mut vm::Vm, tag: u8) -> std::result::Resul
 /// `run_in_script_boundary`, matching the facade trampoline's unwind-to-error
 /// containment whenever a nested call, metamethod, or GC `drain_freed()` drops
 /// a collected Rust userdata or host closure whose `Drop` panics.
+#[inline(never)]
 pub(crate) fn create_guarded_host_function(
     vm: &mut vm::Vm,
     name: &str,
@@ -365,6 +431,7 @@ pub(crate) fn create_guarded_host_function(
 
 /// Installs a read-only metatable on `tag` backed by a read-only `__index`
 /// method table plus any additional metamethods.
+#[inline(never)]
 pub(crate) fn install_method_table_tag(
     vm: &mut vm::Vm,
     tag: u8,
@@ -395,6 +462,7 @@ pub(crate) fn install_method_table_tag(
 /// Installs a read-only metatable on `tag` with a read-only method table
 /// cached in the named registry under `methods_key`, plus metamethods (typically
 /// `__index`, optional `__newindex`, and `__namecall`).
+#[inline(never)]
 pub(crate) fn install_methods_and_meta_tag(
     vm: &mut vm::Vm,
     tag: u8,
@@ -423,6 +491,23 @@ pub(crate) fn install_methods_and_meta_tag(
     install_builtin_tag_metatable(vm, tag, &metatable)
 }
 
+#[inline(never)]
+pub(crate) fn install_callable_constructor_vm(
+    vm: &mut vm::Vm,
+    name: &str,
+    ctor: HostFn,
+) -> std::result::Result<(), vm::Error> {
+    let table = vm.create_table()?;
+    let metatable = vm.create_table()?;
+    let call_fn = create_guarded_host_function(vm, name, ctor)?;
+    metatable.raw_set(vm, "__call", call_fn)?;
+    metatable.set_readonly(vm, true)?;
+    table.set_metatable(vm, Some(&metatable))?;
+    table.set_readonly(vm, true)?;
+    vm.globals()?.raw_set(vm, name, table)?;
+    Ok(())
+}
+
 /// Stack-inline short Lua string key bytes (avoids a heap `Vec<u8>`
 /// allocation on fixed-field `__index` / `__newindex` lookups).
 pub(crate) enum ShortKey {
@@ -443,6 +528,7 @@ impl ShortKey {
 /// Returns the bytes of `key` only when it is a Luau string of at most
 /// `max_len` bytes, avoiding copying or allocating arbitrarily long keys
 /// during fixed-field `__index`/`__newindex` lookups.
+#[inline(never)]
 pub(crate) fn short_key_bytes(
     vm: &vm::Vm,
     key: &vm::Value,
@@ -470,6 +556,7 @@ pub(crate) fn short_key_bytes(
 
 /// Pushes a method looked up by `key` from the cached read-only method table at
 /// `methods_key` (or `nil` if absent or non-string).
+#[inline(never)]
 pub(crate) fn push_cached_method(
     ctx: &mut HostCtx<'_>,
     methods_key: &str,
@@ -680,6 +767,7 @@ impl<T: FacadeArg> FacadeArg for Option<T> {
 /// Extracts a string argument at 1-based stack position `index`, matching the
 /// facade's `FromLua for String` coercion (including exact decimal formatting
 /// for native Luau `Integer`, `-0.0 -> "0"`, and `f64::to_string()` for `Number`).
+#[inline(never)]
 pub(crate) fn get_string_arg(
     ctx: &mut HostCtx<'_>,
     index: isize,
@@ -689,6 +777,7 @@ pub(crate) fn get_string_arg(
 
 /// Extracts an optional string argument at 1-based stack position `index`
 /// (`nil` -> `None`), matching the facade's `FromLua for Option<String>`.
+#[inline(never)]
 pub(crate) fn get_optional_string_arg(
     ctx: &mut HostCtx<'_>,
     index: isize,
@@ -699,6 +788,7 @@ pub(crate) fn get_optional_string_arg(
 /// Converts a `vm::Error` raised by a nested `vm::Function::call` / `call_lent`
 /// or metamethod-invoking `vm::Table::get` / `get_lent` into a `HostError`,
 /// preserving structured facade errors (such as `CallbackDestructed`).
+#[inline(never)]
 pub(crate) fn raise_vm_error(vm: &mut vm::Vm, err: vm::Error) -> HostError {
     crate::luau::Error::from_vm(err)
         .recover_error_object(vm)

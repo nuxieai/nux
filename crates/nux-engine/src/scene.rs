@@ -1748,10 +1748,7 @@ impl Scene {
     /// Finish a bulk `register_baked_model3d_asset_revision_deferred` pass by
     /// rebinding live `<model3d>` entries once and invalidating draw order /
     /// bumping the scene revision once when any asset or binding changed.
-    pub(crate) fn finish_bulk_model3d_sync(
-        &mut self,
-        changed_ids: &std::collections::HashSet<u32>,
-    ) {
+    pub(crate) fn finish_bulk_model3d_sync(&mut self, changed_ids: &CompactU64HashSet<u32>) {
         let rebound_any = self.models.rebind_live_models_after_bulk_sync(changed_ids);
         if !changed_ids.is_empty() || rebound_any {
             self.draw_order.mark_all_dirty();

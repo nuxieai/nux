@@ -19,9 +19,27 @@ use super::lua_renderer_library::RendererBindings;
 use super::non_finite::{non_finite_matrix, report_skipped_call_vm};
 use super::userdata_tags::{
     self, HostFn, borrow_tagged, borrow_tagged_mut, check_tagged_userdata,
-    create_tagged_userdata_vm, get_arg, get_string_arg, install_method_table_tag,
+    create_tagged_userdata_vm, dispatch_namecall, get_arg, get_string_arg,
+    install_method_table_tag,
 };
 use crate::gpu_canvas::{GpuCanvasImage, with_gpu_canvas_image};
+
+const RENDERER_METHODS: &[(&str, HostFn)] = &[
+    (
+        "drawImageMeshInstanced",
+        renderer_draw_image_mesh_instanced,
+    ),
+    ("save", renderer_save),
+    ("modulateOpacity", renderer_modulate_opacity),
+    ("modulateColor", renderer_modulate_color),
+    ("setColorModulation", renderer_set_color_modulation),
+    ("restore", renderer_restore),
+    ("transform", renderer_transform),
+    ("clipPath", renderer_clip_path),
+    ("drawPath", renderer_draw_path),
+    ("drawImage", renderer_draw_image),
+    ("drawImageMesh", renderer_draw_image_mesh),
+];
 
 struct RendererTagInstalled;
 
@@ -32,22 +50,7 @@ fn ensure_renderer_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     install_method_table_tag(
         vm,
         userdata_tags::RENDERER,
-        &[
-            (
-                "drawImageMeshInstanced",
-                renderer_draw_image_mesh_instanced as HostFn,
-            ),
-            ("save", renderer_save),
-            ("modulateOpacity", renderer_modulate_opacity),
-            ("modulateColor", renderer_modulate_color),
-            ("setColorModulation", renderer_set_color_modulation),
-            ("restore", renderer_restore),
-            ("transform", renderer_transform),
-            ("clipPath", renderer_clip_path),
-            ("drawPath", renderer_draw_path),
-            ("drawImage", renderer_draw_image),
-            ("drawImageMesh", renderer_draw_image_mesh),
-        ],
+        RENDERER_METHODS,
         &[("__namecall", renderer_namecall)],
     )?;
     vm.set_app_data(RendererTagInstalled);
@@ -228,10 +231,14 @@ pub(super) struct ScriptedRenderer {
     in_use: Cell<bool>,
 }
 
+#[cold]
+#[inline(never)]
 fn already_borrowed() -> Error {
     Error::runtime("Renderer is already mutably borrowed by this callback")
 }
 
+#[cold]
+#[inline(never)]
 fn no_longer_valid() -> Error {
     Error::lua_l_runtime("Renderer is no longer valid.")
 }
@@ -373,6 +380,7 @@ impl ScriptedRenderer {
 /// Reports `call` as skipped for `what`, and hides the rest of the
 /// current save scope with a clip of no area: the renderer then draws
 /// nothing there, whichever call draws, and its own restore ends it.
+#[inline(never)]
 fn hide_rest_of_scope_vm(
     vm: &mut vm::Vm,
     cell: &Rc<RefCell<ScriptedRenderer>>,
@@ -401,6 +409,24 @@ fn hide_rest_of_scope_vm(
     report_skipped_call_vm(vm, call, what)
 }
 
+#[inline(never)]
+fn skip_with_valid_renderer(
+    vm: &mut vm::Vm,
+    cell: &Rc<RefCell<ScriptedRenderer>>,
+    loan: Loan<'_>,
+    call: &'static str,
+    what: &str,
+) -> std::result::Result<usize, HostError> {
+    with_lent_vm_result(vm, || {
+        let this = borrow_tagged(cell, "Renderer")?;
+        this.with_renderer_mut(loan, |_| Ok(()))
+            .map_err(Error::into_host)
+    })?;
+    report_skipped_call_vm(vm, call, what)?;
+    Ok(0)
+}
+
+#[inline(never)]
 fn check_renderer(
     ctx: &mut HostCtx<'_>,
 ) -> std::result::Result<Rc<RefCell<ScriptedRenderer>>, HostError> {
@@ -408,30 +434,7 @@ fn check_renderer(
 }
 
 fn renderer_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let handler: std::result::Result<HostFn, HostError> = ctx.with_namecall_method(|method| {
-        let f: HostFn = match method {
-            Some(b"drawImageMeshInstanced") => renderer_draw_image_mesh_instanced,
-            Some(b"save") => renderer_save,
-            Some(b"modulateOpacity") => renderer_modulate_opacity,
-            Some(b"modulateColor") => renderer_modulate_color,
-            Some(b"setColorModulation") => renderer_set_color_modulation,
-            Some(b"restore") => renderer_restore,
-            Some(b"transform") => renderer_transform,
-            Some(b"clipPath") => renderer_clip_path,
-            Some(b"drawPath") => renderer_draw_path,
-            Some(b"drawImage") => renderer_draw_image,
-            Some(b"drawImageMesh") => renderer_draw_image_mesh,
-            Some(other) => {
-                return Err(HostError::new(format!(
-                    "attempt to call missing method '{}' of Renderer",
-                    String::from_utf8_lossy(other)
-                )));
-            }
-            None => return Err(HostError::new("missing method name")),
-        };
-        Ok(f)
-    });
-    handler?(ctx)
+    dispatch_namecall(ctx, "Renderer", RENDERER_METHODS)
 }
 
 fn renderer_save(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -479,14 +482,18 @@ fn renderer_modulate_opacity(ctx: &mut HostCtx<'_>) -> std::result::Result<usize
     Ok(0)
 }
 
-fn renderer_modulate_color(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+#[inline(never)]
+fn renderer_modulate_color_impl(
+    ctx: &mut HostCtx<'_>,
+    replace: bool,
+) -> std::result::Result<usize, HostError> {
     let cell = check_renderer(ctx)?;
     let color = get_arg::<u32>(ctx, 2)?;
     let (vm, loan) = ctx.vm_and_loan();
     with_lent_vm_result(vm, || {
         let this = borrow_tagged(&cell, "Renderer")?;
         this.with_renderer_mut(loan, |renderer| {
-            renderer.modulate_color(color, false);
+            renderer.modulate_color(color, replace);
             Ok(())
         })
         .map_err(Error::into_host)
@@ -494,19 +501,12 @@ fn renderer_modulate_color(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
     Ok(0)
 }
 
+fn renderer_modulate_color(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    renderer_modulate_color_impl(ctx, false)
+}
+
 fn renderer_set_color_modulation(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_renderer(ctx)?;
-    let color = get_arg::<u32>(ctx, 2)?;
-    let (vm, loan) = ctx.vm_and_loan();
-    with_lent_vm_result(vm, || {
-        let this = borrow_tagged(&cell, "Renderer")?;
-        this.with_renderer_mut(loan, |renderer| {
-            renderer.modulate_color(color, true);
-            Ok(())
-        })
-        .map_err(Error::into_host)
-    })?;
-    Ok(0)
+    renderer_modulate_color_impl(ctx, true)
 }
 
 fn renderer_transform(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -576,13 +576,7 @@ fn renderer_draw_path(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         .map(|point| format!("the path's point {point}"));
     let (vm, loan) = ctx.vm_and_loan();
     if let Some(what) = non_finite {
-        with_lent_vm_result(vm, || {
-            let this = borrow_tagged(&cell, "Renderer")?;
-            this.with_renderer_mut(loan, |_| Ok(()))
-                .map_err(Error::into_host)
-        })?;
-        report_skipped_call_vm(vm, "renderer:drawPath", &what)?;
-        return Ok(0);
+        return skip_with_valid_renderer(vm, &cell, loan, "renderer:drawPath", &what);
     }
     with_lent_vm_result(vm, || {
         let this = borrow_tagged(&cell, "Renderer")?;
@@ -612,17 +606,13 @@ fn renderer_draw_image(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
     let blend_mode = parse_blend_mode_name(&blend_mode).map_err(Error::into_host)?;
     let (vm, loan) = ctx.vm_and_loan();
     if !opacity.is_finite() {
-        with_lent_vm_result(vm, || {
-            let this = borrow_tagged(&cell, "Renderer")?;
-            this.with_renderer_mut(loan, |_| Ok(()))
-                .map_err(Error::into_host)
-        })?;
-        report_skipped_call_vm(
+        return skip_with_valid_renderer(
             vm,
+            &cell,
+            loan,
             "renderer:drawImage",
             &format!("the opacity ({opacity})"),
-        )?;
-        return Ok(0);
+        );
     }
     with_lent_vm_result(vm, || {
         let this = borrow_tagged(&cell, "Renderer")?;
@@ -637,7 +627,19 @@ fn renderer_draw_image(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
     Ok(0)
 }
 
-fn renderer_draw_image_mesh(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+struct MeshDrawArgs {
+    cell: Rc<RefCell<ScriptedRenderer>>,
+    image_cell: ScriptedImageCell,
+    sampler: nux_render_api::ImageSampler,
+    vertices_cell: Rc<RefCell<ScriptedVertexBuffer>>,
+    uvs_cell: Rc<RefCell<ScriptedVertexBuffer>>,
+    indices_cell: Rc<RefCell<ScriptedTriangleBuffer>>,
+    vertex_count: u32,
+    index_count: u32,
+}
+
+#[inline(never)]
+fn parse_mesh_draw_args(ctx: &mut HostCtx<'_>) -> std::result::Result<MeshDrawArgs, HostError> {
     let cell = check_renderer(ctx)?;
     let image_cell = check_scripted_image_arg(ctx, 2)?;
     let sampler_cell = ctx.check_userdata::<ScriptedImageSampler>(3, "ImageSampler")?;
@@ -645,66 +647,96 @@ fn renderer_draw_image_mesh(ctx: &mut HostCtx<'_>) -> std::result::Result<usize,
     let vertices_cell = ctx.check_userdata::<ScriptedVertexBuffer>(4, "VertexBuffer")?;
     let uvs_cell = ctx.check_userdata::<ScriptedVertexBuffer>(5, "VertexBuffer")?;
     let indices_cell = ctx.check_userdata::<ScriptedTriangleBuffer>(6, "TriangleBuffer")?;
-    let blend_mode = get_string_arg(ctx, 7)?;
-    let opacity = get_arg::<f32>(ctx, 8)?;
-    let blend_mode = parse_blend_mode_name(&blend_mode).map_err(Error::into_host)?;
+    Ok(MeshDrawArgs {
+        cell,
+        image_cell,
+        sampler,
+        vertices_cell,
+        uvs_cell,
+        indices_cell,
+        vertex_count: 0,
+        index_count: 0,
+    })
+}
 
-    let vertex_count = borrow_tagged(&vertices_cell, "VertexBuffer")?.len();
-    let uv_count = borrow_tagged(&uvs_cell, "VertexBuffer")?.len();
+#[inline(never)]
+fn validate_mesh_draw_counts(args: &mut MeshDrawArgs) -> std::result::Result<(), HostError> {
+    let vertex_count = borrow_tagged(&args.vertices_cell, "VertexBuffer")?.len();
+    let uv_count = borrow_tagged(&args.uvs_cell, "VertexBuffer")?.len();
     let index_count = {
-        let indices = borrow_tagged(&indices_cell, "TriangleBuffer")?;
+        let indices = borrow_tagged(&args.indices_cell, "TriangleBuffer")?;
+        // Preserve the existing approved Rust host bounds boundary.
         indices
             .validate_for_vertices(vertex_count, uv_count)
             .map_err(Error::into_host)?;
         indices.len()
     };
-    let vertex_count = u32::try_from(vertex_count)
+    args.vertex_count = u32::try_from(vertex_count)
         .map_err(|_| Error::runtime("vertex count exceeds u32").into_host())?;
-    let index_count = u32::try_from(index_count)
+    args.index_count = u32::try_from(index_count)
         .map_err(|_| Error::runtime("index count exceeds u32").into_host())?;
+    Ok(())
+}
 
-    let non_finite = match borrow_tagged(&vertices_cell, "VertexBuffer")?.non_finite_vertex() {
-        Some(vertex) => Some(format!("the vertex {vertex}")),
-        None => match borrow_tagged(&uvs_cell, "VertexBuffer")?.non_finite_vertex() {
-            Some(uv) => Some(format!("the uv {uv}")),
-            None => (!opacity.is_finite()).then(|| format!("the opacity ({opacity})")),
-        },
+#[inline(never)]
+fn non_finite_mesh_vertices(args: &MeshDrawArgs) -> std::result::Result<Option<String>, HostError> {
+    if let Some(vertex) = borrow_tagged(&args.vertices_cell, "VertexBuffer")?.non_finite_vertex() {
+        return Ok(Some(format!("the vertex {vertex}")));
+    }
+    if let Some(uv) = borrow_tagged(&args.uvs_cell, "VertexBuffer")?.non_finite_vertex() {
+        return Ok(Some(format!("the uv {uv}")));
+    }
+    Ok(None)
+}
+
+#[inline(never)]
+fn update_mesh_buffers(
+    this: &ScriptedRenderer,
+    args: &MeshDrawArgs,
+) -> std::result::Result<(), HostError> {
+    this.bindings
+        .with_factory(|factory| {
+            // Borrow and drop each guard independently so aliased vertices/uvs
+            // pointing at the same VertexBuffer never conflict.
+            crate::SafeRefCell::safe_borrow_mut(&args.vertices_cell)?.update(factory);
+            crate::SafeRefCell::safe_borrow_mut(&args.uvs_cell)?.update(factory);
+            crate::SafeRefCell::safe_borrow_mut(&args.indices_cell)?.update(factory);
+            Ok(())
+        })
+        .map_err(Error::into_host)
+}
+
+fn renderer_draw_image_mesh(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let mut args = parse_mesh_draw_args(ctx)?;
+    let blend_mode = get_string_arg(ctx, 7)?;
+    let opacity = get_arg::<f32>(ctx, 8)?;
+    let blend_mode = parse_blend_mode_name(&blend_mode).map_err(Error::into_host)?;
+    validate_mesh_draw_counts(&mut args)?;
+
+    let non_finite = match non_finite_mesh_vertices(&args)? {
+        Some(what) => Some(what),
+        None => (!opacity.is_finite()).then(|| format!("the opacity ({opacity})")),
     };
     let (vm, loan) = ctx.vm_and_loan();
     if let Some(what) = non_finite {
-        with_lent_vm_result(vm, || {
-            let this = borrow_tagged(&cell, "Renderer")?;
-            this.with_renderer_mut(loan, |_| Ok(()))
-                .map_err(Error::into_host)
-        })?;
-        report_skipped_call_vm(vm, "renderer:drawImageMesh", &what)?;
-        return Ok(0);
+        return skip_with_valid_renderer(vm, &args.cell, loan, "renderer:drawImageMesh", &what);
     }
     with_lent_vm_result(vm, || {
-        let this = borrow_tagged(&cell, "Renderer")?;
-        this.bindings
-            .with_factory(|factory| {
-                // Borrow and drop each guard independently so aliased vertices/uvs
-                // pointing at the same VertexBuffer never conflict.
-                crate::SafeRefCell::safe_borrow_mut(&vertices_cell)?.update(factory);
-                crate::SafeRefCell::safe_borrow_mut(&uvs_cell)?.update(factory);
-                crate::SafeRefCell::safe_borrow_mut(&indices_cell)?.update(factory);
-                Ok(())
-            })
-            .map_err(Error::into_host)?;
-        let vertices = borrow_tagged(&vertices_cell, "VertexBuffer")?;
-        let uvs = borrow_tagged(&uvs_cell, "VertexBuffer")?;
-        let indices = borrow_tagged(&indices_cell, "TriangleBuffer")?;
-        with_scripted_image_cell(&image_cell, |image| {
+        let this = borrow_tagged(&args.cell, "Renderer")?;
+        update_mesh_buffers(&this, &args)?;
+        let vertices = borrow_tagged(&args.vertices_cell, "VertexBuffer")?;
+        let uvs = borrow_tagged(&args.uvs_cell, "VertexBuffer")?;
+        let indices = borrow_tagged(&args.indices_cell, "TriangleBuffer")?;
+        with_scripted_image_cell(&args.image_cell, |image| {
             this.with_renderer_mut(loan, |renderer| {
                 renderer.draw_image_mesh(
                     Some(image),
-                    sampler,
+                    args.sampler,
                     vertices.render_buffer(),
                     uvs.render_buffer(),
                     indices.render_buffer(),
-                    vertex_count,
-                    index_count,
+                    args.vertex_count,
+                    args.index_count,
                     blend_mode,
                     opacity,
                 );
@@ -719,68 +751,36 @@ fn renderer_draw_image_mesh(ctx: &mut HostCtx<'_>) -> std::result::Result<usize,
 fn renderer_draw_image_mesh_instanced(
     ctx: &mut HostCtx<'_>,
 ) -> std::result::Result<usize, HostError> {
-    let cell = check_renderer(ctx)?;
-    let image_cell = check_scripted_image_arg(ctx, 2)?;
-    let sampler_cell = ctx.check_userdata::<ScriptedImageSampler>(3, "ImageSampler")?;
-    let sampler = borrow_tagged(&sampler_cell, "ImageSampler")?.0;
-    let vertices_cell = ctx.check_userdata::<ScriptedVertexBuffer>(4, "VertexBuffer")?;
-    let uvs_cell = ctx.check_userdata::<ScriptedVertexBuffer>(5, "VertexBuffer")?;
-    let indices_cell = ctx.check_userdata::<ScriptedTriangleBuffer>(6, "TriangleBuffer")?;
+    let mut args = parse_mesh_draw_args(ctx)?;
     let instances_cell = ctx.check_userdata::<ScriptedImageMeshInstances>(7, "MeshInstances")?;
-
-    let vertex_count = borrow_tagged(&vertices_cell, "VertexBuffer")?.len();
-    let uv_count = borrow_tagged(&uvs_cell, "VertexBuffer")?.len();
-    let index_count = {
-        let indices = borrow_tagged(&indices_cell, "TriangleBuffer")?;
-        // Preserve the existing approved Rust host bounds boundary.
-        indices
-            .validate_for_vertices(vertex_count, uv_count)
-            .map_err(Error::into_host)?;
-        indices.len()
-    };
-    let vertex_count = u32::try_from(vertex_count)
-        .map_err(|_| Error::runtime("vertex count exceeds u32").into_host())?;
-    let index_count = u32::try_from(index_count)
-        .map_err(|_| Error::runtime("index count exceeds u32").into_host())?;
+    validate_mesh_draw_counts(&mut args)?;
 
     // Hold the exclusive `MeshInstances` borrow from finite-value validation
     // through `commit()` so a re-entrant factory upload cannot mutate staged
     // instances after they have been validated.
     let mut instances = borrow_tagged_mut(&instances_cell, "MeshInstances")?;
-    let non_finite = match borrow_tagged(&vertices_cell, "VertexBuffer")?.non_finite_vertex() {
-        Some(vertex) => Some(format!("the vertex {vertex}")),
-        None => match borrow_tagged(&uvs_cell, "VertexBuffer")?.non_finite_vertex() {
-            Some(uv) => Some(format!("the uv {uv}")),
-            None => instances.non_finite_instance(),
-        },
+    let non_finite = match non_finite_mesh_vertices(&args)? {
+        Some(what) => Some(what),
+        None => instances.non_finite_instance(),
     };
     let (vm, loan) = ctx.vm_and_loan();
     if let Some(what) = non_finite {
         drop(instances);
-        with_lent_vm_result(vm, || {
-            let this = borrow_tagged(&cell, "Renderer")?;
-            this.with_renderer_mut(loan, |_| Ok(()))
-                .map_err(Error::into_host)
-        })?;
-        report_skipped_call_vm(vm, "renderer:drawImageMeshInstanced", &what)?;
-        return Ok(0);
+        return skip_with_valid_renderer(
+            vm,
+            &args.cell,
+            loan,
+            "renderer:drawImageMeshInstanced",
+            &what,
+        );
     }
     with_lent_vm_result(vm, || {
-        let this = borrow_tagged(&cell, "Renderer")?;
-        this.bindings
-            .with_factory(|factory| {
-                // Borrow and drop each guard independently so aliased vertices/uvs
-                // pointing at the same VertexBuffer never conflict.
-                crate::SafeRefCell::safe_borrow_mut(&vertices_cell)?.update(factory);
-                crate::SafeRefCell::safe_borrow_mut(&uvs_cell)?.update(factory);
-                crate::SafeRefCell::safe_borrow_mut(&indices_cell)?.update(factory);
-                Ok(())
-            })
-            .map_err(Error::into_host)?;
-        let vertices = borrow_tagged(&vertices_cell, "VertexBuffer")?;
-        let uvs = borrow_tagged(&uvs_cell, "VertexBuffer")?;
-        let indices = borrow_tagged(&indices_cell, "TriangleBuffer")?;
-        with_scripted_image_cell(&image_cell, |image| {
+        let this = borrow_tagged(&args.cell, "Renderer")?;
+        update_mesh_buffers(&this, &args)?;
+        let vertices = borrow_tagged(&args.vertices_cell, "VertexBuffer")?;
+        let uvs = borrow_tagged(&args.uvs_cell, "VertexBuffer")?;
+        let indices = borrow_tagged(&args.indices_cell, "TriangleBuffer")?;
+        with_scripted_image_cell(&args.image_cell, |image| {
             this.with_renderer_mut(loan, |renderer| {
                 // Validation above must succeed before staged writes reach
                 // the renderer, once for all writes since its last draw.
@@ -791,12 +791,12 @@ fn renderer_draw_image_mesh_instanced(
                 drop(instances);
                 renderer.draw_image_mesh_instanced(
                     Some(image),
-                    sampler,
+                    args.sampler,
                     vertices.render_buffer(),
                     uvs.render_buffer(),
                     indices.render_buffer(),
-                    vertex_count,
-                    index_count,
+                    args.vertex_count,
+                    args.index_count,
                     Some(&committed_instances),
                 );
                 Ok(())

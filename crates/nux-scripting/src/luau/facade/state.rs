@@ -85,29 +85,15 @@ impl Shared {
         })
     }
 
-    #[inline(never)]
-    fn with_vm_dyn(&self, f: &mut dyn FnMut(&mut vm::Vm) -> Result<()>) -> Result<()> {
-        let mut taken = self.take_vm()?;
-        let vm = taken.vm_mut()?;
-        match f(vm) {
-            Ok(()) => Ok(()),
-            Err(error) => Err(taken.recover_error(error)),
-        }
-    }
-
     /// Runs `f` on the VM. The VM is out of the slot while `f` runs, so a
     /// host callback `f` reaches can lend it back (see [`lend`]).
     #[inline]
     pub(crate) fn with_vm<R>(&self, f: impl FnOnce(&mut vm::Vm) -> Result<R>) -> Result<R> {
-        let mut f = Some(f);
-        let mut out = None;
-        self.with_vm_dyn(&mut |vm| {
-            if let Some(f) = f.take() {
-                out = Some(f(vm)?);
-            }
-            Ok(())
-        })?;
-        out.ok_or_else(vm_callback_did_not_run)
+        let mut taken = self.take_vm()?;
+        match f(taken.vm_mut()?) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(taken.recover_error(error)),
+        }
     }
 
     #[inline(never)]
@@ -319,23 +305,11 @@ fn lend_enter<'a>(shared: &'a Shared, vm: &'a mut vm::Vm) -> Result<LendGuard<'a
     })
 }
 
-#[cold]
-#[inline(never)]
-fn vm_callback_did_not_run() -> Error {
-    Error::RuntimeError("host callback did not run".to_owned())
-}
-
+#[cfg(panic = "unwind")]
 #[cold]
 #[inline(never)]
 fn host_callback_did_not_run() -> vm::HostError {
     vm::HostError::raw("host callback did not run")
-}
-
-#[inline(never)]
-fn lend_dyn(shared: &Shared, vm: &mut vm::Vm, f: &mut dyn FnMut()) -> Result<()> {
-    let guard = lend_enter(shared, vm)?;
-    f();
-    guard.finish()
 }
 
 /// Runs `f` with the VM that `vm` (a host callback's `&mut HostCtx`) points
@@ -344,14 +318,10 @@ fn lend_dyn(shared: &Shared, vm: &mut vm::Vm, f: &mut dyn FnMut()) -> Result<()>
 /// unwinds.
 #[inline]
 pub(crate) fn lend<R>(shared: &Shared, vm: &mut vm::Vm, f: impl FnOnce() -> R) -> Result<R> {
-    let mut f = Some(f);
-    let mut out = None;
-    lend_dyn(shared, vm, &mut || {
-        if let Some(f) = f.take() {
-            out = Some(f());
-        }
-    })?;
-    out.ok_or_else(vm_callback_did_not_run)
+    let guard = lend_enter(shared, vm)?;
+    let out = f();
+    guard.finish()?;
+    Ok(out)
 }
 
 /// A host callback in the old binding crate's shape, plus the loan its call
@@ -399,17 +369,10 @@ fn run_in_script_boundary_dyn(
     }
 }
 
-#[cfg(not(panic = "unwind"))]
-#[inline]
-fn run_in_script_boundary_dyn(
-    f: &mut dyn FnMut() -> std::result::Result<(), vm::HostError>,
-) -> std::result::Result<(), vm::HostError> {
-    f()
-}
-
 /// Runs `f` inside the same panic-to-`HostError` boundary used by the facade
 /// callback trampoline so a host panic never unwinds past the interpreter's
 /// frame restoration in unwind builds.
+#[cfg(panic = "unwind")]
 #[inline]
 pub(crate) fn run_in_script_boundary<R>(
     f: impl FnOnce() -> std::result::Result<R, vm::HostError>,
@@ -423,6 +386,14 @@ pub(crate) fn run_in_script_boundary<R>(
         Ok(())
     })?;
     out.ok_or_else(host_callback_did_not_run)
+}
+
+#[cfg(not(panic = "unwind"))]
+#[inline(always)]
+pub(crate) fn run_in_script_boundary<R>(
+    f: impl FnOnce() -> std::result::Result<R, vm::HostError>,
+) -> std::result::Result<R, vm::HostError> {
+    f()
 }
 
 #[cfg(panic = "unwind")]
@@ -475,6 +446,7 @@ pub(crate) fn facade_app_data<T: 'static + Clone>(vm: &vm::Vm) -> Option<T> {
     vm.app_data::<T>().map(|rc| (*rc).clone())
 }
 
+#[cfg(panic = "unwind")]
 #[inline(never)]
 fn with_lent_vm_result_dyn(
     vm: &mut vm::Vm,
@@ -485,7 +457,7 @@ fn with_lent_vm_result_dyn(
         let mut ran = false;
         let mut result = Ok(());
         if let Some(shared) = shared.as_ref() {
-            match lend_dyn(shared, vm, &mut || {
+            match lend(shared, vm, || {
                 ran = true;
                 result = f();
             }) {
@@ -505,11 +477,71 @@ fn with_lent_vm_result_dyn(
     })
 }
 
+#[cfg(not(panic = "unwind"))]
+struct LendVmGuard<'a> {
+    parked: Option<(Rc<Shared>, &'a mut vm::Vm)>,
+}
+
+#[cfg(not(panic = "unwind"))]
+impl LendVmGuard<'_> {
+    #[inline(never)]
+    fn finish(mut self) -> std::result::Result<(), vm::HostError> {
+        let Some((shared, vm)) = self.parked.take() else {
+            return Ok(());
+        };
+        match shared.slot.take() {
+            Some(mut real) => {
+                std::mem::swap(vm, &mut real);
+                shared.return_spare(real);
+                Ok(())
+            }
+            None => Err(Error::RuntimeError(
+                "the Lua VM was not returned by a host callback".to_owned(),
+            )
+            .into_host()),
+        }
+    }
+}
+
+#[cfg(not(panic = "unwind"))]
+impl Drop for LendVmGuard<'_> {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if let Some((shared, vm)) = self.parked.take()
+            && let Some(mut real) = shared.slot.take()
+        {
+            std::mem::swap(vm, &mut real);
+            shared.return_spare(real);
+        }
+    }
+}
+
+#[cfg(not(panic = "unwind"))]
+#[inline(never)]
+fn lend_vm_enter(vm: &mut vm::Vm) -> LendVmGuard<'_> {
+    let Some(shared) = vm.app_data::<FacadeHandle>().and_then(|h| h.0.upgrade()) else {
+        return LendVmGuard { parked: None };
+    };
+    if let Some(existing) = shared.slot.take() {
+        shared.slot.set(Some(existing));
+        return LendVmGuard { parked: None };
+    }
+    let Ok(mut parked) = shared.spare() else {
+        return LendVmGuard { parked: None };
+    };
+    std::mem::swap(vm, &mut parked);
+    shared.slot.set(Some(parked));
+    LendVmGuard {
+        parked: Some((shared, vm)),
+    }
+}
+
 /// Temporarily parks `vm` in its owning `Lua` facade slot while `f` runs, so
 /// host callbacks invoked from direct `HostCtx` bindings (such as warning
 /// sinks or render factories) can inspect the `Lua` state without hitting
 /// "the Lua VM is in use", while keeping Rust panics inside the script error
 /// boundary in unwind builds.
+#[cfg(panic = "unwind")]
 #[inline]
 pub(crate) fn with_lent_vm_result<R>(
     vm: &mut vm::Vm,
@@ -526,20 +558,30 @@ pub(crate) fn with_lent_vm_result<R>(
     out.ok_or_else(host_callback_did_not_run)
 }
 
+#[cfg(not(panic = "unwind"))]
+#[inline]
+pub(crate) fn with_lent_vm_result<R>(
+    vm: &mut vm::Vm,
+    f: impl FnOnce() -> std::result::Result<R, vm::HostError>,
+) -> std::result::Result<R, vm::HostError> {
+    let guard = lend_vm_enter(vm);
+    let result = f();
+    guard.finish()?;
+    result
+}
+
 #[inline]
 pub(crate) fn with_lent_vm(
     vm: &mut vm::Vm,
     f: impl FnOnce(),
 ) -> std::result::Result<(), vm::HostError> {
-    let mut f = Some(f);
-    with_lent_vm_result_dyn(vm, &mut || {
-        if let Some(f) = f.take() {
-            f();
-        }
+    with_lent_vm_result(vm, || {
+        f();
         Ok(())
     })
 }
 
+#[cfg(panic = "unwind")]
 #[inline(never)]
 fn with_lent_lua_result_dyn(
     vm: &mut vm::Vm,
@@ -551,7 +593,7 @@ fn with_lent_lua_result_dyn(
     let lua = Lua::borrowed(Rc::clone(&shared));
     run_in_script_boundary_dyn(&mut || {
         let mut result = Ok(());
-        match lend_dyn(&shared, vm, &mut || {
+        match lend(&shared, vm, || {
             result = f(&lua);
         }) {
             Ok(()) => result.map_err(|err| err.raise(vm)),
@@ -560,9 +602,82 @@ fn with_lent_lua_result_dyn(
     })
 }
 
+#[cfg(not(panic = "unwind"))]
+struct LendLuaGuard<'a> {
+    lua: Lua,
+    vm: &'a mut vm::Vm,
+    restored: bool,
+}
+
+#[cfg(not(panic = "unwind"))]
+impl LendLuaGuard<'_> {
+    #[inline(never)]
+    fn restore_vm(&mut self) -> Result<()> {
+        self.restored = true;
+        match self.lua.0.slot.take() {
+            Some(mut real) => {
+                std::mem::swap(self.vm, &mut real);
+                self.lua.0.return_spare(real);
+                Ok(())
+            }
+            None => Err(Error::RuntimeError(
+                "the Lua VM was not returned by a host callback".to_owned(),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    fn finish_ok(mut self) -> std::result::Result<(), vm::HostError> {
+        self.restore_vm().map_err(Error::into_host)
+    }
+
+    #[inline(never)]
+    fn finish_err(mut self, err: Error) -> vm::HostError {
+        match self.restore_vm() {
+            Ok(()) => err.raise(self.vm),
+            Err(restore_err) => restore_err.into_host(),
+        }
+    }
+}
+
+#[cfg(not(panic = "unwind"))]
+impl Drop for LendLuaGuard<'_> {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        if let Some(mut real) = self.lua.0.slot.take() {
+            std::mem::swap(self.vm, &mut real);
+            self.lua.0.return_spare(real);
+        }
+    }
+}
+
+#[cfg(not(panic = "unwind"))]
+#[inline(never)]
+fn lend_lua_enter(vm: &mut vm::Vm) -> std::result::Result<LendLuaGuard<'_>, vm::HostError> {
+    let Some(shared) = vm.app_data::<FacadeHandle>().and_then(|h| h.0.upgrade()) else {
+        return Err(vm::HostError::raw("Lua facade is unavailable"));
+    };
+    if let Some(existing) = shared.slot.take() {
+        shared.slot.set(Some(existing));
+        return Err(Error::RuntimeError("the Lua VM is in use by another operation".to_owned()).into_host());
+    }
+    let mut parked = shared.spare().map_err(Error::into_host)?;
+    std::mem::swap(vm, &mut parked);
+    shared.slot.set(Some(parked));
+    Ok(LendLuaGuard {
+        lua: Lua::borrowed(shared),
+        vm,
+        restored: false,
+    })
+}
+
 /// Temporarily parks `vm` in its owning `Lua` facade slot and passes a
 /// non-owning `&Lua` to `f` inside the script panic boundary, so direct
 /// `HostCtx` callbacks can delegate to existing `&Lua`-based helpers cleanly.
+#[cfg(panic = "unwind")]
 #[inline]
 pub(crate) fn with_lent_lua_result<R>(
     vm: &mut vm::Vm,
@@ -577,6 +692,22 @@ pub(crate) fn with_lent_lua_result<R>(
         Ok(())
     })?;
     out.ok_or_else(host_callback_did_not_run)
+}
+
+#[cfg(not(panic = "unwind"))]
+#[inline]
+pub(crate) fn with_lent_lua_result<R>(
+    vm: &mut vm::Vm,
+    f: impl FnOnce(&Lua) -> Result<R>,
+) -> std::result::Result<R, vm::HostError> {
+    let guard = lend_lua_enter(vm)?;
+    match f(&guard.lua) {
+        Ok(val) => {
+            guard.finish_ok()?;
+            Ok(val)
+        }
+        Err(err) => Err(guard.finish_err(err)),
+    }
 }
 
 /// Ownership of the VM: dropping the last one closes the [`Shared`].

@@ -6,14 +6,15 @@ pub(super) struct Pipeline {
     pub sample_count: u32,
     pub auto_layouts: Vec<Option<Layout>>,
 }
+const ORE_PIPELINE_METHODS: &[(&str, HostFn)] = &[
+    ("getBindGroupLayout", ore_pipeline_get_bind_group_layout),
+];
+
 pub(super) fn install_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     install_method_table_tag(
         vm,
         userdata_tags::ORE_PIPELINE,
-        &[(
-            "getBindGroupLayout",
-            ore_pipeline_get_bind_group_layout as HostFn,
-        )],
+        ORE_PIPELINE_METHODS,
         &[("__namecall", ore_pipeline_namecall)],
     )?;
     install_marker_tag(vm, userdata_tags::ORE_BIND_GROUP)?;
@@ -25,13 +26,7 @@ fn check_pipeline(ctx: &mut HostCtx<'_>) -> std::result::Result<Rc<RefCell<Pipel
 }
 
 fn ore_pipeline_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"getBindGroupLayout" => ore_pipeline_get_bind_group_layout(ctx),
-        _ => Err(missing_method_err("GPUPipeline", &method)),
-    }
+    userdata_tags::dispatch_namecall(ctx, "GPUPipeline", ORE_PIPELINE_METHODS)
 }
 
 fn ore_pipeline_get_bind_group_layout(
@@ -118,6 +113,7 @@ impl BindGroup {
         Ok(())
     }
 }
+#[inline(never)]
 fn make_bind_group(
     lua: &Lua,
     layout: &AnyResourceHandle,
@@ -165,6 +161,7 @@ fn make_bind_group(
     resource_result(&*ctx, value, "GPUBindGroup.new", "bind group")
 }
 
+#[inline(never)]
 fn tables(table: &Table, loan: &mut Loan<'_>, key: &str, max: usize) -> Result<Vec<Table>> {
     let Some(values) = optional_table(table, loan, key)? else {
         return Ok(Vec::new());
@@ -173,6 +170,7 @@ fn tables(table: &Table, loan: &mut Loan<'_>, key: &str, max: usize) -> Result<V
         .map(|index| values.raw_get::<Table>(index))
         .collect()
 }
+#[inline(never)]
 fn write_mask(value: &str) -> Result<ColorWriteMask> {
     if value == "all" || value == "rgba" {
         return Ok(ColorWriteMask::all);
@@ -196,6 +194,7 @@ fn write_mask(value: &str) -> Result<ColorWriteMask> {
     }
     Ok(ColorWriteMask(bits))
 }
+#[inline(never)]
 fn stencil(table: Option<Table>, loan: &mut Loan<'_>) -> Result<StencilFaceState> {
     let mut face = StencilFaceState::default();
     if let Some(table) = table {
@@ -214,6 +213,23 @@ fn stencil(table: Option<Table>, loan: &mut Loan<'_>) -> Result<StencilFaceState
     }
     Ok(face)
 }
+#[inline(never)]
+fn read_bind_slot(entry: &Table, loan: &mut Loan<'_>, kind: &str) -> Result<u32> {
+    let slot = number(entry, loan, "slot", 0.0)? as u32;
+    if slot > 7 {
+        return Err(bind_slot_out_of_range(kind, slot));
+    }
+    Ok(slot)
+}
+
+#[cold]
+#[inline(never)]
+fn bind_slot_out_of_range(kind: &str, slot: u32) -> Error {
+    Error::runtime(format!(
+        "GPUBindGroup.new: {kind} slot must be 0-7 (got {slot})"
+    ))
+}
+
 pub(super) fn install(lua: &Lua) -> Result<()> {
     constructor(lua, "GPUBindGroup", |lua, loan, table| {
         let layout_data: AnyUserData = table.get_with(reborrow_loan(loan), "layout")?;
@@ -221,12 +237,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let mut ubos = Vec::new();
         let mut charges = Vec::new();
         for entry in tables(&table, loan, "ubos", 8)? {
-            let slot = number(&entry, loan, "slot", 0.0)? as u32;
-            if slot > 7 {
-                return Err(Error::runtime(format!(
-                    "GPUBindGroup.new: UBO slot must be 0-7 (got {slot})"
-                )));
-            }
+            let slot = read_bind_slot(&entry, loan, "UBO")?;
             let buffer: AnyUserData = entry.get_with(reborrow_loan(loan), "buffer")?;
             let resource = {
                 let buffer = buffer.borrow::<Buffer>()?;
@@ -243,12 +254,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let mut textures = Vec::new();
         let mut views = Vec::new();
         for entry in tables(&table, loan, "textures", 8)? {
-            let slot = number(&entry, loan, "slot", 0.0)? as u32;
-            if slot > 7 {
-                return Err(Error::runtime(format!(
-                    "GPUBindGroup.new: texture slot must be 0-7 (got {slot})"
-                )));
-            }
+            let slot = read_bind_slot(&entry, loan, "texture")?;
             let view: AnyUserData = entry.get_with(reborrow_loan(loan), "view")?;
             let view_cell = view.shared_cell::<TextureView>()?;
             let (resource, follows) = {
@@ -261,12 +267,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         }
         let mut samplers = Vec::new();
         for entry in tables(&table, loan, "samplers", 8)? {
-            let slot = number(&entry, loan, "slot", 0.0)? as u32;
-            if slot > 7 {
-                return Err(Error::runtime(format!(
-                    "GPUBindGroup.new: sampler slot must be 0-7 (got {slot})"
-                )));
-            }
+            let slot = read_bind_slot(&entry, loan, "sampler")?;
             let sampler: AnyUserData = entry.get_with(reborrow_loan(loan), "sampler")?;
             samplers.push((slot, sampler.borrow::<Sampler>()?.resource.clone()));
         }

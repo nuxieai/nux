@@ -1160,7 +1160,7 @@ impl LiftedFlightPlan {
                             .is_some_and(|s| std::rc::Rc::ptr_eq(&s.snapshot, &first_slot.snapshot))
                     });
                     if all_same_snapshot {
-                        entries.sort_by_key(|e| {
+                        crate::compact_sort::sort_by_key(entries, |e| {
                             let dep_rank = lifted
                                 .get(e.flight_idx)
                                 .and_then(|f| f.pre_move_slot.as_ref())
@@ -1211,7 +1211,9 @@ impl LiftedFlightPlan {
                                 (precede_count, e.flight_idx, e)
                             })
                             .collect();
-                        keyed.sort_by_key(|&(prec, f_idx, _)| (prec, f_idx));
+                        crate::compact_sort::sort_by_key(&mut keyed, |&(prec, f_idx, _)| {
+                            (prec, f_idx)
+                        });
                         entries.clear();
                         entries.extend(keyed.into_iter().map(|(_, _, e)| e));
                     }
@@ -1223,7 +1225,7 @@ impl LiftedFlightPlan {
                         .is_some_and(|f| f.anchor == first_flight.anchor)
                 });
                 if prefer_upper && same_anchor {
-                    entries.sort_by_key(|e| e.flight_idx);
+                    crate::compact_sort::sort_by_key(entries, |e| e.flight_idx);
                     return;
                 }
                 let common_to = first_flight.to_row_root.filter(|&tr| {
@@ -1246,7 +1248,7 @@ impl LiftedFlightPlan {
                         rank_root,
                         cache,
                     );
-                    entries.sort_by_key(|e| {
+                    crate::compact_sort::sort_by_key(entries, |e| {
                         let Some(f) = lifted.get(e.flight_idx) else {
                             return (usize::MAX, 2u8, usize::MAX, e.flight_idx);
                         };
@@ -1274,7 +1276,7 @@ impl LiftedFlightPlan {
                         tr,
                         cache,
                     );
-                    entries.sort_by_key(|e| {
+                    crate::compact_sort::sort_by_key(entries, |e| {
                         let rank = lifted
                             .get(e.flight_idx)
                             .and_then(|f| ranks.get(&f.to))
@@ -1293,7 +1295,7 @@ impl LiftedFlightPlan {
                         ur,
                         cache,
                     );
-                    entries.sort_by_key(|e| {
+                    crate::compact_sort::sort_by_key(entries, |e| {
                         let rank = lifted
                             .get(e.flight_idx)
                             .and_then(|f| ranks.get(&f.anchor))
@@ -1302,7 +1304,7 @@ impl LiftedFlightPlan {
                         (rank, e.flight_idx)
                     });
                 } else {
-                    entries.sort_by_key(|e| e.flight_idx);
+                    crate::compact_sort::sort_by_key(entries, |e| e.flight_idx);
                 }
             };
 
@@ -1342,7 +1344,7 @@ impl LiftedFlightPlan {
             plan.end_of_container.insert(container, nodes);
         }
 
-        sig_keys.sort_by_key(|(kind, id, _, _)| (*kind, *id));
+        crate::compact_sort::sort_by_key(&mut sig_keys, |(kind, id, _, _)| (*kind, *id));
         for (_, _, slot, nodes) in sig_keys {
             for node in nodes {
                 plan.signature.push((node, slot));
@@ -2249,9 +2251,11 @@ fn assign_css_paint_ranks_inner(
         collect_above.then_some(&mut pos_above),
     );
 
-    neg_ctxs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    pos_gt0.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    pos_above.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    crate::compact_sort::sort_by(&mut neg_ctxs, |a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    crate::compact_sort::sort_by(&mut pos_gt0, |a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    crate::compact_sort::sort_by(&mut pos_above, |a, b| {
+        a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
+    });
 
     for &(_, _, child_owner) in &neg_ctxs {
         assign_css_paint_ranks_inner(
@@ -3218,16 +3222,18 @@ impl DrawOrder {
                 }
             }
             if !self.scratch_pos.is_empty() {
-                self.scratch_pos
-                    .sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                crate::compact_sort::sort_by(&mut self.scratch_pos, |a, b| {
+                    a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+                });
                 items.reserve(self.scratch_pos.len());
                 for &(_, _, cid) in &self.scratch_pos {
                     items.push(DrawOp::ChildCtx(cid));
                 }
             }
             if !self.scratch_above.is_empty() {
-                self.scratch_above
-                    .sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+                crate::compact_sort::sort_by(&mut self.scratch_above, |a, b| {
+                    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
+                });
             }
             if owner_is_full {
                 for &(_, _, _, cid) in &self.scratch_above {
@@ -3249,8 +3255,9 @@ impl DrawOrder {
                 }
             }
             if !self.scratch_neg.is_empty() {
-                self.scratch_neg
-                    .sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                crate::compact_sort::sort_by(&mut self.scratch_neg, |a, b| {
+                    a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+                });
                 self.scratch_flow.clear();
                 self.scratch_flow
                     .reserve(self.scratch_neg.len().saturating_add(items.len()));
@@ -3733,7 +3740,9 @@ impl DrawOrder {
             None,
         );
         if !neg_ctxs.is_empty() {
-            neg_ctxs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            crate::compact_sort::sort_by(&mut neg_ctxs, |a, b| {
+                a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+            });
         }
         if !neg_inside_owner_clip {
             for &(_, _, cid) in &neg_ctxs {
@@ -3863,7 +3872,7 @@ impl DrawOrder {
             }
         }
         if !pos_gt0.is_empty() {
-            pos_gt0.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            crate::compact_sort::sort_by(&mut pos_gt0, |a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
             for &(_, _, cid) in &pos_gt0 {
                 self.collect_interleaved_ctx(
                     cid,
@@ -3881,7 +3890,9 @@ impl DrawOrder {
             }
         }
         if !pos_above.is_empty() {
-            pos_above.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+            crate::compact_sort::sort_by(&mut pos_above, |a, b| {
+                a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
+            });
         }
         if owner_is_full {
             for &(_, _, _, cid) in &pos_above {
@@ -4156,7 +4167,9 @@ impl DrawOrder {
                         None,
                     );
                     if !local_neg.is_empty() {
-                        local_neg.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                        crate::compact_sort::sort_by(&mut local_neg, |a, b| {
+                        a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+                    });
                         for &(_, _, cid) in &local_neg {
                             self.collect_interleaved_ctx(
                                 cid,
@@ -4232,7 +4245,9 @@ impl DrawOrder {
                         }
                     }
                     if !local_gt0.is_empty() {
-                        local_gt0.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                        crate::compact_sort::sort_by(&mut local_gt0, |a, b| {
+                        a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+                    });
                         for &(_, _, cid) in &local_gt0 {
                             self.collect_interleaved_ctx(
                                 cid,
@@ -4250,7 +4265,7 @@ impl DrawOrder {
                         }
                     }
                     if iso == NodeIsolation::Full && !local_above.is_empty() {
-                        local_above.sort_by(|a, b| {
+                        crate::compact_sort::sort_by(&mut local_above, |a, b| {
                             a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
                         });
                         for &(_, _, _, cid) in &local_above {
@@ -7677,7 +7692,9 @@ fn emit_node_ops(
                     None,
                 );
                 if !local_neg.is_empty() {
-                    local_neg.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                    crate::compact_sort::sort_by(&mut local_neg, |a, b| {
+                        a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+                    });
                     for &(_, _, cid) in &local_neg {
                         out.push(DrawOp::ChildCtx(cid));
                     }
@@ -7723,13 +7740,15 @@ fn emit_node_ops(
                     }
                 }
                 if !local_gt0.is_empty() {
-                    local_gt0.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                    crate::compact_sort::sort_by(&mut local_gt0, |a, b| {
+                        a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+                    });
                     for &(_, _, cid) in &local_gt0 {
                         out.push(DrawOp::ChildCtx(cid));
                     }
                 }
                 if iso == NodeIsolation::Full && !local_above.is_empty() {
-                    local_above.sort_by(|a, b| {
+                    crate::compact_sort::sort_by(&mut local_above, |a, b| {
                         a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
                     });
                     for &(_, _, _, cid) in &local_above {
@@ -8191,7 +8210,9 @@ fn collect_lifted_node_ops(
             None,
         );
         if !neg_ctxs.is_empty() {
-            neg_ctxs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            crate::compact_sort::sort_by(&mut neg_ctxs, |a, b| {
+                a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+            });
             for &(_, _, cid) in &neg_ctxs {
                 out.push(DrawOp::ChildCtx(cid));
             }
@@ -8232,13 +8253,15 @@ fn collect_lifted_node_ops(
             }
         }
         if !pos_gt0.is_empty() {
-            pos_gt0.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            crate::compact_sort::sort_by(&mut pos_gt0, |a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
             for &(_, _, cid) in &pos_gt0 {
                 out.push(DrawOp::ChildCtx(cid));
             }
         }
         if !pos_above.is_empty() {
-            pos_above.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+            crate::compact_sort::sort_by(&mut pos_above, |a, b| {
+                a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
+            });
             if owner_is_full {
                 for &(_, _, _, cid) in &pos_above {
                     out.push(DrawOp::ChildCtx(cid));

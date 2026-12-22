@@ -122,17 +122,18 @@ impl Canvas {
     }
 }
 const ORE_CANVAS_METHODS_KEY: &str = "nuxie.ore.canvas.methods";
+const ORE_CANVAS_METHODS: &[(&str, HostFn)] = &[
+    ("resize", ore_canvas_resize),
+    ("colorView", ore_canvas_color_view),
+    ("beginRenderPass", ore_canvas_begin_render_pass),
+];
 
 pub(super) fn install_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     install_methods_and_meta_tag(
         vm,
         userdata_tags::ORE_CANVAS,
         ORE_CANVAS_METHODS_KEY,
-        &[
-            ("resize", ore_canvas_resize as HostFn),
-            ("colorView", ore_canvas_color_view),
-            ("beginRenderPass", ore_canvas_begin_render_pass),
-        ],
+        ORE_CANVAS_METHODS,
         &[
             ("__index", ore_canvas_index as HostFn),
             ("__namecall", ore_canvas_namecall),
@@ -235,15 +236,7 @@ fn ore_canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
 }
 
 fn ore_canvas_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"resize" => ore_canvas_resize(ctx),
-        b"colorView" => ore_canvas_color_view(ctx),
-        b"beginRenderPass" => ore_canvas_begin_render_pass(ctx),
-        _ => Err(missing_method_err("GPUCanvas", &method)),
-    }
+    userdata_tags::dispatch_namecall(ctx, "GPUCanvas", ORE_CANVAS_METHODS)
 }
 
 fn ore_canvas_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

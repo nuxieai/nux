@@ -6,7 +6,6 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use nux_kernels::math::mat2d::Mat2D;
@@ -29,7 +28,8 @@ use nux_render_api::{
 };
 
 use crate::compact_map::{
-    CompactFastU64U32Map, CompactStringU32Map, CompactU64HashMap,
+    CompactFastU64U32Map, CompactKeyHashMap, CompactStringU32Map, CompactU64HashMap,
+    CompactU64HashSet,
 };
 use crate::id::{Model3dId, NodeIdx};
 use crate::nxcb::BorrowedValue;
@@ -516,7 +516,7 @@ impl Model3dTable {
     /// model entry was updated.
     pub(crate) fn rebind_live_models_after_bulk_sync(
         &mut self,
-        changed_asset_ids: &std::collections::HashSet<u32>,
+        changed_asset_ids: &CompactU64HashSet<u32>,
     ) -> bool {
         if self.models.is_empty() {
             return false;
@@ -1346,7 +1346,8 @@ impl Model3dTable {
             Vec::with_capacity(asset.baked.draws.len() + extra_draws);
         let mut dynamic_vertex_streams: Vec<Vec<u8>> = Vec::new();
         type DeformCacheKey = (usize, usize, Option<usize>, Vec<u32>);
-        let mut deformed_cache: HashMap<DeformCacheKey, (usize, [f32; 3])> = HashMap::new();
+        let mut deformed_cache: CompactKeyHashMap<DeformCacheKey, (usize, [f32; 3])> =
+            CompactKeyHashMap::new();
         let mut remaining_dynamic_vertices = MAX_BAKED_VERTICES;
 
         let canonical_weight_bits = |weights: Option<&[f32]>| -> Vec<u32> {

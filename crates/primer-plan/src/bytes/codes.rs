@@ -22,6 +22,8 @@ use crate::property::{FilterPart, Keywords, ShadowPart};
 use crate::tables::{Format, Home, Mode, PlanKind, Place};
 
 /// The error for a number `table` has no case for.
+#[cold]
+#[inline(never)]
 pub(super) fn unknown(table: TagTable, found: u8) -> BytesError {
     BytesError::UnknownTag { table, found }
 }

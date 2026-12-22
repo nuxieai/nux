@@ -1878,7 +1878,7 @@ fn sync_render_paint(paint: &mut PaintEntry, opacity: f32, factory: &mut dyn Fac
             .iter()
             .map(|&(_, pos, col)| (pos, color_modulate_opacity(col, opacity * g.opacity)))
             .collect();
-        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        crate::compact_sort::sort_by(&mut sorted, |a, b| a.0.total_cmp(&b.0));
         let stops: Vec<f32> = sorted.iter().map(|s| s.0).collect();
         let colors: Vec<ColorInt> = sorted.iter().map(|s| s.1).collect();
         let shader = if g.is_radial {

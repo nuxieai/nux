@@ -118,6 +118,40 @@ const GPU_TEXTURE_METHODS_KEY: &str = "nuxie.gpu.texture.methods";
 const GPU_CANVAS_METHODS_KEY: &str = "nuxie.gpu.canvas.methods";
 const GPU_SNAPSHOT_IMAGE_METHODS_KEY: &str = "nuxie.gpu.snapshot_image.methods";
 
+const GPU_BUFFER_METHODS: &[(&str, HostFn)] = &[("write", gpu_buffer_write)];
+const GPU_TEXTURE_METHODS: &[(&str, HostFn)] = &[
+    ("view", gpu_texture_view_method),
+    ("upload", gpu_texture_upload),
+];
+const GPU_PIPELINE_METHODS: &[(&str, HostFn)] = &[
+    ("getBindGroupLayout", gpu_pipeline_get_bind_group_layout),
+];
+const GPU_CANVAS_METHODS: &[(&str, HostFn)] = &[
+    ("resize", gpu_canvas_resize),
+    ("colorView", gpu_canvas_color_view),
+    ("beginRenderPass", gpu_canvas_begin_render_pass),
+];
+const GPU_SNAPSHOT_IMAGE_METHODS: &[(&str, HostFn)] = &[("view", snapshot_image_view)];
+const GPU_CONTEXT_BINDINGS_METHODS: &[(&str, HostFn)] = &[
+    ("gpuCanvas", gpu_context_bindings_canvas),
+    ("pixelRatio", gpu_context_bindings_pixel_ratio),
+    ("image", gpu_context_bindings_image),
+    ("shader", gpu_context_bindings_shader),
+];
+const GPU_RENDER_PASS_METHODS: &[(&str, HostFn)] = &[
+    ("setPipeline", gpu_render_pass_set_pipeline),
+    ("setBindGroup", gpu_render_pass_set_bind_group),
+    ("setIndexBuffer", gpu_render_pass_set_index_buffer),
+    ("setViewport", gpu_render_pass_set_viewport),
+    ("setScissorRect", gpu_render_pass_set_scissor_rect),
+    ("setStencilReference", gpu_render_pass_set_stencil_reference),
+    ("setBlendColor", gpu_render_pass_set_blend_color),
+    ("setVertexBuffer", gpu_render_pass_set_vertex_buffer),
+    ("draw", gpu_render_pass_draw),
+    ("drawIndexed", gpu_render_pass_draw_indexed),
+    ("finish", gpu_render_pass_finish),
+];
+
 fn ensure_gpu_canvas_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     if vm.app_data::<GpuCanvasTagsInstalled>().is_some() {
         return Ok(());
@@ -126,7 +160,7 @@ fn ensure_gpu_canvas_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error>
         vm,
         userdata_tags::GPU_BUFFER,
         GPU_BUFFER_METHODS_KEY,
-        &[("write", gpu_buffer_write as HostFn)],
+        GPU_BUFFER_METHODS,
         &[
             ("__index", gpu_buffer_index as HostFn),
             ("__namecall", gpu_buffer_namecall),
@@ -146,10 +180,7 @@ fn ensure_gpu_canvas_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error>
         vm,
         userdata_tags::GPU_TEXTURE,
         GPU_TEXTURE_METHODS_KEY,
-        &[
-            ("view", gpu_texture_view_method as HostFn),
-            ("upload", gpu_texture_upload),
-        ],
+        GPU_TEXTURE_METHODS,
         &[
             ("__index", gpu_texture_index as HostFn),
             ("__namecall", gpu_texture_namecall),
@@ -166,10 +197,7 @@ fn ensure_gpu_canvas_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error>
     install_method_table_tag(
         vm,
         userdata_tags::GPU_PIPELINE,
-        &[(
-            "getBindGroupLayout",
-            gpu_pipeline_get_bind_group_layout as HostFn,
-        )],
+        GPU_PIPELINE_METHODS,
         &[("__namecall", gpu_pipeline_namecall)],
     )?;
     install_marker_tag(vm, userdata_tags::GPU_BIND_GROUP_LAYOUT)?;
@@ -178,11 +206,7 @@ fn ensure_gpu_canvas_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error>
         vm,
         userdata_tags::GPU_CANVAS,
         GPU_CANVAS_METHODS_KEY,
-        &[
-            ("resize", gpu_canvas_resize as HostFn),
-            ("colorView", gpu_canvas_color_view),
-            ("beginRenderPass", gpu_canvas_begin_render_pass),
-        ],
+        GPU_CANVAS_METHODS,
         &[
             ("__index", gpu_canvas_index as HostFn),
             ("__namecall", gpu_canvas_namecall),
@@ -193,7 +217,7 @@ fn ensure_gpu_canvas_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error>
         vm,
         userdata_tags::GPU_SNAPSHOT_IMAGE,
         GPU_SNAPSHOT_IMAGE_METHODS_KEY,
-        &[("view", snapshot_image_view as HostFn)],
+        GPU_SNAPSHOT_IMAGE_METHODS,
         &[
             ("__index", snapshot_image_index as HostFn),
             ("__namecall", snapshot_image_namecall),
@@ -209,30 +233,13 @@ fn ensure_gpu_canvas_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error>
     install_method_table_tag(
         vm,
         userdata_tags::GPU_CANVAS_CONTEXT_BINDINGS,
-        &[
-            ("gpuCanvas", gpu_context_bindings_canvas as HostFn),
-            ("pixelRatio", gpu_context_bindings_pixel_ratio),
-            ("image", gpu_context_bindings_image),
-            ("shader", gpu_context_bindings_shader),
-        ],
+        GPU_CONTEXT_BINDINGS_METHODS,
         &[("__namecall", gpu_context_bindings_namecall)],
     )?;
     install_method_table_tag(
         vm,
         userdata_tags::GPU_RENDER_PASS,
-        &[
-            ("setPipeline", gpu_render_pass_set_pipeline as HostFn),
-            ("setBindGroup", gpu_render_pass_set_bind_group),
-            ("setIndexBuffer", gpu_render_pass_set_index_buffer),
-            ("setViewport", gpu_render_pass_set_viewport),
-            ("setScissorRect", gpu_render_pass_set_scissor_rect),
-            ("setStencilReference", gpu_render_pass_set_stencil_reference),
-            ("setBlendColor", gpu_render_pass_set_blend_color),
-            ("setVertexBuffer", gpu_render_pass_set_vertex_buffer),
-            ("draw", gpu_render_pass_draw),
-            ("drawIndexed", gpu_render_pass_draw_indexed),
-            ("finish", gpu_render_pass_finish),
-        ],
+        GPU_RENDER_PASS_METHODS,
         &[("__namecall", gpu_render_pass_namecall)],
     )?;
     vm.set_app_data(GpuCanvasTagsInstalled);
@@ -276,16 +283,7 @@ fn gpu_buffer_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
 }
 
 fn gpu_buffer_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"write" => gpu_buffer_write(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of GPUBuffer",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    userdata_tags::dispatch_namecall(ctx, "GPUBuffer", GPU_BUFFER_METHODS)
 }
 
 fn gpu_buffer_write(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -655,17 +653,7 @@ fn gpu_texture_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
 }
 
 fn gpu_texture_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"view" => gpu_texture_view_method(ctx),
-        b"upload" => gpu_texture_upload(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of GPUTexture",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    userdata_tags::dispatch_namecall(ctx, "GPUTexture", GPU_TEXTURE_METHODS)
 }
 
 fn gpu_texture_view_method(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -718,10 +706,10 @@ fn gpu_texture_view_method(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
                     descriptor
                         .get::<Option<String>>("dimension")?
                         .unwrap_or_else(|| default_dimension.into()),
-                    descriptor.get::<Option<u32>>("baseMipLevel")?.unwrap_or(0),
-                    descriptor.get::<Option<u32>>("mipCount")?.unwrap_or(0),
-                    descriptor.get::<Option<u32>>("baseLayer")?.unwrap_or(0),
-                    descriptor.get::<Option<u32>>("layerCount")?.unwrap_or(0),
+                    opt_u32_field(&descriptor, "baseMipLevel", 0)?,
+                    opt_u32_field(&descriptor, "mipCount", 0)?,
+                    opt_u32_field(&descriptor, "baseLayer", 0)?,
+                    opt_u32_field(&descriptor, "layerCount", 0)?,
                 )
             } else {
                 (default_dimension.into(), 0, 0, 0, 0)
@@ -804,16 +792,16 @@ fn gpu_texture_upload(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         } else {
             None
         };
-        let mip_level = descriptor.get::<Option<u32>>("mipLevel")?.unwrap_or(0);
-        let layer = descriptor.get::<Option<u32>>("layer")?.unwrap_or(0);
-        let x = descriptor.get::<Option<u32>>("x")?.unwrap_or(0);
-        let y = descriptor.get::<Option<u32>>("y")?.unwrap_or(0);
-        let z = descriptor.get::<Option<u32>>("z")?.unwrap_or(0);
-        let width = descriptor.get::<Option<u32>>("width")?.unwrap_or(0);
-        let height = descriptor.get::<Option<u32>>("height")?.unwrap_or(0);
-        let depth = descriptor.get::<Option<u32>>("depth")?.unwrap_or(1);
-        let bytes_per_row = descriptor.get::<Option<u32>>("bytesPerRow")?.unwrap_or(0);
-        let rows_per_image = descriptor.get::<Option<u32>>("rowsPerImage")?.unwrap_or(0);
+        let mip_level = opt_u32_field(&descriptor, "mipLevel", 0)?;
+        let layer = opt_u32_field(&descriptor, "layer", 0)?;
+        let x = opt_u32_field(&descriptor, "x", 0)?;
+        let y = opt_u32_field(&descriptor, "y", 0)?;
+        let z = opt_u32_field(&descriptor, "z", 0)?;
+        let width = opt_u32_field(&descriptor, "width", 0)?;
+        let height = opt_u32_field(&descriptor, "height", 0)?;
+        let depth = opt_u32_field(&descriptor, "depth", 1)?;
+        let bytes_per_row = opt_u32_field(&descriptor, "bytesPerRow", 0)?;
+        let rows_per_image = opt_u32_field(&descriptor, "rowsPerImage", 0)?;
         let texture_desc = nux_ore_metal::types::TextureDesc {
             width: texture.width,
             height: texture.height,
@@ -1002,16 +990,7 @@ fn check_gpu_pipeline(
 }
 
 fn gpu_pipeline_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"getBindGroupLayout" => gpu_pipeline_get_bind_group_layout(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of GPUPipeline",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    userdata_tags::dispatch_namecall(ctx, "GPUPipeline", GPU_PIPELINE_METHODS)
 }
 
 fn gpu_pipeline_get_bind_group_layout(
@@ -1188,18 +1167,7 @@ fn gpu_canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
 }
 
 fn gpu_canvas_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"resize" => gpu_canvas_resize(ctx),
-        b"colorView" => gpu_canvas_color_view(ctx),
-        b"beginRenderPass" => gpu_canvas_begin_render_pass(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of GPUCanvas",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    userdata_tags::dispatch_namecall(ctx, "GPUCanvas", GPU_CANVAS_METHODS)
 }
 
 fn gpu_canvas_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -1788,16 +1756,7 @@ fn snapshot_image_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Hos
 }
 
 fn snapshot_image_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"view" => snapshot_image_view(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of SnapshotImage",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    userdata_tags::dispatch_namecall(ctx, "SnapshotImage", GPU_SNAPSHOT_IMAGE_METHODS)
 }
 
 fn snapshot_image_view(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -1950,19 +1909,7 @@ fn check_gpu_context_bindings(
 }
 
 fn gpu_context_bindings_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"gpuCanvas" => gpu_context_bindings_canvas(ctx),
-        b"pixelRatio" => gpu_context_bindings_pixel_ratio(ctx),
-        b"image" => gpu_context_bindings_image(ctx),
-        b"shader" => gpu_context_bindings_shader(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of Context",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    userdata_tags::dispatch_namecall(ctx, "Context", GPU_CONTEXT_BINDINGS_METHODS)
 }
 
 fn gpu_context_bindings_canvas(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -2120,26 +2067,7 @@ fn check_gpu_render_pass(
 }
 
 fn gpu_render_pass_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"setPipeline" => gpu_render_pass_set_pipeline(ctx),
-        b"setBindGroup" => gpu_render_pass_set_bind_group(ctx),
-        b"setIndexBuffer" => gpu_render_pass_set_index_buffer(ctx),
-        b"setViewport" => gpu_render_pass_set_viewport(ctx),
-        b"setScissorRect" => gpu_render_pass_set_scissor_rect(ctx),
-        b"setStencilReference" => gpu_render_pass_set_stencil_reference(ctx),
-        b"setBlendColor" => gpu_render_pass_set_blend_color(ctx),
-        b"setVertexBuffer" => gpu_render_pass_set_vertex_buffer(ctx),
-        b"draw" => gpu_render_pass_draw(ctx),
-        b"drawIndexed" => gpu_render_pass_draw_indexed(ctx),
-        b"finish" => gpu_render_pass_finish(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of GPURenderPass",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    userdata_tags::dispatch_namecall(ctx, "GPURenderPass", GPU_RENDER_PASS_METHODS)
 }
 
 fn gpu_render_pass_set_pipeline(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -2464,6 +2392,42 @@ fn gpu_render_pass_draw_indexed(ctx: &mut HostCtx<'_>) -> std::result::Result<us
     Ok(0)
 }
 
+#[inline(never)]
+fn new_empty_completed_pass(
+    width: u32,
+    height: u32,
+    clear_color: [f64; 4],
+) -> CompletedGpuCanvasPass {
+    CompletedGpuCanvasPass {
+        vertex_shader: None,
+        fragment_shader: None,
+        pipelines: Vec::new(),
+        plan: GpuCanvasDrawPlan {
+            vertex_entry: None,
+            fragment_entry: None,
+            width,
+            height,
+            clear_color,
+            vertex_count: 0,
+            instance_count: 0,
+            first_vertex: 0,
+            first_instance: 0,
+            uniform_buffers: Vec::new(),
+            vertex_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            indexed_draw: None,
+            texture_bindings: Vec::new(),
+            sampler_bindings: Vec::new(),
+            pipeline_state: GpuCanvasPipelineState::default(),
+            pass_state: GpuCanvasPassState::default(),
+            pipelines: Vec::new(),
+            render_passes: Vec::new(),
+        },
+        retained_charges: Vec::new(),
+    }
+}
+
 fn gpu_render_pass_finish(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_gpu_render_pass(ctx)?;
     with_lent_lua_result(ctx, |lua| {
@@ -2488,39 +2452,12 @@ fn gpu_render_pass_finish(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, H
                 draws: Vec::new(),
             };
             let attachment_charges = std::mem::take(&mut this.attachment_charges);
-            if let Some(completed) = state.completed.as_mut() {
-                completed.plan.render_passes.push(render_pass);
-                completed.retained_charges.extend(attachment_charges);
-            } else {
-                state.completed = Some(CompletedGpuCanvasPass {
-                    vertex_shader: None,
-                    fragment_shader: None,
-                    pipelines: Vec::new(),
-                    plan: GpuCanvasDrawPlan {
-                        vertex_entry: None,
-                        fragment_entry: None,
-                        width: state.width,
-                        height: state.height,
-                        clear_color,
-                        vertex_count: 0,
-                        instance_count: 0,
-                        first_vertex: 0,
-                        first_instance: 0,
-                        uniform_buffers: Vec::new(),
-                        vertex_layouts: Vec::new(),
-                        vertex_buffers: Vec::new(),
-                        index_buffer: None,
-                        indexed_draw: None,
-                        texture_bindings: Vec::new(),
-                        sampler_bindings: Vec::new(),
-                        pipeline_state: GpuCanvasPipelineState::default(),
-                        pass_state: GpuCanvasPassState::default(),
-                        pipelines: Vec::new(),
-                        render_passes: vec![render_pass],
-                    },
-                    retained_charges: attachment_charges,
-                });
-            }
+            let (width, height) = (state.width, state.height);
+            let completed = state
+                .completed
+                .get_or_insert_with(|| new_empty_completed_pass(width, height, clear_color));
+            completed.plan.render_passes.push(render_pass);
+            completed.retained_charges.extend(attachment_charges);
             state.unfinished_passes = state.unfinished_passes.saturating_sub(1);
             this.finished = true;
             return Ok(());
@@ -2757,113 +2694,79 @@ fn gpu_render_pass_finish(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, H
             sampler_bindings,
             pipeline_state: pipeline.state.clone(),
         };
-        if let Some(completed) = state.completed.as_mut() {
-            let existing_index = completed.pipelines.iter().position(|candidate| {
+        let existing_index = state.completed.as_ref().and_then(|completed| {
+            completed.pipelines.iter().position(|candidate| {
                 same_shader(&candidate.vertex_shader, &pipeline.vertex_shader)
                     && same_optional_shader(
                         candidate.fragment_shader.as_ref(),
                         pipeline.fragment_shader.as_ref(),
                     )
                     && candidate.plan == pipeline_plan
-            });
-            let target_index = existing_index.unwrap_or(completed.pipelines.len());
-            let pipeline_index = u32::try_from(target_index)
-                .map_err(|_| Error::runtime("GPU pipeline index overflow"))?;
-            if existing_index.is_none() && !completed.pipelines.is_empty() && per_copy_bytes > 0 {
-                // Deduplication missed: charge the second retained copy
-                // before cloning `pipeline_plan` or consuming pass state.
-                copy_charges.push(ore::charge_gpu_bytes(lua, per_copy_bytes)?);
-            }
-            for draw in &mut draws {
-                draw.pipeline_index = pipeline_index;
-            }
-            let render_pass = GpuCanvasRenderPass {
-                label: this.label.clone(),
-                color_attachments: std::mem::take(&mut this.color_attachments),
-                depth_stencil_attachment: this.depth_stencil_attachment.take(),
-                draws,
-            };
-            if completed.pipelines.is_empty() {
-                completed.vertex_shader = Some(pipeline.vertex_shader.clone());
-                completed.fragment_shader = pipeline.fragment_shader.clone();
-                completed.plan.vertex_entry = pipeline_plan.vertex_entry.clone();
-                completed.plan.fragment_entry = pipeline_plan.fragment_entry.clone();
-                completed.plan.clear_color = clear_color;
-                completed.plan.vertex_count = first_draw.vertex_count;
-                completed.plan.instance_count = first_draw.instance_count;
-                completed.plan.first_vertex = first_draw.first_vertex;
-                completed.plan.first_instance = first_draw.first_instance;
-                completed.plan.uniform_buffers = pipeline_plan.uniform_buffers.clone();
-                completed.plan.vertex_layouts = pipeline_plan.vertex_layouts.clone();
-                completed.plan.vertex_buffers = pipeline_plan.vertex_buffers.clone();
-                completed.plan.index_buffer = pipeline_plan.index_buffer.clone();
-                completed.plan.indexed_draw = first_draw.indexed_draw.clone();
-                completed.plan.texture_bindings = pipeline_plan.texture_bindings.clone();
-                completed.plan.sampler_bindings = pipeline_plan.sampler_bindings.clone();
-                completed.plan.pipeline_state = pipeline_plan.pipeline_state.clone();
-                completed.plan.pass_state = first_draw.pass_state.clone();
-            }
-            if existing_index.is_some() {
-                // Deduplicated pipeline retains zero new payload copies;
-                // drop the upfront reservations so the budget reflects live
-                // allocations accurately.
-                copy_charges.clear();
-            } else {
-                completed.pipelines.push(CompletedGpuCanvasPipeline {
-                    vertex_shader: pipeline.vertex_shader.clone(),
-                    fragment_shader: pipeline.fragment_shader.clone(),
-                    plan: pipeline_plan.clone(),
-                });
-                completed.plan.pipelines.push(pipeline_plan);
-            }
-            completed.plan.render_passes.push(render_pass);
-            completed
-                .retained_charges
-                .extend(std::mem::take(&mut this.attachment_charges));
-            completed.retained_charges.extend(copy_charges);
-        } else {
-            let render_pass = GpuCanvasRenderPass {
-                label: this.label.clone(),
-                color_attachments: std::mem::take(&mut this.color_attachments),
-                depth_stencil_attachment: this.depth_stencil_attachment.take(),
-                draws,
-            };
-            let mut retained_charges = std::mem::take(&mut this.attachment_charges);
-            retained_charges.extend(copy_charges);
-            let plan = GpuCanvasDrawPlan {
-                vertex_entry: pipeline_plan.vertex_entry.clone(),
-                fragment_entry: pipeline_plan.fragment_entry.clone(),
-                width: state.width,
-                height: state.height,
-                clear_color,
-                vertex_count: first_draw.vertex_count,
-                instance_count: first_draw.instance_count,
-                first_vertex: first_draw.first_vertex,
-                first_instance: first_draw.first_instance,
-                uniform_buffers: pipeline_plan.uniform_buffers.clone(),
-                vertex_layouts: pipeline_plan.vertex_layouts.clone(),
-                vertex_buffers: pipeline_plan.vertex_buffers.clone(),
-                index_buffer: pipeline_plan.index_buffer.clone(),
-                indexed_draw: first_draw.indexed_draw.clone(),
-                texture_bindings: pipeline_plan.texture_bindings.clone(),
-                sampler_bindings: pipeline_plan.sampler_bindings.clone(),
-                pipeline_state: pipeline_plan.pipeline_state.clone(),
-                pass_state: first_draw.pass_state.clone(),
-                pipelines: vec![pipeline_plan.clone()],
-                render_passes: vec![render_pass],
-            };
-            state.completed = Some(CompletedGpuCanvasPass {
-                vertex_shader: Some(pipeline.vertex_shader.clone()),
-                fragment_shader: pipeline.fragment_shader.clone(),
-                pipelines: vec![CompletedGpuCanvasPipeline {
-                    vertex_shader: pipeline.vertex_shader.clone(),
-                    fragment_shader: pipeline.fragment_shader.clone(),
-                    plan: pipeline_plan,
-                }],
-                plan,
-                retained_charges,
-            });
+            })
+        });
+        let existing_count = state
+            .completed
+            .as_ref()
+            .map_or(0, |completed| completed.pipelines.len());
+        let target_index = existing_index.unwrap_or(existing_count);
+        let pipeline_index = u32::try_from(target_index)
+            .map_err(|_| Error::runtime("GPU pipeline index overflow"))?;
+        if existing_index.is_none() && existing_count > 0 && per_copy_bytes > 0 {
+            // Deduplication missed: charge the second retained copy
+            // before cloning `pipeline_plan` or consuming pass state.
+            copy_charges.push(ore::charge_gpu_bytes(lua, per_copy_bytes)?);
         }
+        for draw in &mut draws {
+            draw.pipeline_index = pipeline_index;
+        }
+        let render_pass = GpuCanvasRenderPass {
+            label: this.label.clone(),
+            color_attachments: std::mem::take(&mut this.color_attachments),
+            depth_stencil_attachment: this.depth_stencil_attachment.take(),
+            draws,
+        };
+        let (width, height) = (state.width, state.height);
+        let completed = state
+            .completed
+            .get_or_insert_with(|| new_empty_completed_pass(width, height, clear_color));
+        if completed.pipelines.is_empty() {
+            completed.vertex_shader = Some(pipeline.vertex_shader.clone());
+            completed.fragment_shader = pipeline.fragment_shader.clone();
+            completed.plan.vertex_entry = pipeline_plan.vertex_entry.clone();
+            completed.plan.fragment_entry = pipeline_plan.fragment_entry.clone();
+            completed.plan.clear_color = clear_color;
+            completed.plan.vertex_count = first_draw.vertex_count;
+            completed.plan.instance_count = first_draw.instance_count;
+            completed.plan.first_vertex = first_draw.first_vertex;
+            completed.plan.first_instance = first_draw.first_instance;
+            completed.plan.uniform_buffers = pipeline_plan.uniform_buffers.clone();
+            completed.plan.vertex_layouts = pipeline_plan.vertex_layouts.clone();
+            completed.plan.vertex_buffers = pipeline_plan.vertex_buffers.clone();
+            completed.plan.index_buffer = pipeline_plan.index_buffer.clone();
+            completed.plan.indexed_draw = first_draw.indexed_draw.clone();
+            completed.plan.texture_bindings = pipeline_plan.texture_bindings.clone();
+            completed.plan.sampler_bindings = pipeline_plan.sampler_bindings.clone();
+            completed.plan.pipeline_state = pipeline_plan.pipeline_state.clone();
+            completed.plan.pass_state = first_draw.pass_state.clone();
+        }
+        if existing_index.is_some() {
+            // Deduplicated pipeline retains zero new payload copies;
+            // drop the upfront reservations so the budget reflects live
+            // allocations accurately.
+            copy_charges.clear();
+        } else {
+            completed.pipelines.push(CompletedGpuCanvasPipeline {
+                vertex_shader: pipeline.vertex_shader.clone(),
+                fragment_shader: pipeline.fragment_shader.clone(),
+                plan: pipeline_plan.clone(),
+            });
+            completed.plan.pipelines.push(pipeline_plan);
+        }
+        completed.plan.render_passes.push(render_pass);
+        completed
+            .retained_charges
+            .extend(std::mem::take(&mut this.attachment_charges));
+        completed.retained_charges.extend(copy_charges);
         state.unfinished_passes = state.unfinished_passes.saturating_sub(1);
         this.finished = true;
         Ok(())
@@ -3443,7 +3346,7 @@ fn install_gpu_canvas_globals_with_budget(
         let render_target = descriptor
             .get::<Option<bool>>("renderTarget")?
             .unwrap_or(false);
-        let sample_count = descriptor.get::<Option<u32>>("sampleCount")?.unwrap_or(1);
+        let sample_count = opt_u32_field(&descriptor, "sampleCount", 1)?;
         if sample_count == 0 || !sample_count.is_power_of_two() || sample_count > 16 {
             return Err(Error::runtime(
                 "GPUTexture sampleCount must be a power of two from 1 through 16",
@@ -3454,10 +3357,12 @@ fn install_gpu_canvas_globals_with_budget(
                 "multisampled GPUTexture resources must be render targets",
             ));
         }
-        let mip_level_count = descriptor.get::<Option<u32>>("mipmaps")?.unwrap_or(1);
-        let depth_or_array_layers = descriptor
-            .get::<Option<u32>>("layers")?
-            .unwrap_or_else(|| if texture_type == "cube" { 6 } else { 1 });
+        let mip_level_count = opt_u32_field(&descriptor, "mipmaps", 1)?;
+        let depth_or_array_layers = opt_u32_field(
+            &descriptor,
+            "layers",
+            if texture_type == "cube" { 6 } else { 1 },
+        )?;
         if mip_level_count == 0 || depth_or_array_layers == 0 {
             return Err(Error::runtime(
                 "GPUTexture mipmaps and layers must be positive",
@@ -3956,7 +3861,7 @@ fn decode_pipeline_state(
             "point-list",
         ],
     )?;
-    let sample_count = descriptor.get::<Option<u32>>("sampleCount")?.unwrap_or(1);
+    let sample_count = opt_u32_field(descriptor, "sampleCount", 1)?;
     if sample_count == 0 || !sample_count.is_power_of_two() || sample_count > 16 {
         return Err(Error::runtime(
             "GPUPipeline sampleCount must be a power of two from 1 through 16",
@@ -4050,12 +3955,8 @@ fn decode_depth_stencil(
             .unwrap_or(0.0),
         stencil_front: decode_stencil_face(pipeline.get::<Option<Table>>("stencilFront")?)?,
         stencil_back: decode_stencil_face(pipeline.get::<Option<Table>>("stencilBack")?)?,
-        stencil_read_mask: pipeline
-            .get::<Option<u32>>("stencilReadMask")?
-            .unwrap_or(0xff),
-        stencil_write_mask: pipeline
-            .get::<Option<u32>>("stencilWriteMask")?
-            .unwrap_or(0xff),
+        stencil_read_mask: opt_u32_field(pipeline, "stencilReadMask", 0xff)?,
+        stencil_write_mask: opt_u32_field(pipeline, "stencilWriteMask", 0xff)?,
     })
 }
 
@@ -4095,6 +3996,12 @@ fn decode_stencil_face(descriptor: Option<Table>) -> Result<GpuCanvasStencilFace
     })
 }
 
+#[inline(never)]
+fn opt_u32_field(table: &Table, key: &str, default: u32) -> Result<u32> {
+    Ok(table.get::<Option<u32>>(key)?.unwrap_or(default))
+}
+
+#[inline(never)]
 fn reject_unknown_fields(table: &Table, allowed: &[&str], label: &str) -> Result<()> {
     for pair in table.clone().pairs::<String, Value>() {
         let (key, _) = pair?;

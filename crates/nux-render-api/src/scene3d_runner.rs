@@ -13,9 +13,8 @@
 //! - Clean `Ok(None)` return on headless/recording factories (`factory.ore().is_none()`)
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
-use crate::compact_hash_map::{CompactU64HashMap, CompactU64HashSet};
+use crate::compact_hash_map::{CompactU64HashMap, CompactU64HashSet, SliceSlotInterner};
 use std::rc::Rc;
 
 use nux_ore_metal::bind_group_layout::{bindingMapForStages, makeBindGroupLayoutFromBindingMap};
@@ -3126,28 +3125,19 @@ fn dedup_scene3d_dynamic_vertex_slots<'a>(
     draws: &[Scene3dPassDraw<'a>],
     ordered_indices: &[usize],
 ) -> (Vec<&'a [u8]>, Vec<Option<usize>>) {
-    let mut unique: Vec<&'a [u8]> = Vec::new();
-    let mut key_to_slot: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut interner = SliceSlotInterner::new();
     let mut draw_slots: Vec<Option<usize>> = Vec::with_capacity(ordered_indices.len());
     for &draw_idx in ordered_indices {
         let slot = match draws[draw_idx].geometry {
             Scene3dGeometryRef::ModelPrimitive {
                 dynamic_vertex_bytes: Some(bytes),
                 ..
-            } if !bytes.is_empty() => {
-                let key = (bytes.as_ptr() as usize, bytes.len());
-                let vb_slot = *key_to_slot.entry(key).or_insert_with(|| {
-                    let next = unique.len();
-                    unique.push(bytes);
-                    next
-                });
-                Some(vb_slot)
-            }
+            } if !bytes.is_empty() => Some(interner.intern(bytes)),
             _ => None,
         };
         draw_slots.push(slot);
     }
-    (unique, draw_slots)
+    (interner.into_unique(), draw_slots)
 }
 
 #[derive(Clone, Copy)]
@@ -3164,8 +3154,7 @@ fn dedup_scene3d_instance_slots<'a>(
     CompactU64HashMap<u64, (u64, &'a [u8])>,
     Vec<Option<InstVbBinding>>,
 ) {
-    let mut unique: Vec<&'a [u8]> = Vec::new();
-    let mut key_to_slot: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut interner = SliceSlotInterner::new();
     let mut unique_cached: CompactU64HashMap<u64, (u64, &'a [u8])> = CompactU64HashMap::new();
     let mut draw_slots: Vec<Option<InstVbBinding>> = Vec::with_capacity(ordered_indices.len());
     for &draw_idx in ordered_indices {
@@ -3188,29 +3177,17 @@ fn dedup_scene3d_instance_slots<'a>(
                 if matches_cached {
                     Some(InstVbBinding::Cached(batch_id))
                 } else {
-                    let key = (bytes.as_ptr() as usize, bytes.len());
-                    let ib_slot = *key_to_slot.entry(key).or_insert_with(|| {
-                        let next = unique.len();
-                        unique.push(bytes);
-                        next
-                    });
-                    Some(InstVbBinding::Dynamic(ib_slot))
+                    Some(InstVbBinding::Dynamic(interner.intern(bytes)))
                 }
             } else {
-                let key = (bytes.as_ptr() as usize, bytes.len());
-                let ib_slot = *key_to_slot.entry(key).or_insert_with(|| {
-                    let next = unique.len();
-                    unique.push(bytes);
-                    next
-                });
-                Some(InstVbBinding::Dynamic(ib_slot))
+                Some(InstVbBinding::Dynamic(interner.intern(bytes)))
             }
         } else {
             None
         };
         draw_slots.push(slot);
     }
-    (unique, unique_cached, draw_slots)
+    (interner.into_unique(), unique_cached, draw_slots)
 }
 
 #[cfg(test)]

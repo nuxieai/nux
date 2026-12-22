@@ -1998,3 +1998,99 @@ impl CompactStringHashSet {
         StringKeysIter(self.inner.as_deref().map(StringHashIndex::keys))
     }
 }
+
+#[derive(Debug)]
+struct KeyBucket<K, V> {
+    first: (K, V),
+    extra: Vec<(K, V)>,
+}
+
+/// Hash-bucketed map for arbitrary `Hash + Eq` keys backed by the shared
+/// `CompactU64HashMap<u64, _>` index. Preserves O(1) average lookup without
+/// emitting a separate `hashbrown::RawTable` monomorphization per key type.
+/// Stores the first entry inline so non-colliding keys incur zero extra
+/// per-entry heap allocations.
+#[derive(Debug)]
+pub(crate) struct CompactKeyHashMap<K, V> {
+    buckets: CompactU64HashMap<u64, KeyBucket<K, V>>,
+}
+
+impl<K, V> Default for CompactKeyHashMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl<K, V> CompactKeyHashMap<K, V> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            buckets: CompactU64HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
+    }
+}
+
+#[allow(dead_code)]
+impl<K: std::hash::Hash + Eq, V> CompactKeyHashMap<K, V> {
+    #[inline]
+    fn hash_key<Q: std::hash::Hash + ?Sized>(key: &Q) -> u64 {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish()
+    }
+
+    pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        self.get(key).is_some()
+    }
+
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        let h = Self::hash_key(key);
+        let bucket = self.buckets.get(&h)?;
+        if bucket.first.0.borrow() == key {
+            return Some(&bucket.first.1);
+        }
+        bucket
+            .extra
+            .iter()
+            .find(|(k, _)| k.borrow() == key)
+            .map(|(_, v)| v)
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let h = Self::hash_key(&key);
+        if let Some(bucket) = self.buckets.get_mut(&h) {
+            if bucket.first.0 == key {
+                return Some(std::mem::replace(&mut bucket.first.1, value));
+            }
+            if let Some((_, existing)) = bucket.extra.iter_mut().find(|(k, _)| *k == key) {
+                return Some(std::mem::replace(existing, value));
+            }
+            bucket.extra.push((key, value));
+            None
+        } else {
+            self.buckets.insert(
+                h,
+                KeyBucket {
+                    first: (key, value),
+                    extra: Vec::new(),
+                },
+            );
+            None
+        }
+    }
+}

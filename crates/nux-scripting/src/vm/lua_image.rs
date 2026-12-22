@@ -12,13 +12,15 @@ use nux_runtime::{RuntimeImageAssetOwners, ScriptImage, ScriptImageAssets};
 
 use super::logging_scripting_context::LoggingScriptingContext;
 use super::userdata_tags::{
-    self, HostFn, borrow_tagged, check_tagged_userdata, create_tagged_userdata_vm, get_string_arg,
-    install_marker_tag, install_methods_and_meta_tag, push_cached_method, push_tagged_userdata,
+    self, HostFn, borrow_tagged, check_tagged_userdata, create_tagged_userdata_vm,
+    dispatch_namecall, get_string_arg, install_marker_tag, install_methods_and_meta_tag,
+    push_cached_method, push_tagged_userdata,
 };
 
 struct ImageTagInstalled;
 
 const IMAGE_METHODS_KEY: &str = "nuxie.image.methods";
+const IMAGE_METHODS: &[(&str, HostFn)] = &[("view", image_view)];
 
 fn ensure_image_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     if vm.app_data::<ImageTagInstalled>().is_some() {
@@ -28,7 +30,7 @@ fn ensure_image_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         vm,
         userdata_tags::IMAGE,
         IMAGE_METHODS_KEY,
-        &[("view", image_view as HostFn)],
+        IMAGE_METHODS,
         &[
             ("__index", image_index as HostFn),
             ("__namecall", image_namecall),
@@ -242,16 +244,7 @@ fn image_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
 }
 
 fn image_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"view" => image_view(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of Image",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    dispatch_namecall(ctx, "Image", IMAGE_METHODS)
 }
 
 // Upstream `image_index` returns `riveImageViewImpl` as a function, so

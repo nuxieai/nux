@@ -42,8 +42,8 @@ use nux_render_api::{
 
 use crate::haptic::{ScriptHapticRequest, push_coalesced_script_haptic};
 use crate::compact_map::{
-    CompactFastU64U32Map, CompactStringHashMap, CompactStringU32Map, CompactU64HashMap,
-    CompactU64HashSet,
+    CompactFastU64U32Map, CompactKeyHashMap, CompactStringHashMap, CompactStringU32Map,
+    CompactU64HashMap, CompactU64HashSet,
 };
 use crate::id::{BoxId, NodeIdx, ObjectRef, Scene3dId, VideoId};
 use crate::layout::LayoutTable;
@@ -1822,7 +1822,7 @@ impl Scene3dWorld {
         idx: usize,
         reg: &Scene3dAssetRegistry,
     ) -> ([f32; 3], [f32; 3]) {
-        let mut cache = HashMap::new();
+        let mut cache = CompactKeyHashMap::new();
         let mut budget = MAX_SCENE3D_SPATIAL_QUERY_DEFORM_VERTICES;
         self.ensure_entity_world_aabb_budgeted(idx, reg, &mut cache, None, &mut budget)
     }
@@ -1835,8 +1835,10 @@ impl Scene3dWorld {
         &mut self,
         idx: usize,
         reg: &Scene3dAssetRegistry,
-        pose_cache: &mut HashMap<SpatialPoseCacheKey, ([f32; 3], [f32; 3], bool)>,
-        pose_mesh_cache: Option<&mut HashMap<SpatialPoseCacheKey, Option<Vec<CachedRayMeshDraw>>>>,
+        pose_cache: &mut CompactKeyHashMap<SpatialPoseCacheKey, ([f32; 3], [f32; 3], bool)>,
+        pose_mesh_cache: Option<
+            &mut CompactKeyHashMap<SpatialPoseCacheKey, Option<Vec<CachedRayMeshDraw>>>,
+        >,
         remaining_deform_verts: &mut usize,
     ) -> ([f32; 3], [f32; 3]) {
         if self.anim_bounds_dirty[idx] {
@@ -2007,10 +2009,14 @@ impl Scene3dWorld {
         let reg_rc = Rc::clone(&self.registry);
         let reg = reg_rc.borrow();
         let mut raw_hits: Vec<(usize, [f32; 3], [f32; 3], f32)> = Vec::new();
-        let mut pose_bounds_cache: HashMap<SpatialPoseCacheKey, ([f32; 3], [f32; 3], bool)> =
-            HashMap::new();
-        let mut pose_mesh_cache: HashMap<SpatialPoseCacheKey, Option<Vec<CachedRayMeshDraw>>> =
-            HashMap::new();
+        let mut pose_bounds_cache: CompactKeyHashMap<
+            SpatialPoseCacheKey,
+            ([f32; 3], [f32; 3], bool),
+        > = CompactKeyHashMap::new();
+        let mut pose_mesh_cache: CompactKeyHashMap<
+            SpatialPoseCacheKey,
+            Option<Vec<CachedRayMeshDraw>>,
+        > = CompactKeyHashMap::new();
         let mut remaining_deform_verts = MAX_SCENE3D_SPATIAL_QUERY_DEFORM_VERTICES;
         let any_mesh_collider = self.collider.iter().any(|&c| c == ColliderKind::Mesh);
 
@@ -2110,7 +2116,7 @@ impl Scene3dWorld {
                 raw_hits.push((i, point, normal, dist));
             }
         }
-        raw_hits.sort_by(|a, b| a.3.total_cmp(&b.3));
+        crate::compact_sort::sort_by(&mut raw_hits, |a, b| a.3.total_cmp(&b.3));
         raw_hits.truncate(MAX_SCENE3D_RAYCAST_ALL_HITS);
         raw_hits
             .into_iter()
@@ -2137,7 +2143,9 @@ impl Scene3dWorld {
         idx: usize,
         reg: &Scene3dAssetRegistry,
         cache_key: &SpatialPoseCacheKey,
-        pose_mesh_cache: Option<&mut HashMap<SpatialPoseCacheKey, Option<Vec<CachedRayMeshDraw>>>>,
+        pose_mesh_cache: Option<
+            &mut CompactKeyHashMap<SpatialPoseCacheKey, Option<Vec<CachedRayMeshDraw>>>,
+        >,
         remaining_deform_verts: &mut usize,
     ) -> Option<([f32; 3], [f32; 3], bool)> {
         let EntityGeometrySource::Model {
@@ -2430,7 +2438,10 @@ impl Scene3dWorld {
         max_dist: f32,
         world: &Matrix,
         reg: &Scene3dAssetRegistry,
-        pose_mesh_cache: &mut HashMap<SpatialPoseCacheKey, Option<Vec<CachedRayMeshDraw>>>,
+        pose_mesh_cache: &mut CompactKeyHashMap<
+            SpatialPoseCacheKey,
+            Option<Vec<CachedRayMeshDraw>>,
+        >,
         remaining_deform_verts: &mut usize,
     ) -> MeshNarrowPhase {
         let mut best: Option<(f32, [f32; 3])> = None;
@@ -2486,119 +2497,122 @@ impl Scene3dWorld {
                         .unwrap_or(&[]);
                     let key =
                         Self::spatial_pose_cache_key(asset_id, normalize, anim, fallback_draws);
-                    let cached_draws = pose_mesh_cache.entry(key).or_insert_with(|| {
-                        let p = pose::evaluate_with_morph_overrides(
-                            &asset.model,
-                            anim.clip_index,
-                            anim.time,
-                            &anim.bone_overrides,
-                            &anim.morph_overrides,
-                        );
-                        let worlds = asset.model.world_matrices(&p.locals);
-                        let has_skin = asset.baked.draws.iter().any(|d| d.skin.is_some());
-                        let skins: Vec<Vec<Matrix>> = if has_skin {
-                            (0..asset.model.skins.len())
-                                .map(|si| skin_matrices(&asset.model, si, &worlds))
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        let mut draws = Vec::with_capacity(asset.baked.draws.len());
-                        for (draw_idx, draw) in asset.baked.draws.iter().enumerate() {
-                            let Some(mesh) = asset.baked.meshes.get(draw.mesh_index) else {
-                                continue;
-                            };
-                            let vcount = mesh.vertices.len();
-                            let prim_allow_deform =
-                                fallback_draws.binary_search(&draw_idx).is_err()
-                                    && vcount <= MAX_BAKED_VERTICES;
-                            let prim_morphs =
-                                p.weights.get(draw.node).map(Vec::as_slice).unwrap_or(&[]);
-                            if let Some(skin_idx) = draw.skin {
-                                if prim_allow_deform
-                                    && let Some(mats) = skins.get(skin_idx)
-                                    && let Some(prim) = asset
-                                        .model
-                                        .meshes
-                                        .get(mesh.mesh)
-                                        .and_then(|mm| mm.primitives.get(mesh.primitive))
-                                {
-                                    if *remaining_deform_verts < vcount {
-                                        return None;
-                                    }
-                                    if let Ok((verts, indices, _)) = bake_primitive_deformed(
-                                        prim,
-                                        (!prim_morphs.is_empty()).then_some(prim_morphs),
-                                        Some(mats.as_slice()),
-                                        MAX_BAKED_VERTICES,
-                                        MAX_BAKED_INDICES,
-                                    ) {
-                                        *remaining_deform_verts -= vcount;
-                                        draws.push(CachedRayMeshDraw::Deformed {
-                                            positions: verts
-                                                .into_iter()
-                                                .map(|v| v.position)
-                                                .collect(),
-                                            indices,
-                                            local_xform: model_math::IDENTITY,
-                                        });
-                                        continue;
-                                    }
-                                }
-                                // Budget fallback for skinned draw already in rest pose.
-                                draws.push(CachedRayMeshDraw::Rest {
-                                    mesh_index: draw.mesh_index,
-                                    local_xform: model_math::IDENTITY,
-                                });
+                    if !pose_mesh_cache.contains_key(&key) {
+                        let built = (|| {
+                            let p = pose::evaluate_with_morph_overrides(
+                                &asset.model,
+                                anim.clip_index,
+                                anim.time,
+                                &anim.bone_overrides,
+                                &anim.morph_overrides,
+                            );
+                            let worlds = asset.model.world_matrices(&p.locals);
+                            let has_skin = asset.baked.draws.iter().any(|d| d.skin.is_some());
+                            let skins: Vec<Vec<Matrix>> = if has_skin {
+                                (0..asset.model.skins.len())
+                                    .map(|si| skin_matrices(&asset.model, si, &worlds))
+                                    .collect()
                             } else {
-                                let nw = worlds.get(draw.node).copied().unwrap_or(draw.world);
-                                let rest_weights = asset.model.rest_morph_weights(draw.node);
-                                let needs_morph = prim_allow_deform
-                                    && prim_morphs != rest_weights.as_slice()
-                                    && asset
-                                        .model
-                                        .meshes
-                                        .get(mesh.mesh)
-                                        .and_then(|mm| mm.primitives.get(mesh.primitive))
-                                        .is_some_and(|prim| !prim.morph_targets.is_empty());
-                                if needs_morph
-                                    && let Some(prim) = asset
-                                        .model
-                                        .meshes
-                                        .get(mesh.mesh)
-                                        .and_then(|mm| mm.primitives.get(mesh.primitive))
-                                {
-                                    if *remaining_deform_verts < vcount {
-                                        return None;
+                                Vec::new()
+                            };
+                            let mut draws = Vec::with_capacity(asset.baked.draws.len());
+                            for (draw_idx, draw) in asset.baked.draws.iter().enumerate() {
+                                let Some(mesh) = asset.baked.meshes.get(draw.mesh_index) else {
+                                    continue;
+                                };
+                                let vcount = mesh.vertices.len();
+                                let prim_allow_deform =
+                                    fallback_draws.binary_search(&draw_idx).is_err()
+                                        && vcount <= MAX_BAKED_VERTICES;
+                                let prim_morphs =
+                                    p.weights.get(draw.node).map(Vec::as_slice).unwrap_or(&[]);
+                                if let Some(skin_idx) = draw.skin {
+                                    if prim_allow_deform
+                                        && let Some(mats) = skins.get(skin_idx)
+                                        && let Some(prim) = asset
+                                            .model
+                                            .meshes
+                                            .get(mesh.mesh)
+                                            .and_then(|mm| mm.primitives.get(mesh.primitive))
+                                    {
+                                        if *remaining_deform_verts < vcount {
+                                            return None;
+                                        }
+                                        if let Ok((verts, indices, _)) = bake_primitive_deformed(
+                                            prim,
+                                            (!prim_morphs.is_empty()).then_some(prim_morphs),
+                                            Some(mats.as_slice()),
+                                            MAX_BAKED_VERTICES,
+                                            MAX_BAKED_INDICES,
+                                        ) {
+                                            *remaining_deform_verts -= vcount;
+                                            draws.push(CachedRayMeshDraw::Deformed {
+                                                positions: verts
+                                                    .into_iter()
+                                                    .map(|v| v.position)
+                                                    .collect(),
+                                                indices,
+                                                local_xform: model_math::IDENTITY,
+                                            });
+                                            continue;
+                                        }
                                     }
-                                    if let Ok((verts, indices, _)) = bake_primitive_deformed(
-                                        prim,
-                                        (!prim_morphs.is_empty()).then_some(prim_morphs),
-                                        None,
-                                        MAX_BAKED_VERTICES,
-                                        MAX_BAKED_INDICES,
-                                    ) {
-                                        *remaining_deform_verts -= vcount;
-                                        draws.push(CachedRayMeshDraw::Deformed {
-                                            positions: verts
-                                                .into_iter()
-                                                .map(|v| v.position)
-                                                .collect(),
-                                            indices,
-                                            local_xform: nw,
-                                        });
-                                        continue;
+                                    // Budget fallback for skinned draw already in rest pose.
+                                    draws.push(CachedRayMeshDraw::Rest {
+                                        mesh_index: draw.mesh_index,
+                                        local_xform: model_math::IDENTITY,
+                                    });
+                                } else {
+                                    let nw = worlds.get(draw.node).copied().unwrap_or(draw.world);
+                                    let rest_weights = asset.model.rest_morph_weights(draw.node);
+                                    let needs_morph = prim_allow_deform
+                                        && prim_morphs != rest_weights.as_slice()
+                                        && asset
+                                            .model
+                                            .meshes
+                                            .get(mesh.mesh)
+                                            .and_then(|mm| mm.primitives.get(mesh.primitive))
+                                            .is_some_and(|prim| !prim.morph_targets.is_empty());
+                                    if needs_morph
+                                        && let Some(prim) = asset
+                                            .model
+                                            .meshes
+                                            .get(mesh.mesh)
+                                            .and_then(|mm| mm.primitives.get(mesh.primitive))
+                                    {
+                                        if *remaining_deform_verts < vcount {
+                                            return None;
+                                        }
+                                        if let Ok((verts, indices, _)) = bake_primitive_deformed(
+                                            prim,
+                                            (!prim_morphs.is_empty()).then_some(prim_morphs),
+                                            None,
+                                            MAX_BAKED_VERTICES,
+                                            MAX_BAKED_INDICES,
+                                        ) {
+                                            *remaining_deform_verts -= vcount;
+                                            draws.push(CachedRayMeshDraw::Deformed {
+                                                positions: verts
+                                                    .into_iter()
+                                                    .map(|v| v.position)
+                                                    .collect(),
+                                                indices,
+                                                local_xform: nw,
+                                            });
+                                            continue;
+                                        }
                                     }
+                                    draws.push(CachedRayMeshDraw::Rest {
+                                        mesh_index: draw.mesh_index,
+                                        local_xform: nw,
+                                    });
                                 }
-                                draws.push(CachedRayMeshDraw::Rest {
-                                    mesh_index: draw.mesh_index,
-                                    local_xform: nw,
-                                });
                             }
-                        }
-                        Some(draws)
-                    });
-                    let Some(draws) = cached_draws.as_ref() else {
+                            Some(draws)
+                        })();
+                        pose_mesh_cache.insert(key.clone(), built);
+                    }
+                    let Some(draws) = pose_mesh_cache.get(&key).and_then(Option::as_ref) else {
                         return MeshNarrowPhase::Unavailable;
                     };
                     for draw in draws {
@@ -2705,8 +2719,10 @@ impl Scene3dWorld {
         let reg_rc = Rc::clone(&self.registry);
         let reg = reg_rc.borrow();
         let mut out = Vec::new();
-        let mut pose_bounds_cache: HashMap<SpatialPoseCacheKey, ([f32; 3], [f32; 3], bool)> =
-            HashMap::new();
+        let mut pose_bounds_cache: CompactKeyHashMap<
+            SpatialPoseCacheKey,
+            ([f32; 3], [f32; 3], bool),
+        > = CompactKeyHashMap::new();
         let mut remaining_deform_verts = MAX_SCENE3D_SPATIAL_QUERY_DEFORM_VERTICES;
         for i in 0..self.alive.len() {
             if !self.alive[i]
@@ -2770,8 +2786,10 @@ impl Scene3dWorld {
         let reg_rc = Rc::clone(&self.registry);
         let reg = reg_rc.borrow();
         let mut out = Vec::new();
-        let mut pose_bounds_cache: HashMap<SpatialPoseCacheKey, ([f32; 3], [f32; 3], bool)> =
-            HashMap::new();
+        let mut pose_bounds_cache: CompactKeyHashMap<
+            SpatialPoseCacheKey,
+            ([f32; 3], [f32; 3], bool),
+        > = CompactKeyHashMap::new();
         let mut remaining_deform_verts = MAX_SCENE3D_SPATIAL_QUERY_DEFORM_VERTICES;
         for i in 0..self.alive.len() {
             if !self.alive[i]
@@ -4800,7 +4818,7 @@ impl Scene3dTable {
                 .map(|(pid, (_, node, lx, ly))| (pid, node, lx, ly))
                 .collect(),
         };
-        to_cancel.sort_by_key(|(pid, ..)| *pid);
+        crate::compact_sort::sort_by_key(&mut to_cancel, |(pid, ..)| *pid);
         let mut dirtied = false;
         for (cap_pid, node, lx, ly) in to_cancel {
             let res =
@@ -6065,7 +6083,7 @@ impl Scene3dTable {
                     to_cancel.push((pid, node, lx, ly));
                 }
             }
-            to_cancel.sort_unstable_by_key(|&(pid, ..)| pid);
+            crate::compact_sort::sort_unstable_by_key(&mut to_cancel, |&(pid, ..)| pid);
             for &(pid, ..) in &to_cancel {
                 self.captured_pointers.remove(&pid);
             }
@@ -7232,8 +7250,9 @@ impl Scene3dTable {
         const MAX_SKIN_PALETTE_INTERNER_BYTES: usize = 2 * 1024 * 1024;
         type DeformCacheKey = (u32, usize, usize, Option<u32>, Vec<u32>);
         type DeformCacheVal = (usize, [f32; 3], ([f32; 3], [f32; 3]));
-        let mut deformed_cache: HashMap<DeformCacheKey, DeformCacheVal> = HashMap::new();
-        let mut skin_palette_interner: HashMap<Vec<u32>, u32> = HashMap::new();
+        let mut deformed_cache: CompactKeyHashMap<DeformCacheKey, DeformCacheVal> =
+            CompactKeyHashMap::new();
+        let mut skin_palette_interner: CompactKeyHashMap<Vec<u32>, u32> = CompactKeyHashMap::new();
         let mut skin_palette_interner_bytes: usize = 0;
         let mut skin_bits_scratch: Vec<u32> = Vec::new();
         let mut next_skin_palette_id: u32 = 1;
@@ -8171,7 +8190,9 @@ impl Scene3dTable {
             }
             // Sort ONCE and compact duplicate depths into unique keys (marking any depth
             // shared by >= 2 distinct sources with `u32::MAX` so every source splits around it).
-            all_alpha_depths.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            crate::compact_sort::sort_by(&mut all_alpha_depths, |a, b| {
+                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+            });
             let mut write = 0usize;
             for read in 0..all_alpha_depths.len() {
                 let (d, src) = all_alpha_depths[read];
@@ -9247,7 +9268,7 @@ impl BatchStreamCache {
         }
         let mut ordered: Vec<(usize, f32)> = entries.to_vec();
         if sort_back_to_front && ordered.len() > 1 {
-            ordered.sort_by(|a, b| b.1.total_cmp(&a.1));
+            crate::compact_sort::sort_by(&mut ordered, |a, b| b.1.total_cmp(&a.1));
         }
         let mut bytes = Vec::with_capacity(ordered.len() * stride);
         for (idx, _) in ordered {
@@ -9355,7 +9376,7 @@ impl BatchStreamCache {
                 }
             } else {
                 let mut sorted = self.all_entries.clone();
-                sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+                crate::compact_sort::sort_by(&mut sorted, |a, b| b.1.total_cmp(&a.1));
                 let mut run_ranges: Vec<(usize, usize, bool)> = Vec::new();
                 let mut run_start = 0usize;
                 while run_start < sorted.len() {
@@ -14897,7 +14918,7 @@ mod tests {
             );
             // Exhausted deformation budget must return `Unavailable` without performing deformation.
             let reg_b = reg.borrow();
-            let mut cache = HashMap::new();
+            let mut cache = CompactKeyHashMap::new();
             let mut remaining = 0usize;
             let world = w.world_matrix[0];
             assert!(matches!(

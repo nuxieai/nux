@@ -282,7 +282,7 @@ fn check_swipe_controls(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> 
         .enumerate()
         .map(|(row, control)| (control.component.0, t.string(control.id).unwrap_or_default(), row))
         .collect();
-    pairs.sort_unstable();
+    crate::compact_sort::sort_unstable(&mut pairs);
     if let Some(pair) = pairs.windows(2).find(|pair| matches!(pair, [one, two] if one.0 == two.0 && one.1 == two.1)) {
         let row = pair.iter().map(|(_, _, row)| *row).max().unwrap_or(0);
         return Err(malformed(Table::SwipeControls, row, "id", Problem::Duplicate));

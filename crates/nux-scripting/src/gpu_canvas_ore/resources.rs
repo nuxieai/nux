@@ -10,13 +10,18 @@ pub(super) struct Buffer {
 }
 const ORE_BUFFER_METHODS_KEY: &str = "nuxie.ore.buffer.methods";
 const ORE_TEXTURE_METHODS_KEY: &str = "nuxie.ore.texture.methods";
+const ORE_BUFFER_METHODS: &[(&str, HostFn)] = &[("write", ore_buffer_write)];
+const ORE_TEXTURE_METHODS: &[(&str, HostFn)] = &[
+    ("view", ore_texture_view),
+    ("upload", ore_texture_upload),
+];
 
 pub(super) fn install_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     install_methods_and_meta_tag(
         vm,
         userdata_tags::ORE_BUFFER,
         ORE_BUFFER_METHODS_KEY,
-        &[("write", ore_buffer_write as HostFn)],
+        ORE_BUFFER_METHODS,
         &[
             ("__index", ore_buffer_index as HostFn),
             ("__namecall", ore_buffer_namecall),
@@ -36,10 +41,7 @@ pub(super) fn install_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error
         vm,
         userdata_tags::ORE_TEXTURE,
         ORE_TEXTURE_METHODS_KEY,
-        &[
-            ("view", ore_texture_view as HostFn),
-            ("upload", ore_texture_upload),
-        ],
+        ORE_TEXTURE_METHODS,
         &[
             ("__index", ore_texture_index as HostFn),
             ("__namecall", ore_texture_namecall),
@@ -77,13 +79,7 @@ fn ore_buffer_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
 }
 
 fn ore_buffer_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"write" => ore_buffer_write(ctx),
-        _ => Err(missing_method_err("GPUBuffer", &method)),
-    }
+    userdata_tags::dispatch_namecall(ctx, "GPUBuffer", ORE_BUFFER_METHODS)
 }
 
 fn ore_buffer_write(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -299,14 +295,7 @@ fn ore_texture_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
 }
 
 fn ore_texture_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"view" => ore_texture_view(ctx),
-        b"upload" => ore_texture_upload(ctx),
-        _ => Err(missing_method_err("GPUTexture", &method)),
-    }
+    userdata_tags::dispatch_namecall(ctx, "GPUTexture", ORE_TEXTURE_METHODS)
 }
 
 fn ore_texture_view(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

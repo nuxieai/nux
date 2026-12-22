@@ -16,12 +16,17 @@ use super::lua_image::ScriptedImage;
 use super::lua_renderer::ScriptedRenderer;
 use super::lua_renderer_library::RendererBindings;
 use super::userdata_tags::{
-    self, HostFn, borrow_tagged, borrow_tagged_mut, check_tagged_userdata, get_arg,
-    install_methods_and_meta_tag, push_cached_method,
+    self, HostFn, borrow_tagged, borrow_tagged_mut, check_tagged_userdata, dispatch_namecall,
+    get_arg, install_methods_and_meta_tag, push_cached_method,
 };
 use crate::gpu_canvas::ore::{GpuCharge, canvas_bytes, charge_gpu_bytes_vm, check_gpu_size};
 
 const CANVAS_METHODS_KEY: &str = "nuxie.canvas.methods";
+const CANVAS_METHODS: &[(&str, HostFn)] = &[
+    ("resize", canvas_resize),
+    ("beginFrame", canvas_begin_frame),
+    ("endFrame", canvas_end_frame),
+];
 
 struct CanvasTagInstalled;
 
@@ -33,11 +38,7 @@ fn ensure_canvas_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         vm,
         userdata_tags::CANVAS,
         CANVAS_METHODS_KEY,
-        &[
-            ("resize", canvas_resize as HostFn),
-            ("beginFrame", canvas_begin_frame),
-            ("endFrame", canvas_end_frame),
-        ],
+        CANVAS_METHODS,
         &[
             ("__index", canvas_index as HostFn),
             ("__namecall", canvas_namecall),
@@ -544,18 +545,7 @@ fn check_canvas(
 }
 
 fn canvas_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"resize" => canvas_resize(ctx),
-        b"beginFrame" => canvas_begin_frame(ctx),
-        b"endFrame" => canvas_end_frame(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of Canvas",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    dispatch_namecall(ctx, "Canvas", CANVAS_METHODS)
 }
 
 fn canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

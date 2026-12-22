@@ -388,10 +388,10 @@ fn data_value_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
             Some(b"isBoolean") => data_value_is_boolean,
             Some(b"isColor") => data_value_is_color,
             Some(other) => {
-                return Err(HostError::new(format!(
-                    "'{}' is not a valid index of DataValue",
-                    String::from_utf8_lossy(other)
-                )));
+                return Err(super::userdata_tags::invalid_index_error(
+                    "DataValue",
+                    other,
+                ));
             }
             None => return Err(HostError::new("missing method name")),
         };

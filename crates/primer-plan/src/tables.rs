@@ -455,7 +455,7 @@ pub const RESOURCE_STATES: [&str; 3] = ["loading", "ready", "failed"];
 /// keep their order.
 pub fn text_order<S: AsRef<str>>(words: &[S]) -> Vec<usize> {
     let mut sorted: Vec<usize> = (0..words.len()).collect();
-    sorted.sort_by(|one, other| {
+    crate::compact_sort::sort_by(&mut sorted, |one, other| {
         let word = |at: &usize| words.get(*at).map_or("", AsRef::as_ref);
         word_cmp(word(one), word(other))
     });
@@ -622,6 +622,89 @@ pub struct Goal<'a> {
 }
 
 impl Tables {
+    /// Empty tables with only `header` populated.
+    pub(crate) fn empty(header: Header) -> Self {
+        Self {
+            header,
+            types: Vec::new(),
+            fields: Vec::new(),
+            rules: Vec::new(),
+            enum_values: Vec::new(),
+            word_order: Vec::new(),
+            features: Vec::new(),
+            slots: Vec::new(),
+            derives: Vec::new(),
+            actions: Vec::new(),
+            writes: Vec::new(),
+            components: Vec::new(),
+            props: Vec::new(),
+            component_slots: Vec::new(),
+            component_actions: Vec::new(),
+            bindings: Vec::new(),
+            regions: Vec::new(),
+            arms: Vec::new(),
+            object_arms: Vec::new(),
+            elements: Vec::new(),
+            element_objects: Vec::new(),
+            constants: Vec::new(),
+            binding_targets: Vec::new(),
+            site_constants: Vec::new(),
+            site_targets: Vec::new(),
+            exit_animations: Vec::new(),
+            exit_objects: Vec::new(),
+            exit_constants: Vec::new(),
+            exit_targets: Vec::new(),
+            faces: Vec::new(),
+            face_slots: Vec::new(),
+            follows: Vec::new(),
+            follow_parts: Vec::new(),
+            follow_constants: Vec::new(),
+            follow_targets: Vec::new(),
+            motions: Vec::new(),
+            motion_parts: Vec::new(),
+            motion_constants: Vec::new(),
+            motion_targets: Vec::new(),
+            motion_inputs: Vec::new(),
+            motion_triggers: Vec::new(),
+            arm_props: Vec::new(),
+            handed: Vec::new(),
+            inputs: Vec::new(),
+            engine_events: Vec::new(),
+            event_arguments: Vec::new(),
+            routes: Vec::new(),
+            route_props: Vec::new(),
+            router: None,
+            stack_routes: Vec::new(),
+            path_params: Vec::new(),
+            detents: Vec::new(),
+            stack_props: Vec::new(),
+            swipe_controls: Vec::new(),
+            swipe_sides: Vec::new(),
+            islands: Vec::new(),
+            handlers: Vec::new(),
+            arguments: Vec::new(),
+            entries: Vec::new(),
+            exits: Vec::new(),
+            entry_wait_reads: Vec::new(),
+            goal: None,
+            externs: Vec::new(),
+            mutations: Vec::new(),
+            refreshes: Vec::new(),
+            reads: Vec::new(),
+            prepared: Vec::new(),
+            resources: Vec::new(),
+            facts: Vec::new(),
+            tasks: Vec::new(),
+            hearings: Vec::new(),
+            assets: Vec::new(),
+            transitions: Vec::new(),
+            shared_elements: Vec::new(),
+            strings: Vec::new(),
+            code: Vec::new(),
+            data: Vec::new(),
+        }
+    }
+
     /// The Experience's goal, if the plan declares one.
     pub fn goal(&self) -> Option<Goal<'_>> {
         let goal = self.goal?;
@@ -1120,7 +1203,7 @@ impl Tables {
     /// their words, keeping the order of equal words: how the loader works
     /// out `word_order`.
     pub(crate) fn order_words(&self, rows: &mut [EnumValueId]) {
-        rows.sort_by(|one, other| self.rows_cmp(*one, *other));
+        crate::compact_sort::sort_by(rows, |one, other| self.rows_cmp(*one, *other));
     }
 
     /// The rows `values` in the text order of their words, from

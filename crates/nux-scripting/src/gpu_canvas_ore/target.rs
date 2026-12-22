@@ -43,13 +43,14 @@ fn read_texture<R>(
 }
 
 const ORE_TARGET_METHODS_KEY: &str = "nuxie.ore.target.methods";
+const ORE_TARGET_METHODS: &[(&str, HostFn)] = &[("beginRenderPass", ore_target_begin_render_pass)];
 
 pub(super) fn install_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     install_methods_and_meta_tag(
         vm,
         userdata_tags::ORE_TARGET,
         ORE_TARGET_METHODS_KEY,
-        &[("beginRenderPass", ore_target_begin_render_pass as HostFn)],
+        ORE_TARGET_METHODS,
         &[
             ("__index", ore_target_index as HostFn),
             ("__namecall", ore_target_namecall),
@@ -131,13 +132,7 @@ fn ore_target_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
 }
 
 fn ore_target_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"beginRenderPass" => ore_target_begin_render_pass(ctx),
-        _ => Err(missing_method_err("GPUTarget", &method)),
-    }
+    userdata_tags::dispatch_namecall(ctx, "GPUTarget", ORE_TARGET_METHODS)
 }
 
 fn ore_target_begin_render_pass(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

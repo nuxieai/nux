@@ -9,11 +9,15 @@ use crate::luau::{Error, Lua, Result, Value};
 use nux_runtime::{ScriptListenerActionMethod, ScriptListenerInvocation, ScriptMethod};
 
 use super::userdata_tags::{
-    self, HostFn, borrow_tagged, check_tagged_userdata, get_arg, install_methods_and_meta_tag,
-    push_cached_method, push_tagged_userdata,
+    self, HostFn, borrow_tagged, check_tagged_userdata, dispatch_namecall, get_arg,
+    install_methods_and_meta_tag, push_cached_method, push_tagged_userdata,
 };
 
 const POINTER_EVENT_METHODS_KEY: &str = "nuxie.pointer_event.methods";
+const POINTER_EVENT_METHODS: &[(&str, HostFn)] = &[
+    ("hit", pointer_event_hit),
+    ("consume", pointer_event_hit),
+];
 
 struct PointerEventTagInstalled;
 
@@ -25,10 +29,7 @@ fn ensure_pointer_event_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Erro
         vm,
         userdata_tags::POINTER_EVENT,
         POINTER_EVENT_METHODS_KEY,
-        &[
-            ("hit", pointer_event_hit as HostFn),
-            ("consume", pointer_event_hit as HostFn),
-        ],
+        POINTER_EVENT_METHODS,
         &[
             ("__index", pointer_event_index as HostFn),
             ("__namecall", pointer_event_namecall),
@@ -147,16 +148,7 @@ fn pointer_event_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Host
 }
 
 fn pointer_event_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    if method.as_slice() == b"hit" || method.as_slice() == b"consume" {
-        return pointer_event_hit(ctx);
-    }
-    Err(HostError::new(format!(
-        "attempt to call missing method '{}' of PointerEvent",
-        String::from_utf8_lossy(&method)
-    )))
+    dispatch_namecall(ctx, "PointerEvent", POINTER_EVENT_METHODS)
 }
 
 fn pointer_event_hit(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

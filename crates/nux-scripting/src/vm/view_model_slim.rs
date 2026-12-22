@@ -19,12 +19,34 @@ use nux_runtime::{
 };
 
 use super::userdata_tags::{
-    self, HostFn, borrow_tagged, check_tagged_userdata, from_vm_arg, get_optional_string_arg,
-    get_string_arg, install_method_table_tag, table_get_lent,
+    self, HostFn, borrow_tagged, check_tagged_userdata, dispatch_namecall, from_vm_arg,
+    get_optional_string_arg, get_string_arg, install_method_table_tag, runtime_host_err,
+    table_get_lent,
 };
 
 const MAX_CONTEXT_EMITTED_EVENTS: usize = 256;
 const MAX_CONTEXT_EMITTED_EVENT_BYTES: usize = 64 * 1024;
+
+const CONTEXT_METHODS: &[(&str, HostFn)] = &[
+    ("viewModel", context_view_model),
+    ("rootViewModel", context_root_view_model),
+    ("dataContext", context_data_context),
+    ("markNeedsUpdate", context_mark_needs_update),
+    ("image", context_image),
+    ("blob", context_blob),
+    ("decodeImage", context_decode_image),
+    ("canvas", context_canvas),
+    ("gpuCanvas", context_gpu_canvas),
+    ("pixelRatio", context_pixel_ratio),
+    ("gpuTarget", context_gpu_target),
+    ("features", context_features),
+    ("shader", context_shader),
+    ("emit", context_emit),
+    ("setCursor", context_set_cursor),
+    ("size", context_size),
+    ("haptic", context_haptic),
+    ("stopHaptics", context_stop_haptics),
+];
 
 struct ContextTagInstalled;
 
@@ -35,26 +57,7 @@ fn ensure_context_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     install_method_table_tag(
         vm,
         userdata_tags::CONTEXT,
-        &[
-            ("viewModel", context_view_model as HostFn),
-            ("rootViewModel", context_root_view_model),
-            ("dataContext", context_data_context),
-            ("markNeedsUpdate", context_mark_needs_update),
-            ("image", context_image),
-            ("blob", context_blob),
-            ("decodeImage", context_decode_image),
-            ("canvas", context_canvas),
-            ("gpuCanvas", context_gpu_canvas),
-            ("pixelRatio", context_pixel_ratio),
-            ("gpuTarget", context_gpu_target),
-            ("features", context_features),
-            ("shader", context_shader),
-            ("emit", context_emit),
-            ("setCursor", context_set_cursor),
-            ("size", context_size),
-            ("haptic", context_haptic),
-            ("stopHaptics", context_stop_haptics),
-        ],
+        CONTEXT_METHODS,
         &[("__namecall", context_namecall)],
     )?;
     vm.set_app_data(ContextTagInstalled);
@@ -228,6 +231,7 @@ impl ScriptedContext {
         self.alive.set(false);
     }
 
+    #[inline(never)]
     fn require_live(&self, method: &str) -> Result<()> {
         if self.alive.get() {
             Ok(())
@@ -239,75 +243,89 @@ impl ScriptedContext {
     }
 }
 
+#[inline(never)]
 fn check_context(
     ctx: &mut HostCtx<'_>,
 ) -> std::result::Result<Rc<RefCell<ScriptedContext>>, HostError> {
     check_tagged_userdata::<ScriptedContext>(ctx, 1, userdata_tags::CONTEXT, "Context")
 }
 
-fn context_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"viewModel" => context_view_model(ctx),
-        b"rootViewModel" => context_root_view_model(ctx),
-        b"dataContext" => context_data_context(ctx),
-        b"markNeedsUpdate" => context_mark_needs_update(ctx),
-        b"image" => context_image(ctx),
-        b"blob" => context_blob(ctx),
-        b"decodeImage" => context_decode_image(ctx),
-        b"canvas" => context_canvas(ctx),
-        b"gpuCanvas" => context_gpu_canvas(ctx),
-        b"pixelRatio" => context_pixel_ratio(ctx),
-        b"gpuTarget" => context_gpu_target(ctx),
-        b"features" => context_features(ctx),
-        b"shader" => context_shader(ctx),
-        b"emit" => context_emit(ctx),
-        b"setCursor" => context_set_cursor(ctx),
-        b"size" => context_size(ctx),
-        b"haptic" => context_haptic(ctx),
-        b"stopHaptics" => context_stop_haptics(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of Context",
-            String::from_utf8_lossy(&method)
-        ))),
+#[inline(never)]
+fn check_live_context(
+    ctx: &mut HostCtx<'_>,
+    method: &'static str,
+) -> std::result::Result<Rc<RefCell<ScriptedContext>>, HostError> {
+    let cell = check_context(ctx)?;
+    borrow_tagged(&cell, "Context")?
+        .require_live(method)
+        .map_err(Error::into_host)?;
+    Ok(cell)
+}
+
+#[inline(never)]
+fn context_nil_live(
+    ctx: &mut HostCtx<'_>,
+    method: &'static str,
+) -> std::result::Result<usize, HostError> {
+    let _ = check_live_context(ctx, method)?;
+    ctx.push(vm::Value::Nil)?;
+    Ok(1)
+}
+
+#[inline(never)]
+fn parse_canvas_descriptor(ctx: &mut HostCtx<'_>) -> std::result::Result<Option<vm::Table>, HostError> {
+    match ctx.value(2)? {
+        vm::Value::Nil => Ok(None),
+        vm::Value::Table(table) => Ok(Some(table)),
+        _ => Err(ctx.type_error(2, "table")),
     }
 }
 
+#[inline(never)]
+fn read_canvas_size_lent(
+    descriptor: Option<vm::Table>,
+    vm: &mut vm::Vm,
+    mut loan: crate::luau::Loan<'_>,
+) -> std::result::Result<(u32, u32), HostError> {
+    match descriptor {
+        Some(descriptor) => {
+            let width_val =
+                table_get_lent::<_, vm::Value>(&descriptor, vm, reborrow_loan(&mut loan), "width")?;
+            let width = from_vm_arg::<Option<u32>>(vm, width_val)?.unwrap_or(0);
+            let height_val = table_get_lent::<_, vm::Value>(
+                &descriptor,
+                vm,
+                reborrow_loan(&mut loan),
+                "height",
+            )?;
+            let height = from_vm_arg::<Option<u32>>(vm, height_val)?.unwrap_or(0);
+            Ok((width, height))
+        }
+        None => Ok((0, 0)),
+    }
+}
+
+fn context_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    dispatch_namecall(ctx, "Context", CONTEXT_METHODS)
+}
+
 fn context_view_model(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_context(ctx)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live("viewModel")
-        .map_err(Error::into_host)?;
-    ctx.push(vm::Value::Nil)?;
-    Ok(1)
+    context_nil_live(ctx, "viewModel")
 }
 
 fn context_root_view_model(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_context(ctx)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live("rootViewModel")
-        .map_err(Error::into_host)?;
-    ctx.push(vm::Value::Nil)?;
-    Ok(1)
+    context_nil_live(ctx, "rootViewModel")
 }
 
 fn context_data_context(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_context(ctx)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live("dataContext")
-        .map_err(Error::into_host)?;
-    ctx.push(vm::Value::Nil)?;
-    Ok(1)
+    context_nil_live(ctx, "dataContext")
 }
 
 fn context_mark_needs_update(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_context(ctx)?;
-    let this = borrow_tagged(&cell, "Context")?;
-    this.require_live("markNeedsUpdate")
-        .map_err(Error::into_host)?;
-    this.mark_needs_update_requested.set(true);
+    let cell = check_live_context(ctx, "markNeedsUpdate")?;
+    borrow_tagged(&cell, "Context")?
+        .mark_needs_update_requested
+        .set(true);
     Ok(0)
 }
 
@@ -365,39 +383,19 @@ fn context_decode_image(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Hos
 
 fn context_canvas(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_context(ctx)?;
-    let descriptor = match ctx.value(2)? {
-        vm::Value::Nil => None,
-        vm::Value::Table(table) => Some(table),
-        _ => return Err(ctx.type_error(2, "table")),
-    };
+    let descriptor = parse_canvas_descriptor(ctx)?;
     borrow_tagged(&cell, "Context")?
         .require_live("canvas")
         .map_err(Error::into_host)?;
-    let (vm, mut loan) = ctx.vm_and_loan();
+    let (vm, loan) = ctx.vm_and_loan();
     let bindings =
         crate::luau::facade_app_data::<super::lua_renderer_library::RendererBindings>(vm)
             .ok_or_else(|| {
-                Error::runtime(
+                runtime_host_err(
                     "context:canvas() requires a RenderContext — call setRenderContext() first",
                 )
-                .into_host()
             })?;
-    let (width, height) = match descriptor {
-        Some(descriptor) => {
-            let width_val =
-                table_get_lent::<_, vm::Value>(&descriptor, vm, reborrow_loan(&mut loan), "width")?;
-            let width = from_vm_arg::<Option<u32>>(vm, width_val)?.unwrap_or(0);
-            let height_val = table_get_lent::<_, vm::Value>(
-                &descriptor,
-                vm,
-                reborrow_loan(&mut loan),
-                "height",
-            )?;
-            let height = from_vm_arg::<Option<u32>>(vm, height_val)?.unwrap_or(0);
-            (width, height)
-        }
-        None => (0, 0),
-    };
+    let (width, height) = read_canvas_size_lent(descriptor, vm, loan)?;
     let canvas = with_lent_lua_result(vm, |lua| {
         Ok(
             super::lua_canvas::ScriptedCanvas::create(lua, bindings, width, height)?
@@ -411,35 +409,16 @@ fn context_canvas(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
 
 fn context_gpu_canvas(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_context(ctx)?;
-    let descriptor = match ctx.value(2)? {
-        vm::Value::Nil => None,
-        vm::Value::Table(table) => Some(table),
-        _ => return Err(ctx.type_error(2, "table")),
-    };
+    let descriptor = parse_canvas_descriptor(ctx)?;
     let gpu_canvas = {
         let this = borrow_tagged(&cell, "Context")?;
         this.require_live("gpuCanvas").map_err(Error::into_host)?;
         this.gpu_canvas
             .clone()
-            .ok_or_else(|| Error::runtime("GPU-canvas context is unavailable").into_host())?
+            .ok_or_else(|| runtime_host_err("GPU-canvas context is unavailable"))?
     };
-    let (vm, mut loan) = ctx.vm_and_loan();
-    let (width, height) = match descriptor {
-        Some(descriptor) => {
-            let width_val =
-                table_get_lent::<_, vm::Value>(&descriptor, vm, reborrow_loan(&mut loan), "width")?;
-            let width = from_vm_arg::<Option<u32>>(vm, width_val)?.unwrap_or(0);
-            let height_val = table_get_lent::<_, vm::Value>(
-                &descriptor,
-                vm,
-                reborrow_loan(&mut loan),
-                "height",
-            )?;
-            let height = from_vm_arg::<Option<u32>>(vm, height_val)?.unwrap_or(0);
-            (width, height)
-        }
-        None => (0, 0),
-    };
+    let (vm, loan) = ctx.vm_and_loan();
+    let (width, height) = read_canvas_size_lent(descriptor, vm, loan)?;
     let canvas = with_lent_lua_result(vm, |lua| {
         Ok(gpu_canvas
             .canvas_userdata_with_size(lua, width, height)?
@@ -451,20 +430,14 @@ fn context_gpu_canvas(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
 }
 
 fn context_pixel_ratio(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_context(ctx)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live("pixelRatio")
-        .map_err(Error::into_host)?;
+    let _ = check_live_context(ctx, "pixelRatio")?;
     let ratio = super::script_pixel_ratio_vm(ctx);
     ctx.push(f64::from(ratio))?;
     Ok(1)
 }
 
 fn context_gpu_target(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_context(ctx)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live("gpuTarget")
-        .map_err(Error::into_host)?;
+    let _ = check_live_context(ctx, "gpuTarget")?;
     let target = with_lent_lua_result(ctx, |lua| {
         Ok(crate::gpu_canvas::ore::target_userdata(lua)?
             .map(|ud| vm::Value::UserData(ud.raw().clone()))
@@ -475,10 +448,7 @@ fn context_gpu_target(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
 }
 
 fn context_features(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_context(ctx)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live("features")
-        .map_err(Error::into_host)?;
+    let _ = check_live_context(ctx, "features")?;
     let bindings =
         crate::luau::facade_app_data::<super::lua_renderer_library::RendererBindings>(ctx)
             .unwrap_or_default();
@@ -603,6 +573,7 @@ fn context_size(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> 
     Ok(2)
 }
 
+#[inline(never)]
 fn parse_context_pulse_fields(
     at_val: vm::Value,
     dur_val: vm::Value,
@@ -612,17 +583,15 @@ fn parse_context_pulse_fields(
         vm::Value::Nil => 0.0,
         vm::Value::Number(n) => n,
         vm::Value::Integer(i) => i as f64,
-        _ => {
-            return Err(Error::runtime("Context:haptic() pulse 'at' must be a number").into_host());
-        }
+        _ => return Err(runtime_host_err("Context:haptic() pulse 'at' must be a number")),
     };
     let dur_f64 = match dur_val {
         vm::Value::Number(n) => n,
         vm::Value::Integer(i) => i as f64,
         _ => {
-            return Err(
-                Error::runtime("Context:haptic() pulse 'duration' must be a number").into_host(),
-            );
+            return Err(runtime_host_err(
+                "Context:haptic() pulse 'duration' must be a number",
+            ));
         }
     };
     let int_f64 = match int_val {
@@ -630,9 +599,9 @@ fn parse_context_pulse_fields(
         vm::Value::Number(n) => n,
         vm::Value::Integer(i) => i as f64,
         _ => {
-            return Err(
-                Error::runtime("Context:haptic() pulse 'intensity' must be a number").into_host(),
-            );
+            return Err(runtime_host_err(
+                "Context:haptic() pulse 'intensity' must be a number",
+            ));
         }
     };
     if !at_f64.is_finite()
@@ -661,6 +630,27 @@ fn parse_context_pulse_fields(
     }))
 }
 
+#[inline(never)]
+fn read_pulse_table_lent(
+    table: &vm::Table,
+    vm: &mut vm::Vm,
+    mut loan: crate::luau::Loan<'_>,
+) -> std::result::Result<(vm::Value, vm::Value, vm::Value), HostError> {
+    let at_val: vm::Value = table_get_lent(table, vm, reborrow_loan(&mut loan), "at")?;
+    let dur_val: vm::Value = table_get_lent(table, vm, reborrow_loan(&mut loan), "duration")?;
+    let int_val: vm::Value = table_get_lent(table, vm, reborrow_loan(&mut loan), "intensity")?;
+    Ok((at_val, dur_val, int_val))
+}
+
+#[cold]
+#[inline(never)]
+fn haptic_max_pulses_err() -> HostError {
+    Error::runtime(format!(
+        "Context:haptic() accepts at most {MAX_SCRIPT_HAPTIC_PULSES_PER_CALL} pulses per call"
+    ))
+    .into_host()
+}
+
 fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_context(ctx)?;
     // Validate liveness and release the `ScriptedContext` borrow BEFORE reading
@@ -672,9 +662,9 @@ fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
         Rc::clone(&this.pending_haptics)
     };
     if ctx.top() < 2 {
-        return Err(
-            Error::runtime("Context:haptic() expected preset string or pulse table").into_host(),
-        );
+        return Err(runtime_host_err(
+            "Context:haptic() expected preset string or pulse table",
+        ));
     }
     let arg1 = ctx.value(2)?;
     let arg2 = if ctx.top() >= 3 {
@@ -693,9 +683,9 @@ fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 Some(vm::Value::Number(n)) => n,
                 Some(vm::Value::Integer(i)) => i as f64,
                 Some(_) => {
-                    return Err(
-                        Error::runtime("Context:haptic() intensity must be a number").into_host(),
-                    );
+                    return Err(runtime_host_err(
+                        "Context:haptic() intensity must be a number",
+                    ));
                 }
             };
             match canonical_script_haptic_preset(&preset_name) {
@@ -720,20 +710,14 @@ fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                     .map_err(|e| userdata_tags::raise_vm_error(vm, e))?
                     > MAX_SCRIPT_HAPTIC_PULSES_PER_CALL
                 {
-                    return Err(Error::runtime(format!(
-                        "Context:haptic() accepts at most {MAX_SCRIPT_HAPTIC_PULSES_PER_CALL} pulses per call"
-                    ))
-                    .into_host());
+                    return Err(haptic_max_pulses_err());
                 }
                 let mut pulses = Vec::new();
                 let mut idx: i64 = 1;
                 let mut cur = first_elem;
                 while !cur.is_nil() {
                     if (idx as usize) > MAX_SCRIPT_HAPTIC_PULSES_PER_CALL {
-                        return Err(Error::runtime(format!(
-                            "Context:haptic() accepts at most {MAX_SCRIPT_HAPTIC_PULSES_PER_CALL} pulses per call"
-                        ))
-                        .into_host());
+                        return Err(haptic_max_pulses_err());
                     }
                     let vm::Value::Table(pulse_tbl) = cur else {
                         return Err(Error::runtime(format!(
@@ -741,12 +725,8 @@ fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                         ))
                         .into_host());
                     };
-                    let at_val: vm::Value =
-                        table_get_lent(&pulse_tbl, vm, reborrow_loan(&mut loan), "at")?;
-                    let dur_val: vm::Value =
-                        table_get_lent(&pulse_tbl, vm, reborrow_loan(&mut loan), "duration")?;
-                    let int_val: vm::Value =
-                        table_get_lent(&pulse_tbl, vm, reborrow_loan(&mut loan), "intensity")?;
+                    let (at_val, dur_val, int_val) =
+                        read_pulse_table_lent(&pulse_tbl, vm, reborrow_loan(&mut loan))?;
                     if let Some(pulse) = parse_context_pulse_fields(at_val, dur_val, int_val)? {
                         pulses.push(pulse);
                     }
@@ -759,11 +739,8 @@ fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                     Some(ScriptHapticRequest::Pulses(pulses))
                 }
             } else {
-                let at_val: vm::Value = table_get_lent(&table, vm, reborrow_loan(&mut loan), "at")?;
-                let dur_val: vm::Value =
-                    table_get_lent(&table, vm, reborrow_loan(&mut loan), "duration")?;
-                let int_val: vm::Value =
-                    table_get_lent(&table, vm, reborrow_loan(&mut loan), "intensity")?;
+                let (at_val, dur_val, int_val) =
+                    read_pulse_table_lent(&table, vm, reborrow_loan(&mut loan))?;
                 if at_val.is_nil() && dur_val.is_nil() && int_val.is_nil() {
                     None
                 } else {
@@ -773,10 +750,9 @@ fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
             }
         }
         _ => {
-            return Err(Error::runtime(
+            return Err(runtime_host_err(
                 "Context:haptic() expected preset string or pulse table",
-            )
-            .into_host());
+            ));
         }
     };
 

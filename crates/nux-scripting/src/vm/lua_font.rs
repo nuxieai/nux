@@ -88,6 +88,7 @@ fn tag_from_bytes(bytes: &[u8]) -> std::result::Result<u32, HostError> {
     Ok(u32::from_be_bytes(bytes))
 }
 
+#[inline(never)]
 fn tag_table(
     vm: &mut vm::Vm,
     table: Option<vm::Table>,
@@ -185,10 +186,7 @@ fn font_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             ctx.push(table)?;
             Ok(1)
         }
-        FontProp::Invalid => Err(HostError::new(format!(
-            "'{}' is not a valid index of Font",
-            String::from_utf8_lossy(&key_bytes)
-        ))),
+        FontProp::Invalid => Err(userdata_tags::invalid_index_error("Font", &key_bytes)),
     }
 }
 

@@ -16,15 +16,48 @@ use super::lua_path::{ScriptedPath, create_scripted_path_vm};
 use super::lua_renderer::ScriptedRenderer;
 use super::lua_renderer_library::RendererBindings;
 use super::userdata_tags::{
-    self, HostFn, borrow_tagged, borrow_tagged_mut, check_tagged_userdata,
-    create_tagged_userdata_vm, get_arg, get_string_arg, install_methods_and_meta_tag,
-    push_cached_method, push_tagged_userdata,
+    self, HostFn, borrow_tagged, borrow_tagged_mut, cannot_assign_error, check_tagged_userdata,
+    create_tagged_userdata_vm, dispatch_namecall, get_arg, get_string_arg,
+    install_methods_and_meta_tag, push_cached_method, push_tagged_userdata,
 };
 use super::view_model::create_scripted_view_model;
 
 const ANIMATION_METHODS_KEY: &str = "nuxie.animation.methods";
 const ARTBOARD_METHODS_KEY: &str = "nuxie.artboard.methods";
 const NODE_METHODS_KEY: &str = "nuxie.node.methods";
+
+const ANIMATION_METHODS: &[(&str, HostFn)] = &[
+    ("advance", animation_advance),
+    ("setTime", animation_set_time),
+    ("setTimeFrames", animation_set_time_frames),
+    ("setTimePercentage", animation_set_time_percentage),
+];
+
+const ARTBOARD_METHODS: &[(&str, HostFn)] = &[
+    ("bounds", artboard_bounds),
+    ("addToPath", artboard_add_to_path),
+    ("pointerDown", artboard_pointer_down),
+    ("pointerMove", artboard_pointer_move),
+    ("pointerUp", artboard_pointer_up),
+    ("pointerExit", artboard_pointer_exit),
+    ("gamepadConnected", artboard_gamepad_connected),
+    ("gamepadEvent", artboard_gamepad_event),
+    ("gamepadDisconnected", artboard_gamepad_disconnected),
+    ("pointerScroll", artboard_pointer_scroll),
+    ("instance", artboard_instance),
+    ("advance", artboard_advance),
+    ("animation", artboard_animation),
+    ("node", artboard_node),
+    ("propertyKey", artboard_property_key),
+    ("drawModulated", artboard_draw_modulated),
+    ("draw", artboard_draw),
+];
+
+const NODE_METHODS: &[(&str, HostFn)] = &[
+    ("decompose", node_decompose),
+    ("asPath", node_as_path),
+    ("asPaint", node_as_paint),
+];
 
 struct ArtboardTagsInstalled;
 
@@ -38,12 +71,7 @@ fn ensure_artboard_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         vm,
         userdata_tags::ANIMATION,
         ANIMATION_METHODS_KEY,
-        &[
-            ("advance", animation_advance as HostFn),
-            ("setTime", animation_set_time),
-            ("setTimeFrames", animation_set_time_frames),
-            ("setTimePercentage", animation_set_time_percentage),
-        ],
+        ANIMATION_METHODS,
         &[
             ("__index", animation_index as HostFn),
             ("__namecall", animation_namecall),
@@ -58,25 +86,7 @@ fn ensure_artboard_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         vm,
         userdata_tags::ARTBOARD,
         ARTBOARD_METHODS_KEY,
-        &[
-            ("bounds", artboard_bounds as HostFn),
-            ("addToPath", artboard_add_to_path),
-            ("pointerDown", artboard_pointer_down),
-            ("pointerMove", artboard_pointer_move),
-            ("pointerUp", artboard_pointer_up),
-            ("pointerExit", artboard_pointer_exit),
-            ("gamepadConnected", artboard_gamepad_connected),
-            ("gamepadEvent", artboard_gamepad_event),
-            ("gamepadDisconnected", artboard_gamepad_disconnected),
-            ("pointerScroll", artboard_pointer_scroll),
-            ("instance", artboard_instance),
-            ("advance", artboard_advance),
-            ("animation", artboard_animation),
-            ("node", artboard_node),
-            ("propertyKey", artboard_property_key),
-            ("drawModulated", artboard_draw_modulated),
-            ("draw", artboard_draw),
-        ],
+        ARTBOARD_METHODS,
         &[
             ("__index", artboard_index as HostFn),
             ("__newindex", artboard_newindex),
@@ -88,11 +98,7 @@ fn ensure_artboard_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         vm,
         userdata_tags::NODE,
         NODE_METHODS_KEY,
-        &[
-            ("decompose", node_decompose as HostFn),
-            ("asPath", node_as_path),
-            ("asPaint", node_as_paint),
-        ],
+        NODE_METHODS,
         &[
             ("__index", node_index as HostFn),
             ("__newindex", node_newindex),
@@ -237,19 +243,7 @@ fn animation_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErro
 }
 
 fn animation_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"advance" => animation_advance(ctx),
-        b"setTime" => animation_set_time(ctx),
-        b"setTimeFrames" => animation_set_time_frames(ctx),
-        b"setTimePercentage" => animation_set_time_percentage(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of Animation",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    dispatch_namecall(ctx, "Animation", ANIMATION_METHODS)
 }
 
 fn animation_advance(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -387,10 +381,7 @@ fn artboard_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
         b"height" => ArtboardField::Height(get_arg::<f32>(ctx, 3)?),
         b"frameOrigin" => ArtboardField::FrameOrigin(get_arg::<bool>(ctx, 3)?),
         _ => {
-            return Err(HostError::new(format!(
-                "cannot assign to field '{}' of Artboard",
-                String::from_utf8_lossy(&bytes)
-            )));
+            return Err(cannot_assign_error("Artboard", &bytes));
         }
     };
     let this = borrow_tagged_mut(&cell, "Artboard")?;
@@ -408,32 +399,7 @@ fn artboard_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
 }
 
 fn artboard_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"bounds" => artboard_bounds(ctx),
-        b"addToPath" => artboard_add_to_path(ctx),
-        b"pointerDown" => artboard_pointer_down(ctx),
-        b"pointerMove" => artboard_pointer_move(ctx),
-        b"pointerUp" => artboard_pointer_up(ctx),
-        b"pointerExit" => artboard_pointer_exit(ctx),
-        b"gamepadConnected" => artboard_gamepad_connected(ctx),
-        b"gamepadEvent" => artboard_gamepad_event(ctx),
-        b"gamepadDisconnected" => artboard_gamepad_disconnected(ctx),
-        b"pointerScroll" => artboard_pointer_scroll(ctx),
-        b"instance" => artboard_instance(ctx),
-        b"advance" => artboard_advance(ctx),
-        b"animation" => artboard_animation(ctx),
-        b"node" => artboard_node(ctx),
-        b"propertyKey" => artboard_property_key(ctx),
-        b"drawModulated" => artboard_draw_modulated(ctx),
-        b"draw" => artboard_draw(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of Artboard",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    dispatch_namecall(ctx, "Artboard", ARTBOARD_METHODS)
 }
 
 fn artboard_bounds(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -893,26 +859,12 @@ fn node_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
                 .set_world_transform(mat);
             Ok(0)
         }
-        _ => Err(HostError::new(format!(
-            "cannot assign to field '{}' of Node",
-            String::from_utf8_lossy(&bytes)
-        ))),
+        _ => Err(cannot_assign_error("Node", &bytes)),
     }
 }
 
 fn node_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let method = ctx
-        .namecall_method()
-        .ok_or_else(|| HostError::new("missing method name"))?;
-    match method.as_slice() {
-        b"decompose" => node_decompose(ctx),
-        b"asPath" => node_as_path(ctx),
-        b"asPaint" => node_as_paint(ctx),
-        _ => Err(HostError::new(format!(
-            "attempt to call missing method '{}' of Node",
-            String::from_utf8_lossy(&method)
-        ))),
-    }
+    dispatch_namecall(ctx, "Node", NODE_METHODS)
 }
 
 fn node_decompose(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

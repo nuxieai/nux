@@ -1095,7 +1095,7 @@ pub struct ScriptVm {
     blob_assets: lua_blob::ScriptedBlobAssets,
     gpu_canvas_shaders: ImportedGpuCanvasShaderAssets,
     native_shader_authorities:
-        RefCell<std::collections::HashMap<Arc<[u8]>, nux_render_api::GpuCanvasShaderProvenance>>,
+        RefCell<Vec<(Arc<[u8]>, nux_render_api::GpuCanvasShaderProvenance)>>,
     logging: LoggingScriptingContext,
     module_hooks: RefCell<Option<Rc<dyn ModuleHooks>>>,
     trust_policy: RefCell<BytecodeTrustPolicy>,
@@ -2787,7 +2787,7 @@ impl ScriptVm {
             resource_limits,
             blob_assets,
             gpu_canvas_shaders: Rc::new(RefCell::new(Vec::new())),
-            native_shader_authorities: RefCell::new(std::collections::HashMap::new()),
+            native_shader_authorities: RefCell::new(Vec::new()),
             logging: LoggingScriptingContext::default(),
             module_hooks: RefCell::new(None),
             trust_policy: RefCell::new(BytecodeTrustPolicy::default()),
@@ -3196,7 +3196,14 @@ impl ScriptVm {
         entries: impl IntoIterator<Item = (Arc<[u8]>, nux_render_api::GpuCanvasShaderProvenance)>,
     ) {
         if let Ok(mut authorities) = self.native_shader_authorities.try_borrow_mut() {
-            *authorities = entries.into_iter().collect();
+            authorities.clear();
+            for (payload, provenance) in entries {
+                if let Some((_, existing)) = authorities.iter_mut().find(|(k, _)| *k == payload) {
+                    *existing = provenance;
+                } else {
+                    authorities.push((payload, provenance));
+                }
+            }
         }
     }
 
@@ -3206,7 +3213,11 @@ impl ScriptVm {
         provenance: nux_render_api::GpuCanvasShaderProvenance,
     ) {
         if let Ok(mut authorities) = self.native_shader_authorities.try_borrow_mut() {
-            authorities.insert(payload, provenance);
+            if let Some((_, existing)) = authorities.iter_mut().find(|(k, _)| *k == payload) {
+                *existing = provenance;
+            } else {
+                authorities.push((payload, provenance));
+            }
         }
     }
 

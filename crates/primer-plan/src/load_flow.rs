@@ -144,7 +144,7 @@ fn check_answered_once(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
     }
     let longest = answered.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
     meter.charge(sort_work(answered.len()).saturating_mul(longest.saturating_add(1)), Table::Entries, 0)?;
-    answered.sort_unstable();
+    crate::compact_sort::sort_unstable(&mut answered);
     for pair in answered.windows(2) {
         if let [(first, _), (second, row)] = pair
             && first == second
@@ -237,13 +237,7 @@ fn check_starting_tasks(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> 
 }
 
 pub(crate) fn check_flow(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> Result<(), Malformed> {
-    let need = |ok: bool, table: Table, row: usize, field: &'static str| {
-        if ok {
-            Ok(())
-        } else {
-            Err(malformed(table, row, field, Problem::OutOfRange))
-        }
-    };
+    use crate::load::need;
     let strings = t.strings.len();
     check_kind(t, meter)?;
 
@@ -696,7 +690,7 @@ fn one_per_target(
             (component, object, t.string(text).unwrap_or_default(), order, table, row)
         })
         .collect();
-    sorted.sort_unstable_by_key(|&(component, object, _, order, _, _)| (component, object, order));
+    crate::compact_sort::sort_unstable_by_key(&mut sorted, |&(component, object, _, order, _, _)| (component, object, order));
     let mut start = 0;
     for (at, &(component, object, text, _, table, row)) in sorted.iter().enumerate() {
         let Some(&(c, o, ..)) = sorted.get(start) else {

@@ -738,7 +738,7 @@ pub fn premultiplied(light: &[Stop<u32>], dark: &[Stop<u32>]) -> Vec<Added> {
         }
         let mut places = curve_places(from.color, to.color);
         places.extend(curve_places(dark_from.color, dark_to.color));
-        places.sort_by(f64::total_cmp);
+        crate::compact_sort::sort_by(&mut places, f64::total_cmp);
         places.dedup();
         added.extend(places.into_iter().map(|amount| Added {
             after: index,

@@ -28,7 +28,10 @@ use nux_runtime::source::{
 use super::host_memory_budget::{HostMemoryCharge, grown_capacity};
 use super::lua_artboards::ScriptedNode as LuaScriptedNode;
 use super::lua_mat2d::{MAT2D_USERDATA_TAG, ScriptedMat2D};
-use super::userdata_tags::HostFn;
+use super::userdata_tags::{
+    HostFn, borrow_tagged, borrow_tagged_mut, check_tagged_userdata, dispatch_namecall,
+    install_methods_and_meta_tag, push_cached_method,
+};
 
 const PATH_USERDATA_TAG: u8 = super::userdata_tags::PATH;
 const PATH_COMMAND_USERDATA_TAG: u8 = super::userdata_tags::PATH_COMMAND;
@@ -39,6 +42,30 @@ const PATH_METHODS_KEY: &str = "nuxie.path.methods";
 const CONTOUR_MEASURE_METHODS_KEY: &str = "nuxie.contour_measure.methods";
 const PATH_MEASURE_METHODS_KEY: &str = "nuxie.path_measure.methods";
 
+const PATH_METHODS: &[(&str, HostFn)] = &[
+    ("moveTo", path_move_to),
+    ("lineTo", path_line_to),
+    ("quadTo", path_quad_to),
+    ("cubicTo", path_cubic_to),
+    ("close", path_close),
+    ("reset", path_reset),
+    ("add", path_add),
+    ("contours", path_contours),
+    ("measure", path_measure),
+];
+
+const CONTOUR_METHODS: &[(&str, HostFn)] = &[
+    ("positionAndTangent", contour_position_and_tangent),
+    ("warp", contour_warp),
+    ("extract", contour_extract),
+];
+
+const PATH_MEASURE_METHODS: &[(&str, HostFn)] = &[
+    ("positionAndTangent", path_measure_position_and_tangent),
+    ("warp", path_measure_warp),
+    ("extract", path_measure_extract),
+];
+
 struct PathTagsInstalled;
 
 fn ensure_path_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
@@ -46,35 +73,17 @@ fn ensure_path_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         return Ok(());
     }
 
-    let path_methods = vm.create_table()?;
-    vm.register_fns(
-        &path_methods,
-        &[
-            ("moveTo", path_move_to),
-            ("lineTo", path_line_to),
-            ("quadTo", path_quad_to),
-            ("cubicTo", path_cubic_to),
-            ("close", path_close),
-            ("reset", path_reset),
-            ("add", path_add),
-            ("contours", path_contours),
-            ("measure", path_measure),
-        ],
-    )?;
-    path_methods.set_readonly(vm, true)?;
-    vm.set_named_registry_value(PATH_METHODS_KEY, &path_methods)?;
-
-    let path_mt = vm.create_table()?;
-    vm.register_fns(
-        &path_mt,
+    install_methods_and_meta_tag(
+        vm,
+        PATH_USERDATA_TAG,
+        PATH_METHODS_KEY,
+        PATH_METHODS,
         &[
             ("__index", path_index),
             ("__len", path_len),
             ("__namecall", path_namecall),
         ],
     )?;
-    path_mt.set_readonly(vm, true)?;
-    super::userdata_tags::install_builtin_tag_metatable(vm, PATH_USERDATA_TAG, &path_mt)?;
 
     let cmd_mt = vm.create_table()?;
     vm.register_fns(
@@ -84,59 +93,27 @@ fn ensure_path_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     cmd_mt.set_readonly(vm, true)?;
     super::userdata_tags::install_builtin_tag_metatable(vm, PATH_COMMAND_USERDATA_TAG, &cmd_mt)?;
 
-    let contour_methods = vm.create_table()?;
-    vm.register_fns(
-        &contour_methods,
-        &[
-            ("positionAndTangent", contour_position_and_tangent),
-            ("warp", contour_warp),
-            ("extract", contour_extract),
-        ],
-    )?;
-    contour_methods.set_readonly(vm, true)?;
-    vm.set_named_registry_value(CONTOUR_MEASURE_METHODS_KEY, &contour_methods)?;
-
-    let contour_mt = vm.create_table()?;
-    vm.register_fns(
-        &contour_mt,
-        &[("__index", contour_index), ("__namecall", contour_namecall)],
-    )?;
-    contour_mt.set_readonly(vm, true)?;
-    super::userdata_tags::install_builtin_tag_metatable(
+    install_methods_and_meta_tag(
         vm,
         CONTOUR_MEASURE_USERDATA_TAG,
-        &contour_mt,
+        CONTOUR_MEASURE_METHODS_KEY,
+        CONTOUR_METHODS,
+        &[("__index", contour_index), ("__namecall", contour_namecall)],
     )?;
     vm.register_direct_fields::<ScriptedContourMeasure>(
         CONTOUR_MEASURE_USERDATA_TAG,
         &[("length", |m| f64::from(m.measure().length()))],
     )?;
 
-    let measure_methods = vm.create_table()?;
-    vm.register_fns(
-        &measure_methods,
-        &[
-            ("positionAndTangent", path_measure_position_and_tangent),
-            ("warp", path_measure_warp),
-            ("extract", path_measure_extract),
-        ],
-    )?;
-    measure_methods.set_readonly(vm, true)?;
-    vm.set_named_registry_value(PATH_MEASURE_METHODS_KEY, &measure_methods)?;
-
-    let measure_mt = vm.create_table()?;
-    vm.register_fns(
-        &measure_mt,
+    install_methods_and_meta_tag(
+        vm,
+        PATH_MEASURE_USERDATA_TAG,
+        PATH_MEASURE_METHODS_KEY,
+        PATH_MEASURE_METHODS,
         &[
             ("__index", path_measure_index),
             ("__namecall", path_measure_namecall),
         ],
-    )?;
-    measure_mt.set_readonly(vm, true)?;
-    super::userdata_tags::install_builtin_tag_metatable(
-        vm,
-        PATH_MEASURE_USERDATA_TAG,
-        &measure_mt,
     )?;
     vm.register_direct_fields::<ScriptedPathMeasure>(
         PATH_MEASURE_USERDATA_TAG,
@@ -701,40 +678,17 @@ fn path_measure(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> 
 }
 
 fn path_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let handler: std::result::Result<HostFn, HostError> = ctx.with_namecall_method(|method| {
-        let f: HostFn = match method {
-            Some(b"moveTo") => path_move_to,
-            Some(b"lineTo") => path_line_to,
-            Some(b"quadTo") => path_quad_to,
-            Some(b"cubicTo") => path_cubic_to,
-            Some(b"close") => path_close,
-            Some(b"reset") => path_reset,
-            Some(b"add") => path_add,
-            Some(b"contours") => path_contours,
-            Some(b"measure") => path_measure,
-            Some(other) => {
-                return Err(HostError::new(format!(
-                    "attempt to call missing method '{}' of Path",
-                    String::from_utf8_lossy(other)
-                )));
-            }
-            None => return Err(HostError::new("missing method name")),
-        };
-        Ok(f)
-    });
-    handler?(ctx)
+    dispatch_namecall(ctx, "Path", PATH_METHODS)
 }
 
 fn path_command_len(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let Some(cell) = ctx.to_userdata_tagged::<ScriptedPathCommand>(1, PATH_COMMAND_USERDATA_TAG)
-    else {
-        return Err(ctx.type_error(1, "PathCommand"));
-    };
-    let len = cell
-        .try_borrow()
-        .map_err(|_| HostError::new("PathCommand is in use"))?
-        .points
-        .len();
+    let cell = check_tagged_userdata::<ScriptedPathCommand>(
+        ctx,
+        1,
+        PATH_COMMAND_USERDATA_TAG,
+        "PathCommand",
+    )?;
+    let len = borrow_tagged(&cell, "PathCommand")?.points.len();
     ctx.push(len as f64)?;
     Ok(1)
 }
@@ -1033,22 +987,7 @@ fn contour_extract(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErro
 }
 
 fn contour_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let handler: std::result::Result<HostFn, HostError> = ctx.with_namecall_method(|method| {
-        let f: HostFn = match method {
-            Some(b"positionAndTangent") => contour_position_and_tangent,
-            Some(b"warp") => contour_warp,
-            Some(b"extract") => contour_extract,
-            Some(other) => {
-                return Err(HostError::new(format!(
-                    "attempt to call missing method '{}' of ContourMeasure",
-                    String::from_utf8_lossy(other)
-                )));
-            }
-            None => return Err(HostError::new("missing method name")),
-        };
-        Ok(f)
-    });
-    handler?(ctx)
+    dispatch_namecall(ctx, "ContourMeasure", CONTOUR_METHODS)
 }
 
 struct ScriptedPathMeasure {
@@ -1060,58 +999,28 @@ fn check_path_measure(
     ctx: &mut HostCtx<'_>,
     n: usize,
 ) -> std::result::Result<Rc<RefCell<ScriptedPathMeasure>>, HostError> {
-    match ctx.to_userdata_tagged::<ScriptedPathMeasure>(n, PATH_MEASURE_USERDATA_TAG) {
-        Some(cell) => Ok(cell),
-        None => Err(ctx.type_error(n, "PathMeasure")),
-    }
+    check_tagged_userdata::<ScriptedPathMeasure>(ctx, n, PATH_MEASURE_USERDATA_TAG, "PathMeasure")
 }
 
 fn path_measure_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_path_measure(ctx, 1)?;
     let key = ctx.value(2)?;
-    let vm::Value::String(ref s) = key else {
-        ctx.push(vm::Value::Nil)?;
-        return Ok(1);
+    let Some(bytes) = super::userdata_tags::short_key_bytes(ctx, &key, b"isClosed".len())? else {
+        return push_cached_method(ctx, PATH_MEASURE_METHODS_KEY, key);
     };
-    enum Field {
-        Length,
-        IsClosed,
-        Other,
-    }
-    let field = s.with_bytes(ctx, |bytes| match bytes {
-        b"length" => Field::Length,
-        b"isClosed" => Field::IsClosed,
-        _ => Field::Other,
-    })?;
-    match field {
-        Field::Length => {
-            let len = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("PathMeasure is in use"))?
-                .measure
-                .length();
+    match bytes.as_slice() {
+        b"length" => {
+            let len = borrow_tagged(&cell, "PathMeasure")?.measure.length();
             ctx.push(f64::from(len))?;
+            Ok(1)
         }
-        Field::IsClosed => {
-            let closed = cell
-                .try_borrow()
-                .map_err(|_| HostError::new("PathMeasure is in use"))?
-                .measure
-                .is_closed();
+        b"isClosed" => {
+            let closed = borrow_tagged(&cell, "PathMeasure")?.measure.is_closed();
             ctx.push(closed)?;
+            Ok(1)
         }
-        Field::Other => {
-            if let Ok(vm::Value::Table(methods)) =
-                ctx.named_registry_value(PATH_MEASURE_METHODS_KEY)
-            {
-                let value: vm::Value = methods.raw_get(ctx, key)?;
-                ctx.push(value)?;
-            } else {
-                ctx.push(vm::Value::Nil)?;
-            }
-        }
+        _ => push_cached_method(ctx, PATH_MEASURE_METHODS_KEY, key),
     }
-    Ok(1)
 }
 
 fn path_measure_position_and_tangent(
@@ -1120,11 +1029,7 @@ fn path_measure_position_and_tangent(
     crate::luau::run_in_script_boundary(|| {
         let cell = check_path_measure(ctx, 1)?;
         let distance = check_f32_arg_vm(ctx, 2)?;
-        let sample = cell
-            .try_borrow()
-            .map_err(|_| HostError::new("PathMeasure is in use"))?
-            .measure
-            .at_distance(distance);
+        let sample = borrow_tagged(&cell, "PathMeasure")?.measure.at_distance(distance);
         ctx.push([sample.pos.x, sample.pos.y, 0.0_f32])?;
         ctx.push([sample.tan.x, sample.tan.y, 0.0_f32])?;
         Ok(2)
@@ -1135,11 +1040,7 @@ fn path_measure_warp(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
     crate::luau::run_in_script_boundary(|| {
         let cell = check_path_measure(ctx, 1)?;
         let point = ctx.check_vector(2)?;
-        let sample = cell
-            .try_borrow()
-            .map_err(|_| HostError::new("PathMeasure is in use"))?
-            .measure
-            .at_distance(point[0]);
+        let sample = borrow_tagged(&cell, "PathMeasure")?.measure.at_distance(point[0]);
         ctx.push([
             sample.pos.x - sample.tan.y * point[1],
             sample.pos.y + sample.tan.x * point[1],
@@ -1155,9 +1056,7 @@ fn path_measure_extract(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Hos
         let start = number_arg_vm(ctx, 2, "startDistance")?;
         let end = number_arg_vm(ctx, 3, "endDistance")?;
         let start_with_move = bool_arg_or_vm(ctx, 5, true)?;
-        let this = cell
-            .try_borrow()
-            .map_err(|_| HostError::new("PathMeasure is in use"))?;
+        let this = borrow_tagged(&cell, "PathMeasure")?;
         let room = this.measure.segment_room(start, end);
         extract_measure_segment_vm(ctx, 4, room, |destination| {
             this.measure
@@ -1168,22 +1067,7 @@ fn path_measure_extract(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Hos
 }
 
 fn path_measure_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let handler: std::result::Result<HostFn, HostError> = ctx.with_namecall_method(|method| {
-        let f: HostFn = match method {
-            Some(b"positionAndTangent") => path_measure_position_and_tangent,
-            Some(b"warp") => path_measure_warp,
-            Some(b"extract") => path_measure_extract,
-            Some(other) => {
-                return Err(HostError::new(format!(
-                    "attempt to call missing method '{}' of PathMeasure",
-                    String::from_utf8_lossy(other)
-                )));
-            }
-            None => return Err(HostError::new("missing method name")),
-        };
-        Ok(f)
-    });
-    handler?(ctx)
+    dispatch_namecall(ctx, "PathMeasure", PATH_MEASURE_METHODS)
 }
 
 /// Appends a measured segment to the destination path, charged and
@@ -1199,9 +1083,7 @@ fn extract_measure_segment_vm(
     let destination_cell = ctx
         .to_userdata_tagged::<ScriptedPath>(dest_arg, PATH_USERDATA_TAG)
         .ok_or_else(|| HostError::raw("Path measure extract expects a destination Path"))?;
-    let mut destination = destination_cell
-        .try_borrow_mut()
-        .map_err(|_| HostError::new("Path is in use"))?;
+    let mut destination = borrow_tagged_mut(&destination_cell, "Path")?;
     destination
         .reserve_vm(ctx, room.0, room.1)
         .map_err(|e| HostError::raw(e.to_string()))?;
