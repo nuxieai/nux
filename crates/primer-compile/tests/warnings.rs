@@ -1680,4 +1680,78 @@ component Home
     assert_eq!(cond_web.len(), 1, "conditional class fallback combines distinct features: {cond_web:#?}");
     assert!(cond_web[0].message.contains("`box-shadow` with `inset`"), "{cond_web:#?}");
     assert!(cond_web[0].message.contains("`font-variant-numeric`"), "{cond_web:#?}");
+
+    // 3. Inline harmless attribute overridden by style :disabled inset shadow points to the :disabled style line (7), not the inline box-shadow="none" (24).
+    let inline_override_src = "\
+routes nav
+  home \"/\"
+event client started()
+style Card
+  box-shadow=\"none\"
+  :disabled
+    box-shadow=\"inset 0 1 2 #00000040\"
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      button class=Card box-shadow=\"none\" disabled=true press=close
+        text \"Go\"
+";
+    let ov_files = [("main.pr", inline_override_src)];
+    let ov_prog = check_with_options(&ov_files, native, "main").unwrap();
+    let (res, ov_w) = emit_with_warnings(&ov_prog, &ov_files, &HEADER);
+    res.unwrap();
+    let ov_web: Vec<&Warning> = ov_w.warnings.iter().filter(|w| w.id == "target.web_only").collect();
+    assert_eq!(ov_web.len(), 1, "expected 1 warning: {ov_web:#?}");
+    assert_eq!(ov_web[0].at.start.line, 7, "warning must point at :disabled style line (7), not inline box-shadow=\"none\": {ov_web:#?}");
+
+    // 4. Literal false conditional class=(false ? Rich : Plain) produces zero warnings.
+    let dead_branch_src = "\
+routes nav
+  home \"/\"
+event client started()
+style Rich
+  box-shadow=\"inset 0 1 2 #00000040\"
+  font-variant-numeric=\"tabular-nums\"
+style Plain
+  box-shadow=\"none\"
+  font-variant-numeric=\"normal\"
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      text \"42\" class=(false ? Rich : Plain)
+      button press=close
+        text \"Close\"
+";
+    let dead_files = [("main.pr", dead_branch_src)];
+    let dead_prog = check_with_options(&dead_files, native, "main").unwrap();
+    let (res, dead_w) = emit_with_warnings(&dead_prog, &dead_files, &HEADER);
+    res.unwrap();
+    assert!(
+        dead_w.warnings.iter().all(|w| w.id != "target.web_only"),
+        "unreachable literal false class branch must not warn: {dead_w:#?}"
+    );
 }
