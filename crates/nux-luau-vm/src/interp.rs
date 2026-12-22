@@ -280,7 +280,9 @@ impl Core {
 
     /// "attempt to call missing method 'name' of type" (C++ `luaG_callerror`
     /// after a NAMECALL).
-    fn missing_method(&mut self, receiver: Value, key: Value) -> crate::error::Throw {
+    #[cold]
+    #[inline(never)]
+    fn missing_method(&mut self, receiver: Value, key: Value) -> crate::error::VmErr {
         let Value::String(name) = key else {
             return self.runtime_error("invalid method name");
         };

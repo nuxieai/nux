@@ -272,7 +272,13 @@ pub(crate) fn cannot_assign_error(type_name: &str, key: &[u8]) -> HostError {
 #[cold]
 #[inline(never)]
 pub(crate) fn runtime_host_err(msg: &str) -> HostError {
-    crate::luau::Error::runtime(msg).into_host()
+    HostError::raw(format!("runtime error: {msg}"))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn runtime_host_err_display(msg: &dyn std::fmt::Display) -> HostError {
+    HostError::raw(format!("runtime error: {msg}"))
 }
 
 /// Table-driven `__namecall` dispatcher shared across built-in tagged userdata
@@ -648,21 +654,11 @@ impl FacadeArg for f64 {
             vm::Value::Integer(i) => Ok(i as f64),
             vm::Value::String(s) => {
                 let text = s.to_string_lossy(vm)?;
-                text.trim().parse::<f64>().map_err(|_| {
-                    crate::luau::Error::FromLuaConversionError {
-                        from: "string",
-                        to: "f64".to_owned(),
-                        message: Some("not a number".to_owned()),
-                    }
-                    .into_host()
-                })
+                text.trim()
+                    .parse::<f64>()
+                    .map_err(|_| conversion_host_error("string", "f64", Some("not a number")))
             }
-            other => Err(crate::luau::Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "f64".to_owned(),
-                message: None,
-            }
-            .into_host()),
+            other => Err(conversion_host_error(other.type_name(), "f64", None)),
         }
     }
 }
@@ -673,18 +669,18 @@ impl FacadeArg for f32 {
     }
 }
 
+#[cold]
 #[inline(never)]
-fn conversion_host_error(
+pub(crate) fn conversion_host_error(
     from: &'static str,
     to: &'static str,
     message: Option<&'static str>,
 ) -> HostError {
-    crate::luau::Error::FromLuaConversionError {
-        from,
-        to: to.to_owned(),
-        message: message.map(str::to_owned),
-    }
-    .into_host()
+    let text = match message {
+        Some(m) => format!("error converting Lua {from} to {to} ({m})"),
+        None => format!("error converting Lua {from} to {to}"),
+    };
+    HostError::raw(text)
 }
 
 #[inline(never)]
@@ -753,12 +749,7 @@ impl FacadeArg for String {
             vm::Value::String(s) => Ok(s.to_str(vm)?),
             vm::Value::Integer(i) => Ok(i.to_string()),
             vm::Value::Number(n) => Ok(format_number_for_string(n)),
-            other => Err(crate::luau::Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "String".to_owned(),
-                message: None,
-            }
-            .into_host()),
+            other => Err(conversion_host_error(other.type_name(), "String", None)),
         }
     }
 }
@@ -769,12 +760,7 @@ impl FacadeArg for Vec<u8> {
             vm::Value::String(s) => Ok(s.as_bytes(vm)?),
             vm::Value::Integer(i) => Ok(i.to_string().into_bytes()),
             vm::Value::Number(n) => Ok(format_number_for_string(n).into_bytes()),
-            other => Err(crate::luau::Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "String".to_owned(),
-                message: None,
-            }
-            .into_host()),
+            other => Err(conversion_host_error(other.type_name(), "String", None)),
         }
     }
 }

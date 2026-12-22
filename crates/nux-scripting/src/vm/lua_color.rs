@@ -3,9 +3,8 @@
 //! callback trampoline.
 
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::Error;
 #[cfg(test)]
-use crate::luau::{Lua, Result};
+use crate::luau::{Error, Lua, Result};
 use nux_render_api::ColorInt;
 use nux_runtime::source::shapes::paint::color::color_lerp;
 
@@ -169,11 +168,14 @@ pub(super) fn required_unsigned_vm(
     value: Option<&vm::Value>,
     name: &str,
 ) -> std::result::Result<u32, HostError> {
-    let value =
-        value.ok_or_else(|| Error::runtime(format!("expected numeric {name}")).into_host())?;
+    let value = value.ok_or_else(|| {
+        super::userdata_tags::runtime_host_err_display(&format_args!("expected numeric {name}"))
+    })?;
     vm.coerce_number(value)?
         .map(|value| (value as i64) as u32)
-        .ok_or_else(|| Error::runtime(format!("expected numeric {name}")).into_host())
+        .ok_or_else(|| {
+            super::userdata_tags::runtime_host_err_display(&format_args!("expected numeric {name}"))
+        })
 }
 
 fn color_component(color: ColorInt, shift: u32) -> u32 {

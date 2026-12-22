@@ -51,7 +51,7 @@ impl Pass {
     }
 }
 impl Pass {
-    fn validate(&self) -> Result<bool> {
+    fn validate(&self) -> std::result::Result<bool, HostError> {
         if self.finished
             || self.pass.as_ref().is_some_and(|pass| {
                 pass.activeToken()
@@ -59,21 +59,21 @@ impl Pass {
                     .is_none_or(|token| token.isFinished())
             })
         {
-            return Err(Error::runtime(
+            return Err(userdata_tags::runtime_host_err(
                 "render pass expired: it was already finished",
             ));
         }
         Ok(self.pass.is_some())
     }
-    fn require_pipeline(&self) -> Result<()> {
+    fn require_pipeline(&self) -> std::result::Result<(), HostError> {
         if !self.pipeline_set {
-            return Err(Error::runtime(kGuardSetPipelineBeforeDraw));
+            return Err(userdata_tags::runtime_host_err(kGuardSetPipelineBeforeDraw));
         }
         let mut message = String::new();
         if !self.draw_bindings.validate(Some(&mut message)) {
             message.truncate(message.len().min(255));
             if !message.is_empty() {
-                return Err(Error::runtime(message));
+                return Err(userdata_tags::runtime_host_err(&message));
             }
         }
         Ok(())
@@ -121,7 +121,7 @@ fn borrow_valid_pass_mut<'a>(
     cell: &'a RefCell<Pass>,
 ) -> std::result::Result<Option<std::cell::RefMut<'a, Pass>>, HostError> {
     let this = borrow_tagged_mut(cell, "GPURenderPass")?;
-    if !this.validate().map_err(Error::into_host)? {
+    if !this.validate()? {
         return Ok(None);
     }
     Ok(Some(this))
@@ -137,11 +137,10 @@ fn ore_pass_set_pipeline(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
         check_tagged_userdata::<Pipeline>(ctx, 2, userdata_tags::ORE_PIPELINE, "GPUPipeline")?;
     let pipeline = borrow_tagged(&pipeline_cell, "GPUPipeline")?;
     if pipeline.sample_count != this.sample_count {
-        return Err(Error::runtime(format!(
+        return Err(userdata_tags::runtime_host_err(&format!(
             "pipeline sampleCount ({}) does not match render pass sampleCount ({}) — recreate the pipeline with matching sampleCount",
             pipeline.sample_count, this.sample_count
-        ))
-        .into_host());
+        )));
     }
     let context = context_vm(ctx)?;
     clear_context_last_error(&context)?;
@@ -166,11 +165,10 @@ fn ore_pass_set_vertex_buffer(ctx: &mut HostCtx<'_>) -> std::result::Result<usiz
     };
     let slot = get_arg::<u32>(ctx, 2)?;
     if slot >= kMaxVertexBufferSlots {
-        return Err(Error::runtime(vertex_slot_range_message(
+        return Err(userdata_tags::runtime_host_err(&vertex_slot_range_message(
             kMaxVertexBufferSlots - 1,
             slot,
-        ))
-        .into_host());
+        )));
     }
     let buffer_cell =
         check_tagged_userdata::<Buffer>(ctx, 3, userdata_tags::ORE_BUFFER, "GPUBuffer")?;
@@ -230,10 +228,9 @@ fn ore_pass_set_bind_group(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
     if let vm::Value::Table(offsets) = ctx.value(4)? {
         let len = offsets.raw_len(ctx)?;
         if len > kMaxDynamicOffsets as usize {
-            return Err(Error::runtime(format!(
+            return Err(userdata_tags::runtime_host_err(&format!(
                 "setBindGroup: dynamicOffsets count {len} exceeds maximum of {kMaxDynamicOffsets}",
-            ))
-            .into_host());
+            )));
         }
         for index in 1..=len {
             let val: vm::Value = offsets.raw_get(ctx, index as i64)?;
@@ -244,9 +241,8 @@ fn ore_pass_set_bind_group(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
     let context = optional_context_vm(ctx)?;
     let borrowed_context = context
         .as_ref()
-        .map(|ctx| crate::SafeRefCell::safe_borrow(&**ctx))
-        .transpose()
-        .map_err(Error::into_host)?;
+        .map(|ctx| crate::SafeRefCell::safe_borrow_host(&**ctx))
+        .transpose()?;
     let alignment = scriptDynamicOffsetAlignment(borrowed_context.as_deref());
     drop(borrowed_context);
     let mut message = String::new();
@@ -261,7 +257,7 @@ fn ore_pass_set_bind_group(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
         // C++ copies this shared guard message into a 256-byte buffer.
         message.truncate(message.len().min(255));
         if !message.is_empty() {
-            return Err(Error::runtime(message).into_host());
+            return Err(userdata_tags::runtime_host_err(&message));
         }
     }
     if !this.pipeline_set {
@@ -370,7 +366,7 @@ fn ore_pass_draw_common(
     let Some(mut this) = borrow_valid_pass_mut(&cell)? else {
         return Ok(0);
     };
-    this.require_pipeline().map_err(Error::into_host)?;
+    this.require_pipeline()?;
     let count = get_arg::<u32>(ctx, 2)?;
     let instances = userdata_tags::coerce_num_default_ctx(ctx, 3, 1.0)? as u32;
     let first = userdata_tags::coerce_num_default_ctx(ctx, 4, 0.0)? as u32;
@@ -386,14 +382,17 @@ fn ore_pass_draw_common(
         )
     };
     let context = context_vm(ctx)?;
-    let ctx_ref = crate::SafeRefCell::safe_borrow(&*context).map_err(Error::into_host)?;
+    let ctx_ref = crate::SafeRefCell::safe_borrow_host(&*context)?;
     if ctx_ref.featuresKnown() && !ctx_ref.features().drawBaseInstance {
         let name = if indexed { "drawIndexed" } else { "draw" };
         if indexed && base != 0 {
-            return Err(Error::runtime(base_vertex_message(name, base)).into_host());
+            return Err(userdata_tags::runtime_host_err(&base_vertex_message(name, base)));
         }
         if first_instance > 0 {
-            return Err(Error::runtime(first_instance_message(name, first_instance)).into_host());
+            return Err(userdata_tags::runtime_host_err(&first_instance_message(
+                name,
+                first_instance,
+            )));
         }
     }
     drop(ctx_ref);
@@ -419,7 +418,7 @@ fn ore_pass_draw_indexed(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
 fn ore_pass_finish(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_pass(ctx)?;
     let mut this = borrow_tagged_mut(&cell, "GPURenderPass")?;
-    if this.validate().map_err(Error::into_host)?
+    if this.validate()?
         && let Some(pass) = this.pass()
     {
         with_lent_vm_result(ctx, || {

@@ -116,6 +116,8 @@ pub struct Fault {
 }
 
 impl Fault {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn check(body: Body, trip: Trip) -> Fault {
         Fault {
             code: FaultCode::ActionCheck,
@@ -124,6 +126,8 @@ impl Fault {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn mismatch() -> Fault {
         Fault {
             code: FaultCode::RecordMismatch,

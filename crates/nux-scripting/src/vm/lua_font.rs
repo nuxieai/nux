@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
-use crate::luau::{Error, Lua, Result, with_lent_vm_result};
+use crate::luau::{Error, Lua, with_lent_vm_result};
 use nux_runtime::source::{
     renderer::to_render_raw_path,
     text::font_hb::HbFont,
@@ -61,10 +61,10 @@ pub(super) struct ScriptedFont {
 }
 
 impl ScriptedFont {
-    pub(super) fn native(&self) -> Result<FontRef> {
+    pub(super) fn native(&self) -> std::result::Result<FontRef, HostError> {
         self.font
             .native_font()
-            .ok_or_else(|| Error::runtime("Font is empty."))
+            .ok_or_else(|| userdata_tags::runtime_host_err("Font is empty."))
     }
 
     pub(super) fn from_native(font: FontRef) -> Self {
@@ -121,9 +121,7 @@ fn drop_font_lent(vm: &mut vm::Vm, font: FontRef) {
 fn font_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_font(ctx)?;
     let key_bytes = get_arg::<Vec<u8>>(ctx, 2)?;
-    let font = borrow_tagged(&cell, "Font")?
-        .native()
-        .map_err(Error::into_host)?;
+    let font = borrow_tagged(&cell, "Font")?.native()?;
     enum FontProp {
         Num(f64),
         Bool(bool),
@@ -221,9 +219,7 @@ fn optional_table_arg(
 fn font_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let method = ctx.namecall_method().unwrap_or_default();
     let cell = check_font(ctx)?;
-    let font = borrow_tagged(&cell, "Font")?
-        .native()
-        .map_err(Error::into_host)?;
+    let font = borrow_tagged(&cell, "Font")?.native()?;
     match method.as_slice() {
         b"lineHeight" => {
             let size = get_arg::<f32>(ctx, 2);

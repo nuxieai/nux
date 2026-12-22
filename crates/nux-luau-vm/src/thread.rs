@@ -324,7 +324,8 @@ impl Core {
         let from = self.current;
         let c_calls = self.exec.c_calls;
         if c_calls >= self.limits.max_c_calls {
-            let throw = self.throw_string(b"C stack overflow", ErrorKind::Runtime);
+            let err = self.throw_string(b"C stack overflow", ErrorKind::Runtime);
+            let throw = self.take_throw(err);
             return self.ready_requester(Outcome::Err(throw));
         }
         // C++ `auxresume`'s `lua_checkstack(co, narg)`, in the resumer.
@@ -1012,7 +1013,7 @@ impl Core {
     pub(crate) fn thread_failed(&mut self, throw: Throw) -> VmResult<()> {
         let co = self.current;
         let Some(resumer) = self.heap.thread(co).resumer else {
-            return Err(throw);
+            return Err(self.raise_throw(throw));
         };
         {
             let thread = self.heap.thread_mut(co);

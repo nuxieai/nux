@@ -37,9 +37,8 @@ use primer_plan::{
 };
 
 use crate::effect::{CommandValue, DropExit, ObjectRef, Write};
-use crate::eval::{Budget, Trip, TripKind, trip};
+use crate::eval::{Budget, RunResult, TripKind};
 use crate::event::{Key, Moment, Step};
-use crate::fault::{Body, Fault};
 use crate::view::{CarryCurveKey, CarryDefKey, CarryDefs, CarryTrack, CarryTrackKey, CarryValue, ComponentView, LiveMotion, MAX_CARRY_DEFS, Nested, Tree};
 
 /// `EventBase::TYPE_KEY` in the Rive schema.
@@ -133,13 +132,12 @@ pub(crate) fn object_ref(
     start: Option<u32>,
     mut object: ObjectId,
     budget: &mut Budget,
-) -> Result<Option<ObjectRef>, Fault> {
+) -> RunResult<Option<ObjectRef>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let max_depth = plan.limits().max_view_depth as usize;
     let mut cur = start;
     for _ in 0..=max_depth {
-        budget.spend(1, 0).map_err(view_fault)?;
+        budget.spend_view(1)?;
         let Some(component) = tree.component(cur) else { return Ok(None) };
         let Some(state) = tree.state(cur) else { return Ok(None) };
         if let Some((element, position)) = plan.made_object(component, object) {
@@ -162,7 +160,7 @@ pub(crate) fn object_ref(
         object = region.object;
         cur = parent;
     }
-    Err(Fault::mismatch())
+    Err(budget.fail_mismatch())
 }
 
 /// What a seat belongs to: the content of a region's created arms, by the
@@ -211,14 +209,13 @@ fn collect_places(
     after_filter: Option<Option<ObjectId>>,
     limit_order: Option<u32>,
     budget: &mut Budget,
-) -> Result<Vec<(u32, Place)>, Fault> {
+) -> RunResult<Vec<(u32, Place)>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-    let component = tree.component(node).ok_or_else(Fault::mismatch)?;
-    let state = tree.state(node).ok_or_else(Fault::mismatch)?;
-    let comp_row = t.components.get(component.index()).ok_or_else(Fault::mismatch)?;
-    let regions = t.regions_of(component).ok_or_else(Fault::mismatch)?;
-    budget.spend(seat_cost(plan, component).max(1), 0).map_err(view_fault)?;
+    let component = tree.component(node).ok_or_else(|| budget.fail_mismatch())?;
+    let state = tree.state(node).ok_or_else(|| budget.fail_mismatch())?;
+    let comp_row = t.components.get(component.index()).ok_or_else(|| budget.fail_mismatch())?;
+    let regions = t.regions_of(component).ok_or_else(|| budget.fail_mismatch())?;
+    budget.spend_view(seat_cost(plan, component).max(1))?;
 
     let mut places: Vec<(u32, Place)> = Vec::new();
     let matches_filter = |other: Seat| -> bool {
@@ -279,7 +276,7 @@ fn collect_places(
 
     let count = u32::try_from(places.len()).unwrap_or(u32::MAX);
     let log = u32::BITS.saturating_sub(count.leading_zeros()).saturating_add(1);
-    budget.spend(count.saturating_mul(log), 0).map_err(view_fault)?;
+    budget.spend_view(count.saturating_mul(log))?;
     primer_plan::compact_sort::sort_by_key(&mut places, |(order, _)| *order);
     Ok(places)
 }
@@ -297,16 +294,15 @@ fn last_before(
     limit_order: Option<u32>,
     for_create: bool,
     budget: &mut Budget,
-) -> Result<Option<u64>, Fault> {
+) -> RunResult<Option<u64>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let initial = collect_places(plan, tree, start_node, holder, after_filter, limit_order, budget)?;
     if initial.is_empty() {
         return Ok(None);
     }
     let mut frames: Vec<Frame> = vec![Frame { node: start_node, places: initial }];
     while let Some(frame) = frames.last_mut() {
-        budget.spend(1, 0).map_err(view_fault)?;
+        budget.spend_view(1)?;
         let Some((_, place)) = frame.places.pop() else {
             frames.pop();
             continue;
@@ -314,21 +310,21 @@ fn last_before(
         let here = frame.node;
         match place {
             Place::Element(element) => {
-                let state = tree.state(here).ok_or_else(Fault::mismatch)?;
+                let state = tree.state(here).ok_or_else(|| budget.fail_mismatch())?;
                 let id = state
                     .made_with
                     .and_then(|base| plan.instance_place(element).and_then(|before| base.checked_add(before)))
-                    .ok_or_else(Fault::mismatch)?;
+                    .ok_or_else(|| budget.fail_mismatch())?;
                 return Ok(Some(id));
             }
             Place::Arm(j) => {
-                let component = tree.component(here).ok_or_else(Fault::mismatch)?;
-                let state = tree.state(here).ok_or_else(Fault::mismatch)?;
-                let region = t.regions_of(component).and_then(|r| r.get(j)).ok_or_else(Fault::mismatch)?;
-                let arm_pos = state.showing.get(j).copied().flatten().ok_or_else(Fault::mismatch)?;
-                let arm = region.arms.nth(arm_pos).ok_or_else(Fault::mismatch)?;
-                let base = state.made.get(j).copied().flatten().ok_or_else(Fault::mismatch)?;
-                let id = base.checked_add(plan.arm_last_root(arm)).ok_or_else(Fault::mismatch)?;
+                let component = tree.component(here).ok_or_else(|| budget.fail_mismatch())?;
+                let state = tree.state(here).ok_or_else(|| budget.fail_mismatch())?;
+                let region = t.regions_of(component).and_then(|r| r.get(j)).ok_or_else(|| budget.fail_mismatch())?;
+                let arm_pos = state.showing.get(j).copied().flatten().ok_or_else(|| budget.fail_mismatch())?;
+                let arm = region.arms.nth(arm_pos).ok_or_else(|| budget.fail_mismatch())?;
+                let base = state.made.get(j).copied().flatten().ok_or_else(|| budget.fail_mismatch())?;
+                let id = base.checked_add(plan.arm_last_root(arm)).ok_or_else(|| budget.fail_mismatch())?;
                 return Ok(Some(id));
             }
             Place::Placed(region_id, arm_pos) => {
@@ -341,7 +337,7 @@ fn last_before(
                     }
                 }
                 if frames.len() > plan.limits().max_view_depth as usize {
-                    return Err(Fault::mismatch());
+                    return Err(budget.fail_mismatch());
                 }
                 let Some(child) = tree.child_for(here, region_id, arm_pos, budget)? else {
                     continue;
@@ -372,7 +368,7 @@ fn last_before(
             }
             Place::Node(child) => {
                 if frames.len() > plan.limits().max_view_depth as usize {
-                    return Err(Fault::mismatch());
+                    return Err(budget.fail_mismatch());
                 }
                 let child_places = collect_places(plan, tree, Some(child), ObjectId(0), None, None, budget)?;
                 if !child_places.is_empty() {
@@ -389,16 +385,15 @@ fn last_before(
 
 /// The last live top-level box id of placed instance `node` (`ObjectId(0)`),
 /// if any.
-pub(crate) fn last_top_root(plan: &Plan, tree: &Tree, node: u32, budget: &mut Budget) -> Result<Option<u64>, Fault> {
+pub(crate) fn last_top_root(plan: &Plan, tree: &Tree, node: u32, budget: &mut Budget) -> RunResult<Option<u64>> {
     last_before(plan, tree, Some(node), ObjectId(0), None, None, false, budget)
 }
 
 /// Every live top-level box id of placed instance `node` (`ObjectId(0)`), in
 /// final child order, descending iteratively into nested placed instances and
 /// placed `for` rows (bounded by `MAX_VIEW_DEPTH` and charged to `budget`).
-pub(crate) fn live_top_roots(plan: &Plan, tree: &Tree, node: u32, budget: &mut Budget) -> Result<Vec<u64>, Fault> {
+pub(crate) fn live_top_roots(plan: &Plan, tree: &Tree, node: u32, budget: &mut Budget) -> RunResult<Vec<u64>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let mut initial = collect_places(plan, tree, Some(node), ObjectId(0), None, None, budget)?;
     if initial.is_empty() {
         return Ok(Vec::new());
@@ -411,7 +406,7 @@ pub(crate) fn live_top_roots(plan: &Plan, tree: &Tree, node: u32, budget: &mut B
         places: initial,
     }];
     while let Some(frame) = frames.last_mut() {
-        budget.spend(1, 0).map_err(view_fault)?;
+        budget.spend_view(1)?;
         let Some((_, place)) = frame.places.pop() else {
             frames.pop();
             continue;
@@ -419,33 +414,33 @@ pub(crate) fn live_top_roots(plan: &Plan, tree: &Tree, node: u32, budget: &mut B
         let here = frame.node;
         match place {
             Place::Element(element) => {
-                let state = tree.state(here).ok_or_else(Fault::mismatch)?;
+                let state = tree.state(here).ok_or_else(|| budget.fail_mismatch())?;
                 let id = state
                     .made_with
                     .and_then(|base| plan.instance_place(element).and_then(|before| base.checked_add(before)))
-                    .ok_or_else(Fault::mismatch)?;
+                    .ok_or_else(|| budget.fail_mismatch())?;
                 out.push(id);
             }
             Place::Arm(j) => {
-                let component = tree.component(here).ok_or_else(Fault::mismatch)?;
-                let state = tree.state(here).ok_or_else(Fault::mismatch)?;
-                let region = t.regions_of(component).and_then(|r| r.get(j)).ok_or_else(Fault::mismatch)?;
-                let arm_pos = state.showing.get(j).copied().flatten().ok_or_else(Fault::mismatch)?;
-                let arm = region.arms.nth(arm_pos).ok_or_else(Fault::mismatch)?;
-                let base = state.made.get(j).copied().flatten().ok_or_else(Fault::mismatch)?;
+                let component = tree.component(here).ok_or_else(|| budget.fail_mismatch())?;
+                let state = tree.state(here).ok_or_else(|| budget.fail_mismatch())?;
+                let region = t.regions_of(component).and_then(|r| r.get(j)).ok_or_else(|| budget.fail_mismatch())?;
+                let arm_pos = state.showing.get(j).copied().flatten().ok_or_else(|| budget.fail_mismatch())?;
+                let arm = region.arms.nth(arm_pos).ok_or_else(|| budget.fail_mismatch())?;
+                let base = state.made.get(j).copied().flatten().ok_or_else(|| budget.fail_mismatch())?;
                 for element in plan.arm_content(arm) {
                     if matches!(t.elements.get(element.index()).map(|row| row.at), Some(ElementAt::Arm(_))) {
                         let id = plan
                             .element_place(*element)
                             .and_then(|(_, before)| base.checked_add(before))
-                            .ok_or_else(Fault::mismatch)?;
+                            .ok_or_else(|| budget.fail_mismatch())?;
                         out.push(id);
                     }
                 }
             }
             Place::Placed(region_id, arm_pos) => {
                 if frames.len() > plan.limits().max_view_depth as usize {
-                    return Err(Fault::mismatch());
+                    return Err(budget.fail_mismatch());
                 }
                 let Some(child) = tree.child_for(here, region_id, arm_pos, budget)? else {
                     continue;
@@ -468,7 +463,7 @@ pub(crate) fn live_top_roots(plan: &Plan, tree: &Tree, node: u32, budget: &mut B
             }
             Place::Node(child) => {
                 if frames.len() > plan.limits().max_view_depth as usize {
-                    return Err(Fault::mismatch());
+                    return Err(budget.fail_mismatch());
                 }
                 let mut child_places = collect_places(plan, tree, Some(child), ObjectId(0), None, None, budget)?;
                 if !child_places.is_empty() {
@@ -500,7 +495,7 @@ pub(crate) fn after_for_create(
     start: Option<u32>,
     seated: Seated,
     budget: &mut Budget,
-) -> Result<Option<ObjectRef>, Fault> {
+) -> RunResult<Option<ObjectRef>> {
     after_impl(plan, tree, start, seated, true, budget)
 }
 
@@ -510,7 +505,7 @@ pub(crate) fn after_for_move(
     start: Option<u32>,
     seated: Seated,
     budget: &mut Budget,
-) -> Result<Option<ObjectRef>, Fault> {
+) -> RunResult<Option<ObjectRef>> {
     after_impl(plan, tree, start, seated, false, budget)
 }
 
@@ -521,9 +516,9 @@ fn after_impl(
     seated: Seated,
     for_create: bool,
     budget: &mut Budget,
-) -> Result<Option<ObjectRef>, Fault> {
+) -> RunResult<Option<ObjectRef>> {
     let t = plan.tables();
-    let start_component = tree.component(start).ok_or_else(Fault::mismatch)?;
+    let start_component = tree.component(start).ok_or_else(|| budget.fail_mismatch())?;
     let (mut holder, mut seat) = match seated {
         Seated::Region(k) => {
             let Some(region) = t.regions_of(start_component).and_then(|regions| regions.get(k)) else {
@@ -589,7 +584,7 @@ fn after_impl(
         }
         return Ok(None);
     }
-    Err(Fault::mismatch())
+    Err(budget.fail_mismatch())
 }
 
 /// What one place scan walks: the component's regions and the content made
@@ -635,18 +630,17 @@ pub(crate) fn show(
     k: usize,
     arm: ArmId,
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-    let component = tree.component(owner).ok_or_else(Fault::mismatch)?;
+    let component = tree.component(owner).ok_or_else(|| budget.fail_mismatch())?;
     let elements = plan.arm_content(arm);
-    let root = elements.first().copied().ok_or_else(Fault::mismatch)?;
+    let root = elements.first().copied().ok_or_else(|| budget.fail_mismatch())?;
     let size = plan.content_size(arm);
     let base = tree.next_id;
-    let next = base.checked_add(size).ok_or_else(|| view_fault(trip(0, TripKind::IdsRanOut)))?;
-    let regions = t.regions_of(component).ok_or_else(Fault::mismatch)?;
-    let holder = regions.get(k).ok_or_else(Fault::mismatch)?.object;
-    let parent = object_ref(plan, tree, owner, holder, budget)?.ok_or_else(Fault::mismatch)?;
+    let next = base.checked_add(size).ok_or_else(|| budget.fail_view(TripKind::IdsRanOut))?;
+    let regions = t.regions_of(component).ok_or_else(|| budget.fail_mismatch())?;
+    let holder = regions.get(k).ok_or_else(|| budget.fail_mismatch())?.object;
+    let parent = object_ref(plan, tree, owner, holder, budget)?.ok_or_else(|| budget.fail_mismatch())?;
     let first_after = after_for_create(plan, tree, owner, Seated::Region(k), budget)?;
     tree.next_id = next;
     if let Some(slot) = tree.state_mut(owner).and_then(|state| state.made.get_mut(k)) {
@@ -676,26 +670,22 @@ pub(crate) fn show(
         let component_roots = plan.instance_roots(component);
         for (idx, &placing) in placing_arms.iter().enumerate() {
             let outer = placing_arms.get(idx.saturating_add(1)..).unwrap_or(&[]);
-            let site = t.site_constants_of(placing).ok_or_else(Fault::mismatch)?;
-            budget
-                .spend(u32::try_from(site.len()).unwrap_or(u32::MAX), 0)
-                .map_err(view_fault)?;
+            let site = t.site_constants_of(placing).ok_or_else(|| budget.fail_mismatch())?;
+            budget.spend_view(u32::try_from(site.len()).unwrap_or(u32::MAX))?;
             for sc in site {
-                if super::view::any_site_overrides(plan, outer, sc.root, sc.position, sc.property, budget).map_err(view_fault)? {
+                if super::view::any_site_overrides(plan, outer, sc.root, sc.position, sc.property, budget)? {
                     continue;
                 }
-                let root_el = *component_roots.get(sc.root as usize).ok_or_else(Fault::mismatch)?;
+                let root_el = *component_roots.get(sc.root as usize).ok_or_else(|| budget.fail_mismatch())?;
                 let Some(first) = first_of(root_el) else {
                     continue;
                 };
                 let id = first
                     .checked_add(u64::from(sc.position))
-                    .ok_or_else(Fault::mismatch)?;
-                let value = command_value(t, &sc.value, None)?;
+                    .ok_or_else(|| budget.fail_mismatch())?;
+                let value = budget.need(command_value(t, &sc.value, None))?;
                 let bytes = command_value_bytes(&value);
-                budget
-                    .spend(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)), 0)
-                    .map_err(view_fault)?;
+                budget.spend_view(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)))?;
                 writes.push(Write::SetId {
                     at: at_owned.clone(),
                     id,
@@ -725,17 +715,16 @@ pub(crate) fn start(
     tree: &mut Tree,
     owner: Option<u32>,
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-    let component = tree.component(owner).ok_or_else(Fault::mismatch)?;
+    let component = tree.component(owner).ok_or_else(|| budget.fail_mismatch())?;
     let elements = plan.instance_content(component);
     if elements.is_empty() {
         return Ok(Vec::new());
     }
     let size = plan.instance_size(component);
     let base = tree.next_id;
-    let next = base.checked_add(size).ok_or_else(|| view_fault(trip(0, TripKind::IdsRanOut)))?;
+    let next = base.checked_add(size).ok_or_else(|| budget.fail_view(TripKind::IdsRanOut))?;
     tree.next_id = next;
     if let Some(state) = tree.state_mut(owner) {
         state.made_with = Some(base);
@@ -754,13 +743,13 @@ pub(crate) fn start(
         let Some(ElementAt::Instance { holder, seat }) = t.elements.get(element.index()).map(|row| row.at) else {
             continue;
         };
-        let parent = object_ref(plan, tree, owner, holder, budget)?.ok_or_else(Fault::mismatch)?;
+        let parent = object_ref(plan, tree, owner, holder, budget)?.ok_or_else(|| budget.fail_mismatch())?;
         let root_id = plan.instance_place(*element).and_then(|before| base.checked_add(before));
         let first_after = if regions_empty
             && let Some(&(prev_order, prev_root_id)) = last_root_by_group.get(&(holder, seat.after))
             && seat.order > prev_order
         {
-            budget.spend(1, 0).map_err(view_fault)?;
+            budget.spend_view(1)?;
             Some(ObjectRef::Id(prev_root_id))
         } else {
             after_for_create(plan, tree, owner, Seated::Element(*element), budget)?
@@ -785,26 +774,22 @@ pub(crate) fn start(
         let component_roots = plan.instance_roots(component);
         for (idx, &arm) in placing_arms.iter().enumerate() {
             let outer = placing_arms.get(idx.saturating_add(1)..).unwrap_or(&[]);
-            let site = t.site_constants_of(arm).ok_or_else(Fault::mismatch)?;
-            budget
-                .spend(u32::try_from(site.len()).unwrap_or(u32::MAX), 0)
-                .map_err(view_fault)?;
+            let site = t.site_constants_of(arm).ok_or_else(|| budget.fail_mismatch())?;
+            budget.spend_view(u32::try_from(site.len()).unwrap_or(u32::MAX))?;
             for sc in site {
-                if super::view::any_site_overrides(plan, outer, sc.root, sc.position, sc.property, budget).map_err(view_fault)? {
+                if super::view::any_site_overrides(plan, outer, sc.root, sc.position, sc.property, budget)? {
                     continue;
                 }
-                let root_el = *component_roots.get(sc.root as usize).ok_or_else(Fault::mismatch)?;
+                let root_el = *component_roots.get(sc.root as usize).ok_or_else(|| budget.fail_mismatch())?;
                 let Some(first) = first_of(root_el) else {
                     continue;
                 };
                 let id = first
                     .checked_add(u64::from(sc.position))
-                    .ok_or_else(Fault::mismatch)?;
-                let value = command_value(t, &sc.value, None)?;
+                    .ok_or_else(|| budget.fail_mismatch())?;
+                let value = budget.need(command_value(t, &sc.value, None))?;
                 let bytes = command_value_bytes(&value);
-                budget
-                    .spend(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)), 0)
-                    .map_err(view_fault)?;
+                budget.spend_view(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)))?;
                 writes.push(Write::SetId {
                     at: at_owned.clone(),
                     id,
@@ -835,29 +820,26 @@ fn ensure_exit_def(
     exit_id: ExitAnimationId,
     (at, path_cost): (&[Step], u32),
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let ab_owner = tree.artboard_owner(t, owner);
     if let Some(state) = tree.state(ab_owner) {
-        budget
-            .spend(u32::try_from(state.exit_defs.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(state.exit_defs.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         if state.exit_defs.iter().any(|(id, _)| *id == exit_id) {
             return Ok(Vec::new());
         }
     }
-    let exit_row = t.exit_animations.get(exit_id.index()).ok_or_else(Fault::mismatch)?;
-    let objects = t.exit_objects_of(exit_id).ok_or_else(Fault::mismatch)?;
+    let exit_row = t.exit_animations.get(exit_id.index()).ok_or_else(|| budget.fail_mismatch())?;
+    let objects = t.exit_objects_of(exit_id).ok_or_else(|| budget.fail_mismatch())?;
     let count = u64::from(exit_row.objects.len);
     let def_base = tree.next_id;
-    let next = def_base.checked_add(count).ok_or_else(|| view_fault(trip(0, TripKind::IdsRanOut)))?;
+    let next = def_base.checked_add(count).ok_or_else(|| budget.fail_view(TripKind::IdsRanOut))?;
     tree.next_id = next;
-    let def_id = def_base.checked_add(u64::from(exit_row.definition)).ok_or_else(Fault::mismatch)?;
+    let def_id = def_base.checked_add(u64::from(exit_row.definition)).ok_or_else(|| budget.fail_mismatch())?;
     let mut creates = Vec::with_capacity(objects.len());
     let mut sets = Vec::new();
     for (position, obj) in (0u32..).zip(objects) {
-        budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+        budget.spend_view(path_cost.saturating_add(1))?;
         let id = def_base.saturating_add(u64::from(position));
         creates.push(Write::Create {
             at: at.to_vec(),
@@ -867,12 +849,10 @@ fn ensure_exit_def(
             after: None,
         });
         let row_number = exit_row.objects.start.saturating_add(position);
-        for constant in t.exit_constants_of(row_number).ok_or_else(Fault::mismatch)? {
-            let value = command_value(t, &constant.value, Some((def_base, &[])))?;
+        for constant in t.exit_constants_of(row_number).ok_or_else(|| budget.fail_mismatch())? {
+            let value = budget.need(command_value(t, &constant.value, Some((def_base, &[]))))?;
             let bytes = command_value_bytes(&value);
-            budget
-                .spend(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)))?;
             sets.push(Write::SetId {
                 at: at.to_vec(),
                 id,
@@ -900,7 +880,7 @@ pub(crate) fn drop_exit_for_arm(
     first: u64,
     exit_defs: &[(ExitAnimationId, u64)],
     budget: &mut Budget,
-) -> Result<Option<DropExit>, Fault> {
+) -> RunResult<Option<DropExit>> {
     let Some(root) = plan.arm_content(arm).first().copied() else {
         return Ok(None);
     };
@@ -921,25 +901,20 @@ fn drop_exit_for_element(
     first_of: &dyn Fn(ElementId) -> Option<u64>,
     exit_defs: &[(ExitAnimationId, u64)],
     budget: &mut Budget,
-) -> Result<Option<DropExit>, Fault> {
+) -> RunResult<Option<DropExit>> {
     let Some(exit_id) = plan.element_exit(element) else {
         return Ok(None);
     };
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-    budget
-        .spend(u32::try_from(exit_defs.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-        .map_err(view_fault)?;
+    budget.spend_view(u32::try_from(exit_defs.len()).unwrap_or(u32::MAX).saturating_add(1))?;
     let Some(definition) = exit_defs.iter().find(|(id, _)| *id == exit_id).map(|(_, def)| *def) else {
         return Ok(None);
     };
-    let targets_rows = plan.tables().exit_targets_of(exit_id).ok_or_else(Fault::mismatch)?;
-    budget
-        .spend(u32::try_from(targets_rows.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-        .map_err(view_fault)?;
+    let targets_rows = plan.tables().exit_targets_of(exit_id).ok_or_else(|| budget.fail_mismatch())?;
+    budget.spend_view(u32::try_from(targets_rows.len()).unwrap_or(u32::MAX).saturating_add(1))?;
     let mut targets = Vec::with_capacity(targets_rows.len());
     for row in targets_rows {
-        let base = first_of(row.element).ok_or_else(Fault::mismatch)?;
-        let id = base.checked_add(u64::from(row.position)).ok_or_else(Fault::mismatch)?;
+        let base = first_of(row.element).ok_or_else(|| budget.fail_mismatch())?;
+        let id = base.checked_add(u64::from(row.position)).ok_or_else(|| budget.fail_mismatch())?;
         targets.push(id);
     }
     Ok(Some(DropExit { definition, targets }))
@@ -949,26 +924,23 @@ fn drop_exit_for_element(
 /// the element's first object id (plus any cached parentless definition ids by
 /// local position) when `EngineValue::Object` is allowed, or `None` for a
 /// `site_constants` row where `EngineValue::Object` is refused.
-fn command_value(t: &Tables, value: &EngineValue, first: Option<(u64, &[Option<u64>])>) -> Result<CommandValue, Fault> {
+fn command_value(t: &Tables, value: &EngineValue, first: Option<(u64, &[Option<u64>])>) -> Option<CommandValue> {
     match value {
-        EngineValue::Number(n) => Ok(CommandValue::Number(*n)),
-        EngineValue::Unsigned(n) => Ok(CommandValue::Unsigned(*n)),
-        EngineValue::Bool(b) => Ok(CommandValue::Bool(*b)),
-        EngineValue::Color(c) => Ok(CommandValue::Color(*c)),
-        EngineValue::Text(s) => Ok(CommandValue::Text(t.string(*s).ok_or_else(Fault::mismatch)?.to_owned())),
-        EngineValue::Asset(s) => Ok(CommandValue::Asset(t.string(*s).ok_or_else(Fault::mismatch)?.to_owned())),
-        EngineValue::Bytes(bytes) => Ok(CommandValue::Bytes(bytes.clone())),
+        EngineValue::Number(n) => Some(CommandValue::Number(*n)),
+        EngineValue::Unsigned(n) => Some(CommandValue::Unsigned(*n)),
+        EngineValue::Bool(b) => Some(CommandValue::Bool(*b)),
+        EngineValue::Color(c) => Some(CommandValue::Color(*c)),
+        EngineValue::Text(s) => Some(CommandValue::Text(t.string(*s)?.to_owned())),
+        EngineValue::Asset(s) => Some(CommandValue::Asset(t.string(*s)?.to_owned())),
+        EngineValue::Bytes(bytes) => Some(CommandValue::Bytes(bytes.clone())),
         EngineValue::Object(at) => {
-            let Some((base, parentless)) = first else {
-                return Err(Fault::mismatch());
-            };
+            let (base, parentless) = first?;
             let resolved = parentless
                 .get(*at as usize)
                 .copied()
                 .flatten()
-                .or_else(|| base.checked_add(u64::from(*at)))
-                .ok_or_else(Fault::mismatch)?;
-            Ok(CommandValue::Id(resolved))
+                .or_else(|| base.checked_add(u64::from(*at)))?;
+            Some(CommandValue::Id(resolved))
         }
     }
 }
@@ -1001,9 +973,8 @@ fn make(
     roots: &[(ElementId, ObjectRef, Option<ObjectRef>)],
     (at, path_cost): (&[Step], u32),
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     // The last child made so far under each object of the content, by its
     // id less `base`.
     let mut last: Vec<Option<u64>> = vec![None; usize::try_from(size).unwrap_or(usize::MAX).min(t.element_objects.len())];
@@ -1011,14 +982,14 @@ fn make(
     let mut creates = Vec::new();
     let mut sets = Vec::new();
     for element in elements {
-        let row = t.elements.get(element.index()).ok_or_else(Fault::mismatch)?;
-        let first = first_of(*element).ok_or_else(Fault::mismatch)?;
-        let rows = t.element_objects_of(*element).ok_or_else(Fault::mismatch)?;
+        let row = t.elements.get(element.index()).ok_or_else(|| budget.fail_mismatch())?;
+        let first = first_of(*element).ok_or_else(|| budget.fail_mismatch())?;
+        let rows = t.element_objects_of(*element).ok_or_else(|| budget.fail_mismatch())?;
         let root_idx = (!placing_arms.is_empty()).then(|| plan.instance_root_index(*element)).flatten();
         let root = match row.at {
             ElementAt::Arm(_) | ElementAt::Instance { .. } => match roots.next() {
                 Some((root, parent, after)) if root == element => Some((*parent, *after)),
-                _ => return Err(Fault::mismatch()),
+                _ => return Err(budget.fail_mismatch()),
             },
             ElementAt::Under { .. } => None,
         };
@@ -1031,14 +1002,12 @@ fn make(
         for (position, object) in (0u32..).zip(rows) {
             if position > 0 && object.parent.is_none() {
                 let def_key = ElementObjectId(row.objects.start.saturating_add(position));
-                let ab_state = tree.state_mut(ab_owner).ok_or_else(Fault::mismatch)?;
-                budget
-                    .spend(u32::try_from(ab_state.shared_defs.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-                    .map_err(view_fault)?;
+                let ab_state = tree.state_mut(ab_owner).ok_or_else(|| budget.fail_mismatch())?;
+                budget.spend_view(u32::try_from(ab_state.shared_defs.len()).unwrap_or(u32::MAX).saturating_add(1))?;
                 let pos_idx = position as usize;
                 match ab_state.shared_defs.binary_search_by_key(&def_key, |(k, _)| *k) {
                     Ok(found) => {
-                        let cached_id = ab_state.shared_defs.get(found).ok_or_else(Fault::mismatch)?.1;
+                        let cached_id = ab_state.shared_defs.get(found).ok_or_else(|| budget.fail_mismatch())?.1;
                         if let Some(slot) = parentless_ids.get_mut(pos_idx) {
                             *slot = Some(cached_id);
                         }
@@ -1060,12 +1029,12 @@ fn make(
             if skip_create.get(position as usize).copied().unwrap_or(false) {
                 continue;
             }
-            budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+            budget.spend_view(path_cost.saturating_add(1))?;
             let id = first.saturating_add(u64::from(position));
             let (parent, after) = match (position, object.parent, row.at, root) {
                 (0, None, _, Some((parent, after))) => (Some(parent), after),
                 (0, None, ElementAt::Under { element, position }, None) => {
-                    let above = first_of(element).ok_or_else(Fault::mismatch)?.saturating_add(u64::from(position));
+                    let above = first_of(element).ok_or_else(|| budget.fail_mismatch())?.saturating_add(u64::from(position));
                     (Some(ObjectRef::Id(above)), slot(&mut last, base, above, id))
                 }
                 (pos, None, _, _) if pos > 0 => (None, None),
@@ -1073,7 +1042,7 @@ fn make(
                     let above = first.saturating_add(u64::from(parent));
                     (Some(ObjectRef::Id(above)), slot(&mut last, base, above, id))
                 }
-                _ => return Err(Fault::mismatch()),
+                _ => return Err(budget.fail_mismatch()),
             };
             creates.push(Write::Create {
                 at: at.to_vec(),
@@ -1083,22 +1052,20 @@ fn make(
                 after,
             });
             let row_number = row.objects.start.saturating_add(position);
-            for constant in t.constants_of(row_number).ok_or_else(Fault::mismatch)? {
+            for constant in t.constants_of(row_number).ok_or_else(|| budget.fail_mismatch())? {
                 if let Some(root_idx) = root_idx
-                    && super::view::any_site_overrides(plan, placing_arms, root_idx, position, constant.property, budget).map_err(view_fault)?
+                    && super::view::any_site_overrides(plan, placing_arms, root_idx, position, constant.property, budget)?
                 {
                     continue;
                 }
-                let mut value = command_value(t, &constant.value, Some((first, &parentless_ids)))?;
+                let mut value = budget.need(command_value(t, &constant.value, Some((first, &parentless_ids))))?;
                 if constant.property == PROP_PROP_TRANSITION_END_EVENT
                     && let CommandValue::Text(orig) = value
                 {
                     value = CommandValue::Text(format!("#t {first} {orig}"));
                 }
                 let bytes = command_value_bytes(&value);
-                budget
-                    .spend(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)), 0)
-                    .map_err(view_fault)?;
+                budget.spend_view(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)))?;
                 sets.push(Write::SetId {
                     at: at.to_vec(),
                     id,
@@ -1136,21 +1103,21 @@ pub(crate) fn ended(
     at: &[Step],
     exit_defs: &[(ExitAnimationId, u64)],
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
     let mut drops = end_follows(state, at);
     drops.extend(end_motions(state, at));
     if let Some(base) = state.made_with {
         let first_of = |element: ElementId| plan.instance_place(element).and_then(|before| base.checked_add(before));
         for element in plan.instance_content(component) {
-            if matches!(t.elements.get(element.index()).ok_or_else(Fault::mismatch)?.at, ElementAt::Instance { .. }) {
-                let id = first_of(*element).ok_or_else(Fault::mismatch)?;
+            if matches!(t.elements.get(element.index()).ok_or_else(|| budget.fail_mismatch())?.at, ElementAt::Instance { .. }) {
+                let id = first_of(*element).ok_or_else(|| budget.fail_mismatch())?;
                 let exit = drop_exit_for_element(plan, *element, &first_of, exit_defs, budget)?;
                 drops.push(Write::Drop { at: at.to_vec(), id, exit });
             }
         }
     }
-    let regions = t.regions_of(component).ok_or_else(Fault::mismatch)?;
+    let regions = t.regions_of(component).ok_or_else(|| budget.fail_mismatch())?;
     for ((region, made), showing) in regions.iter().zip(&state.made).zip(&state.showing) {
         if let (Some(id), None) = (made, plan.made_object(component, region.object)) {
             let exit = match showing.and_then(|arm| region.arms.nth(arm)) {
@@ -1174,11 +1141,12 @@ pub(crate) fn ended_keeping_instance_roots(
     component: ComponentId,
     state: &ComponentView,
     at: &[Step],
-) -> Result<Vec<Write>, Fault> {
+    budget: &mut Budget,
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
     let mut drops = end_follows(state, at);
     drops.extend(end_motions(state, at));
-    let regions = t.regions_of(component).ok_or_else(Fault::mismatch)?;
+    let regions = t.regions_of(component).ok_or_else(|| budget.fail_mismatch())?;
     for (region, made) in regions.iter().zip(&state.made) {
         let Some(id) = made else {
             continue;
@@ -1244,9 +1212,8 @@ pub(crate) fn emit_carry_easing_def(
     tracks: &[CarryTrack],
     timing: TimingHalf,
     budget: &mut Budget,
-) -> Result<Option<(u64, Vec<Option<ObjectRef>>, Vec<Write>)>, Fault> {
+) -> RunResult<Option<(u64, Vec<Option<ObjectRef>>, Vec<Write>)>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let ab_owner = tree.artboard_owner(t, owner);
     let (at, path_cost) = {
         let (path, cost) = tree.engine_path(owner);
@@ -1259,9 +1226,7 @@ pub(crate) fn emit_carry_easing_def(
     let mut target_ids: Vec<u64> = Vec::new();
     let mut grouped: Vec<Vec<&CarryTrack>> = Vec::new();
     for track in tracks {
-        budget
-            .spend(u32::try_from(target_ids.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(target_ids.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         if let Some(slot) = target_ids.iter().position(|&id| id == track.target) {
             if let Some(bucket) = grouped.get_mut(slot) {
                 bucket.push(track);
@@ -1275,9 +1240,9 @@ pub(crate) fn emit_carry_easing_def(
     for (slot_idx, bucket) in grouped.iter_mut().enumerate() {
         let b_len = u32::try_from(bucket.len()).unwrap_or(u32::MAX);
         let b_log = u32::BITS.saturating_sub(b_len.leading_zeros()).saturating_add(1);
-        budget.spend(b_len.saturating_mul(b_log).saturating_add(1), 0).map_err(view_fault)?;
+        budget.spend_view(b_len.saturating_mul(b_log).saturating_add(1))?;
         primer_plan::compact_sort::sort_by_key(bucket, |track| track.property);
-        let slot_u32 = u32::try_from(slot_idx).map_err(|_| Fault::mismatch())?;
+        let slot_u32 = u32::try_from(slot_idx).map_err(|_| budget.fail_mismatch())?;
         for track in bucket.iter() {
             key_tracks.push(CarryTrackKey::from_track(slot_u32, track));
         }
@@ -1291,12 +1256,12 @@ pub(crate) fn emit_carry_easing_def(
 
     // Check the artboard owner's pooled carry animation definitions first.
     let (cached_interp, cached_anim, cache_full) = {
-        let ab_state = tree.state(ab_owner).ok_or_else(Fault::mismatch)?;
+        let ab_state = tree.state(ab_owner).ok_or_else(|| budget.fail_mismatch())?;
         if let Some(cd) = ab_state.carry_defs.as_deref() {
             let n = u32::try_from(cd.animations.len()).unwrap_or(u32::MAX);
             let log = u32::BITS.saturating_sub(n.leading_zeros()).saturating_add(1);
             let k = u32::try_from(def_key.tracks.len()).unwrap_or(u32::MAX).saturating_add(1);
-            budget.spend(log.saturating_mul(k), 0).map_err(view_fault)?;
+            budget.spend_view(log.saturating_mul(k))?;
             let interp = cd
                 .interpolators
                 .binary_search_by_key(&curve_key, |(k, _)| *k)
@@ -1322,18 +1287,20 @@ pub(crate) fn emit_carry_easing_def(
     // Parts: optional 1 interpolator + 1 LinearAnimation + per target (1 KeyedObject + 3 parts per track).
     let base_parts: u64 = if cached_interp.is_some() { 1 } else { 2 };
     let part_count: u64 = base_parts
-        .saturating_add(u64::try_from(grouped.len()).map_err(|_| Fault::mismatch())?)
-        .saturating_add(u64::try_from(tracks.len()).map_err(|_| Fault::mismatch())?.saturating_mul(3));
+        .saturating_add(u64::try_from(grouped.len()).map_err(|_| budget.fail_mismatch())?)
+        .saturating_add(u64::try_from(tracks.len()).map_err(|_| budget.fail_mismatch())?.saturating_mul(3));
     let base = tree.next_id;
     let next = base
         .checked_add(part_count)
-        .ok_or_else(|| view_fault(trip(0, TripKind::IdsRanOut)))?;
+        .ok_or_else(|| budget.fail_view(TripKind::IdsRanOut))?;
     tree.next_id = next;
 
     let mut next_part = base;
-    let mut alloc = || -> Result<u64, Fault> {
+    let mut alloc = |budget: &mut Budget| -> RunResult<u64> {
         let id = next_part;
-        next_part = next_part.checked_add(1).ok_or_else(|| view_fault(trip(0, TripKind::IdsRanOut)))?;
+        next_part = next_part
+            .checked_add(1)
+            .ok_or_else(|| budget.fail_view(TripKind::IdsRanOut))?;
         Ok(id)
     };
     let mut creates: Vec<Write> = Vec::with_capacity(usize::try_from(part_count).unwrap_or(0));
@@ -1345,8 +1312,8 @@ pub(crate) fn emit_carry_easing_def(
     let interp_id = match cached_interp {
         Some(id) => id,
         None => {
-            let id = alloc()?;
-            budget.spend(set_cost.saturating_mul(5), 0).map_err(view_fault)?;
+            let id = alloc(budget)?;
+            budget.spend_view(set_cost.saturating_mul(5))?;
             match timing.curve {
                 TimingCurve::CubicBezier([x1, y1, x2, y2]) => {
                     creates.push(Write::Create {
@@ -1412,8 +1379,8 @@ pub(crate) fn emit_carry_easing_def(
     };
 
     // 2. LinearAnimation (fps = 1000, duration = duration_ms, speed = 1.0, oneShot).
-    let anim_id = alloc()?;
-    budget.spend(set_cost.saturating_mul(5), 0).map_err(view_fault)?;
+    let anim_id = alloc(budget)?;
+    budget.spend_view(set_cost.saturating_mul(5))?;
     creates.push(Write::Create {
         at: at.clone(),
         id: anim_id,
@@ -1437,9 +1404,9 @@ pub(crate) fn emit_carry_easing_def(
 
     // 3. KeyedObject -> KeyedProperty -> Start KeyFrame (cubic) + End KeyFrame (linear).
     for (slot_idx, slot_tracks) in grouped.into_iter().enumerate() {
-        let ko_id = alloc()?;
-        let slot_u32 = u32::try_from(slot_idx).map_err(|_| Fault::mismatch())?;
-        budget.spend(set_cost.saturating_mul(2), 0).map_err(view_fault)?;
+        let ko_id = alloc(budget)?;
+        let slot_u32 = u32::try_from(slot_idx).map_err(|_| budget.fail_mismatch())?;
+        budget.spend_view(set_cost.saturating_mul(2))?;
         creates.push(Write::Create {
             at: at.clone(),
             id: ko_id,
@@ -1454,10 +1421,10 @@ pub(crate) fn emit_carry_easing_def(
             value: CommandValue::Unsigned(slot_u32),
         });
         for track in slot_tracks {
-            let kp_id = alloc()?;
-            let kf0_id = alloc()?;
-            let kf1_id = alloc()?;
-            budget.spend(set_cost.saturating_mul(11), 0).map_err(view_fault)?;
+            let kp_id = alloc(budget)?;
+            let kf0_id = alloc(budget)?;
+            let kf1_id = alloc(budget)?;
+            budget.spend_view(set_cost.saturating_mul(11))?;
             creates.push(Write::Create {
                 at: at.clone(),
                 id: kp_id,
@@ -1484,7 +1451,7 @@ pub(crate) fn emit_carry_easing_def(
                     CommandValue::Color(a),
                     CommandValue::Color(b),
                 ),
-                _ => return Err(Fault::mismatch()),
+                _ => return Err(budget.fail_mismatch()),
             };
             creates.push(Write::Create {
                 at: at.clone(),
@@ -1547,20 +1514,16 @@ pub(crate) fn emit_carry_easing_def(
 
     // Record the shared interpolator and (up to `MAX_CARRY_DEFS`) the new
     // animation definition on the artboard owner for reuse on future carries.
-    let ab_state = tree.state_mut(ab_owner).ok_or_else(Fault::mismatch)?;
+    let ab_state = tree.state_mut(ab_owner).ok_or_else(|| budget.fail_mismatch())?;
     let cd = ab_state.carry_defs.get_or_insert_with(|| Box::new(CarryDefs::default()));
     if let Err(insert_at) = cd.interpolators.binary_search_by_key(&curve_key, |(k, _)| *k)
         && cd.interpolators.len() < MAX_CARRY_DEFS
     {
-        budget
-            .spend(u32::try_from(cd.interpolators.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(cd.interpolators.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         cd.interpolators.insert(insert_at, (curve_key, interp_id));
     }
     if cd.animations.len() < MAX_CARRY_DEFS {
-        budget
-            .spend(u32::try_from(cd.animations.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(cd.animations.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         if let Err(insert_at) = cd.animations.binary_search_by(|(existing, _)| existing.cmp(&def_key)) {
             cd.animations.insert(insert_at, (def_key, anim_id));
         }
@@ -1578,8 +1541,7 @@ pub(crate) fn emit_carry_easing_play(
     anim_id: u64,
     targets: Vec<Option<ObjectRef>>,
     budget: &mut Budget,
-) -> Result<(u64, Write), Fault> {
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+) -> RunResult<(u64, Write)> {
     let (at, path_cost) = {
         let (path, cost) = tree.engine_path(owner);
         (path.to_vec(), cost)
@@ -1587,15 +1549,10 @@ pub(crate) fn emit_carry_easing_play(
     let motion = tree.next_id;
     tree.next_id = motion
         .checked_add(1)
-        .ok_or_else(|| view_fault(trip(0, TripKind::IdsRanOut)))?;
-    budget
-        .spend(
-            path_cost
+        .ok_or_else(|| budget.fail_view(TripKind::IdsRanOut))?;
+    budget.spend_view(path_cost
                 .saturating_add(u32::try_from(targets.len()).unwrap_or(u32::MAX))
-                .saturating_add(1),
-            0,
-        )
-        .map_err(view_fault)?;
+                .saturating_add(1))?;
     Ok((
         motion,
         Write::Play {
@@ -1642,10 +1599,9 @@ pub(crate) fn ensure_motion_defs(
     tree: &mut Tree,
     owner: Option<u32>,
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-    let component = tree.component(owner).ok_or_else(Fault::mismatch)?;
+    let component = tree.component(owner).ok_or_else(|| budget.fail_mismatch())?;
     let first_motion = t.motions.partition_point(|row| row.component < component);
     let motions = t.motions_of(component);
     if motions.is_empty() {
@@ -1659,10 +1615,10 @@ pub(crate) fn ensure_motion_defs(
     };
     let mut writes = Vec::new();
     for (idx, motion) in motions.iter().enumerate() {
-        budget.spend(1, 0).map_err(view_fault)?;
-        let motion_id = MotionId(u32::try_from(first_motion.saturating_add(idx)).map_err(|_| Fault::mismatch())?);
+        budget.spend_view(1)?;
+        let motion_id = MotionId(u32::try_from(first_motion.saturating_add(idx)).map_err(|_| budget.fail_mismatch())?);
         let (active, live_base) = {
-            let state = tree.state(owner).ok_or_else(Fault::mismatch)?;
+            let state = tree.state(owner).ok_or_else(|| budget.fail_mismatch())?;
             let active = match motion.arm {
                 None => true,
                 Some(arm) => arm_made_showing(plan, state, arm),
@@ -1677,13 +1633,11 @@ pub(crate) fn ensure_motion_defs(
             // Already live (including after `carry` across pages): ensure
             // `(motion_id, def_base)` is recorded in the owning artboard's
             // sorted `motion_defs` so `settle`/`fits` accepts it cleanly.
-            let ab_state = tree.state_mut(ab_owner).ok_or_else(Fault::mismatch)?;
+            let ab_state = tree.state_mut(ab_owner).ok_or_else(|| budget.fail_mismatch())?;
             let log = u32::BITS.saturating_sub(ab_state.motion_defs.len().leading_zeros()).saturating_add(1);
-            budget.spend(log, 0).map_err(view_fault)?;
+            budget.spend_view(log)?;
             if let Err(pos) = ab_state.motion_defs.binary_search(&(motion_id, def_base)) {
-                budget
-                    .spend(u32::try_from(ab_state.motion_defs.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-                    .map_err(view_fault)?;
+                budget.spend_view(u32::try_from(ab_state.motion_defs.len()).unwrap_or(u32::MAX).saturating_add(1))?;
                 ab_state.motion_defs.insert(pos, (motion_id, def_base));
             }
             continue;
@@ -1693,16 +1647,16 @@ pub(crate) fn ensure_motion_defs(
             // Reuse any idle cached `(motion_id, base)` not currently claimed
             // by a live motion in this instance.
             let reused = {
-                let ab_state = tree.state(ab_owner).ok_or_else(Fault::mismatch)?;
+                let ab_state = tree.state(ab_owner).ok_or_else(|| budget.fail_mismatch())?;
                 let log = u32::BITS.saturating_sub(ab_state.motion_defs.len().leading_zeros()).saturating_add(1);
-                budget.spend(log, 0).map_err(view_fault)?;
+                budget.spend_view(log)?;
                 let start = ab_state.motion_defs.partition_point(|&(id, _)| id < motion_id);
                 let mut found = None;
                 for &(id, base) in ab_state.motion_defs.get(start..).unwrap_or(&[]) {
                     if id != motion_id {
                         break;
                     }
-                    budget.spend(1, 0).map_err(view_fault)?;
+                    budget.spend_view(1)?;
                     if !tree.used_event_defs.contains(&base) {
                         found = Some(base);
                         break;
@@ -1717,9 +1671,9 @@ pub(crate) fn ensure_motion_defs(
             }
         } else {
             let already_cached = {
-                let ab_state = tree.state(ab_owner).ok_or_else(Fault::mismatch)?;
+                let ab_state = tree.state(ab_owner).ok_or_else(|| budget.fail_mismatch())?;
                 let log = u32::BITS.saturating_sub(ab_state.motion_defs.len().leading_zeros()).saturating_add(1);
-                budget.spend(log, 0).map_err(view_fault)?;
+                budget.spend_view(log)?;
                 let start = ab_state.motion_defs.partition_point(|&(id, _)| id < motion_id);
                 ab_state.motion_defs.get(start).is_some_and(|&(id, _)| id == motion_id)
             };
@@ -1727,15 +1681,15 @@ pub(crate) fn ensure_motion_defs(
                 continue;
             }
         }
-        let parts = t.motion_parts_of(motion_id).ok_or_else(Fault::mismatch)?;
-        let part_count = u64::try_from(parts.len()).map_err(|_| Fault::mismatch())?;
+        let parts = t.motion_parts_of(motion_id).ok_or_else(|| budget.fail_mismatch())?;
+        let part_count = u64::try_from(parts.len()).map_err(|_| budget.fail_mismatch())?;
         let base = tree.next_id;
-        let next = base.checked_add(part_count).ok_or_else(|| view_fault(trip(0, TripKind::IdsRanOut)))?;
+        let next = base.checked_add(part_count).ok_or_else(|| budget.fail_view(TripKind::IdsRanOut))?;
         tree.next_id = next;
         let mut creates = Vec::with_capacity(parts.len());
         let mut sets = Vec::new();
         for (pos, part) in (0u32..).zip(parts) {
-            budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+            budget.spend_view(path_cost.saturating_add(1))?;
             let id = base.saturating_add(u64::from(pos));
             creates.push(Write::Create {
                 at: at.clone(),
@@ -1745,9 +1699,9 @@ pub(crate) fn ensure_motion_defs(
                 after: None,
             });
             let part_id = MotionPartId(motion.parts.start.saturating_add(pos));
-            let constants = t.motion_constants_of(part_id).ok_or_else(Fault::mismatch)?;
+            let constants = t.motion_constants_of(part_id).ok_or_else(|| budget.fail_mismatch())?;
             for constant in constants {
-                let mut value = command_value(t, &constant.value, Some((base, &[])))?;
+                let mut value = budget.need(command_value(t, &constant.value, Some((base, &[]))))?;
                 if per_instance
                     && part.kind == EVENT_BASE_TYPE_KEY
                     && constant.property == COMPONENT_NAME_PROPERTY_KEY
@@ -1756,9 +1710,7 @@ pub(crate) fn ensure_motion_defs(
                     value = CommandValue::Text(format!("#m {base} {orig}"));
                 }
                 let bytes = command_value_bytes(&value);
-                budget
-                    .spend(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)), 0)
-                    .map_err(view_fault)?;
+                budget.spend_view(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)))?;
                 sets.push(Write::SetId {
                     at: at.clone(),
                     id,
@@ -1770,10 +1722,8 @@ pub(crate) fn ensure_motion_defs(
         writes.append(&mut creates);
         writes.append(&mut sets);
         {
-            let ab_state = tree.state_mut(ab_owner).ok_or_else(Fault::mismatch)?;
-            budget
-                .spend(u32::try_from(ab_state.motion_defs.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-                .map_err(view_fault)?;
+            let ab_state = tree.state_mut(ab_owner).ok_or_else(|| budget.fail_mismatch())?;
+            budget.spend_view(u32::try_from(ab_state.motion_defs.len()).unwrap_or(u32::MAX).saturating_add(1))?;
             if let Err(pos) = ab_state.motion_defs.binary_search(&(motion_id, base)) {
                 ab_state.motion_defs.insert(pos, (motion_id, base));
             }
@@ -1796,11 +1746,10 @@ pub(crate) fn reconcile_motions(
     tree: &mut Tree,
     owner: Option<u32>,
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-    let component = tree.component(owner).ok_or_else(Fault::mismatch)?;
-    let comp_row = t.components.get(component.index()).ok_or_else(Fault::mismatch)?;
+    let component = tree.component(owner).ok_or_else(|| budget.fail_mismatch())?;
+    let comp_row = t.components.get(component.index()).ok_or_else(|| budget.fail_mismatch())?;
     let first_motion = t.motions.partition_point(|row| row.component < component);
     let motions = t.motions_of(component);
     if motions.is_empty() {
@@ -1814,10 +1763,10 @@ pub(crate) fn reconcile_motions(
     };
     let mut writes = Vec::new();
     for (idx, motion) in motions.iter().enumerate() {
-        budget.spend(1, 0).map_err(view_fault)?;
-        let motion_id = MotionId(u32::try_from(first_motion.saturating_add(idx)).map_err(|_| Fault::mismatch())?);
+        budget.spend_view(1)?;
+        let motion_id = MotionId(u32::try_from(first_motion.saturating_add(idx)).map_err(|_| budget.fail_mismatch())?);
         let (active, was_live) = {
-            let state = tree.state(owner).ok_or_else(Fault::mismatch)?;
+            let state = tree.state(owner).ok_or_else(|| budget.fail_mismatch())?;
             let active = match motion.arm {
                 None => true,
                 Some(arm) => arm_made_showing(plan, state, arm),
@@ -1827,7 +1776,7 @@ pub(crate) fn reconcile_motions(
         };
         if !active {
             if let Some(lm) = was_live {
-                budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                budget.spend_view(path_cost.saturating_add(1))?;
                 writes.push(Write::End { at: at.clone(), motion: lm.motion });
                 if let Some(slot) = tree.state_mut(owner).and_then(|s| s.live_motions.get_mut(idx)) {
                     *slot = None;
@@ -1835,33 +1784,33 @@ pub(crate) fn reconcile_motions(
             }
             continue;
         }
-        let target_rows = t.motion_targets_of(motion_id).ok_or_else(Fault::mismatch)?;
-        let input_rows = t.motion_inputs_of(motion_id).ok_or_else(Fault::mismatch)?;
+        let target_rows = t.motion_targets_of(motion_id).ok_or_else(|| budget.fail_mismatch())?;
+        let input_rows = t.motion_inputs_of(motion_id).ok_or_else(|| budget.fail_mismatch())?;
         match was_live {
             None => {
                 let per_instance = (is_placed || tree.shared_surface) && motion.has_events;
                 let def_base = if per_instance {
                     let log = u32::BITS.saturating_sub(tree.pending_motion_defs.len().leading_zeros()).saturating_add(1);
-                    budget.spend(log, 0).map_err(view_fault)?;
+                    budget.spend_view(log)?;
                     tree.pending_motion_defs
                         .get(&(owner, idx))
                         .copied()
-                        .ok_or_else(Fault::mismatch)?
+                        .ok_or_else(|| budget.fail_mismatch())?
                 } else {
-                    let ab_state = tree.state(ab_owner).ok_or_else(Fault::mismatch)?;
+                    let ab_state = tree.state(ab_owner).ok_or_else(|| budget.fail_mismatch())?;
                     let log = u32::BITS.saturating_sub(ab_state.motion_defs.len().leading_zeros()).saturating_add(1);
-                    budget.spend(log, 0).map_err(view_fault)?;
+                    budget.spend_view(log)?;
                     let start = ab_state.motion_defs.partition_point(|&(id, _)| id < motion_id);
                     ab_state
                         .motion_defs
                         .get(start)
                         .filter(|&&(id, _)| id == motion_id)
                         .map(|&(_, base)| base)
-                        .ok_or_else(Fault::mismatch)?
+                        .ok_or_else(|| budget.fail_mismatch())?
                 };
-                let definition = def_base.checked_add(u64::from(motion.definition)).ok_or_else(Fault::mismatch)?;
+                let definition = def_base.checked_add(u64::from(motion.definition)).ok_or_else(|| budget.fail_mismatch())?;
                 let targets = {
-                    let state = tree.state(owner).ok_or_else(Fault::mismatch)?;
+                    let state = tree.state(owner).ok_or_else(|| budget.fail_mismatch())?;
                     let mut out = Vec::with_capacity(target_rows.len());
                     for row in target_rows {
                         out.push(resolve_motion_target(plan, state, row.target, def_base));
@@ -1869,10 +1818,8 @@ pub(crate) fn reconcile_motions(
                     out
                 };
                 let motion_cmd = tree.next_id;
-                tree.next_id = motion_cmd.checked_add(1).ok_or_else(|| view_fault(trip(0, TripKind::IdsRanOut)))?;
-                budget
-                    .spend(path_cost.saturating_add(u32::try_from(targets.len()).unwrap_or(u32::MAX)).saturating_add(1), 0)
-                    .map_err(view_fault)?;
+                tree.next_id = motion_cmd.checked_add(1).ok_or_else(|| budget.fail_view(TripKind::IdsRanOut))?;
+                budget.spend_view(path_cost.saturating_add(u32::try_from(targets.len()).unwrap_or(u32::MAX)).saturating_add(1))?;
                 writes.push(Write::Play {
                     at: at.clone(),
                     motion: motion_cmd,
@@ -1880,7 +1827,7 @@ pub(crate) fn reconcile_motions(
                     targets: targets.clone(),
                 });
                 {
-                    let state = tree.state(owner).ok_or_else(Fault::mismatch)?;
+                    let state = tree.state(owner).ok_or_else(|| budget.fail_mismatch())?;
                     for mi in input_rows {
                         let Some(offset) = mi.input.0.checked_sub(comp_row.inputs.start) else { continue };
                         let value = match state.inputs.get(offset as usize).and_then(Option::as_ref) {
@@ -1888,8 +1835,8 @@ pub(crate) fn reconcile_motions(
                             Some(Value::Number(n)) => CommandValue::Number(n.get() as f32),
                             _ => continue,
                         };
-                        let input_cmd = def_base.checked_add(u64::from(mi.part)).ok_or_else(Fault::mismatch)?;
-                        budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                        let input_cmd = def_base.checked_add(u64::from(mi.part)).ok_or_else(|| budget.fail_mismatch())?;
+                        budget.spend_view(path_cost.saturating_add(1))?;
                         writes.push(Write::MotionInput {
                             at: at.clone(),
                             motion: motion_cmd,
@@ -1900,8 +1847,8 @@ pub(crate) fn reconcile_motions(
                 }
                 for &(fire_owner, fire_motion, part_pos) in &tree.pending_motion_fires {
                     if fire_owner == owner && fire_motion == motion_id {
-                        let input_cmd = def_base.checked_add(u64::from(part_pos)).ok_or_else(Fault::mismatch)?;
-                        budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                        let input_cmd = def_base.checked_add(u64::from(part_pos)).ok_or_else(|| budget.fail_mismatch())?;
+                        budget.spend_view(path_cost.saturating_add(1))?;
                         writes.push(Write::MotionFire {
                             at: at.clone(),
                             motion: motion_cmd,
@@ -1919,7 +1866,7 @@ pub(crate) fn reconcile_motions(
             }
             Some(lm) => {
                 let current_targets = {
-                    let state = tree.state(owner).ok_or_else(Fault::mismatch)?;
+                    let state = tree.state(owner).ok_or_else(|| budget.fail_mismatch())?;
                     let mut out = Vec::with_capacity(target_rows.len());
                     for row in target_rows {
                         out.push(resolve_motion_target(plan, state, row.target, lm.def_base));
@@ -1930,20 +1877,20 @@ pub(crate) fn reconcile_motions(
                     if cur != prev
                         && let Some(object) = *cur
                     {
-                        budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                        budget.spend_view(path_cost.saturating_add(1))?;
                         writes.push(Write::Bind {
                             at: at.clone(),
                             motion: lm.motion,
-                            slot: u32::try_from(slot).map_err(|_| Fault::mismatch())?,
+                            slot: u32::try_from(slot).map_err(|_| budget.fail_mismatch())?,
                             object,
                         });
                     }
                 }
                 {
-                    let state = tree.state(owner).ok_or_else(Fault::mismatch)?;
+                    let state = tree.state(owner).ok_or_else(|| budget.fail_mismatch())?;
                     let changed_log = u32::BITS.saturating_sub(tree.changed_inputs.len().leading_zeros()).saturating_add(1);
                     for mi in input_rows {
-                        budget.spend(changed_log, 0).map_err(view_fault)?;
+                        budget.spend_view(changed_log)?;
                         let Some(offset) = mi.input.0.checked_sub(comp_row.inputs.start) else { continue };
                         if !tree.changed_inputs.contains(&(owner, offset)) {
                             continue;
@@ -1953,8 +1900,8 @@ pub(crate) fn reconcile_motions(
                             Some(Value::Number(n)) => CommandValue::Number(n.get() as f32),
                             _ => continue,
                         };
-                        let input_cmd = lm.def_base.checked_add(u64::from(mi.part)).ok_or_else(Fault::mismatch)?;
-                        budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                        let input_cmd = lm.def_base.checked_add(u64::from(mi.part)).ok_or_else(|| budget.fail_mismatch())?;
+                        budget.spend_view(path_cost.saturating_add(1))?;
                         writes.push(Write::MotionInput {
                             at: at.clone(),
                             motion: lm.motion,
@@ -1965,8 +1912,8 @@ pub(crate) fn reconcile_motions(
                 }
                 for &(fire_owner, fire_motion, part_pos) in &tree.pending_motion_fires {
                     if fire_owner == owner && fire_motion == motion_id {
-                        let input_cmd = lm.def_base.checked_add(u64::from(part_pos)).ok_or_else(Fault::mismatch)?;
-                        budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                        let input_cmd = lm.def_base.checked_add(u64::from(part_pos)).ok_or_else(|| budget.fail_mismatch())?;
+                        budget.spend_view(path_cost.saturating_add(1))?;
                         writes.push(Write::MotionFire {
                             at: at.clone(),
                             motion: lm.motion,
@@ -2122,10 +2069,9 @@ pub(crate) fn ensure_follow_defs(
     tree: &mut Tree,
     owner: Option<u32>,
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-    let component = tree.component(owner).ok_or_else(Fault::mismatch)?;
+    let component = tree.component(owner).ok_or_else(|| budget.fail_mismatch())?;
     let first_follow = t.follows.partition_point(|row| row.component < component);
     let follows = t.follows_of(component);
     if follows.is_empty() {
@@ -2138,10 +2084,10 @@ pub(crate) fn ensure_follow_defs(
     };
     let mut writes = Vec::new();
     for (idx, follow) in follows.iter().enumerate() {
-        budget.spend(1, 0).map_err(view_fault)?;
-        let follow_id = FollowId(u32::try_from(first_follow.saturating_add(idx)).map_err(|_| Fault::mismatch())?);
+        budget.spend_view(1)?;
+        let follow_id = FollowId(u32::try_from(first_follow.saturating_add(idx)).map_err(|_| budget.fail_mismatch())?);
         let active = {
-            let state = tree.state(owner).ok_or_else(Fault::mismatch)?;
+            let state = tree.state(owner).ok_or_else(|| budget.fail_mismatch())?;
             match follow.arm {
                 None => true,
                 Some(arm) => arm_made_showing(plan, state, arm),
@@ -2151,24 +2097,22 @@ pub(crate) fn ensure_follow_defs(
             continue;
         }
         let already_cached = {
-            let ab_state = tree.state(ab_owner).ok_or_else(Fault::mismatch)?;
-            budget
-                .spend(u32::try_from(ab_state.follow_defs.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-                .map_err(view_fault)?;
+            let ab_state = tree.state(ab_owner).ok_or_else(|| budget.fail_mismatch())?;
+            budget.spend_view(u32::try_from(ab_state.follow_defs.len()).unwrap_or(u32::MAX).saturating_add(1))?;
             ab_state.follow_defs.binary_search_by_key(&follow_id, |(id, _)| *id).is_ok()
         };
         if already_cached {
             continue;
         }
-        let parts = t.follow_parts_of(follow_id).ok_or_else(Fault::mismatch)?;
-        let part_count = u64::try_from(parts.len()).map_err(|_| Fault::mismatch())?;
+        let parts = t.follow_parts_of(follow_id).ok_or_else(|| budget.fail_mismatch())?;
+        let part_count = u64::try_from(parts.len()).map_err(|_| budget.fail_mismatch())?;
         let base = tree.next_id;
-        let next = base.checked_add(part_count).ok_or_else(|| view_fault(trip(0, TripKind::IdsRanOut)))?;
+        let next = base.checked_add(part_count).ok_or_else(|| budget.fail_view(TripKind::IdsRanOut))?;
         tree.next_id = next;
         let mut creates = Vec::with_capacity(parts.len());
         let mut sets = Vec::new();
         for (pos, part) in (0u32..).zip(parts) {
-            budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+            budget.spend_view(path_cost.saturating_add(1))?;
             let id = base.saturating_add(u64::from(pos));
             creates.push(Write::Create {
                 at: at.clone(),
@@ -2178,13 +2122,11 @@ pub(crate) fn ensure_follow_defs(
                 after: None,
             });
             let part_id = FollowPartId(follow.parts.start.saturating_add(pos));
-            let constants = t.follow_constants_of(part_id).ok_or_else(Fault::mismatch)?;
+            let constants = t.follow_constants_of(part_id).ok_or_else(|| budget.fail_mismatch())?;
             for constant in constants {
-                let value = command_value(t, &constant.value, Some((base, &[])))?;
+                let value = budget.need(command_value(t, &constant.value, Some((base, &[]))))?;
                 let bytes = command_value_bytes(&value);
-                budget
-                    .spend(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)), 0)
-                    .map_err(view_fault)?;
+                budget.spend_view(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)))?;
                 sets.push(Write::SetId {
                     at: at.clone(),
                     id,
@@ -2195,8 +2137,8 @@ pub(crate) fn ensure_follow_defs(
         }
         writes.append(&mut creates);
         writes.append(&mut sets);
-        let anim_id = base.checked_add(u64::from(follow.animation)).ok_or_else(Fault::mismatch)?;
-        let ab_state = tree.state_mut(ab_owner).ok_or_else(Fault::mismatch)?;
+        let anim_id = base.checked_add(u64::from(follow.animation)).ok_or_else(|| budget.fail_mismatch())?;
+        let ab_state = tree.state_mut(ab_owner).ok_or_else(|| budget.fail_mismatch())?;
         let pos = ab_state.follow_defs.binary_search_by_key(&follow_id, |(id, _)| *id).unwrap_or_else(|p| p);
         ab_state.follow_defs.insert(pos, (follow_id, anim_id));
     }
@@ -2212,10 +2154,9 @@ pub(crate) fn reconcile_follows(
     tree: &mut Tree,
     owner: Option<u32>,
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-    let component = tree.component(owner).ok_or_else(Fault::mismatch)?;
+    let component = tree.component(owner).ok_or_else(|| budget.fail_mismatch())?;
     let first_follow = t.follows.partition_point(|row| row.component < component);
     let follows = t.follows_of(component);
     if follows.is_empty() {
@@ -2232,10 +2173,10 @@ pub(crate) fn reconcile_follows(
         .and_then(|(root_comp, root_state)| presentation_source_id(plan, root_comp, root_state, &tree.nested));
     let mut writes = Vec::new();
     for (idx, follow) in follows.iter().enumerate() {
-        budget.spend(1, 0).map_err(view_fault)?;
-        let follow_id = FollowId(u32::try_from(first_follow.saturating_add(idx)).map_err(|_| Fault::mismatch())?);
+        budget.spend_view(1)?;
+        let follow_id = FollowId(u32::try_from(first_follow.saturating_add(idx)).map_err(|_| budget.fail_mismatch())?);
         let (active, current_source, was_motion) = {
-            let state = tree.state(owner).ok_or_else(Fault::mismatch)?;
+            let state = tree.state(owner).ok_or_else(|| budget.fail_mismatch())?;
             let active = match follow.arm {
                 None => true,
                 Some(arm) => arm_made_showing(plan, state, arm),
@@ -2245,10 +2186,8 @@ pub(crate) fn reconcile_follows(
             (active, current_source, was_motion)
         };
         let existing_def = if active && was_motion.is_none() {
-            let ab_state = tree.state(ab_owner).ok_or_else(Fault::mismatch)?;
-            budget
-                .spend(u32::try_from(ab_state.follow_defs.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-                .map_err(view_fault)?;
+            let ab_state = tree.state(ab_owner).ok_or_else(|| budget.fail_mismatch())?;
+            budget.spend_view(u32::try_from(ab_state.follow_defs.len()).unwrap_or(u32::MAX).saturating_add(1))?;
             ab_state
                 .follow_defs
                 .binary_search_by_key(&follow_id, |(id, _)| *id)
@@ -2259,7 +2198,7 @@ pub(crate) fn reconcile_follows(
         };
         if !active {
             if let Some((motion, _)) = was_motion {
-                budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                budget.spend_view(path_cost.saturating_add(1))?;
                 writes.push(Write::End { at: at.clone(), motion });
                 if let Some(slot) = tree.state_mut(owner).and_then(|s| s.follow_motions.get_mut(idx)) {
                     *slot = None;
@@ -2269,22 +2208,20 @@ pub(crate) fn reconcile_follows(
         }
         match was_motion {
             None => {
-                let def_id = existing_def.ok_or_else(Fault::mismatch)?;
-                let target_rows = t.follow_targets_of(follow_id).ok_or_else(Fault::mismatch)?;
+                let def_id = existing_def.ok_or_else(|| budget.fail_mismatch())?;
+                let target_rows = t.follow_targets_of(follow_id).ok_or_else(|| budget.fail_mismatch())?;
                 let targets = {
-                    let state = tree.state(owner).ok_or_else(Fault::mismatch)?;
+                    let state = tree.state(owner).ok_or_else(|| budget.fail_mismatch())?;
                     let mut out = Vec::with_capacity(target_rows.len());
                     for row in target_rows {
-                        let resolved = resolve_follow_ref(plan, state, presentation_source, row.target).ok_or_else(Fault::mismatch)?;
+                        let resolved = resolve_follow_ref(plan, state, presentation_source, row.target).ok_or_else(|| budget.fail_mismatch())?;
                         out.push(resolved);
                     }
                     out
                 };
                 let motion = tree.next_id;
-                tree.next_id = motion.checked_add(1).ok_or_else(|| view_fault(trip(0, TripKind::IdsRanOut)))?;
-                budget
-                    .spend(path_cost.saturating_add(u32::try_from(targets.len()).unwrap_or(u32::MAX)).saturating_add(1), 0)
-                    .map_err(view_fault)?;
+                tree.next_id = motion.checked_add(1).ok_or_else(|| budget.fail_view(TripKind::IdsRanOut))?;
+                budget.spend_view(path_cost.saturating_add(u32::try_from(targets.len()).unwrap_or(u32::MAX)).saturating_add(1))?;
                 writes.push(Write::PlayFollow {
                     at: at.clone(),
                     motion,
@@ -2299,7 +2236,7 @@ pub(crate) fn reconcile_follows(
             Some((motion, last_source)) => {
                 if current_source != last_source {
                     if current_source.is_some() {
-                        budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+                        budget.spend_view(path_cost.saturating_add(1))?;
                         writes.push(Write::BindSource {
                             at: at.clone(),
                             motion,
@@ -2337,11 +2274,10 @@ pub(crate) fn relocate(
     carried_motions: &[u64],
     target_asleep: bool,
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let owner = Some(node);
-    let placing_arm = tree.placed_arm(t, owner).ok_or_else(Fault::mismatch)?;
+    let placing_arm = tree.placed_arm(t, owner).ok_or_else(|| budget.fail_mismatch())?;
     let (at, path_cost) = tree.engine_path(owner);
     let at_owned = at.to_vec();
     let mut writes = Vec::new();
@@ -2352,7 +2288,7 @@ pub(crate) fn relocate(
     let mut final_anchor = anchor_before;
     for id in roots {
         if id < batch_first_new_id {
-            budget.spend(path_cost.saturating_add(1), 0).map_err(view_fault)?;
+            budget.spend_view(path_cost.saturating_add(1))?;
             writes.push(Write::MoveId {
                 at: at_owned.clone(),
                 id,
@@ -2368,8 +2304,8 @@ pub(crate) fn relocate(
     let leaf_node = tree.resolve_wrapped_child(plan, node, budget)?;
     if let Some(leaf_node) = leaf_node {
         let leaf_owner = Some(leaf_node);
-        let leaf_component = tree.component(leaf_owner).ok_or_else(Fault::mismatch)?;
-        let leaf_state = tree.state(leaf_owner).ok_or_else(Fault::mismatch)?;
+        let leaf_component = tree.component(leaf_owner).ok_or_else(|| budget.fail_mismatch())?;
+        let leaf_state = tree.state(leaf_owner).ok_or_else(|| budget.fail_mismatch())?;
         let component_roots = plan.instance_roots(leaf_component);
         let outer_arms = tree.placed_arm_chain(plan, owner, budget)?;
         let full_arms = tree.placed_arm_chain(plan, leaf_owner, budget)?;
@@ -2377,24 +2313,20 @@ pub(crate) fn relocate(
         let inner_arms = full_arms.get(..inner_len).unwrap_or(&[]);
         for (idx, &arm) in outer_arms.iter().enumerate() {
             let above = outer_arms.get(idx.saturating_add(1)..).unwrap_or(&[]);
-            let site = t.site_constants_of(arm).ok_or_else(Fault::mismatch)?;
-            budget
-                .spend(u32::try_from(site.len()).unwrap_or(u32::MAX), 0)
-                .map_err(view_fault)?;
+            let site = t.site_constants_of(arm).ok_or_else(|| budget.fail_mismatch())?;
+            budget.spend_view(u32::try_from(site.len()).unwrap_or(u32::MAX))?;
             for sc in site {
-                if super::view::any_site_overrides(plan, above, sc.root, sc.position, sc.property, budget).map_err(view_fault)? {
+                if super::view::any_site_overrides(plan, above, sc.root, sc.position, sc.property, budget)? {
                     continue;
                 }
-                let root_el = *component_roots.get(sc.root as usize).ok_or_else(Fault::mismatch)?;
+                let root_el = *component_roots.get(sc.root as usize).ok_or_else(|| budget.fail_mismatch())?;
                 let Some(first) = element_id(plan, leaf_state, root_el) else {
                     continue;
                 };
-                let id = first.checked_add(u64::from(sc.position)).ok_or_else(Fault::mismatch)?;
-                let value = command_value(t, &sc.value, None)?;
+                let id = first.checked_add(u64::from(sc.position)).ok_or_else(|| budget.fail_mismatch())?;
+                let value = budget.need(command_value(t, &sc.value, None))?;
                 let bytes = command_value_bytes(&value);
-                budget
-                    .spend(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)), 0)
-                    .map_err(view_fault)?;
+                budget.spend_view(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)))?;
                 writes.push(Write::SetId {
                     at: at_owned.clone(),
                     id,
@@ -2408,25 +2340,21 @@ pub(crate) fn relocate(
         if from_arm != placing_arm {
             for (idx, &inner_arm) in inner_arms.iter().enumerate() {
                 let above_inner = full_arms.get(idx.saturating_add(1)..).unwrap_or(&[]);
-                let site = t.site_constants_of(inner_arm).ok_or_else(Fault::mismatch)?;
-                budget
-                    .spend(u32::try_from(site.len()).unwrap_or(u32::MAX), 0)
-                    .map_err(view_fault)?;
+                let site = t.site_constants_of(inner_arm).ok_or_else(|| budget.fail_mismatch())?;
+                budget.spend_view(u32::try_from(site.len()).unwrap_or(u32::MAX))?;
                 for sc in site {
-                    budget.spend(plan.site_override_steps().max(1), 0).map_err(view_fault)?;
+                    budget.spend_view(plan.site_override_steps().max(1))?;
                     if plan.site_overrides(from_arm, sc.root, sc.position, sc.property)
-                        && !super::view::any_site_overrides(plan, above_inner, sc.root, sc.position, sc.property, budget).map_err(view_fault)?
+                        && !super::view::any_site_overrides(plan, above_inner, sc.root, sc.position, sc.property, budget)?
                     {
-                        let root_el = *component_roots.get(sc.root as usize).ok_or_else(Fault::mismatch)?;
+                        let root_el = *component_roots.get(sc.root as usize).ok_or_else(|| budget.fail_mismatch())?;
                         let Some(first) = element_id(plan, leaf_state, root_el) else {
                             continue;
                         };
-                        let id = first.checked_add(u64::from(sc.position)).ok_or_else(Fault::mismatch)?;
-                        let value = command_value(t, &sc.value, None)?;
+                        let id = first.checked_add(u64::from(sc.position)).ok_or_else(|| budget.fail_mismatch())?;
+                        let value = budget.need(command_value(t, &sc.value, None))?;
                         let bytes = command_value_bytes(&value);
-                        budget
-                            .spend(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)), 0)
-                            .map_err(view_fault)?;
+                        budget.spend_view(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)))?;
                         writes.push(Write::SetId {
                             at: at_owned.clone(),
                             id,
@@ -2436,29 +2364,25 @@ pub(crate) fn relocate(
                     }
                 }
             }
-            budget
-                .spend(u32::try_from(component_roots.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(u32::try_from(component_roots.len()).unwrap_or(u32::MAX).saturating_add(1))?;
             for (root_idx, &root_el) in component_roots.iter().enumerate() {
-                let root_idx = u32::try_from(root_idx).map_err(|_| Fault::mismatch())?;
+                let root_idx = u32::try_from(root_idx).map_err(|_| budget.fail_mismatch())?;
                 let Some(first) = element_id(plan, leaf_state, root_el) else {
                     continue;
                 };
-                let row = t.elements.get(root_el.index()).ok_or_else(Fault::mismatch)?;
-                let objs = t.element_objects_of(root_el).ok_or_else(Fault::mismatch)?;
+                let row = t.elements.get(root_el.index()).ok_or_else(|| budget.fail_mismatch())?;
+                let objs = t.element_objects_of(root_el).ok_or_else(|| budget.fail_mismatch())?;
                 for (position, _) in (0u32..).zip(objs) {
                     let row_number = row.objects.start.saturating_add(position);
-                    for constant in t.constants_of(row_number).ok_or_else(Fault::mismatch)? {
-                        budget.spend(plan.site_override_steps().max(1), 0).map_err(view_fault)?;
+                    for constant in t.constants_of(row_number).ok_or_else(|| budget.fail_mismatch())? {
+                        budget.spend_view(plan.site_override_steps().max(1))?;
                         if plan.site_overrides(from_arm, root_idx, position, constant.property)
-                            && !super::view::any_site_overrides(plan, &full_arms, root_idx, position, constant.property, budget).map_err(view_fault)?
+                            && !super::view::any_site_overrides(plan, &full_arms, root_idx, position, constant.property, budget)?
                         {
-                            let value = command_value(t, &constant.value, Some((first, &[])))?;
+                            let value = budget.need(command_value(t, &constant.value, Some((first, &[]))))?;
                             let bytes = command_value_bytes(&value);
-                            let id = first.checked_add(u64::from(position)).ok_or_else(Fault::mismatch)?;
-                            budget
-                                .spend(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)), 0)
-                                .map_err(view_fault)?;
+                            let id = first.checked_add(u64::from(position)).ok_or_else(|| budget.fail_mismatch())?;
+                            budget.spend_view(path_cost.saturating_add(1).saturating_add(u32::try_from(bytes).unwrap_or(u32::MAX)))?;
                             writes.push(Write::SetId {
                                 at: at_owned.clone(),
                                 id,
@@ -2484,14 +2408,9 @@ pub(crate) fn relocate(
             } else {
                 Vec::new()
             };
-            budget
-                .spend(
-                    path_cost
+            budget.spend_view(path_cost
                         .saturating_add(u32::try_from(attached_motions.len()).unwrap_or(u32::MAX))
-                        .saturating_add(1),
-                    0,
-                )
-                .map_err(view_fault)?;
+                        .saturating_add(1))?;
             writes.push(Write::Sleep {
                 at: at_owned.clone(),
                 root: ObjectRef::Id(id),
@@ -2501,14 +2420,9 @@ pub(crate) fn relocate(
         }
     }
     if let Some((&first_motion, rest_motions)) = pending_motions.split_first() {
-        budget
-            .spend(
-                path_cost
+        budget.spend_view(path_cost
                     .saturating_add(u32::try_from(pending_motions.len()).unwrap_or(u32::MAX))
-                    .saturating_add(1),
-                0,
-            )
-            .map_err(view_fault)?;
+                    .saturating_add(1))?;
         writes.push(Write::Sleep {
             at: at_owned,
             root: ObjectRef::Id(first_motion),
@@ -2542,18 +2456,15 @@ fn push_own_surface_roots(
     state: &ComponentView,
     roots: &mut Vec<u64>,
     budget: &mut Budget,
-) -> Result<(), Fault> {
+) -> RunResult<()> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let elements = plan.instance_content(component);
-    let regions = t.regions_of(component).ok_or_else(Fault::mismatch)?;
+    let regions = t.regions_of(component).ok_or_else(|| budget.fail_mismatch())?;
     if let Some(base) = state.made_with {
-        budget
-            .spend(u32::try_from(elements.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-            .map_err(view_fault)?;
+        budget.spend_view(u32::try_from(elements.len()).unwrap_or(u32::MAX).saturating_add(1))?;
         for element in elements {
             let Some(row) = t.elements.get(element.index()) else {
-                return Err(Fault::mismatch());
+                return Err(budget.fail_mismatch());
             };
             if !matches!(row.at, ElementAt::Instance { holder, .. } if holder == ObjectId(0)) {
                 continue;
@@ -2561,13 +2472,11 @@ fn push_own_surface_roots(
             let id = plan
                 .instance_place(*element)
                 .and_then(|before| base.checked_add(before))
-                .ok_or_else(Fault::mismatch)?;
+                .ok_or_else(|| budget.fail_mismatch())?;
             roots.push(id);
         }
     }
-    budget
-        .spend(u32::try_from(regions.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-        .map_err(view_fault)?;
+    budget.spend_view(u32::try_from(regions.len()).unwrap_or(u32::MAX).saturating_add(1))?;
     for ((region, made_id), showing) in regions.iter().zip(&state.made).zip(&state.showing) {
         if region.object != ObjectId(0) {
             continue;
@@ -2577,16 +2486,14 @@ fn push_own_surface_roots(
         };
         if let Some(arm_id) = showing.and_then(|arm| region.arms.nth(arm)) {
             let arm_els = plan.arm_content(arm_id);
-            budget
-                .spend(u32::try_from(arm_els.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(u32::try_from(arm_els.len()).unwrap_or(u32::MAX).saturating_add(1))?;
             let mut pushed = false;
             for element in arm_els {
                 if matches!(t.elements.get(element.index()).map(|row| row.at), Some(ElementAt::Arm(_))) {
                     let id = plan
                         .element_place(*element)
                         .and_then(|(_, before)| arm_base.checked_add(before))
-                        .ok_or_else(Fault::mismatch)?;
+                        .ok_or_else(|| budget.fail_mismatch())?;
                     roots.push(id);
                     pushed = true;
                 }
@@ -2615,9 +2522,8 @@ pub(crate) fn sleep_roots(
     asleep: bool,
     now: Moment,
     budget: &mut Budget,
-) -> Result<Vec<Write>, Fault> {
+) -> RunResult<Vec<Write>> {
     let t = plan.tables();
-    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
     let mut roots: Vec<u64> = Vec::new();
     push_own_surface_roots(plan, component, state, &mut roots, budget)?;
     let root_motions = state
@@ -2625,9 +2531,7 @@ pub(crate) fn sleep_roots(
         .len()
         .saturating_add(state.live_motions.len())
         .saturating_add(usize::from(state.carry_easing.is_some()));
-    budget
-        .spend(u32::try_from(root_motions).unwrap_or(u32::MAX).saturating_add(1), 0)
-        .map_err(view_fault)?;
+    budget.spend_view(u32::try_from(root_motions).unwrap_or(u32::MAX).saturating_add(1))?;
     if let Some(ce) = state.carry_easing.as_deref_mut()
         && ce.motion != 0
     {
@@ -2645,9 +2549,7 @@ pub(crate) fn sleep_roots(
         .chain(state.live_motions.iter().flatten().map(|lm| lm.motion))
         .chain(state.carry_easing.iter().filter(|ce| ce.motion != 0).map(|ce| ce.motion))
         .collect();
-    budget
-        .spend(u32::try_from(nested.len()).unwrap_or(u32::MAX).saturating_add(1), 0)
-        .map_err(view_fault)?;
+    budget.spend_view(u32::try_from(nested.len()).unwrap_or(u32::MAX).saturating_add(1))?;
     let mut in_surface = vec![false; nested.len()];
     let mut at_surface_root = vec![false; nested.len()];
     let mut slots: Vec<Option<(ComponentId, Option<u32>)>> = vec![None; nested.len()];
@@ -2690,9 +2592,7 @@ pub(crate) fn sleep_roots(
                 .len()
                 .saturating_add(node.state.live_motions.len())
                 .saturating_add(usize::from(node.state.carry_easing.is_some()));
-            budget
-                .spend(u32::try_from(child_motions).unwrap_or(u32::MAX), 0)
-                .map_err(view_fault)?;
+            budget.spend_view(u32::try_from(child_motions).unwrap_or(u32::MAX))?;
             for (id, _) in node.state.follow_motions.iter().flatten() {
                 motions.push(*id);
             }
@@ -2720,7 +2620,7 @@ pub(crate) fn sleep_roots(
         let Some((&first_motion, rest_motions)) = motions.split_first() else {
             return Ok(Vec::new());
         };
-        budget.spend(1, 0).map_err(view_fault)?;
+        budget.spend_view(1)?;
         return Ok(vec![Write::Sleep {
             at: Vec::new(),
             root: ObjectRef::Id(first_motion),
@@ -2730,7 +2630,7 @@ pub(crate) fn sleep_roots(
     }
     let mut writes = Vec::with_capacity(roots.len());
     for id in roots {
-        budget.spend(1, 0).map_err(view_fault)?;
+        budget.spend_view(1)?;
         writes.push(Write::Sleep {
             at: Vec::new(),
             root: ObjectRef::Id(id),

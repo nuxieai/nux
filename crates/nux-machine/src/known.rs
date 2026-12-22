@@ -439,7 +439,7 @@ impl Known {
         let mut add = |size: u32, budget: &mut Budget| -> Option<()> {
             total = total.saturating_add(size);
             // Once for measuring, once for fitting.
-            budget.spend(size.saturating_mul(2), 0).ok()?;
+            budget.take_opt(size.saturating_mul(2))?;
             (total <= MAX_KNOWN_SIZE).then_some(())
         };
         for (known, row) in self.resources.iter().zip(&t.resources) {
@@ -462,7 +462,7 @@ impl Known {
             add(Known::fact_size(known)?, budget)?;
             let start = t.data.get(row.start.index())?;
             if known.changed.is_none() {
-                budget.spend(value_size(start)?, 0).ok()?;
+                budget.take_opt(value_size(start)?)?;
                 if known.value != *start {
                     return None;
                 }

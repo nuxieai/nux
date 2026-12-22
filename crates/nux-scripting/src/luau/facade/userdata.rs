@@ -130,11 +130,10 @@ impl FromLua for AnyUserData {
     fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
         match value {
             Value::UserData(ud) => Ok(ud),
-            other => Err(Error::FromLuaConversionError {
-                from: other.type_name(),
-                to: "AnyUserData".to_string(),
-                message: None,
-            }),
+            other => Err(super::conversion::from_lua_err(
+                other.type_name(),
+                "AnyUserData",
+            )),
         }
     }
 }

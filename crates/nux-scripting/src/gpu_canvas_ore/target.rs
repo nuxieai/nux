@@ -48,7 +48,7 @@ fn view_vm(vm: &mut vm::Vm) -> std::result::Result<Option<AnyResourceHandle>, Ho
     let Some(context) = optional_context_vm(vm)? else {
         return Ok(None);
     };
-    Ok(context.safe_borrow_mut().map_err(Error::into_host)?.targetView())
+    Ok(context.safe_borrow_mut_host()?.targetView())
 }
 
 fn ore_target_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

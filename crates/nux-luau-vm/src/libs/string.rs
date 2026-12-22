@@ -7,7 +7,7 @@
 //! VM, which uses Rust's ASCII predicates (`%s` does not match `\v`).
 
 use crate::call::{CallMode, Outcome, Resume};
-use crate::error::{Throw, VmResult};
+use crate::error::{VmErr, VmResult};
 use crate::heap::StrBytes;
 use crate::host::HostError;
 use crate::hosted::Dispatch;
@@ -423,7 +423,7 @@ enum PatternError {
     Interrupted(HostError),
 }
 
-fn pattern_error(vm: &mut Core, e: PatternError) -> Throw {
+fn pattern_error(vm: &mut Core, e: PatternError) -> VmErr {
     match e {
         PatternError::Message(m) => vm.lib_error(m),
         PatternError::Interrupted(e) => vm.raise_host_error(e),
@@ -815,10 +815,10 @@ impl MatchState<'_> {
 
 enum CapError {
     Pattern(String),
-    Throw(Throw),
+    Throw(VmErr),
 }
 
-fn cap_error(vm: &mut Core, e: CapError) -> Throw {
+fn cap_error(vm: &mut Core, e: CapError) -> VmErr {
     match e {
         CapError::Pattern(m) => vm.lib_error(m),
         CapError::Throw(t) => t,

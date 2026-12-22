@@ -25,7 +25,7 @@ use primer_plan::{Code, DeriveId, ExternId, Measure, Mode, Plan, PlanName, ReadI
 use crate::effect::CallId;
 use crate::event::{Failure, FailureCode};
 
-use crate::eval::{Budget, Env, Reads, Seen, Trip, TripKind, World, evaluate, trip};
+use crate::eval::{Budget, Env, Reads, RunResult, Seen, Trip, TripKind, World, evaluate, evaluate_body, evaluate_body_and_spend};
 use crate::event::Moment;
 use crate::fault::{Body, Fault};
 use crate::time::{Mark, earliest};
@@ -208,7 +208,7 @@ impl Held {
             return false;
         }
         let count = u32::try_from(self.answers.len()).unwrap_or(u32::MAX);
-        if budget.spend(count.saturating_add(u32::try_from(t.reads.len()).unwrap_or(u32::MAX)), 0).is_err() {
+        if !budget.take_steps(count.saturating_add(u32::try_from(t.reads.len()).unwrap_or(u32::MAX))) {
             return false;
         }
         let mut named = vec![false; t.reads.len()];
@@ -222,7 +222,7 @@ impl Held {
             let Some(measure) = answer.value.measure().filter(|measure| measure.admitted_inside_some()) else {
                 return false;
             };
-            if budget.spend(measure.size, 0).is_err() {
+            if !budget.take_steps(measure.size) {
                 return false;
             }
         }
@@ -259,12 +259,12 @@ impl<'a> Landing<'a> {
     /// else the `shape` failure, and the read is empty.
     /// Fitting walks the value and keeping it copies it and the
     /// arguments; each is charged.
-    fn land(&mut self, t: &Tables, id: ReadId, arguments: &(Value, Measure), budget: &mut Budget) -> Result<(), Fault> {
+    fn land(&mut self, t: &Tables, id: ReadId, arguments: &(Value, Measure), budget: &mut Budget) -> RunResult<()> {
         let (Some(Some((value, measure))), Some(record)) = (self.held.get(id.index()).copied(), self.reads.get_mut(id.index())) else {
             return Ok(());
         };
         let cost = measure.size.saturating_mul(2).saturating_add(arguments.1.size);
-        budget.spend(cost, 0).map_err(|trip| Fault::check(Body::Read(id), trip))?;
+        budget.spend_body(cost, Body::Read(id))?;
         record.landed(held_verdict(t, id, value).cloned(), Some(arguments.0.clone()));
         Ok(())
     }
@@ -632,7 +632,7 @@ impl State {
         env: Option<Env<'_>>,
         stamp: bool,
         budget: &mut Budget,
-    ) -> Result<(), Fault> {
+    ) -> RunResult<()> {
         let derived = recompute(t, self, Total(self.slot_size), env, stamp, budget)?;
         self.swap_derived(derived);
         Ok(())
@@ -649,10 +649,10 @@ pub(crate) fn end_of(len: u32) -> usize {
 pub(crate) struct Total(pub(crate) u32);
 
 impl Total {
-    pub(crate) fn add(&mut self, measure: Measure, body: Body, len: u32) -> Result<(), Fault> {
+    pub(crate) fn add(&mut self, measure: Measure, body: Body, len: u32, budget: &mut Budget) -> RunResult<()> {
         let total = self.0.saturating_add(measure.size);
         if total > MAX_STATE_SIZE {
-            return Err(Fault::check(body, trip(end_of(len), TripKind::StateLimit)));
+            return Err(budget.fail_body(body, end_of(len), TripKind::StateLimit));
         }
         self.0 = total;
         Ok(())
@@ -664,7 +664,8 @@ impl Total {
 pub(crate) fn start(t: &Tables, name: PlanName) -> Result<State, Fault> {
     // The budget comes first; everything after charges it.
     let mut budget = Budget::new();
-    build(t, name, None, None, None, &Held::default(), true, None, vec![None; t.derives.len()], &mut budget)
+    let res = build(t, name, None, None, None, &Held::default(), true, None, vec![None; t.derives.len()], &mut budget);
+    budget.finish(res)
 }
 
 /// Whether every slot holds its starting value: each starting value worked
@@ -682,9 +683,9 @@ pub(crate) fn at_starting_values<'a>(
     budget: &mut Budget,
 ) -> Option<bool> {
     for (at, (row, (value, measure))) in t.slots.iter().zip(held).enumerate() {
-        budget.spend(1, 0).ok()?;
+        budget.take_opt(1)?;
         let out = evaluate(t, row.start, &Reads::NOTHING, None, budget).ok()?;
-        budget.spend(out.measure.size.saturating_add(measure.size), 0).ok()?;
+        budget.take_opt(out.measure.size.saturating_add(measure.size))?;
         let same = if router.is_some_and(|slot| slot.index() == at) {
             crate::router::same_stack(&out.value, value)
         } else {
@@ -699,15 +700,13 @@ pub(crate) fn at_starting_values<'a>(
 
 /// Slot row `row`'s starting value and its measure: worked out reading
 /// nothing, charged, and checked against its type, on `budget`.
-pub(crate) fn starting_value(t: &Tables, row: usize, budget: &mut Budget) -> Result<(Value, Measure), Fault> {
+pub(crate) fn starting_value(t: &Tables, row: usize, budget: &mut Budget) -> RunResult<(Value, Measure)> {
     let body = Body::SlotStart(SlotId(u32::try_from(row).unwrap_or(u32::MAX)));
-    let slot = t.slots.get(row).ok_or_else(Fault::mismatch)?;
-    let charge = |trip: Trip| Fault::check(body, trip);
-    let out = evaluate(t, slot.start, &Reads::NOTHING, None, budget).map_err(charge)?;
+    let slot = budget.need(t.slots.get(row))?;
+    let out = evaluate_body_and_spend(t, slot.start, &Reads::NOTHING, body, budget)?;
     let (value, measure) = (out.value, out.measure);
-    budget.spend_value(measure, end_of(slot.start.len)).map_err(charge)?;
     if !t.fits(&value, slot.ty) {
-        return Err(Fault::check(body, trip(end_of(slot.start.len), TripKind::DoesNotFit)));
+        return Err(budget.fail_body(body, end_of(slot.start.len), TripKind::DoesNotFit));
     }
     Ok((value, measure))
 }
@@ -763,7 +762,7 @@ pub(crate) fn build(
     env: Option<Env<'_>>,
     stamps: Vec<Option<Moment>>,
     budget: &mut Budget,
-) -> Result<State, Fault> {
+) -> RunResult<State> {
     let restoring = saved.is_some();
     let mut saved = saved.unwrap_or_default().into_iter();
     let mut total = Total(0);
@@ -772,14 +771,13 @@ pub(crate) fn build(
     let mut slot_measures = Vec::new();
     for (row, slot) in t.slots.iter().enumerate() {
         let body = Body::SlotStart(SlotId(u32::try_from(row).unwrap_or(u32::MAX)));
-        let charge = |trip: Trip| Fault::check(body, trip);
-        budget.spend(1, 0).map_err(charge)?;
+        budget.spend_body(1, body)?;
         let (value, measure) = if restoring {
-            saved.next().ok_or_else(Fault::mismatch)?
+            budget.need(saved.next())?
         } else {
             starting_value(t, row, budget)?
         };
-        total.add(measure, body, slot.start.len)?;
+        total.add(measure, body, slot.start.len, budget)?;
         slots.push(value);
         slot_measures.push(measure);
     }
@@ -803,7 +801,7 @@ pub(crate) fn build(
         state.rework(t, env, false, budget)?;
     } else if derives {
         let mut reads = core::mem::take(&mut state.reads);
-        let landing = Landing::new(t, held, &mut reads).ok_or_else(Fault::mismatch)?;
+        let landing = budget.need(Landing::new(t, held, &mut reads))?;
         let worked = recompute_rows(t, &state, Total(state.slot_size), env, false, false, Some(landing), budget);
         state.reads = reads;
         let (derived, _) = worked?;
@@ -833,7 +831,7 @@ pub(crate) fn recompute(
     env: Option<Env<'_>>,
     stamp: bool,
     budget: &mut Budget,
-) -> Result<Derived, Fault> {
+) -> RunResult<Derived> {
     recompute_rows(t, state, total, env, stamp, false, None, budget).map(|(derived, _)| derived)
 }
 
@@ -862,11 +860,12 @@ fn recompute_rows(
     judging: bool,
     mut landing: Option<Landing<'_>>,
     budget: &mut Budget,
-) -> Result<(Derived, NotKnown), Fault> {
+) -> RunResult<(Derived, NotKnown)> {
     // The stamps are one per derive row (checked when a record loads).
-    budget
-        .spend(u32::try_from(state.stamps.len()).unwrap_or(u32::MAX), 0)
-        .map_err(|trip| Fault::check(Body::Derive(DeriveId(0)), trip))?;
+    budget.spend_body(
+        u32::try_from(state.stamps.len()).unwrap_or(u32::MAX),
+        Body::Derive(DeriveId(0)),
+    )?;
     let mut stamps = state.stamps.clone();
     // Grown as each derive is charged, so a trip early allocates little.
     let mut derives: Vec<Value> = Vec::new();
@@ -900,8 +899,11 @@ fn recompute_rows(
             };
             let (worked, worked_seen, read_seen, unknown) = match arguments(t, id, read, &reads, budget) {
                 Ok((worked, worked_seen, read_seen)) => (worked, worked_seen, read_seen, false),
-                Err(_) if judging => (None, None, Seen::default(), true),
-                Err(fault) => return Err(fault),
+                Err(_) if judging => {
+                    budget.clear_error();
+                    (None, None, Seen::default(), true)
+                }
+                Err(failed) => return Err(failed),
             };
             if let (Some(landing), Some(arguments)) = (landing.as_mut(), worked.as_ref()) {
                 landing.land(t, id, arguments, budget)?;
@@ -915,7 +917,7 @@ fn recompute_rows(
             break;
         };
         let body = Body::Derive(DeriveId(u32::try_from(row).unwrap_or(u32::MAX)));
-        let worked = budget.spend(1, 0).map_err(|trip| Fault::check(body, trip)).and_then(|()| {
+        let worked = budget.spend_body(1, body).and_then(|()| {
             let reads = Reads {
                 slots: &state.slots,
                 slot_measures: &state.slot_measures,
@@ -932,17 +934,17 @@ fn recompute_rows(
                 world: env.map(|env| World { env, stamps: &stamps }),
                 ..Reads::NOTHING
             };
-            let out = evaluate(t, derive.body, &reads, None, budget).map_err(|trip| Fault::check(body, trip))?;
-            budget.spend_value(out.measure, end_of(derive.body.len)).map_err(|trip| Fault::check(body, trip))?;
+            let out = evaluate_body_and_spend(t, derive.body, &reads, body, budget)?;
             if !t.fits(&out.value, derive.ty) {
-                return Err(Fault::check(body, trip(end_of(derive.body.len), TripKind::DoesNotFit)));
+                return Err(budget.fail_body(body, end_of(derive.body.len), TripKind::DoesNotFit));
             }
-            total.add(out.measure, body, derive.body.len)?;
+            total.add(out.measure, body, derive.body.len, budget)?;
             Ok(out)
         });
         let out = match worked {
             Ok(out) => out,
             Err(_) if judging => {
+                budget.clear_error();
                 // Not known: what it holds in its place is never read.
                 derives.push(Value::None);
                 measures.push(Measure::LEAF);
@@ -951,7 +953,7 @@ fn recompute_rows(
                 not_known.derives.push(true);
                 continue;
             }
-            Err(fault) => return Err(fault),
+            Err(failed) => return Err(failed),
         };
         if let (true, true, Some(env)) = (stamp, derive.fact, env) {
             let is_true = out.value == Value::Bool(true);
@@ -1047,38 +1049,31 @@ fn arguments(
     read: &primer_plan::ReadRow,
     reads: &Reads<'_>,
     budget: &mut Budget,
-) -> Result<(Option<(Value, Measure)>, Option<Moment>, Seen), Fault> {
-    let fail = |trip| Fault::check(Body::Read(id), trip);
-    budget.spend(1, 0).map_err(fail)?;
+) -> RunResult<(Option<(Value, Measure)>, Option<Moment>, Seen)> {
+    let body = Body::Read(id);
+    budget.spend_body(1, body)?;
     let mut horizon = None;
     let mut seen = Seen::default();
     if let Some(when) = read.when {
-        let out = evaluate(t, when, reads, None, budget).map_err(fail)?;
+        let out = evaluate_body(t, when, reads, body, budget)?;
         horizon = out.horizon;
         seen = out.seen;
         match out.value {
             Value::Bool(true) => {}
             Value::Bool(false) => return Ok((None, horizon, seen)),
-            other => {
-                let kind = TripKind::WrongKind {
-                    expected: "boolean",
-                    found: other.kind(),
-                };
-                return Err(fail(trip(end_of(when.len), kind)));
-            }
+            other => return Err(budget.fail_wrong(body, when, "boolean", &other)),
         }
     }
-    let out = evaluate(t, read.arguments, reads, None, budget).map_err(fail)?;
+    let out = evaluate_body_and_spend(t, read.arguments, reads, body, budget)?;
     horizon = earliest(horizon, out.horizon);
     let seen = seen.join(out.seen);
     let end = end_of(read.arguments.len);
-    budget.spend_value(out.measure, end).map_err(fail)?;
     let fits = match &out.value {
         Value::Record(fields) => t.read_source(id).is_some_and(|source| t.fits_fields(fields, source.params)),
         _ => false,
     };
     if !fits || out.measure.size > MAX_VALUE_SIZE {
-        return Err(fail(trip(end, TripKind::DoesNotFit)));
+        return Err(budget.fail_body(body, end, TripKind::DoesNotFit));
     }
     Ok((Some((out.value, out.measure)), horizon, seen))
 }

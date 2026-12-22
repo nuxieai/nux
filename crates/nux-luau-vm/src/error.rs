@@ -109,10 +109,17 @@ impl Error {
 
     /// A runtime error with this message (the error value is the message,
     /// unprefixed; the old binding crate's `Error::runtime`).
+    #[inline]
     pub fn runtime(message: impl Into<String>) -> Error {
+        Self::runtime_string(message.into())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn runtime_string(message: String) -> Error {
         Error::Lua {
             kind: ErrorKind::Runtime,
-            message: message.into().into_bytes(),
+            message: message.into_bytes(),
         }
     }
 
@@ -131,6 +138,8 @@ impl Error {
     }
 
     /// A conversion error without a position gets `position`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn at_position(self, position: usize) -> Error {
         match self {
             Error::Conversion {
@@ -168,5 +177,17 @@ pub(crate) struct Throw {
     pub(crate) kind: ErrorKind,
 }
 
+/// Compact 1-byte error tag for fallible VM-internal operations.
+///
+/// - `Memory`: out-of-memory (`MEMORY_ERROR_MESSAGE`, `ErrorKind::Memory`),
+///   returned directly by `Heap` operations without mutating `Core`.
+/// - `Thrown`: the actual [`Throw`] is stored out-of-line in `Core::pending_throw`
+///   (rooted by `Core::gc_roots`) until taken by `Core::take_throw`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VmErr {
+    Memory,
+    Thrown,
+}
+
 /// The result type of every fallible VM-internal operation.
-pub(crate) type VmResult<T> = Result<T, Throw>;
+pub(crate) type VmResult<T> = Result<T, VmErr>;

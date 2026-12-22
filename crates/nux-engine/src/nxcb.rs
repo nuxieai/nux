@@ -475,87 +475,153 @@ struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
     command: Option<usize>,
+    error: Option<DecodeError>,
 }
 
 impl<'a> Reader<'a> {
-    fn fail(&self, offset: usize, problem: DecodeProblem) -> DecodeError {
-        DecodeError {
-            offset,
-            command: self.command,
-            problem,
+    fn new(bytes: &'a [u8], at: usize, command: Option<usize>) -> Self {
+        Self {
+            bytes,
+            at,
+            command,
+            error: None,
         }
     }
 
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
-        let end = self
-            .at
-            .checked_add(N)
-            .ok_or_else(|| self.fail(self.at, DecodeProblem::Truncated))?;
-        let slice = self
-            .bytes
-            .get(self.at..end)
-            .ok_or_else(|| self.fail(self.at, DecodeProblem::Truncated))?;
-        let arr: [u8; N] = slice
-            .try_into()
-            .map_err(|_| self.fail(self.at, DecodeProblem::Truncated))?;
+    #[cold]
+    #[inline(never)]
+    fn set_err(&mut self, offset: usize, problem: DecodeProblem) {
+        self.error = Some(DecodeError {
+            offset,
+            command: self.command,
+            problem,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_record_length(&mut self, offset: usize, declared: u32, expected: u64) {
+        self.set_err(offset, DecodeProblem::RecordLength { declared, expected });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_error(self) -> DecodeError {
+        self.error.unwrap_or(DecodeError {
+            offset: self.at,
+            command: self.command,
+            problem: DecodeProblem::Truncated,
+        })
+    }
+
+    fn expect_size(
+        &mut self,
+        size: usize,
+        expected: usize,
+        length_at: usize,
+        declared: u32,
+    ) -> Result<(), ()> {
+        if size == expected {
+            Ok(())
+        } else {
+            self.fail_record_length(length_at, declared, expected as u64);
+            Err(())
+        }
+    }
+
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], ()> {
+        let Some(end) = self.at.checked_add(N) else {
+            self.set_err(self.at, DecodeProblem::Truncated);
+            return Err(());
+        };
+        let Some(slice) = self.bytes.get(self.at..end) else {
+            self.set_err(self.at, DecodeProblem::Truncated);
+            return Err(());
+        };
+        let Ok(arr) = <[u8; N]>::try_from(slice) else {
+            self.set_err(self.at, DecodeProblem::Truncated);
+            return Err(());
+        };
         self.at = end;
         Ok(arr)
     }
 
-    fn u8(&mut self) -> Result<u8, DecodeError> {
+    fn u8(&mut self) -> Result<u8, ()> {
         Ok(self.take::<1>()?[0])
     }
 
-    fn u16(&mut self) -> Result<u16, DecodeError> {
+    fn u16(&mut self) -> Result<u16, ()> {
         self.take().map(u16::from_le_bytes)
     }
 
-    fn u32(&mut self) -> Result<u32, DecodeError> {
+    fn u32(&mut self) -> Result<u32, ()> {
         self.take().map(u32::from_le_bytes)
     }
 
-    fn u64(&mut self) -> Result<u64, DecodeError> {
+    fn u64(&mut self) -> Result<u64, ()> {
         self.take().map(u64::from_le_bytes)
     }
 
-    fn reserved_u8(&mut self) -> Result<(), DecodeError> {
+    fn reserved_u8(&mut self) -> Result<(), ()> {
         let at = self.at;
         match self.u8()? {
             0 => Ok(()),
-            _ => Err(self.fail(at, DecodeProblem::ReservedNotZero)),
+            _ => {
+                self.set_err(at, DecodeProblem::ReservedNotZero);
+                Err(())
+            }
         }
     }
 
-    fn reserved_u16(&mut self) -> Result<(), DecodeError> {
+    fn reserved_u16(&mut self) -> Result<(), ()> {
         let at = self.at;
         match self.u16()? {
             0 => Ok(()),
-            _ => Err(self.fail(at, DecodeProblem::ReservedNotZero)),
+            _ => {
+                self.set_err(at, DecodeProblem::ReservedNotZero);
+                Err(())
+            }
         }
     }
 
-    fn reference(&mut self, optional: bool) -> Result<Option<ObjectRef>, DecodeError> {
+    fn reference(&mut self, optional: bool) -> Result<Option<ObjectRef>, ()> {
         let at = self.at;
         let kind = self.u32()?;
         let value_at = self.at;
         let value = self.u64()?;
         match kind {
-            REFERENCE_NONE if !optional => Err(self.fail(at, DecodeProblem::MissingReference)),
+            REFERENCE_NONE if !optional => {
+                self.set_err(at, DecodeProblem::MissingReference);
+                Err(())
+            }
             REFERENCE_NONE if value != 0 => {
-                Err(self.fail(value_at, DecodeProblem::ReservedNotZero))
+                self.set_err(value_at, DecodeProblem::ReservedNotZero);
+                Err(())
             }
             REFERENCE_NONE => Ok(None),
-            REFERENCE_LOADED => u32::try_from(value)
-                .map(|index| Some(ObjectRef::Loaded(index)))
-                .map_err(|_| self.fail(value_at, DecodeProblem::LoadedIndexTooWide(value))),
+            REFERENCE_LOADED => match u32::try_from(value) {
+                Ok(index) => Ok(Some(ObjectRef::Loaded(index))),
+                Err(_) => {
+                    self.set_err(value_at, DecodeProblem::LoadedIndexTooWide(value));
+                    Err(())
+                }
+            },
             REFERENCE_ID => Ok(Some(ObjectRef::Id(value))),
-            other => Err(self.fail(at, DecodeProblem::UnknownReferenceKind(other))),
+            other => {
+                self.set_err(at, DecodeProblem::UnknownReferenceKind(other));
+                Err(())
+            }
         }
     }
 
-    fn object(&mut self) -> Result<ObjectRef, DecodeError> {
-        self.reference(false)?
-            .ok_or_else(|| self.fail(self.at, DecodeProblem::MissingReference))
+    fn object(&mut self) -> Result<ObjectRef, ()> {
+        match self.reference(false)? {
+            Some(obj) => Ok(obj),
+            None => {
+                self.set_err(self.at, DecodeProblem::MissingReference);
+                Err(())
+            }
+        }
     }
 
     fn motion(
@@ -563,26 +629,24 @@ impl<'a> Reader<'a> {
         start: usize,
         length_at: usize,
         declared: u32,
-    ) -> Result<(ObjectRef, TargetSlice<'a>), DecodeError> {
+    ) -> Result<(ObjectRef, TargetSlice<'a>), ()> {
         let definition = self.object()?;
         let count = self.u32()?;
         let consumed = self.at.saturating_sub(start) as u64;
         let expected =
             consumed.saturating_add((REFERENCE_LEN as u64).saturating_mul(u64::from(count)));
         if u64::from(declared) != expected {
-            return Err(self.fail(
-                length_at,
-                DecodeProblem::RecordLength { declared, expected },
-            ));
+            self.fail_record_length(length_at, declared, expected);
+            return Err(());
         }
         let targets_start = self.at;
         for _ in 0..count {
             let _ = self.reference(true)?;
         }
-        let targets_bytes = self
-            .bytes
-            .get(targets_start..self.at)
-            .ok_or_else(|| self.fail(targets_start, DecodeProblem::Truncated))?;
+        let Some(targets_bytes) = self.bytes.get(targets_start..self.at) else {
+            self.set_err(targets_start, DecodeProblem::Truncated);
+            return Err(());
+        };
         Ok((
             definition,
             TargetSlice {
@@ -602,23 +666,10 @@ impl<'a> Reader<'a> {
         size: usize,
         length_at: usize,
         declared: u32,
-    ) -> Result<BorrowedValue<'a>, DecodeError> {
-        let expect = |reader: &Self, expected: usize| {
-            if size == expected {
-                Ok(())
-            } else {
-                Err(reader.fail(
-                    length_at,
-                    DecodeProblem::RecordLength {
-                        declared,
-                        expected: expected as u64,
-                    },
-                ))
-            }
-        };
+    ) -> Result<BorrowedValue<'a>, ()> {
         match kind {
             VALUE_NUMBER | VALUE_UNSIGNED | VALUE_BOOL | VALUE_COLOR => {
-                expect(self, prefix_len.saturating_add(4))?;
+                self.expect_size(size, prefix_len.saturating_add(4), length_at, declared)?;
                 let value_at = self.at;
                 let bits = self.u32()?;
                 match kind {
@@ -628,12 +679,20 @@ impl<'a> Reader<'a> {
                     _ => match bits {
                         0 => Ok(BorrowedValue::Bool(false)),
                         1 => Ok(BorrowedValue::Bool(true)),
-                        other => Err(self.fail(value_at, DecodeProblem::BoolNotCanonical(other))),
+                        other => {
+                            self.set_err(value_at, DecodeProblem::BoolNotCanonical(other));
+                            Err(())
+                        }
                     },
                 }
             }
             VALUE_ID => {
-                expect(self, prefix_len.saturating_add(REFERENCE_LEN))?;
+                self.expect_size(
+                    size,
+                    prefix_len.saturating_add(REFERENCE_LEN),
+                    length_at,
+                    declared,
+                )?;
                 Ok(BorrowedValue::Id(self.object()?))
             }
             VALUE_TEXT | VALUE_BYTES | VALUE_ASSET => {
@@ -644,42 +703,44 @@ impl<'a> Reader<'a> {
                     .saturating_add(u64::from(count))
                     .saturating_add(padding(count_usize) as u64);
                 if (size as u64) != expected {
-                    return Err(self.fail(
-                        length_at,
-                        DecodeProblem::RecordLength { declared, expected },
-                    ));
+                    self.fail_record_length(length_at, declared, expected);
+                    return Err(());
                 }
                 let content_at = self.at;
-                let pad_at = content_at
-                    .checked_add(count_usize)
-                    .ok_or_else(|| self.fail(content_at, DecodeProblem::Truncated))?;
-                let record_end = start
-                    .checked_add(size)
-                    .ok_or_else(|| self.fail(start, DecodeProblem::Truncated))?;
-                let content = self
-                    .bytes
-                    .get(content_at..pad_at)
-                    .ok_or_else(|| self.fail(content_at, DecodeProblem::Truncated))?;
-                let pad = self
-                    .bytes
-                    .get(pad_at..record_end)
-                    .ok_or_else(|| self.fail(pad_at, DecodeProblem::Truncated))?;
+                let Some(pad_at) = content_at.checked_add(count_usize) else {
+                    self.set_err(content_at, DecodeProblem::Truncated);
+                    return Err(());
+                };
+                let Some(record_end) = start.checked_add(size) else {
+                    self.set_err(start, DecodeProblem::Truncated);
+                    return Err(());
+                };
+                let Some(content) = self.bytes.get(content_at..pad_at) else {
+                    self.set_err(content_at, DecodeProblem::Truncated);
+                    return Err(());
+                };
+                let Some(pad) = self.bytes.get(pad_at..record_end) else {
+                    self.set_err(pad_at, DecodeProblem::Truncated);
+                    return Err(());
+                };
                 if let Some(nonzero) = pad.iter().position(|byte| *byte != 0) {
-                    return Err(self.fail(
-                        pad_at.saturating_add(nonzero),
-                        DecodeProblem::PaddingNotZero,
-                    ));
+                    self.set_err(pad_at.saturating_add(nonzero), DecodeProblem::PaddingNotZero);
+                    return Err(());
                 }
                 self.at = record_end;
                 if kind == VALUE_BYTES {
                     Ok(BorrowedValue::Bytes(content))
                 } else {
-                    let text = std::str::from_utf8(content).map_err(|err| {
-                        self.fail(
-                            content_at.saturating_add(err.valid_up_to()),
-                            DecodeProblem::NotUtf8,
-                        )
-                    })?;
+                    let text = match std::str::from_utf8(content) {
+                        Ok(text) => text,
+                        Err(err) => {
+                            self.set_err(
+                                content_at.saturating_add(err.valid_up_to()),
+                                DecodeProblem::NotUtf8,
+                            );
+                            return Err(());
+                        }
+                    };
                     if kind == VALUE_TEXT {
                         Ok(BorrowedValue::Text(text))
                     } else {
@@ -687,8 +748,314 @@ impl<'a> Reader<'a> {
                     }
                 }
             }
-            other => Err(self.fail(kind_at, DecodeProblem::UnknownValueKind(other))),
+            other => {
+                self.set_err(kind_at, DecodeProblem::UnknownValueKind(other));
+                Err(())
+            }
         }
+    }
+
+    fn read_record_inner(&mut self, at: &mut usize) -> Result<CommandRecord<'a>, ()> {
+        let start = *at;
+        let bytes = self.bytes;
+        if bytes.len().saturating_sub(start) < RECORD_HEADER_LEN {
+            self.set_err(start, DecodeProblem::Truncated);
+            return Err(());
+        }
+        let tag = self.u16()?;
+        self.reserved_u16()?;
+        let length = self.u32()?;
+        let length_at = start.saturating_add(4);
+        let size = length as usize;
+        if size < RECORD_HEADER_LEN || !size.is_multiple_of(4) {
+            self.set_err(length_at, DecodeProblem::BadRecordLength(length));
+            return Err(());
+        }
+        if size > bytes.len().saturating_sub(start) {
+            self.set_err(length_at, DecodeProblem::Truncated);
+            return Err(());
+        }
+        let record_end = start.saturating_add(size);
+        let Some(record_slice) = bytes.get(..record_end) else {
+            self.set_err(length_at, DecodeProblem::Truncated);
+            return Err(());
+        };
+        self.bytes = record_slice;
+        let cmd = match tag {
+            TAG_CREATE => {
+                self.expect_size(
+                    size,
+                    RECORD_HEADER_LEN + 12 + 2 * REFERENCE_LEN,
+                    length_at,
+                    length,
+                )?;
+                let id = self.u64()?;
+                let kind = self.u16()?;
+                self.reserved_u16()?;
+                let parent = self.reference(true)?;
+                let after = self.reference(true)?;
+                CommandRecord::Create {
+                    id,
+                    kind,
+                    parent,
+                    after,
+                }
+            }
+            TAG_SET => {
+                if size < SET_PREFIX_LEN + 4 {
+                    self.fail_record_length(length_at, length, (SET_PREFIX_LEN + 4) as u64);
+                    return Err(());
+                }
+                let object = self.object()?;
+                let property = self.u16()?;
+                let kind_at = self.at;
+                let kind = self.u8()?;
+                self.reserved_u8()?;
+                let value =
+                    self.value(kind_at, kind, SET_PREFIX_LEN, start, size, length_at, length)?;
+                CommandRecord::Set {
+                    object,
+                    property,
+                    value,
+                }
+            }
+            TAG_DROP => {
+                if size != DROP_LEN && size < DROP_LEN + MOTION_LEN {
+                    let expected = if size < DROP_LEN {
+                        DROP_LEN
+                    } else {
+                        DROP_LEN + MOTION_LEN
+                    };
+                    self.fail_record_length(length_at, length, expected as u64);
+                    return Err(());
+                }
+                let element = self.object()?;
+                let exit = if size == DROP_LEN {
+                    None
+                } else {
+                    Some(self.motion(start, length_at, length)?)
+                };
+                CommandRecord::Drop { element, exit }
+            }
+            TAG_MOVE => {
+                self.expect_size(size, RECORD_HEADER_LEN + 3 * REFERENCE_LEN, length_at, length)?;
+                let id = self.object()?;
+                let parent = self.object()?;
+                let after = self.reference(true)?;
+                CommandRecord::Move { id, parent, after }
+            }
+            TAG_PLAY => {
+                if size < PLAY_PREFIX_LEN + MOTION_LEN {
+                    self.fail_record_length(
+                        length_at,
+                        length,
+                        (PLAY_PREFIX_LEN + MOTION_LEN) as u64,
+                    );
+                    return Err(());
+                }
+                let motion = self.u64()?;
+                let (definition, targets) = self.motion(start, length_at, length)?;
+                CommandRecord::Play {
+                    motion,
+                    definition,
+                    targets,
+                }
+            }
+            TAG_END => {
+                self.expect_size(size, END_LEN, length_at, length)?;
+                CommandRecord::End {
+                    motion: self.u64()?,
+                }
+            }
+            TAG_PLAY_FOLLOW => {
+                if size < PLAY_FOLLOW_PREFIX_LEN + MOTION_LEN {
+                    self.fail_record_length(
+                        length_at,
+                        length,
+                        (PLAY_FOLLOW_PREFIX_LEN + MOTION_LEN) as u64,
+                    );
+                    return Err(());
+                }
+                let motion = self.u64()?;
+                let source = self.reference(true)?;
+                let (definition, targets) = self.motion(start, length_at, length)?;
+                CommandRecord::PlayFollow {
+                    motion,
+                    definition,
+                    targets,
+                    source,
+                }
+            }
+            TAG_BIND_SOURCE => {
+                self.expect_size(size, BIND_SOURCE_LEN, length_at, length)?;
+                let motion = self.u64()?;
+                let source = self.reference(true)?;
+                CommandRecord::BindSource { motion, source }
+            }
+            TAG_BIND => {
+                self.expect_size(size, BIND_LEN, length_at, length)?;
+                let motion = self.u64()?;
+                let slot = self.u32()?;
+                let object = self.object()?;
+                CommandRecord::Bind {
+                    motion,
+                    slot,
+                    object,
+                }
+            }
+            TAG_INPUT => {
+                if size < INPUT_PREFIX_LEN + 4 {
+                    self.fail_record_length(length_at, length, (INPUT_PREFIX_LEN + 4) as u64);
+                    return Err(());
+                }
+                let motion = self.u64()?;
+                let input = self.u64()?;
+                let kind_at = self.at;
+                let kind = self.u8()?;
+                self.reserved_u8()?;
+                self.reserved_u16()?;
+                let value = self.value(
+                    kind_at,
+                    kind,
+                    INPUT_PREFIX_LEN,
+                    start,
+                    size,
+                    length_at,
+                    length,
+                )?;
+                CommandRecord::Input {
+                    motion,
+                    input,
+                    value,
+                }
+            }
+            TAG_FIRE => {
+                self.expect_size(size, FIRE_LEN, length_at, length)?;
+                let motion = self.u64()?;
+                let input = self.u64()?;
+                CommandRecord::Fire { motion, input }
+            }
+            TAG_SLEEP => {
+                if size < SLEEP_PREFIX_LEN {
+                    self.fail_record_length(length_at, length, SLEEP_PREFIX_LEN as u64);
+                    return Err(());
+                }
+                let asleep_at = self.at;
+                let asleep = match self.u32()? {
+                    0 => false,
+                    1 => true,
+                    bits => {
+                        self.set_err(asleep_at, DecodeProblem::BoolNotCanonical(bits));
+                        return Err(());
+                    }
+                };
+                let count = self.u32()?;
+                let expected = (SLEEP_PREFIX_LEN as u64)
+                    .saturating_add(u64::from(count).saturating_mul(REFERENCE_LEN as u64));
+                if size as u64 != expected {
+                    self.fail_record_length(length_at, length, expected);
+                    return Err(());
+                }
+                let ids_start = self.at;
+                for _ in 0..count {
+                    let _ = self.object()?;
+                }
+                let Some(ids_bytes) = self.bytes.get(ids_start..self.at) else {
+                    self.set_err(ids_start, DecodeProblem::Truncated);
+                    return Err(());
+                };
+                CommandRecord::Sleep {
+                    asleep,
+                    ids: ObjectRefSlice {
+                        bytes: ids_bytes,
+                        count,
+                    },
+                }
+            }
+            TAG_BEGIN_FLIGHTS => {
+                if size < BEGIN_FLIGHTS_PREFIX_LEN {
+                    self.fail_record_length(length_at, length, BEGIN_FLIGHTS_PREFIX_LEN as u64);
+                    return Err(());
+                }
+                let count = self.u32()?;
+                let expected = (BEGIN_FLIGHTS_PREFIX_LEN as u64)
+                    .saturating_add(u64::from(count).saturating_mul(SURFACE_FLIGHT_LEN as u64));
+                if size as u64 != expected {
+                    self.fail_record_length(length_at, length, expected);
+                    return Err(());
+                }
+                let flights_start = self.at;
+                for _ in 0..count {
+                    let _ = self.object()?;
+                    let _ = self.object()?;
+                    let _ = self.object()?;
+                    let _ = self.object()?;
+                    let _ = self.object()?;
+                    let _ = self.reference(true)?;
+                    let _ = self.reference(true)?;
+                }
+                let Some(flights_bytes) = self.bytes.get(flights_start..self.at) else {
+                    self.set_err(flights_start, DecodeProblem::Truncated);
+                    return Err(());
+                };
+                CommandRecord::BeginFlights {
+                    flights: SurfaceFlightSlice {
+                        bytes: flights_bytes,
+                        count,
+                    },
+                }
+            }
+            TAG_END_FLIGHTS => {
+                self.expect_size(size, END_FLIGHTS_LEN, length_at, length)?;
+                CommandRecord::EndFlights
+            }
+            other => {
+                self.set_err(start, DecodeProblem::UnknownTag(other));
+                return Err(());
+            }
+        };
+        *at = record_end;
+        Ok(cmd)
+    }
+
+    fn validate_header(&mut self) -> Result<(), ()> {
+        if self.bytes.len() < HEADER_LEN {
+            self.set_err(
+                0,
+                DecodeProblem::TooShort {
+                    length: self.bytes.len(),
+                },
+            );
+            return Err(());
+        }
+        if self.take::<4>()? != MAGIC {
+            self.set_err(0, DecodeProblem::BadMagic);
+            return Err(());
+        }
+        let revision = self.u16()?;
+        if revision != REVISION {
+            self.set_err(4, DecodeProblem::UnknownRevision(revision));
+            return Err(());
+        }
+        self.reserved_u16()?;
+        let declared = self.u64()?;
+        let actual = self.bytes.len() as u64;
+        if declared != actual {
+            self.set_err(8, DecodeProblem::LengthMismatch { declared, actual });
+            return Err(());
+        }
+        let digest = self.u64()?;
+        if digest != SCHEMA_DIGEST {
+            self.set_err(
+                16,
+                DecodeProblem::SchemaMismatch {
+                    buffer: digest,
+                    runtime: SCHEMA_DIGEST,
+                },
+            );
+            return Err(());
+        }
+        Ok(())
     }
 }
 
@@ -697,281 +1064,11 @@ fn read_record<'a>(
     at: &mut usize,
     command_index: usize,
 ) -> Result<CommandRecord<'a>, DecodeError> {
-    let start = *at;
-    let mut reader = Reader {
-        bytes,
-        at: start,
-        command: Some(command_index),
-    };
-    if bytes.len().saturating_sub(start) < RECORD_HEADER_LEN {
-        return Err(reader.fail(start, DecodeProblem::Truncated));
+    let mut reader = Reader::new(bytes, *at, Some(command_index));
+    match reader.read_record_inner(at) {
+        Ok(cmd) => Ok(cmd),
+        Err(()) => Err(reader.take_error()),
     }
-    let tag = reader.u16()?;
-    reader.reserved_u16()?;
-    let length = reader.u32()?;
-    let length_at = start.saturating_add(4);
-    let size = length as usize;
-    if size < RECORD_HEADER_LEN || size % 4 != 0 {
-        return Err(reader.fail(length_at, DecodeProblem::BadRecordLength(length)));
-    }
-    if size > bytes.len().saturating_sub(start) {
-        return Err(reader.fail(length_at, DecodeProblem::Truncated));
-    }
-    let wrong_length = |r: &Reader<'_>, expected: usize| {
-        r.fail(
-            length_at,
-            DecodeProblem::RecordLength {
-                declared: length,
-                expected: expected as u64,
-            },
-        )
-    };
-    let expect = |r: &Reader<'_>, expected: usize| {
-        if size == expected {
-            Ok(())
-        } else {
-            Err(wrong_length(r, expected))
-        }
-    };
-    let record_end = start.saturating_add(size);
-    let record_slice = bytes
-        .get(..record_end)
-        .ok_or_else(|| reader.fail(length_at, DecodeProblem::Truncated))?;
-    let mut record = Reader {
-        bytes: record_slice,
-        at: reader.at,
-        command: Some(command_index),
-    };
-    let cmd = match tag {
-        TAG_CREATE => {
-            expect(&reader, RECORD_HEADER_LEN + 12 + 2 * REFERENCE_LEN)?;
-            let id = record.u64()?;
-            let kind = record.u16()?;
-            record.reserved_u16()?;
-            let parent = record.reference(true)?;
-            let after = record.reference(true)?;
-            CommandRecord::Create {
-                id,
-                kind,
-                parent,
-                after,
-            }
-        }
-        TAG_SET => {
-            if size < SET_PREFIX_LEN + 4 {
-                return Err(wrong_length(&reader, SET_PREFIX_LEN + 4));
-            }
-            let object = record.object()?;
-            let property = record.u16()?;
-            let kind_at = record.at;
-            let kind = record.u8()?;
-            record.reserved_u8()?;
-            let value = record.value(
-                kind_at,
-                kind,
-                SET_PREFIX_LEN,
-                start,
-                size,
-                length_at,
-                length,
-            )?;
-            CommandRecord::Set {
-                object,
-                property,
-                value,
-            }
-        }
-        TAG_DROP => {
-            if size != DROP_LEN && size < DROP_LEN + MOTION_LEN {
-                return Err(wrong_length(
-                    &reader,
-                    if size < DROP_LEN {
-                        DROP_LEN
-                    } else {
-                        DROP_LEN + MOTION_LEN
-                    },
-                ));
-            }
-            let element = record.object()?;
-            let exit = if size == DROP_LEN {
-                None
-            } else {
-                Some(record.motion(start, length_at, length)?)
-            };
-            CommandRecord::Drop { element, exit }
-        }
-        TAG_MOVE => {
-            expect(&reader, RECORD_HEADER_LEN + 3 * REFERENCE_LEN)?;
-            let id = record.object()?;
-            let parent = record.object()?;
-            let after = record.reference(true)?;
-            CommandRecord::Move { id, parent, after }
-        }
-        TAG_PLAY => {
-            if size < PLAY_PREFIX_LEN + MOTION_LEN {
-                return Err(wrong_length(&reader, PLAY_PREFIX_LEN + MOTION_LEN));
-            }
-            let motion = record.u64()?;
-            let (definition, targets) = record.motion(start, length_at, length)?;
-            CommandRecord::Play {
-                motion,
-                definition,
-                targets,
-            }
-        }
-        TAG_END => {
-            expect(&reader, END_LEN)?;
-            CommandRecord::End {
-                motion: record.u64()?,
-            }
-        }
-        TAG_PLAY_FOLLOW => {
-            if size < PLAY_FOLLOW_PREFIX_LEN + MOTION_LEN {
-                return Err(wrong_length(&reader, PLAY_FOLLOW_PREFIX_LEN + MOTION_LEN));
-            }
-            let motion = record.u64()?;
-            let source = record.reference(true)?;
-            let (definition, targets) = record.motion(start, length_at, length)?;
-            CommandRecord::PlayFollow {
-                motion,
-                definition,
-                targets,
-                source,
-            }
-        }
-        TAG_BIND_SOURCE => {
-            expect(&reader, BIND_SOURCE_LEN)?;
-            let motion = record.u64()?;
-            let source = record.reference(true)?;
-            CommandRecord::BindSource { motion, source }
-        }
-        TAG_BIND => {
-            expect(&reader, BIND_LEN)?;
-            let motion = record.u64()?;
-            let slot = record.u32()?;
-            let object = record.object()?;
-            CommandRecord::Bind {
-                motion,
-                slot,
-                object,
-            }
-        }
-        TAG_INPUT => {
-            if size < INPUT_PREFIX_LEN + 4 {
-                return Err(wrong_length(&reader, INPUT_PREFIX_LEN + 4));
-            }
-            let motion = record.u64()?;
-            let input = record.u64()?;
-            let kind_at = record.at;
-            let kind = record.u8()?;
-            record.reserved_u8()?;
-            record.reserved_u16()?;
-            let value = record.value(
-                kind_at,
-                kind,
-                INPUT_PREFIX_LEN,
-                start,
-                size,
-                length_at,
-                length,
-            )?;
-            CommandRecord::Input {
-                motion,
-                input,
-                value,
-            }
-        }
-        TAG_FIRE => {
-            expect(&reader, FIRE_LEN)?;
-            let motion = record.u64()?;
-            let input = record.u64()?;
-            CommandRecord::Fire { motion, input }
-        }
-        TAG_SLEEP => {
-            if size < SLEEP_PREFIX_LEN {
-                return Err(wrong_length(&reader, SLEEP_PREFIX_LEN));
-            }
-            let asleep_at = record.at;
-            let asleep = match record.u32()? {
-                0 => false,
-                1 => true,
-                bits => return Err(record.fail(asleep_at, DecodeProblem::BoolNotCanonical(bits))),
-            };
-            let count = record.u32()?;
-            let expected = (SLEEP_PREFIX_LEN as u64)
-                .checked_add(u64::from(count).saturating_mul(REFERENCE_LEN as u64))
-                .unwrap_or(u64::MAX);
-            if size as u64 != expected {
-                return Err(record.fail(
-                    length_at,
-                    DecodeProblem::RecordLength {
-                        declared: length,
-                        expected,
-                    },
-                ));
-            }
-            let ids_start = record.at;
-            for _ in 0..count {
-                let _ = record.object()?;
-            }
-            let ids_bytes = record
-                .bytes
-                .get(ids_start..record.at)
-                .ok_or_else(|| record.fail(ids_start, DecodeProblem::Truncated))?;
-            CommandRecord::Sleep {
-                asleep,
-                ids: ObjectRefSlice {
-                    bytes: ids_bytes,
-                    count,
-                },
-            }
-        }
-        TAG_BEGIN_FLIGHTS => {
-            if size < BEGIN_FLIGHTS_PREFIX_LEN {
-                return Err(wrong_length(&reader, BEGIN_FLIGHTS_PREFIX_LEN));
-            }
-            let count = record.u32()?;
-            let expected = (BEGIN_FLIGHTS_PREFIX_LEN as u64)
-                .checked_add(u64::from(count).saturating_mul(SURFACE_FLIGHT_LEN as u64))
-                .unwrap_or(u64::MAX);
-            if size as u64 != expected {
-                return Err(record.fail(
-                    length_at,
-                    DecodeProblem::RecordLength {
-                        declared: length,
-                        expected,
-                    },
-                ));
-            }
-            let flights_start = record.at;
-            for _ in 0..count {
-                let _ = record.object()?;
-                let _ = record.object()?;
-                let _ = record.object()?;
-                let _ = record.object()?;
-                let _ = record.object()?;
-                let _ = record.reference(true)?;
-                let _ = record.reference(true)?;
-            }
-            let flights_bytes = record
-                .bytes
-                .get(flights_start..record.at)
-                .ok_or_else(|| record.fail(flights_start, DecodeProblem::Truncated))?;
-            CommandRecord::BeginFlights {
-                flights: SurfaceFlightSlice {
-                    bytes: flights_bytes,
-                    count,
-                },
-            }
-        }
-        TAG_END_FLIGHTS => {
-            expect(&reader, END_FLIGHTS_LEN)?;
-            CommandRecord::EndFlights
-        }
-        other => return Err(reader.fail(start, DecodeProblem::UnknownTag(other))),
-    };
-    *at = record_end;
-    Ok(cmd)
 }
 
 /// A pre-validated `NXCB` buffer that streams [`CommandRecord`]s with zero heap
@@ -986,41 +1083,9 @@ impl<'a> CommandStream<'a> {
     /// Validate header, schema digest, and every record in `bytes` with zero
     /// heap allocations.
     pub fn validate(bytes: &'a [u8]) -> Result<Self, DecodeError> {
-        let mut reader = Reader {
-            bytes,
-            at: 0,
-            command: None,
-        };
-        if bytes.len() < HEADER_LEN {
-            return Err(reader.fail(
-                0,
-                DecodeProblem::TooShort {
-                    length: bytes.len(),
-                },
-            ));
-        }
-        if reader.take::<4>()? != MAGIC {
-            return Err(reader.fail(0, DecodeProblem::BadMagic));
-        }
-        let revision = reader.u16()?;
-        if revision != REVISION {
-            return Err(reader.fail(4, DecodeProblem::UnknownRevision(revision)));
-        }
-        reader.reserved_u16()?;
-        let declared = reader.u64()?;
-        let actual = bytes.len() as u64;
-        if declared != actual {
-            return Err(reader.fail(8, DecodeProblem::LengthMismatch { declared, actual }));
-        }
-        let digest = reader.u64()?;
-        if digest != SCHEMA_DIGEST {
-            return Err(reader.fail(
-                16,
-                DecodeProblem::SchemaMismatch {
-                    buffer: digest,
-                    runtime: SCHEMA_DIGEST,
-                },
-            ));
+        let mut reader = Reader::new(bytes, 0, None);
+        if reader.validate_header().is_err() {
+            return Err(reader.take_error());
         }
         let mut at = HEADER_LEN;
         let mut count = 0usize;

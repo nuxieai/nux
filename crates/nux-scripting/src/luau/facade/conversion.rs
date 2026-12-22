@@ -127,7 +127,7 @@ impl FromLua for bool {
 
 #[cold]
 #[inline(never)]
-fn from_lua_err(from: &'static str, to: &'static str) -> Error {
+pub(super) fn from_lua_err(from: &'static str, to: &'static str) -> Error {
     Error::FromLuaConversionError {
         from,
         to: to.to_owned(),

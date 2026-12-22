@@ -75,10 +75,9 @@
 
 use primer_plan::{ActionId, Code, DeriveId, EntryId, FactRef, Instr, On, Plan, Read, ReadId, RowId, Schedule, SlotId, TaskId, TaskRow, Value};
 
-use crate::eval::{Budget, Reads, Trip, TripKind, evaluate, trip};
+use crate::eval::{Budget, Reads, RunResult, evaluate_body};
 use crate::event::Moment;
-use crate::fault::{Body, Fault};
-use crate::state::end_of;
+use crate::fault::Body;
 use crate::time::earliest;
 
 /// Where a task is.
@@ -213,24 +212,10 @@ fn evaluate_in(
     reads: &Reads,
     body: Body,
     budget: &mut Budget,
-) -> Result<(Value, Option<Moment>), Fault> {
-    let fail = |trip: Trip| Fault::check(body, trip);
-    budget.spend(1, 0).map_err(fail)?;
-    let out = evaluate(t, code, reads, None, budget).map_err(fail)?;
+) -> RunResult<(Value, Option<Moment>)> {
+    budget.spend_body(1, body)?;
+    let out = evaluate_body(t, code, reads, body, budget)?;
     Ok((out.value, out.horizon))
-}
-
-fn wrong(body: Body, code: Code, expected: &'static str, found: &Value) -> Fault {
-    Fault::check(
-        body,
-        trip(
-            end_of(code.len),
-            TripKind::WrongKind {
-                expected,
-                found: found.kind(),
-            },
-        ),
-    )
 }
 
 /// A task's `when`: whether it holds, and the moment that changes by time
@@ -241,11 +226,11 @@ fn read_when(
     task: TaskId,
     row: &TaskRow,
     budget: &mut Budget,
-) -> Result<(bool, Option<Moment>), Fault> {
+) -> RunResult<(bool, Option<Moment>)> {
     let body = Body::When(task);
     match evaluate_in(t, row.when, reads, body, budget)? {
         (Value::Bool(holds), horizon) => Ok((holds, horizon)),
-        (other, _) => Err(wrong(body, row.when, "boolean", &other)),
+        (other, _) => Err(budget.fail_wrong(body, row.when, "boolean", &other)),
     }
 }
 
@@ -271,7 +256,7 @@ pub(crate) fn judged_at_rest(
     reads: &Reads,
     place: primer_plan::Place,
     budget: &mut Budget,
-) -> Result<Vec<Option<bool>>, Fault> {
+) -> RunResult<Vec<Option<bool>>> {
     let mut judged = Vec::with_capacity(t.tasks.len());
     for (index, row) in t.tasks.iter().enumerate() {
         let task = TaskId(u32::try_from(index).unwrap_or(u32::MAX));
@@ -293,7 +278,7 @@ fn read_key(
     task: TaskId,
     row: &TaskRow,
     budget: &mut Budget,
-) -> Result<(Option<Value>, Option<Moment>), Fault> {
+) -> RunResult<(Option<Value>, Option<Moment>)> {
     let Some(code) = row.key else {
         return Ok((None, None));
     };
@@ -302,7 +287,7 @@ fn read_key(
     if is_key(&value) {
         Ok((Some(value), horizon))
     } else {
-        Err(wrong(body, code, "key", &value))
+        Err(budget.fail_wrong(body, code, "key", &value))
     }
 }
 
@@ -317,7 +302,7 @@ fn read_moment(
     row: &TaskRow,
     due: Option<Moment>,
     budget: &mut Budget,
-) -> Result<(Option<Moment>, Option<Moment>), Fault> {
+) -> RunResult<(Option<Moment>, Option<Moment>)> {
     let (Schedule::AfterMoment(code), None) = (row.schedule, due) else {
         return Ok((due, None));
     };
@@ -327,9 +312,9 @@ fn read_moment(
         Value::None => Ok((None, horizon)),
         Value::Some(inner) => match **inner {
             Value::Moment(at) => Ok((Some(Moment(at)), None)),
-            _ => Err(wrong(body, code, "option<moment>", &value)),
+            _ => Err(budget.fail_wrong(body, code, "option<moment>", &value)),
         },
-        _ => Err(wrong(body, code, "option<moment>", &value)),
+        _ => Err(budget.fail_wrong(body, code, "option<moment>", &value)),
     }
 }
 
@@ -396,7 +381,7 @@ fn look(
     row: &TaskRow,
     held: &mut TaskRecord,
     budget: &mut Budget,
-) -> Result<Look, Fault> {
+) -> RunResult<Look> {
     // A task of its own row runs only in a record of that row, once: any
     // other time it is held, before anything else here reads one of its
     // bodies, whatever side or pass this is.
@@ -547,7 +532,7 @@ pub(crate) fn pass(
     from: &[Option<Moment>],
     tasks: &mut [TaskRecord],
     budget: &mut Budget,
-) -> Result<Pass, Fault> {
+) -> RunResult<Pass> {
     let mut again = Vec::new();
     let mut horizon = None;
     for (index, (row, held)) in t.tasks.iter().zip(tasks.iter_mut()).enumerate() {
@@ -576,7 +561,7 @@ pub(crate) fn pass(
 /// only what comes before it), from the plan's lists of what each reads;
 /// then each task's `when` and key, instruction by instruction. One unit
 /// is charged for each row, each read listed and each instruction walked.
-pub(crate) fn given_moments(plan: &Plan, laid: &[(SlotId, Moment)], budget: &mut Budget) -> Result<Vec<Option<Moment>>, Trip> {
+pub(crate) fn given_moments(plan: &Plan, laid: &[(SlotId, Moment)], budget: &mut Budget) -> Option<Vec<Option<Moment>>> {
     let t = plan.tables();
     let rows = t
         .slots
@@ -584,7 +569,7 @@ pub(crate) fn given_moments(plan: &Plan, laid: &[(SlotId, Moment)], budget: &mut
         .saturating_add(t.derives.len())
         .saturating_add(t.reads.len())
         .saturating_add(t.tasks.len());
-    budget.spend(u32::try_from(rows).unwrap_or(u32::MAX), 0)?;
+    budget.take_opt(u32::try_from(rows).unwrap_or(u32::MAX))?;
     let mut slots: Vec<Option<Moment>> = vec![None; t.slots.len()];
     for (slot, changed) in laid {
         if let Some(at) = slots.get_mut(slot.index()) {
@@ -604,14 +589,16 @@ pub(crate) fn given_moments(plan: &Plan, laid: &[(SlotId, Moment)], budget: &mut
             latest(at, read_at)
         })
     };
-    // A read is worked out after the derives before its position.
+    // A read is worked out after the derives before its position; any read
+    // placed past the last derive is worked out on the final (`index == len`)
+    // iteration.
     let mut next_read = 0_usize;
     for index in 0..=t.derives.len() {
         while let Some(row) = t.reads.get(next_read)
-            && usize::try_from(row.position).unwrap_or(usize::MAX) <= index
+            && (index == t.derives.len() || usize::try_from(row.position).unwrap_or(usize::MAX) <= index)
         {
             let list = plan.ask_reads(ReadId(u32::try_from(next_read).unwrap_or(u32::MAX)));
-            budget.spend(u32::try_from(list.len()).unwrap_or(u32::MAX), 0)?;
+            budget.take_opt(u32::try_from(list.len()).unwrap_or(u32::MAX))?;
             let at = of(list, &slots, &derives, &asked);
             if let Some(held) = asked.get_mut(next_read) {
                 *held = at;
@@ -620,29 +607,19 @@ pub(crate) fn given_moments(plan: &Plan, laid: &[(SlotId, Moment)], budget: &mut
         }
         if index < t.derives.len() {
             let list = plan.derive_reads(DeriveId(u32::try_from(index).unwrap_or(u32::MAX)));
-            budget.spend(u32::try_from(list.len()).unwrap_or(u32::MAX), 0)?;
+            budget.take_opt(u32::try_from(list.len()).unwrap_or(u32::MAX))?;
             let at = of(list, &slots, &derives, &asked);
             if let Some(held) = derives.get_mut(index) {
                 *held = at;
             }
         }
     }
-    // A read placed past the last derive is worked out after all of them.
-    while next_read < t.reads.len() {
-        let list = plan.ask_reads(ReadId(u32::try_from(next_read).unwrap_or(u32::MAX)));
-        budget.spend(u32::try_from(list.len()).unwrap_or(u32::MAX), 0)?;
-        let at = of(list, &slots, &derives, &asked);
-        if let Some(held) = asked.get_mut(next_read) {
-            *held = at;
-        }
-        next_read = next_read.saturating_add(1);
-    }
     let mut moments = Vec::with_capacity(t.tasks.len());
     for row in &t.tasks {
         let mut at = None;
         for code in core::iter::once(row.when).chain(row.key) {
             let body = t.body(code).unwrap_or(&[]);
-            budget.spend(u32::try_from(body.len()).unwrap_or(u32::MAX), 0)?;
+            budget.take_opt(u32::try_from(body.len()).unwrap_or(u32::MAX))?;
             for instr in body {
                 let read_at = match instr {
                     Instr::Slot(slot) => slots.get(slot.index()).copied().flatten(),
@@ -661,7 +638,7 @@ pub(crate) fn given_moments(plan: &Plan, laid: &[(SlotId, Moment)], budget: &mut
         }
         moments.push(at);
     }
-    Ok(moments)
+    Some(moments)
 }
 
 /// The later of two moments, either of which may be missing.
@@ -684,7 +661,7 @@ pub(crate) fn arm_again(
     again: &[TaskId],
     tasks: &mut [TaskRecord],
     budget: &mut Budget,
-) -> Result<(), Fault> {
+) -> RunResult<()> {
     for &task in again {
         let (Some(row), Some(held)) = (t.tasks.get(task.index()), tasks.get_mut(task.index())) else {
             continue;

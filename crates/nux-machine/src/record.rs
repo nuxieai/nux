@@ -74,7 +74,7 @@ use primer_plan::{
 
 use crate::counts::{Counts, counts_hold, noted, opened, room_for_start};
 use crate::effect::{Effect, Ending, Id, NoteKind, SentId};
-use crate::eval::{Budget, Env, Room, TripKind};
+use crate::eval::{Budget, Env, Failed, Room, RunResult, TripKind};
 use crate::event::{Event, EventKind, FailureCode, Instance, Moment, Side};
 use crate::fault::{Body, Fault, FaultCode};
 use crate::known::Known;
@@ -669,7 +669,8 @@ impl Record {
             now: Record::clock_of(now),
             known: &known,
         };
-        let state = build(t, plan.name(), None, None, None, held, derives, Some(env), vec![None; t.derives.len()], budget)?;
+        let state = build(t, plan.name(), None, None, None, held, derives, Some(env), vec![None; t.derives.len()], budget);
+        let state = budget.finish(state)?;
         Ok(Record {
             version: t.header.version,
             id,
@@ -722,8 +723,12 @@ impl Record {
     /// Everything that comes from the saved record is measured and bounded
     /// before it is type checked or kept, and the budget comes first.
     pub fn load(plan: &Plan, saved: Saved) -> Result<Record, Fault> {
+        let mut budget = Budget::for_load();
+        Self::load_inner(plan, saved, &mut budget).map_err(|Failed| budget.take_fault())
+    }
+
+    fn load_inner(plan: &Plan, saved: Saved, budget: &mut Budget) -> RunResult<Record> {
         let t = plan.tables();
-        let mismatch = Fault::mismatch;
         // In a plan with a router, what is presented is its slot's stack;
         // the value is checked with the slots below.
         let router = plan.router_slot();
@@ -746,71 +751,70 @@ impl Record {
             || !unsaid_holds(t, &saved)
             || !clock_holds(&saved)
         {
-            return Err(mismatch());
+            return Err(budget.fail_mismatch());
         }
-        let mut budget = Budget::for_load();
-        let charge = |budget: &mut Budget, units: u32| budget.spend(units, 0).map_err(|_| mismatch());
-        if !ending_holds(t, &saved, &mut budget)? {
-            return Err(mismatch());
+        if !ending_holds(t, &saved, budget) {
+            return Err(budget.fail_mismatch());
         }
 
         // What it knows, its stamps, when it first showed and its tasks,
         // each against its row and the record's last `now`.
-        let known_size = saved.known.holds(t, saved.now, &mut budget).ok_or_else(mismatch)?;
-        charge(&mut budget, u32::try_from(saved.stamps.len()).unwrap_or(u32::MAX))?;
+        let known_size = saved.known.holds(t, saved.now, budget).ok_or_else(|| budget.fail_mismatch())?;
+        budget.spend_mismatch(u32::try_from(saved.stamps.len()).unwrap_or(u32::MAX))?;
         let by_now = |m: Moment| saved.now.is_some_and(|now| m <= now);
         for (stamp, row) in saved.stamps.iter().zip(&t.derives) {
             if stamp.is_some_and(|m| !row.fact || !by_now(m)) {
-                return Err(mismatch());
+                return Err(budget.fail_mismatch());
             }
         }
         // A step sets `first_shown` to its own `now`, once.
         if saved.first_shown.is_some_and(|m| !by_now(m)) {
-            return Err(mismatch());
+            return Err(budget.fail_mismatch());
         }
         // Each task, its key measured and charged before it is looked at.
-        charge(&mut budget, u32::try_from(saved.tasks.len()).unwrap_or(u32::MAX))?;
+        budget.spend_mismatch(u32::try_from(saved.tasks.len()).unwrap_or(u32::MAX))?;
         for (task, row) in saved.tasks.iter().zip(&t.tasks) {
             if let Some(key) = &task.key {
-                let measure = key.measure().filter(|m| m.size <= MAX_VALUE_SIZE).ok_or_else(mismatch)?;
-                charge(&mut budget, measure.size)?;
+                let measure = budget.need(key.measure().filter(|m| m.size <= MAX_VALUE_SIZE))?;
+                budget.spend_mismatch(measure.size)?;
             }
             let needs_client = t.actions.get(row.action.index()).is_some_and(primer_plan::ActionRow::needs_client);
             if !task_holds(row, needs_client, saved.now, task) {
-                return Err(mismatch());
+                return Err(budget.fail_mismatch());
             }
         }
 
         if let Some(entry) = saved.entry {
             if entry.index() >= t.entries.len() {
-                return Err(mismatch());
+                return Err(budget.fail_mismatch());
             }
         }
         // Every route exists, and instances go up the stack. Number 0 is the
         // `started` note, and each instance's `shown` note is the number
         // after it, so every instance is at least 1 and two below the
         // counter: each is distinct and none is made again.
-        charge(&mut budget, u32::try_from(saved.presented.len()).unwrap_or(u32::MAX))?;
+        budget.spend_mismatch(u32::try_from(saved.presented.len()).unwrap_or(u32::MAX))?;
         let mut below: Option<Instance> = None;
         for presented in &saved.presented {
             let ordered = below.is_none_or(|below| below < presented.instance);
             let numbered = presented.instance.0 >= 1 && presented.instance.0.saturating_add(1) < saved.counter;
             if !plan.goes_to(presented.route) || !ordered || !numbered {
-                return Err(mismatch());
+                return Err(budget.fail_mismatch());
             }
             below = Some(presented.instance);
         }
 
         // Each send and held exposure, then every number they hold.
-        let sends_size = sends_fit(plan, &saved.sends, &mut budget)?;
-        let held_exposures_size = held_exposures_fit(plan, &saved.held_exposures, sends_size, &mut budget)?;
-        if !mutations_hold(plan, &saved.mutations, &mut budget)?
-            || !reads_hold(t, &saved.reads, &mut budget)?
-            || !numbers_hold(&saved, &mut budget)?
-            || !owed_holds(t, &saved, &mut budget)?
-            || !web_wait_holds(t, router, &saved, &mut budget)?
+        let sends_size = sends_fit(plan, &saved.sends, budget).ok_or_else(|| budget.fail_mismatch())?;
+        let held_exposures_size =
+            held_exposures_fit(plan, &saved.held_exposures, sends_size, budget).ok_or_else(|| budget.fail_mismatch())?;
+        if !mutations_hold(plan, &saved.mutations, budget)
+            || !reads_hold(t, &saved.reads, budget)
+            || !numbers_hold(&saved, budget)
+            || !owed_holds(t, &saved, budget)
+            || !web_wait_holds(t, router, &saved, budget)
         {
-            return Err(mismatch());
+            return Err(budget.fail_mismatch());
         }
 
         // The slots: each measured (a walk that stops at the size rule),
@@ -818,22 +822,22 @@ impl Record {
         let mut kept: Vec<(Value, Measure)> = Vec::with_capacity(saved.slots.len());
         let mut total: u32 = 0;
         for (value, row) in saved.slots.into_iter().zip(&t.slots) {
-            let measure = value.measure().ok_or_else(mismatch)?;
+            let measure = budget.need(value.measure())?;
             total = total.saturating_add(measure.size);
             if total > MAX_STATE_SIZE {
-                return Err(mismatch());
+                return Err(budget.fail_mismatch());
             }
-            charge(&mut budget, measure.size)?;
-            charge(&mut budget, measure.size)?;
+            budget.spend_mismatch(measure.size)?;
+            budget.spend_mismatch(measure.size)?;
             if !t.fits(&value, row.ty) {
-                return Err(mismatch());
+                return Err(budget.fail_mismatch());
             }
             // The router's stack is one a step could have left. Its size
             // was charged above; checking it walks it once more.
             if router.is_some_and(|slot| slot.index() == kept.len()) {
-                charge(&mut budget, measure.size)?;
+                budget.spend_mismatch(measure.size)?;
                 if !crate::router::holds(&value) {
-                    return Err(mismatch());
+                    return Err(budget.fail_mismatch());
                 }
             }
             kept.push((value, measure));
@@ -852,11 +856,11 @@ impl Record {
         {
             for slot in plan.kept_slots() {
                 let (Some((value, measure)), Some(row)) = (kept.get(slot.index()), t.slots.get(slot.index())) else {
-                    return Err(mismatch());
+                    return Err(budget.fail_mismatch());
                 };
-                charge(&mut budget, measure.size)?;
+                budget.spend_mismatch(measure.size)?;
                 if !t.largest_kept(value, row.ty).is_some_and(|largest| largest < next) {
-                    return Err(mismatch());
+                    return Err(budget.fail_mismatch());
                 }
             }
             if let Some(wait) = saved.web_wait.as_ref() {
@@ -865,15 +869,15 @@ impl Record {
                         continue;
                     }
                     let Some(row) = t.slots.get(entry.slot.index()) else {
-                        return Err(mismatch());
+                        return Err(budget.fail_mismatch());
                     };
-                    let before_m = entry.before.measure().ok_or_else(mismatch)?;
-                    let after_m = entry.after.measure().ok_or_else(mismatch)?;
-                    charge(&mut budget, before_m.size.saturating_add(after_m.size))?;
+                    let before_m = budget.need(entry.before.measure())?;
+                    let after_m = budget.need(entry.after.measure())?;
+                    budget.spend_mismatch(before_m.size.saturating_add(after_m.size))?;
                     if !t.largest_kept(&entry.before, row.ty).is_some_and(|largest| largest < next)
                         || !t.largest_kept(&entry.after, row.ty).is_some_and(|largest| largest < next)
                     {
-                        return Err(mismatch());
+                        return Err(budget.fail_mismatch());
                     }
                 }
             }
@@ -882,8 +886,8 @@ impl Record {
         // its slots' starting values: no step changes a slot of one.
         if saved.entry.is_none() {
             let held = kept.iter().map(|(value, measure)| (value, measure));
-            if crate::state::at_starting_values(t, router, held, &mut budget) != Some(true) {
-                return Err(mismatch());
+            if crate::state::at_starting_values(t, router, held, budget) != Some(true) {
+                return Err(budget.fail_mismatch());
             }
         }
         let env = Env {
@@ -901,21 +905,21 @@ impl Record {
             derives,
             Some(env),
             saved.stamps,
-            &mut budget,
+            budget,
         )?;
         // Every step stamps a derive marked as a fact that it finds true,
         // unless it is open (it read an open resource or an open derive),
         // which it never stamps; a record no step has run on, made with a
         // clock or not, has none.
         if saved.ended.is_none() && saved.entry.is_some() {
-            charge(&mut budget, u32::try_from(t.derives.len()).unwrap_or(u32::MAX))?;
+            budget.spend_mismatch(u32::try_from(t.derives.len()).unwrap_or(u32::MAX))?;
             let stamped_wrong = t.derives.iter().zip(&state.derives).zip(&state.stamps).zip(&state.derive_seen).any(
                 |(((row, value), stamp), seen)| {
                     row.fact && if seen.open { stamp.is_some() } else { *value == Value::Bool(true) && stamp.is_none() }
                 },
             );
             if stamped_wrong {
-                return Err(mismatch());
+                return Err(budget.fail_mismatch());
             }
         }
         let wake = match (saved.entry, saved.now, saved.ended.is_none()) {
@@ -936,9 +940,9 @@ impl Record {
                     saved.open,
                     &mut Budget::new(),
                 )
-                .map_err(|_| mismatch())?;
+                .map_err(|_| budget.fail_mismatch())?;
                 if !worked.settled {
-                    return Err(mismatch());
+                    return Err(budget.fail_mismatch());
                 }
                 worked.wake
             }
@@ -1419,134 +1423,90 @@ pub(crate) fn send_size(fields: &[Value]) -> Option<u32> {
 /// Every send names a told declaration some `send` writes and carries
 /// arguments that fit it, measured before they are type checked, their
 /// total inside `MAX_SENDS_SIZE`. The total, as the record keeps it.
-fn sends_fit(plan: &Plan, sends: &[Sent], budget: &mut Budget) -> Result<u32, Fault> {
+/// Shared validation of one told send / held exposure entry's declaration,
+/// cause, field sizes, running `total`, and parameter fit. Returns the entry's
+/// own size (`1 + sum(field sizes)`) or `None` on mismatch/budget exhaustion.
+fn send_entry_fit(
+    plan: &Plan,
+    send: ExternId,
+    cause: Option<Cause>,
+    fields: &[Value],
+    total: &mut u32,
+    budget: &mut Budget,
+) -> Option<u32> {
     let t = plan.tables();
-    let mismatch = Fault::mismatch;
-    let mut total: u32 = 0;
-    for sent in sends {
-        budget.spend(1, 0).map_err(|_| mismatch())?;
-        let row = t.externs.get(sent.send.index()).filter(|_| plan.writes_send(sent.send)).ok_or_else(mismatch)?;
-        // A cause names a task of the plan, a firing named no earlier than
-        // its arming, and a send inside what one action's run makes.
-        if sent
-            .cause
-            .is_some_and(|cause| cause.task.index() >= t.tasks.len() || cause.due < cause.armed || cause.index >= MAX_REQUESTS)
-        {
-            return Err(mismatch());
-        }
-        let mut size: u32 = 1;
-        for field in &sent.fields {
-            // A walk that stops at the size rule.
-            let measure = field.measure().ok_or_else(mismatch)?;
-            size = size.saturating_add(measure.size);
-            total = total.saturating_add(measure.size);
-            if total > MAX_SENDS_SIZE {
-                return Err(mismatch());
-            }
-            budget.spend(measure.size, 0).map_err(|_| mismatch())?;
-        }
-        total = total.saturating_add(1);
-        if total > MAX_SENDS_SIZE {
-            return Err(mismatch());
-        }
-        // Fitting walks each field once more.
-        budget.spend(size, 0).map_err(|_| mismatch())?;
-        if !t.fits_fields(&sent.fields, row.params) {
-            return Err(mismatch());
+    if !budget.take_steps(1) {
+        return None;
+    }
+    let row = t.externs.get(send.index()).filter(|_| plan.writes_send(send))?;
+    // A cause names a task of the plan, a firing named no earlier than
+    // its arming, and a send inside what one action's run makes.
+    if cause.is_some_and(|c| c.task.index() >= t.tasks.len() || c.due < c.armed || c.index >= MAX_REQUESTS) {
+        return None;
+    }
+    let mut size: u32 = 1;
+    for field in fields {
+        let measure = field.measure()?;
+        size = size.saturating_add(measure.size);
+        *total = total.saturating_add(measure.size);
+        if *total > MAX_SENDS_SIZE || !budget.take_steps(measure.size) {
+            return None;
         }
     }
-    Ok(total)
+    *total = total.saturating_add(1);
+    if *total > MAX_SENDS_SIZE || !budget.take_steps(size) || !t.fits_fields(fields, row.params) {
+        return None;
+    }
+    Some(size)
 }
 
-/// Every held exposure names a read of the plan and a told declaration some
-/// `send` writes, carries a valid cause if any, and carries arguments that
-/// fit it, measured before they are type checked, their total together with
-/// `sends_size` inside `MAX_SENDS_SIZE`. Returns the total size of the held
-/// exposures, as the record keeps it.
+fn sends_fit(plan: &Plan, sends: &[Sent], budget: &mut Budget) -> Option<u32> {
+    let mut total: u32 = 0;
+    for sent in sends {
+        send_entry_fit(plan, sent.send, sent.cause, &sent.fields, &mut total, budget)?;
+    }
+    Some(total)
+}
+
 fn held_exposures_fit(
     plan: &Plan,
     held: &[HeldExposure],
     sends_size: u32,
     budget: &mut Budget,
-) -> Result<u32, Fault> {
+) -> Option<u32> {
     let t = plan.tables();
-    let mismatch = Fault::mismatch;
     let mut total = sends_size;
     let mut held_size: u32 = 0;
     for entry in held {
-        budget.spend(1, 0).map_err(|_| mismatch())?;
-        if t.reads.get(entry.read.index()).is_none() {
-            return Err(mismatch());
-        }
-        let row = t
-            .externs
-            .get(entry.send.index())
-            .filter(|_| plan.writes_send(entry.send))
-            .ok_or_else(mismatch)?;
-        if entry
-            .cause
-            .is_some_and(|cause| cause.task.index() >= t.tasks.len() || cause.due < cause.armed || cause.index >= MAX_REQUESTS)
-        {
-            return Err(mismatch());
-        }
-        let mut size: u32 = 1;
-        for field in &entry.fields {
-            let measure = field.measure().ok_or_else(mismatch)?;
-            size = size.saturating_add(measure.size);
-            total = total.saturating_add(measure.size);
-            if total > MAX_SENDS_SIZE {
-                return Err(mismatch());
-            }
-            budget.spend(measure.size, 0).map_err(|_| mismatch())?;
-        }
-        total = total.saturating_add(1);
-        if total > MAX_SENDS_SIZE {
-            return Err(mismatch());
-        }
+        t.reads.get(entry.read.index())?;
+        let size = send_entry_fit(plan, entry.send, entry.cause, &entry.fields, &mut total, budget)?;
         held_size = held_size.saturating_add(size);
-        budget.spend(size, 0).map_err(|_| mismatch())?;
-        if !t.fits_fields(&entry.fields, row.params) {
-            return Err(mismatch());
-        }
     }
-    Ok(held_size)
+    Some(held_size)
 }
 
-/// Each mutation: what landed in it is measured, inside the size rule as
-/// it is read (inside a `some`), and fits its type; its failure is inside
-/// the size rule as it is read; it has at most one
-/// send out unless it is `parallel`, and sends waiting only when it is a
-/// `queue` with one out; each send out or waiting names an extern some
-/// `send into` sends into it, and a waiting one's arguments are measured
-/// and fit the extern's parameters; and there are at most `MAX_OUT` sends
-/// out or waiting in all. Everything is charged.
-fn mutations_hold(plan: &Plan, mutations: &[MutationRecord], budget: &mut Budget) -> Result<bool, Fault> {
+fn mutations_hold(plan: &Plan, mutations: &[MutationRecord], budget: &mut Budget) -> bool {
     let t = plan.tables();
-    let charge = |budget: &mut Budget, units: u32| budget.spend(units, 0).map_err(|_| Fault::mismatch());
-    charge(budget, u32::try_from(mutations.len()).unwrap_or(u32::MAX))?;
+    if !budget.take_steps(u32::try_from(mutations.len()).unwrap_or(u32::MAX)) {
+        return false;
+    }
     let mut held: usize = 0;
     for (at, (record, row)) in mutations.iter().zip(&t.mutations).enumerate() {
         let mutation = MutationId(u32::try_from(at).unwrap_or(u32::MAX));
         held = held.saturating_add(record.held());
-        if held > MAX_OUT as usize {
-            return Ok(false);
+        if held > MAX_OUT as usize || !budget.take_steps(u32::try_from(record.held()).unwrap_or(u32::MAX)) {
+            return false;
         }
-        charge(budget, u32::try_from(record.held()).unwrap_or(u32::MAX))?;
         if let Some(value) = &record.value {
-            // Inside the size rule as it is read, inside a `some`, as step
-            // 1 admits it.
             let Some(measure) = value.measure().filter(|measure| measure.admitted_inside_some()) else {
-                return Ok(false);
+                return false;
             };
-            // Once to measure it, once to fit it.
-            charge(budget, measure.size)?;
-            charge(budget, measure.size)?;
-            if !t.fits(value, row.ty) {
-                return Ok(false);
+            if !budget.take_steps(measure.size) || !budget.take_steps(measure.size) || !t.fits(value, row.ty) {
+                return false;
             }
         }
         if record.failure.as_ref().is_some_and(|failure| failure.measure().is_none()) {
-            return Ok(false);
+            return false;
         }
         let shape = match row.mode {
             Mode::Parallel => record.waiting.is_empty(),
@@ -1555,94 +1515,82 @@ fn mutations_hold(plan: &Plan, mutations: &[MutationRecord], budget: &mut Budget
         };
         let sent = record.out.iter().map(|out| out.ext).chain(record.waiting.iter().map(|waiting| waiting.ext));
         if !shape || sent.into_iter().any(|ext| !plan.sends_into(ext, mutation)) {
-            return Ok(false);
+            return false;
         }
         for waiting in &record.waiting {
             let mut size: u32 = 1;
             for argument in &waiting.arguments {
                 let Some(measure) = argument.measure() else {
-                    return Ok(false);
+                    return false;
                 };
                 size = size.saturating_add(measure.size);
-                charge(budget, measure.size)?;
+                if !budget.take_steps(measure.size) {
+                    return false;
+                }
             }
-            // Fitting walks them once more.
-            charge(budget, size)?;
+            if !budget.take_steps(size) {
+                return false;
+            }
             let fits = t.externs.get(waiting.ext.index()).is_some_and(|ext| t.fits_fields(&waiting.arguments, ext.params));
             if size > primer_plan::limits::MAX_VALUE_SIZE || !fits {
-                return Ok(false);
+                return false;
             }
         }
     }
-    Ok(true)
+    true
 }
 
-/// Each read: its answer is measured, inside the size rule as it is read,
-/// and fits the read's answer type (`Tables::read_answer`); its failure is inside the size rule
-/// as it is read; the arguments its answer answers,
-/// its failure failed for and its ask out was made with are each measured
-/// and a record that fits the source's parameters; and each of those is
-/// there exactly when what it belongs to is. Everything is charged.
-fn reads_hold(t: &Tables, reads: &[ReadRecord], budget: &mut Budget) -> Result<bool, Fault> {
-    let charge = |budget: &mut Budget, units: u32| budget.spend(units, 0).map_err(|_| Fault::mismatch());
-    charge(budget, u32::try_from(reads.len()).unwrap_or(u32::MAX))?;
+fn reads_hold(t: &Tables, reads: &[ReadRecord], budget: &mut Budget) -> bool {
+    if !budget.take_steps(u32::try_from(reads.len()).unwrap_or(u32::MAX)) {
+        return false;
+    }
     for (at, record) in reads.iter().enumerate() {
         let read = ReadId(u32::try_from(at).unwrap_or(u32::MAX));
         let (Some(source), Some(answer)) = (t.read_source(read), t.read_answer(read)) else {
-            return Ok(false);
+            return false;
         };
         let together = record.value.is_some() == record.answers.is_some()
             && record.failure.is_some() == record.failed_for.is_some()
             && record.out.is_some() == record.out_for.is_some();
         if !together {
-            return Ok(false);
+            return false;
         }
         if let Some(value) = &record.value {
-            // Inside the size rule as it is read, inside a `some`, as step
-            // 1 admits it.
             let Some(measure) = value.measure().filter(|measure| measure.admitted_inside_some()) else {
-                return Ok(false);
+                return false;
             };
-            charge(budget, measure.size)?;
-            charge(budget, measure.size)?;
-            if !t.fits(value, answer) {
-                return Ok(false);
+            if !budget.take_steps(measure.size) || !budget.take_steps(measure.size) || !t.fits(value, answer) {
+                return false;
             }
         }
         for arguments in [&record.answers, &record.failed_for, &record.out_for].into_iter().flatten() {
             let Some(measure) = arguments.measure() else {
-                return Ok(false);
+                return false;
             };
-            charge(budget, measure.size)?;
-            charge(budget, measure.size)?;
+            if !budget.take_steps(measure.size) || !budget.take_steps(measure.size) {
+                return false;
+            }
             let fits = match arguments {
                 Value::Record(fields) => t.fits_fields(fields, source.params),
                 _ => false,
             };
             if !fits {
-                return Ok(false);
+                return false;
             }
         }
         if let Some(failure) = &record.failure {
             let Some(measure) = failure.measure() else {
-                return Ok(false);
+                return false;
             };
-            charge(budget, measure.size)?;
+            if !budget.take_steps(measure.size) {
+                return false;
+            }
         }
     }
-    Ok(true)
+    true
 }
 
-/// Every number the record has handed out to something it still holds (each
-/// instance and its `shown` note, each told send, each send into a
-/// mutation out, each read's ask out) is distinct, at
-/// least 1 (0 is the `started` note) and below the counter; for an ended
-/// record, below its `ended` note. Told sends, and each mutation's sends
-/// out, are in the order their numbers were taken, and every id names this
-/// record and a generation it has had. The numbers are at most
-/// `2 * MAX_PRESENTED + MAX_SENDS + MAX_OUT + MAX_READS`; sorting them is
-/// charged.
-fn numbers_hold(saved: &Saved, budget: &mut Budget) -> Result<bool, Fault> {
+fn numbers_hold(saved: &Saved, budget: &mut Budget) -> bool {
     let below = if saved.ended.is_some() {
         saved.counter.saturating_sub(1)
     } else {
@@ -1667,82 +1615,62 @@ fn numbers_hold(saved: &Saved, budget: &mut Budget) -> Result<bool, Fault> {
     }
     for id in ids {
         if id.record != saved.id || id.generation > saved.generation {
-            return Ok(false);
+            return false;
         }
         numbers.push(id.counter);
     }
     let bits = usize::BITS.saturating_sub(numbers.len().leading_zeros()) as usize;
-    budget
-        .spend(u32::try_from(numbers.len().saturating_mul(bits.saturating_add(1))).unwrap_or(u32::MAX), 0)
-        .map_err(|_| Fault::mismatch())?;
+    if !budget.take_steps(u32::try_from(numbers.len().saturating_mul(bits.saturating_add(1))).unwrap_or(u32::MAX)) {
+        return false;
+    }
     let increasing = |counters: &[u64]| counters.windows(2).all(|pair| pair.first() < pair.get(1));
     let sends: Vec<u64> = saved.sends.iter().map(|sent| sent.id.counter).collect();
     if !increasing(&sends) {
-        return Ok(false);
+        return false;
     }
     for record in &saved.mutations {
         let out: Vec<u64> = record.out.iter().map(|out| out.id.counter).collect();
         if !increasing(&out) {
-            return Ok(false);
+            return false;
         }
     }
     if numbers.iter().any(|n| *n < 1 || *n >= below) {
-        return Ok(false);
+        return false;
     }
     primer_plan::compact_sort::sort_unstable(&mut numbers);
-    Ok(increasing(&numbers))
+    increasing(&numbers)
 }
 
-/// Whether what is owed is what some run of steps leaves. Each item became
-/// owed at a step's `now`, called its start below, and keeps the moment its
-/// deadline is counted from (`from`); the deadline is `owed_deadline` of
-/// it, never stored and never undone. The list holds exactly this, every
-/// other combination refused:
-///
-/// | holds of                | what                                                                                  |
-/// | ----------------------- | ------------------------------------------------------------------------------------- |
-/// | every item              | its row's action needs a client; its deadline is later than `now`; neither while the record is `open` |
-/// | the entry's `do`        | the record has an entry with a `within`; start = `from`, at or before `now`; its arguments fit the action |
-///
-/// Every rule compares stored moments, so it holds at both ends of the
-/// range, where a deadline saturates. The one item is charged, and its
-/// arguments are at most `MAX_EVENT_SIZE`.
-///
-/// While the record is `open` the deadlines of what is owed do not count
-/// (`owed_deadline` answers none), so an item's deadline may have passed or
-/// never have been, and a forwarded start owes its entry's `do` whatever
-/// that action is (`Record::forwarded`): every other rule still holds.
-fn owed_holds(t: &Tables, saved: &Saved, budget: &mut Budget) -> Result<bool, Fault> {
+fn owed_holds(t: &Tables, saved: &Saved, budget: &mut Budget) -> bool {
     let owed = &saved.owed;
     if owed.is_empty() {
-        return Ok(true);
+        return true;
     }
     let Some(now) = saved.now else {
-        return Ok(false);
-    };
-    let charge = |budget: &mut Budget, units: usize| {
-        budget.spend(u32::try_from(units).unwrap_or(u32::MAX), 0).map_err(|_| Fault::mismatch())
+        return false;
     };
     let open = saved.open;
     let needs_client =
         |action: ActionId| open || t.actions.get(action.index()).is_some_and(primer_plan::ActionRow::needs_client);
     let later = |deadline: Option<Moment>| open || deadline.is_some_and(|deadline| deadline > now);
     if let Some(item) = &owed.entry {
-        charge(budget, 1)?;
+        if !budget.take_steps(1) {
+            return false;
+        }
         let Some(row) = saved.entry.and_then(|entry| t.entries.get(entry.index())) else {
-            return Ok(false);
+            return false;
         };
         if !later(item.deadline(t, saved.entry)) || item.from > now || !needs_client(row.action) {
-            return Ok(false);
+            return false;
         }
         let Some(params) = t.params(row.action) else {
-            return Ok(false);
+            return false;
         };
         if admit(t, &item.args, params, budget).is_err() {
-            return Ok(false);
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 
 /// Whether a read of a record that has not started holds only what it can
@@ -1803,71 +1731,71 @@ fn web_wait_holds(
     router: Option<SlotId>,
     saved: &Saved,
     budget: &mut Budget,
-) -> Result<bool, Fault> {
+) -> bool {
     let Some(wait) = saved.web_wait.as_ref() else {
-        return Ok(true);
+        return true;
     };
-    let charge = |budget: &mut Budget, units: u32| budget.spend(units, 0).map_err(|_| Fault::mismatch());
     if router.is_none() || saved.entry.is_none() || saved.ended.is_some() {
-        return Ok(false);
+        return false;
     }
     let Some(route_row) = t.stack_routes.get(wait.route.index()) else {
-        return Ok(false);
+        return false;
     };
     if route_row.surface != RouteSurface::Web {
-        return Ok(false);
+        return false;
     }
     if wait.params.len() > MAX_ROUTE_PARAMS as usize
         || wait.query.len() > MAX_VALUE_SIZE as usize
         || wait.rollback_slots.len() > t.slots.len()
     {
-        return Ok(false);
+        return false;
     }
-    charge(
-        budget,
-        u32::try_from(wait.query.len().saturating_add(1)).unwrap_or(u32::MAX),
-    )?;
+    if !budget.take_steps(u32::try_from(wait.query.len().saturating_add(1)).unwrap_or(u32::MAX)) {
+        return false;
+    }
     for (name, value) in &wait.params {
         if name.len() > MAX_VALUE_SIZE as usize || value.len() > MAX_VALUE_SIZE as usize {
-            return Ok(false);
+            return false;
         }
         let cost = u32::try_from(name.len().saturating_add(value.len()).saturating_add(1)).unwrap_or(u32::MAX);
-        charge(budget, cost)?;
+        if !budget.take_steps(cost) {
+            return false;
+        }
     }
     let mut seen_slots = vec![false; t.slots.len()];
     let mut rollback_total: u32 = 0;
     for entry in &wait.rollback_slots {
         if router == Some(entry.slot) {
-            return Ok(false);
+            return false;
         }
         let Some(row) = t.slots.get(entry.slot.index()) else {
-            return Ok(false);
+            return false;
         };
         let Some(flag) = seen_slots.get_mut(entry.slot.index()) else {
-            return Ok(false);
+            return false;
         };
         if *flag {
-            return Ok(false);
+            return false;
         }
         *flag = true;
         let Some(before_m) = entry.before.measure() else {
-            return Ok(false);
+            return false;
         };
         let Some(after_m) = entry.after.measure() else {
-            return Ok(false);
+            return false;
         };
         rollback_total = rollback_total
             .saturating_add(before_m.size)
             .saturating_add(after_m.size);
-        if rollback_total > MAX_STATE_SIZE.saturating_mul(2) {
-            return Ok(false);
-        }
-        charge(budget, before_m.size.saturating_add(after_m.size).saturating_add(1))?;
-        if !t.fits(&entry.before, row.ty) || !t.fits(&entry.after, row.ty) {
-            return Ok(false);
+        if rollback_total > MAX_STATE_SIZE.saturating_mul(2)
+            || !budget.take_steps(before_m.size.saturating_add(after_m.size).saturating_add(1))
+            || !t.fits(&entry.before, row.ty)
+            || !t.fits(&entry.after, row.ty)
+        {
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 
 fn lifecycle_holds(saved: &Saved, shows: bool, router: bool) -> bool {
@@ -1940,15 +1868,14 @@ fn unsaid_holds(t: &Tables, saved: &Saved) -> bool {
 /// in a server program, its failure admitted as a failed reply is
 /// (`Failure::measure`). Each is charged before it is measured, and
 /// measured before it is type checked.
-fn ending_holds(t: &Tables, saved: &Saved, budget: &mut Budget) -> Result<bool, Fault> {
-    let charge = |budget: &mut Budget, units: u32| budget.spend(units, 0).map_err(|_| Fault::mismatch());
+fn ending_holds(t: &Tables, saved: &Saved, budget: &mut Budget) -> bool {
     let server = t.header.kind == PlanKind::Server;
     let answer = saved
         .entry
         .and_then(|entry| t.entries.get(entry.index()))
         .and_then(|row| row.answers)
         .and_then(|answers| answers.answer);
-    Ok(match &saved.ended {
+    match &saved.ended {
         None | Some(Ending::Fault(_)) => true,
         Some(Ending::Exited | Ending::Unstarted) => !server,
         Some(Ending::Finished) => answer.is_none(),
@@ -1959,13 +1886,10 @@ fn ending_holds(t: &Tables, saved: &Saved, budget: &mut Budget) -> Result<bool, 
             None => false,
         },
         Some(Ending::Failed(failure)) => match failure.measure().filter(|_| server) {
-            Some(measure) => {
-                charge(budget, measure.size)?;
-                true
-            }
+            Some(measure) => budget.take_steps(measure.size),
             None => false,
         },
-    })
+    }
 }
 
 /// Whether a saved record's clock goes together with the rest: a record a
@@ -2006,7 +1930,7 @@ pub(crate) fn schedule(
     owed: &Owed,
     open: bool,
     budget: &mut Budget,
-) -> Result<Schedule, Fault> {
+) -> RunResult<Schedule> {
     let (exits, exit_horizon) = exit_holds(t, state, entry, Some(env), budget)?;
     let reads = state.reads(Some(env), &[], &[]);
     // The tasks, as the step's last pass left them: one that came due with
@@ -2106,7 +2030,8 @@ pub fn reset_unsaved(plan: &Plan, mut record: Record) -> Result<Record, Fault> {
         if row.saved || router == Some(slot) {
             continue;
         }
-        let (value, measure) = crate::state::starting_value(t, index, &mut budget)?;
+        let res = crate::state::starting_value(t, index, &mut budget);
+        let (value, measure) = budget.finish(res)?;
         record.state.set_slot(slot, value, measure);
     }
     if let Some(wait) = record.web_wait.as_mut() {
@@ -2118,7 +2043,8 @@ pub fn reset_unsaved(plan: &Plan, mut record: Record) -> Result<Record, Fault> {
             now: Record::clock_of(record.now),
             known: &record.known,
         };
-        record.state.rework(t, Some(env), true, &mut budget)?;
+        let res = record.state.rework(t, Some(env), true, &mut budget);
+        budget.finish(res)?;
     }
     Record::load(plan, record.save())
 }

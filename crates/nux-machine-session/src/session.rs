@@ -1447,6 +1447,71 @@ pub(crate) fn on_stack(record: Option<&Record>) -> Vec<OnStack> {
     record.map(Record::stack).unwrap_or_default()
 }
 
+#[inline(never)]
+fn is_presented(presented: &[OnStack], id: u64) -> bool {
+    presented.iter().any(|p| p.instance.0 == id)
+}
+
+#[inline(never)]
+fn retain_presented_set(set: &mut CompactSet<u64>, presented: &[OnStack]) {
+    set.retain(|instance| is_presented(presented, *instance));
+}
+
+#[inline(never)]
+fn retain_presented_or_leaving_set(set: &mut CompactSet<u64>, presented: &[OnStack], leaving: &CompactMap<u64, Leaving>) {
+    set.retain(|instance| is_presented(presented, *instance) || leaving.contains_key(instance));
+}
+
+fn retain_presented_map<V>(map: &mut CompactMap<u64, V>, presented: &[OnStack]) {
+    map.retain(|instance, _| is_presented(presented, *instance));
+}
+
+fn retain_presented_or_leaving_map<V>(map: &mut CompactMap<u64, V>, presented: &[OnStack], leaving: &CompactMap<u64, Leaving>) {
+    map.retain(|instance, _| is_presented(presented, *instance) || leaving.contains_key(instance));
+}
+
+#[inline(never)]
+fn push_scheduled(
+    ops: Vec<Operation>,
+    seqs: Vec<u64>,
+    meta: SurfaceHeldMeta,
+    scheduled: &mut Vec<(u64, Operation)>,
+    max_alloc: &mut u64,
+    refs: &mut CompactSet<u64>,
+) {
+    *max_alloc = (*max_alloc).max(meta.max_alloc);
+    refs.extend(meta.refs);
+    for (idx, op) in ops.into_iter().enumerate() {
+        let seq = seqs.get(idx).copied().unwrap_or(u64::MAX);
+        scheduled.push((seq, op));
+    }
+}
+
+type FlightControlSeeds = ((f32, f32), (f32, f32), Option<[[f32; 4]; 2]>);
+
+#[inline(never)]
+fn seed_flight_controls(
+    interrupted: Option<&CompactMap<u64, InterruptedSurfaceFlight>>,
+    seeded_from_interrupted: &mut bool,
+    element_id: u64,
+    default_fade: (f32, f32),
+    default_root_opacity: (f32, f32),
+    default_corners: Option<[[f32; 4]; 2]>,
+) -> FlightControlSeeds {
+    if let Some(prev) = interrupted.and_then(|map| map.get(&element_id)) {
+        *seeded_from_interrupted = true;
+        let seeded_fade = (prev.fade, default_fade.1);
+        let seeded_root = (prev.root_opacity, default_root_opacity.1);
+        let seeded_corners = match (default_corners, prev.corners) {
+            (Some([_, target]), Some(live)) => Some([live, target]),
+            (other, _) => other,
+        };
+        (seeded_fade, seeded_root, seeded_corners)
+    } else {
+        (default_fade, default_root_opacity, default_corners)
+    }
+}
+
 /// The bottom entry of the native page `instance` is drawn in, on `stack`
 /// (bottom first), as [`page::bottom`] says: itself for a native page's
 /// own entry, and none when it is not on `stack`.
@@ -3760,41 +3825,38 @@ impl Session {
                 self.leave(before, presented, *instance);
             }
         }
-        self.held.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
-        self.surface_held_seq.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
-        self.leaving.retain(|_, one| presented.iter().any(|p| p.instance.0 == one.page));
-        self.removed.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
-        self.halves.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
-        self.steps.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
+        self.held.retain(|instance, _| is_presented(presented, *instance));
+        retain_presented_map(&mut self.surface_held_seq, presented);
+        self.leaving.retain(|_, one| is_presented(presented, one.page));
+        retain_presented_map(&mut self.removed, presented);
+        retain_presented_or_leaving_map(&mut self.halves, presented, &self.leaving);
+        retain_presented_or_leaving_map(&mut self.steps, presented, &self.leaving);
         self.begun.retain(|instance| self.steps.contains_key(instance));
-        self.waiting.retain(|instance| presented.iter().any(|p| p.instance.0 == *instance));
-        self.surface_unmounted.retain(|instance| presented.iter().any(|p| p.instance.0 == *instance));
-        self.surface_unmounted_defs.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
-        self.surface_orphaned_defs.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
-        self.surface_pre_flushed.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
-        self.surface_pre_slept.retain(|instance| presented.iter().any(|p| p.instance.0 == *instance));
-        self.surface_held_refs.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
-        self.surface_carried_in.retain(|instance| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
-        self.surface_carried_paths.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
-        self.surface_fades.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
-        self.created_video_ids.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
-        self.video_timeupdate_at.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
-        self.surface_flight_next_ids.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
-        self.surface_interrupted_flight_records.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
-        self.surface_interrupted_flight_states.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
-        self.surface_pending_ops.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
-        self.id_remaps.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
-        self.keyframes_holds.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
-        self.scrub_defs.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
-        self.hovered.retain(|page, h| {
-            presented.iter().any(|p| p.instance.0 == *page)
-                && presented.iter().any(|p| p.instance.0 == h.instance)
-        });
-        self.scroll_offsets.retain(|(page, _), _| presented.iter().any(|p| p.instance.0 == page));
-        self.open_selects.retain(|entry| presented.iter().any(|p| p.instance.0 == entry.instance));
-        self.select_displays.retain_instances(|inst| presented.iter().any(|p| p.instance.0 == inst));
-        self.arrived.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
-        self.fields.retain(|instance| presented.iter().any(|p| p.instance == instance) || self.leaving.contains_key(&instance.0));
+        retain_presented_set(&mut self.waiting, presented);
+        retain_presented_set(&mut self.surface_unmounted, presented);
+        retain_presented_map(&mut self.surface_unmounted_defs, presented);
+        retain_presented_map(&mut self.surface_orphaned_defs, presented);
+        retain_presented_map(&mut self.surface_pre_flushed, presented);
+        retain_presented_set(&mut self.surface_pre_slept, presented);
+        retain_presented_map(&mut self.surface_held_refs, presented);
+        retain_presented_or_leaving_set(&mut self.surface_carried_in, presented, &self.leaving);
+        retain_presented_or_leaving_map(&mut self.surface_carried_paths, presented, &self.leaving);
+        retain_presented_or_leaving_map(&mut self.surface_fades, presented, &self.leaving);
+        retain_presented_or_leaving_map(&mut self.created_video_ids, presented, &self.leaving);
+        retain_presented_or_leaving_map(&mut self.video_timeupdate_at, presented, &self.leaving);
+        retain_presented_map(&mut self.surface_flight_next_ids, presented);
+        retain_presented_map(&mut self.surface_interrupted_flight_records, presented);
+        retain_presented_map(&mut self.surface_interrupted_flight_states, presented);
+        retain_presented_map(&mut self.surface_pending_ops, presented);
+        retain_presented_map(&mut self.id_remaps, presented);
+        retain_presented_map(&mut self.keyframes_holds, presented);
+        retain_presented_map(&mut self.scrub_defs, presented);
+        self.hovered.retain(|page, h| is_presented(presented, *page) && is_presented(presented, h.instance));
+        self.scroll_offsets.retain(|(page, _), _| is_presented(presented, page));
+        self.open_selects.retain(|entry| is_presented(presented, entry.instance));
+        self.select_displays.retain_instances(|inst| is_presented(presented, inst));
+        retain_presented_map(&mut self.arrived, presented);
+        self.fields.retain(|instance| is_presented(presented, instance.0) || self.leaving.contains_key(&instance.0));
         match carried {
             Ok(rows) => {
                 if let Err(code) = self.checkpoint_standalone_copy() {
@@ -6052,6 +6114,304 @@ impl Session {
     /// the host has said it has left, after which it is forgotten. The one
     /// fault path when
     /// `apply` refuses an operation.
+    #[cold]
+    #[inline(never)]
+    fn engine_fail(&mut self) -> Status {
+        self.fail(FaultCode::EngineFailed);
+        Status::Faulted
+    }
+
+    #[inline(never)]
+    fn apply_ops(&mut self, ops: &[Operation], apply: &mut dyn FnMut(&Operation) -> bool) -> Result<(), Status> {
+        for operation in ops {
+            if !apply(operation) {
+                return Err(self.engine_fail());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn apply_translated_ops(
+        &mut self,
+        bottom: u64,
+        ops: Vec<Operation>,
+        apply: &mut dyn FnMut(&Operation) -> bool,
+    ) -> Result<(), Status> {
+        let translated = self.translate_ops_for_page(bottom, ops);
+        self.apply_ops(&translated, apply)
+    }
+
+    #[inline(never)]
+    fn flush_pending_ops(&mut self, bottom: u64, apply: &mut dyn FnMut(&Operation) -> bool) -> Result<(), Status> {
+        if let Some(pending_ops) = self.surface_pending_ops.remove(&bottom) {
+            self.apply_ops(&pending_ops, apply)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn alloc_flight_id_or_fail(&mut self, bottom: u64) -> Result<u64, Status> {
+        self.surface_alloc_flight_id(bottom).ok_or_else(|| self.engine_fail())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn append_pair_flights(
+        &mut self,
+        bottom: u64,
+        half: Half,
+        pairs: &[ResolvedFlightPair],
+        row_root: Option<(u64, f32)>,
+        other_root: Option<(u64, f32)>,
+        interrupted: Option<&CompactMap<u64, InterruptedSurfaceFlight>>,
+        seeded_from_interrupted: &mut bool,
+        key_counter: &mut u32,
+        copies: &mut Vec<SurfaceFlightCopy>,
+    ) -> Result<(), Status> {
+        for pair in pairs {
+            let beneath_el = pair.lower_box_id;
+            let upper_el = pair.upper_box_id;
+            if beneath_el == upper_el {
+                continue;
+            }
+            let lower_rec_id = self.alloc_flight_id_or_fail(bottom)?;
+            let upper_rec_id = self.alloc_flight_id_or_fail(bottom)?;
+            *key_counter = key_counter.saturating_add(1);
+            let lower_key = *key_counter;
+            *key_counter = key_counter.saturating_add(1);
+            let upper_key = *key_counter;
+            let (from_id, to_id, from_root, to_root, outline, lower_default_fade, upper_default_fade) = match half {
+                Half::Entered => (
+                    beneath_el,
+                    upper_el,
+                    other_root.filter(|&(r, _)| r != beneath_el),
+                    row_root.filter(|&(r, _)| r != upper_el),
+                    pair.outline,
+                    if pair.holds { (1.0, 1.0) } else { (1.0, 0.0) },
+                    (0.0, 1.0),
+                ),
+                Half::Exited => (
+                    upper_el,
+                    beneath_el,
+                    row_root.filter(|&(r, _)| r != upper_el),
+                    other_root.filter(|&(r, _)| r != beneath_el),
+                    pair.outline.map(|[beneath_r, upper_r]| [upper_r, beneath_r]),
+                    if pair.holds { (1.0, 1.0) } else { (0.0, 1.0) },
+                    (1.0, 0.0),
+                ),
+            };
+            let default_root_opacity = (from_root.map_or(1.0, |(_, a)| a), to_root.map_or(1.0, |(_, a)| a));
+            let (lower_fade, lower_root_opacity, lower_corners) = seed_flight_controls(
+                interrupted,
+                seeded_from_interrupted,
+                beneath_el,
+                lower_default_fade,
+                default_root_opacity,
+                outline,
+            );
+            let (upper_fade, upper_root_opacity, upper_corners) = seed_flight_controls(
+                interrupted,
+                seeded_from_interrupted,
+                upper_el,
+                upper_default_fade,
+                default_root_opacity,
+                outline,
+            );
+            // Lower/beneath copy FIRST, upper copy SECOND so
+            // `sort_flights_by_record_order` paints the upper row's copy on top
+            // in both directions.
+            copies.push(SurfaceFlightCopy {
+                record_id: lower_rec_id,
+                key: lower_key,
+                size_mode: pair.lower_size_mode,
+                element_id: beneath_el,
+                from_id,
+                to_id,
+                anchor_id: upper_el,
+                from_row_root: from_root.map(|(r, _)| r),
+                to_row_root: to_root.map(|(r, _)| r),
+                fade: lower_fade,
+                root_opacity: lower_root_opacity,
+                held_under_upper_fade: (pair.holds && pair.upper_paints_opaque).then_some(upper_fade),
+                corners: lower_corners,
+            });
+            copies.push(SurfaceFlightCopy {
+                record_id: upper_rec_id,
+                key: upper_key,
+                size_mode: pair.upper_size_mode,
+                element_id: upper_el,
+                from_id,
+                to_id,
+                anchor_id: upper_el,
+                from_row_root: from_root.map(|(r, _)| r),
+                to_row_root: to_root.map(|(r, _)| r),
+                fade: upper_fade,
+                root_opacity: upper_root_opacity,
+                held_under_upper_fade: None,
+                corners: upper_corners,
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn push_carried_pair(
+        &mut self,
+        bottom: u64,
+        beneath_el: u64,
+        upper_el: u64,
+        from_id: u64,
+        to_id: u64,
+        from_root: Option<(u64, f32)>,
+        to_root: Option<(u64, f32)>,
+        living_is_upper: bool,
+        interrupted: Option<&CompactMap<u64, InterruptedSurfaceFlight>>,
+        seeded_from_interrupted: &mut bool,
+        key_counter: &mut u32,
+        copies: &mut Vec<SurfaceFlightCopy>,
+    ) -> Result<(), Status> {
+        let lower_rec_id = self.alloc_flight_id_or_fail(bottom)?;
+        let upper_rec_id = self.alloc_flight_id_or_fail(bottom)?;
+        *key_counter = key_counter.saturating_add(1);
+        let lower_key = *key_counter;
+        *key_counter = key_counter.saturating_add(1);
+        let upper_key = *key_counter;
+        let default_root_opacity = (from_root.map_or(1.0, |(_, a)| a), to_root.map_or(1.0, |(_, a)| a));
+        let living_el = if living_is_upper { upper_el } else { beneath_el };
+        let (living_fade, living_root_opacity, living_corners) = seed_flight_controls(
+            interrupted,
+            seeded_from_interrupted,
+            living_el,
+            (1.0, 1.0),
+            default_root_opacity,
+            None,
+        );
+        let make = |record_id, key, element_id, is_living: bool| SurfaceFlightCopy {
+            record_id,
+            key,
+            size_mode: if is_living { FlightSizeMode::Layout } else { FlightSizeMode::Scale },
+            element_id,
+            from_id,
+            to_id,
+            anchor_id: upper_el,
+            from_row_root: from_root.map(|(r, _)| r),
+            to_row_root: to_root.map(|(r, _)| r),
+            fade: if is_living { living_fade } else { (0.0, 0.0) },
+            root_opacity: if is_living { living_root_opacity } else { default_root_opacity },
+            held_under_upper_fade: None,
+            corners: if is_living { living_corners } else { None },
+        };
+        copies.push(make(lower_rec_id, lower_key, beneath_el, !living_is_upper));
+        copies.push(make(upper_rec_id, upper_key, upper_el, living_is_upper));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn push_carried_single(
+        &mut self,
+        bottom: u64,
+        el: u64,
+        from_root: Option<(u64, f32)>,
+        to_root: Option<(u64, f32)>,
+        interrupted: Option<&CompactMap<u64, InterruptedSurfaceFlight>>,
+        seeded_from_interrupted: &mut bool,
+        key_counter: &mut u32,
+        copies: &mut Vec<SurfaceFlightCopy>,
+    ) -> Result<(), Status> {
+        let rec_id = self.alloc_flight_id_or_fail(bottom)?;
+        *key_counter = key_counter.saturating_add(1);
+        let default_root_opacity = (from_root.map_or(1.0, |(_, a)| a), to_root.map_or(1.0, |(_, a)| a));
+        let (fade, root_opacity, corners) =
+            seed_flight_controls(interrupted, seeded_from_interrupted, el, (1.0, 1.0), default_root_opacity, None);
+        copies.push(SurfaceFlightCopy {
+            record_id: rec_id,
+            key: *key_counter,
+            size_mode: FlightSizeMode::Layout,
+            element_id: el,
+            from_id: el,
+            to_id: el,
+            anchor_id: el,
+            from_row_root: from_root.map(|(r, _)| r),
+            to_row_root: to_root.map(|(r, _)| r),
+            fade,
+            root_opacity,
+            held_under_upper_fade: None,
+            corners,
+        });
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn apply_initial_flights(
+        &mut self,
+        bottom: u64,
+        copies: &[SurfaceFlightCopy],
+        should_step: bool,
+        progress: f32,
+        apply: &mut dyn FnMut(&Operation) -> bool,
+    ) -> Result<(), Status> {
+        if !copies.is_empty() {
+            if let Ok(begin_ops) = surface_begin_flights_operations(copies) {
+                self.apply_translated_ops(bottom, begin_ops, apply)?;
+            }
+            if let Some(stashed) = self.surface_interrupted_flight_records.remove(&bottom)
+                && !stashed.is_empty()
+                && let Ok(drop_ops) = surface_drop_flight_records_operations(&stashed)
+            {
+                self.apply_ops(&drop_ops, apply)?;
+            }
+            if should_step && let Ok(step_ops) = surface_step_flights_operations(copies, progress) {
+                self.apply_ops(&step_ops, apply)?;
+            }
+        } else if let Some(stashed) = self.surface_interrupted_flight_records.remove(&bottom)
+            && let Ok(end_ops) = surface_end_flights_operations(&stashed)
+        {
+            self.apply_ops(&end_ops, apply)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn compute_step_flights(
+        &self,
+        from: (u64, ComponentId, Option<&InstanceView>),
+        to: (u64, ComponentId, Option<&InstanceView>),
+        from_root_opacity_pinned: bool,
+        existing_copies: &mut [SurfaceFlightCopy],
+        progress: f32,
+        cache: &mut CompactMap<u64, CompactMap<u64, f32>>,
+    ) -> Option<Vec<Operation>> {
+        let need_from = !from_root_opacity_pinned && existing_copies.iter().any(|c| c.from_row_root.is_some());
+        let need_to = existing_copies.iter().any(|c| c.to_row_root.is_some());
+        if need_from && let Some(iv) = from.2 {
+            let _ = cache.get_or_insert_with(from.0, || surface_row_root_opacities_compact(&self.plan, from.1, iv));
+        }
+        if need_to && let Some(iv) = to.2 {
+            let _ = cache.get_or_insert_with(to.0, || surface_row_root_opacities_compact(&self.plan, to.1, iv));
+        }
+        let from_opacities = need_from.then(|| cache.get(&from.0)).flatten();
+        let to_opacities = need_to.then(|| cache.get(&to.0)).flatten();
+        for copy in existing_copies.iter_mut() {
+            if let Some(map) = from_opacities
+                && let Some(from_root_id) = copy.from_row_root
+                && let Some(&a) = map.get(&from_root_id)
+            {
+                copy.root_opacity.0 = a;
+            }
+            if let Some(map) = to_opacities
+                && let Some(to_root_id) = copy.to_row_root
+                && let Some(&a) = map.get(&to_root_id)
+            {
+                copy.root_opacity.1 = a;
+            }
+        }
+        surface_step_flights_operations(existing_copies, progress).ok()
+    }
+
     fn apply_page(&mut self, bottom: u64, apply: &mut dyn FnMut(&Operation) -> bool) -> Result<(), Status> {
         let stack = on_stack(self.device.alive.copy.as_ref());
         {
@@ -6072,12 +6432,7 @@ impl Session {
                     let ops = self.held.remove(&row.0).unwrap_or_default();
                     let seqs = self.surface_held_seq.remove(&row.0).unwrap_or_default();
                     let meta = self.surface_held_refs.remove(&row.0).unwrap_or_default();
-                    max_scheduled_alloc = max_scheduled_alloc.max(meta.max_alloc);
-                    scheduled_refs.extend(meta.refs);
-                    for (idx, op) in ops.into_iter().enumerate() {
-                        let seq = seqs.get(idx).copied().unwrap_or(u64::MAX);
-                        scheduled.push((seq, op));
-                    }
+                    push_scheduled(ops, seqs, meta, &mut scheduled, &mut max_scheduled_alloc, &mut scheduled_refs);
                     self.surface_unmounted.remove(&row.0);
                     self.surface_unmounted_defs.remove(&row.0);
                     self.surface_pre_flushed.remove(&row.0);
@@ -6098,12 +6453,7 @@ impl Session {
                 let ops = mem::take(&mut one.held);
                 let seqs = mem::take(&mut one.held_seq);
                 let meta = mem::take(&mut one.held_refs);
-                max_scheduled_alloc = max_scheduled_alloc.max(meta.max_alloc);
-                scheduled_refs.extend(meta.refs);
-                for (idx, op) in ops.into_iter().enumerate() {
-                    let seq = seqs.get(idx).copied().unwrap_or(u64::MAX);
-                    scheduled.push((seq, op));
-                }
+                push_scheduled(ops, seqs, meta, &mut scheduled, &mut max_scheduled_alloc, &mut scheduled_refs);
             }
             // Fixed-point flush of:
             // 1. Any still-waiting sibling row on this page whose held commands
@@ -6160,12 +6510,7 @@ impl Session {
                             let seqs = self.surface_held_seq.remove(&w_row).unwrap_or_default();
                             let meta = self.surface_held_refs.remove(&w_row).unwrap_or_default();
                             self.surface_unmounted_defs.remove(&w_row);
-                            max_scheduled_alloc = max_scheduled_alloc.max(meta.max_alloc);
-                            scheduled_refs.extend(meta.refs);
-                            for (idx, op) in ops.into_iter().enumerate() {
-                                let seq = seqs.get(idx).copied().unwrap_or(u64::MAX);
-                                scheduled.push((seq, op));
-                            }
+                            push_scheduled(ops, seqs, meta, &mut scheduled, &mut max_scheduled_alloc, &mut scheduled_refs);
                             flushed_waiting.insert(w_row);
                             if let Some(emitted) = self.device.alive.view.of(Instance(w_row)).cloned() {
                                 self.surface_pre_flushed.insert(w_row, emitted);
@@ -6229,18 +6574,10 @@ impl Session {
             }
             for (_, operation) in &scheduled {
                 if !apply(operation) {
-                    self.fail(FaultCode::EngineFailed);
-                    return Err(Status::Faulted);
+                    return Err(self.engine_fail());
                 }
             }
-            if let Some(pending_ops) = self.surface_pending_ops.remove(&bottom) {
-                for operation in &pending_ops {
-                    if !apply(operation) {
-                        self.fail(FaultCode::EngineFailed);
-                        return Err(Status::Faulted);
-                    }
-                }
-            }
+            self.flush_pending_ops(bottom, apply)?;
             let scheduled_nonempty = !scheduled.is_empty();
             let fade_rows: Vec<u64> = self
                 .surface_fades
@@ -6292,31 +6629,18 @@ impl Session {
                     });
                     (first_paint, factor, eased, pres_progress, done, committed, fade.component, fade.half, fade.under, move_info)
                 };
-                if first_paint
-                    && half == Half::Entered
-                    && let Some((under_id, under_comp)) = under
-                    && let Some(under_iv) = self.device.alive.view.of(Instance(under_id))
-                    && let Ok(wakes) = surface_sleep_operations(&self.plan, under_comp, under_iv, false)
+                let peer_wake = if first_paint && half == Half::Entered {
+                    under
+                } else if first_paint && half == Half::Exited {
+                    move_info.as_ref().map(|(other_id, other_comp, ..)| (*other_id, *other_comp))
+                } else {
+                    None
+                };
+                if let Some((wake_id, wake_comp)) = peer_wake
+                    && let Some(wake_iv) = self.device.alive.view.of(Instance(wake_id))
+                    && let Ok(wakes) = surface_sleep_operations(&self.plan, wake_comp, wake_iv, false)
                 {
-                    for operation in &self.translate_ops_for_page(bottom, wakes) {
-                        if !apply(operation) {
-                            self.fail(FaultCode::EngineFailed);
-                            return Err(Status::Faulted);
-                        }
-                    }
-                }
-                if first_paint
-                    && half == Half::Exited
-                    && let Some((other_id, other_comp, _, _, _, _, _)) = move_info.as_ref()
-                    && let Some(other_iv) = self.device.alive.view.of(Instance(*other_id))
-                    && let Ok(wakes) = surface_sleep_operations(&self.plan, *other_comp, other_iv, false)
-                {
-                    for operation in &self.translate_ops_for_page(bottom, wakes) {
-                        if !apply(operation) {
-                            self.fail(FaultCode::EngineFailed);
-                            return Err(Status::Faulted);
-                        }
-                    }
+                    self.apply_translated_ops(bottom, wakes, apply)?;
                 }
                 let row_iv_for_ops = match half {
                     Half::Entered => self.device.alive.view.of(Instance(row_id)),
@@ -6343,32 +6667,15 @@ impl Session {
                         surface_opacity_operations_excluding_views(&self.plan, component, iv, surviving, factor).ok()
                     }),
                 };
+                let progress_ops = row_iv_for_ops
+                    .map(|iv| surface_presentation_progress_operations(&self.plan, component, iv, pres_progress))
+                    .unwrap_or_default();
                 if let Some(ops) = opacity_ops {
-                    for operation in &self.translate_ops_for_page(bottom, ops) {
-                        if !apply(operation) {
-                            self.fail(FaultCode::EngineFailed);
-                            return Err(Status::Faulted);
-                        }
-                    }
+                    self.apply_translated_ops(bottom, ops, apply)?;
                 }
-                if let Some(iv) = row_iv_for_ops {
-                    let progress_ops = surface_presentation_progress_operations(&self.plan, component, iv, pres_progress);
-                    if !progress_ops.is_empty() {
-                        for operation in &self.translate_ops_for_page(bottom, progress_ops) {
-                            if !apply(operation) {
-                                self.fail(FaultCode::EngineFailed);
-                                return Err(Status::Faulted);
-                            }
-                        }
-                    }
+                if !progress_ops.is_empty() {
+                    self.apply_translated_ops(bottom, progress_ops, apply)?;
                 }
-                let peer_wake = if first_paint && half == Half::Entered {
-                    under
-                } else if first_paint && half == Half::Exited {
-                    move_info.as_ref().map(|(other_id, other_comp, ..)| (*other_id, *other_comp))
-                } else {
-                    None
-                };
                 crate::peer::mirror_presentation_frame_to_peers(
                     self,
                     bottom,
@@ -6404,10 +6711,12 @@ impl Session {
                         // views immediately before takeoff so a conditional element
                         // dropped between `write_phase` and a deferred carry-ready round
                         // is never passed to `BeginFlights`.
-                        let live_pairs = self
-                            .resolve_shared_between(Instance(other_id), other_comp, Instance(row_id), component)
-                            .flights;
-                        let pairs = if pairs.is_empty() { pairs } else { live_pairs };
+                        let pairs = if pairs.is_empty() {
+                            pairs
+                        } else {
+                            self.resolve_shared_between(Instance(other_id), other_comp, Instance(row_id), component)
+                                .flights
+                        };
                         let carried_resolved: Vec<(Option<u64>, Option<u64>)> = carried
                             .iter()
                             .map(|pair| {
@@ -6419,400 +6728,100 @@ impl Session {
                         let mut copies = Vec::new();
                         let mut seeded_from_interrupted = false;
                         let mut key_counter: u32 = 0;
-                        let mut seed_controls = |element_id: u64,
-                                                 default_fade: (f32, f32),
-                                                 default_root_opacity: (f32, f32),
-                                                 default_corners: Option<[[f32; 4]; 2]>| {
-                            if let Some(prev) = interrupted_states.as_ref().and_then(|map| map.get(&element_id)) {
-                                seeded_from_interrupted = true;
-                                let seeded_fade = (prev.fade, default_fade.1);
-                                let seeded_root = (prev.root_opacity, default_root_opacity.1);
-                                let seeded_corners = match (default_corners, prev.corners) {
-                                    (Some([_, target]), Some(live)) => Some([live, target]),
-                                    (other, _) => other,
-                                };
-                                (seeded_fade, seeded_root, seeded_corners)
-                            } else {
-                                (default_fade, default_root_opacity, default_corners)
-                            }
-                        };
-                        for pair in &pairs {
-                            let beneath_el = pair.lower_box_id;
-                            let upper_el = pair.upper_box_id;
-                            let upper_paints_opaque = pair.upper_paints_opaque;
-                            if beneath_el == upper_el {
-                                continue;
-                            }
-                            let Some(lower_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                self.fail(FaultCode::EngineFailed);
-                                return Err(Status::Faulted);
-                            };
-                            let Some(upper_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                self.fail(FaultCode::EngineFailed);
-                                return Err(Status::Faulted);
-                            };
-                            key_counter = key_counter.saturating_add(1);
-                            let lower_key = key_counter;
-                            key_counter = key_counter.saturating_add(1);
-                            let upper_key = key_counter;
-                            // Lower/beneath copy FIRST, upper copy SECOND so
-                            // `sort_flights_by_record_order` paints the upper
-                            // row's copy on top in both directions.
-                            match half {
-                                Half::Entered => {
-                                    let from_root = other_root.filter(|&(r, _)| r != beneath_el);
-                                    let to_root = row_root.filter(|&(r, _)| r != upper_el);
-                                    let default_root_opacity = (
-                                        from_root.map_or(1.0, |(_, a)| a),
-                                        to_root.map_or(1.0, |(_, a)| a),
-                                    );
-                                    let (lower_fade, lower_root_opacity, lower_corners) = seed_controls(
-                                        beneath_el,
-                                        if pair.holds { (1.0, 1.0) } else { (1.0, 0.0) },
-                                        default_root_opacity,
-                                        pair.outline,
-                                    );
-                                    let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
-                                        upper_el,
-                                        (0.0, 1.0),
-                                        default_root_opacity,
-                                        pair.outline,
-                                    );
-                                    copies.push(SurfaceFlightCopy {
-                                        record_id: lower_rec_id,
-                                        key: lower_key,
-                                        size_mode: pair.lower_size_mode,
-                                        element_id: beneath_el,
-                                        from_id: beneath_el,
-                                        to_id: upper_el,
-                                        anchor_id: upper_el,
-                                        from_row_root: from_root.map(|(r, _)| r),
-                                        to_row_root: to_root.map(|(r, _)| r),
-                                        fade: lower_fade,
-                                        root_opacity: lower_root_opacity,
-                                        held_under_upper_fade: (pair.holds && upper_paints_opaque).then_some(upper_fade),
-                                        corners: lower_corners,
-                                    });
-                                    copies.push(SurfaceFlightCopy {
-                                        record_id: upper_rec_id,
-                                        key: upper_key,
-                                        size_mode: pair.upper_size_mode,
-                                        element_id: upper_el,
-                                        from_id: beneath_el,
-                                        to_id: upper_el,
-                                        anchor_id: upper_el,
-                                        from_row_root: from_root.map(|(r, _)| r),
-                                        to_row_root: to_root.map(|(r, _)| r),
-                                        fade: upper_fade,
-                                        root_opacity: upper_root_opacity,
-                                        held_under_upper_fade: None,
-                                        corners: upper_corners,
-                                    });
-                                }
-                                Half::Exited => {
-                                    let from_root = row_root.filter(|&(r, _)| r != upper_el);
-                                    let to_root = other_root.filter(|&(r, _)| r != beneath_el);
-                                    let default_root_opacity = (
-                                        from_root.map_or(1.0, |(_, a)| a),
-                                        to_root.map_or(1.0, |(_, a)| a),
-                                    );
-                                    let back_outline = pair.outline.map(|[beneath_r, upper_r]| [upper_r, beneath_r]);
-                                    let (lower_fade, lower_root_opacity, lower_corners) = seed_controls(
-                                        beneath_el,
-                                        if pair.holds { (1.0, 1.0) } else { (0.0, 1.0) },
-                                        default_root_opacity,
-                                        back_outline,
-                                    );
-                                    let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
-                                        upper_el,
-                                        (1.0, 0.0),
-                                        default_root_opacity,
-                                        back_outline,
-                                    );
-                                    copies.push(SurfaceFlightCopy {
-                                        record_id: lower_rec_id,
-                                        key: lower_key,
-                                        size_mode: pair.lower_size_mode,
-                                        element_id: beneath_el,
-                                        from_id: upper_el,
-                                        to_id: beneath_el,
-                                        anchor_id: upper_el,
-                                        from_row_root: from_root.map(|(r, _)| r),
-                                        to_row_root: to_root.map(|(r, _)| r),
-                                        fade: lower_fade,
-                                        root_opacity: lower_root_opacity,
-                                        held_under_upper_fade: (pair.holds && upper_paints_opaque).then_some(upper_fade),
-                                        corners: lower_corners,
-                                    });
-                                    copies.push(SurfaceFlightCopy {
-                                        record_id: upper_rec_id,
-                                        key: upper_key,
-                                        size_mode: pair.upper_size_mode,
-                                        element_id: upper_el,
-                                        from_id: upper_el,
-                                        to_id: beneath_el,
-                                        anchor_id: upper_el,
-                                        from_row_root: from_root.map(|(r, _)| r),
-                                        to_row_root: to_root.map(|(r, _)| r),
-                                        fade: upper_fade,
-                                        root_opacity: upper_root_opacity,
-                                        held_under_upper_fade: None,
-                                        corners: upper_corners,
-                                    });
-                                }
-                            }
-                        }
+                        self.append_pair_flights(
+                            bottom,
+                            half,
+                            &pairs,
+                            row_root,
+                            other_root,
+                            interrupted_states.as_ref(),
+                            &mut seeded_from_interrupted,
+                            &mut key_counter,
+                            &mut copies,
+                        )?;
                         for (beneath_el, upper_el) in carried_resolved {
                             match half {
                                 Half::Entered => match (beneath_el, upper_el) {
                                     (Some(beneath_el), Some(upper_el)) if beneath_el != upper_el => {
-                                        let Some(lower_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                            self.fail(FaultCode::EngineFailed);
-                                            return Err(Status::Faulted);
-                                        };
-                                        let Some(upper_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                            self.fail(FaultCode::EngineFailed);
-                                            return Err(Status::Faulted);
-                                        };
-                                        key_counter = key_counter.saturating_add(1);
-                                        let lower_key = key_counter;
-                                        key_counter = key_counter.saturating_add(1);
-                                        let upper_key = key_counter;
                                         let from_root = other_root.filter(|&(r, _)| r != beneath_el);
                                         let to_root = row_root.filter(|&(r, _)| r != upper_el);
-                                        let default_root_opacity = (
-                                            from_root.map_or(1.0, |(_, a)| a),
-                                            to_root.map_or(1.0, |(_, a)| a),
-                                        );
-                                        let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
+                                        self.push_carried_pair(
+                                            bottom,
+                                            beneath_el,
                                             upper_el,
-                                            (1.0, 1.0),
-                                            default_root_opacity,
-                                            None,
-                                        );
-                                        // Hide the fresh placeholder left behind in the departing row (`fade = (0, 0)`)
-                                        // while flying the single carried living instance in `Layout` mode at full opacity.
-                                        copies.push(SurfaceFlightCopy {
-                                            record_id: lower_rec_id,
-                                            key: lower_key,
-                                            size_mode: FlightSizeMode::Scale,
-                                            element_id: beneath_el,
-                                            from_id: beneath_el,
-                                            to_id: upper_el,
-                                            anchor_id: upper_el,
-                                            from_row_root: from_root.map(|(r, _)| r),
-                                            to_row_root: to_root.map(|(r, _)| r),
-                                            fade: (0.0, 0.0),
-                                            root_opacity: default_root_opacity,
-                                            held_under_upper_fade: None,
-                                            corners: None,
-                                        });
-                                        copies.push(SurfaceFlightCopy {
-                                            record_id: upper_rec_id,
-                                            key: upper_key,
-                                            size_mode: FlightSizeMode::Layout,
-                                            element_id: upper_el,
-                                            from_id: beneath_el,
-                                            to_id: upper_el,
-                                            anchor_id: upper_el,
-                                            from_row_root: from_root.map(|(r, _)| r),
-                                            to_row_root: to_root.map(|(r, _)| r),
-                                            fade: upper_fade,
-                                            root_opacity: upper_root_opacity,
-                                            held_under_upper_fade: None,
-                                            corners: upper_corners,
-                                        });
+                                            beneath_el,
+                                            upper_el,
+                                            from_root,
+                                            to_root,
+                                            true,
+                                            interrupted_states.as_ref(),
+                                            &mut seeded_from_interrupted,
+                                            &mut key_counter,
+                                            &mut copies,
+                                        )?;
                                     }
                                     (_, Some(upper_el)) => {
-                                        let Some(upper_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                            self.fail(FaultCode::EngineFailed);
-                                            return Err(Status::Faulted);
-                                        };
-                                        key_counter = key_counter.saturating_add(1);
-                                        let upper_key = key_counter;
                                         let from_root = other_root.filter(|&(r, _)| r != upper_el);
                                         let to_root = row_root.filter(|&(r, _)| r != upper_el);
-                                        let default_root_opacity = (
-                                            from_root.map_or(1.0, |(_, a)| a),
-                                            to_root.map_or(1.0, |(_, a)| a),
-                                        );
-                                        let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
+                                        self.push_carried_single(
+                                            bottom,
                                             upper_el,
-                                            (1.0, 1.0),
-                                            default_root_opacity,
-                                            None,
-                                        );
-                                        copies.push(SurfaceFlightCopy {
-                                            record_id: upper_rec_id,
-                                            key: upper_key,
-                                            size_mode: FlightSizeMode::Layout,
-                                            element_id: upper_el,
-                                            from_id: upper_el,
-                                            to_id: upper_el,
-                                            anchor_id: upper_el,
-                                            from_row_root: from_root.map(|(r, _)| r),
-                                            to_row_root: to_root.map(|(r, _)| r),
-                                            fade: upper_fade,
-                                            root_opacity: upper_root_opacity,
-                                            held_under_upper_fade: None,
-                                            corners: upper_corners,
-                                        });
+                                            from_root,
+                                            to_root,
+                                            interrupted_states.as_ref(),
+                                            &mut seeded_from_interrupted,
+                                            &mut key_counter,
+                                            &mut copies,
+                                        )?;
                                     }
                                     _ => {}
                                 },
                                 Half::Exited => match (beneath_el, upper_el) {
                                     (Some(beneath_el), Some(upper_el)) if upper_el != beneath_el => {
-                                        let Some(lower_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                            self.fail(FaultCode::EngineFailed);
-                                            return Err(Status::Faulted);
-                                        };
-                                        let Some(upper_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                            self.fail(FaultCode::EngineFailed);
-                                            return Err(Status::Faulted);
-                                        };
-                                        key_counter = key_counter.saturating_add(1);
-                                        let lower_key = key_counter;
-                                        key_counter = key_counter.saturating_add(1);
-                                        let upper_key = key_counter;
                                         let from_root = row_root.filter(|&(r, _)| r != upper_el);
                                         let to_root = other_root.filter(|&(r, _)| r != beneath_el);
-                                        let default_root_opacity = (
-                                            from_root.map_or(1.0, |(_, a)| a),
-                                            to_root.map_or(1.0, |(_, a)| a),
-                                        );
-                                        let (lower_fade, lower_root_opacity, lower_corners) = seed_controls(
+                                        self.push_carried_pair(
+                                            bottom,
                                             beneath_el,
-                                            (1.0, 1.0),
-                                            default_root_opacity,
-                                            None,
-                                        );
-                                        copies.push(SurfaceFlightCopy {
-                                            record_id: lower_rec_id,
-                                            key: lower_key,
-                                            size_mode: FlightSizeMode::Layout,
-                                            element_id: beneath_el,
-                                            from_id: upper_el,
-                                            to_id: beneath_el,
-                                            anchor_id: upper_el,
-                                            from_row_root: from_root.map(|(r, _)| r),
-                                            to_row_root: to_root.map(|(r, _)| r),
-                                            fade: lower_fade,
-                                            root_opacity: lower_root_opacity,
-                                            held_under_upper_fade: None,
-                                            corners: lower_corners,
-                                        });
-                                        copies.push(SurfaceFlightCopy {
-                                            record_id: upper_rec_id,
-                                            key: upper_key,
-                                            size_mode: FlightSizeMode::Scale,
-                                            element_id: upper_el,
-                                            from_id: upper_el,
-                                            to_id: beneath_el,
-                                            anchor_id: upper_el,
-                                            from_row_root: from_root.map(|(r, _)| r),
-                                            to_row_root: to_root.map(|(r, _)| r),
-                                            fade: (0.0, 0.0),
-                                            root_opacity: default_root_opacity,
-                                            held_under_upper_fade: None,
-                                            corners: None,
-                                        });
+                                            upper_el,
+                                            upper_el,
+                                            beneath_el,
+                                            from_root,
+                                            to_root,
+                                            false,
+                                            interrupted_states.as_ref(),
+                                            &mut seeded_from_interrupted,
+                                            &mut key_counter,
+                                            &mut copies,
+                                        )?;
                                     }
                                     (Some(beneath_el), _) => {
-                                        // Leaving row in `view.left` vacated its slot without instantiating
-                                        // a duplicate placeholder: fly the carried instance from its engine
-                                        // pre-`Move` (or interrupted live) rect back to its resting rect.
-                                        let Some(lower_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                            self.fail(FaultCode::EngineFailed);
-                                            return Err(Status::Faulted);
-                                        };
-                                        key_counter = key_counter.saturating_add(1);
-                                        let lower_key = key_counter;
                                         let from_root = row_root.filter(|&(r, _)| r != beneath_el);
                                         let to_root = other_root.filter(|&(r, _)| r != beneath_el);
-                                        let default_root_opacity = (
-                                            from_root.map_or(1.0, |(_, a)| a),
-                                            to_root.map_or(1.0, |(_, a)| a),
-                                        );
-                                        let (lower_fade, lower_root_opacity, lower_corners) = seed_controls(
+                                        self.push_carried_single(
+                                            bottom,
                                             beneath_el,
-                                            (1.0, 1.0),
-                                            default_root_opacity,
-                                            None,
-                                        );
-                                        copies.push(SurfaceFlightCopy {
-                                            record_id: lower_rec_id,
-                                            key: lower_key,
-                                            size_mode: FlightSizeMode::Layout,
-                                            element_id: beneath_el,
-                                            from_id: beneath_el,
-                                            to_id: beneath_el,
-                                            anchor_id: beneath_el,
-                                            from_row_root: from_root.map(|(r, _)| r),
-                                            to_row_root: to_root.map(|(r, _)| r),
-                                            fade: lower_fade,
-                                            root_opacity: lower_root_opacity,
-                                            held_under_upper_fade: None,
-                                            corners: lower_corners,
-                                        });
+                                            from_root,
+                                            to_root,
+                                            interrupted_states.as_ref(),
+                                            &mut seeded_from_interrupted,
+                                            &mut key_counter,
+                                            &mut copies,
+                                        )?;
                                     }
                                     _ => {}
                                 },
                             }
                         }
-                        if !copies.is_empty() {
-                            if let Ok(begin_ops) = surface_begin_flights_operations(&copies) {
-                                let begin_ops = self.translate_ops_for_page(bottom, begin_ops);
-                                for operation in &begin_ops {
-                                    if !apply(operation) {
-                                        self.fail(FaultCode::EngineFailed);
-                                        return Err(Status::Faulted);
-                                    }
-                                }
-                            }
-                            if let Some(stashed) = self.surface_interrupted_flight_records.remove(&bottom)
-                                && !stashed.is_empty()
-                                && let Ok(drop_ops) = surface_drop_flight_records_operations(&stashed)
-                            {
-                                for operation in &drop_ops {
-                                    if !apply(operation) {
-                                        self.fail(FaultCode::EngineFailed);
-                                        return Err(Status::Faulted);
-                                    }
-                                }
-                            }
-                            if eased > 0.0
-                                && let Ok(step_ops) = surface_step_flights_operations(&copies, eased)
-                            {
-                                for operation in &step_ops {
-                                    if !apply(operation) {
-                                        self.fail(FaultCode::EngineFailed);
-                                        return Err(Status::Faulted);
-                                    }
-                                }
-                            }
-                            if let Some(fade) = self.surface_fades.get_mut(&row_id)
-                                && let Some(spec) = fade.move_spec.as_mut()
-                            {
-                                spec.active_copies = copies;
-                                spec.from_root_opacity_pinned = seeded_from_interrupted;
-                            }
-                        } else if let Some(stashed) = self.surface_interrupted_flight_records.remove(&bottom)
-                            && let Ok(end_ops) = surface_end_flights_operations(&stashed)
+                        self.apply_initial_flights(bottom, &copies, eased > 0.0, eased, apply)?;
+                        if !copies.is_empty()
+                            && let Some(fade) = self.surface_fades.get_mut(&row_id)
+                            && let Some(spec) = fade.move_spec.as_mut()
                         {
-                            for operation in &end_ops {
-                                if !apply(operation) {
-                                    self.fail(FaultCode::EngineFailed);
-                                    return Err(Status::Faulted);
-                                }
-                            }
+                            spec.active_copies = copies;
+                            spec.from_root_opacity_pinned = seeded_from_interrupted;
                         }
                     } else if !existing_copies.is_empty() {
-                        // Collect each row's live top-level root opacities by
-                        // command ID at most once per frame and reuse across
-                        // all copies so multi-pair transitions stay O(pairs)
-                        // instead of re-traversing the row view per copy.
-                        let need_from = !from_root_opacity_pinned && existing_copies.iter().any(|c| c.from_row_root.is_some());
-                        let need_to = existing_copies.iter().any(|c| c.to_row_root.is_some());
                         let row_view = match half {
                             Half::Entered => self.device.alive.view.of(Instance(row_id)),
                             Half::Exited => self
@@ -6827,51 +6836,25 @@ impl Session {
                             .view
                             .of(Instance(other_id))
                             .or_else(|| self.leaving.get(&other_id).and_then(|one| one.last_view.as_ref()));
-                        let ((from_id, from_comp, from_view), (to_id, to_comp, to_view)) = match half {
+                        let (from, to) = match half {
                             Half::Entered => ((other_id, other_comp, other_view), (row_id, component, row_view)),
                             Half::Exited => ((row_id, component, row_view), (other_id, other_comp, other_view)),
                         };
-                        if need_from
-                            && let Some(iv) = from_view
-                        {
-                            let _ = row_root_opacities_cache
-                                .get_or_insert_with(from_id, || surface_row_root_opacities_compact(&self.plan, from_comp, iv));
-                        }
-                        if need_to
-                            && let Some(iv) = to_view
-                        {
-                            let _ = row_root_opacities_cache
-                                .get_or_insert_with(to_id, || surface_row_root_opacities_compact(&self.plan, to_comp, iv));
-                        }
-                        let from_opacities = need_from.then(|| row_root_opacities_cache.get(&from_id)).flatten();
-                        let to_opacities = need_to.then(|| row_root_opacities_cache.get(&to_id)).flatten();
-                        for copy in &mut existing_copies {
-                            if let Some(map) = from_opacities
-                                && let Some(from_root_id) = copy.from_row_root
-                                && let Some(&a) = map.get(&from_root_id)
-                            {
-                                copy.root_opacity.0 = a;
-                            }
-                            if let Some(map) = to_opacities
-                                && let Some(to_root_id) = copy.to_row_root
-                                && let Some(&a) = map.get(&to_root_id)
-                            {
-                                copy.root_opacity.1 = a;
-                            }
-                        }
-                        let step_ops = surface_step_flights_operations(&existing_copies, eased);
+                        let step_ops = self.compute_step_flights(
+                            from,
+                            to,
+                            from_root_opacity_pinned,
+                            &mut existing_copies,
+                            eased,
+                            &mut row_root_opacities_cache,
+                        );
                         if let Some(fade) = self.surface_fades.get_mut(&row_id)
                             && let Some(spec) = fade.move_spec.as_mut()
                         {
                             spec.active_copies = existing_copies;
                         }
-                        if let Ok(step_ops) = step_ops {
-                            for operation in &step_ops {
-                                if !apply(operation) {
-                                    self.fail(FaultCode::EngineFailed);
-                                    return Err(Status::Faulted);
-                                }
-                            }
+                        if let Some(step_ops) = step_ops {
+                            self.apply_ops(&step_ops, apply)?;
                         }
                     }
                 }
@@ -6883,14 +6866,7 @@ impl Session {
                         }
                     } else {
                         self.finish_surface_fade(row_id, false, false, false);
-                        if let Some(pending_ops) = self.surface_pending_ops.remove(&bottom) {
-                            for operation in &pending_ops {
-                                if !apply(operation) {
-                                    self.fail(FaultCode::EngineFailed);
-                                    return Err(Status::Faulted);
-                                }
-                            }
-                        }
+                        self.flush_pending_ops(bottom, apply)?;
                     }
                 }
             }
@@ -6959,34 +6935,20 @@ impl Session {
                     && let Some(under_iv) = self.device.alive.view.of(Instance(under_id))
                     && let Ok(wakes) = surface_sleep_operations(&self.plan, under_comp, under_iv, false)
                 {
-                    for operation in &self.translate_ops_for_page(bottom, wakes) {
-                        if !apply(operation) {
-                            self.fail(FaultCode::EngineFailed);
-                            return Err(Status::Faulted);
-                        }
-                    }
+                    self.apply_translated_ops(bottom, wakes, apply)?;
                     if let Some(back) = self.interactive_back.as_mut() {
                         back.woke_under = true;
                     }
                 }
                 let opacity_clamped = p.clamp(0.0, 1.0);
                 if let Some(top_iv) = self.device.alive.view.of(Instance(top_id)) {
-                    if let Ok(ops) = surface_opacity_operations(&self.plan, top_comp, top_iv, opacity_clamped) {
-                        for operation in &self.translate_ops_for_page(bottom, ops) {
-                            if !apply(operation) {
-                                self.fail(FaultCode::EngineFailed);
-                                return Err(Status::Faulted);
-                            }
-                        }
-                    }
+                    let opacity_ops = surface_opacity_operations(&self.plan, top_comp, top_iv, opacity_clamped).ok();
                     let progress_ops = surface_presentation_progress_operations(&self.plan, top_comp, top_iv, pres_progress);
+                    if let Some(ops) = opacity_ops {
+                        self.apply_translated_ops(bottom, ops, apply)?;
+                    }
                     if !progress_ops.is_empty() {
-                        for operation in &self.translate_ops_for_page(bottom, progress_ops) {
-                            if !apply(operation) {
-                                self.fail(FaultCode::EngineFailed);
-                                return Err(Status::Faulted);
-                            }
-                        }
+                        self.apply_translated_ops(bottom, progress_ops, apply)?;
                     }
                 }
                 crate::peer::mirror_presentation_frame_to_peers(
@@ -7015,92 +6977,17 @@ impl Session {
                     let mut copies = Vec::new();
                     let mut seeded_from_interrupted = false;
                     let mut key_counter: u32 = 0;
-                    let mut seed_controls = |element_id: u64,
-                                             default_fade: (f32, f32),
-                                             default_root_opacity: (f32, f32),
-                                             default_corners: Option<[[f32; 4]; 2]>| {
-                        if let Some(prev) = interrupted_states.as_ref().and_then(|map| map.get(&element_id)) {
-                            seeded_from_interrupted = true;
-                            let seeded_fade = (prev.fade, default_fade.1);
-                            let seeded_root = (prev.root_opacity, default_root_opacity.1);
-                            let seeded_corners = match (default_corners, prev.corners) {
-                                (Some([_, target]), Some(live)) => Some([live, target]),
-                                (other, _) => other,
-                            };
-                            (seeded_fade, seeded_root, seeded_corners)
-                        } else {
-                            (default_fade, default_root_opacity, default_corners)
-                        }
-                    };
-                    for pair in &pairs {
-                        let beneath_el = pair.lower_box_id;
-                        let upper_el = pair.upper_box_id;
-                        let upper_paints_opaque = pair.upper_paints_opaque;
-                        if beneath_el == upper_el {
-                            continue;
-                        }
-                        let Some(lower_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                            self.fail(FaultCode::EngineFailed);
-                            return Err(Status::Faulted);
-                        };
-                        let Some(upper_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                            self.fail(FaultCode::EngineFailed);
-                            return Err(Status::Faulted);
-                        };
-                        key_counter = key_counter.saturating_add(1);
-                        let lower_key = key_counter;
-                        key_counter = key_counter.saturating_add(1);
-                        let upper_key = key_counter;
-                        let from_root = top_root.filter(|&(r, _)| r != upper_el);
-                        let to_root = under_root.filter(|&(r, _)| r != beneath_el);
-                        let default_root_opacity = (
-                            from_root.map_or(1.0, |(_, a)| a),
-                            to_root.map_or(1.0, |(_, a)| a),
-                        );
-                        let back_outline = pair.outline.map(|[beneath_r, upper_r]| [upper_r, beneath_r]);
-                        let (lower_fade, lower_root_opacity, lower_corners) = seed_controls(
-                            beneath_el,
-                            if pair.holds { (1.0, 1.0) } else { (0.0, 1.0) },
-                            default_root_opacity,
-                            back_outline,
-                        );
-                        let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
-                            upper_el,
-                            (1.0, 0.0),
-                            default_root_opacity,
-                            back_outline,
-                        );
-                        copies.push(SurfaceFlightCopy {
-                            record_id: lower_rec_id,
-                            key: lower_key,
-                            size_mode: pair.lower_size_mode,
-                            element_id: beneath_el,
-                            from_id: upper_el,
-                            to_id: beneath_el,
-                            anchor_id: upper_el,
-                            from_row_root: from_root.map(|(r, _)| r),
-                            to_row_root: to_root.map(|(r, _)| r),
-                            fade: lower_fade,
-                            root_opacity: lower_root_opacity,
-                            held_under_upper_fade: (pair.holds && upper_paints_opaque).then_some(upper_fade),
-                            corners: lower_corners,
-                        });
-                        copies.push(SurfaceFlightCopy {
-                            record_id: upper_rec_id,
-                            key: upper_key,
-                            size_mode: pair.upper_size_mode,
-                            element_id: upper_el,
-                            from_id: upper_el,
-                            to_id: beneath_el,
-                            anchor_id: upper_el,
-                            from_row_root: from_root.map(|(r, _)| r),
-                            to_row_root: to_root.map(|(r, _)| r),
-                            fade: upper_fade,
-                            root_opacity: upper_root_opacity,
-                            held_under_upper_fade: None,
-                            corners: upper_corners,
-                        });
-                    }
+                    self.append_pair_flights(
+                        bottom,
+                        Half::Exited,
+                        &pairs,
+                        top_root,
+                        under_root,
+                        interrupted_states.as_ref(),
+                        &mut seeded_from_interrupted,
+                        &mut key_counter,
+                        &mut copies,
+                    )?;
                     // For any carried `transferable` component still living in `top`,
                     // fly its living root (`upper_el`) visually toward `under`'s slot
                     // (`beneath_el`) while hiding `under`'s placeholder without
@@ -7109,163 +6996,52 @@ impl Session {
                         if let (Some(beneath_el), Some(upper_el)) = (beneath_el, upper_el)
                             && upper_el != beneath_el
                         {
-                            let Some(lower_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                self.fail(FaultCode::EngineFailed);
-                                return Err(Status::Faulted);
-                            };
-                            let Some(upper_rec_id) = self.surface_alloc_flight_id(bottom) else {
-                                self.fail(FaultCode::EngineFailed);
-                                return Err(Status::Faulted);
-                            };
-                            key_counter = key_counter.saturating_add(1);
-                            let lower_key = key_counter;
-                            key_counter = key_counter.saturating_add(1);
-                            let upper_key = key_counter;
                             let from_root = top_root.filter(|&(r, _)| r != upper_el);
                             let to_root = under_root.filter(|&(r, _)| r != beneath_el);
-                            let default_root_opacity = (
-                                from_root.map_or(1.0, |(_, a)| a),
-                                to_root.map_or(1.0, |(_, a)| a),
-                            );
-                            let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
+                            self.push_carried_pair(
+                                bottom,
+                                beneath_el,
                                 upper_el,
-                                (1.0, 1.0),
-                                default_root_opacity,
-                                None,
-                            );
-                            copies.push(SurfaceFlightCopy {
-                                record_id: lower_rec_id,
-                                key: lower_key,
-                                size_mode: FlightSizeMode::Scale,
-                                element_id: beneath_el,
-                                from_id: upper_el,
-                                to_id: beneath_el,
-                                anchor_id: upper_el,
-                                from_row_root: from_root.map(|(r, _)| r),
-                                to_row_root: to_root.map(|(r, _)| r),
-                                fade: (0.0, 0.0),
-                                root_opacity: default_root_opacity,
-                                held_under_upper_fade: None,
-                                corners: None,
-                            });
-                            copies.push(SurfaceFlightCopy {
-                                record_id: upper_rec_id,
-                                key: upper_key,
-                                size_mode: FlightSizeMode::Layout,
-                                element_id: upper_el,
-                                from_id: upper_el,
-                                to_id: beneath_el,
-                                anchor_id: upper_el,
-                                from_row_root: from_root.map(|(r, _)| r),
-                                to_row_root: to_root.map(|(r, _)| r),
-                                fade: upper_fade,
-                                root_opacity: upper_root_opacity,
-                                held_under_upper_fade: None,
-                                corners: upper_corners,
-                            });
+                                upper_el,
+                                beneath_el,
+                                from_root,
+                                to_root,
+                                true,
+                                interrupted_states.as_ref(),
+                                &mut seeded_from_interrupted,
+                                &mut key_counter,
+                                &mut copies,
+                            )?;
                         }
                     }
-                    if !copies.is_empty() {
-                        if let Ok(begin_ops) = surface_begin_flights_operations(&copies) {
-                            let begin_ops = self.translate_ops_for_page(bottom, begin_ops);
-                            for operation in &begin_ops {
-                                if !apply(operation) {
-                                    self.fail(FaultCode::EngineFailed);
-                                    return Err(Status::Faulted);
-                                }
-                            }
-                        }
-                        if let Some(stashed) = self.surface_interrupted_flight_records.remove(&bottom)
-                            && !stashed.is_empty()
-                            && let Ok(drop_ops) = surface_drop_flight_records_operations(&stashed)
-                        {
-                            for operation in &drop_ops {
-                                if !apply(operation) {
-                                    self.fail(FaultCode::EngineFailed);
-                                    return Err(Status::Faulted);
-                                }
-                            }
-                        }
-                        if flight_progress.abs() > 1e-6
-                            && let Ok(step_ops) = surface_step_flights_operations(&copies, flight_progress)
-                        {
-                            for operation in &step_ops {
-                                if !apply(operation) {
-                                    self.fail(FaultCode::EngineFailed);
-                                    return Err(Status::Faulted);
-                                }
-                            }
-                        }
-                        if let Some(back) = self.interactive_back.as_mut() {
-                            back.active_copies = copies;
-                            back.from_root_opacity_pinned = seeded_from_interrupted;
-                        }
-                    } else if let Some(stashed) = self.surface_interrupted_flight_records.remove(&bottom)
-                        && let Ok(end_ops) = surface_end_flights_operations(&stashed)
+                    self.apply_initial_flights(bottom, &copies, flight_progress.abs() > 1e-6, flight_progress, apply)?;
+                    if !copies.is_empty()
+                        && let Some(back) = self.interactive_back.as_mut()
                     {
-                        for operation in &end_ops {
-                            if !apply(operation) {
-                                self.fail(FaultCode::EngineFailed);
-                                return Err(Status::Faulted);
-                            }
-                        }
+                        back.active_copies = copies;
+                        back.from_root_opacity_pinned = seeded_from_interrupted;
                     }
                 } else if !existing_copies.is_empty() {
-                    let need_from = !from_root_opacity_pinned && existing_copies.iter().any(|c| c.from_row_root.is_some());
-                    let need_to = existing_copies.iter().any(|c| c.to_row_root.is_some());
-                    if need_from
-                        && let Some(iv) = self.device.alive.view.of(Instance(top_id))
-                    {
-                        let _ = row_root_opacities_cache
-                            .get_or_insert_with(top_id, || surface_row_root_opacities_compact(&self.plan, top_comp, iv));
-                    }
-                    if need_to
-                        && let Some(iv) = self.device.alive.view.of(Instance(under_id))
-                    {
-                        let _ = row_root_opacities_cache
-                            .get_or_insert_with(under_id, || surface_row_root_opacities_compact(&self.plan, under_comp, iv));
-                    }
-                    let from_opacities = need_from.then(|| row_root_opacities_cache.get(&top_id)).flatten();
-                    let to_opacities = need_to.then(|| row_root_opacities_cache.get(&under_id)).flatten();
-                    for copy in &mut existing_copies {
-                        if let Some(map) = from_opacities
-                            && let Some(from_root_id) = copy.from_row_root
-                            && let Some(&a) = map.get(&from_root_id)
-                        {
-                            copy.root_opacity.0 = a;
-                        }
-                        if let Some(map) = to_opacities
-                            && let Some(to_root_id) = copy.to_row_root
-                            && let Some(&a) = map.get(&to_root_id)
-                        {
-                            copy.root_opacity.1 = a;
-                        }
-                    }
-                    let step_ops = surface_step_flights_operations(&existing_copies, flight_progress);
+                    let step_ops = self.compute_step_flights(
+                        (top_id, top_comp, self.device.alive.view.of(Instance(top_id))),
+                        (under_id, under_comp, self.device.alive.view.of(Instance(under_id))),
+                        from_root_opacity_pinned,
+                        &mut existing_copies,
+                        flight_progress,
+                        &mut row_root_opacities_cache,
+                    );
                     if let Some(back) = self.interactive_back.as_mut() {
                         back.active_copies = existing_copies;
                     }
-                    if let Ok(step_ops) = step_ops {
-                        for operation in &step_ops {
-                            if !apply(operation) {
-                                self.fail(FaultCode::EngineFailed);
-                                return Err(Status::Faulted);
-                            }
-                        }
+                    if let Some(step_ops) = step_ops {
+                        self.apply_ops(&step_ops, apply)?;
                     }
                 }
                 if done {
                     if let Some(back) = self.interactive_back.take() {
                         if committed {
                             self.queue_interactive_end_flights(&back);
-                            if let Some(pending_ops) = self.surface_pending_ops.remove(&bottom) {
-                                for operation in &pending_ops {
-                                    if !apply(operation) {
-                                        self.fail(FaultCode::EngineFailed);
-                                        return Err(Status::Faulted);
-                                    }
-                                }
-                            }
+                            self.flush_pending_ops(bottom, apply)?;
                             self.pending_interactive_commits.push(PendingInteractiveCommit {
                                 top_id: back.top_id,
                                 under_id: back.under_id,
@@ -7274,14 +7050,7 @@ impl Session {
                             });
                         } else {
                             self.queue_interactive_cancel_ops(&back);
-                            if let Some(pending_ops) = self.surface_pending_ops.remove(&bottom) {
-                                for operation in &pending_ops {
-                                    if !apply(operation) {
-                                        self.fail(FaultCode::EngineFailed);
-                                        return Err(Status::Faulted);
-                                    }
-                                }
-                            }
+                            self.flush_pending_ops(bottom, apply)?;
                         }
                     }
                 }
@@ -7292,14 +7061,7 @@ impl Session {
                 }
                 self.finish_surface_fade(instance, false, false, true);
                 self.end_interrupted_surface_flights(bottom);
-                if let Some(pending_ops) = self.surface_pending_ops.remove(&bottom) {
-                    for operation in &pending_ops {
-                        if !apply(operation) {
-                            self.fail(FaultCode::EngineFailed);
-                            return Err(Status::Faulted);
-                        }
-                    }
-                }
+                self.flush_pending_ops(bottom, apply)?;
                 let Some(mut one) = self.leaving.remove(&instance) else {
                     continue;
                 };
@@ -7340,23 +7102,11 @@ impl Session {
                         view,
                         surviving,
                     ) {
-                        for operation in &self.translate_ops_for_page(bottom, teardown) {
-                            if !apply(operation) {
-                                self.fail(FaultCode::EngineFailed);
-                                return Err(Status::Faulted);
-                            }
-                        }
+                        self.apply_translated_ops(bottom, teardown, apply)?;
                     }
                 }
             }
-            if let Some(pending_ops) = self.surface_pending_ops.remove(&bottom) {
-                for operation in &pending_ops {
-                    if !apply(operation) {
-                        self.fail(FaultCode::EngineFailed);
-                        return Err(Status::Faulted);
-                    }
-                }
-            }
+            self.flush_pending_ops(bottom, apply)?;
             // Synchronize `PROP_TRANSITION_DRAG_MODE` (62051) and
             // `PROP_TRANSITION_DRAG_TRAVEL` (62052) on live in-scene rows of
             // `bottom` so `nux-engine`'s pointer arbiter handles interactive
@@ -7428,13 +7178,7 @@ impl Session {
                     }
                 }
             }
-            for operation in &drag_ops_to_apply {
-                if !apply(operation) {
-                    self.fail(FaultCode::EngineFailed);
-                    return Err(Status::Faulted);
-                }
-            }
-            Ok(())
+            self.apply_ops(&drag_ops_to_apply, apply)
         }
     }
 

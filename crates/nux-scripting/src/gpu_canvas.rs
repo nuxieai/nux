@@ -1131,10 +1131,8 @@ fn gpu_canvas_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
     }
     let state_rc = Rc::clone(&borrow_tagged(&cell, "GPUCanvas")?.state);
     let (width, height, image_slot, has_image) = {
-        let state = crate::SafeRefCell::safe_borrow(&*state_rc).map_err(Error::into_host)?;
-        let has_image = crate::SafeRefCell::safe_borrow(&*state.image)
-            .map_err(Error::into_host)?
-            .is_some();
+        let state = crate::SafeRefCell::safe_borrow_host(&*state_rc)?;
+        let has_image = crate::SafeRefCell::safe_borrow_host(&*state.image)?.is_some();
         (state.width, state.height, Rc::clone(&state.image), has_image)
     };
     match key_slice {
@@ -1168,13 +1166,11 @@ fn gpu_canvas_resize(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
     }
     let this = borrow_tagged_mut(&cell, "GPUCanvas")?;
     let state_rc = Rc::clone(&this.state);
-    let mut state = crate::SafeRefCell::safe_borrow_mut(&*state_rc).map_err(Error::into_host)?;
+    let mut state = crate::SafeRefCell::safe_borrow_mut_host(&*state_rc)?;
     state.width = width;
     state.height = height;
     let dropped_image = if width == 0 || height == 0 {
-        crate::SafeRefCell::safe_borrow_mut(&*state.image)
-            .map_err(Error::into_host)?
-            .take()
+        crate::SafeRefCell::safe_borrow_mut_host(&*state.image)?.take()
     } else {
         None
     };
@@ -1191,7 +1187,7 @@ fn gpu_canvas_color_view(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
     let cell = check_gpu_canvas(ctx)?;
     let state_rc = Rc::clone(&borrow_tagged(&cell, "GPUCanvas")?.state);
     {
-        let state = crate::SafeRefCell::safe_borrow(&*state_rc).map_err(Error::into_host)?;
+        let state = crate::SafeRefCell::safe_borrow_host(&*state_rc)?;
         if state.width == 0 || state.height == 0 {
             return Err(HostError::new(
                 "GPUCanvas:colorView requires a non-zero canvas size",

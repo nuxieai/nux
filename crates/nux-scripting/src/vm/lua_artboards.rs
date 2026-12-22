@@ -171,10 +171,9 @@ impl ArtboardInstanceSlot {
         };
         let count = live.0.get();
         if count >= MAX_ARTBOARD_INSTANCES {
-            return Err(Error::runtime(format!(
+            return Err(userdata_tags::runtime_host_err_display(&format_args!(
                 "script VM may hold at most {MAX_ARTBOARD_INSTANCES} artboard instances"
-            ))
-            .into_host());
+            )));
         }
         live.0.set(count.saturating_add(1));
         Ok(Self(live.0))
@@ -258,7 +257,7 @@ fn animation_advance(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
             .artboard
             .retained_handle()
             .advance_animation(&mut animation, seconds)
-            .map_err(|error| Error::runtime(error.to_string()).into_host())
+            .map_err(|error| userdata_tags::runtime_host_err_display(&error))
     })?;
     ctx.push(advanced)?;
     Ok(1)
@@ -279,7 +278,7 @@ fn animation_set_time_mode(
             .artboard
             .retained_handle()
             .set_animation_time(&mut animation, value, mode)
-            .map_err(|error| Error::runtime(error.to_string()).into_host())
+            .map_err(|error| userdata_tags::runtime_host_err_display(&error))
     })?;
     Ok(0)
 }
@@ -314,7 +313,7 @@ fn artboard_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
     if key_slice == b"data" {
         let this = borrow_tagged(&cell, "Artboard")?;
         let cached = {
-            let slot = crate::SafeRefCell::safe_borrow(&this.data).map_err(Error::into_host)?;
+            let slot = crate::SafeRefCell::safe_borrow_host(&this.data)?;
             slot.clone()
         };
         if let Some(cloned) = cached {
@@ -332,7 +331,7 @@ fn artboard_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
             })?,
             None => vm::Value::Nil,
         };
-        *crate::SafeRefCell::safe_borrow_mut(&this.data).map_err(Error::into_host)? =
+        *crate::SafeRefCell::safe_borrow_mut_host(&this.data)? =
             Some(data.clone());
         drop(this);
         ctx.push(data)?;
@@ -435,7 +434,7 @@ fn artboard_add_to_path(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Hos
             .artboard
             .retained_handle()
             .add_to_path(&mut added, transform)
-            .map_err(|error| Error::runtime(error.to_string()).into_host())
+            .map_err(|error| userdata_tags::runtime_host_err_display(&error))
     })?;
     // Charged and reserved before the path grows, as every path command is
     // (one more move, which a command after a closed contour injects); the
@@ -470,7 +469,7 @@ fn artboard_dispatch_input(
             .artboard
             .retained_handle()
             .dispatch_input(method, &invocation)
-            .map_err(|error| Error::runtime(error.to_string()).into_host())
+            .map_err(|error| userdata_tags::runtime_host_err_display(&error))
     })?;
     drop(this);
     ctx.push(f64::from(result))?;
@@ -530,7 +529,7 @@ fn artboard_pointer_scroll(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, 
             .artboard
             .retained_handle()
             .dispatch_scroll(id, x, y, scroll_event, timestamp)
-            .map_err(|error| Error::runtime(error.to_string()).into_host())
+            .map_err(|error| userdata_tags::runtime_host_err_display(&error))
     })?;
     drop(this);
     ctx.push(f64::from(result))?;
@@ -545,7 +544,9 @@ fn artboard_instance(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostEr
         _ => return Err(ctx.type_error(2, "table")),
     };
     let view_model = if view_model.is_some() {
-        return Err(Error::runtime("ViewModel scripting is retired in nux-engine").into_host());
+        return Err(userdata_tags::runtime_host_err(
+            "ViewModel scripting is retired in nux-engine",
+        ));
     } else {
         None
     };
@@ -583,7 +584,7 @@ fn artboard_advance(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
             .artboard
             .retained_handle()
             .advance(seconds)
-            .map_err(|error| Error::runtime(error.to_string()).into_host())
+            .map_err(|error| userdata_tags::runtime_host_err_display(&error))
     })?;
     drop(this);
     ctx.push(advanced)?;
@@ -599,7 +600,7 @@ fn artboard_animation(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         owner
             .artboard
             .animation(&name)
-            .map_err(|error| Error::runtime(error.to_string()).into_host())
+            .map_err(|error| userdata_tags::runtime_host_err_display(&error))
     })?;
     drop(this);
     match animation {
@@ -624,7 +625,7 @@ fn artboard_node(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
         owner
             .artboard
             .node(&name)
-            .map_err(|error| Error::runtime(error.to_string()).into_host())
+            .map_err(|error| userdata_tags::runtime_host_err_display(&error))
     })?;
     drop(this);
     match node {
@@ -687,7 +688,9 @@ fn artboard_draw(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
     match ctx.value(3)? {
         vm::Value::Nil => {}
         vm::Value::Function(_) => {
-            return Err(Error::runtime("artboard draw visitor is not supported").into_host());
+            return Err(userdata_tags::runtime_host_err(
+                "artboard draw visitor is not supported",
+            ));
         }
         _ => return Err(ctx.type_error(3, "function")),
     }

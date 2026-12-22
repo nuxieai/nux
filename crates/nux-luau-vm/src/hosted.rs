@@ -219,7 +219,7 @@ impl<H: Host> PlainCtx<'_, H> {
     ) -> Result<(), HostError> {
         let func = native_for(self.fns, self.core.roots.vm_id(), id, data)?;
         let f = self.core.new_host_closure(name, func);
-        let f = f.map_err(|t| self.core.host_throw(t))?;
+        let f = f.map_err(|e| self.core.host_err(e))?;
         self.stack().push(Value::Function(f))
     }
 
@@ -338,12 +338,12 @@ impl<H: Host> HostedVm<H> {
 
     /// A VM with the given limits, the libraries opened, and `host`.
     pub fn with_host(limits: Limits, host: H) -> Result<HostedVm<H>, Error> {
-        let core = Core::with_limits_bare(limits).map_err(|t| Error::Lua {
-            kind: t.kind,
+        let core = Core::with_limits_bare(limits).map_err(|_| Error::Lua {
+            kind: ErrorKind::Memory,
             message: b"not enough memory".to_vec(),
         })?;
         let mut vm = HostedVm::from_core(core, host);
-        vm.open_libs().map_err(|t| vm.core.error_of(t))?;
+        vm.open_libs().map_err(|e| vm.core.error_of_err(e))?;
         Ok(vm)
     }
 
@@ -397,7 +397,7 @@ impl<H: Host> HostedVm<H> {
         let base = self.core.scratch();
         self.core
             .ensure_stack(base.saturating_add(MIN_STACK))
-            .map_err(|t| self.core.error_of(t))?;
+            .map_err(|e| self.core.error_of_err(e))?;
         self.core.exec.top = base;
         let (depth, saved) = (self.core.frames_observed().len(), self.core.saved_calls());
         let pending = self.core.host_errors.len();
@@ -409,7 +409,8 @@ impl<H: Host> HostedVm<H> {
             data: 0,
         });
         let result = result.map_err(|e| {
-            let throw = self.core.raise_host_error(e);
+            let err = self.core.raise_host_error(e);
+            let throw = self.core.take_throw(err);
             self.core.unwind(depth, base, saved);
             if depth == 0 {
                 self.core.request.clear();
@@ -479,7 +480,7 @@ impl<H: Host> HostedVm<H> {
         let func = native_for(&self.fns, self.core.roots.vm_id(), id, data)?;
         self.core
             .new_host_closure(name, func)
-            .map_err(|t| self.core.error_of(t))
+            .map_err(|e| self.core.error_of_err(e))
     }
 
     // ---- the driver --------------------------------------------------------
@@ -508,7 +509,7 @@ impl<H: Host> HostedVm<H> {
                     loan: reborrow::<H>(&mut loan),
                 }),
             };
-            let throw = match next {
+            let err = match next {
                 Ok(Exit::Host(call)) => match self.run_host_call(call, reborrow::<H>(&mut loan)) {
                     Ok(Flow::Exit(Exit::Host(call))) => {
                         host_call = Some(call);
@@ -516,11 +517,12 @@ impl<H: Host> HostedVm<H> {
                     }
                     Ok(Flow::Exit(exit)) => return Ok(exit),
                     Ok(Flow::Inline | Flow::Continue) => continue,
-                    Err(throw) => throw,
+                    Err(err) => err,
                 },
                 Ok(exit) => return Ok(exit),
-                Err(throw) => throw,
+                Err(err) => err,
             };
+            let throw = self.core.take_throw(err);
             self.catch(throw, entry, floor, reborrow::<H>(&mut loan))?;
         }
     }
@@ -617,7 +619,10 @@ impl<H: Host> HostedVm<H> {
                 value: self.core.get(at),
                 kind: ErrorKind::Runtime,
             },
-            Err(second) => self.core.handler_failed(throw, second),
+            Err(second) => {
+                let second = self.core.take_throw(second);
+                self.core.handler_failed(throw, second)
+            }
         }
     }
 
@@ -826,7 +831,7 @@ impl<H: Host> HostedCtx<'_, H> {
         let loan = reborrow::<H>(&mut self.loan);
         self.vm
             .call_value(func, nargs, nresults, loan)
-            .map_err(|t| self.vm.core.host_throw(t))
+            .map_err(|e| self.vm.core.host_err(e))
     }
 
     /// C++ `lua_pcall` without a handler: `call_top`, but an error is
@@ -839,8 +844,9 @@ impl<H: Host> HostedCtx<'_, H> {
         let loan = reborrow::<H>(&mut self.loan);
         match self.vm.call_value(func, nargs, nresults, loan) {
             Ok(()) => Ok(CallStatus::Ok),
-            Err(throw) => {
+            Err(err) => {
                 let core = &mut self.vm.core;
+                let throw = core.take_throw(err);
                 core.unwind(depth, func, saved);
                 if depth == 0 {
                     core.request.clear();
@@ -863,7 +869,7 @@ impl<H: Host> HostedCtx<'_, H> {
         let s = self
             .vm
             .tostring_value(v, loan)
-            .map_err(|t| self.vm.core.host_throw(t))?;
+            .map_err(|e| self.vm.core.host_err(e))?;
         self.stack().push(Value::String(s))
     }
 
@@ -880,7 +886,7 @@ impl<H: Host> HostedCtx<'_, H> {
             let step = self.vm.core.get_table_step(object, key)?;
             self.vm.meta_now(step, loan)
         })();
-        let v = got.map_err(|t| self.vm.core.host_throw(t))?;
+        let v = got.map_err(|e| self.vm.core.host_err(e))?;
         self.stack().push(v)
     }
 
@@ -890,7 +896,8 @@ impl<H: Host> HostedCtx<'_, H> {
         let globals = self.vm.core.exec.globals;
         let f = crate::bytecode::load::load(&mut self.vm.core, chunk_name, bytecode, globals)?;
         let core = &mut self.vm.core;
-        core.push(Value::Function(f)).map_err(|t| core.error_of(t))
+        core.push(Value::Function(f))
+            .map_err(|e| core.error_of_err(e))
     }
 
     /// Pushes a function value for host entry `id` with `data`

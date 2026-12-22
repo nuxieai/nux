@@ -97,7 +97,9 @@ fn scroll_event_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
     )?;
     let key = ctx.value(2)?;
     if matches!(key, vm::Value::String(_)) && ctx.objlen(&key)? > b"timeStamp".len() {
-        return Err(Error::runtime("key is not a valid field of ScrollEvent").into_host());
+        return Err(userdata_tags::runtime_host_err(
+            "key is not a valid field of ScrollEvent",
+        ));
     }
     let bytes = userdata_tags::from_vm_arg::<Vec<u8>>(ctx, key)?;
     enum ScrollVal {
@@ -162,11 +164,10 @@ fn scroll_event_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
             ctx.push(phase)?;
             Ok(1)
         }
-        None => Err(Error::runtime(format!(
+        None => Err(userdata_tags::runtime_host_err_display(&format_args!(
             "{} is not a valid field of ScrollEvent",
             String::from_utf8_lossy(&bytes)
-        ))
-        .into_host()),
+        ))),
     }
 }
 
@@ -184,11 +185,10 @@ fn scroll_event_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Ho
             .set(ScriptedPointerHitResult::HitOpaque);
         Ok(0)
     } else {
-        Err(Error::runtime(format!(
+        Err(userdata_tags::runtime_host_err_display(&format_args!(
             "{} is not a valid method of ScrollEvent",
             String::from_utf8_lossy(&method)
-        ))
-        .into_host())
+        )))
     }
 }
 

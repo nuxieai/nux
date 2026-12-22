@@ -7280,618 +7280,646 @@ impl Scene {
     }
 
     fn validate_stream(&self, stream: &CommandStream<'_>) -> Result<(usize, usize), BatchError> {
-        let mut batch_mark = self.id_mark;
-        // New objects created in this batch (strictly ascending CommandId):
-        // (id, schema_type_key, NodeKind, parent_ref)
-        let mut batch_created: Vec<(CommandId, u16, NodeKind, ObjectRef)> = Vec::new();
-        // New motion definition parts created in this batch (strictly ascending CommandId).
-        let mut batch_defs: Vec<(CommandId, u16, MotionPart)> = Vec::new();
-        // Motions started in this batch (for validating Bind/Input/Fire/End in the same batch).
-        let mut batch_motions: CompactFastU64HashSet<CommandId> = CompactFastU64HashSet::new();
-        // Existing nodes dropped by this batch (by root NodeIdx and original ObjectRef).
-        let mut dropped_roots: Vec<(NodeIdx, ObjectRef)> = Vec::new();
-        let mut dropped_set: CompactFastU64HashSet<NodeIdx> = CompactFastU64HashSet::new();
-        // Existing nodes moved by this batch (NodeIdx -> new_parent).
-        let mut moved_parents: CompactFastU64HashMap<NodeIdx, ObjectRef> =
-            CompactFastU64HashMap::new();
-        // Parent references that already received a `BoxFilter` in this batch.
-        let mut batch_filter_id_parents: CompactFastU64HashSet<CommandId> =
-            CompactFastU64HashSet::new();
-        let mut batch_filter_loaded_parents: CompactFastU64HashSet<u32> =
-            CompactFastU64HashSet::new();
-        let mut box_count = 0usize;
+        struct StreamValidator<'a> {
+            scene: &'a Scene,
+            cmd_idx: usize,
+            error: Option<BatchError>,
+            batch_mark: CommandId,
+            // New objects created in this batch (strictly ascending CommandId):
+            // (id, schema_type_key, NodeKind, parent_ref)
+            batch_created: Vec<(CommandId, u16, NodeKind, ObjectRef)>,
+            // New motion definition parts created in this batch (strictly ascending CommandId).
+            batch_defs: Vec<(CommandId, u16, MotionPart)>,
+            // Motions started in this batch (for validating Bind/Input/Fire/End in the same batch).
+            batch_motions: CompactFastU64HashSet<CommandId>,
+            // Existing nodes dropped by this batch (by root NodeIdx and original ObjectRef).
+            dropped_roots: Vec<(NodeIdx, ObjectRef)>,
+            dropped_set: CompactFastU64HashSet<NodeIdx>,
+            // Existing nodes moved by this batch (NodeIdx -> new_parent).
+            moved_parents: CompactFastU64HashMap<NodeIdx, ObjectRef>,
+            // Parent references that already received a `BoxFilter` in this batch.
+            batch_filter_id_parents: CompactFastU64HashSet<CommandId>,
+            batch_filter_loaded_parents: CompactFastU64HashSet<u32>,
+            box_count: usize,
+        }
 
-        #[inline]
-        fn lookup_created(
-            created: &[(CommandId, u16, NodeKind, ObjectRef)],
-            id: CommandId,
-        ) -> Option<(u16, NodeKind, ObjectRef)> {
-            let len = created.len();
-            if len == 0 {
-                return None;
+        impl<'a> StreamValidator<'a> {
+            #[cold]
+            #[inline(never)]
+            fn set_fail(&mut self, problem: BatchProblem) {
+                self.error = Some(BatchError {
+                    command: self.cmd_idx,
+                    problem,
+                });
             }
-            // Fast path: Set/Create references most often target one of the most
-            // recently created objects in the batch.
-            let tail_start = len.saturating_sub(4);
-            for &(cid, tk, kind, parent) in created[tail_start..].iter().rev() {
-                if cid == id {
-                    return Some((tk, kind, parent));
+
+            #[inline]
+            fn lookup_created(&self, id: CommandId) -> Option<(u16, NodeKind, ObjectRef)> {
+                let len = self.batch_created.len();
+                if len == 0 {
+                    return None;
                 }
+                // Fast path: Set/Create references most often target one of the most
+                // recently created objects in the batch.
+                let tail_start = len.saturating_sub(4);
+                for &(cid, tk, kind, parent) in self.batch_created[tail_start..].iter().rev() {
+                    if cid == id {
+                        return Some((tk, kind, parent));
+                    }
+                }
+                if id > self.batch_created[tail_start].0 {
+                    return None;
+                }
+                self.batch_created[..tail_start]
+                    .binary_search_by_key(&id, |e| e.0)
+                    .ok()
+                    .map(|i| {
+                        let (_, tk, kind, parent) = self.batch_created[i];
+                        (tk, kind, parent)
+                    })
             }
-            if id > created[tail_start].0 {
-                return None;
-            }
-            created[..tail_start]
-                .binary_search_by_key(&id, |e| e.0)
-                .ok()
-                .map(|i| {
-                    let (_, tk, kind, parent) = created[i];
-                    (tk, kind, parent)
-                })
-        }
 
-        #[inline]
-        fn lookup_def(
-            defs: &[(CommandId, u16, MotionPart)],
-            id: CommandId,
-        ) -> Option<(u16, MotionPart)> {
-            if defs.is_empty() {
-                return None;
+            #[inline]
+            fn lookup_def(&self, id: CommandId) -> Option<(u16, MotionPart)> {
+                if self.batch_defs.is_empty() {
+                    return None;
+                }
+                if let Some(&(cid, tk, part)) = self.batch_defs.last()
+                    && cid == id
+                {
+                    return Some((tk, part));
+                }
+                self.batch_defs
+                    .binary_search_by_key(&id, |e| e.0)
+                    .ok()
+                    .map(|i| (self.batch_defs[i].1, self.batch_defs[i].2))
             }
-            if let Some(&(cid, tk, part)) = defs.last()
-                && cid == id
-            {
-                return Some((tk, part));
-            }
-            defs.binary_search_by_key(&id, |e| e.0)
-                .ok()
-                .map(|i| (defs[i].1, defs[i].2))
-        }
 
-        let is_dropped =
-            |node: NodeIdx, dropped_roots: &[(NodeIdx, ObjectRef)]| -> Option<ObjectRef> {
-                for &(root, root_ref) in dropped_roots {
-                    if self.tree.is_ancestor_or_self(root, node) {
+            fn is_motion_def_id(&self, cid: CommandId) -> bool {
+                self.lookup_def(cid).is_some() || self.scene.motions.is_definition_id(cid)
+            }
+
+            fn is_dropped(&self, node: NodeIdx) -> Option<ObjectRef> {
+                for &(root, root_ref) in &self.dropped_roots {
+                    if self.scene.tree.is_ancestor_or_self(root, node) {
                         return Some(root_ref);
                     }
                 }
                 None
-            };
+            }
 
-        let resolve_existing_or_new =
-            |reference: ObjectRef,
-             batch_created: &[(CommandId, u16, NodeKind, ObjectRef)],
-             dropped_roots: &[(NodeIdx, ObjectRef)]|
-             -> Result<(Option<NodeIdx>, u16, NodeKind, bool), BatchProblem> {
-                match reference {
-                    ObjectRef::Id(id) => {
-                        if let Some((tk, kind, _)) = lookup_created(batch_created, id) {
-                            return Ok((None, tk, kind, true));
-                        }
-                        let Some(idx) = self.resolve_ref(reference) else {
-                            return Err(BatchProblem::NoSuchObject(reference));
-                        };
-                        if !dropped_roots.is_empty() && is_dropped(idx, dropped_roots).is_some() {
-                            return Err(BatchProblem::BeingDropped(reference));
-                        }
-                        Ok((
-                            Some(idx),
-                            self.tree.schema_type_key(idx),
-                            self.tree.kind(idx),
-                            false,
-                        ))
-                    }
-                    ObjectRef::Loaded(_) => {
-                        let Some(idx) = self.resolve_ref(reference) else {
-                            return Err(BatchProblem::NoSuchObject(reference));
-                        };
-                        if !dropped_roots.is_empty() && is_dropped(idx, dropped_roots).is_some() {
-                            return Err(BatchProblem::BeingDropped(reference));
-                        }
-                        Ok((
-                            Some(idx),
-                            self.tree.schema_type_key(idx),
-                            self.tree.kind(idx),
-                            false,
-                        ))
-                    }
+            fn resolve_existing_or_new(
+                &mut self,
+                reference: ObjectRef,
+            ) -> Result<(Option<NodeIdx>, u16, NodeKind, bool), ()> {
+                if let ObjectRef::Id(id) = reference
+                    && let Some((tk, kind, _)) = self.lookup_created(id)
+                {
+                    return Ok((None, tk, kind, true));
                 }
-            };
+                let Some(idx) = self.scene.resolve_ref(reference) else {
+                    self.set_fail(BatchProblem::NoSuchObject(reference));
+                    return Err(());
+                };
+                if !self.dropped_roots.is_empty() && self.is_dropped(idx).is_some() {
+                    self.set_fail(BatchProblem::BeingDropped(reference));
+                    return Err(());
+                }
+                Ok((
+                    Some(idx),
+                    self.scene.tree.schema_type_key(idx),
+                    self.scene.tree.kind(idx),
+                    false,
+                ))
+            }
 
-        for (cmd_idx, record) in stream.iter() {
-            let err = |problem: BatchProblem| BatchError {
-                command: cmd_idx,
-                problem,
-            };
-            match record {
-                CommandRecord::Create {
-                    id,
-                    kind,
-                    parent,
-                    after,
-                } => {
-                    if id <= batch_mark {
-                        return Err(err(BatchProblem::IdNotAboveMark {
-                            id,
-                            mark: batch_mark,
-                        }));
+            fn check_after(
+                &mut self,
+                after: Option<ObjectRef>,
+                parent_ref: ObjectRef,
+                parent_existing: Option<NodeIdx>,
+            ) -> Result<(), ()> {
+                let Some(after_ref) = after else {
+                    return Ok(());
+                };
+                let (after_existing, _, _, after_is_new) =
+                    self.resolve_existing_or_new(after_ref)?;
+                let same_parent = if after_is_new {
+                    match after_ref {
+                        ObjectRef::Id(aid) => self
+                            .lookup_created(aid)
+                            .is_some_and(|(_, _, ap)| ap == parent_ref),
+                        ObjectRef::Loaded(_) => false,
                     }
-                    // Motion definition part (`Create` with no parent or parented under a motion part).
-                    if let Some(part) = MotionPart::from_type_key(kind) {
-                        let parent_is_motion_def = match parent {
-                            None => true,
-                            Some(ObjectRef::Id(pid)) => {
-                                lookup_def(&batch_defs, pid).is_some()
-                                    || self.motions.is_definition_id(pid)
-                            }
-                            Some(ObjectRef::Loaded(_)) => false,
-                        };
-                        if parent_is_motion_def {
-                            batch_mark = id;
-                            batch_defs.push((id, kind, part));
-                            continue;
-                        }
+                } else if let Some(after_idx) = after_existing {
+                    if let Some(&moved_p) = self.moved_parents.get(&after_idx) {
+                        moved_p == parent_ref
+                    } else {
+                        parent_existing == Some(self.scene.tree.parent(after_idx))
                     }
-                    let node_kind = classify_create_kind(kind).map_err(err)?;
-                    let Some(parent_ref) = parent else {
-                        return Err(err(BatchProblem::ParentMissing));
-                    };
-                    let (parent_existing, _, parent_kind, parent_is_new) =
-                        resolve_existing_or_new(parent_ref, &batch_created, &dropped_roots)
-                            .map_err(err)?;
-                    if matches!(
-                        kind,
-                        TYPE_SCRIPT_INPUT_MODEL3D | TYPE_SCRIPT_INPUT_MATERIAL3D
-                    ) && parent_kind != NodeKind::Scene3d
-                    {
-                        return Err(err(BatchProblem::RefusedKind {
-                            kind,
-                            reason: "3D model and material inputs require a Scene3d parent",
-                        }));
-                    }
-                    if node_kind == NodeKind::Scene3dEventSlot
-                        && !matches!(
-                            parent_kind,
-                            NodeKind::Scene3d
-                                | NodeKind::ScriptedDrawable
-                                | NodeKind::ScriptedLayout
-                        )
-                    {
-                        return Err(err(BatchProblem::RefusedKind {
-                            kind,
-                            reason: "Scene3dEventSlot requires a Scene3d or script parent",
-                        }));
-                    }
-                    if node_kind == NodeKind::BoxFilter {
-                        if !parent_kind.is_layout_box() && parent_existing != Some(NodeIdx::ROOT) {
-                            return Err(err(BatchProblem::RefusedKind {
-                                kind,
-                                reason: "BoxFilter requires a LayoutComponent or Artboard parent",
-                            }));
-                        }
-                        let existing_filter_alive = parent_existing
-                            .and_then(|p| self.filters.owner_filter(p))
-                            .and_then(|fid| self.filters.entry(fid))
-                            .is_some_and(|e| is_dropped(e.node, &dropped_roots).is_none());
-                        let inserted_filter_parent = match parent_ref {
-                            ObjectRef::Id(cid) => batch_filter_id_parents.insert(cid),
-                            ObjectRef::Loaded(idx) => batch_filter_loaded_parents.insert(idx),
-                        };
-                        if existing_filter_alive || !inserted_filter_parent {
-                            return Err(err(BatchProblem::RefusedKind {
-                                kind,
-                                reason: "owner already has a BoxFilter",
-                            }));
-                        }
-                    }
-                    if node_kind.is_layout_box() {
-                        if !parent_kind.is_layout_box() {
-                            return Err(err(BatchProblem::ParentNotLayoutBox(parent_ref)));
-                        }
-                        box_count = box_count.saturating_add(1);
-                    } else if !parent_is_new
-                        && !matches!(
-                            node_kind,
-                            NodeKind::PropertyTransition
-                                | NodeKind::LiveStep
-                                | NodeKind::LiveStepUnit
-                                | NodeKind::LiveFlight
-                                | NodeKind::ScrollPhysics
-                                | NodeKind::ScriptedTransition
-                                | NodeKind::ScriptedInterpolator
-                                | NodeKind::ShaderEffect
-                                | NodeKind::ShaderPaint
-                                | NodeKind::BoxFilter
-                        )
-                        && !(parent_existing == Some(NodeIdx::ROOT)
-                            && matches!(
-                                node_kind,
-                                NodeKind::Text
-                                    | NodeKind::TextInput
-                                    | NodeKind::Image
-                                    | NodeKind::Video
-                                    | NodeKind::ScriptedLayout
-                            ))
-                    {
-                        return Err(err(BatchProblem::ParentNotNew(parent_ref)));
-                    }
-                    if let Some(after_ref) = after {
-                        let (after_existing, _, _, after_is_new) =
-                            resolve_existing_or_new(after_ref, &batch_created, &dropped_roots)
-                                .map_err(err)?;
-                        let same_parent = if after_is_new {
-                            match after_ref {
-                                ObjectRef::Id(aid) => lookup_created(&batch_created, aid)
-                                    .is_some_and(|(_, _, ap)| ap == parent_ref),
-                                ObjectRef::Loaded(_) => false,
-                            }
-                        } else if let Some(after_idx) = after_existing {
-                            if let Some(&moved_p) = moved_parents.get(&after_idx) {
-                                moved_p == parent_ref
-                            } else {
-                                parent_existing == Some(self.tree.parent(after_idx))
-                            }
-                        } else {
-                            false
-                        };
-                        if !same_parent {
-                            return Err(err(BatchProblem::AfterNotChild {
-                                after: after_ref,
-                                parent: parent_ref,
-                            }));
-                        }
-                    }
-                    batch_mark = id;
-                    batch_created.push((id, kind, node_kind, parent_ref));
+                } else {
+                    false
+                };
+                if !same_parent {
+                    self.set_fail(BatchProblem::AfterNotChild {
+                        after: after_ref,
+                        parent: parent_ref,
+                    });
+                    return Err(());
                 }
-                CommandRecord::Set {
-                    object,
-                    property,
-                    value,
-                } => {
-                    if let ObjectRef::Id(cid) = object
-                        && (lookup_def(&batch_defs, cid).is_some()
-                            || self.motions.is_definition_id(cid))
+                Ok(())
+            }
+
+            fn check_playable_targets(
+                &mut self,
+                targets: crate::nxcb::TargetSlice<'_>,
+            ) -> Result<(), ()> {
+                for target in targets.iter().flatten() {
+                    if let ObjectRef::Id(cid) = target
+                        && (self
+                            .lookup_def(cid)
+                            .is_some_and(|(_, p)| p == MotionPart::Event)
+                            || self.scene.motions.is_event_definition(cid))
                     {
-                        if let BorrowedValue::Number(v) = value
-                            && !v.is_finite()
-                        {
-                            return Err(err(BatchProblem::NotFinite { property }));
-                        }
                         continue;
                     }
-                    let (_, tk, _, _) =
-                        resolve_existing_or_new(object, &batch_created, &dropped_roots)
-                            .map_err(err)?;
-                    if property == PROP_PARENT_ID {
-                        return Err(err(BatchProblem::ParentIdNotSettable));
-                    }
-                    validate_property_value(tk, property, &value).map_err(err)?;
-                    if let BorrowedValue::Number(v) = value
-                        && !v.is_finite()
-                    {
-                        return Err(err(BatchProblem::NotFinite { property }));
-                    }
-                    if let BorrowedValue::Id(target_ref) = value {
-                        let is_motion_def = match target_ref {
-                            ObjectRef::Id(cid) => {
-                                lookup_def(&batch_defs, cid).is_some()
-                                    || self.motions.is_definition_id(cid)
+                    let _ = self.resolve_existing_or_new(target)?;
+                }
+                Ok(())
+            }
+
+            fn require_active_motion(&mut self, motion: CommandId) -> Result<(), ()> {
+                if !self.batch_motions.contains(&motion)
+                    && !self.scene.motions.is_active_motion(motion)
+                {
+                    self.set_fail(BatchProblem::NoSuchObject(ObjectRef::Id(motion)));
+                    return Err(());
+                }
+                Ok(())
+            }
+
+            fn check_finite(&mut self, value: BorrowedValue<'_>, property: u16) -> Result<(), ()> {
+                if let BorrowedValue::Number(v) = value
+                    && !v.is_finite()
+                {
+                    self.set_fail(BatchProblem::NotFinite { property });
+                    return Err(());
+                }
+                Ok(())
+            }
+
+            fn validate_record(&mut self, record: CommandRecord<'_>) -> Result<(), ()> {
+                match record {
+                    CommandRecord::Create {
+                        id,
+                        kind,
+                        parent,
+                        after,
+                    } => {
+                        if id <= self.batch_mark {
+                            self.set_fail(BatchProblem::IdNotAboveMark {
+                                id,
+                                mark: self.batch_mark,
+                            });
+                            return Err(());
+                        }
+                        // Motion definition part (`Create` with no parent or parented under a motion part).
+                        if let Some(part) = MotionPart::from_type_key(kind) {
+                            let parent_is_motion_def = match parent {
+                                None => true,
+                                Some(ObjectRef::Id(pid)) => self.is_motion_def_id(pid),
+                                Some(ObjectRef::Loaded(_)) => false,
+                            };
+                            if parent_is_motion_def {
+                                self.batch_mark = id;
+                                self.batch_defs.push((id, kind, part));
+                                return Ok(());
                             }
-                            ObjectRef::Loaded(_) => false,
+                        }
+                        let node_kind = match classify_create_kind(kind) {
+                            Ok(k) => k,
+                            Err(problem) => {
+                                self.set_fail(problem);
+                                return Err(());
+                            }
                         };
-                        if !is_motion_def {
-                            let _ =
-                                resolve_existing_or_new(target_ref, &batch_created, &dropped_roots)
-                                    .map_err(err)?;
+                        let Some(parent_ref) = parent else {
+                            self.set_fail(BatchProblem::ParentMissing);
+                            return Err(());
+                        };
+                        let (parent_existing, _, parent_kind, parent_is_new) =
+                            self.resolve_existing_or_new(parent_ref)?;
+                        if matches!(
+                            kind,
+                            TYPE_SCRIPT_INPUT_MODEL3D | TYPE_SCRIPT_INPUT_MATERIAL3D
+                        ) && parent_kind != NodeKind::Scene3d
+                        {
+                            self.set_fail(BatchProblem::RefusedKind {
+                                kind,
+                                reason: "3D model and material inputs require a Scene3d parent",
+                            });
+                            return Err(());
+                        }
+                        if node_kind == NodeKind::Scene3dEventSlot
+                            && !matches!(
+                                parent_kind,
+                                NodeKind::Scene3d
+                                    | NodeKind::ScriptedDrawable
+                                    | NodeKind::ScriptedLayout
+                            )
+                        {
+                            self.set_fail(BatchProblem::RefusedKind {
+                                kind,
+                                reason: "Scene3dEventSlot requires a Scene3d or script parent",
+                            });
+                            return Err(());
+                        }
+                        if node_kind == NodeKind::BoxFilter {
+                            if !parent_kind.is_layout_box()
+                                && parent_existing != Some(NodeIdx::ROOT)
+                            {
+                                self.set_fail(BatchProblem::RefusedKind {
+                                    kind,
+                                    reason: "BoxFilter requires a LayoutComponent or Artboard parent",
+                                });
+                                return Err(());
+                            }
+                            let existing_filter_alive = parent_existing
+                                .and_then(|p| self.scene.filters.owner_filter(p))
+                                .and_then(|fid| self.scene.filters.entry(fid))
+                                .is_some_and(|e| self.is_dropped(e.node).is_none());
+                            let inserted_filter_parent = match parent_ref {
+                                ObjectRef::Id(cid) => self.batch_filter_id_parents.insert(cid),
+                                ObjectRef::Loaded(idx) => {
+                                    self.batch_filter_loaded_parents.insert(idx)
+                                }
+                            };
+                            if existing_filter_alive || !inserted_filter_parent {
+                                self.set_fail(BatchProblem::RefusedKind {
+                                    kind,
+                                    reason: "owner already has a BoxFilter",
+                                });
+                                return Err(());
+                            }
+                        }
+                        if node_kind.is_layout_box() {
+                            if !parent_kind.is_layout_box() {
+                                self.set_fail(BatchProblem::ParentNotLayoutBox(parent_ref));
+                                return Err(());
+                            }
+                            self.box_count = self.box_count.saturating_add(1);
+                        } else if !parent_is_new
+                            && !matches!(
+                                node_kind,
+                                NodeKind::PropertyTransition
+                                    | NodeKind::LiveStep
+                                    | NodeKind::LiveStepUnit
+                                    | NodeKind::LiveFlight
+                                    | NodeKind::ScrollPhysics
+                                    | NodeKind::ScriptedTransition
+                                    | NodeKind::ScriptedInterpolator
+                                    | NodeKind::ShaderEffect
+                                    | NodeKind::ShaderPaint
+                                    | NodeKind::BoxFilter
+                            )
+                            && !(parent_existing == Some(NodeIdx::ROOT)
+                                && matches!(
+                                    node_kind,
+                                    NodeKind::Text
+                                        | NodeKind::TextInput
+                                        | NodeKind::Image
+                                        | NodeKind::Video
+                                        | NodeKind::ScriptedLayout
+                                ))
+                        {
+                            self.set_fail(BatchProblem::ParentNotNew(parent_ref));
+                            return Err(());
+                        }
+                        self.check_after(after, parent_ref, parent_existing)?;
+                        self.batch_mark = id;
+                        self.batch_created.push((id, kind, node_kind, parent_ref));
+                    }
+                    CommandRecord::Set {
+                        object,
+                        property,
+                        value,
+                    } => {
+                        if let ObjectRef::Id(cid) = object
+                            && self.is_motion_def_id(cid)
+                        {
+                            return self.check_finite(value, property);
+                        }
+                        let (_, tk, _, _) = self.resolve_existing_or_new(object)?;
+                        if property == PROP_PARENT_ID {
+                            self.set_fail(BatchProblem::ParentIdNotSettable);
+                            return Err(());
+                        }
+                        if let Err(problem) = validate_property_value(tk, property, &value) {
+                            self.set_fail(problem);
+                            return Err(());
+                        }
+                        self.check_finite(value, property)?;
+                        if let BorrowedValue::Id(target_ref) = value {
+                            let is_motion_def = match target_ref {
+                                ObjectRef::Id(cid) => self.is_motion_def_id(cid),
+                                ObjectRef::Loaded(_) => false,
+                            };
+                            if !is_motion_def {
+                                let _ = self.resolve_existing_or_new(target_ref)?;
+                            }
                         }
                     }
-                }
-                CommandRecord::Drop { element, exit } => {
-                    if let Some((def_ref, targets)) = exit {
-                        let valid_def = match def_ref {
+                    CommandRecord::Drop { element, exit } => {
+                        if let Some((def_ref, targets)) = exit {
+                            let valid_def = match def_ref {
+                                ObjectRef::Id(cid) => {
+                                    self.lookup_def(cid).is_some_and(|(_, p)| {
+                                        matches!(
+                                            p,
+                                            MotionPart::Animation | MotionPart::StateMachine
+                                        )
+                                    }) || self.scene.motions.is_playable_definition(cid)
+                                }
+                                ObjectRef::Loaded(_) => false,
+                            };
+                            if !valid_def {
+                                self.set_fail(BatchProblem::NoSuchObject(def_ref));
+                                return Err(());
+                            }
+                            for target in targets.iter().flatten() {
+                                let _ = self.resolve_existing_or_new(target)?;
+                            }
+                        }
+                        if let ObjectRef::Id(id) = element
+                            && self.lookup_created(id).is_some()
+                        {
+                            self.set_fail(BatchProblem::DropNewObject(element));
+                            return Err(());
+                        }
+                        let Some(idx) = self.scene.resolve_ref(element) else {
+                            self.set_fail(BatchProblem::NoSuchObject(element));
+                            return Err(());
+                        };
+                        if idx == NodeIdx::ROOT {
+                            self.set_fail(BatchProblem::DropRoot);
+                            return Err(());
+                        }
+                        if self.dropped_set.contains(&idx) {
+                            self.set_fail(BatchProblem::DropTwice(element));
+                            return Err(());
+                        }
+                        if let Some(outer) = self.is_dropped(idx) {
+                            self.set_fail(BatchProblem::DropInsideDrop { outer });
+                            return Err(());
+                        }
+                        let kind = self.scene.tree.kind(idx);
+                        let droppable_record = exit.is_none()
+                            && matches!(
+                                kind,
+                                NodeKind::LiveFlight
+                                    | NodeKind::LiveStep
+                                    | NodeKind::LiveStepUnit
+                                    | NodeKind::ShaderEffect
+                                    | NodeKind::ShaderPaint
+                                    | NodeKind::BoxFilter
+                            );
+                        if !kind.is_layout_box() && !droppable_record {
+                            self.set_fail(BatchProblem::DropNotLayoutBox(element));
+                            return Err(());
+                        }
+                        self.dropped_set.insert(idx);
+                        if exit.is_none() {
+                            self.dropped_roots.push((idx, element));
+                        }
+                    }
+                    CommandRecord::Move { id, parent, after } => {
+                        if let ObjectRef::Id(cid) = id
+                            && self.lookup_created(cid).is_some()
+                        {
+                            self.set_fail(BatchProblem::MoveNewObject(id));
+                            return Err(());
+                        }
+                        let Some(idx) = self.scene.resolve_ref(id) else {
+                            self.set_fail(BatchProblem::NoSuchObject(id));
+                            return Err(());
+                        };
+                        if self.is_dropped(idx).is_some() {
+                            self.set_fail(BatchProblem::BeingDropped(id));
+                            return Err(());
+                        }
+                        if idx == NodeIdx::ROOT {
+                            self.set_fail(BatchProblem::MoveRoot);
+                            return Err(());
+                        }
+                        if !self.scene.tree.kind(idx).is_layout_box() {
+                            self.set_fail(BatchProblem::MoveNotLayoutBox(id));
+                            return Err(());
+                        }
+                        if self.moved_parents.contains_key(&idx) {
+                            self.set_fail(BatchProblem::MoveTwice(id));
+                            return Err(());
+                        }
+                        let (parent_existing, _, parent_kind, _) =
+                            self.resolve_existing_or_new(parent)?;
+                        if !parent_kind.is_layout_box() {
+                            self.set_fail(BatchProblem::ParentNotLayoutBox(parent));
+                            return Err(());
+                        }
+                        // Cycle check against the post-batch tree (respecting prior moves and
+                        // newly created parents in the same batch).
+                        let mut cursor = Some(parent);
+                        while let Some(cur_ref) = cursor {
+                            if let ObjectRef::Id(cid) = cur_ref
+                                && let Some((_, _, new_parent)) = self.lookup_created(cid)
+                            {
+                                cursor = Some(new_parent);
+                                continue;
+                            }
+                            let Some(cur_idx) = self.scene.resolve_ref(cur_ref) else {
+                                break;
+                            };
+                            if cur_idx == idx {
+                                self.set_fail(BatchProblem::MoveUnderItself(id));
+                                return Err(());
+                            }
+                            if let Some(&moved_p) = self.moved_parents.get(&cur_idx) {
+                                cursor = Some(moved_p);
+                            } else {
+                                let mut walk = self.scene.tree.parent(cur_idx);
+                                let mut next_ref = None;
+                                while walk.is_some() {
+                                    if walk == idx {
+                                        self.set_fail(BatchProblem::MoveUnderItself(id));
+                                        return Err(());
+                                    }
+                                    if let Some(&mp) = self.moved_parents.get(&walk) {
+                                        next_ref = Some(mp);
+                                        break;
+                                    }
+                                    walk = self.scene.tree.parent(walk);
+                                }
+                                cursor = next_ref;
+                            }
+                        }
+                        self.check_after(after, parent, parent_existing)?;
+                        self.moved_parents.insert(idx, parent);
+                    }
+                    CommandRecord::Play {
+                        motion,
+                        definition,
+                        targets,
+                    } => {
+                        if motion <= self.batch_mark {
+                            self.set_fail(BatchProblem::IdNotAboveMark {
+                                id: motion,
+                                mark: self.batch_mark,
+                            });
+                            return Err(());
+                        }
+                        let valid_def = match definition {
                             ObjectRef::Id(cid) => {
-                                lookup_def(&batch_defs, cid).is_some_and(|(_, p)| {
+                                self.lookup_def(cid).is_some_and(|(_, p)| {
                                     matches!(p, MotionPart::Animation | MotionPart::StateMachine)
-                                }) || self.motions.is_playable_definition(cid)
+                                }) || self.scene.motions.is_playable_definition(cid)
                             }
                             ObjectRef::Loaded(_) => false,
                         };
                         if !valid_def {
-                            return Err(err(BatchProblem::NoSuchObject(def_ref)));
+                            self.set_fail(BatchProblem::NoSuchObject(definition));
+                            return Err(());
                         }
-                        for target in targets.iter().flatten() {
-                            let _ = resolve_existing_or_new(target, &batch_created, &dropped_roots)
-                                .map_err(err)?;
+                        self.check_playable_targets(targets)?;
+                        self.batch_mark = motion;
+                        self.batch_motions.insert(motion);
+                    }
+                    CommandRecord::PlayFollow {
+                        motion,
+                        definition,
+                        targets,
+                        source,
+                    } => {
+                        if motion <= self.batch_mark {
+                            self.set_fail(BatchProblem::IdNotAboveMark {
+                                id: motion,
+                                mark: self.batch_mark,
+                            });
+                            return Err(());
                         }
-                    }
-                    if let ObjectRef::Id(id) = element
-                        && lookup_created(&batch_created, id).is_some()
-                    {
-                        return Err(err(BatchProblem::DropNewObject(element)));
-                    }
-                    let Some(idx) = self.resolve_ref(element) else {
-                        return Err(err(BatchProblem::NoSuchObject(element)));
-                    };
-                    if idx == NodeIdx::ROOT {
-                        return Err(err(BatchProblem::DropRoot));
-                    }
-                    if dropped_set.contains(&idx) {
-                        return Err(err(BatchProblem::DropTwice(element)));
-                    }
-                    if let Some(outer) = is_dropped(idx, &dropped_roots) {
-                        return Err(err(BatchProblem::DropInsideDrop { outer }));
-                    }
-                    let kind = self.tree.kind(idx);
-                    let droppable_record = exit.is_none()
-                        && matches!(
-                            kind,
-                            NodeKind::LiveFlight
-                                | NodeKind::LiveStep
-                                | NodeKind::LiveStepUnit
-                                | NodeKind::ShaderEffect
-                                | NodeKind::ShaderPaint
-                                | NodeKind::BoxFilter
-                        );
-                    if !kind.is_layout_box() && !droppable_record {
-                        return Err(err(BatchProblem::DropNotLayoutBox(element)));
-                    }
-                    dropped_set.insert(idx);
-                    if exit.is_none() {
-                        dropped_roots.push((idx, element));
-                    }
-                }
-                CommandRecord::Move { id, parent, after } => {
-                    if let ObjectRef::Id(cid) = id
-                        && lookup_created(&batch_created, cid).is_some()
-                    {
-                        return Err(err(BatchProblem::MoveNewObject(id)));
-                    }
-                    let Some(idx) = self.resolve_ref(id) else {
-                        return Err(err(BatchProblem::NoSuchObject(id)));
-                    };
-                    if is_dropped(idx, &dropped_roots).is_some() {
-                        return Err(err(BatchProblem::BeingDropped(id)));
-                    }
-                    if idx == NodeIdx::ROOT {
-                        return Err(err(BatchProblem::MoveRoot));
-                    }
-                    if !self.tree.kind(idx).is_layout_box() {
-                        return Err(err(BatchProblem::MoveNotLayoutBox(id)));
-                    }
-                    if moved_parents.contains_key(&idx) {
-                        return Err(err(BatchProblem::MoveTwice(id)));
-                    }
-                    let (parent_existing, _, parent_kind, _) =
-                        resolve_existing_or_new(parent, &batch_created, &dropped_roots)
-                            .map_err(err)?;
-                    if !parent_kind.is_layout_box() {
-                        return Err(err(BatchProblem::ParentNotLayoutBox(parent)));
-                    }
-                    // Cycle check against the post-batch tree (respecting prior moves and
-                    // newly created parents in the same batch).
-                    let mut cursor = Some(parent);
-                    while let Some(cur_ref) = cursor {
-                        if let ObjectRef::Id(cid) = cur_ref
-                            && let Some((_, _, new_parent)) = lookup_created(&batch_created, cid)
-                        {
-                            cursor = Some(new_parent);
-                            continue;
-                        }
-                        let Some(cur_idx) = self.resolve_ref(cur_ref) else {
-                            break;
+                        let valid_def = match definition {
+                            ObjectRef::Id(cid) => {
+                                self.lookup_def(cid)
+                                    .is_some_and(|(_, p)| p == MotionPart::Animation)
+                                    || self.scene.motions.is_playable_definition(cid)
+                            }
+                            ObjectRef::Loaded(_) => false,
                         };
-                        if cur_idx == idx {
-                            return Err(err(BatchProblem::MoveUnderItself(id)));
+                        if !valid_def {
+                            self.set_fail(BatchProblem::NoSuchObject(definition));
+                            return Err(());
                         }
-                        if let Some(&moved_p) = moved_parents.get(&cur_idx) {
-                            cursor = Some(moved_p);
-                        } else {
-                            let mut walk = self.tree.parent(cur_idx);
-                            let mut next_ref = None;
-                            while walk.is_some() {
-                                if walk == idx {
-                                    return Err(err(BatchProblem::MoveUnderItself(id)));
-                                }
-                                if let Some(&mp) = moved_parents.get(&walk) {
-                                    next_ref = Some(mp);
-                                    break;
-                                }
-                                walk = self.tree.parent(walk);
-                            }
-                            cursor = next_ref;
+                        if let Some(src) = source {
+                            let _ = self.resolve_existing_or_new(src)?;
+                        }
+                        self.check_playable_targets(targets)?;
+                        self.batch_mark = motion;
+                        self.batch_motions.insert(motion);
+                    }
+                    CommandRecord::BindSource { motion, source } => {
+                        self.require_active_motion(motion)?;
+                        if let Some(src) = source {
+                            let _ = self.resolve_existing_or_new(src)?;
                         }
                     }
-                    if let Some(after_ref) = after {
-                        let (after_existing, _, _, after_is_new) =
-                            resolve_existing_or_new(after_ref, &batch_created, &dropped_roots)
-                                .map_err(err)?;
-                        let same_parent = if after_is_new {
-                            match after_ref {
-                                ObjectRef::Id(aid) => lookup_created(&batch_created, aid)
-                                    .is_some_and(|(_, _, ap)| ap == parent),
-                                ObjectRef::Loaded(_) => false,
-                            }
-                        } else if let Some(after_idx) = after_existing {
-                            if let Some(&moved_p) = moved_parents.get(&after_idx) {
-                                moved_p == parent
-                            } else {
-                                parent_existing == Some(self.tree.parent(after_idx))
-                            }
-                        } else {
-                            false
-                        };
-                        if !same_parent {
-                            return Err(err(BatchProblem::AfterNotChild {
-                                after: after_ref,
-                                parent,
-                            }));
-                        }
-                    }
-                    moved_parents.insert(idx, parent);
-                }
-                CommandRecord::Play {
-                    motion,
-                    definition,
-                    targets,
-                } => {
-                    if motion <= batch_mark {
-                        return Err(err(BatchProblem::IdNotAboveMark {
-                            id: motion,
-                            mark: batch_mark,
-                        }));
-                    }
-                    let valid_def = match definition {
-                        ObjectRef::Id(cid) => {
-                            lookup_def(&batch_defs, cid).is_some_and(|(_, p)| {
-                                matches!(p, MotionPart::Animation | MotionPart::StateMachine)
-                            }) || self.motions.is_playable_definition(cid)
-                        }
-                        ObjectRef::Loaded(_) => false,
-                    };
-                    if !valid_def {
-                        return Err(err(BatchProblem::NoSuchObject(definition)));
-                    }
-                    for target in targets.iter().flatten() {
-                        if let ObjectRef::Id(cid) = target
-                            && (lookup_def(&batch_defs, cid)
-                                .is_some_and(|(_, p)| p == MotionPart::Event)
-                                || self.motions.is_event_definition(cid))
+                    CommandRecord::End { motion } => {
+                        if !self.batch_motions.remove(&motion)
+                            && !self.scene.motions.is_active_motion(motion)
                         {
-                            continue;
-                        }
-                        let _ = resolve_existing_or_new(target, &batch_created, &dropped_roots)
-                            .map_err(err)?;
-                    }
-                    batch_mark = motion;
-                    batch_motions.insert(motion);
-                }
-                CommandRecord::PlayFollow {
-                    motion,
-                    definition,
-                    targets,
-                    source,
-                } => {
-                    if motion <= batch_mark {
-                        return Err(err(BatchProblem::IdNotAboveMark {
-                            id: motion,
-                            mark: batch_mark,
-                        }));
-                    }
-                    let valid_def = match definition {
-                        ObjectRef::Id(cid) => {
-                            lookup_def(&batch_defs, cid)
-                                .is_some_and(|(_, p)| p == MotionPart::Animation)
-                                || self.motions.is_playable_definition(cid)
-                        }
-                        ObjectRef::Loaded(_) => false,
-                    };
-                    if !valid_def {
-                        return Err(err(BatchProblem::NoSuchObject(definition)));
-                    }
-                    if let Some(src) = source {
-                        let _ = resolve_existing_or_new(src, &batch_created, &dropped_roots)
-                            .map_err(err)?;
-                    }
-                    for target in targets.iter().flatten() {
-                        if let ObjectRef::Id(cid) = target
-                            && (lookup_def(&batch_defs, cid)
-                                .is_some_and(|(_, p)| p == MotionPart::Event)
-                                || self.motions.is_event_definition(cid))
-                        {
-                            continue;
-                        }
-                        let _ = resolve_existing_or_new(target, &batch_created, &dropped_roots)
-                            .map_err(err)?;
-                    }
-                    batch_mark = motion;
-                    batch_motions.insert(motion);
-                }
-                CommandRecord::BindSource { motion, source } => {
-                    if !batch_motions.contains(&motion) && !self.motions.is_active_motion(motion) {
-                        return Err(err(BatchProblem::NoSuchObject(ObjectRef::Id(motion))));
-                    }
-                    if let Some(src) = source {
-                        let _ = resolve_existing_or_new(src, &batch_created, &dropped_roots)
-                            .map_err(err)?;
-                    }
-                }
-                CommandRecord::End { motion } => {
-                    if !batch_motions.remove(&motion) && !self.motions.is_active_motion(motion) {
-                        return Err(err(BatchProblem::NoSuchObject(ObjectRef::Id(motion))));
-                    }
-                }
-                CommandRecord::Bind { motion, object, .. } => {
-                    if !batch_motions.contains(&motion) && !self.motions.is_active_motion(motion) {
-                        return Err(err(BatchProblem::NoSuchObject(ObjectRef::Id(motion))));
-                    }
-                    let _ = resolve_existing_or_new(object, &batch_created, &dropped_roots)
-                        .map_err(err)?;
-                }
-                CommandRecord::Input { motion, value, .. } => {
-                    if !batch_motions.contains(&motion) && !self.motions.is_active_motion(motion) {
-                        return Err(err(BatchProblem::NoSuchObject(ObjectRef::Id(motion))));
-                    }
-                    if let BorrowedValue::Number(v) = value
-                        && !v.is_finite()
-                    {
-                        return Err(err(BatchProblem::NotFinite { property: 0 }));
-                    }
-                }
-                CommandRecord::Fire { motion, .. } => {
-                    if !batch_motions.contains(&motion) && !self.motions.is_active_motion(motion) {
-                        return Err(err(BatchProblem::NoSuchObject(ObjectRef::Id(motion))));
-                    }
-                }
-                CommandRecord::Sleep { ids, .. } => {
-                    for target in ids.iter() {
-                        if let ObjectRef::Id(cid) = target
-                            && (batch_motions.contains(&cid) || self.motions.is_active_motion(cid))
-                        {
-                            continue;
-                        }
-                        let (existing, _, kind, _) =
-                            resolve_existing_or_new(target, &batch_created, &dropped_roots)
-                                .map_err(err)?;
-                        if existing == Some(NodeIdx::ROOT) {
-                            return Err(err(BatchProblem::SleepRoot));
-                        }
-                        if !kind.is_layout_box() {
-                            return Err(err(BatchProblem::SleepNotLayoutBox(target)));
+                            self.set_fail(BatchProblem::NoSuchObject(ObjectRef::Id(motion)));
+                            return Err(());
                         }
                     }
-                }
-                CommandRecord::BeginFlights { flights } => {
-                    for f in flights.iter() {
-                        let (_, rec_tk, _, _) =
-                            resolve_existing_or_new(f.record, &batch_created, &dropped_roots)
-                                .map_err(err)?;
-                        if rec_tk != TYPE_LIVE_FLIGHT {
-                            return Err(err(BatchProblem::InvalidFlight(f.record)));
-                        }
-                        let _ = resolve_existing_or_new(f.element, &batch_created, &dropped_roots)
-                            .map_err(err)?;
-                        let _ = resolve_existing_or_new(f.from, &batch_created, &dropped_roots)
-                            .map_err(err)?;
-                        let _ = resolve_existing_or_new(f.to, &batch_created, &dropped_roots)
-                            .map_err(err)?;
-                        let _ = resolve_existing_or_new(f.anchor, &batch_created, &dropped_roots)
-                            .map_err(err)?;
-                        if let Some(fr) = f.from_row_root {
-                            let _ = resolve_existing_or_new(fr, &batch_created, &dropped_roots)
-                                .map_err(err)?;
-                        }
-                        if let Some(tr) = f.to_row_root {
-                            let _ = resolve_existing_or_new(tr, &batch_created, &dropped_roots)
-                                .map_err(err)?;
+                    CommandRecord::Bind { motion, object, .. } => {
+                        self.require_active_motion(motion)?;
+                        let _ = self.resolve_existing_or_new(object)?;
+                    }
+                    CommandRecord::Input { motion, value, .. } => {
+                        self.require_active_motion(motion)?;
+                        self.check_finite(value, 0)?;
+                    }
+                    CommandRecord::Fire { motion, .. } => {
+                        self.require_active_motion(motion)?;
+                    }
+                    CommandRecord::Sleep { ids, .. } => {
+                        for target in ids.iter() {
+                            if let ObjectRef::Id(cid) = target
+                                && (self.batch_motions.contains(&cid)
+                                    || self.scene.motions.is_active_motion(cid))
+                            {
+                                continue;
+                            }
+                            let (existing, _, kind, _) = self.resolve_existing_or_new(target)?;
+                            if existing == Some(NodeIdx::ROOT) {
+                                self.set_fail(BatchProblem::SleepRoot);
+                                return Err(());
+                            }
+                            if !kind.is_layout_box() {
+                                self.set_fail(BatchProblem::SleepNotLayoutBox(target));
+                                return Err(());
+                            }
                         }
                     }
+                    CommandRecord::BeginFlights { flights } => {
+                        for f in flights.iter() {
+                            let (_, rec_tk, _, _) = self.resolve_existing_or_new(f.record)?;
+                            if rec_tk != TYPE_LIVE_FLIGHT {
+                                self.set_fail(BatchProblem::InvalidFlight(f.record));
+                                return Err(());
+                            }
+                            let _ = self.resolve_existing_or_new(f.element)?;
+                            let _ = self.resolve_existing_or_new(f.from)?;
+                            let _ = self.resolve_existing_or_new(f.to)?;
+                            let _ = self.resolve_existing_or_new(f.anchor)?;
+                            if let Some(fr) = f.from_row_root {
+                                let _ = self.resolve_existing_or_new(fr)?;
+                            }
+                            if let Some(tr) = f.to_row_root {
+                                let _ = self.resolve_existing_or_new(tr)?;
+                            }
+                        }
+                    }
+                    CommandRecord::EndFlights => {}
                 }
-                CommandRecord::EndFlights => {}
+                Ok(())
             }
         }
 
-        Ok((batch_created.len(), box_count))
+        let mut validator = StreamValidator {
+            scene: self,
+            cmd_idx: 0,
+            error: None,
+            batch_mark: self.id_mark,
+            batch_created: Vec::new(),
+            batch_defs: Vec::new(),
+            batch_motions: CompactFastU64HashSet::new(),
+            dropped_roots: Vec::new(),
+            dropped_set: CompactFastU64HashSet::new(),
+            moved_parents: CompactFastU64HashMap::new(),
+            batch_filter_id_parents: CompactFastU64HashSet::new(),
+            batch_filter_loaded_parents: CompactFastU64HashSet::new(),
+            box_count: 0,
+        };
+
+        for (cmd_idx, record) in stream.iter() {
+            validator.cmd_idx = cmd_idx;
+            if validator.validate_record(record).is_err() {
+                return Err(validator.error.unwrap_or(BatchError {
+                    command: cmd_idx,
+                    problem: BatchProblem::ParentMissing,
+                }));
+            }
+        }
+
+        Ok((validator.batch_created.len(), validator.box_count))
     }
 
     fn apply_validated_stream(

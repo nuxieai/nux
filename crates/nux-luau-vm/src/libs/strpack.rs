@@ -226,7 +226,7 @@ fn packint(out: &mut [u8; 16], n: u64, little: bool, size: usize, neg: bool) {
 
 /// C++ `str_pack` pushes a nil above its arguments before reading them, so
 /// the first argument past the end is a nil, not a missing one, in errors.
-fn pack_arg(vm: &mut Core, args: Args, arg: usize, expected: &str) -> Option<crate::error::Throw> {
+fn pack_arg(vm: &mut Core, args: Args, arg: usize, expected: &str) -> Option<crate::error::VmErr> {
     (arg == args.nargs.saturating_add(1))
         .then(|| vm.arg_error(arg, &format!("{expected} expected, got nil")))
 }

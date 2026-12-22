@@ -232,11 +232,11 @@ impl ScriptedContext {
     }
 
     #[inline(never)]
-    fn require_live(&self, method: &str) -> Result<()> {
+    fn require_live(&self, method: &str) -> std::result::Result<(), HostError> {
         if self.alive.get() {
             Ok(())
         } else {
-            Err(Error::runtime(format!(
+            Err(userdata_tags::runtime_host_err(&format!(
                 "Context:{method}() called after script context expired"
             )))
         }
@@ -256,9 +256,7 @@ fn check_live_context(
     method: &'static str,
 ) -> std::result::Result<Rc<RefCell<ScriptedContext>>, HostError> {
     let cell = check_context(ctx)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live(method)
-        .map_err(Error::into_host)?;
+    borrow_tagged(&cell, "Context")?.require_live(method)?;
     Ok(cell)
 }
 
@@ -332,9 +330,7 @@ fn context_mark_needs_update(ctx: &mut HostCtx<'_>) -> std::result::Result<usize
 fn context_image(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_context(ctx)?;
     let name = get_string_arg(ctx, 2)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live("image")
-        .map_err(Error::into_host)?;
+    borrow_tagged(&cell, "Context")?.require_live("image")?;
     let result = with_lent_lua_result(ctx, |lua| {
         let Some(identity) = super::lua_image::script_image_asset_named(lua, &name) else {
             super::lua_image::report_image_lookup_miss(lua, &name, false);
@@ -355,9 +351,7 @@ fn context_image(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError>
 fn context_blob(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_context(ctx)?;
     let name = get_string_arg(ctx, 2)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live("blob")
-        .map_err(Error::into_host)?;
+    borrow_tagged(&cell, "Context")?.require_live("blob")?;
     let result = with_lent_lua_result(ctx, |lua| {
         let val = super::lua_blob::ScriptedBlobAssets::lookup(lua, &name)?;
         lua.to_vm_value(&val)
@@ -369,9 +363,7 @@ fn context_blob(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> 
 fn context_decode_image(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_context(ctx)?;
     let encoded = ctx.get::<vm::Buffer>(2)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live("decodeImage")
-        .map_err(Error::into_host)?;
+    borrow_tagged(&cell, "Context")?.require_live("decodeImage")?;
     let result = with_lent_lua_result(ctx, |lua| {
         let buffer = crate::luau::Buffer::wrap(lua, encoded);
         let promise = super::lua_image_decode::start(lua, buffer)?;
@@ -384,9 +376,7 @@ fn context_decode_image(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Hos
 fn context_canvas(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let cell = check_context(ctx)?;
     let descriptor = parse_canvas_descriptor(ctx)?;
-    borrow_tagged(&cell, "Context")?
-        .require_live("canvas")
-        .map_err(Error::into_host)?;
+    borrow_tagged(&cell, "Context")?.require_live("canvas")?;
     let (vm, loan) = ctx.vm_and_loan();
     let bindings =
         crate::luau::facade_app_data::<super::lua_renderer_library::RendererBindings>(vm)
@@ -412,7 +402,7 @@ fn context_gpu_canvas(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
     let descriptor = parse_canvas_descriptor(ctx)?;
     let gpu_canvas = {
         let this = borrow_tagged(&cell, "Context")?;
-        this.require_live("gpuCanvas").map_err(Error::into_host)?;
+        this.require_live("gpuCanvas")?;
         this.gpu_canvas
             .clone()
             .ok_or_else(|| runtime_host_err("GPU-canvas context is unavailable"))?
@@ -462,10 +452,10 @@ fn context_shader(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
     let name = get_string_arg(ctx, 2)?;
     let gpu_canvas = {
         let this = borrow_tagged(&cell, "Context")?;
-        this.require_live("shader").map_err(Error::into_host)?;
+        this.require_live("shader")?;
         this.gpu_canvas
             .clone()
-            .ok_or_else(|| Error::runtime("GPU-canvas context is unavailable").into_host())?
+            .ok_or_else(|| runtime_host_err("GPU-canvas context is unavailable"))?
     };
     let values = with_lent_lua_result(ctx, |lua| {
         let results = gpu_canvas.shader_userdata(lua, name)?;
@@ -486,7 +476,7 @@ fn context_emit(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> 
     let cell = check_context(ctx)?;
     let name = get_string_arg(ctx, 2)?;
     if name.is_empty() {
-        return Err(Error::runtime("Context:emit() event name cannot be empty").into_host());
+        return Err(runtime_host_err("Context:emit() event name cannot be empty"));
     }
     let payload = if ctx.top() < 3 {
         ScriptValue::Nil
@@ -495,9 +485,9 @@ fn context_emit(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> 
             vm::Value::Nil => ScriptValue::Nil,
             vm::Value::Number(n) => {
                 if !n.is_finite() {
-                    return Err(
-                        Error::runtime("Context:emit() numeric payload must be finite").into_host(),
-                    );
+                    return Err(runtime_host_err(
+                        "Context:emit() numeric payload must be finite",
+                    ));
                 }
                 ScriptValue::Number(n)
             }
@@ -507,19 +497,18 @@ fn context_emit(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> 
                 ScriptValue::String(s)
             }
             _ => {
-                return Err(Error::runtime(
+                return Err(runtime_host_err(
                     "Context:emit() payload must be nil, number, boolean, or string",
-                )
-                .into_host());
+                ));
             }
         }
     };
     let emitted = {
         let this = borrow_tagged(&cell, "Context")?;
-        this.require_live("emit").map_err(Error::into_host)?;
+        this.require_live("emit")?;
         Rc::clone(&this.emitted_events)
     };
-    let mut queue = crate::SafeRefCell::safe_borrow_mut(&*emitted).map_err(Error::into_host)?;
+    let mut queue = crate::SafeRefCell::safe_borrow_mut_host(&*emitted)?;
     let payload_bytes = match &payload {
         ScriptValue::String(s) => s.len(),
         _ => 0,
@@ -539,7 +528,7 @@ fn context_emit(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> 
             .saturating_add(payload_bytes)
             > MAX_CONTEXT_EMITTED_EVENT_BYTES
     {
-        return Err(Error::runtime("Context:emit() event queue limit exceeded").into_host());
+        return Err(runtime_host_err("Context:emit() event queue limit exceeded"));
     }
     queue.push((name, payload));
     Ok(0)
@@ -554,10 +543,10 @@ fn context_set_cursor(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
     };
     let pending = {
         let this = borrow_tagged(&cell, "Context")?;
-        this.require_live("setCursor").map_err(Error::into_host)?;
+        this.require_live("setCursor")?;
         Rc::clone(&this.pending_cursor)
     };
-    *crate::SafeRefCell::safe_borrow_mut(&*pending).map_err(Error::into_host)? = Some(cursor);
+    *crate::SafeRefCell::safe_borrow_mut_host(&*pending)? = Some(cursor);
     Ok(0)
 }
 
@@ -565,7 +554,7 @@ fn context_size(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> 
     let cell = check_context(ctx)?;
     let (w, h) = {
         let this = borrow_tagged(&cell, "Context")?;
-        this.require_live("size").map_err(Error::into_host)?;
+        this.require_live("size")?;
         this.logical_size.get()
     };
     ctx.push(f64::from(w))?;
@@ -645,10 +634,9 @@ fn read_pulse_table_lent(
 #[cold]
 #[inline(never)]
 fn haptic_max_pulses_err() -> HostError {
-    Error::runtime(format!(
+    runtime_host_err(&format!(
         "Context:haptic() accepts at most {MAX_SCRIPT_HAPTIC_PULSES_PER_CALL} pulses per call"
     ))
-    .into_host()
 }
 
 fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -658,7 +646,7 @@ fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
     // trip a RefCell borrow violation.
     let pending = {
         let this = borrow_tagged(&cell, "Context")?;
-        this.require_live("haptic").map_err(Error::into_host)?;
+        this.require_live("haptic")?;
         Rc::clone(&this.pending_haptics)
     };
     if ctx.top() < 2 {
@@ -720,10 +708,9 @@ fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                         return Err(haptic_max_pulses_err());
                     }
                     let vm::Value::Table(pulse_tbl) = cur else {
-                        return Err(Error::runtime(format!(
+                        return Err(runtime_host_err(&format!(
                             "Context:haptic() pulse entry at index {idx} must be a table"
-                        ))
-                        .into_host());
+                        )));
                     };
                     let (at_val, dur_val, int_val) =
                         read_pulse_table_lent(&pulse_tbl, vm, reborrow_loan(&mut loan))?;
@@ -757,11 +744,9 @@ fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
     };
 
     // Re-check liveness after Lua table reads (which may invoke `__index` metamethods).
-    borrow_tagged(&cell, "Context")?
-        .require_live("haptic")
-        .map_err(Error::into_host)?;
+    borrow_tagged(&cell, "Context")?.require_live("haptic")?;
     if let Some(req) = req {
-        let mut queue = crate::SafeRefCell::safe_borrow_mut(&*pending).map_err(Error::into_host)?;
+        let mut queue = crate::SafeRefCell::safe_borrow_mut_host(&*pending)?;
         push_coalesced_script_haptic(&mut queue, req);
     }
     Ok(0)
@@ -771,10 +756,10 @@ fn context_stop_haptics(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, Hos
     let cell = check_context(ctx)?;
     let pending = {
         let this = borrow_tagged(&cell, "Context")?;
-        this.require_live("stopHaptics").map_err(Error::into_host)?;
+        this.require_live("stopHaptics")?;
         Rc::clone(&this.pending_haptics)
     };
-    let mut queue = crate::SafeRefCell::safe_borrow_mut(&*pending).map_err(Error::into_host)?;
+    let mut queue = crate::SafeRefCell::safe_borrow_mut_host(&*pending)?;
     push_coalesced_script_haptic(&mut queue, ScriptHapticRequest::Stop);
     Ok(0)
 }
