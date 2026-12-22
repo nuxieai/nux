@@ -386,6 +386,9 @@ tag ui-data-grid host=\"workspace-ui\"
 tag ui-chart host=\"workspace-ui\"
   kind: enum<\"line\", \"bar\", \"area\">
   empty_label: string
+
+tag ui-unused-preview host=\"workspace-ui\"
+  label: string
 ",
     )
     .unwrap();
@@ -408,7 +411,7 @@ budget = \"workspace-tool\"
     fs::write(
         app_dir.join("main.pr"),
         "\
-use GridColumn, GridRow, ui-data-grid, ui-chart from \"workspace/ui\"
+use GridColumn, GridRow, ui-data-grid, ui-chart, ui-unused-preview from \"workspace/ui\"
 
 routes nav
   home \"/\"
@@ -442,6 +445,10 @@ component Screen
     column flex=1
       ui-data-grid flex=1 columns=cols rows=rows selected_id=selected sort_dir=sort_dir loading=false has_more=false on_select=on_pick on_sort=on_resort on_load_more=on_more
       ui-chart height=220 kind=\"line\" empty_label=\"No metrics\"
+
+component UnusedPreview
+  view
+    ui-unused-preview label=\"unreachable\"
 ",
     )
     .unwrap();

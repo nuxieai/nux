@@ -782,10 +782,10 @@ impl Publication {
             })
             .collect();
 
-        let required_widgets_json: Vec<String> = tables
-            .required_widgets()
-            .into_iter()
-            .map(|tag| json_string(&tag))
+        let required_widgets_json: Vec<String> = built
+            .used_library_widgets
+            .iter()
+            .map(|tag| json_string(tag))
             .collect();
 
         let has_haptics_field = if built.has_haptics { "\"hasHaptics\":true," } else { "" };
