@@ -798,15 +798,29 @@ fn parse_v2(
         parse_v2_exported_operations(obj.get("exportedOperations"), &required_capabilities)?;
     let operations = match obj.get("operations") {
         None | Some(JsonValue::Null) => None,
-        Some(value) => Some(parse_file_entry(value, "operations", size_policy.max_file_bytes)?),
+        Some(value) => {
+            let entry = parse_file_entry(value, "operations", size_policy.max_file_bytes)?;
+            if entry.key != "operations.json" {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`operations.key` must be `operations.json`, found `{}`",
+                    entry.key
+                )));
+            }
+            Some(entry)
+        }
     };
     let generated_skill_md = match obj.get("generatedSkillMd") {
         None | Some(JsonValue::Null) => None,
-        Some(value) => Some(parse_file_entry(
-            value,
-            "generatedSkillMd",
-            size_policy.max_file_bytes,
-        )?),
+        Some(value) => {
+            let entry = parse_file_entry(value, "generatedSkillMd", size_policy.max_file_bytes)?;
+            if entry.key != "SKILL.md" {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`generatedSkillMd.key` must be `SKILL.md`, found `{}`",
+                    entry.key
+                )));
+            }
+            Some(entry)
+        }
     };
     if !exported_operations.is_empty() && operations.is_none() {
         return Err(VerifyError::InvalidManifest(
@@ -1007,16 +1021,13 @@ fn parse_v2_exported_operations(
                 "`exportedOperations` entry `{name}` missing object `inputSchema`"
             ))
         })?;
-        let input_schema_obj = input_schema_val.as_object().ok_or_else(|| {
-            VerifyError::InvalidManifest(format!(
-                "`exportedOperations` entry `{name}` `inputSchema` must be an object"
-            ))
-        })?;
-        if input_schema_obj.get("type").and_then(JsonValue::as_str) != Some("object") {
-            return Err(VerifyError::InvalidManifest(format!(
-                "`exportedOperations` entry `{name}` `inputSchema.type` must be `\"object\"`"
-            )));
-        }
+        let mut input_schema_nodes = 0usize;
+        validate_operation_schema_value(input_schema_val, true, 0, &mut input_schema_nodes)
+            .map_err(|msg| {
+                VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` invalid `inputSchema`: {msg}"
+                ))
+            })?;
         let input_schema_json = input_schema_val
             .to_canonical_json_bounded(MAX_MANIFEST_OPERATION_SCHEMA_BYTES)
             .map_err(|msg| {
@@ -1030,16 +1041,13 @@ fn parse_v2_exported_operations(
                 "`exportedOperations` entry `{name}` missing object `outputSchema`"
             ))
         })?;
-        let output_schema_obj = output_schema_val.as_object().ok_or_else(|| {
-            VerifyError::InvalidManifest(format!(
-                "`exportedOperations` entry `{name}` `outputSchema` must be an object"
-            ))
-        })?;
-        if output_schema_obj.get("type").and_then(JsonValue::as_str) != Some("object") {
-            return Err(VerifyError::InvalidManifest(format!(
-                "`exportedOperations` entry `{name}` `outputSchema.type` must be `\"object\"`"
-            )));
-        }
+        let mut output_schema_nodes = 0usize;
+        validate_operation_schema_value(output_schema_val, true, 0, &mut output_schema_nodes)
+            .map_err(|msg| {
+                VerifyError::InvalidManifest(format!(
+                    "`exportedOperations` entry `{name}` invalid `outputSchema`: {msg}"
+                ))
+            })?;
         let output_schema_json = output_schema_val
             .to_canonical_json_bounded(MAX_MANIFEST_OPERATION_SCHEMA_BYTES)
             .map_err(|msg| {
@@ -1059,6 +1067,1034 @@ fn parse_v2_exported_operations(
         });
     }
     Ok(out)
+}
+
+const MAX_OPERATION_SCHEMA_DEPTH: usize = 16;
+const MAX_OPERATION_SCHEMA_NODES: usize = 2_048;
+const MAX_OPERATIONS_DOC_STEPS: usize = 64;
+const MAX_OPERATIONS_DOC_HOST_CALLS: usize = 16;
+const MAX_OPERATIONS_DOC_DEPTH: usize = 16;
+const MAX_OPERATIONS_DOC_EXPR_NODES: usize = 2_048;
+
+fn is_forbidden_op_key(key: &str) -> bool {
+    matches!(
+        key,
+        "__proto__"
+            | "prototype"
+            | "constructor"
+            | "__defineGetter__"
+            | "__defineSetter__"
+            | "__lookupGetter__"
+            | "__lookupSetter__"
+            | "toString"
+            | "valueOf"
+            | "hasOwnProperty"
+    )
+}
+
+fn is_valid_op_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > 256 {
+        return false;
+    }
+    let mut segments = 0usize;
+    for seg in path.split('.') {
+        segments = segments.saturating_add(1);
+        if segments > 16 || seg.is_empty() || seg.len() > 64 || is_forbidden_op_key(seg) {
+            return false;
+        }
+        let bytes = seg.as_bytes();
+        let all_digits = bytes.iter().all(u8::is_ascii_digit);
+        let valid_ident = bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if !all_digits && !valid_ident {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_schema_type_str(t: &str) -> bool {
+    matches!(
+        t,
+        "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
+    )
+}
+
+fn is_finite_json_number(val: &JsonValue) -> bool {
+    match val {
+        JsonValue::U64(_) | JsonValue::I64(_) => true,
+        JsonValue::NumberOther(raw) => raw.parse::<f64>().is_ok_and(f64::is_finite),
+        _ => false,
+    }
+}
+
+fn validate_operation_schema_value(
+    val: &JsonValue,
+    is_root: bool,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<(), String> {
+    if depth > MAX_OPERATION_SCHEMA_DEPTH {
+        return Err(format!(
+            "schema nesting exceeds maximum depth of {MAX_OPERATION_SCHEMA_DEPTH}"
+        ));
+    }
+    *nodes = nodes.saturating_add(1);
+    if *nodes > MAX_OPERATION_SCHEMA_NODES {
+        return Err(format!(
+            "schema exceeds maximum of {MAX_OPERATION_SCHEMA_NODES} nodes"
+        ));
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "schema must be a JSON object".to_owned())?;
+    for key in obj.keys() {
+        if is_forbidden_op_key(key) {
+            return Err(format!("schema contains forbidden key `{key}`"));
+        }
+        if !matches!(
+            key.as_str(),
+            "type"
+                | "properties"
+                | "required"
+                | "additionalProperties"
+                | "items"
+                | "enum"
+                | "nullable"
+                | "minLength"
+                | "maxLength"
+                | "minimum"
+                | "maximum"
+                | "minItems"
+                | "maxItems"
+                | "description"
+                | "title"
+        ) {
+            return Err(format!("unsupported schema keyword `{key}`"));
+        }
+    }
+    if is_root {
+        if obj.get("type").and_then(JsonValue::as_str) != Some("object") {
+            return Err("root schema `type` must be `\"object\"`".to_owned());
+        }
+    } else if let Some(ty) = obj.get("type") {
+        match ty {
+            JsonValue::String(s) => {
+                if !is_valid_schema_type_str(s) {
+                    return Err(format!("unsupported schema `type` `{s}`"));
+                }
+            }
+            JsonValue::Array(arr) => {
+                if arr.is_empty() || arr.len() > 7 {
+                    return Err("schema `type` array must contain 1..=7 unique type strings".to_owned());
+                }
+                let mut seen: BTreeSet<&str> = BTreeSet::new();
+                for entry in arr {
+                    let s = entry
+                        .as_str()
+                        .ok_or_else(|| "schema `type` array entries must be strings".to_owned())?;
+                    if !is_valid_schema_type_str(s) {
+                        return Err(format!("unsupported schema `type` `{s}`"));
+                    }
+                    if !seen.insert(s) {
+                        return Err(format!("duplicate schema `type` `{s}`"));
+                    }
+                }
+            }
+            _ => return Err("schema `type` must be a string or array of strings".to_owned()),
+        }
+    }
+    if let Some(nullable) = obj.get("nullable")
+        && nullable.as_bool().is_none()
+    {
+        return Err("schema `nullable` must be a boolean".to_owned());
+    }
+    if let Some(add_props) = obj.get("additionalProperties")
+        && add_props.as_bool().is_none()
+    {
+        return Err("schema `additionalProperties` must be a boolean".to_owned());
+    }
+    let props_obj = match obj.get("properties") {
+        None => None,
+        Some(v) => {
+            let props = v
+                .as_object()
+                .ok_or_else(|| "schema `properties` must be an object".to_owned())?;
+            for (prop_name, prop_schema) in props.entries() {
+                if prop_name.is_empty() || prop_name.len() > 128 {
+                    return Err(format!(
+                        "schema property name `{prop_name}` must be 1..=128 bytes"
+                    ));
+                }
+                if is_forbidden_op_key(prop_name) {
+                    return Err(format!(
+                        "schema property `{prop_name}` uses a forbidden key name"
+                    ));
+                }
+                validate_operation_schema_value(
+                    prop_schema,
+                    false,
+                    depth.saturating_add(1),
+                    nodes,
+                )?;
+            }
+            Some(props)
+        }
+    };
+    if let Some(req_val) = obj.get("required") {
+        let reqs = req_val
+            .as_array()
+            .ok_or_else(|| "schema `required` must be an array of strings".to_owned())?;
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for entry in reqs {
+            let s = entry
+                .as_str()
+                .ok_or_else(|| "schema `required[]` entries must be strings".to_owned())?;
+            if s.is_empty() || s.len() > 128 || is_forbidden_op_key(s) {
+                return Err(format!("invalid `required` property name `{s}`"));
+            }
+            if !seen.insert(s) {
+                return Err(format!("duplicate `required` property `{s}`"));
+            }
+            if let Some(props) = props_obj
+                && !props.contains_key(s)
+            {
+                return Err(format!(
+                    "`required` property `{s}` is not declared in `properties`"
+                ));
+            }
+        }
+    }
+    if let Some(items_val) = obj.get("items") {
+        validate_operation_schema_value(items_val, false, depth.saturating_add(1), nodes)?;
+    }
+    if let Some(enum_val) = obj.get("enum") {
+        let vals = enum_val
+            .as_array()
+            .ok_or_else(|| "schema `enum` must be a non-empty array".to_owned())?;
+        if vals.is_empty() || vals.len() > 256 {
+            return Err("schema `enum` must contain 1..=256 values".to_owned());
+        }
+        for entry in vals {
+            match entry {
+                JsonValue::String(_)
+                | JsonValue::Bool(_)
+                | JsonValue::Null
+                | JsonValue::U64(_)
+                | JsonValue::I64(_) => {}
+                JsonValue::NumberOther(raw) if raw.parse::<f64>().is_ok_and(f64::is_finite) => {}
+                _ => {
+                    return Err(
+                        "schema `enum` entries must be scalar primitives or null".to_owned()
+                    );
+                }
+            }
+        }
+    }
+    for kw in ["minLength", "maxLength", "minItems", "maxItems"] {
+        if let Some(v) = obj.get(kw)
+            && v.as_u64().is_none()
+        {
+            return Err(format!("schema `{kw}` must be a non-negative integer"));
+        }
+    }
+    for kw in ["minimum", "maximum"] {
+        if let Some(v) = obj.get(kw)
+            && !is_finite_json_number(v)
+        {
+            return Err(format!("schema `{kw}` must be a finite number"));
+        }
+    }
+    for kw in ["description", "title"] {
+        if let Some(v) = obj.get(kw)
+            && v.as_str().is_none()
+        {
+            return Err(format!("schema `{kw}` must be a string"));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly validates an `operations.json` (`nux.operations.v1`) payload and
+/// checks 1-to-1 consistency with the signed manifest's `exportedOperations[]`.
+pub fn validate_operations_document(
+    bytes: &[u8],
+    expected_ops: &[ManifestExportedOperation],
+) -> Result<(), VerifyError> {
+    let parsed = parse_strict_json(bytes, false).map_err(|err| {
+        VerifyError::InvalidManifest(format!("invalid `operations.json`: {err}"))
+    })?;
+    let root = parsed.as_object().ok_or_else(|| {
+        VerifyError::InvalidManifest("`operations.json` root must be a JSON object".to_owned())
+    })?;
+    for key in root.keys() {
+        if !matches!(key.as_str(), "format" | "descriptors" | "programs") {
+            return Err(VerifyError::InvalidManifest(format!(
+                "unexpected top-level field `{key}` in `operations.json`"
+            )));
+        }
+    }
+    let format = root
+        .get("format")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| {
+            VerifyError::InvalidManifest("`operations.json` missing string `format`".to_owned())
+        })?;
+    if format != "nux.operations.v1" {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`operations.json` `format` must be `nux.operations.v1`, found `{format}`"
+        )));
+    }
+
+    let mut all_expected_caps: Vec<String> = Vec::new();
+    let mut cap_set: BTreeSet<&str> = BTreeSet::new();
+    for op in expected_ops {
+        for cap in &op.required_capabilities {
+            if cap_set.insert(cap.as_str()) {
+                all_expected_caps.push(cap.clone());
+            }
+        }
+    }
+    let descriptors_val = root.get("descriptors").ok_or_else(|| {
+        VerifyError::InvalidManifest("`operations.json` missing array `descriptors`".to_owned())
+    })?;
+    if descriptors_val.as_array().is_none() {
+        return Err(VerifyError::InvalidManifest(
+            "`operations.json` `descriptors` must be an array".to_owned(),
+        ));
+    }
+    let doc_descriptors = parse_v2_exported_operations(Some(descriptors_val), &all_expected_caps)
+        .map_err(|err| {
+            VerifyError::InvalidManifest(format!(
+                "`operations.json` invalid `descriptors`: {err}"
+            ))
+        })?;
+    if doc_descriptors.len() != expected_ops.len() {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`operations.json` declares {} descriptor(s), but manifest `exportedOperations` declares {}",
+            doc_descriptors.len(),
+            expected_ops.len()
+        )));
+    }
+    let mut expected_by_name: HashMap<&str, &ManifestExportedOperation> =
+        HashMap::with_capacity(expected_ops.len());
+    for op in expected_ops {
+        expected_by_name.insert(op.name.as_str(), op);
+    }
+    for desc in &doc_descriptors {
+        let Some(manifest_op) = expected_by_name.get(desc.name.as_str()) else {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`operations.json` descriptor `{}` is not declared in manifest `exportedOperations`",
+                desc.name
+            )));
+        };
+        if *manifest_op != desc {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`operations.json` descriptor `{}` disagrees with manifest `exportedOperations`",
+                desc.name
+            )));
+        }
+    }
+
+    let programs_obj = root
+        .get("programs")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| {
+            VerifyError::InvalidManifest("`operations.json` missing object `programs`".to_owned())
+        })?;
+    if programs_obj.entries().len() != expected_ops.len() {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`operations.json` declares {} program(s), but manifest `exportedOperations` declares {}",
+            programs_obj.entries().len(),
+            expected_ops.len()
+        )));
+    }
+    let mut expected_entrypoints: BTreeSet<&str> = BTreeSet::new();
+    for op in expected_ops {
+        expected_entrypoints.insert(op.entrypoint.as_str());
+    }
+    for (ep, prog_val) in programs_obj.entries() {
+        if !expected_entrypoints.contains(ep.as_str()) {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`operations.json` program `{ep}` does not match any manifest `exportedOperations` entrypoint"
+            )));
+        }
+        validate_operation_program_value(ep, prog_val)?;
+    }
+    Ok(())
+}
+
+fn validate_operation_program_value(
+    expected_entrypoint: &str,
+    val: &JsonValue,
+) -> Result<(), VerifyError> {
+    let obj = val.as_object().ok_or_else(|| {
+        VerifyError::InvalidManifest(format!(
+            "`operations.json` program `{expected_entrypoint}` must be an object"
+        ))
+    })?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "version" | "entrypoint" | "steps") {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`operations.json` program `{expected_entrypoint}` has unexpected field `{key}`"
+            )));
+        }
+    }
+    if obj.get("version").and_then(JsonValue::as_u64) != Some(1) {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`operations.json` program `{expected_entrypoint}` `version` must be 1"
+        )));
+    }
+    if obj.get("entrypoint").and_then(JsonValue::as_str) != Some(expected_entrypoint) {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`operations.json` program `{expected_entrypoint}` `entrypoint` mismatch"
+        )));
+    }
+    let steps = obj
+        .get("steps")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| {
+            VerifyError::InvalidManifest(format!(
+                "`operations.json` program `{expected_entrypoint}` missing array `steps`"
+            ))
+        })?;
+    if steps.is_empty() {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`operations.json` program `{expected_entrypoint}` `steps` must be non-empty"
+        )));
+    }
+    let mut step_count = 0usize;
+    let mut host_calls = 0usize;
+    let mut expr_nodes = 0usize;
+    validate_operation_steps_slice(
+        expected_entrypoint,
+        steps,
+        &mut step_count,
+        &mut host_calls,
+        &mut expr_nodes,
+        0,
+    )
+}
+
+fn validate_operation_steps_slice(
+    ep: &str,
+    steps: &[JsonValue],
+    step_count: &mut usize,
+    host_calls: &mut usize,
+    expr_nodes: &mut usize,
+    depth: usize,
+) -> Result<(), VerifyError> {
+    if depth > MAX_OPERATIONS_DOC_DEPTH {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`operations.json` program `{ep}` exceeds maximum step nesting depth {MAX_OPERATIONS_DOC_DEPTH}"
+        )));
+    }
+    for step_val in steps {
+        *step_count = step_count.saturating_add(1);
+        if *step_count > MAX_OPERATIONS_DOC_STEPS {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`operations.json` program `{ep}` exceeds maximum of {MAX_OPERATIONS_DOC_STEPS} steps"
+            )));
+        }
+        let obj = step_val.as_object().ok_or_else(|| {
+            VerifyError::InvalidManifest(format!(
+                "`operations.json` program `{ep}` step must be an object"
+            ))
+        })?;
+        let kind = obj
+            .get("kind")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                VerifyError::InvalidManifest(format!(
+                    "`operations.json` program `{ep}` step missing string `kind`"
+                ))
+            })?;
+        match kind {
+            "call" => {
+                *host_calls = host_calls.saturating_add(1);
+                if *host_calls > MAX_OPERATIONS_DOC_HOST_CALLS {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` exceeds maximum of {MAX_OPERATIONS_DOC_HOST_CALLS} host calls"
+                    )));
+                }
+                for key in obj.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "kind" | "bind" | "library" | "name" | "callKind" | "args"
+                    ) {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `call` step has unexpected field `{key}`"
+                        )));
+                    }
+                }
+                let bind = obj.get("bind").and_then(JsonValue::as_str).ok_or_else(|| {
+                    VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` `call` step missing string `bind`"
+                    ))
+                })?;
+                if bind.is_empty() || bind.len() > 64 || is_forbidden_op_key(bind) {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` invalid `bind` `{bind}`"
+                    )));
+                }
+                let lib = obj
+                    .get("library")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `call` step missing string `library`"
+                        ))
+                    })?;
+                if lib.is_empty() || lib.len() > 128 {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` invalid `library` `{lib}`"
+                    )));
+                }
+                let name = obj.get("name").and_then(JsonValue::as_str).ok_or_else(|| {
+                    VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` `call` step missing string `name`"
+                    ))
+                })?;
+                if name.is_empty() || name.len() > 64 || is_forbidden_op_key(name) {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` invalid call `name` `{name}`"
+                    )));
+                }
+                let call_kind = obj
+                    .get("callKind")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `call` step missing `callKind`"
+                        ))
+                    })?;
+                if !matches!(call_kind, "read" | "send") {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` invalid `callKind` `{call_kind}`"
+                    )));
+                }
+                let args = obj
+                    .get("args")
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `call` step missing array `args`"
+                        ))
+                    })?;
+                if args.len() > 32 {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` `call` step has more than 32 args"
+                    )));
+                }
+                for arg in args {
+                    validate_operation_expr_value(ep, arg, expr_nodes, 0)?;
+                }
+            }
+            "let" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "kind" | "bind" | "value") {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `let` step has unexpected field `{key}`"
+                        )));
+                    }
+                }
+                let bind = obj.get("bind").and_then(JsonValue::as_str).ok_or_else(|| {
+                    VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` `let` step missing string `bind`"
+                    ))
+                })?;
+                if bind.is_empty() || bind.len() > 64 || is_forbidden_op_key(bind) {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` invalid `let` bind `{bind}`"
+                    )));
+                }
+                let val = obj.get("value").ok_or_else(|| {
+                    VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` `let` step missing `value`"
+                    ))
+                })?;
+                validate_operation_expr_value(ep, val, expr_nodes, 0)?;
+            }
+            "if" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "kind" | "cond" | "then" | "else") {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `if` step has unexpected field `{key}`"
+                        )));
+                    }
+                }
+                let cond = obj.get("cond").ok_or_else(|| {
+                    VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` `if` step missing `cond`"
+                    ))
+                })?;
+                validate_operation_expr_value(ep, cond, expr_nodes, 0)?;
+                let then_steps = obj
+                    .get("then")
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `if` step missing array `then`"
+                        ))
+                    })?;
+                validate_operation_steps_slice(
+                    ep,
+                    then_steps,
+                    step_count,
+                    host_calls,
+                    expr_nodes,
+                    depth.saturating_add(1),
+                )?;
+                if let Some(else_val) = obj.get("else") {
+                    let else_steps = else_val.as_array().ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `if` step `else` must be an array"
+                        ))
+                    })?;
+                    validate_operation_steps_slice(
+                        ep,
+                        else_steps,
+                        step_count,
+                        host_calls,
+                        expr_nodes,
+                        depth.saturating_add(1),
+                    )?;
+                }
+            }
+            "return" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "kind" | "value") {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `return` step has unexpected field `{key}`"
+                        )));
+                    }
+                }
+                let val = obj.get("value").ok_or_else(|| {
+                    VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` `return` step missing `value`"
+                    ))
+                })?;
+                validate_operation_expr_value(ep, val, expr_nodes, 0)?;
+            }
+            other => {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`operations.json` program `{ep}` has unknown step kind `{other}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_operation_expr_value(
+    ep: &str,
+    val: &JsonValue,
+    expr_nodes: &mut usize,
+    depth: usize,
+) -> Result<(), VerifyError> {
+    if depth > MAX_OPERATIONS_DOC_DEPTH {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`operations.json` program `{ep}` expression exceeds max depth {MAX_OPERATIONS_DOC_DEPTH}"
+        )));
+    }
+    *expr_nodes = expr_nodes.saturating_add(1);
+    if *expr_nodes > MAX_OPERATIONS_DOC_EXPR_NODES {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`operations.json` program `{ep}` exceeds max expression nodes {MAX_OPERATIONS_DOC_EXPR_NODES}"
+        )));
+    }
+    match val {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::String(_) | JsonValue::U64(_) | JsonValue::I64(_) => {
+            Ok(())
+        }
+        JsonValue::NumberOther(raw) => {
+            if raw.parse::<f64>().is_ok_and(f64::is_finite) {
+                Ok(())
+            } else {
+                Err(VerifyError::InvalidManifest(format!(
+                    "`operations.json` program `{ep}` contains non-finite number literal"
+                )))
+            }
+        }
+        JsonValue::Array(_) => Err(VerifyError::InvalidManifest(format!(
+            "`operations.json` program `{ep}` expressions must use `{{op:\"array\",items:[...]}}` instead of raw arrays"
+        ))),
+        JsonValue::Object(obj) => {
+            let op = obj
+                .get("op")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| {
+                    VerifyError::InvalidManifest(format!(
+                        "`operations.json` program `{ep}` expression object missing string `op`"
+                    ))
+                })?;
+            let next = depth.saturating_add(1);
+            match op {
+                "input" | "item" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "path") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `{op}` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    if let Some(path_val) = obj.get("path") {
+                        let p = path_val.as_str().ok_or_else(|| {
+                            VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `{op}.path` must be a string"
+                            ))
+                        })?;
+                        if !is_valid_op_path(p) {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` invalid `{op}.path` `{p}`"
+                            )));
+                        }
+                    }
+                    Ok(())
+                }
+                "var" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "name" | "path") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `var` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    let name = obj.get("name").and_then(JsonValue::as_str).ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `var` expr missing string `name`"
+                        ))
+                    })?;
+                    if name.is_empty() || name.len() > 64 || is_forbidden_op_key(name) {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` invalid `var.name` `{name}`"
+                        )));
+                    }
+                    if let Some(path_val) = obj.get("path") {
+                        let p = path_val.as_str().ok_or_else(|| {
+                            VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `var.path` must be a string"
+                            ))
+                        })?;
+                        if !is_valid_op_path(p) {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` invalid `var.path` `{p}`"
+                            )));
+                        }
+                    }
+                    Ok(())
+                }
+                "coalesce" | "and" | "or" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "args") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `{op}` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    let args = obj.get("args").and_then(JsonValue::as_array).ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `{op}` expr missing array `args`"
+                        ))
+                    })?;
+                    if args.is_empty() || args.len() > 32 {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `{op}.args` must contain 1..=32 items"
+                        )));
+                    }
+                    for arg in args {
+                        validate_operation_expr_value(ep, arg, expr_nodes, next)?;
+                    }
+                    Ok(())
+                }
+                "if" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "cond" | "then" | "else") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `if` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    for field in ["cond", "then", "else"] {
+                        let v = obj.get(field).ok_or_else(|| {
+                            VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `if` expr missing `{field}`"
+                            ))
+                        })?;
+                        validate_operation_expr_value(ep, v, expr_nodes, next)?;
+                    }
+                    Ok(())
+                }
+                "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "add" | "sub" | "mul" | "div" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "left" | "right") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `{op}` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    for field in ["left", "right"] {
+                        let v = obj.get(field).ok_or_else(|| {
+                            VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `{op}` expr missing `{field}`"
+                            ))
+                        })?;
+                        validate_operation_expr_value(ep, v, expr_nodes, next)?;
+                    }
+                    Ok(())
+                }
+                "not" | "len" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "arg") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `{op}` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    let arg = obj.get("arg").ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `{op}` expr missing `arg`"
+                        ))
+                    })?;
+                    validate_operation_expr_value(ep, arg, expr_nodes, next)
+                }
+                "round" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "arg" | "digits") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `round` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    let arg = obj.get("arg").ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `round` expr missing `arg`"
+                        ))
+                    })?;
+                    if let Some(d_val) = obj.get("digits") {
+                        let d = d_val.as_u64().ok_or_else(|| {
+                            VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `round.digits` must be an integer 0..=8"
+                            ))
+                        })?;
+                        if d > 8 {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `round.digits` must be 0..=8"
+                            )));
+                        }
+                    }
+                    validate_operation_expr_value(ep, arg, expr_nodes, next)
+                }
+                "sum" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "items" | "field") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `sum` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    let items = obj.get("items").ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `sum` expr missing `items`"
+                        ))
+                    })?;
+                    if let Some(f) = obj.get("field") {
+                        let s = f.as_str().ok_or_else(|| {
+                            VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `sum.field` must be a string"
+                            ))
+                        })?;
+                        if !is_valid_op_path(s) {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` invalid `sum.field` `{s}`"
+                            )));
+                        }
+                    }
+                    validate_operation_expr_value(ep, items, expr_nodes, next)
+                }
+                "count_where" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "items" | "field" | "equals") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `count_where` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    let items = obj.get("items").ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `count_where` missing `items`"
+                        ))
+                    })?;
+                    let field = obj.get("field").and_then(JsonValue::as_str).ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `count_where` missing string `field`"
+                        ))
+                    })?;
+                    if !is_valid_op_path(field) {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` invalid `count_where.field` `{field}`"
+                        )));
+                    }
+                    let equals = obj.get("equals").ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `count_where` missing `equals`"
+                        ))
+                    })?;
+                    validate_operation_expr_value(ep, items, expr_nodes, next)?;
+                    validate_operation_expr_value(ep, equals, expr_nodes, next)
+                }
+                "filter" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "items" | "where") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `filter` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    let items = obj.get("items").ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `filter` missing `items`"
+                        ))
+                    })?;
+                    let where_expr = obj.get("where").ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `filter` missing `where`"
+                        ))
+                    })?;
+                    validate_operation_expr_value(ep, items, expr_nodes, next)?;
+                    validate_operation_expr_value(ep, where_expr, expr_nodes, next)
+                }
+                "project" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "items" | "fields") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `project` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    let items = obj.get("items").ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `project` missing `items`"
+                        ))
+                    })?;
+                    let fields = obj
+                        .get("fields")
+                        .and_then(JsonValue::as_object)
+                        .ok_or_else(|| {
+                            VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `project` missing object `fields`"
+                            ))
+                        })?;
+                    validate_operation_expr_value(ep, items, expr_nodes, next)?;
+                    for (k, v) in fields.entries() {
+                        if k.is_empty() || k.len() > 128 || is_forbidden_op_key(k) {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` invalid `project.fields` key `{k}`"
+                            )));
+                        }
+                        validate_operation_expr_value(ep, v, expr_nodes, next)?;
+                    }
+                    Ok(())
+                }
+                "sort_by" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "items" | "field" | "dir") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `sort_by` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    let items = obj.get("items").ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `sort_by` missing `items`"
+                        ))
+                    })?;
+                    let field = obj.get("field").and_then(JsonValue::as_str).ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `sort_by` missing string `field`"
+                        ))
+                    })?;
+                    if !is_valid_op_path(field) {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` invalid `sort_by.field` `{field}`"
+                        )));
+                    }
+                    if let Some(dir_val) = obj.get("dir") {
+                        let d = dir_val.as_str().ok_or_else(|| {
+                            VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `sort_by.dir` must be `asc` or `desc`"
+                            ))
+                        })?;
+                        if !matches!(d, "asc" | "desc") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` invalid `sort_by.dir` `{d}`"
+                            )));
+                        }
+                    }
+                    validate_operation_expr_value(ep, items, expr_nodes, next)
+                }
+                "array" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "items") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `array` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    let items = obj
+                        .get("items")
+                        .and_then(JsonValue::as_array)
+                        .ok_or_else(|| {
+                            VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `array` missing array `items`"
+                            ))
+                        })?;
+                    if items.len() > 128 {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "`operations.json` program `{ep}` `array` exceeds 128 items"
+                        )));
+                    }
+                    for item in items {
+                        validate_operation_expr_value(ep, item, expr_nodes, next)?;
+                    }
+                    Ok(())
+                }
+                "object" => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "op" | "fields") {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `object` expr has unexpected field `{key}`"
+                            )));
+                        }
+                    }
+                    let fields = obj
+                        .get("fields")
+                        .and_then(JsonValue::as_object)
+                        .ok_or_else(|| {
+                            VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` `object` missing object `fields`"
+                            ))
+                        })?;
+                    for (k, v) in fields.entries() {
+                        if k.is_empty() || k.len() > 128 || is_forbidden_op_key(k) {
+                            return Err(VerifyError::InvalidManifest(format!(
+                                "`operations.json` program `{ep}` invalid `object.fields` key `{k}`"
+                            )));
+                        }
+                        validate_operation_expr_value(ep, v, expr_nodes, next)?;
+                    }
+                    Ok(())
+                }
+                other => Err(VerifyError::InvalidManifest(format!(
+                    "`operations.json` program `{ep}` has unknown expression op `{other}`"
+                ))),
+            }
+        }
+    }
 }
 
 fn is_valid_manifest_host_contract(host: &str) -> bool {

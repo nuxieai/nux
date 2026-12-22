@@ -17,10 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use primer_plan::operations::write_json_string;
 use primer_plan::{
     MAX_OPERATION_DEPTH, MAX_OPERATION_DESCRIPTION_BYTES, MAX_OPERATION_HOST_CALLS,
-    MAX_OPERATION_STEPS, MAX_OPERATIONS_PER_BUNDLE, OperationBinOp, OperationCallKind,
-    OperationDescriptor, OperationExpr, OperationLogicOp, OperationMode, OperationProgram,
-    OperationSortDir, OperationStep, is_forbidden_operation_key, is_valid_operation_name,
-    is_valid_operation_path,
+    MAX_OPERATION_INSTRUCTIONS, MAX_OPERATION_SCHEMA_BYTES, MAX_OPERATION_STEPS,
+    MAX_OPERATIONS_PER_BUNDLE, OperationBinOp, OperationCallKind, OperationDescriptor,
+    OperationExpr, OperationLogicOp, OperationMode, OperationProgram, OperationSortDir,
+    OperationStep, is_forbidden_operation_key, is_valid_operation_name, is_valid_operation_path,
 };
 
 use crate::capabilities::CapabilityEffect;
@@ -97,6 +97,7 @@ struct LowerState<'c, 'a> {
     next_synth: usize,
     steps_emitted: usize,
     host_calls_emitted: usize,
+    expr_nodes_emitted: usize,
     failed: bool,
 }
 
@@ -141,6 +142,191 @@ impl<'c, 'a> LowerState<'c, 'a> {
             message,
             ids::OPERATION_BODY.remedy(),
         );
+    }
+
+    fn charge_expr_nodes(&mut self, span: Span, count: usize) -> bool {
+        if !self.checker.meter.charge(count.max(1)) {
+            self.failed = true;
+            return false;
+        }
+        self.expr_nodes_emitted = self.expr_nodes_emitted.saturating_add(count);
+        if self.expr_nodes_emitted > MAX_OPERATION_INSTRUCTIONS {
+            self.fail(
+                span,
+                format!(
+                    "operation expression exceeds maximum of {MAX_OPERATION_INSTRUCTIONS} IR nodes"
+                ),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn measure_op_expr(&self, expr: &OperationExpr) -> Option<(usize, usize)> {
+        let mut nodes = 0usize;
+        let mut max_depth = 0usize;
+        let mut stack: Vec<(&OperationExpr, usize)> = vec![(expr, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            if !self.checker.meter.charge(1) {
+                return None;
+            }
+            nodes = nodes.saturating_add(1);
+            if depth > max_depth {
+                max_depth = depth;
+            }
+            if nodes > MAX_OPERATION_INSTRUCTIONS || depth > MAX_OPERATION_DEPTH {
+                return Some((nodes, depth));
+            }
+            let next = depth.saturating_add(1);
+            match node {
+                OperationExpr::Null
+                | OperationExpr::Bool(_)
+                | OperationExpr::Number(_)
+                | OperationExpr::String(_)
+                | OperationExpr::Input { .. }
+                | OperationExpr::Var { .. }
+                | OperationExpr::Item { .. } => {}
+                OperationExpr::Coalesce(args)
+                | OperationExpr::Logic { args, .. }
+                | OperationExpr::Array(args) => {
+                    for arg in self.checker.meter.each(args) {
+                        stack.push((arg, next));
+                    }
+                }
+                OperationExpr::Not(inner)
+                | OperationExpr::Round { arg: inner, .. }
+                | OperationExpr::Len(inner)
+                | OperationExpr::Sum { items: inner, .. }
+                | OperationExpr::SortBy { items: inner, .. } => {
+                    stack.push((inner, next));
+                }
+                OperationExpr::Binary { left, right, .. } => {
+                    stack.push((left, next));
+                    stack.push((right, next));
+                }
+                OperationExpr::If {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => {
+                    stack.push((cond, next));
+                    stack.push((then_expr, next));
+                    stack.push((else_expr, next));
+                }
+                OperationExpr::CountWhere { items, equals, .. } => {
+                    stack.push((items, next));
+                    stack.push((equals, next));
+                }
+                OperationExpr::Filter { items, where_expr } => {
+                    stack.push((items, next));
+                    stack.push((where_expr, next));
+                }
+                OperationExpr::Project { items, fields } => {
+                    stack.push((items, next));
+                    for (_, val) in self.checker.meter.each(fields) {
+                        stack.push((val, next));
+                    }
+                }
+                OperationExpr::Object(fields) => {
+                    for (_, val) in self.checker.meter.each(fields) {
+                        stack.push((val, next));
+                    }
+                }
+            }
+        }
+        Some((nodes, max_depth))
+    }
+
+    fn op_expr_contains_item(&self, expr: &OperationExpr) -> bool {
+        let mut stack: Vec<&OperationExpr> = vec![expr];
+        while let Some(node) = stack.pop() {
+            if !self.checker.meter.charge(1) {
+                return false;
+            }
+            match node {
+                OperationExpr::Item { .. } => return true,
+                OperationExpr::Null
+                | OperationExpr::Bool(_)
+                | OperationExpr::Number(_)
+                | OperationExpr::String(_)
+                | OperationExpr::Input { .. }
+                | OperationExpr::Var { .. } => {}
+                OperationExpr::Coalesce(args)
+                | OperationExpr::Logic { args, .. }
+                | OperationExpr::Array(args) => {
+                    for arg in self.checker.meter.each(args) {
+                        stack.push(arg);
+                    }
+                }
+                OperationExpr::Not(inner)
+                | OperationExpr::Round { arg: inner, .. }
+                | OperationExpr::Len(inner)
+                | OperationExpr::Sum { items: inner, .. }
+                | OperationExpr::SortBy { items: inner, .. } => stack.push(inner),
+                OperationExpr::Binary { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                OperationExpr::If {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => {
+                    stack.push(cond);
+                    stack.push(then_expr);
+                    stack.push(else_expr);
+                }
+                OperationExpr::CountWhere { items, equals, .. } => {
+                    stack.push(items);
+                    stack.push(equals);
+                }
+                OperationExpr::Filter { items, where_expr } => {
+                    stack.push(items);
+                    stack.push(where_expr);
+                }
+                OperationExpr::Project { items, fields } => {
+                    stack.push(items);
+                    for (_, val) in self.checker.meter.each(fields) {
+                        stack.push(val);
+                    }
+                }
+                OperationExpr::Object(fields) => {
+                    for (_, val) in self.checker.meter.each(fields) {
+                        stack.push(val);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn clone_subst_bounded(
+        &mut self,
+        span: Span,
+        expr: &OperationExpr,
+        origin_collection_depth: usize,
+        ctx: &LowerCtx<'_>,
+    ) -> Option<OperationExpr> {
+        if ctx.collection_depth > origin_collection_depth && self.op_expr_contains_item(expr) {
+            self.fail(
+                span,
+                "cannot capture an outer collection item inside a nested collection operation; bind the outer value with `let` or restructure the expression".to_owned(),
+            );
+            return None;
+        }
+        let (nodes, sub_depth) = self.measure_op_expr(expr)?;
+        if ctx.depth.saturating_add(sub_depth) > MAX_OPERATION_DEPTH {
+            self.fail(
+                span,
+                format!("operation expression exceeds maximum nesting depth of {MAX_OPERATION_DEPTH}"),
+            );
+            return None;
+        }
+        // One node was already charged by `lower_expr`; charge any extra nodes from duplication.
+        if nodes > 1 && !self.charge_expr_nodes(span, nodes.saturating_sub(1)) {
+            return None;
+        }
+        Some(expr.clone())
     }
 
     fn lower_steps(&mut self, steps: &[CheckedOpStep], out_steps: &mut Vec<OperationStep>) {
@@ -436,7 +622,7 @@ impl<'c, 'a> LowerState<'c, 'a> {
     }
 
     fn lower_expr(&mut self, expr: &Expr, ctx: &LowerCtx<'_>) -> Option<OperationExpr> {
-        if self.failed || !self.checker.meter.charge(1) {
+        if self.failed || !self.charge_expr_nodes(expr.span, 1) {
             return None;
         }
         if ctx.depth > MAX_OPERATION_DEPTH {
@@ -462,7 +648,13 @@ impl<'c, 'a> LowerState<'c, 'a> {
             ExprKind::Read(read) => match read {
                 Read::Parameter(idx) => {
                     if let Some(subst) = ctx.fn_subst {
-                        return subst.get(*idx).cloned();
+                        let (bound, origin_col_depth) = subst.get(*idx)?;
+                        return self.clone_subst_bounded(
+                            expr.span,
+                            bound,
+                            *origin_col_depth,
+                            ctx,
+                        );
                     }
                     if let Some(name) = self.param_names.get(*idx) {
                         Some(OperationExpr::Input {
@@ -507,17 +699,22 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     if ctx.item_id == Some(*id) {
                         return Some(OperationExpr::Item { path: None });
                     }
-                    if let Some((_, bound)) = self
+                    if let Some((_, bound, origin_col_depth)) = self
                         .checker
                         .meter
                         .each(ctx.matched_exprs)
-                        .find(|(mid, _)| *mid == *id)
+                        .find(|(mid, _, _)| *mid == *id)
                     {
-                        return Some(bound.clone());
+                        return self.clone_subst_bounded(
+                            expr.span,
+                            bound,
+                            *origin_col_depth,
+                            ctx,
+                        );
                     }
                     self.fail(
                         expr.span,
-                        "unbound pattern variable inside operation expression".to_owned(),
+                        "cannot capture an outer collection item or unbound pattern variable inside a nested collection operation".to_owned(),
                     );
                     None
                 }
@@ -685,15 +882,16 @@ impl<'c, 'a> LowerState<'c, 'a> {
                 let subj = self.lower_expr(value, &next_ctx)?;
                 let mut acc: Option<OperationExpr> = None;
                 for case in self.checker.meter.each(cases.iter().rev()) {
-                    let mut extended: Vec<(usize, OperationExpr)> = Vec::new();
+                    let mut extended: Vec<(usize, OperationExpr, usize)> = Vec::new();
                     for item in self.checker.meter.each(ctx.matched_exprs) {
                         extended.push(item.clone());
                     }
                     if let Some(id) = case.declares {
-                        extended.push((id, subj.clone()));
+                        extended.push((id, subj.clone(), ctx.collection_depth));
                     }
                     let case_ctx = LowerCtx {
                         depth: next_ctx.depth,
+                        collection_depth: ctx.collection_depth,
                         item_id: ctx.item_id,
                         fn_subst: ctx.fn_subst,
                         matched_exprs: &extended,
@@ -702,10 +900,19 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     acc = match (&case.pattern, acc) {
                         (out::Pattern::Else, _) => Some(val_expr),
                         (out::Pattern::None | out::Pattern::NotGiven, Some(other)) => {
+                            let cond_subj = self.clone_subst_bounded(
+                                case.span,
+                                &subj,
+                                ctx.collection_depth,
+                                &next_ctx,
+                            )?;
+                            if !self.charge_expr_nodes(case.span, 3) {
+                                return None;
+                            }
                             Some(OperationExpr::If {
                                 cond: Box::new(OperationExpr::Binary {
                                     op: OperationBinOp::Eq,
-                                    left: Box::new(subj.clone()),
+                                    left: Box::new(cond_subj),
                                     right: Box::new(OperationExpr::Null),
                                 }),
                                 then_expr: Box::new(val_expr),
@@ -756,7 +963,7 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     let Some(body) = fn_info.body.clone() else {
                         return None;
                     };
-                    let mut arg_values = Vec::new();
+                    let mut arg_values: Vec<(OperationExpr, usize)> = Vec::new();
                     for param_idx in self.checker.meter.each(0..param_count) {
                         let matched_arg = self
                             .checker
@@ -765,13 +972,17 @@ impl<'c, 'a> LowerState<'c, 'a> {
                             .find(|a| a.to == out::To::Parameter(param_idx));
                         match matched_arg {
                             Some(arg) => {
-                                arg_values.push(self.lower_expr(&arg.value, &next_ctx)?);
+                                arg_values.push((
+                                    self.lower_expr(&arg.value, &next_ctx)?,
+                                    ctx.collection_depth,
+                                ));
                             }
-                            None => arg_values.push(OperationExpr::Null),
+                            None => arg_values.push((OperationExpr::Null, ctx.collection_depth)),
                         }
                     }
                     let fn_ctx = LowerCtx {
                         depth: next_ctx.depth,
+                        collection_depth: ctx.collection_depth,
                         item_id: None,
                         fn_subst: Some(&arg_values),
                         matched_exprs: &[],
@@ -801,6 +1012,23 @@ impl<'c, 'a> LowerState<'c, 'a> {
                 }
                 Call::BuiltinAbs(inner) => {
                     let arg = self.lower_expr(inner, &next_ctx)?;
+                    if let OperationExpr::Number(n) = arg {
+                        return Some(OperationExpr::Number(if n == 0.0 { 0.0 } else { n.abs() }));
+                    }
+                    let (arg_nodes, arg_depth) = self.measure_op_expr(&arg)?;
+                    if ctx.depth.saturating_add(arg_depth).saturating_add(2) > MAX_OPERATION_DEPTH {
+                        self.fail(
+                            expr.span,
+                            format!("operation expression exceeds maximum nesting depth of {MAX_OPERATION_DEPTH}"),
+                        );
+                        return None;
+                    }
+                    // Lowering `abs(arg)` into `if arg < 0 then 0 - arg else arg` duplicates `arg` twice
+                    // and adds 5 wrapper nodes (`if`, `<`, `0`, `-`, `0`). Charge before cloning.
+                    let added_nodes = arg_nodes.saturating_mul(2).saturating_add(5);
+                    if !self.charge_expr_nodes(expr.span, added_nodes) {
+                        return None;
+                    }
                     Some(OperationExpr::If {
                         cond: Box::new(OperationExpr::Binary {
                             op: OperationBinOp::Lt,
@@ -823,6 +1051,7 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     let items = self.lower_expr(list, &next_ctx)?;
                     let body_ctx = LowerCtx {
                         depth: next_ctx.depth,
+                        collection_depth: ctx.collection_depth.saturating_add(1),
                         item_id: Some(*item_id),
                         fn_subst: ctx.fn_subst,
                         matched_exprs: ctx.matched_exprs,
@@ -861,6 +1090,7 @@ impl<'c, 'a> LowerState<'c, 'a> {
                         .unwrap_or_default();
                     let body_ctx = LowerCtx {
                         depth: next_ctx.depth,
+                        collection_depth: ctx.collection_depth.saturating_add(1),
                         item_id: Some(*item_id),
                         fn_subst: ctx.fn_subst,
                         matched_exprs: ctx.matched_exprs,
@@ -966,15 +1196,17 @@ impl<'c, 'a> LowerState<'c, 'a> {
 
 struct LowerCtx<'a> {
     depth: usize,
+    collection_depth: usize,
     item_id: Option<usize>,
-    fn_subst: Option<&'a [OperationExpr]>,
-    matched_exprs: &'a [(usize, OperationExpr)],
+    fn_subst: Option<&'a [(OperationExpr, usize)]>,
+    matched_exprs: &'a [(usize, OperationExpr, usize)],
 }
 
 impl<'a> LowerCtx<'a> {
     const fn root() -> Self {
         Self {
             depth: 0,
+            collection_depth: 0,
             item_id: None,
             fn_subst: None,
             matched_exprs: &[],
@@ -984,6 +1216,7 @@ impl<'a> LowerCtx<'a> {
     const fn deeper(&self) -> Self {
         Self {
             depth: self.depth.saturating_add(1),
+            collection_depth: self.collection_depth,
             item_id: self.item_id,
             fn_subst: self.fn_subst,
             matched_exprs: self.matched_exprs,
@@ -1288,9 +1521,31 @@ impl<'a> Checker<'a> {
                 continue;
             }
 
-            // Build input and output JSON Schemas.
-            let input_schema_json = self.params_to_json_schema(&params);
-            let output_schema_json = self.ty_to_json_schema(&returns);
+            // Build input and output JSON Schemas (enforcing MAX_OPERATION_SCHEMA_BYTES).
+            let Some(input_schema_json) = self.params_to_json_schema(&params) else {
+                self.refuse(
+                    file,
+                    syntax.name.span,
+                    ids::OPERATION_DECLARATION,
+                    format!(
+                        "operation `{name}` input schema exceeds maximum size of {MAX_OPERATION_SCHEMA_BYTES} bytes"
+                    ),
+                    ids::OPERATION_DECLARATION.remedy(),
+                );
+                continue;
+            };
+            let Some(output_schema_json) = self.ty_to_json_schema(&returns) else {
+                self.refuse(
+                    file,
+                    syntax.returns.span,
+                    ids::OPERATION_DECLARATION,
+                    format!(
+                        "operation `{name}` output schema exceeds maximum size of {MAX_OPERATION_SCHEMA_BYTES} bytes"
+                    ),
+                    ids::OPERATION_DECLARATION.remedy(),
+                );
+                continue;
+            };
 
             // Lower checked steps into bounded `OperationProgram`.
             let mut reserved_vars: HashSet<String> = HashSet::new();
@@ -1311,6 +1566,7 @@ impl<'a> Checker<'a> {
                 next_synth: 0,
                 steps_emitted: 0,
                 host_calls_emitted: 0,
+                expr_nodes_emitted: 0,
                 failed: false,
             };
             let mut local_vars = Vec::new();
@@ -2067,6 +2323,17 @@ impl<'a> Checker<'a> {
                             let mut checked_cases = Vec::new();
                             let mut all_return = true;
                             for case in self.meter.each(cases) {
+                                if has_else {
+                                    self.refuse(
+                                        cx.file(),
+                                        case.at,
+                                        ids::OPERATION_BODY,
+                                        "`case else` must be the last branch in an operation `match`"
+                                            .to_owned(),
+                                        ids::OPERATION_BODY.remedy(),
+                                    );
+                                    continue;
+                                }
                                 match &case.pattern {
                                     syn::Pattern::Text(val) => {
                                         if !self.meter.each(&members).any(|m| m == val) {
@@ -2306,7 +2573,19 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn params_to_json_schema(&self, params: &[FieldDecl]) -> String {
+    fn params_to_json_schema(&self, params: &[FieldDecl]) -> Option<String> {
+        let mut out = String::new();
+        self.write_params_json_schema(&mut out, params)?;
+        Some(out)
+    }
+
+    fn ty_to_json_schema(&self, ty: &Ty) -> Option<String> {
+        let mut out = String::new();
+        self.write_ty_json_schema(&mut out, ty, 0)?;
+        Some(out)
+    }
+
+    fn write_params_json_schema(&self, out: &mut String, params: &[FieldDecl]) -> Option<()> {
         let mut props: BTreeMap<&str, &Ty> = BTreeMap::new();
         let mut required: BTreeSet<&str> = BTreeSet::new();
         for param in self.meter.each(params) {
@@ -2315,83 +2594,100 @@ impl<'a> Checker<'a> {
                 required.insert(param.name.text.as_str());
             }
         }
-        let mut out = String::from("{\"additionalProperties\":false,\"properties\":{");
+        schema_push_str(out, "{\"additionalProperties\":false,\"properties\":{")?;
         for (idx, (name, ty)) in self.meter.each(props.into_iter().enumerate()) {
             if idx > 0 {
-                out.push(',');
+                schema_push_str(out, ",")?;
             }
-            write_json_string(&mut out, name);
-            out.push(':');
-            out.push_str(&self.ty_to_json_schema(ty));
+            schema_push_json_string(out, name)?;
+            schema_push_str(out, ":")?;
+            self.write_ty_json_schema(out, ty, 1)?;
         }
-        out.push_str("},\"required\":[");
+        schema_push_str(out, "},\"required\":[")?;
         for (idx, name) in self.meter.each(required.into_iter().enumerate()) {
             if idx > 0 {
-                out.push(',');
+                schema_push_str(out, ",")?;
             }
-            write_json_string(&mut out, name);
+            schema_push_json_string(out, name)?;
         }
-        out.push_str("],\"type\":\"object\"}");
-        out
+        schema_push_str(out, "],\"type\":\"object\"}")?;
+        Some(())
     }
 
-    fn ty_to_json_schema(&self, ty: &Ty) -> String {
-        if !self.meter.charge(1) {
-            return "{}".to_owned();
+    fn write_ty_json_schema(&self, out: &mut String, ty: &Ty, depth: usize) -> Option<()> {
+        if !self.meter.charge(1) || depth > MAX_OPERATION_DEPTH {
+            return None;
         }
         match ty {
-            Ty::Text => "{\"type\":\"string\"}".to_owned(),
-            Ty::Number => "{\"type\":\"number\"}".to_owned(),
-            Ty::Boolean => "{\"type\":\"boolean\"}".to_owned(),
+            Ty::Text => schema_push_str(out, "{\"type\":\"string\"}"),
+            Ty::Number => schema_push_str(out, "{\"type\":\"number\"}"),
+            Ty::Boolean => schema_push_str(out, "{\"type\":\"boolean\"}"),
             Ty::Enum(enum_id) => {
-                let mut out = String::from("{\"enum\":[");
+                schema_push_str(out, "{\"enum\":[")?;
                 if let Some(set) = self.sets.get(enum_id.set) {
                     for (idx, val) in self.meter.each(set.members.iter().enumerate()) {
                         if idx > 0 {
-                            out.push(',');
+                            schema_push_str(out, ",")?;
                         }
-                        write_json_string(&mut out, val);
+                        schema_push_json_string(out, val)?;
                     }
                 }
-                out.push_str("],\"type\":\"string\"}");
-                out
+                schema_push_str(out, "],\"type\":\"string\"}")
             }
             Ty::List(inner) => {
-                format!("{{\"items\":{},\"type\":\"array\"}}", self.ty_to_json_schema(inner))
+                schema_push_str(out, "{\"items\":")?;
+                self.write_ty_json_schema(out, inner, depth.saturating_add(1))?;
+                schema_push_str(out, ",\"type\":\"array\"}")
             }
-            Ty::Shape(shape_id) => self.shape_to_json_schema(*shape_id, false),
+            Ty::Shape(shape_id) => self.write_shape_json_schema(out, *shape_id, false, depth),
             Ty::Optional(inner) => match inner.as_ref() {
-                Ty::Text => "{\"type\":[\"string\",\"null\"]}".to_owned(),
-                Ty::Number => "{\"type\":[\"number\",\"null\"]}".to_owned(),
-                Ty::Boolean => "{\"type\":[\"boolean\",\"null\"]}".to_owned(),
+                Ty::Text => schema_push_str(out, "{\"nullable\":true,\"type\":[\"string\",\"null\"]}"),
+                Ty::Number => schema_push_str(out, "{\"nullable\":true,\"type\":[\"number\",\"null\"]}"),
+                Ty::Boolean => schema_push_str(out, "{\"nullable\":true,\"type\":[\"boolean\",\"null\"]}"),
                 Ty::Enum(enum_id) => {
-                    let mut out = String::from("{\"enum\":[");
+                    schema_push_str(out, "{\"enum\":[")?;
+                    let mut wrote = false;
                     if let Some(set) = self.sets.get(enum_id.set) {
-                        for (idx, val) in self.meter.each(set.members.iter().enumerate()) {
-                            if idx > 0 {
-                                out.push(',');
+                        for val in self.meter.each(set.members.iter()) {
+                            if wrote {
+                                schema_push_str(out, ",")?;
                             }
-                            write_json_string(&mut out, val);
+                            schema_push_json_string(out, val)?;
+                            wrote = true;
                         }
                     }
-                    out.push_str("],\"type\":[\"string\",\"null\"]}");
-                    out
+                    if wrote {
+                        schema_push_str(out, ",")?;
+                    }
+                    schema_push_str(out, "null],\"nullable\":true,\"type\":[\"string\",\"null\"]}")
                 }
-                Ty::List(elem) => format!(
-                    "{{\"items\":{},\"nullable\":true,\"type\":[\"array\",\"null\"]}}",
-                    self.ty_to_json_schema(elem)
-                ),
-                Ty::Shape(shape_id) => self.shape_to_json_schema(*shape_id, true),
-                other => self.ty_to_json_schema(&optional(other.clone())),
+                Ty::List(elem) => {
+                    schema_push_str(out, "{\"items\":")?;
+                    self.write_ty_json_schema(out, elem, depth.saturating_add(1))?;
+                    schema_push_str(out, ",\"nullable\":true,\"type\":[\"array\",\"null\"]}")
+                }
+                Ty::Shape(shape_id) => self.write_shape_json_schema(out, *shape_id, true, depth),
+                other => self.write_ty_json_schema(out, &optional(other.clone()), depth.saturating_add(1)),
             },
-            _ => "{}".to_owned(),
+            _ => schema_push_str(out, "{}"),
         }
     }
 
-    fn shape_to_json_schema(&self, shape_id: ShapeId, nullable: bool) -> String {
+    fn write_shape_json_schema(
+        &self,
+        out: &mut String,
+        shape_id: ShapeId,
+        nullable: bool,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > MAX_OPERATION_DEPTH {
+            return None;
+        }
         let Some(shape) = self.shapes.get(shape_id.0) else {
-            return "{\"additionalProperties\":false,\"properties\":{},\"required\":[],\"type\":\"object\"}"
-                .to_owned();
+            return schema_push_str(
+                out,
+                "{\"additionalProperties\":false,\"properties\":{},\"required\":[],\"type\":\"object\"}",
+            );
         };
         let mut props: BTreeMap<&str, &Ty> = BTreeMap::new();
         let mut required: BTreeSet<&str> = BTreeSet::new();
@@ -2401,32 +2697,31 @@ impl<'a> Checker<'a> {
                 required.insert(field.name.text.as_str());
             }
         }
-        let mut out = String::from("{\"additionalProperties\":false,");
+        schema_push_str(out, "{\"additionalProperties\":false,")?;
         if nullable {
-            out.push_str("\"nullable\":true,");
+            schema_push_str(out, "\"nullable\":true,")?;
         }
-        out.push_str("\"properties\":{");
+        schema_push_str(out, "\"properties\":{")?;
         for (idx, (name, ty)) in self.meter.each(props.into_iter().enumerate()) {
             if idx > 0 {
-                out.push(',');
+                schema_push_str(out, ",")?;
             }
-            write_json_string(&mut out, name);
-            out.push(':');
-            out.push_str(&self.ty_to_json_schema(ty));
+            schema_push_json_string(out, name)?;
+            schema_push_str(out, ":")?;
+            self.write_ty_json_schema(out, ty, depth.saturating_add(1))?;
         }
-        out.push_str("},\"required\":[");
+        schema_push_str(out, "},\"required\":[")?;
         for (idx, name) in self.meter.each(required.into_iter().enumerate()) {
             if idx > 0 {
-                out.push(',');
+                schema_push_str(out, ",")?;
             }
-            write_json_string(&mut out, name);
+            schema_push_json_string(out, name)?;
         }
         if nullable {
-            out.push_str("],\"type\":[\"object\",\"null\"]}");
+            schema_push_str(out, "],\"type\":[\"object\",\"null\"]}")
         } else {
-            out.push_str("],\"type\":\"object\"}");
+            schema_push_str(out, "],\"type\":\"object\"}")
         }
-        out
     }
 
     /// Message when an expression inside an `export operation` attempts to call
@@ -2459,6 +2754,20 @@ impl<'a> Checker<'a> {
             _ => None,
         }
     }
+}
+
+fn schema_push_str(out: &mut String, s: &str) -> Option<()> {
+    if out.len().saturating_add(s.len()) > MAX_OPERATION_SCHEMA_BYTES {
+        return None;
+    }
+    out.push_str(s);
+    Some(())
+}
+
+fn schema_push_json_string(out: &mut String, s: &str) -> Option<()> {
+    let mut encoded = String::new();
+    write_json_string(&mut encoded, s);
+    schema_push_str(out, &encoded)
 }
 
 fn op_step_span(step: &syn::OperationStep) -> Span {

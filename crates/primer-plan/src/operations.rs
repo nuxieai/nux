@@ -24,6 +24,9 @@ pub const MAX_OPERATION_NAME_BYTES: usize = 64;
 /// Maximum byte length of an operation's extracted doc description.
 pub const MAX_OPERATION_DESCRIPTION_BYTES: usize = 1024;
 
+/// Maximum serialized JSON byte size for a single operation input or output schema (`64 KiB`).
+pub const MAX_OPERATION_SCHEMA_BYTES: usize = 65_536;
+
 /// Maximum number of distinct required capabilities on a single exported operation.
 pub const MAX_OPERATION_CAPABILITIES: usize = 64;
 
