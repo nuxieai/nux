@@ -760,8 +760,8 @@ mod tests {
 
     /// Every id the vendored table fills is dispatched here, and no other.
     #[test]
-    fn the_table_has_the_vendored_ids() {
-        let mut vm = Core::with_limits_bare(Limits::default()).expect("vm");
+    fn the_table_has_the_vendored_ids() -> Result<(), crate::error::VmErr> {
+        let mut vm = Core::with_limits_bare(Limits::default())?;
         let filled: Vec<usize> = (0u8..=255)
             .filter(|&i| {
                 !matches!(
@@ -775,5 +775,6 @@ mod tests {
         want.push(243);
         want.extend(245..=255);
         assert_eq!(filled, want);
+        Ok(())
     }
 }
