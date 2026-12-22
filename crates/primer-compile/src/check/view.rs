@@ -1123,27 +1123,10 @@ impl<'a> Checker<'a> {
             self.view_child_index = index;
             match node {
                 syn::Node::Element(element) if held == Held::Paragraph => {
-                    if element.tag.text == words::TEXT {
-                        self.run_of = self.paragraph.clone();
-                        self.element(component, element, stack, false, false, named, &mut out);
-                    } else if words::TAGS.contains(&element.tag.text.as_str()) || self.library_tag_of(component, element).is_some() { // unmetered: a fixed list of words
-                        let file = self.site_file(Site::Component(component));
-                        self.paragraph_holds(file, node);
-                        self.refused_tag_id(element, named);
-                    } else {
-                        let mut probe = Vec::new();
-                        self.element(component, element, stack, false, false, named, &mut probe);
-                        if !probe.is_empty() {
-                            let file = self.site_file(Site::Component(component));
-                            self.paragraph_holds(file, node);
-                        }
-                    }
+                    self.view_paragraph_element(component, node, element, stack, named, &mut out);
                 }
                 syn::Node::Element(element) if self.in_select > 0 && element.tag.text != words::OPTION => {
-                    let file = self.site_file(Site::Component(component));
-                    let message = format!("`{}` cannot appear inside a `{}`: only `{}` elements (or `if`, `match` or `for` holding them) go inside a `{}`", element.tag.text, words::SELECT, words::OPTION, words::SELECT);
-                    self.refuse(file, element.tag.span, ids::CONTROL_CHILDREN, message, ids::CONTROL_CHILDREN.remedy());
-                    self.refused_tag_id(element, named);
+                    self.view_select_non_option(component, element, named);
                 }
                 syn::Node::Element(element) => {
                     let top_level = held == Held::Top && self.view_parents.is_empty();
@@ -1155,46 +1138,13 @@ impl<'a> Checker<'a> {
                     self.paragraph_holds(file, node);
                 }
                 syn::Node::If { span, keep: false, otherwise: Some(otherwise), .. } if otherwise.else_if().is_some() => {
-                    if let Some(node) = self.view_chain(component, *span, node, stack, named) {
-                        out.push(node);
-                    }
+                    self.view_chain_into(component, *span, node, stack, named, &mut out);
                 }
                 syn::Node::If { span, keep: true, condition, then, otherwise: Some(otherwise), .. } if otherwise.else_if().is_some() => {
-                    let mut cx = self.cx(Site::Component(component));
-                    let _ = self.condition(&mut cx, condition, Condition::View);
-                    let _ = self.side(component, *span, then, stack, named, Held::Side);
-                    let file = self.site_file(Site::Component(component));
-                    let message = format!(
-                        "`{0} {1}` does not take `{2} {1}`: write `{0} {1}` with at most a single `{2}` branch",
-                        words::KEEP, words::IF, words::ELSE
-                    );
-                    self.refuse(file, otherwise.span, ids::VIEW_IF_ONE_ELEMENT, message, ids::VIEW_IF_ONE_ELEMENT.remedy());
+                    self.view_keep_else_if(component, *span, condition, then, otherwise, stack, named);
                 }
                 syn::Node::If { span, keep, condition, written, then, otherwise, comments: _ } => {
-                    let mut cx = self.cx(Site::Component(component));
-                    let condition = self.condition(&mut cx, condition, Condition::View);
-                    let then = self.side(component, *span, then, stack, named, Held::Side);
-                    let otherwise = match otherwise {
-                        Some(otherwise) => self.side(component, otherwise.span, &otherwise.nodes, stack, named, Held::Side).map(Some),
-                        None => Some(None),
-                    };
-                    if let (Some(then), Some(otherwise)) = (then, otherwise) {
-                        if *keep
-                            && (matches!(then.as_ref(), ViewNode::Children { .. })
-                                || otherwise.as_deref().is_some_and(|arm| matches!(arm, ViewNode::Children { .. })))
-                        {
-                            let file = self.site_file(Site::Component(component));
-                            let message = format!(
-                                "`{0} {1}` cannot directly wrap `{2}`: wrap `{2}` in a container element or use `{1}`",
-                                words::KEEP, words::IF, words::CHILDREN
-                            );
-                            self.refuse(file, *span, ids::VIEW_IF_ONE_ELEMENT, message, ids::VIEW_IF_ONE_ELEMENT.remedy());
-                        } else {
-                            // The condition's words, copied once.
-                            self.meter.charge(written.len());
-                            out.push(ViewNode::If { span: *span, keep: *keep, condition, written: written.clone(), then, otherwise });
-                        }
-                    }
+                    self.view_if_into(component, *span, *keep, condition, written, then, otherwise.as_ref(), stack, named, &mut out);
                 }
                 syn::Node::For { .. } if held == Held::Paragraph => {
                     let file = self.site_file(Site::Component(component));
@@ -1207,36 +1157,10 @@ impl<'a> Checker<'a> {
                     self.stack_outside_root(file, *span, &item.text);
                 }
                 syn::Node::Match { span, value, written, cases, broken, chooser, comments: _ } => {
-                    let before = self.refusals.len();
-                    let checked = self.view_match(component, *span, value, written, cases, *broken, chooser, stack, named);
-                    if held == Held::Paragraph {
-                        if self.refusals.len() == before {
-                            let file = self.site_file(Site::Component(component));
-                            self.paragraph_holds(file, node);
-                        }
-                    } else if let Some(checked) = checked {
-                        out.push(checked);
-                    }
+                    self.view_match_into(component, node, *span, value, written, cases, *broken, chooser, stack, held, named, &mut out);
                 }
                 syn::Node::For { span, item, index, list, attributes, body, comments: _ } => {
-                    let outside = match held {
-                        Held::Element | Held::Paragraph => None,
-                        Held::Top => Some("the top of this view"),
-                        Held::Side | Held::ElseIf => Some("a side of an `if`"),
-                        Held::Case => Some("a case of a `match`"),
-                    };
-                    let file = self.site_file(Site::Component(component));
-                    if let Some(outside) = outside {
-                        let message = format!("this `{0}` is {outside}, and the rows of a `{0}` sit inside the element that holds it", words::FOR);
-                        self.refuse(file, for_word(*span), ids::FOR_OUTSIDE_ELEMENT, message, ids::FOR_OUTSIDE_ELEMENT.remedy());
-                    } else if stack {
-                        let message = format!("this `{}` is in a `{}`, and its rows follow one another", words::FOR, words::STACK);
-                        self.refuse(file, for_word(*span), ids::FOR_IN_STACK, message, ids::FOR_IN_STACK.remedy());
-                    }
-                    let row = self.for_node(component, ForLine { span: *span, item, index: index.as_ref(), list, attributes, body }, stack, named);
-                    if let (None, Some(row)) = (outside, row) {
-                        out.push(ViewNode::For(row));
-                    }
+                    self.view_for_into(component, *span, item, index.as_ref(), list, attributes, body, stack, held, named, &mut out);
                 }
             }
         }
@@ -1245,6 +1169,168 @@ impl<'a> Checker<'a> {
             self.in_conditional_branch = self.in_conditional_branch.saturating_sub(1);
         }
         out
+    }
+
+    #[inline(never)]
+    fn view_paragraph_element(&mut self, component: usize, node: &'a syn::Node, element: &'a syn::Element, stack: bool, named: &mut Named<'a>, out: &mut Vec<ViewNode>) {
+        if element.tag.text == words::TEXT {
+            self.run_of = self.paragraph.clone();
+            self.element(component, element, stack, false, false, named, out);
+        } else if words::TAGS.contains(&element.tag.text.as_str()) || self.library_tag_of(component, element).is_some() { // unmetered: a fixed list of words
+            let file = self.site_file(Site::Component(component));
+            self.paragraph_holds(file, node);
+            self.refused_tag_id(element, named);
+        } else {
+            let mut probe = Vec::new();
+            self.element(component, element, stack, false, false, named, &mut probe);
+            if !probe.is_empty() {
+                let file = self.site_file(Site::Component(component));
+                self.paragraph_holds(file, node);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn view_select_non_option(&mut self, component: usize, element: &'a syn::Element, named: &mut Named<'a>) {
+        let file = self.site_file(Site::Component(component));
+        let message = format!("`{}` cannot appear inside a `{}`: only `{}` elements (or `if`, `match` or `for` holding them) go inside a `{}`", element.tag.text, words::SELECT, words::OPTION, words::SELECT);
+        self.refuse(file, element.tag.span, ids::CONTROL_CHILDREN, message, ids::CONTROL_CHILDREN.remedy());
+        self.refused_tag_id(element, named);
+    }
+
+    #[inline(never)]
+    fn view_chain_into(&mut self, component: usize, span: Span, node: &'a syn::Node, stack: bool, named: &mut Named<'a>, out: &mut Vec<ViewNode>) {
+        if let Some(node) = self.view_chain(component, span, node, stack, named) {
+            out.push(node);
+        }
+    }
+
+    #[inline(never)]
+    fn view_keep_else_if(
+        &mut self,
+        component: usize,
+        span: Span,
+        condition: &'a syn::Expr,
+        then: &'a [syn::Node],
+        otherwise: &'a syn::Nodes,
+        stack: bool,
+        named: &mut Named<'a>,
+    ) {
+        let mut cx = self.cx(Site::Component(component));
+        let _ = self.condition(&mut cx, condition, Condition::View);
+        let _ = self.side(component, span, then, stack, named, Held::Side);
+        let file = self.site_file(Site::Component(component));
+        let message = format!(
+            "`{0} {1}` does not take `{2} {1}`: write `{0} {1}` with at most a single `{2}` branch",
+            words::KEEP, words::IF, words::ELSE
+        );
+        self.refuse(file, otherwise.span, ids::VIEW_IF_ONE_ELEMENT, message, ids::VIEW_IF_ONE_ELEMENT.remedy());
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn view_if_into(
+        &mut self,
+        component: usize,
+        span: Span,
+        keep: bool,
+        condition: &'a syn::Expr,
+        written: &'a str,
+        then: &'a [syn::Node],
+        otherwise: Option<&'a syn::Nodes>,
+        stack: bool,
+        named: &mut Named<'a>,
+        out: &mut Vec<ViewNode>,
+    ) {
+        let mut cx = self.cx(Site::Component(component));
+        let condition = self.condition(&mut cx, condition, Condition::View);
+        let then = self.side(component, span, then, stack, named, Held::Side);
+        let otherwise = match otherwise {
+            Some(otherwise) => self.side(component, otherwise.span, &otherwise.nodes, stack, named, Held::Side).map(Some),
+            None => Some(None),
+        };
+        if let (Some(then), Some(otherwise)) = (then, otherwise) {
+            if keep
+                && (matches!(then.as_ref(), ViewNode::Children { .. })
+                    || otherwise.as_deref().is_some_and(|arm| matches!(arm, ViewNode::Children { .. })))
+            {
+                let file = self.site_file(Site::Component(component));
+                let message = format!(
+                    "`{0} {1}` cannot directly wrap `{2}`: wrap `{2}` in a container element or use `{1}`",
+                    words::KEEP, words::IF, words::CHILDREN
+                );
+                self.refuse(file, span, ids::VIEW_IF_ONE_ELEMENT, message, ids::VIEW_IF_ONE_ELEMENT.remedy());
+            } else {
+                // The condition's words, copied once.
+                self.meter.charge(written.len());
+                out.push(ViewNode::If { span, keep, condition, written: written.to_string(), then, otherwise });
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn view_match_into(
+        &mut self,
+        component: usize,
+        node: &'a syn::Node,
+        span: Span,
+        value: &'a syn::Expr,
+        written: &'a str,
+        cases: &'a [syn::NodeCase],
+        broken: bool,
+        chooser: &'a syn::Chooser,
+        stack: bool,
+        held: Held,
+        named: &mut Named<'a>,
+        out: &mut Vec<ViewNode>,
+    ) {
+        let before = self.refusals.len();
+        let checked = self.view_match(component, span, value, written, cases, broken, chooser, stack, named);
+        if held == Held::Paragraph {
+            if self.refusals.len() == before {
+                let file = self.site_file(Site::Component(component));
+                self.paragraph_holds(file, node);
+            }
+        } else if let Some(checked) = checked {
+            out.push(checked);
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn view_for_into(
+        &mut self,
+        component: usize,
+        span: Span,
+        item: &'a syn::Name,
+        index: Option<&'a syn::Name>,
+        list: &'a syn::Expr,
+        attributes: &'a [syn::Attribute],
+        body: &'a [syn::Node],
+        stack: bool,
+        held: Held,
+        named: &mut Named<'a>,
+        out: &mut Vec<ViewNode>,
+    ) {
+        let outside = match held {
+            Held::Element | Held::Paragraph => None,
+            Held::Top => Some("the top of this view"),
+            Held::Side | Held::ElseIf => Some("a side of an `if`"),
+            Held::Case => Some("a case of a `match`"),
+        };
+        let file = self.site_file(Site::Component(component));
+        if let Some(outside) = outside {
+            let message = format!("this `{0}` is {outside}, and the rows of a `{0}` sit inside the element that holds it", words::FOR);
+            self.refuse(file, for_word(span), ids::FOR_OUTSIDE_ELEMENT, message, ids::FOR_OUTSIDE_ELEMENT.remedy());
+        } else if stack {
+            let message = format!("this `{}` is in a `{}`, and its rows follow one another", words::FOR, words::STACK);
+            self.refuse(file, for_word(span), ids::FOR_IN_STACK, message, ids::FOR_IN_STACK.remedy());
+        }
+        let row = self.for_node(component, ForLine { span, item, index, list, attributes, body }, stack, named);
+        if let (None, Some(row)) = (outside, row) {
+            out.push(ViewNode::For(row));
+        }
     }
 
     /// A view's `if` with `else if` lines, written at `span` (`node`): one
@@ -1710,6 +1796,11 @@ impl<'a> Checker<'a> {
             decl.shader_paint = child_paint;
         }
         self.element_after_children(file, tag, refused_shown, &decl);
+        Self::push_element(out, decl);
+    }
+
+    #[inline(never)]
+    fn push_element(out: &mut Vec<ViewNode>, decl: Box<ElementDecl>) {
         out.push(ViewNode::Element(*decl));
     }
 
