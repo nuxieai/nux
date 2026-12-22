@@ -285,12 +285,7 @@ impl<K, V> CompactMapInner<K, V> {
     fn release_slot(&mut self, slot: u32) -> Option<V> {
         let idx = usize::try_from(slot).ok()?;
         let value = self.slots.get_mut(idx)?.take()?;
-        if self.index.is_empty() {
-            self.slots.clear();
-            self.free.clear();
-        } else {
-            push_free(&mut self.free, slot);
-        }
+        push_free(&mut self.free, slot);
         Some(value)
     }
 }
@@ -584,10 +579,6 @@ impl<K: Ord, V> CompactMap<K, V> {
                 false
             }
         });
-        if inner.index.is_empty() {
-            inner.slots.clear();
-            inner.free.clear();
-        }
     }
 
     #[inline]
