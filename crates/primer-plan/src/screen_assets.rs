@@ -784,17 +784,21 @@ impl Plan {
             stop_early,
             has_non_read: initial_non_read,
             malformed: false,
-            server_read_mask: vec![false; t.reads.len()],
+            server_read_mask: if stop_early {
+                Vec::new()
+            } else {
+                vec![false; t.reads.len()]
+            },
             worklist: Vec::new(),
             visited_codes: BTreeMap::new(),
-            visited_reads: vec![false; t.reads.len()],
-            visited_derives: vec![false; t.derives.len()],
-            visited_actions: vec![false; t.actions.len()],
-            visited_routes: vec![false; t.routes.len()],
-            visited_stack_routes: vec![false; t.stack_routes.len()],
+            visited_reads: Vec::new(),
+            visited_derives: Vec::new(),
+            visited_actions: Vec::new(),
+            visited_routes: Vec::new(),
+            visited_stack_routes: Vec::new(),
             visited_all_stack_routes: false,
-            mutation_has_server_sender: vec![false; t.mutations.len()],
-            mutation_has_malformed_sender: vec![false; t.mutations.len()],
+            mutation_has_server_sender: Vec::new(),
+            mutation_has_malformed_sender: Vec::new(),
             sync_startup_sources: Vec::new(),
             eligible_tasks: Vec::new(),
         };
@@ -1566,12 +1570,26 @@ impl EntryDepScan<'_> {
         future_time_of_day_resources: &[bool],
     ) -> Result<(), ()> {
         let t = self.t;
-        for (read_idx, read_row) in t.reads.iter().enumerate() {
+        // Check all declared read sources before allocating any traversal masks
+        // so `entry_requires_server_answers` exits with zero heap allocations
+        // when any declared read is server-backed or malformed.
+        for read_idx in 0..t.reads.len() {
             let Ok(read_u32) = u32::try_from(read_idx) else {
                 self.mark_malformed()?;
                 continue;
             };
             self.check_read_source(ReadId(read_u32), read_idx)?;
+        }
+
+        self.visited_reads.resize(t.reads.len(), false);
+        self.visited_derives.resize(t.derives.len(), false);
+        self.visited_actions.resize(t.actions.len(), false);
+        self.visited_routes.resize(t.routes.len(), false);
+        self.visited_stack_routes.resize(t.stack_routes.len(), false);
+        self.mutation_has_server_sender.resize(t.mutations.len(), false);
+        self.mutation_has_malformed_sender.resize(t.mutations.len(), false);
+
+        for (read_idx, read_row) in t.reads.iter().enumerate() {
             self.visit_read_row(read_idx, read_row);
         }
 
