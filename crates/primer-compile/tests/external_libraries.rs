@@ -1756,6 +1756,7 @@ theme
 
 style Base
   padding = 12
+  background-color = \"secret_ink\"
 
 export style Card from Base
   border-radius = 8

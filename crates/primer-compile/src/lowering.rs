@@ -337,7 +337,7 @@ impl Lowering {
             ));
         }
 
-        let (preamble, font_assets) = self.probe_preamble(snap, &file_path);
+        let (preamble, aux_files, font_assets) = self.probe_preamble(snap, &file_path);
         let wrapper_tag = if parent_is_stack { words::STACK } else { "column" };
         let mut probe_src = preamble;
         probe_src.push_str(
@@ -377,7 +377,12 @@ impl Lowering {
         }
 
         let (assets, drawings) = build_probe_assets(snap, &font_assets);
-        let probe_checked = check_in(&[("_lowering.pr", &probe_src)], &assets, &drawings, "_lowering.pr")?;
+        let mut check_files: Vec<(&str, &str)> = Vec::with_capacity(1 + aux_files.len());
+        check_files.push(("_lowering.pr", &probe_src));
+        for (name, src) in &aux_files {
+            check_files.push((*name, src.as_str()));
+        }
+        let probe_checked = check_in(&check_files, &assets, &drawings, "_lowering.pr")?;
         let probe_comp = probe_checked.components.iter().find(|c| c.name.text == "_LoweringNew").ok_or_else(|| {
             refuse(ids::SYNTAX_EXPECTED, &file_path, comp.span, "probe produced no component".to_owned())
         })?;
@@ -442,7 +447,7 @@ impl Lowering {
             ));
         }
 
-        let (preamble, font_assets) = self.probe_preamble(snap, &file_path);
+        let (preamble, _aux_files, font_assets) = self.probe_preamble(snap, &file_path);
         let probe_src = build_element_probe_source(&preamble, parent_is_stack, &dedented);
         let parsed = read(&probe_src);
         if let Some(first) = parsed.refusals.first() {
@@ -780,7 +785,7 @@ impl Lowering {
             .or_else(|| orig_checked.map(|_| "radio".to_owned()));
 
         // Build the single-element probe file with theme, fonts, and visible styles.
-        let (preamble, font_assets) = self.probe_preamble(snap, &file_path);
+        let (preamble, aux_files, font_assets) = self.probe_preamble(snap, &file_path);
         let wrapper_tag = if located.parent_is_stack { words::STACK } else { "column" };
         let mut probe_src = preamble;
         probe_src.push_str(
@@ -946,7 +951,12 @@ impl Lowering {
         }
 
         let (assets, drawings) = build_probe_assets(snap, &font_assets);
-        let probe_checked = check_in(&[("_lowering.pr", &probe_src)], &assets, &drawings, "_lowering.pr")?;
+        let mut check_files: Vec<(&str, &str)> = Vec::with_capacity(1 + aux_files.len());
+        check_files.push(("_lowering.pr", &probe_src));
+        for (name, src) in &aux_files {
+            check_files.push((*name, src.as_str()));
+        }
+        let probe_checked = check_in(&check_files, &assets, &drawings, "_lowering.pr")?;
         let probe_comp = probe_checked.components.iter().find(|c| c.name.text == "_LoweringEdit").ok_or_else(|| {
             refuse(ids::SYNTAX_EXPECTED, &file_path, orig.span, "probe produced no component".to_owned())
         })?;
@@ -1313,9 +1323,18 @@ impl Lowering {
     }
 
     /// Builds the `theme`, `font`, and `style` preamble visible to `file_path`,
-    /// returning `(preamble_source, font_asset_paths)`.
-    fn probe_preamble(&self, snap: &Snapshot, file_path: &str) -> (String, Vec<String>) {
+    /// returning `(preamble_source, aux_probe_files, font_asset_paths)`.
+    ///
+    /// When the program has a `theme` that is NOT visible in `file_path` (for
+    /// example a private `theme` inside an imported package), already-checked
+    /// styles are placed in an auxiliary `_lowering_styles.pr` module alongside
+    /// the unexported `theme` and brought into `_lowering.pr` with `use ...`:
+    /// imported styles keep access to their defining scope's private theme
+    /// tokens while newly authored edits in `_lowering.pr` still fail closed on
+    /// private tokens.
+    fn probe_preamble(&self, snap: &Snapshot, file_path: &str) -> (String, Vec<(&'static str, String)>, Vec<String>) {
         let mut out = String::new();
+        let mut aux_files: Vec<(&'static str, String)> = Vec::new();
         let file_id = snap
             .program
             .files
@@ -1323,27 +1342,53 @@ impl Lowering {
             .position(|f| !f.is_library() && f.path == file_path)
             .map(checked::FileId);
         let theme_visible = file_id.is_some_and(|fid| snap.program.theme_visible_files.contains(&fid));
-        if theme_visible && !snap.program.tokens.is_empty() {
-            out.push_str("theme\n");
+        let theme_src = if !snap.program.tokens.is_empty() {
+            let mut t = String::from("theme\n");
             for token in &snap.program.tokens {
-                out.push_str("  ");
-                out.push_str(&token.name.text);
-                out.push_str(" = ");
+                t.push_str("  ");
+                t.push_str(&token.name.text);
+                t.push_str(" = ");
                 match &token.colors.dark {
                     Some(dark) => {
-                        out.push_str("\"light-dark(");
-                        out.push_str(&token.colors.light);
-                        out.push_str(", ");
-                        out.push_str(dark);
-                        out.push_str(")\"\n");
+                        t.push_str("\"light-dark(");
+                        t.push_str(&token.colors.light);
+                        t.push_str(", ");
+                        t.push_str(dark);
+                        t.push_str(")\"\n");
                     }
                     None => {
-                        out.push_str(&token.colors.light);
-                        out.push('\n');
+                        t.push_str(&token.colors.light);
+                        t.push('\n');
                     }
                 }
             }
-            out.push('\n');
+            t.push('\n');
+            Some(t)
+        } else {
+            None
+        };
+
+        let (style_names, styles) = collect_visible_styles(&snap.program, file_id);
+        let isolate_private_theme = !theme_visible && theme_src.is_some() && !style_names.is_empty();
+        if isolate_private_theme {
+            // `use` lines must appear at the top of `_lowering.pr`.
+            out.push_str("use ");
+            out.push_str(&style_names.join(", "));
+            out.push_str(" from \"_lowering_styles\"\n\n");
+
+            let mut aux = theme_src.unwrap_or_default();
+            for (is_exported, style_src) in &styles {
+                if *is_exported {
+                    aux.push_str("export ");
+                }
+                aux.push_str(style_src);
+                aux.push_str("\n\n");
+            }
+            aux_files.push(("_lowering_styles.pr", aux));
+        } else if theme_visible
+            && let Some(t) = theme_src
+        {
+            out.push_str(&t);
         }
 
         // Fonts are visible across the folder.
@@ -1365,16 +1410,14 @@ impl Lowering {
             }
         }
 
-        // Styles visible in `file_path` (local, imported, external package,
-        // re-exported, and aliased), backed directly by the checker's resolved
-        // `StyleId` graph so bases never collide with local aliases.
-        let styles = collect_visible_styles(&snap.program, file_id);
-        for style_src in styles {
-            out.push_str(&style_src);
-            out.push_str("\n\n");
+        if !isolate_private_theme {
+            for (_, style_src) in styles {
+                out.push_str(&style_src);
+                out.push_str("\n\n");
+            }
         }
 
-        (out, font_assets)
+        (out, aux_files, font_assets)
     }
 
     /// Returns `target` first, followed by every other element in the same
@@ -1403,64 +1446,76 @@ impl Lowering {
     }
 }
 
-fn collect_visible_styles(program: &Checked, file_id: Option<checked::FileId>) -> Vec<String> {
+/// Returns `(exported_local_names, Vec<(is_binding_export, style_source)>)`
+/// using an iterative parent-first walk so arbitrarily deep inheritance chains
+/// never recurse on the call stack.
+fn collect_visible_styles(program: &Checked, file_id: Option<checked::FileId>) -> (Vec<String>, Vec<(bool, String)>) {
     let Some(fid) = file_id else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Some(bindings) = program.file_styles.get(fid.0) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut reserved: BTreeSet<String> = bindings.iter().map(|(name, _)| name.clone()).collect();
     let mut base_names: BTreeMap<usize, String> = BTreeMap::new();
-    let mut visiting: BTreeSet<usize> = BTreeSet::new();
-    let mut out: Vec<String> = Vec::new();
+    let mut exported_names: Vec<String> = Vec::new();
+    let mut out: Vec<(bool, String)> = Vec::new();
 
-    fn ensure_base(
-        program: &Checked,
-        style_id: usize,
-        reserved: &mut BTreeSet<String>,
-        base_names: &mut BTreeMap<usize, String>,
-        visiting: &mut BTreeSet<usize>,
-        out: &mut Vec<String>,
-    ) -> Option<String> {
-        if let Some(existing) = base_names.get(&style_id) {
+    let ensure_base_iter = |root_base: usize,
+                            reserved: &mut BTreeSet<String>,
+                            base_names: &mut BTreeMap<usize, String>,
+                            out: &mut Vec<(bool, String)>|
+     -> Option<String> {
+        if let Some(existing) = base_names.get(&root_base) {
             return Some(existing.clone());
         }
-        if !visiting.insert(style_id) {
-            return None;
+        let mut chain: Vec<usize> = Vec::new();
+        let mut seen: BTreeSet<usize> = BTreeSet::new();
+        let mut cur = Some(root_base);
+        while let Some(id) = cur {
+            if base_names.contains_key(&id) || !seen.insert(id) {
+                break;
+            }
+            let Some(style) = program.probe_styles.get(id) else {
+                break;
+            };
+            chain.push(id);
+            cur = style.base;
         }
-        let style = program.probe_styles.get(style_id)?;
-        let parent_name = style
-            .base
-            .and_then(|parent_id| ensure_base(program, parent_id, reserved, base_names, visiting, out));
-        visiting.remove(&style_id);
-        let mut synthetic = format!("__nux_probe_base_{style_id}");
-        while !reserved.insert(synthetic.clone()) {
-            synthetic.push('_');
+        for id in chain.into_iter().rev() {
+            let Some(style) = program.probe_styles.get(id) else {
+                continue;
+            };
+            let parent_name = style.base.and_then(|parent_id| base_names.get(&parent_id).cloned());
+            let mut synthetic = format!("__nux_probe_base_{id}");
+            while !reserved.insert(synthetic.clone()) {
+                synthetic.push('_');
+            }
+            let header = match parent_name {
+                Some(base) => format!("style {synthetic} from {base}"),
+                None => format!("style {synthetic}"),
+            };
+            out.push((false, format!("{header}{}", style.body)));
+            base_names.insert(id, synthetic);
         }
-        let header = match parent_name {
-            Some(base) => format!("style {synthetic} from {base}"),
-            None => format!("style {synthetic}"),
-        };
-        out.push(format!("{header}{}", style.body));
-        base_names.insert(style_id, synthetic.clone());
-        Some(synthetic)
-    }
+        base_names.get(&root_base).cloned()
+    };
 
     for (local_name, style_id) in bindings {
         let Some(style) = program.probe_styles.get(*style_id) else {
             continue;
         };
-        let parent_name = style.base.and_then(|parent_id| {
-            ensure_base(program, parent_id, &mut reserved, &mut base_names, &mut visiting, &mut out)
-        });
+        let parent_name = style
+            .base
+            .and_then(|parent_id| ensure_base_iter(parent_id, &mut reserved, &mut base_names, &mut out));
         let header = match parent_name {
             Some(base) => format!("style {local_name} from {base}"),
             None => format!("style {local_name}"),
         };
-        out.push(format!("{header}{}", style.body));
+        exported_names.push(local_name.clone());
+        out.push((true, format!("{header}{}", style.body)));
     }
-    out
+    (exported_names, out)
 }
 
 fn strip_nux_suffix(path: &str) -> &str {
