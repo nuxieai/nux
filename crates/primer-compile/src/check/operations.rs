@@ -406,7 +406,14 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     break 'outer;
                 }
                 let exprs: Vec<&OperationExpr> = match step {
-                    OperationStep::Call { args, .. } => {
+                    OperationStep::Call { bind, args, .. } => {
+                        if bind.is_empty()
+                            || bind.len() > MAX_OPERATION_NAME_BYTES
+                            || is_forbidden_operation_key(bind)
+                        {
+                            err_msg = Some(format!("invalid lowered call binding `{bind}`"));
+                            break 'outer;
+                        }
                         host_calls = host_calls.saturating_add(1);
                         if host_calls > MAX_OPERATION_HOST_CALLS {
                             err_msg = Some(format!(
@@ -416,7 +423,17 @@ impl<'c, 'a> LowerState<'c, 'a> {
                         }
                         self.checker.meter.each(args).collect()
                     }
-                    OperationStep::Let { value, .. } | OperationStep::Return { value } => {
+                    OperationStep::Let { bind, value } => {
+                        if bind.is_empty()
+                            || bind.len() > MAX_OPERATION_NAME_BYTES
+                            || is_forbidden_operation_key(bind)
+                        {
+                            err_msg = Some(format!("invalid lowered let binding `{bind}`"));
+                            break 'outer;
+                        }
+                        vec![value]
+                    }
+                    OperationStep::Return { value } => {
                         vec![value]
                     }
                     OperationStep::If {
@@ -875,6 +892,15 @@ impl<'c, 'a> LowerState<'c, 'a> {
                 Read::Resource(res_id) => {
                     let res = self.checker.resources.get(res_id.0)?;
                     let name = res.syntax.name.text.clone();
+                    if name.len() > MAX_OPERATION_NAME_BYTES {
+                        self.fail(
+                            expr.span,
+                            format!(
+                                "resource `{name}` exceeds maximum identifier length of {MAX_OPERATION_NAME_BYTES} bytes"
+                            ),
+                        );
+                        return None;
+                    }
                     if is_forbidden_operation_key(&name) {
                         self.fail(
                             expr.span,
@@ -885,12 +911,22 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     Some(OperationExpr::Var { name, path: None })
                 }
                 Read::Value { of, value } => {
+                    let member_len = self
+                        .checker
+                        .sets
+                        .get(of.set)
+                        .and_then(|s| s.members.get(*value))?
+                        .len();
+                    if !self.charge_expr_budget(expr.span, 0, member_len) {
+                        return None;
+                    }
                     let member = self
                         .checker
                         .sets
                         .get(of.set)
-                        .and_then(|s| s.members.get(*value))?;
-                    Some(OperationExpr::String(member.clone()))
+                        .and_then(|s| s.members.get(*value))?
+                        .clone();
+                    Some(OperationExpr::String(member))
                 }
                 Read::Matched(id) => {
                     if ctx.item_id == Some(*id) {
@@ -1455,8 +1491,12 @@ fn append_path(base: OperationExpr, field: &str) -> Option<OperationExpr> {
 }
 
 fn sanitize_var_base(raw: &str) -> String {
+    const MAX_SANITIZED_BASE: usize = 48;
     let mut out = String::new();
-    for ch in raw.chars() { // unmetered: one identifier <= MAX_NAME_BYTES
+    for ch in raw.chars() { // unmetered: capped at MAX_SANITIZED_BASE <= 48 ASCII bytes
+        if out.len() >= MAX_SANITIZED_BASE {
+            break;
+        }
         if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' {
             out.push(ch);
         } else if ch.is_ascii_uppercase() {

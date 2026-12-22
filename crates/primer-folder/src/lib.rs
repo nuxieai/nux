@@ -2287,5 +2287,73 @@ component App
 "#
         );
         assert!(matches!(compile_main(&long_param_src), Compiled::Refused(_)));
+
+        // 10. Repeated large enum literals (even through an unused helper arg) must hit the IR byte cap.
+        let big_enum = "e".repeat(4_096);
+        let repeat_80_enum = (0..80).map(|_| "big_enum_val()").collect::<Vec<_>>().join(", ");
+        let dup_enum_src = format!(
+            r#"shape Out
+  ok: boolean
+
+fn big_enum_val(): enum<"{big_enum}"> = "{big_enum}"
+fn drop_list(xs: enum<"{big_enum}">[]): boolean = true
+
+export operation bloat_enum(): Out
+  Out(ok=drop_list(xs=[{repeat_80_enum}]))
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#
+        );
+        assert!(
+            matches!(compile_main(&dup_enum_src), Compiled::Refused(_)),
+            "repeated 4 KiB enum literal must hit IR byte cap"
+        );
+
+        // 11. A 65-character local `let` binding lowers to a bounded <= 64-byte identifier.
+        let long_local = "v".repeat(65);
+        let long_local_src = format!(
+            r#"shape Out
+  n: number
+
+export operation ok_long_local(x: number): Out
+  let {long_local} = x + 1
+  Out(n={long_local})
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#
+        );
+        match compile_main(&long_local_src) {
+            Compiled::Built(built) => {
+                let prog = &built.exported_operations.programs[0];
+                let primer_plan::OperationStep::Let { bind, .. } = &prog.steps[0] else {
+                    panic!("expected Let step");
+                };
+                assert!(bind.len() <= primer_plan::MAX_OPERATION_NAME_BYTES, "bind too long: {bind}");
+                match OperationMachine::start(
+                    prog,
+                    op_obj(vec![("x", OpValue::Number(41.0))]),
+                    BTreeMap::new(),
+                    OperationLimits::default(),
+                ) {
+                    OperationOutcome::Returned { canonical_json, .. } => {
+                        assert_eq!(canonical_json, "{\"n\":42}");
+                    }
+                    other => panic!("expected Returned, got {other:?}"),
+                }
+            }
+            Compiled::Refused(r) => {
+                panic!("65-char local let should lower to bounded var, got:\n{}", r.text(&[("main.pr", &long_local_src)]));
+            }
+        }
     }
 }
