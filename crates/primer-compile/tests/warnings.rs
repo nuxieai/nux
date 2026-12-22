@@ -1754,4 +1754,91 @@ component Home
         dead_w.warnings.iter().all(|w| w.id != "target.web_only"),
         "unreachable literal false class branch must not warn: {dead_w:#?}"
     );
+
+    // 5. `checked=true` + conditional `class=(plain ? Plain : Rich)` + harmless inline `box-shadow="none"`
+    //    attributes the warning to `class=`, not the harmless inline attribute.
+    let checked_cond_src = "\
+routes nav
+  home \"/\"
+event client started()
+style Plain
+  opacity=1
+style Rich
+  :checked
+    box-shadow=\"inset 0 1 2 #00000040\"
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state plain = false
+  view
+    column
+      toggle label=\"Enable\" class=(plain ? Plain : Rich) box-shadow=\"none\" checked=true
+      button press=close
+        text \"Close\"
+";
+    let cc_files = [("main.pr", checked_cond_src)];
+    let cc_prog = check_with_options(&cc_files, native, "main").unwrap();
+    let (res, cc_w) = emit_with_warnings(&cc_prog, &cc_files, &HEADER);
+    res.unwrap();
+    let cc_web: Vec<&Warning> = cc_w.warnings.iter().filter(|w| w.id == "target.web_only").collect();
+    assert_eq!(cc_web.len(), 1, "expected 1 warning: {cc_web:#?}");
+    assert_eq!(cc_web[0].at.start.line, 25, "{cc_web:#?}");
+    assert!(
+        checked_cond_src.lines().nth(24).unwrap().get(cc_web[0].at.start.column as usize - 1..cc_web[0].at.end.column as usize - 1)
+            .is_some_and(|s| s.starts_with("class=")),
+        "expected warning on class=, got: {cc_web:#?}"
+    );
+
+    // 6. Inline inset shadow + dynamic `disabled=` + conditional class where one style resets `:disabled`
+    //    to `none` and the other has no `:disabled` emits a single deduplicated warning on the inline shadow.
+    let inherited_disabled_src = "\
+routes nav
+  home \"/\"
+event client started()
+style Plain
+  opacity=1
+style Rich
+  :disabled
+    box-shadow=\"none\"
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state plain = true
+  state blocked = false
+  view
+    column
+      button class=(plain ? Plain : Rich) box-shadow=\"inset 0 1 2 #00000040\" disabled=blocked press=close
+        text \"Go\"
+";
+    let inh_files = [("main.pr", inherited_disabled_src)];
+    let inh_prog = check_with_options(&inh_files, native, "main").unwrap();
+    let (res, inh_w) = emit_with_warnings(&inh_prog, &inh_files, &HEADER);
+    res.unwrap();
+    let inh_web: Vec<&Warning> = inh_w.warnings.iter().filter(|w| w.id == "target.web_only").collect();
+    assert_eq!(inh_web.len(), 1, "inherited inline inset shadow must not emit duplicate warning on class=: {inh_web:#?}");
+    assert!(
+        inherited_disabled_src.lines().nth(25).unwrap().get(inh_web[0].at.start.column as usize - 1..inh_web[0].at.end.column as usize - 1)
+            .is_some_and(|s| s.starts_with("box-shadow=")),
+        "expected single warning on inline box-shadow=, got: {inh_web:#?}"
+    );
 }
