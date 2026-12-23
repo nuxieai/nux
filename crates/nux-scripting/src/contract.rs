@@ -101,6 +101,7 @@ pub enum ScriptMethod {
     Evaluate,
     Transform,
     TransformValue,
+    Interpolate,
     PointerDown,
     PointerMove,
     PointerUp,
@@ -129,6 +130,7 @@ impl ScriptMethod {
             ScriptMethod::Evaluate => "evaluate",
             ScriptMethod::Transform => "transform",
             ScriptMethod::TransformValue => "transformValue",
+            ScriptMethod::Interpolate => "interpolate",
             ScriptMethod::PointerDown => "pointerDown",
             ScriptMethod::PointerMove => "pointerMove",
             ScriptMethod::PointerUp => "pointerUp",
@@ -334,6 +336,7 @@ pub enum ScriptOptionalMethodResult {
 pub enum ScriptInterpolatorMethod {
     Transform,
     TransformValue,
+    Interpolate,
 }
 
 impl ScriptInterpolatorMethod {
@@ -341,6 +344,7 @@ impl ScriptInterpolatorMethod {
         match self {
             Self::Transform => "transform",
             Self::TransformValue => "transformValue",
+            Self::Interpolate => "interpolate",
         }
     }
 }
@@ -752,6 +756,7 @@ pub trait ScriptInstance {
         let script_method = match method {
             ScriptInterpolatorMethod::Transform => ScriptMethod::Transform,
             ScriptInterpolatorMethod::TransformValue => ScriptMethod::TransformValue,
+            ScriptInterpolatorMethod::Interpolate => ScriptMethod::Interpolate,
         };
         let args = args
             .iter()

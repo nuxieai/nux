@@ -1,28 +1,18 @@
-//! Flat Luau scripting table (`ScriptTable`) backed by `nux-luau-vm`.
+//! Flat scripting table (`ScriptTable`) orchestrating host-supplied
+//! [`ExternalScriptBackend`] instances (e.g. `nux-scripting::EngineScriptHost`).
 //!
 //! Supports `ScriptedDrawable` (603), `ScriptedLayout` (637), `ScriptedPathEffect` (640),
 //! `ScriptedTransitionCondition` (647), `ScriptedInterpolator` (972), and `ScriptInput*`
-//! (611/626/627/631):
-//! - Lazily initializes the safe pure-Rust `nux_luau_vm::Vm` ONLY when a script
-//!   asset is loaded (zero startup/per-frame cost for script-free scenes).
-//! - Pre-interns lifecycle method handles (`init`, `advance`, `draw`, `measure`,
-//!   `resize`, `evaluate`, `interpolate`) on instantiation — zero string lookup per frame.
-//! - Enforces a strict per-call instruction step budget via `Vm::set_interrupt` so
-//!   runaway scripts fail safely without hanging a frame.
-//! - Direct `nux_render_api` draw command bridge (`drawRect`, `drawCircle`) with
-//!   zero `mechanical_port` dependency.
+//! (611/626/627/631), managing asset storage, input binding, pointer/wheel capture,
+//! event emission, cursor overrides, and haptic lifecycle while delegating all Luau
+//! execution to the unified host backend.
 
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use nux_kernels::math::mat2d::Mat2D;
 #[cfg(feature = "scripting-luau")]
-use nux_kernels::math::{aabb::Aabb, path_types::PathDirection, raw_path::RawPath};
-#[cfg(feature = "scripting-luau")]
-use nux_luau_vm::{Function, HostError, Limits, Table, Value, Vm};
-#[cfg(feature = "scripting-luau")]
-use nux_render_api::{BlendMode, FillRule, RenderPaintStyle};
+use nux_luau_vm::Limits;
 use nux_render_api::{ColorInt, Factory, Mat2D as RenderMat2D, RenderImage, Renderer};
 
 use crate::compact_map::{
@@ -72,12 +62,12 @@ pub const PROP_SCRIPTED_PATH_EFFECT_ASSET_ID: u16 = 912;
 pub const PROP_SCRIPTED_TRANSITION_ASSET_ID: u16 = 931;
 pub const PROP_SCRIPTED_INTERPOLATOR_ASSET_ID: u16 = 1015;
 
-/// Default instruction-budget cap per single script callback invocation.
+/// Default instruction-budget cap per single `<scene3d>` callback invocation.
 pub const DEFAULT_SCRIPT_STEP_BUDGET: u64 = 500_000;
-/// Default heap memory cap per built-in Luau VM (32 MiB).
+/// Default heap memory cap per `<scene3d>` Luau VM (32 MiB).
 pub const DEFAULT_SCRIPT_VM_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 
-/// Hardened `nux_luau_vm::Limits` shared across `ScriptTable` and `Scene3dTable`.
+/// Hardened `nux_luau_vm::Limits` used by `Scene3dTable`.
 #[cfg(feature = "scripting-luau")]
 pub fn hardened_luau_limits() -> Limits {
     Limits {
@@ -157,33 +147,6 @@ pub enum ScriptInputValue {
     Trigger(u32),
 }
 
-/// Immediate draw command emitted by a `ScriptedDrawable::draw(self, renderer)` callback.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ScriptDrawCmd {
-    Rect {
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        color: ColorInt,
-    },
-    Circle {
-        cx: f32,
-        cy: f32,
-        r: f32,
-        color: ColorInt,
-    },
-    Path {
-        path_id: usize,
-        color: ColorInt,
-        is_stroke: bool,
-        thickness: f32,
-    },
-    ArtboardInstance {
-        instance_id: usize,
-    },
-}
-
 /// Frozen artboard template exposed to Luau `Input<Artboard>` (`ScriptInputArtboard`).
 #[derive(Clone, Debug)]
 pub struct ScriptArtboardTemplate {
@@ -203,38 +166,12 @@ pub enum ScriptError {
     Unsupported,
 }
 
-#[cfg(feature = "scripting-luau")]
-#[cold]
-#[inline(never)]
-fn vm_init_err(err: nux_luau_vm::Error) -> ScriptError {
-    ScriptError::VmInit(format!("{err:?}"))
-}
-
-#[cfg(feature = "scripting-luau")]
-#[cold]
-#[inline(never)]
-fn load_failed_err(err: nux_luau_vm::Error) -> ScriptError {
-    ScriptError::LoadFailed(format!("{err:?}"))
-}
-
-#[cfg(feature = "scripting-luau")]
-#[cold]
-#[inline(never)]
-fn map_vm_err_with(
-    step_counter: &Cell<u64>,
-    step_budget: &Cell<u64>,
-    err: nux_luau_vm::Error,
-) -> ScriptError {
-    if step_counter.get() > step_budget.get() {
-        ScriptError::BudgetExceeded
-    } else {
-        ScriptError::Runtime(format!("{err:?}"))
-    }
-}
-
-/// Optional host-supplied script instance (e.g. `nux-scripting::ScriptVm` with
-/// GPU Canvas Ore, Audio, Image, Font, and security-limit support).
+/// Host-supplied script instance (e.g. `nux-scripting::EngineScriptHost` with
+/// full 2D Canvas, GPU Canvas Ore, Audio, Image, Font, and security-limit support).
 pub trait ExternalScriptInstance {
+    fn read_number_field(&self, _name: &str) -> Option<f64> {
+        None
+    }
     fn set_number(&mut self, name: &str, value: f64);
     fn set_bool(&mut self, name: &str, value: bool);
     fn set_string(&mut self, name: &str, value: &str);
@@ -298,6 +235,10 @@ pub trait ExternalScriptInstance {
     /// Returns `true` when this script defines an `advance(self, dt)` callback.
     fn has_advance_handler(&self) -> bool {
         false
+    }
+    /// Returns `true` when this script defines a `draw(self, renderer)` callback.
+    fn has_draw_handler(&self) -> bool {
+        true
     }
     /// Returns `true` when this script defines at least one pointer handler
     /// (`pointerDown`, `pointerMove`, `pointerUp`, or `pointerCancel`/`pointerExit`).
@@ -369,22 +310,6 @@ struct ScriptAsset {
     bytecode: Vec<u8>,
 }
 
-#[cfg(feature = "scripting-luau")]
-struct PreInternedMethods {
-    self_table: Table,
-    advance: Option<Function>,
-    draw: Option<Function>,
-    measure: Option<Function>,
-    resize: Option<Function>,
-    evaluate: Option<Function>,
-    interpolate: Option<Function>,
-    pointer_down: Option<Function>,
-    pointer_move: Option<Function>,
-    pointer_up: Option<Function>,
-    pointer_cancel: Option<Function>,
-    pointer_wheel: Option<Function>,
-}
-
 /// One live script node instance in [`ScriptTable`].
 pub struct ScriptEntry {
     pub alive: bool,
@@ -403,13 +328,8 @@ pub struct ScriptEntry {
     pub pixel_ratio_dirty: bool,
     pub last_owes_time: bool,
     pub needs_advance: bool,
-    size_cell: Rc<Cell<(f32, f32)>>,
-    #[cfg(feature = "scripting-luau")]
-    builtin_haptics: Rc<RefCell<Vec<ScriptHapticRequest>>>,
     pub inputs: nux_render_api::compact_hash_map::CompactStringHashMap<ScriptInputValue>,
     video_inputs: CompactStringHashMap<Rc<RefCell<ScriptVideoBridge>>>,
-    #[cfg(feature = "scripting-luau")]
-    methods: Option<PreInternedMethods>,
     external: Option<Box<dyn ExternalScriptInstance>>,
     pub last_error: Option<ScriptError>,
 }
@@ -433,13 +353,8 @@ impl ScriptEntry {
             pixel_ratio_dirty: false,
             last_owes_time: false,
             needs_advance: false,
-            size_cell: Rc::new(Cell::new((0.0, 0.0))),
-            #[cfg(feature = "scripting-luau")]
-            builtin_haptics: Rc::new(RefCell::new(Vec::new())),
             inputs: nux_render_api::compact_hash_map::CompactStringHashMap::new(),
             video_inputs: CompactStringHashMap::new(),
-            #[cfg(feature = "scripting-luau")]
-            methods: None,
             external: None,
             last_error: None,
         }
@@ -447,11 +362,7 @@ impl ScriptEntry {
 
     #[inline]
     fn has_any_instance(&self) -> bool {
-        #[cfg(feature = "scripting-luau")]
-        let has_builtin = self.methods.is_some();
-        #[cfg(not(feature = "scripting-luau"))]
-        let has_builtin = false;
-        has_builtin || self.external.is_some()
+        self.external.is_some()
     }
 
     #[inline]
@@ -461,14 +372,9 @@ impl ScriptEntry {
 
     #[inline]
     fn can_advance(&self) -> bool {
-        if let Some(ext) = self.external.as_ref() {
-            return ext.has_advance_handler();
-        }
-        #[cfg(feature = "scripting-luau")]
-        if let Some(methods) = self.methods.as_ref() {
-            return methods.advance.is_some();
-        }
-        false
+        self.external
+            .as_ref()
+            .is_some_and(|ext| ext.has_advance_handler())
     }
 
     /// Returns `true` when this script is live, initialized, and exposes at
@@ -477,17 +383,9 @@ impl ScriptEntry {
         if !self.alive || !self.initialized {
             return false;
         }
-        if let Some(ext) = self.external.as_ref() {
-            return ext.has_pointer_handler();
-        }
-        #[cfg(feature = "scripting-luau")]
-        if let Some(m) = self.methods.as_ref() {
-            return m.pointer_down.is_some()
-                || m.pointer_move.is_some()
-                || m.pointer_up.is_some()
-                || m.pointer_cancel.is_some();
-        }
-        false
+        self.external
+            .as_ref()
+            .is_some_and(|ext| ext.has_pointer_handler())
     }
 
     /// Returns `true` when this script is live, initialized, and exposes a
@@ -496,14 +394,9 @@ impl ScriptEntry {
         if !self.alive || !self.initialized {
             return false;
         }
-        if let Some(ext) = self.external.as_ref() {
-            return ext.has_wheel_handler();
-        }
-        #[cfg(feature = "scripting-luau")]
-        if let Some(m) = self.methods.as_ref() {
-            return m.pointer_wheel.is_some();
-        }
-        false
+        self.external
+            .as_ref()
+            .is_some_and(|ext| ext.has_wheel_handler())
     }
 }
 
@@ -529,32 +422,16 @@ pub struct ScriptAdvanceStats {
     pub owes_time: bool,
 }
 
-/// Flat script runtime backed by a lazily created safe `nux_luau_vm::Vm`
-/// (when built with the `scripting-luau` feature) or an optional host-supplied
-/// [`ExternalScriptBackend`].
+/// Flat script runtime orchestrating a host-supplied [`ExternalScriptBackend`].
 pub struct ScriptTable {
-    #[cfg(feature = "scripting-luau")]
-    vm: Option<Vm>,
     external_backend: Option<Box<dyn ExternalScriptBackend>>,
-    #[cfg(feature = "scripting-luau")]
-    step_counter: Rc<Cell<u64>>,
-    #[cfg(feature = "scripting-luau")]
-    step_budget: Rc<Cell<u64>>,
-    #[cfg(feature = "scripting-luau")]
-    draw_cmds: Rc<RefCell<Vec<ScriptDrawCmd>>>,
-    #[cfg(feature = "scripting-luau")]
-    path_pool: Rc<RefCell<Vec<RawPath>>>,
     artboard_templates: Rc<RefCell<CompactStringHashMap<ScriptArtboardTemplate>>>,
-    #[cfg(feature = "scripting-luau")]
-    artboard_instances: Rc<RefCell<Vec<crate::scene::Scene>>>,
     image_assets: Rc<RefCell<CompactStringHashMap<Rc<dyn RenderImage>>>>,
     image_assets_by_id: Rc<RefCell<CompactU64HashMap<u32, Rc<dyn RenderImage>>>>,
     image_name_owners: CompactStringU32Map<u32>,
     image_id_to_name: CompactU64HashMap<u32, String>,
     video_bridges: CompactU64HashMap<VideoId, Rc<RefCell<ScriptVideoBridge>>>,
     scene_initializer: Option<Rc<dyn Fn(&mut crate::scene::Scene)>>,
-    #[cfg(feature = "scripting-luau")]
-    renderer_table: Option<Table>,
 
     assets: CompactU64HashMap<u32, ScriptAsset>,
     scripts: Vec<ScriptEntry>,
@@ -572,12 +449,7 @@ pub struct ScriptTable {
     pending_nested_haptics: Vec<(ScriptId, Vec<NestedHapticEvent>)>,
     stopped_nested_scripts: CompactU64Set,
     pixel_ratio: f32,
-    pixel_ratio_cell: Rc<Cell<f32>>,
     pointer_modifiers: u8,
-    #[cfg(feature = "scripting-luau")]
-    builtin_emits: Rc<RefCell<Vec<(ScriptId, String, ScriptEventPayload)>>>,
-    #[cfg(feature = "scripting-luau")]
-    builtin_cursor: Rc<RefCell<Option<(ScriptId, Option<CursorStyle>)>>>,
     /// Active captured pointer gestures keyed by `pointer_id`:
     /// `pointer_id -> (script_id, node_idx, last_local_x, last_local_y)`.
     captured_pointers: CompactU64HashMap<i32, (ScriptId, NodeIdx, f32, f32)>,
@@ -587,35 +459,19 @@ pub struct ScriptTable {
     /// Last delivered local position per `(pointer_id, ScriptId)`, tracked
     /// independently of capture ownership so non-captured move/up receive real deltas.
     last_pointer_positions: CompactU64HashMap<(i32, ScriptId), (f32, f32)>,
-    #[cfg(feature = "scripting-luau")]
-    raw_path_scratch: RawPath,
 }
 
 impl ScriptTable {
     pub fn new() -> Self {
         Self {
-            #[cfg(feature = "scripting-luau")]
-            vm: None,
             external_backend: None,
-            #[cfg(feature = "scripting-luau")]
-            step_counter: Rc::new(Cell::new(0)),
-            #[cfg(feature = "scripting-luau")]
-            step_budget: Rc::new(Cell::new(DEFAULT_SCRIPT_STEP_BUDGET)),
-            #[cfg(feature = "scripting-luau")]
-            draw_cmds: Rc::new(RefCell::new(Vec::new())),
-            #[cfg(feature = "scripting-luau")]
-            path_pool: Rc::new(RefCell::new(Vec::new())),
             artboard_templates: Rc::new(RefCell::new(CompactStringHashMap::new())),
-            #[cfg(feature = "scripting-luau")]
-            artboard_instances: Rc::new(RefCell::new(Vec::new())),
             image_assets: Rc::new(RefCell::new(CompactStringHashMap::new())),
             image_assets_by_id: Rc::new(RefCell::new(CompactU64HashMap::new())),
             image_name_owners: CompactStringU32Map::new(),
             image_id_to_name: CompactU64HashMap::new(),
             video_bridges: CompactU64HashMap::new(),
             scene_initializer: None,
-            #[cfg(feature = "scripting-luau")]
-            renderer_table: None,
             assets: CompactU64HashMap::new(),
             scripts: Vec::new(),
             free_scripts: Vec::new(),
@@ -632,17 +488,10 @@ impl ScriptTable {
             pending_nested_haptics: Vec::new(),
             stopped_nested_scripts: CompactU64Set::new(),
             pixel_ratio: 1.0,
-            pixel_ratio_cell: Rc::new(Cell::new(1.0)),
             pointer_modifiers: 0,
-            #[cfg(feature = "scripting-luau")]
-            builtin_emits: Rc::new(RefCell::new(Vec::new())),
-            #[cfg(feature = "scripting-luau")]
-            builtin_cursor: Rc::new(RefCell::new(None)),
             captured_pointers: CompactU64HashMap::new(),
             active_pointers: CompactU64HashSet::new(),
             last_pointer_positions: CompactU64HashMap::new(),
-            #[cfg(feature = "scripting-luau")]
-            raw_path_scratch: RawPath::default(),
         }
     }
 
@@ -679,14 +528,6 @@ impl ScriptTable {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.scripts.is_empty()
-    }
-
-    /// Configure the per-call interrupt step budget (default `500_000`).
-    pub fn set_step_budget(&mut self, max_steps: u64) {
-        #[cfg(feature = "scripting-luau")]
-        self.step_budget.set(max_steps.max(1));
-        #[cfg(not(feature = "scripting-luau"))]
-        let _ = max_steps;
     }
 
     /// Register or update a committed artboard template by name for `ScriptInputArtboard`,
@@ -1190,11 +1031,6 @@ impl ScriptTable {
             let retired_node = s.node;
             s.alive = false;
             s.haptic_owner_id = 0;
-            #[cfg(feature = "scripting-luau")]
-            {
-                s.methods = None;
-                s.builtin_haptics = Rc::new(RefCell::new(Vec::new()));
-            }
             s.external = None;
             s.inputs.clear();
             s.video_inputs.clear();
@@ -1211,16 +1047,6 @@ impl ScriptTable {
             }
             if matches!(self.pending_cursor_override, Some((node, _)) if node == retired_node) {
                 self.pending_cursor_override = Some((retired_node, None));
-            }
-            #[cfg(feature = "scripting-luau")]
-            {
-                self.builtin_emits
-                    .borrow_mut()
-                    .retain(|(sid, ..)| *sid != id);
-                let mut cur = self.builtin_cursor.borrow_mut();
-                if matches!(*cur, Some((sid, _)) if sid == id) {
-                    *cur = None;
-                }
             }
             self.free_scripts.push(id);
         }
@@ -1318,8 +1144,6 @@ impl ScriptTable {
             self.pending_nested_haptics.retain(|(sid, _)| *sid != id);
         }
         if let Some(s) = self.scripts.get_mut(id.as_usize()) {
-            #[cfg(feature = "scripting-luau")]
-            s.builtin_haptics.borrow_mut().clear();
             if s.haptic_owner_id != 0 {
                 self.stopped_haptic_owners.push(s.haptic_owner_id);
             }
@@ -1418,10 +1242,6 @@ impl ScriptTable {
         }
         self.pending_nested_haptics
             .retain(|(_, events)| !events.is_empty());
-        #[cfg(feature = "scripting-luau")]
-        for s in &self.scripts {
-            s.builtin_haptics.borrow_mut().clear();
-        }
     }
 
     /// Iterate `(node, haptic_owner_id)` for every live script entry with an assigned haptic owner.
@@ -1444,7 +1264,6 @@ impl ScriptTable {
             return false;
         }
         self.pixel_ratio = pr;
-        self.pixel_ratio_cell.set(pr);
         for s in &mut self.scripts {
             if !s.alive {
                 continue;
@@ -1547,7 +1366,6 @@ impl ScriptTable {
                 s.solved_width = width;
                 s.solved_height = height;
                 s.staged_size = None;
-                s.size_cell.set((width, height));
             }
         }
     }
@@ -1670,29 +1488,6 @@ impl ScriptTable {
             self.record_haptic_requests(sid, haptics);
             self.record_nested_haptic_events(sid, nested_haptics);
         }
-    }
-
-    #[cfg(feature = "scripting-luau")]
-    fn drain_builtin_side_effects(&mut self) {
-        let raw = std::mem::take(&mut *self.builtin_emits.borrow_mut());
-        for (sid, name, payload) in raw {
-            self.collect_emitted_events(sid, vec![(name, payload)]);
-        }
-        let cursor_opt = self.builtin_cursor.borrow_mut().take();
-        if let Some((sid, cursor)) = cursor_opt {
-            self.record_cursor_override(sid, cursor);
-        }
-    }
-
-    #[cfg(feature = "scripting-luau")]
-    fn drain_builtin_haptics_for(&mut self, sid: ScriptId) {
-        let reqs = self
-            .scripts
-            .get(sid.as_usize())
-            .filter(|s| s.alive)
-            .map(|s| std::mem::take(&mut *s.builtin_haptics.borrow_mut()))
-            .unwrap_or_default();
-        self.record_haptic_requests(sid, reqs);
     }
 
     pub fn alloc_input_slot(&mut self, owner_script: ScriptId, initial: ScriptInputValue) -> u32 {
@@ -1818,11 +1613,6 @@ impl ScriptTable {
             return false;
         }
         s.asset_id = aid;
-        #[cfg(feature = "scripting-luau")]
-        {
-            s.methods = None;
-            s.builtin_haptics = Rc::new(RefCell::new(Vec::new()));
-        }
         s.external = None;
         s.initialized = false;
         s.init_attempted = false;
@@ -1839,7 +1629,7 @@ impl ScriptTable {
     /// initialized (invoked at the end of an `NXCB` batch so all sibling
     /// `ScriptInput*` values are populated before `init(self)` runs).
     pub fn instantiate_pending(&mut self) -> usize {
-        if !cfg!(feature = "scripting-luau") && self.external_backend.is_none() {
+        if self.external_backend.is_none() {
             let mut count = 0usize;
             let mut stopped = Vec::new();
             for (i, s) in self.scripts.iter_mut().enumerate() {
@@ -2079,10 +1869,6 @@ impl ScriptTable {
         let templates = Rc::clone(&self.artboard_templates);
         let images = Rc::clone(&self.image_assets);
         let images_by_id = Rc::clone(&self.image_assets_by_id);
-        #[cfg(feature = "scripting-luau")]
-        let instances = Rc::clone(&self.artboard_instances);
-        #[cfg(feature = "scripting-luau")]
-        let draw_cmds = Rc::clone(&self.draw_cmds);
         let scene_init = self.scene_initializer.clone();
         if let Some(s) = self.scripts.get_mut(id.as_usize()).filter(|s| s.alive) {
             if let ScriptInputValue::Trigger(v) = value {
@@ -2142,147 +1928,22 @@ impl ScriptTable {
                     video_bridge,
                     scene_init.as_ref(),
                 );
-            } else {
-                #[cfg(feature = "scripting-luau")]
-                if let Some(methods) = s.methods.as_ref() {
-                    let tbl = methods.self_table.clone();
-                    if let Some(vm) = self.vm.as_mut() {
-                        let _ = set_table_input(
-                            vm, &tbl, name, &value, &templates, &instances, &draw_cmds,
-                        );
-                    }
-                }
             }
         }
     }
 
     /// Read a numeric field directly from a script's `self` table (useful for state inspection).
-    pub fn read_self_number(&mut self, id: ScriptId, field: &str) -> Option<f64> {
-        #[cfg(feature = "scripting-luau")]
-        {
-            let tbl = self
-                .scripts
-                .get(id.as_usize())
-                .filter(|s| s.alive)
-                .and_then(|s| s.methods.as_ref())
-                .map(|m| m.self_table.clone())?;
-            let vm = self.vm.as_mut()?;
-            tbl.get::<_, f64>(vm, field).ok()
-        }
-        #[cfg(not(feature = "scripting-luau"))]
-        {
-            let _ = (id, field);
-            None
-        }
+    pub fn read_self_number(&self, id: ScriptId, field: &str) -> Option<f64> {
+        self.scripts
+            .get(id.as_usize())
+            .filter(|s| s.alive)
+            .and_then(|s| s.external.as_ref())
+            .and_then(|ext| ext.read_number_field(field))
     }
 
-    #[cfg(feature = "scripting-luau")]
-    fn ensure_vm(&mut self) -> Result<(), ScriptError> {
-        if self.vm.is_some() {
-            return Ok(());
-        }
-        let mut vm = Vm::with_limits(hardened_luau_limits()).map_err(vm_init_err)?;
-        let counter = Rc::clone(&self.step_counter);
-        let budget = Rc::clone(&self.step_budget);
-        vm.set_interrupt(move || {
-            let next = counter.get().saturating_add(1);
-            counter.set(next);
-            if next > budget.get() {
-                Err(HostError::from(nux_luau_vm::Error::Host(
-                    "script step budget exceeded".to_owned(),
-                )))
-            } else {
-                Ok(())
-            }
-        });
-
-        // Store shared VM-scoped state in app_data so all global and renderer
-        // callbacks are stateless `NativeHostFn` function pointers.
-        let path_methods = PathMethods {
-            move_to: vm
-                .create_fn("Path.moveTo", script_path_move_to)
-                .map_err(vm_init_err)?,
-            line_to: vm
-                .create_fn("Path.lineTo", script_path_line_to)
-                .map_err(vm_init_err)?,
-            cubic_to: vm
-                .create_fn("Path.cubicTo", script_path_cubic_to)
-                .map_err(vm_init_err)?,
-            close: vm
-                .create_fn("Path.close", script_path_close)
-                .map_err(vm_init_err)?,
-            reset: vm
-                .create_fn("Path.reset", script_path_reset)
-                .map_err(vm_init_err)?,
-        };
-        vm.set_app_data(ScriptVmHostState {
-            draw_cmds: Rc::clone(&self.draw_cmds),
-            path_pool: Rc::clone(&self.path_pool),
-            path_methods,
-        });
-
-        const RENDERER_FNS: &[(&str, nux_luau_vm::NativeHostFn)] = &[
-            ("drawRect", script_draw_rect),
-            ("drawCircle", script_draw_circle),
-            ("drawPath", script_draw_path),
-        ];
-        const GLOBAL_TABLES: &[(&str, &[(&str, &str, nux_luau_vm::NativeHostFn)])] = &[
-            ("Vector", &[("xy", "Vector.xy", script_vector_xy)]),
-            (
-                "Color",
-                &[
-                    ("rgb", "Color.rgb", script_color_rgb),
-                    ("rgba", "Color.rgba", script_color_rgba),
-                ],
-            ),
-            ("Path", &[("new", "Path.new", script_path_new)]),
-            (
-                "Paint",
-                &[
-                    ("new", "Paint.new", script_paint_new),
-                    ("with", "Paint.with", script_paint_with),
-                ],
-            ),
-        ];
-
-        // Build shared lightweight renderer canvas table (`drawRect`, `drawCircle`, `drawPath`).
-        let renderer_tbl = vm.create_table().map_err(vm_init_err)?;
-        vm.register_fns(&renderer_tbl, RENDERER_FNS)
-            .map_err(vm_init_err)?;
-
-        // Install standard Rive/Nuxie Luau globals (`late`, `Vector`, `Color`, `Path`, `Paint`).
-        let globals = vm.globals().map_err(vm_init_err)?;
-
-        let late_fn = vm.create_fn("late", script_late).map_err(vm_init_err)?;
-        globals.set(&mut vm, "late", late_fn).map_err(vm_init_err)?;
-
-        for &(global_name, entries) in GLOBAL_TABLES {
-            let tbl = vm.create_table().map_err(vm_init_err)?;
-            vm.register_named_fns(&tbl, entries).map_err(vm_init_err)?;
-            globals.set(&mut vm, global_name, tbl).map_err(vm_init_err)?;
-        }
-
-        self.renderer_table = Some(renderer_tbl);
-        self.vm = Some(vm);
-        Ok(())
-    }
-
-    #[cfg(feature = "scripting-luau")]
-    fn reset_budget(&self) {
-        self.step_counter.set(0);
-    }
-
-    #[cfg(feature = "scripting-luau")]
-    #[cold]
-    #[inline(never)]
-    fn map_vm_err(&self, err: nux_luau_vm::Error) -> ScriptError {
-        map_vm_err_with(&self.step_counter, &self.step_budget, err)
-    }
-
-    /// Instantiate a script's Luau chunk, pre-intern all optional method slots,
+    /// Instantiate a script via the host-supplied [`ExternalScriptBackend`],
     /// apply inputs, and invoke `init(self)` if present.
     pub fn instantiate_script(&mut self, id: ScriptId) -> Result<(), ScriptError> {
-        #[cfg(not(feature = "scripting-luau"))]
         if self.external_backend.is_none() {
             let Some(s) = self.scripts.get(id.as_usize()).filter(|s| s.alive) else {
                 return Ok(());
@@ -2299,6 +1960,7 @@ impl ScriptTable {
                 s.initialized = false;
                 s.init_attempted = true;
                 s.pending_reinit = false;
+                s.staged_size = None;
                 s.last_error = Some(ScriptError::Unsupported);
             }
             self.stop_entry_haptics(id);
@@ -2309,11 +1971,8 @@ impl ScriptTable {
             asset_id,
             protocol,
             had_prior_instance,
-            prev_w,
-            prev_h,
             solved_w,
             solved_h,
-            size_cell,
             inputs_snapshot,
             video_snapshot,
         ) = {
@@ -2325,11 +1984,8 @@ impl ScriptTable {
                 s.asset_id,
                 s.protocol,
                 s.has_any_instance(),
-                s.solved_width,
-                s.solved_height,
                 init_w,
                 init_h,
-                Rc::clone(&s.size_cell),
                 s.inputs.clone(),
                 s.video_inputs.clone(),
             )
@@ -2345,313 +2001,124 @@ impl ScriptTable {
             return Err(ScriptError::MissingAsset(asset_id));
         };
 
-        if let Some(mut backend) = self.external_backend.take() {
-            let templates = Rc::clone(&self.artboard_templates);
-            let images = Rc::clone(&self.image_assets);
-            let images_by_id = Rc::clone(&self.image_assets_by_id);
-            let scene_init = self.scene_initializer.clone();
-            let pixel_ratio = self.pixel_ratio;
-            let res = backend
-                .instantiate_with_context(
-                    asset_id,
-                    &name,
-                    &bytecode,
-                    protocol,
-                    solved_w,
-                    solved_h,
-                    pixel_ratio,
-                )
-                .and_then(|mut inst| {
-                    for (k, v) in &inputs_snapshot {
-                        apply_external_input(
-                            inst.as_mut(),
-                            k,
-                            v,
-                            &templates,
-                            &images,
-                            &images_by_id,
-                            video_snapshot.get(k).cloned(),
-                            scene_init.as_ref(),
-                        );
-                    }
-                    let ok = inst.init()?;
-                    let faulted = inst.take_callback_faulted();
-                    let events = inst.drain_emitted_events();
-                    let cursor = inst.take_cursor_override();
-                    let haptics = inst.drain_haptic_requests();
-                    let nested_haptics = inst.drain_nested_haptic_events();
-                    if ok && !faulted {
-                        Ok((Some(inst), events, cursor, haptics, nested_haptics))
-                    } else {
-                        Ok((None, events, cursor, Vec::new(), Vec::new()))
-                    }
-                });
-            self.external_backend = Some(backend);
-            return match res {
-                Ok((Some(inst), events, cursor, haptics, nested_haptics)) => {
-                    if had_prior_instance {
-                        self.stop_entry_haptics(id);
-                    }
-                    if let Some(s) = self.scripts.get_mut(id.as_usize()) {
-                        s.external = Some(inst);
-                        #[cfg(feature = "scripting-luau")]
-                        {
-                            s.methods = None;
-                        }
-                        s.initialized = true;
-                        s.init_attempted = true;
-                        s.pending_reinit = false;
-                        s.solved_width = solved_w;
-                        s.solved_height = solved_h;
-                        s.staged_size = None;
-                        s.size_cell.set((solved_w, solved_h));
-                        s.pixel_ratio_dirty = false;
-                        s.needs_advance = s.can_advance();
-                        s.last_error = None;
-                    }
-                    self.collect_emitted_events(id, events);
-                    if let Some(c) = cursor {
-                        self.record_cursor_override(id, c);
-                    }
-                    self.record_haptic_requests(id, haptics);
-                    self.record_nested_haptic_events(id, nested_haptics);
-                    Ok(())
-                }
-                Ok((None, events, cursor, _, _)) => {
-                    self.stop_entry_haptics(id);
-                    if let Some(s) = self.scripts.get_mut(id.as_usize()) {
-                        s.external = None;
-                        #[cfg(feature = "scripting-luau")]
-                        {
-                            s.methods = None;
-                        }
-                        s.initialized = false;
-                        s.init_attempted = true;
-                        s.pending_reinit = false;
-                        s.staged_size = None;
-                        s.pixel_ratio_dirty = false;
-                        s.last_owes_time = false;
-                        s.needs_advance = false;
-                        s.last_error = None;
-                    }
-                    self.collect_emitted_events(id, events);
-                    if let Some(c) = cursor {
-                        self.record_cursor_override(id, c);
-                    }
-                    Ok(())
-                }
-                Err(err) => {
-                    self.stop_entry_haptics(id);
-                    if let Some(s) = self.scripts.get_mut(id.as_usize()) {
-                        s.external = None;
-                        s.initialized = false;
-                        s.init_attempted = true;
-                        s.pending_reinit = false;
-                        s.staged_size = None;
-                        s.size_cell.set((prev_w, prev_h));
-                        s.last_error = Some(err.clone());
-                    }
-                    Err(err)
-                }
-            };
-        }
-
-        #[cfg(not(feature = "scripting-luau"))]
-        {
-            let _ = (
-                name,
-                bytecode,
-                had_prior_instance,
-                prev_w,
-                prev_h,
+        let Some(mut backend) = self.external_backend.take() else {
+            return Err(ScriptError::Unsupported);
+        };
+        let templates = Rc::clone(&self.artboard_templates);
+        let images = Rc::clone(&self.image_assets);
+        let images_by_id = Rc::clone(&self.image_assets_by_id);
+        let scene_init = self.scene_initializer.clone();
+        let pixel_ratio = self.pixel_ratio;
+        let res = backend
+            .instantiate_with_context(
+                asset_id,
+                &name,
+                &bytecode,
+                protocol,
                 solved_w,
                 solved_h,
-                size_cell,
-                inputs_snapshot,
-            );
-            let err = ScriptError::Unsupported;
-            self.stop_entry_haptics(id);
-            if let Some(s) = self.scripts.get_mut(id.as_usize()) {
-                s.external = None;
-                s.initialized = false;
-                s.init_attempted = true;
-                s.pending_reinit = false;
-                s.staged_size = None;
-                s.last_error = Some(err.clone());
-            }
-            Err(err)
-        }
-
-        #[cfg(feature = "scripting-luau")]
-        {
-            self.ensure_vm()?;
-            self.reset_budget();
-            size_cell.set((solved_w, solved_h));
-
-            let step_counter = Rc::clone(&self.step_counter);
-            let step_budget = Rc::clone(&self.step_budget);
-            let templates = Rc::clone(&self.artboard_templates);
-            let instances = Rc::clone(&self.artboard_instances);
-            let draw_cmds = Rc::clone(&self.draw_cmds);
-            let builtin_emits = Rc::clone(&self.builtin_emits);
-            let builtin_cursor = Rc::clone(&self.builtin_cursor);
-            let new_builtin_haptics = Rc::new(RefCell::new(Vec::new()));
-            let builtin_haptics_for_ctx = Rc::clone(&new_builtin_haptics);
-            let pixel_ratio_cell = Rc::clone(&self.pixel_ratio_cell);
-            let map_err = |err: nux_luau_vm::Error| -> ScriptError {
-                map_vm_err_with(&step_counter, &step_budget, err)
-            };
-
-            let methods_res: Result<Option<PreInternedMethods>, ScriptError> = (|| {
-                let Some(vm) = self.vm.as_mut() else {
-                    return Err(ScriptError::VmInit("vm missing".into()));
-                };
-                let context_table = build_builtin_context_table(
-                    vm,
-                    id,
-                    builtin_emits,
-                    builtin_cursor,
-                    builtin_haptics_for_ctx,
-                    pixel_ratio_cell,
-                    size_cell,
-                )
-                .map_err(&map_err)?;
-                let chunk = vm
-                    .load(name.as_bytes(), &bytecode)
-                    .map_err(load_failed_err)?;
-                let top: Value = chunk.call(vm, ()).map_err(&map_err)?;
-                let self_table: Table = match top {
-                    Value::Function(gen_fn) => gen_fn
-                        .call::<Table, Table>(vm, context_table.clone())
-                        .map_err(&map_err)?,
-                    Value::Table(tbl) => tbl,
-                    _ => {
-                        return Err(ScriptError::Runtime(
-                            "script chunk must return a generator function or instance table"
-                                .into(),
-                        ));
-                    }
-                };
+                pixel_ratio,
+            )
+            .and_then(|mut inst| {
                 for (k, v) in &inputs_snapshot {
-                    let _ =
-                        set_table_input(vm, &self_table, k, v, &templates, &instances, &draw_cmds);
+                    apply_external_input(
+                        inst.as_mut(),
+                        k,
+                        v,
+                        &templates,
+                        &images,
+                        &images_by_id,
+                        video_snapshot.get(k).cloned(),
+                        scene_init.as_ref(),
+                    );
                 }
-                let init = get_optional_fn(vm, &self_table, "init");
-                let advance = get_optional_fn(vm, &self_table, "advance");
-                let draw = get_optional_fn(vm, &self_table, "draw");
-                let measure = get_optional_fn(vm, &self_table, "measure");
-                let resize = get_optional_fn(vm, &self_table, "resize");
-                let evaluate = get_optional_fn(vm, &self_table, "evaluate");
-                let interpolate = get_optional_fn(vm, &self_table, "interpolate");
-                let pointer_down = get_optional_fn(vm, &self_table, "pointerDown");
-                let pointer_move = get_optional_fn(vm, &self_table, "pointerMove");
-                let pointer_up = get_optional_fn(vm, &self_table, "pointerUp");
-                let pointer_cancel = get_optional_fn(vm, &self_table, "pointerCancel")
-                    .or_else(|| get_optional_fn(vm, &self_table, "pointerExit"));
-                let pointer_wheel = get_optional_fn(vm, &self_table, "pointerWheel")
-                    .or_else(|| get_optional_fn(vm, &self_table, "pointerScroll"));
-
-                if let Some(init_fn) = init.as_ref() {
-                    step_counter.set(0);
-                    let init_val: Value = init_fn
-                        .call(vm, (self_table.clone(), context_table))
-                        .map_err(&map_err)?;
-                    if matches!(init_val, Value::Boolean(false)) {
-                        return Ok(None);
-                    }
+                let ok = inst.init()?;
+                let faulted = inst.take_callback_faulted();
+                let events = inst.drain_emitted_events();
+                let cursor = inst.take_cursor_override();
+                let haptics = inst.drain_haptic_requests();
+                let nested_haptics = inst.drain_nested_haptic_events();
+                if ok && !faulted {
+                    Ok((Some(inst), events, cursor, haptics, nested_haptics))
+                } else {
+                    Ok((None, events, cursor, Vec::new(), Vec::new()))
                 }
-
-                Ok(Some(PreInternedMethods {
-                    self_table,
-                    advance,
-                    draw,
-                    measure,
-                    resize,
-                    evaluate,
-                    interpolate,
-                    pointer_down,
-                    pointer_move,
-                    pointer_up,
-                    pointer_cancel,
-                    pointer_wheel,
-                }))
-            })();
-
-            self.drain_builtin_side_effects();
-
-            match methods_res {
-                Ok(Some(methods)) => {
-                    if had_prior_instance {
-                        self.stop_entry_haptics(id);
-                    }
-                    if let Some(s) = self.scripts.get_mut(id.as_usize()) {
-                        s.methods = Some(methods);
-                        s.builtin_haptics = new_builtin_haptics;
-                        s.initialized = true;
-                        s.init_attempted = true;
-                        s.pending_reinit = false;
-                        s.solved_width = solved_w;
-                        s.solved_height = solved_h;
-                        s.staged_size = None;
-                        s.size_cell.set((solved_w, solved_h));
-                        s.pixel_ratio_dirty = false;
-                        s.needs_advance = s.can_advance();
-                        s.last_error = None;
-                    }
-                    self.drain_builtin_haptics_for(id);
-                    Ok(())
-                }
-                Ok(None) => {
-                    drop(new_builtin_haptics);
+            });
+        self.external_backend = Some(backend);
+        match res {
+            Ok((Some(inst), events, cursor, haptics, nested_haptics)) => {
+                if had_prior_instance {
                     self.stop_entry_haptics(id);
-                    if let Some(s) = self.scripts.get_mut(id.as_usize()) {
-                        s.methods = None;
-                        s.builtin_haptics = Rc::new(RefCell::new(Vec::new()));
-                        s.external = None;
-                        s.initialized = false;
-                        s.init_attempted = true;
-                        s.pending_reinit = false;
-                        s.staged_size = None;
-                        s.pixel_ratio_dirty = false;
-                        s.last_owes_time = false;
-                        s.needs_advance = false;
-                        s.last_error = None;
-                    }
-                    Ok(())
                 }
-                Err(err) => {
-                    drop(new_builtin_haptics);
-                    self.stop_entry_haptics(id);
-                    if let Some(s) = self.scripts.get_mut(id.as_usize()) {
-                        s.init_attempted = true;
-                        s.pending_reinit = false;
-                        s.staged_size = None;
-                        s.size_cell.set((prev_w, prev_h));
-                        s.last_error = Some(err.clone());
-                    }
-                    Err(err)
+                if let Some(s) = self.scripts.get_mut(id.as_usize()) {
+                    s.external = Some(inst);
+                    s.initialized = true;
+                    s.init_attempted = true;
+                    s.pending_reinit = false;
+                    s.solved_width = solved_w;
+                    s.solved_height = solved_h;
+                    s.staged_size = None;
+                    s.pixel_ratio_dirty = false;
+                    s.needs_advance = s.can_advance();
+                    s.last_error = None;
                 }
+                self.collect_emitted_events(id, events);
+                if let Some(c) = cursor {
+                    self.record_cursor_override(id, c);
+                }
+                self.record_haptic_requests(id, haptics);
+                self.record_nested_haptic_events(id, nested_haptics);
+                Ok(())
+            }
+            Ok((None, events, cursor, _, _)) => {
+                self.stop_entry_haptics(id);
+                if let Some(s) = self.scripts.get_mut(id.as_usize()) {
+                    s.external = None;
+                    s.initialized = false;
+                    s.init_attempted = true;
+                    s.pending_reinit = false;
+                    s.staged_size = None;
+                    s.pixel_ratio_dirty = false;
+                    s.last_owes_time = false;
+                    s.needs_advance = false;
+                    s.last_error = None;
+                }
+                self.collect_emitted_events(id, events);
+                if let Some(c) = cursor {
+                    self.record_cursor_override(id, c);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                self.stop_entry_haptics(id);
+                if let Some(s) = self.scripts.get_mut(id.as_usize()) {
+                    s.external = None;
+                    s.initialized = false;
+                    s.init_attempted = true;
+                    s.pending_reinit = false;
+                    s.staged_size = None;
+                    s.pixel_ratio_dirty = false;
+                    s.last_owes_time = false;
+                    s.needs_advance = false;
+                    s.last_error = Some(err.clone());
+                }
+                Err(err)
             }
         }
     }
 
-    /// Advance all live awake scripts by `dt` seconds via pre-interned `advance(self, dt)`.
+    /// Advance all live awake scripts by `dt` seconds via `advance(self, dt)`.
     /// Zero cost when `scripts.is_empty()`.
     pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> ScriptAdvanceStats {
         self.release_sleeping_captures(tree);
-        #[cfg(feature = "scripting-luau")]
-        let has_vm = self.vm.is_some();
-        #[cfg(not(feature = "scripting-luau"))]
-        let has_vm = false;
-        if self.scripts.is_empty() || (!has_vm && self.external_backend.is_none()) {
+        if self.scripts.is_empty() || self.external_backend.is_none() {
             return ScriptAdvanceStats::default();
         }
         let mut stats = ScriptAdvanceStats::default();
         for i in 0..self.scripts.len() {
-            #[cfg(feature = "scripting-luau")]
-            let (node, ext_opt, maybe_call) = {
+            let ext_opt = {
                 let s = &mut self.scripts[i];
-                if !s.alive || !tree.is_idx_alive(s.node) {
+                if !s.alive || !tree.is_idx_alive(s.node) || !s.can_advance() {
                     continue;
                 }
                 if tree.any_in_ancestry_has_flag(
@@ -2660,33 +2127,8 @@ impl ScriptTable {
                 ) {
                     continue;
                 }
-                let ext = s.external.take();
-                let call = if ext.is_none() {
-                    s.methods.as_ref().and_then(|m| {
-                        m.advance
-                            .as_ref()
-                            .map(|f| (m.self_table.clone(), f.clone()))
-                    })
-                } else {
-                    None
-                };
-                (s.node, ext, call)
+                s.external.take()
             };
-            #[cfg(not(feature = "scripting-luau"))]
-            let (node, ext_opt) = {
-                let s = &mut self.scripts[i];
-                if !s.alive || !tree.is_idx_alive(s.node) {
-                    continue;
-                }
-                if tree.any_in_ancestry_has_flag(
-                    s.node,
-                    NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
-                ) {
-                    continue;
-                }
-                (s.node, s.external.take())
-            };
-            let _ = node;
             if let Some(mut ext) = ext_opt {
                 let res = ext.advance(dt);
                 let sid = ScriptId(i as u32);
@@ -2724,49 +2166,6 @@ impl ScriptTable {
                         }
                     }
                 }
-                continue;
-            }
-            #[cfg(feature = "scripting-luau")]
-            {
-                let Some((self_table, adv_fn)) = maybe_call else {
-                    continue;
-                };
-                self.reset_budget();
-                let call_res = if let Some(vm) = self.vm.as_mut() {
-                    adv_fn.call::<_, Value>(vm, (self_table, f64::from(dt)))
-                } else {
-                    continue;
-                };
-                self.drain_builtin_side_effects();
-                let sid = ScriptId(i as u32);
-                match call_res {
-                    Ok(val) => {
-                        self.drain_builtin_haptics_for(sid);
-                        stats.scripts_advanced = stats.scripts_advanced.saturating_add(1);
-                        let keep_going = match val {
-                            Value::Boolean(b) => b,
-                            Value::Nil => false,
-                            _ => true,
-                        };
-                        if keep_going {
-                            stats.owes_time = true;
-                        }
-                        if let Some(s) = self.scripts.get_mut(i) {
-                            s.needs_advance = false;
-                            s.last_owes_time = keep_going;
-                            s.last_error = None;
-                        }
-                    }
-                    Err(err) => {
-                        self.stop_entry_haptics(sid);
-                        let mapped = self.map_vm_err(err);
-                        if let Some(s) = self.scripts.get_mut(i) {
-                            s.needs_advance = false;
-                            s.last_owes_time = false;
-                            s.last_error = Some(mapped);
-                        }
-                    }
-                }
             }
         }
         stats
@@ -2789,7 +2188,7 @@ impl ScriptTable {
         }
     }
 
-    /// Call pre-interned `evaluate(self) -> bool` on a `ScriptedTransitionCondition`.
+    /// Call `evaluate(self) -> bool` on a `ScriptedTransitionCondition`.
     pub fn evaluate_condition(&mut self, id: ScriptId) -> Result<bool, ScriptError> {
         if let Some(ext) = self
             .scripts
@@ -2799,35 +2198,10 @@ impl ScriptTable {
         {
             return ext.evaluate_condition();
         }
-        #[cfg(feature = "scripting-luau")]
-        {
-            let Some((self_table, eval_fn)) = self
-                .scripts
-                .get(id.as_usize())
-                .filter(|s| s.alive)
-                .and_then(|s| s.methods.as_ref())
-                .and_then(|m| {
-                    m.evaluate
-                        .as_ref()
-                        .map(|f| (m.self_table.clone(), f.clone()))
-                })
-            else {
-                return Ok(false);
-            };
-            self.reset_budget();
-            let Some(vm) = self.vm.as_mut() else {
-                return Ok(false);
-            };
-            let val: Value = eval_fn
-                .call(vm, self_table)
-                .map_err(|e| self.map_vm_err(e))?;
-            Ok(!matches!(val, Value::Nil | Value::Boolean(false)))
-        }
-        #[cfg(not(feature = "scripting-luau"))]
         Ok(false)
     }
 
-    /// Call pre-interned `interpolate(self, factor) -> f32` on a `ScriptedInterpolator`.
+    /// Call `interpolate(self, factor) -> f32` on a `ScriptedInterpolator`.
     pub fn evaluate_interpolator(&mut self, id: ScriptId, factor: f32) -> Result<f32, ScriptError> {
         if let Some(ext) = self
             .scripts
@@ -2837,35 +2211,10 @@ impl ScriptTable {
         {
             return ext.evaluate_interpolator(factor);
         }
-        #[cfg(feature = "scripting-luau")]
-        {
-            let Some((self_table, interp_fn)) = self
-                .scripts
-                .get(id.as_usize())
-                .filter(|s| s.alive)
-                .and_then(|s| s.methods.as_ref())
-                .and_then(|m| {
-                    m.interpolate
-                        .as_ref()
-                        .map(|f| (m.self_table.clone(), f.clone()))
-                })
-            else {
-                return Ok(factor);
-            };
-            self.reset_budget();
-            let Some(vm) = self.vm.as_mut() else {
-                return Ok(factor);
-            };
-            let out: f64 = interp_fn
-                .call(vm, (self_table, f64::from(factor)))
-                .map_err(|e| self.map_vm_err(e))?;
-            Ok(out as f32)
-        }
-        #[cfg(not(feature = "scripting-luau"))]
         Ok(factor)
     }
 
-    /// Call pre-interned `measure(self, max_w, max_h) -> (width, height)` on a `ScriptedLayout`.
+    /// Call `measure(self, max_w, max_h) -> (width, height)` on a `ScriptedLayout`.
     pub fn measure_layout(
         &mut self,
         id: ScriptId,
@@ -2880,35 +2229,7 @@ impl ScriptTable {
         {
             return ext.measure(max_w, max_h);
         }
-        #[cfg(feature = "scripting-luau")]
-        {
-            let Some((self_table, measure_fn)) = self
-                .scripts
-                .get(id.as_usize())
-                .filter(|s| s.alive)
-                .and_then(|s| s.methods.as_ref())
-                .and_then(|m| {
-                    m.measure
-                        .as_ref()
-                        .map(|f| (m.self_table.clone(), f.clone()))
-                })
-            else {
-                return Ok((0.0, 0.0));
-            };
-            self.reset_budget();
-            let Some(vm) = self.vm.as_mut() else {
-                return Ok((0.0, 0.0));
-            };
-            let (w, h): (f64, f64) = measure_fn
-                .call(vm, (self_table, f64::from(max_w), f64::from(max_h)))
-                .map_err(|e| self.map_vm_err(e))?;
-            Ok(((w as f32).max(0.0), (h as f32).max(0.0)))
-        }
-        #[cfg(not(feature = "scripting-luau"))]
-        {
-            let _ = (max_w, max_h);
-            Ok((0.0, 0.0))
-        }
+        Ok((0.0, 0.0))
     }
 
     /// Notify a `ScriptedLayout` or `ScriptedDrawable` of its solved box size via `resize(self, ...)`.
@@ -2937,7 +2258,6 @@ impl ScriptTable {
             }
             s.solved_width = width;
             s.solved_height = height;
-            s.size_cell.set((width, height));
             s.pixel_ratio_dirty = false;
             if s.can_advance() {
                 s.needs_advance = true;
@@ -2954,47 +2274,6 @@ impl ScriptTable {
                 s.external = Some(ext);
             }
             return true;
-        }
-        #[cfg(feature = "scripting-luau")]
-        {
-            let maybe_call = self
-                .scripts
-                .get(id.as_usize())
-                .filter(|s| s.alive)
-                .and_then(|s| {
-                    let protocol = s.protocol;
-                    s.methods.as_ref().and_then(|m| {
-                        m.resize
-                            .as_ref()
-                            .map(|f| (protocol, m.self_table.clone(), f.clone()))
-                    })
-                });
-            if let Some((protocol, self_table, resize_fn)) = maybe_call {
-                self.reset_budget();
-                let call_res = if let Some(vm) = self.vm.as_mut() {
-                    if protocol == ScriptProtocol::Drawable {
-                        if let Ok(size_tbl) = vm.create_table() {
-                            let _ = size_tbl.set(vm, "x", f64::from(width));
-                            let _ = size_tbl.set(vm, "y", f64::from(height));
-                            resize_fn.call::<_, ()>(vm, (self_table, size_tbl))
-                        } else {
-                            Ok(())
-                        }
-                    } else {
-                        resize_fn
-                            .call::<_, ()>(vm, (self_table, f64::from(width), f64::from(height)))
-                    }
-                } else {
-                    Ok(())
-                };
-                self.drain_builtin_side_effects();
-                if call_res.is_ok() {
-                    self.drain_builtin_haptics_for(id);
-                } else {
-                    self.stop_entry_haptics(id);
-                }
-                return true;
-            }
         }
         false
     }
@@ -3015,6 +2294,9 @@ impl ScriptTable {
             .filter(|s| s.alive)
             .and_then(|s| s.external.as_mut())
         {
+            if !ext.has_draw_handler() {
+                return 0;
+            }
             renderer.save();
             renderer.transform(RenderMat2D(*world.values()));
             if opacity < 1.0 {
@@ -3036,127 +2318,7 @@ impl ScriptTable {
             self.record_nested_haptic_events(id, dropped_scopes);
             return 1;
         }
-        #[cfg(not(feature = "scripting-luau"))]
-        {
-            let _ = (world, opacity, renderer, factory);
-            0
-        }
-        #[cfg(feature = "scripting-luau")]
-        {
-            let Some((self_table, draw_fn)) = self
-                .scripts
-                .get(id.as_usize())
-                .filter(|s| s.alive)
-                .and_then(|s| s.methods.as_ref())
-                .and_then(|m| m.draw.as_ref().map(|f| (m.self_table.clone(), f.clone())))
-            else {
-                return 0;
-            };
-            let Some(renderer_tbl) = self.renderer_table.clone() else {
-                return 0;
-            };
-            self.draw_cmds.borrow_mut().clear();
-            self.reset_budget();
-            let res = if let Some(vm) = self.vm.as_mut() {
-                draw_fn.call::<_, ()>(vm, (self_table, renderer_tbl))
-            } else {
-                return 0;
-            };
-            // `draw` is pure rendering; drop any draw-time side effects before returning.
-            self.builtin_emits
-                .borrow_mut()
-                .retain(|(sid, ..)| *sid != id);
-            {
-                let mut cur = self.builtin_cursor.borrow_mut();
-                if matches!(*cur, Some((sid, _)) if sid == id) {
-                    *cur = None;
-                }
-            }
-            if let Some(s) = self.scripts.get(id.as_usize()) {
-                s.builtin_haptics.borrow_mut().clear();
-            }
-            if let Err(err) = res {
-                let mapped = self.map_vm_err(err);
-                if let Some(s) = self.scripts.get_mut(id.as_usize()) {
-                    s.last_error = Some(mapped);
-                }
-                return 0;
-            }
-            let cmds: Vec<ScriptDrawCmd> = self.draw_cmds.borrow_mut().drain(..).collect();
-            if cmds.is_empty() {
-                return 0;
-            }
-            renderer.save();
-            renderer.transform(RenderMat2D(*world.values()));
-            let mut count = 0usize;
-            for cmd in cmds {
-                match cmd {
-                    ScriptDrawCmd::Rect { x, y, w, h, color } => {
-                        self.raw_path_scratch.rewind();
-                        self.raw_path_scratch
-                            .add_rect(Aabb::new(x, y, x + w, y + h), PathDirection::Clockwise);
-                        let mut rp = factory.make_empty_render_path();
-                        rp.fill_rule(FillRule::NonZero);
-                        rp.add_raw_path(self.raw_path_scratch.as_render_path_ref());
-                        let mut paint = factory.make_render_paint();
-                        paint.style(RenderPaintStyle::Fill);
-                        paint.blend_mode(BlendMode::SrcOver);
-                        paint.color(crate::shape::color_modulate_opacity(color, opacity));
-                        renderer.draw_path(rp.as_ref(), paint.as_ref());
-                        count = count.saturating_add(1);
-                    }
-                    ScriptDrawCmd::Circle { cx, cy, r, color } => {
-                        self.raw_path_scratch.rewind();
-                        self.raw_path_scratch.add_oval(
-                            Aabb::new(cx - r, cy - r, cx + r, cy + r),
-                            PathDirection::Clockwise,
-                        );
-                        let mut rp = factory.make_empty_render_path();
-                        rp.fill_rule(FillRule::NonZero);
-                        rp.add_raw_path(self.raw_path_scratch.as_render_path_ref());
-                        let mut paint = factory.make_render_paint();
-                        paint.style(RenderPaintStyle::Fill);
-                        paint.blend_mode(BlendMode::SrcOver);
-                        paint.color(crate::shape::color_modulate_opacity(color, opacity));
-                        renderer.draw_path(rp.as_ref(), paint.as_ref());
-                        count = count.saturating_add(1);
-                    }
-                    ScriptDrawCmd::Path {
-                        path_id,
-                        color,
-                        is_stroke,
-                        thickness,
-                    } => {
-                        let pool = self.path_pool.borrow();
-                        if let Some(raw_path) = pool.get(path_id) {
-                            let mut rp = factory.make_empty_render_path();
-                            rp.fill_rule(FillRule::NonZero);
-                            rp.add_raw_path(raw_path.as_render_path_ref());
-                            let mut paint = factory.make_render_paint();
-                            if is_stroke {
-                                paint.style(RenderPaintStyle::Stroke);
-                                paint.thickness(thickness.max(0.0));
-                            } else {
-                                paint.style(RenderPaintStyle::Fill);
-                            }
-                            paint.blend_mode(BlendMode::SrcOver);
-                            paint.color(crate::shape::color_modulate_opacity(color, opacity));
-                            renderer.draw_path(rp.as_ref(), paint.as_ref());
-                            count = count.saturating_add(1);
-                        }
-                    }
-                    ScriptDrawCmd::ArtboardInstance { instance_id } => {
-                        let mut insts = self.artboard_instances.borrow_mut();
-                        if let Some(sub_scene) = insts.get_mut(instance_id) {
-                            let _ = sub_scene.draw(renderer, factory);
-                            count = count.saturating_add(1);
-                        }
-                    }
-                }
-            }
-            renderer.restore();
-            count
-        }
+        0
     }
 
     /// Returns `true` when `pointer_id` is actively captured by a scripted drawable.
@@ -3400,74 +2562,7 @@ impl ScriptTable {
             }
             return (handled, invoked);
         }
-        #[cfg(feature = "scripting-luau")]
-        {
-            let call = self
-                .scripts
-                .get(script_id.as_usize())
-                .filter(|s| s.alive)
-                .and_then(|s| s.methods.as_ref())
-                .and_then(|m| {
-                    m.pointer_wheel
-                        .as_ref()
-                        .map(|f| (m.self_table.clone(), f.clone()))
-                });
-            let Some((self_table, wheel_fn)) = call else {
-                return (false, false);
-            };
-            let Some(vm) = self.vm.as_mut() else {
-                return (false, false);
-            };
-            self.step_counter.set(0);
-            let consumed = Rc::new(Cell::new(false));
-            let Ok(ev) = vm.create_table() else {
-                return (false, false);
-            };
-            let _ = ev.set(vm, "x", f64::from(local_x));
-            let _ = ev.set(vm, "y", f64::from(local_y));
-            let _ = ev.set(vm, "dx", f64::from(dx));
-            let _ = ev.set(vm, "dy", f64::from(dy));
-            let mods = self.pointer_modifiers;
-            let _ = ev.set(vm, "modifiers", f64::from(mods));
-            let _ = ev.set(vm, "shift", (mods & 1) != 0);
-            let _ = ev.set(vm, "ctrl", (mods & 2) != 0);
-            let _ = ev.set(vm, "alt", (mods & 4) != 0);
-            let _ = ev.set(vm, "meta", (mods & 8) != 0);
-            let c_flag = Rc::clone(&consumed);
-            if let Ok(consume_fn) = vm.create_host_function("WheelEvent.consume", move |_ctx| {
-                c_flag.set(true);
-                Ok(0)
-            }) {
-                let _ = ev.set(vm, "consume", consume_fn.clone());
-                let _ = ev.set(vm, "hit", consume_fn);
-            }
-            let call_res = wheel_fn.call::<_, Value>(vm, (self_table, ev));
-            self.drain_builtin_side_effects();
-            let handled = match call_res {
-                Ok(Value::Boolean(true)) => {
-                    self.drain_builtin_haptics_for(script_id);
-                    true
-                }
-                Ok(_) => {
-                    self.drain_builtin_haptics_for(script_id);
-                    consumed.get()
-                }
-                Err(err) => {
-                    self.stop_entry_haptics(script_id);
-                    let mapped = self.map_vm_err(err);
-                    if let Some(s) = self.scripts.get_mut(script_id.as_usize()) {
-                        s.last_error = Some(mapped);
-                    }
-                    false
-                }
-            };
-            (handled, true)
-        }
-        #[cfg(not(feature = "scripting-luau"))]
-        {
-            let _ = (local_x, local_y, dx, dy);
-            (false, false)
-        }
+        (false, false)
     }
 
     /// Invoke the pointer handler for `script_id`, returning `(invoked, consumed)`.
@@ -3496,609 +2591,13 @@ impl ScriptTable {
             }
             return (invoked, consumed);
         }
-        #[cfg(feature = "scripting-luau")]
-        {
-            let call = self
-                .scripts
-                .get(script_id.as_usize())
-                .filter(|s| s.alive)
-                .and_then(|s| s.methods.as_ref())
-                .and_then(|m| {
-                    let f = match phase {
-                        ScriptPointerPhase::Down => m.pointer_down.as_ref(),
-                        ScriptPointerPhase::Move => m.pointer_move.as_ref(),
-                        ScriptPointerPhase::Up => m.pointer_up.as_ref(),
-                        ScriptPointerPhase::Cancel => m.pointer_cancel.as_ref(),
-                    }?;
-                    Some((m.self_table.clone(), f.clone()))
-                });
-            let Some((self_table, handler_fn)) = call else {
-                return (false, false);
-            };
-            let Some(vm) = self.vm.as_mut() else {
-                return (false, false);
-            };
-            self.step_counter.set(0);
-            let consumed = Rc::new(Cell::new(false));
-            let Ok(ev) = vm.create_table() else {
-                return (false, false);
-            };
-            let _ = ev.set(vm, "id", f64::from(pointer_id));
-            let _ = ev.set(vm, "x", f64::from(local_x));
-            let _ = ev.set(vm, "y", f64::from(local_y));
-            let _ = ev.set(vm, "dx", f64::from(dx));
-            let _ = ev.set(vm, "dy", f64::from(dy));
-            let mods = self.pointer_modifiers;
-            let _ = ev.set(vm, "modifiers", f64::from(mods));
-            let _ = ev.set(vm, "shift", (mods & 1) != 0);
-            let _ = ev.set(vm, "ctrl", (mods & 2) != 0);
-            let _ = ev.set(vm, "alt", (mods & 4) != 0);
-            let _ = ev.set(vm, "meta", (mods & 8) != 0);
-            let c_flag = Rc::clone(&consumed);
-            if let Ok(consume_fn) = vm.create_host_function("PointerEvent.consume", move |_ctx| {
-                c_flag.set(true);
-                Ok(0)
-            }) {
-                let _ = ev.set(vm, "consume", consume_fn.clone());
-                let _ = ev.set(vm, "hit", consume_fn);
-            }
-            let call_res = handler_fn.call::<_, Value>(vm, (self_table, ev));
-            self.drain_builtin_side_effects();
-            let handled = match call_res {
-                Ok(Value::Boolean(true)) => {
-                    self.drain_builtin_haptics_for(script_id);
-                    true
-                }
-                Ok(_) => {
-                    self.drain_builtin_haptics_for(script_id);
-                    consumed.get()
-                }
-                Err(err) => {
-                    self.stop_entry_haptics(script_id);
-                    let mapped = self.map_vm_err(err);
-                    if let Some(s) = self.scripts.get_mut(script_id.as_usize()) {
-                        s.last_error = Some(mapped);
-                    }
-                    false
-                }
-            };
-            (true, handled)
-        }
-        #[cfg(not(feature = "scripting-luau"))]
-        {
-            let _ = (phase, pointer_id, local_x, local_y, dx, dy);
-            (false, false)
-        }
+        (false, false)
     }
 }
 
 impl Default for ScriptTable {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(feature = "scripting-luau")]
-struct BuiltinContextMarker;
-
-#[cfg(feature = "scripting-luau")]
-fn is_builtin_context_receiver(ctx: &mut nux_luau_vm::HostCtx<'_>, index: isize) -> bool {
-    if (ctx.top() as isize) < index {
-        return false;
-    }
-    let Ok(Value::Table(t)) = ctx.value(index) else {
-        return false;
-    };
-    let Ok(Some(mt)) = t.metatable(ctx) else {
-        return false;
-    };
-    match mt.raw_get::<_, Value>(ctx, "__nux_ctx") {
-        Ok(Value::UserData(ud)) => ud.is::<BuiltinContextMarker>(ctx).unwrap_or(false),
-        _ => false,
-    }
-}
-
-#[cfg(feature = "scripting-luau")]
-fn build_builtin_context_table(
-    vm: &mut Vm,
-    sid: ScriptId,
-    builtin_emits: Rc<RefCell<Vec<(ScriptId, String, ScriptEventPayload)>>>,
-    builtin_cursor: Rc<RefCell<Option<(ScriptId, Option<CursorStyle>)>>>,
-    builtin_haptics: Rc<RefCell<Vec<ScriptHapticRequest>>>,
-    pixel_ratio_cell: Rc<Cell<f32>>,
-    size_cell: Rc<Cell<(f32, f32)>>,
-) -> Result<Table, nux_luau_vm::Error> {
-    let ctx_tbl = vm.create_table()?;
-    let mt = vm.create_table()?;
-    let marker = vm.create_userdata(BuiltinContextMarker)?;
-    mt.raw_set(vm, "__nux_ctx", marker)?;
-    mt.raw_set(vm, "__metatable", "Context")?;
-    mt.set_readonly(vm, true)?;
-    ctx_tbl.set_metatable(vm, Some(&mt))?;
-
-    let emits_c = Rc::clone(&builtin_emits);
-    let emit_fn = vm.create_host_function("Context.emit", move |ctx| {
-        let name_idx: isize = if ctx.top() >= 1 && matches!(ctx.value(1)?, Value::Table(_)) {
-            2
-        } else {
-            1
-        };
-        let payload_idx: isize = name_idx + 1;
-        let name: String = ctx.get(name_idx)?;
-        if name.is_empty() {
-            return Err(HostError::from(nux_luau_vm::Error::Host(
-                "Context:emit() event name cannot be empty".to_owned(),
-            )));
-        }
-        let payload = if ctx.top() < payload_idx as usize {
-            ScriptEventPayload::None
-        } else {
-            match ctx.value(payload_idx)? {
-                Value::Nil => ScriptEventPayload::None,
-                Value::Number(n) => {
-                    if !n.is_finite() {
-                        return Err(HostError::from(nux_luau_vm::Error::Host(
-                            "Context:emit() numeric payload must be finite".to_owned(),
-                        )));
-                    }
-                    ScriptEventPayload::Number(n)
-                }
-                Value::Boolean(b) => ScriptEventPayload::Bool(b),
-                Value::String(_) => {
-                    let s: String = ctx.get(payload_idx)?;
-                    ScriptEventPayload::String(s)
-                }
-                _ => {
-                    return Err(HostError::from(nux_luau_vm::Error::Host(
-                        "Context:emit() payload must be nil, number, boolean, or string".to_owned(),
-                    )));
-                }
-            }
-        };
-        let mut q = emits_c.borrow_mut();
-        let entry_bytes = script_event_bytes(&name, &payload);
-        let current_bytes: usize = q.iter().map(|(_, n, p)| script_event_bytes(n, p)).sum();
-        if q.len() >= MAX_PENDING_SCENE3D_EVENTS
-            || current_bytes.saturating_add(entry_bytes) > MAX_SCENE3D_PENDING_EVENT_BYTES
-        {
-            return Err(HostError::from(nux_luau_vm::Error::Host(
-                "Context:emit() event queue limit exceeded".to_owned(),
-            )));
-        }
-        q.push((sid, name, payload));
-        Ok(0)
-    })?;
-    ctx_tbl.set(vm, "emit", emit_fn)?;
-
-    let cursor_c = Rc::clone(&builtin_cursor);
-    let set_cursor_fn = vm.create_host_function("Context.setCursor", move |ctx| {
-        let arg_idx: isize = if ctx.top() >= 1 && matches!(ctx.value(1)?, Value::Table(_)) {
-            2
-        } else {
-            1
-        };
-        let cursor = if ctx.top() < arg_idx as usize {
-            None
-        } else {
-            match ctx.value(arg_idx)? {
-                Value::Nil => None,
-                Value::String(_) => {
-                    let kw: String = ctx.get(arg_idx)?;
-                    if kw.is_empty() || kw == "auto" {
-                        None
-                    } else {
-                        CursorStyle::from_css_keyword(&kw)
-                    }
-                }
-                _ => None,
-            }
-        };
-        *cursor_c.borrow_mut() = Some((sid, cursor));
-        Ok(0)
-    })?;
-    ctx_tbl.set(vm, "setCursor", set_cursor_fn)?;
-
-    let pr_c = Rc::clone(&pixel_ratio_cell);
-    let pixel_ratio_fn = vm.create_host_function("Context.pixelRatio", move |ctx| {
-        ctx.push(f64::from(pr_c.get()))?;
-        Ok(1)
-    })?;
-    ctx_tbl.set(vm, "pixelRatio", pixel_ratio_fn)?;
-
-    let sz_c = Rc::clone(&size_cell);
-    let size_fn = vm.create_host_function("Context.size", move |ctx| {
-        let (w, h) = sz_c.get();
-        ctx.push(f64::from(w))?;
-        ctx.push(f64::from(h))?;
-        Ok(2)
-    })?;
-    ctx_tbl.set(vm, "size", size_fn)?;
-
-    let haptics_c = Rc::clone(&builtin_haptics);
-    let haptic_fn = vm.create_host_function("Context.haptic", move |ctx| {
-        let first_arg: isize = if is_builtin_context_receiver(ctx, 1) {
-            2
-        } else {
-            1
-        };
-        if let Some(req) = crate::haptic::parse_luau_haptic_args(ctx, first_arg)? {
-            let mut q = haptics_c.borrow_mut();
-            push_coalesced_script_haptic(&mut q, req);
-        }
-        Ok(0)
-    })?;
-    ctx_tbl.set(vm, "haptic", haptic_fn)?;
-
-    let stop_haptics_c = Rc::clone(&builtin_haptics);
-    let stop_haptics_fn = vm.create_host_function("Context.stopHaptics", move |_ctx| {
-        let mut q = stop_haptics_c.borrow_mut();
-        push_coalesced_script_haptic(&mut q, ScriptHapticRequest::Stop);
-        Ok(0)
-    })?;
-    ctx_tbl.set(vm, "stopHaptics", stop_haptics_fn)?;
-
-    Ok(ctx_tbl)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn get_optional_fn(vm: &mut Vm, table: &Table, key: &str) -> Option<Function> {
-    match table.get::<_, Value>(vm, key).ok()? {
-        Value::Function(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[cfg(feature = "scripting-luau")]
-fn set_table_input(
-    vm: &mut Vm,
-    table: &Table,
-    name: &str,
-    value: &ScriptInputValue,
-    templates: &Rc<RefCell<CompactStringHashMap<ScriptArtboardTemplate>>>,
-    instances: &Rc<RefCell<Vec<crate::scene::Scene>>>,
-    draw_cmds: &Rc<RefCell<Vec<ScriptDrawCmd>>>,
-) -> Result<(), nux_luau_vm::Error> {
-    match value {
-        ScriptInputValue::Number(n) => table.set(vm, name, *n),
-        ScriptInputValue::Bool(b) => table.set(vm, name, *b),
-        ScriptInputValue::String(s) => table.set(vm, name, s.as_str()),
-        ScriptInputValue::Color(c) => table.set(vm, name, f64::from(*c)),
-        ScriptInputValue::Artboard(None)
-        | ScriptInputValue::Image(_)
-        | ScriptInputValue::Video(_)
-        | ScriptInputValue::Model3d(_)
-        | ScriptInputValue::Material3d(_)
-        | ScriptInputValue::Trigger(_) => table.set(vm, name, Value::Nil),
-        ScriptInputValue::Artboard(Some(ab_name)) => {
-            let ab_tbl = vm.create_table()?;
-            let tpl_map = Rc::clone(templates);
-            let inst_pool = Rc::clone(instances);
-            let cmds_pool = Rc::clone(draw_cmds);
-            let target_name = ab_name.clone();
-            let instance_fn = vm.create_host_function("Artboard.instance", move |ctx| {
-                let _self: Table = ctx.get(1)?;
-                let tpl = tpl_map.borrow().get(&target_name).cloned();
-                let Some(tpl) = tpl else {
-                    ctx.push(Value::Nil)?;
-                    return Ok(1);
-                };
-                let mut sub = crate::scene::Scene::with_size(tpl.width, tpl.height);
-                for batch in &tpl.init_batches {
-                    let _ = sub.apply_command_buffer(batch);
-                }
-                sub.refresh_layout();
-                let inst_id = {
-                    let mut pool = inst_pool.borrow_mut();
-                    let id = pool.len();
-                    pool.push(sub);
-                    id
-                };
-                let inst_tbl = ctx.create_table().map_err(HostError::from)?;
-                let adv_pool = Rc::clone(&inst_pool);
-                let advance_fn = ctx
-                    .create_host_function("ArtboardInstance.advance", move |ctx| {
-                        let _s: Table = ctx.get(1)?;
-                        let dt: f64 = ctx.get(2)?;
-                        let owes = if let Some(sc) = adv_pool.borrow_mut().get_mut(inst_id) {
-                            sc.advance(dt as f32).owes_time
-                        } else {
-                            false
-                        };
-                        ctx.push(owes)?;
-                        Ok(1)
-                    })
-                    .map_err(HostError::from)?;
-                let draw_cmds_c = Rc::clone(&cmds_pool);
-                let draw_fn = ctx
-                    .create_host_function("ArtboardInstance.draw", move |ctx| {
-                        let _s: Table = ctx.get(1)?;
-                        draw_cmds_c
-                            .borrow_mut()
-                            .push(ScriptDrawCmd::ArtboardInstance {
-                                instance_id: inst_id,
-                            });
-                        Ok(0)
-                    })
-                    .map_err(HostError::from)?;
-                inst_tbl
-                    .set(ctx, "advance", advance_fn)
-                    .map_err(HostError::from)?;
-                inst_tbl
-                    .set(ctx, "draw", draw_fn)
-                    .map_err(HostError::from)?;
-                ctx.push(Value::Table(inst_tbl))?;
-                Ok(1)
-            })?;
-            ab_tbl.set(vm, "instance", instance_fn)?;
-            table.set(vm, name, ab_tbl)
-        }
-    }
-}
-
-#[cfg(feature = "scripting-luau")]
-struct PathMethods {
-    move_to: Function,
-    line_to: Function,
-    cubic_to: Function,
-    close: Function,
-    reset: Function,
-}
-
-#[cfg(feature = "scripting-luau")]
-struct ScriptVmHostState {
-    draw_cmds: Rc<RefCell<Vec<ScriptDrawCmd>>>,
-    path_pool: Rc<RefCell<Vec<RawPath>>>,
-    path_methods: PathMethods,
-}
-
-#[cfg(feature = "scripting-luau")]
-#[inline(never)]
-fn script_host_state(ctx: &nux_luau_vm::HostCtx<'_>) -> Result<Rc<ScriptVmHostState>, HostError> {
-    ctx.app_data::<ScriptVmHostState>().ok_or_else(|| {
-        HostError::from(nux_luau_vm::Error::Host(
-            "script VM host state unavailable".to_owned(),
-        ))
-    })
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_draw_rect(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let state = script_host_state(ctx)?;
-    let x = arg_f64(ctx, 1) as f32;
-    let y = arg_f64(ctx, 2) as f32;
-    let w = arg_f64(ctx, 3) as f32;
-    let h = arg_f64(ctx, 4) as f32;
-    let color = arg_f64(ctx, 5) as u32;
-    state
-        .draw_cmds
-        .borrow_mut()
-        .push(ScriptDrawCmd::Rect { x, y, w, h, color });
-    Ok(0)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_draw_circle(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let state = script_host_state(ctx)?;
-    let cx = arg_f64(ctx, 1) as f32;
-    let cy = arg_f64(ctx, 2) as f32;
-    let r = arg_f64(ctx, 3) as f32;
-    let color = arg_f64(ctx, 4) as u32;
-    state
-        .draw_cmds
-        .borrow_mut()
-        .push(ScriptDrawCmd::Circle { cx, cy, r, color });
-    Ok(0)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_draw_path(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let state = script_host_state(ctx)?;
-    let (path_idx_arg, paint_idx_arg) = if ctx.top() >= 3 { (2, 3) } else { (1, 2) };
-    let path_tbl: Table = ctx.get(path_idx_arg)?;
-    let paint_tbl: Table = ctx.get(paint_idx_arg)?;
-    let path_id = path_tbl
-        .get::<_, f64>(ctx, "_id")
-        .map_err(HostError::from)? as usize;
-    let color = paint_tbl
-        .get::<_, f64>(ctx, "color")
-        .unwrap_or(f64::from(0xff00_0000u32)) as u32;
-    let style_str: Option<String> = paint_tbl
-        .get::<_, Option<String>>(ctx, "style")
-        .ok()
-        .flatten();
-    let is_stroke = style_str.as_deref() == Some("stroke");
-    let thickness = paint_tbl.get::<_, f64>(ctx, "thickness").unwrap_or(1.0) as f32;
-    state.draw_cmds.borrow_mut().push(ScriptDrawCmd::Path {
-        path_id,
-        color,
-        is_stroke,
-        thickness,
-    });
-    Ok(0)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_late(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    ctx.push(Value::Nil)?;
-    Ok(1)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_vector_xy(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let x: f64 = ctx.get(1)?;
-    let y: f64 = ctx.get(2)?;
-    let t = ctx.create_table().map_err(HostError::from)?;
-    t.set(ctx, "x", x).map_err(HostError::from)?;
-    t.set(ctx, "y", y).map_err(HostError::from)?;
-    ctx.push(t)?;
-    Ok(1)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_color_rgb(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let r: f64 = ctx.get(1)?;
-    let g: f64 = ctx.get(2)?;
-    let b: f64 = ctx.get(3)?;
-    let c = 0xff00_0000u32
-        | (((r.clamp(0.0, 255.0) as u32) & 0xff) << 16)
-        | (((g.clamp(0.0, 255.0) as u32) & 0xff) << 8)
-        | ((b.clamp(0.0, 255.0) as u32) & 0xff);
-    ctx.push(f64::from(c))?;
-    Ok(1)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_color_rgba(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let r: f64 = ctx.get(1)?;
-    let g: f64 = ctx.get(2)?;
-    let b: f64 = ctx.get(3)?;
-    let a: f64 = ctx.get(4)?;
-    let c = (((a.clamp(0.0, 255.0) as u32) & 0xff) << 24)
-        | (((r.clamp(0.0, 255.0) as u32) & 0xff) << 16)
-        | (((g.clamp(0.0, 255.0) as u32) & 0xff) << 8)
-        | ((b.clamp(0.0, 255.0) as u32) & 0xff);
-    ctx.push(f64::from(c))?;
-    Ok(1)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_path_move_to(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let state = script_host_state(ctx)?;
-    let self_t: Table = ctx.get(1)?;
-    let pt: Table = ctx.get(2)?;
-    let id = self_t.get::<_, f64>(ctx, "_id").map_err(HostError::from)? as usize;
-    let x = pt.get::<_, f64>(ctx, "x").unwrap_or(0.0) as f32;
-    let y = pt.get::<_, f64>(ctx, "y").unwrap_or(0.0) as f32;
-    if let Some(p) = state.path_pool.borrow_mut().get_mut(id) {
-        p.move_to(x, y);
-    }
-    Ok(0)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_path_line_to(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let state = script_host_state(ctx)?;
-    let self_t: Table = ctx.get(1)?;
-    let pt: Table = ctx.get(2)?;
-    let id = self_t.get::<_, f64>(ctx, "_id").map_err(HostError::from)? as usize;
-    let x = pt.get::<_, f64>(ctx, "x").unwrap_or(0.0) as f32;
-    let y = pt.get::<_, f64>(ctx, "y").unwrap_or(0.0) as f32;
-    if let Some(p) = state.path_pool.borrow_mut().get_mut(id) {
-        p.line_to(x, y);
-    }
-    Ok(0)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_path_cubic_to(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let state = script_host_state(ctx)?;
-    let self_t: Table = ctx.get(1)?;
-    let c1: Table = ctx.get(2)?;
-    let c2: Table = ctx.get(3)?;
-    let to: Table = ctx.get(4)?;
-    let id = self_t.get::<_, f64>(ctx, "_id").map_err(HostError::from)? as usize;
-    let c1x = c1.get::<_, f64>(ctx, "x").unwrap_or(0.0) as f32;
-    let c1y = c1.get::<_, f64>(ctx, "y").unwrap_or(0.0) as f32;
-    let c2x = c2.get::<_, f64>(ctx, "x").unwrap_or(0.0) as f32;
-    let c2y = c2.get::<_, f64>(ctx, "y").unwrap_or(0.0) as f32;
-    let tx = to.get::<_, f64>(ctx, "x").unwrap_or(0.0) as f32;
-    let ty = to.get::<_, f64>(ctx, "y").unwrap_or(0.0) as f32;
-    if let Some(p) = state.path_pool.borrow_mut().get_mut(id) {
-        p.cubic_to(c1x, c1y, c2x, c2y, tx, ty);
-    }
-    Ok(0)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_path_close(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let state = script_host_state(ctx)?;
-    let self_t: Table = ctx.get(1)?;
-    let id = self_t.get::<_, f64>(ctx, "_id").map_err(HostError::from)? as usize;
-    if let Some(p) = state.path_pool.borrow_mut().get_mut(id) {
-        p.close();
-    }
-    Ok(0)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_path_reset(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let state = script_host_state(ctx)?;
-    let self_t: Table = ctx.get(1)?;
-    let id = self_t.get::<_, f64>(ctx, "_id").map_err(HostError::from)? as usize;
-    if let Some(p) = state.path_pool.borrow_mut().get_mut(id) {
-        p.rewind();
-    }
-    Ok(0)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_path_new(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let state = script_host_state(ctx)?;
-    let id = {
-        let mut pool = state.path_pool.borrow_mut();
-        let id = pool.len();
-        pool.push(RawPath::default());
-        id
-    };
-    let t = ctx.create_table().map_err(HostError::from)?;
-    t.set(ctx, "_id", id as f64).map_err(HostError::from)?;
-    t.set(ctx, "moveTo", state.path_methods.move_to.clone())
-        .map_err(HostError::from)?;
-    t.set(ctx, "lineTo", state.path_methods.line_to.clone())
-        .map_err(HostError::from)?;
-    t.set(ctx, "cubicTo", state.path_methods.cubic_to.clone())
-        .map_err(HostError::from)?;
-    t.set(ctx, "close", state.path_methods.close.clone())
-        .map_err(HostError::from)?;
-    t.set(ctx, "reset", state.path_methods.reset.clone())
-        .map_err(HostError::from)?;
-    ctx.push(t)?;
-    Ok(1)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_paint_new(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let t = ctx.create_table().map_err(HostError::from)?;
-    t.set(ctx, "style", "fill").map_err(HostError::from)?;
-    t.set(ctx, "color", f64::from(0xff00_0000u32))
-        .map_err(HostError::from)?;
-    t.set(ctx, "thickness", 1.0f64).map_err(HostError::from)?;
-    ctx.push(t)?;
-    Ok(1)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn script_paint_with(ctx: &mut nux_luau_vm::HostCtx<'_>) -> Result<usize, HostError> {
-    let opts: Option<Table> = ctx.get(1)?;
-    let t = ctx.create_table().map_err(HostError::from)?;
-    let mut style = "fill".to_owned();
-    let mut color = f64::from(0xff00_0000u32);
-    let mut thickness = 1.0f64;
-    if let Some(o) = opts {
-        if let Ok(Some(s)) = o.get::<_, Option<String>>(ctx, "style") {
-            style = s;
-        }
-        if let Ok(Some(c)) = o.get::<_, Option<f64>>(ctx, "color") {
-            color = c;
-        }
-        if let Ok(Some(th)) = o.get::<_, Option<f64>>(ctx, "thickness") {
-            thickness = th;
-        }
-    }
-    t.set(ctx, "style", style.as_str())
-        .map_err(HostError::from)?;
-    t.set(ctx, "color", color).map_err(HostError::from)?;
-    t.set(ctx, "thickness", thickness)
-        .map_err(HostError::from)?;
-    ctx.push(t)?;
-    Ok(1)
-}
-
-#[cfg(feature = "scripting-luau")]
-fn arg_f64(ctx: &nux_luau_vm::HostCtx<'_>, index: usize) -> f64 {
-    match ctx.arg(index) {
-        Some(nux_luau_vm::HostValue::Number(n)) => n,
-        _ => 0.0,
     }
 }
 

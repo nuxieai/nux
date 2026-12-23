@@ -14,7 +14,7 @@ path = "src/nux.rs"
 [dependencies]
 nux-bundle-verify = { path = "../nux-bundle-verify", features = ["sign"] }
 nux-kernels = { path = "../nux-kernels" }
-nux = { path = "../nux", default-features = false, features = ["scripting-luau"] }
+nux = { path = "../nux", default-features = false, features = ["scripting"] }
 nux-model3d = { path = "../nux-model3d" }
 nux-render-api = { path = "../nux-render-api" }
 primer-compile = { path = "../primer-compile" }

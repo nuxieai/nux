@@ -123,8 +123,8 @@ pub use scene3d::{
 };
 pub use script::{
     DEFAULT_SCRIPT_STEP_BUDGET, ExternalScriptBackend, ExternalScriptInstance, ScriptAdvanceStats,
-    ScriptArtboardTemplate, ScriptAssetRef, ScriptDrawCmd, ScriptEntry, ScriptError,
-    ScriptInputValue, ScriptPointerPhase, ScriptProtocol, ScriptTable,
+    ScriptArtboardTemplate, ScriptAssetRef, ScriptEntry, ScriptError, ScriptInputValue,
+    ScriptPointerPhase, ScriptProtocol, ScriptTable,
 };
 pub use scroll::{
     ANDROID_CONTENT_OFFSET_ANIM_DURATION_S, ANDROID_DECELERATION_RATE, ANDROID_EDGE_DAMPING_RATIO,

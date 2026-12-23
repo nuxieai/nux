@@ -2568,3 +2568,432 @@ end
         r2.script_events
     );
 }
+
+#[test]
+fn engine_script_backend_drawable_layout_interpolator_and_condition() {
+    use nux::engine::id::{ObjectRef, ScriptId};
+    use nux::engine::scene::Scene;
+    use nux::engine::script::{
+        PROP_CUSTOM_BOOL_VALUE, PROP_CUSTOM_NUMBER_VALUE, PROP_SCRIPTED_INTERPOLATOR_ASSET_ID,
+        PROP_SCRIPTED_TRANSITION_ASSET_ID, TYPE_SCRIPT_INPUT_BOOLEAN, TYPE_SCRIPT_INPUT_NUMBER,
+        TYPE_SCRIPTED_INTERPOLATOR, TYPE_SCRIPTED_LAYOUT, TYPE_SCRIPTED_TRANSITION_CONDITION,
+    };
+
+    let drawable_bc = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                size = 10,
+                elapsed = 0,
+                init = function(self)
+                    self.elapsed = 1
+                    self.path = Path.new()
+                    self.path:moveTo(Vector.xy(0, 0))
+                    self.path:lineTo(Vector.xy(self.size, 0))
+                    self.path:lineTo(Vector.xy(self.size, self.size))
+                    self.path:lineTo(Vector.xy(0, self.size))
+                    self.path:close()
+                    self.paint = Paint.with({ style = "fill", color = Color.rgb(0, 255, 0) })
+                    return true
+                end,
+                advance = function(self, dt)
+                    self.elapsed = self.elapsed + dt
+                    return true
+                end,
+                draw = function(self, renderer)
+                    renderer:drawPath(self.path, self.paint)
+                end,
+            }
+        end
+        "#,
+    );
+    let layout_bc = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                lastW = 0,
+                lastH = 0,
+                measure = function(self, maxW, maxH)
+                    return Vector.xy(120, 48)
+                end,
+                resize = function(self, size)
+                    self.lastW = size.x
+                    self.lastH = size.y
+                end,
+            }
+        end
+        "#,
+    );
+    let interp_bc = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                interpolate = function(self, t)
+                    return t * t
+                end,
+            }
+        end
+        "#,
+    );
+    let cond_bc = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                ready = false,
+                evaluate = function(self)
+                    return self.ready
+                end,
+            }
+        end
+        "#,
+    );
+
+    let mut recording = PersistentFactory::new(RecordingFactory::new());
+    let ctx = recording.persistent_context().expect("persistent context");
+    let factory_cell: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(ctx)));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    host.borrow_mut()
+        .register_script("drawable.luau", &drawable_bc, &mut recording)
+        .expect("register drawable");
+    host.borrow_mut()
+        .register_script("layout.luau", &layout_bc, &mut recording)
+        .expect("register layout");
+    host.borrow_mut()
+        .register_script("interp.luau", &interp_bc, &mut recording)
+        .expect("register interp");
+    host.borrow_mut()
+        .register_script("cond.luau", &cond_bc, &mut recording)
+        .expect("register cond");
+
+    let mut scene = Scene::with_size(300.0, 200.0);
+    scene.scripts.set_external_backend(Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory_cell),
+    )));
+    scene.register_script_bytecode(1, "drawable.luau", drawable_bc);
+    scene.register_script_bytecode(2, "layout.luau", layout_bc);
+    scene.register_script_bytecode(3, "interp.luau", interp_bc);
+    scene.register_script_bytecode(4, "cond.luau", cond_bc);
+
+    use nux::kernels::css_layout::keys as css_keys;
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 1)
+        .create(3, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(2)), None)
+        .set_text(ObjectRef::Id(3), PROP_COMPONENT_NAME, "size")
+        .set_number(ObjectRef::Id(3), PROP_CUSTOM_NUMBER_VALUE, 24.0)
+        .create(4, TYPE_SCRIPTED_LAYOUT, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(4), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 2)
+        .create(
+            5,
+            TYPE_SCRIPTED_INTERPOLATOR,
+            Some(ObjectRef::Loaded(0)),
+            None,
+        )
+        .set_unsigned(ObjectRef::Id(5), PROP_SCRIPTED_INTERPOLATOR_ASSET_ID, 3)
+        .create(
+            6,
+            TYPE_SCRIPTED_TRANSITION_CONDITION,
+            Some(ObjectRef::Loaded(0)),
+            None,
+        )
+        .set_unsigned(ObjectRef::Id(6), PROP_SCRIPTED_TRANSITION_ASSET_ID, 4)
+        .create(7, TYPE_SCRIPT_INPUT_BOOLEAN, Some(ObjectRef::Id(6)), None)
+        .set_text(ObjectRef::Id(7), PROP_COMPONENT_NAME, "ready")
+        .set_bool(ObjectRef::Id(7), PROP_CUSTOM_BOOL_VALUE, true)
+        .create(10, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(10), css_keys::DISPLAY, 1)
+        .set_unsigned(ObjectRef::Id(10), css_keys::ALIGN_ITEMS, 4);
+    scene.apply_command_buffer(&b.finish()).expect("scripts");
+
+    let stats = scene.advance(0.5);
+    assert!(stats.owes_time);
+    assert_eq!(stats.script.scripts_advanced, 1);
+
+    let draw_sid = ScriptId(
+        scene
+            .tree
+            .payload(scene.resolve_ref(ObjectRef::Id(2)).expect("draw")),
+    );
+    let elapsed = scene
+        .scripts
+        .read_self_number(draw_sid, "elapsed")
+        .expect("elapsed");
+    assert!((elapsed - 1.5).abs() < 1e-4, "init(1) + 0.5 = {elapsed}");
+
+    let layout_rect = scene
+        .layout_rect(ObjectRef::Id(4))
+        .expect("scripted layout rect");
+    assert!((layout_rect.width - 120.0).abs() < 1e-3);
+    assert!((layout_rect.height - 48.0).abs() < 1e-3);
+
+    let layout_sid = ScriptId(
+        scene
+            .tree
+            .payload(scene.resolve_ref(ObjectRef::Id(4)).expect("layout")),
+    );
+    assert!(
+        (scene
+            .scripts
+            .read_self_number(layout_sid, "lastW")
+            .expect("lastW")
+            - 120.0)
+            .abs()
+            < 1e-3
+    );
+
+    let eased = scene
+        .evaluate_script_interpolator(ObjectRef::Id(5), 0.5)
+        .expect("interp");
+    assert!((eased - 0.25).abs() < 1e-4);
+    assert!(
+        scene
+            .evaluate_script_condition(ObjectRef::Id(6))
+            .expect("cond")
+    );
+
+    let mut renderer = recording.borrow().make_renderer();
+    let draw = scene.draw(&mut renderer, &mut recording);
+    assert_eq!(draw.draw.scripts_drawn, 1);
+    let stream = recording.borrow().canonical_recording().stream().to_owned();
+    assert!(
+        stream.contains("color=0xff00ff00"),
+        "expected green scripted rect:\n{stream}"
+    );
+}
+
+#[test]
+fn engine_script_backend_interrupt_budget_halts_infinite_loop() {
+    use nux::engine::id::{ObjectRef, ScriptId};
+    use nux::engine::scene::Scene;
+    use nux::engine::script::ScriptError;
+    use nux::ScriptExecutionLimits;
+
+    let loop_bc = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                advance = function(self, dt)
+                    while true do end
+                end,
+            }
+        end
+        "#,
+    );
+    let mut recording = PersistentFactory::new(RecordingFactory::new());
+    let ctx = recording.persistent_context().expect("persistent context");
+    let factory_cell: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(ctx)));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new_with_execution_limits(
+        ScriptExecutionLimits::new().with_max_interrupts_per_callback(8),
+    )));
+    host.borrow_mut()
+        .register_script("hang.luau", &loop_bc, &mut recording)
+        .expect("register hang");
+
+    let mut scene = Scene::with_size(100.0, 100.0);
+    scene.scripts.set_external_backend(Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory_cell),
+    )));
+    scene.register_script_bytecode(10, "hang.luau", loop_bc);
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 10);
+    scene.apply_command_buffer(&b.finish()).expect("hang");
+
+    scene.advance(0.016);
+    let sid = ScriptId(
+        scene
+            .tree
+            .payload(scene.resolve_ref(ObjectRef::Id(2)).expect("s")),
+    );
+    assert_eq!(
+        scene.scripts.script(sid).and_then(|s| s.last_error.clone()),
+        Some(ScriptError::BudgetExceeded)
+    );
+}
+
+#[test]
+fn engine_script_backend_stdlib_path_paint_artboard_input_and_awake_content_height() {
+    use nux::engine::id::ObjectRef;
+    use nux::engine::media::{PROP_IMAGE_ASSET_ID, TYPE_IMAGE};
+    use nux::engine::script::{PROP_SCRIPT_INPUT_ARTBOARD_ID, TYPE_SCRIPT_INPUT_ARTBOARD};
+    use nux::engine::shape::{
+        PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_RECTANGLE,
+        TYPE_SHAPE, TYPE_SOLID_COLOR,
+    };
+    use nux_render_api::{RenderImage, RenderImageSizeState};
+
+    struct StubImg {
+        size: RenderImageSizeState,
+        w: u32,
+        h: u32,
+    }
+    impl StubImg {
+        fn new(w: u32, h: u32) -> Rc<Self> {
+            Rc::new(Self {
+                size: RenderImageSizeState::default(),
+                w,
+                h,
+            })
+        }
+    }
+    impl RenderImage for StubImg {
+        fn image_size_state(&self) -> &RenderImageSizeState {
+            &self.size
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn retain_image(&self) -> Rc<dyn RenderImage> {
+            Self::new(self.w, self.h)
+        }
+        fn image_identity(&self) -> usize {
+            self as *const Self as usize
+        }
+        fn width(&self) -> u32 {
+            self.w
+        }
+        fn height(&self) -> u32 {
+            self.h
+        }
+    }
+
+    let mut recording = PersistentFactory::new(RecordingFactory::new());
+    let ctx = recording.persistent_context().expect("persistent context");
+    let factory_cell: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(ctx)));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+
+    let mut file = EngineFile::new_empty(200.0, 120.0).expect("empty");
+    assert_eq!(file.artboard(0).expect("ab0").state_machines.len(), 1);
+    assert_eq!(file.artboard(0).expect("ab0").state_machines[0].name, "main");
+
+    let card_idx = file.add_empty_artboard("Card", 80.0, 60.0).expect("card");
+    let mut card_b = NxcbBuilder::new();
+    card_b
+        .create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+        .create(3, TYPE_RECTANGLE, Some(ObjectRef::Id(2)), None)
+        .set_number(ObjectRef::Id(3), PROP_PATH_WIDTH, 80.0)
+        .set_number(ObjectRef::Id(3), PROP_PATH_HEIGHT, 60.0)
+        .create(4, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+        .create(5, TYPE_SOLID_COLOR, Some(ObjectRef::Id(4)), None)
+        .set_color(ObjectRef::Id(5), PROP_SOLID_COLOR_VALUE, 0xff00aa44);
+    assert!(file.commit_artboard_batches(card_idx, vec![card_b.finish()]));
+
+    let script_bc = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                scene = late(),
+                inst = nil,
+                init = function(self)
+                    self.path = Path.new()
+                    self.path:moveTo(Vector.xy(0, 0))
+                    self.path:lineTo(Vector.xy(32, 0))
+                    self.path:lineTo(Vector.xy(32, 24))
+                    self.path:close()
+                    self.paint = Paint.with({ style = "fill", color = Color.rgb(0, 200, 120) })
+                    if self.scene ~= nil then
+                        self.inst = self.scene:instance()
+                        if self.inst ~= nil then
+                            self.inst:advance(0)
+                        end
+                    end
+                    return true
+                end,
+                draw = function(self, renderer)
+                    renderer:drawPath(self.path, self.paint)
+                    if self.inst ~= nil then
+                        self.inst:draw(renderer)
+                    end
+                end,
+            }
+        end
+        "#,
+    );
+    host.borrow_mut()
+        .register_script("assets/host.luau", &script_bc, &mut recording)
+        .expect("register host.luau");
+    file.register_script("assets/host.luau", script_bc);
+    file.register_image_placeholder("hero", 64.0, 32.0);
+
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory_cell),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("main player");
+    assert_eq!(player.awake_content_height(), None);
+
+    let mut main_b = NxcbBuilder::new();
+    main_b
+        .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(11, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+        .set_unsigned(ObjectRef::Id(11), HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(11), HEIGHT_KIND + 1, 140.0)
+        .create(12, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(10)), None)
+        .set_asset(
+            ObjectRef::Id(12),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "assets/host.luau",
+        )
+        .create(
+            13,
+            TYPE_SCRIPT_INPUT_ARTBOARD,
+            Some(ObjectRef::Id(12)),
+            None,
+        )
+        .set_text(ObjectRef::Id(13), PROP_COMPONENT_NAME, "scene")
+        .set_asset(ObjectRef::Id(13), PROP_SCRIPT_INPUT_ARTBOARD_ID, "Card")
+        .create(14, TYPE_IMAGE, Some(ObjectRef::Id(10)), None)
+        .set_asset(ObjectRef::Id(14), PROP_IMAGE_ASSET_ID, "hero");
+    player
+        .scene
+        .apply_command_buffer(&main_b.finish())
+        .expect("apply main");
+    player.step(&EngineStepInput::default()).expect("step");
+
+    assert_eq!(player.awake_content_height(), Some(140.0));
+
+    let mut renderer = recording.borrow().make_renderer();
+    let _ = player.draw(&mut renderer, &mut recording);
+    let stream = recording.borrow().canonical_recording().stream().to_owned();
+    assert!(
+        stream.contains("color=0xff00c878"),
+        "expected Luau Path.new/Paint.with draw:\n{stream}"
+    );
+    assert!(
+        stream.contains("color=0xff00aa44"),
+        "expected committed Card artboard draw via self.scene:instance():\n{stream}"
+    );
+
+    file.register_image("hero", StubImg::new(64, 32));
+    let mut r2 = recording.borrow().make_renderer();
+    let draw2 = player.draw(&mut r2, &mut recording);
+    assert_eq!(draw2.draw.images_drawn, 1);
+
+    let mut clear_b = NxcbBuilder::new();
+    clear_b.set_asset(ObjectRef::Id(14), PROP_IMAGE_ASSET_ID, "");
+    player
+        .scene
+        .apply_command_buffer(&clear_b.finish())
+        .expect("clear image");
+    let mut r3 = recording.borrow().make_renderer();
+    let draw3 = player.draw(&mut r3, &mut recording);
+    assert_eq!(draw3.draw.images_drawn, 0);
+
+    let mut sleep_b = NxcbBuilder::new();
+    sleep_b.sleep(true, &[ObjectRef::Id(10)]);
+    player
+        .scene
+        .apply_command_buffer(&sleep_b.finish())
+        .expect("sleep");
+    player.step(&EngineStepInput::default()).expect("step");
+    assert_eq!(player.awake_content_height(), None);
+}
