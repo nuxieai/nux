@@ -1529,9 +1529,24 @@ impl Default for NxcbBuilder {
 mod tests {
     use super::*;
 
+    /// Golden FNV-1a 64-bit fingerprint of `crate::schema_table`'s retained wire tables
+    /// (`DEF_TYPE_KEYS`, `DEF_PARENTS`, `DEF_CREATE_CLASS`, `PROP_KEYS`, `PROP_OWNERS`,
+    /// `PROP_META`, `INIT_U32_POOL`, `INIT_STR_POOL`, `MIXIN_HOSTS`).
+    ///
+    /// Whenever any wire type key, property key, owner, field kind, ID flag, mixin host,
+    /// or initializer changes in `schema_table.rs`, this fingerprint changes and forces
+    /// a conscious update of `SCHEMA_DIGEST` alongside it.
+    const EXPECTED_SCHEMA_TABLE_FINGERPRINT: u64 = 0x2a43_a351_752f_16fa;
+
     #[test]
-    fn schema_digest_matches_golden_wire_digest() {
+    fn schema_digest_tracks_retained_schema_tables() {
         assert_ne!(SCHEMA_DIGEST, 0);
         assert_eq!(SCHEMA_DIGEST, 0x618c_1985_2809_8166);
+        let actual = crate::schema_table::schema_table_fingerprint();
+        assert_eq!(
+            actual,
+            EXPECTED_SCHEMA_TABLE_FINGERPRINT,
+            "retained schema_table fingerprint drifted (got 0x{actual:016x}); update SCHEMA_DIGEST for wire compatibility and refresh EXPECTED_SCHEMA_TABLE_FINGERPRINT"
+        );
     }
 }

@@ -924,6 +924,60 @@ static INIT_STR_POOL: [&str; 5] = [
 ];
 
 #[cfg(test)]
+pub(crate) fn schema_table_fingerprint() -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let feed = |mut hash: u64, bytes: &[u8]| -> u64 {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash
+    };
+    let mut hash = FNV_OFFSET;
+    for &v in &DEF_TYPE_KEYS {
+        hash = feed(hash, &v.to_le_bytes());
+    }
+    hash = feed(hash, &[0xff]);
+    for &v in &DEF_PARENTS {
+        hash = feed(hash, &v.to_le_bytes());
+    }
+    hash = feed(hash, &[0xff]);
+    for &v in &DEF_CREATE_CLASS {
+        hash = feed(hash, &[v]);
+    }
+    hash = feed(hash, &[0xff]);
+    for &v in &PROP_KEYS {
+        hash = feed(hash, &v.to_le_bytes());
+    }
+    hash = feed(hash, &[0xff]);
+    for &v in &PROP_OWNERS {
+        hash = feed(hash, &v.to_le_bytes());
+    }
+    hash = feed(hash, &[0xff]);
+    for &v in &PROP_META {
+        hash = feed(hash, &v.to_le_bytes());
+    }
+    hash = feed(hash, &[0xff]);
+    for &v in &INIT_U32_POOL {
+        hash = feed(hash, &v.to_le_bytes());
+    }
+    hash = feed(hash, &[0xff]);
+    for s in &INIT_STR_POOL {
+        hash = feed(hash, s.as_bytes());
+        hash = feed(hash, &[0]);
+    }
+    hash = feed(hash, &[0xff]);
+    for hosts in &MIXIN_HOSTS {
+        for &h in *hosts {
+            hash = feed(hash, &h.to_le_bytes());
+        }
+        hash = feed(hash, &[0xfe]);
+    }
+    hash
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::id::ObjectRef;
