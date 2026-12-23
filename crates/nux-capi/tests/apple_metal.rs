@@ -15,6 +15,67 @@ use std::ffi::c_void;
 use std::ptr;
 
 const ARTBOARD_SIZE: u32 = 64;
+const FILL_ARGB: u32 = 0xff20_c040;
+
+fn mount_solid_rect(player: *mut NuxPlayer, width: f32, height: f32, argb: u32) {
+    struct MountRect {
+        bytes: Vec<u8>,
+        applied: bool,
+    }
+
+    unsafe extern "C" fn drive(
+        context: *mut c_void,
+        round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *context.cast::<MountRect>() };
+        if unsafe { (*round).index } != 0 || state.applied {
+            return NuxStatus::Ok;
+        }
+        state.applied = true;
+        let mut root: NuxSceneObject = unsafe { std::mem::zeroed() };
+        root.struct_size = std::mem::size_of::<NuxSceneObject>() as u32;
+        root.object_kind = NUX_SCENE_COMMAND_OBJECT_LOADED;
+        root.local_id = 0;
+        let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+        outcome.struct_size = std::mem::size_of::<NuxSceneCommandOutcome>() as u32;
+        let status = unsafe {
+            nux_scene_writer_apply_commands(
+                writer,
+                &root,
+                state.bytes.as_ptr(),
+                state.bytes.len(),
+                &mut outcome,
+            )
+        };
+        assert_eq!(status, NuxStatus::Ok);
+        assert_eq!(outcome.refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+        NuxStatus::Ok
+    }
+
+    let mut state = MountRect {
+        bytes: runtime_test_support::nxcb_wire::solid_rect_batch(
+            NUX_SCENE_COMMAND_SCHEMA_DIGEST,
+            width,
+            height,
+            argb,
+        ),
+        applied: false,
+    };
+    let driver = NuxPlayerDriver {
+        struct_size: std::mem::size_of::<NuxPlayerDriver>() as u32,
+        context: ptr::from_mut(&mut state).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    assert_eq!(
+        unsafe { nux_player_driver_set(player, &driver) },
+        NuxStatus::Ok
+    );
+    assert!(scheduling(player, 0.0).render_required);
+    assert_eq!(unsafe { nux_player_driver_clear(player) }, NuxStatus::Ok);
+    assert!(state.applied);
+}
 
 unsafe fn assert_result(result: *mut NuxCapiResult, expected: NuxStatus) {
     assert!(!result.is_null());
@@ -209,7 +270,7 @@ fn presented_frame_readback_survives_drawable_and_renderer_retirement() {
             unsafe { nux_player_new_static(artboard, &raw mut player) },
             NuxStatus::Ok
         );
-        assert!(scheduling(player, 0.0).render_required);
+        mount_solid_rect(player, ARTBOARD_SIZE as f32, ARTBOARD_SIZE as f32, FILL_ARGB);
         let surface = readable_layer(renderer, ARTBOARD_SIZE, ARTBOARD_SIZE);
         let drawable = surface
             .nextDrawable()
@@ -263,6 +324,7 @@ fn presented_frame_readback_survives_drawable_and_renderer_retirement() {
         );
         let outcome = unsafe { render(renderer, player, request, NuxStatus::Ok) };
         assert_eq!(outcome.disposition, NUX_RENDERER_DISPOSITION_PRESENTED);
+        assert!(outcome.draw_calls > 0);
         drop(drawable);
         drop(surface);
         assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
@@ -275,8 +337,9 @@ fn presented_frame_readback_survives_drawable_and_renderer_retirement() {
         let pixels =
             unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), length) };
         let center = ARTBOARD_SIZE as usize / 2 * stride + ARTBOARD_SIZE as usize / 2 * 4;
-        // Clear color 0xff11_2233 in BGRA8Unorm is [0x33, 0x22, 0x11, 0xff].
-        assert_eq!(&pixels[center..center + 4], &[0x33, 0x22, 0x11, 0xff]);
+        // Drawn rectangle FILL_ARGB (0xff20_c040) in BGRA8Unorm is [0x40, 0xc0, 0x20, 0xff],
+        // proving drawn scene content overwrote clear color 0xff11_2233.
+        assert_eq!(&pixels[center..center + 4], &[0x40, 0xc0, 0x20, 0xff]);
         for row in 0..ARTBOARD_SIZE as usize {
             assert!(
                 pixels[row * stride + ARTBOARD_SIZE as usize * 4..(row + 1) * stride]
@@ -359,7 +422,7 @@ fn consecutive_present_frames_pipeline_and_deliver_every_completion_callback() {
             unsafe { nux_player_new_static(artboard, &raw mut player) },
             NuxStatus::Ok
         );
-        assert!(scheduling(player, 0.0).render_required);
+        mount_solid_rect(player, ARTBOARD_SIZE as f32, ARTBOARD_SIZE as f32, FILL_ARGB);
 
         let surface = layer(renderer, ARTBOARD_SIZE, ARTBOARD_SIZE);
         surface.setMaximumDrawableCount(3);
@@ -390,6 +453,7 @@ fn consecutive_present_frames_pipeline_and_deliver_every_completion_callback() {
                 let outcome = unsafe { render(renderer, player, request, NuxStatus::Ok) };
                 RENDER_CALL_ACTIVE.with(|active| active.set(false));
                 assert_eq!(outcome.disposition, NUX_RENDERER_DISPOSITION_PRESENTED);
+                assert!(outcome.draw_calls > 0);
                 true
             });
             if !presented {
