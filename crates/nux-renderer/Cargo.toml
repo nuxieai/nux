@@ -136,9 +136,9 @@ web-time = { version = "1.1.0", optional = true }
 web-sys = { version = "0.3", optional = true, features = ["Event", "EventTarget", "HtmlCanvasElement", "WebGl2RenderingContext"] }
 
 [dev-dependencies]
+nux-kernels = { path = "../nux-kernels", default-features = false, features = ["tools"] }
 nux-render-api = { path = "../nux-render-api", features = ["builtin-shaders-all"] }
 nux-render-stream = { path = "../nux-render-stream" }
-nux-runtime = { path = "../nux-runtime", default-features = false, features = ["tools"] }
 pixel-compare = { path = "../../tools/pixel-compare" }
 png = "0.18"
 regex = "1"

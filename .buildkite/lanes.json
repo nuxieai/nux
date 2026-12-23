@@ -79,7 +79,7 @@
         "Makefile",
         "crates/nux-capi/**",
         "crates/nux/**",
-        "crates/{nux-runtime,nux-schema,nux-binary,nux-image-codec,nux-render-api,nux-renderer}/**",
+        "crates/{nux-kernels,nux-engine,nux-scripting,nux-schema,nux-image-codec,nux-render-api,nux-renderer}/**",
         "crates/nux-luau-vm/src/bytecode/mod.rs",
         "fixtures/**",
         "tools/{apple_runtime_contract.py,apple_runtime_input_digest.py,build-nux-capi-xcframeworks.sh,check-nux-capi-apple.sh,check-nux-capi-exports.sh,check-nux-capi-layout.py,check-nux-capi-surface.py,luau_bytecode_contract.py,publish-nux-capi-release.sh,report-all.sh,test_apple_runtime_contract.py,test_apple_runtime_input_digest.py,test_nux_capi_distribution.py,test_slim_runtime_distribution.py,verify-nux-capi-xcframeworks.sh}",

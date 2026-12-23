@@ -4,7 +4,7 @@ use crate::deferred::cmd::{
     deferred_render_factory::DeferredFactory,
     render_replay::{replay_render_commands, ReplayHooks, ResourceTable},
 };
-use nux_runtime::source::math::mat2d::Mat2D as SourceMat2D;
+use nux_kernels::math::mat2d::Mat2D as SourceMat2D;
 
 const QUAD_SIZE: i32 = 120;
 const COLUMNS: usize = 4;

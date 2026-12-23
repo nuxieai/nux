@@ -1,5 +1,5 @@
 //! Shared decoded frame and decoder trait types for platform media players.
-use nux_runtime::video::playback::{DecoderAction, Playback};
+use nux_kernels::video::playback::{DecoderAction, Playback};
 
 pub struct Frame {
     pub generation: u64,
@@ -54,7 +54,7 @@ impl Frame {
     }
 }
 
-pub use nux_runtime::video::sync::MediaClock;
+pub use nux_kernels::video::sync::MediaClock;
 
 /// Implementations release all decoder/audio resources when dropped.
 pub trait Decoder {

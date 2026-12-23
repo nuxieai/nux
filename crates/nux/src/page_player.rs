@@ -1,7 +1,6 @@
-//! Minimal non-legacy page-player DTOs (replaces `page_player` when
-//! `legacy-runtime` is disabled in shipping `nux-capi` builds).
+//! Page-player DTOs shared between `nux` and `nux-capi`.
 
-use crate::source::input::focusable::{Key, KeyModifiers};
+use nux_kernels::focus_keys::{Key, KeyModifiers};
 
 pub use nux_scripting::{HostCommand, HostValue};
 

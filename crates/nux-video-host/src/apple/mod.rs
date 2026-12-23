@@ -3,7 +3,7 @@
 //! buffer, which the Metal renderer samples in place. This path does not claim
 //! a known hardware decode path. All methods, including Drop, run on the main
 //! thread.
-use nux_runtime::video::playback::{
+use nux_kernels::video::playback::{
     AudioPolicy, Command, DecoderAction, Playback, SuspensionReason,
 };
 use std::{

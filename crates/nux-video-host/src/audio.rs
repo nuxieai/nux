@@ -1,5 +1,5 @@
 //! Native interruption edges can arrive while rendering is stopped.
-use nux_runtime::video::playback::{DecoderAction, Playback, SuspensionReason};
+use nux_kernels::video::playback::{DecoderAction, Playback, SuspensionReason};
 
 pub(crate) fn reconcile_interruption(
     playback: &mut Playback,
@@ -17,7 +17,7 @@ pub(crate) fn reconcile_interruption(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nux_runtime::video::playback::{Command, PlaybackSettings};
+    use nux_kernels::video::playback::{Command, PlaybackSettings};
 
     fn playing() -> Playback {
         let mut p = Playback::new(PlaybackSettings {

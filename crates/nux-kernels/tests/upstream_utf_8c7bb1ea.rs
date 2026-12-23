@@ -2,7 +2,7 @@
 //! Translation of tests/unit_tests/runtime/utf_test.cpp at
 //! 8c7bb1ea1b502361e086324fc0187ad3ccfd9afd.
 
-use nux_runtime::source::text::utf::Utf;
+use nux_kernels::text::utf::Utf;
 
 fn from_surrogate_pair(hi: u16, lo: u16) -> u32 {
     0x10000 + ((u32::from(hi) - 0xd800) << 10) + (u32::from(lo) - 0xdc00)

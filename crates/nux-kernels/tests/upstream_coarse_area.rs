@@ -1,5 +1,5 @@
 //! Upstream raw_path_test.cpp: nearby-origin coarse area, 1f7efd6c.
-use nux_runtime::source::math::raw_path::RawPath;
+use nux_kernels::math::raw_path::RawPath;
 
 fn assert_approx(actual: f32, expected: f32) {
     // Catch's default float Approx relative epsilon, with zero margin/scale.

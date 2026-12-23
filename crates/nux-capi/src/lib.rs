@@ -80,7 +80,7 @@ pub use render_callbacks::{
 };
 
 use nux::PersistentFactory;
-use nux::runtime::input::focusable::{Key, KeyModifiers};
+use nux::kernels::focus_keys::{Key, KeyModifiers};
 use render_callbacks::{CallbackFactory, CallbackRenderer};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

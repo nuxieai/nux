@@ -1,5 +1,5 @@
 //! Preserved SIMD assertions now exercise the translated production owner.
-use nux_runtime::source::math::simd::{self, GVec};
+use nux_kernels::math::simd::{self, GVec};
 fn g<T: Copy, const N: usize>(values: [T; N]) -> GVec<T, N> {
     GVec::from_array(values)
 }

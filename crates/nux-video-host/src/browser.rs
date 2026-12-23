@@ -2,7 +2,7 @@
 //! GPU-backed 2D canvas and handed to the renderer there, for a GPU-to-GPU
 //! copy; readback to RGBA happens only where a renderer asks for bytes.
 //! The host supplies CORS-authorized, retained asset URLs or embedded bytes.
-use nux_runtime::video::playback::{DecoderAction, Playback};
+use nux_kernels::video::playback::{DecoderAction, Playback};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,

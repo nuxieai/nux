@@ -1,5 +1,5 @@
 {
-  "checksum": "6da5f242234cb5f0ac45b48963af0b4557d139285fd25b6e91227e0fe632b6a5",
+  "checksum": "59741a68d3c01a4f8f4908618cfaba2d78d0ced0cacee762df4d634b1d419fd7",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5181,7 +5181,8 @@
         "crate_features": [
           "default",
           "js-host-seed",
-          "tools"
+          "tools",
+          "video"
         ],
         "deps": {
           "common": [
@@ -5192,6 +5193,14 @@
             {
               "id": "harfrust 0.12.0",
               "target": "harfrust"
+            },
+            {
+              "id": "serde 1.0.228",
+              "target": "serde"
+            },
+            {
+              "id": "serde_json 1.0.150",
+              "target": "serde_json"
             },
             {
               "id": "unicode-bidi 0.3.18",
@@ -5990,48 +5999,6 @@
           "BuildScript": {
             "crate_name": "build_script_build",
             "crate_root": "build.rs"
-          }
-        }
-      ],
-      "version": "0.16.0"
-    },
-    "nux-runtime 0.16.0": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "js-host-seed",
-          "tools"
-        ],
-        "deps": [
-          {
-            "id": "serde 1.0.228",
-            "target": "serde"
-          },
-          {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
-          }
-        ],
-        "deps_dev": [
-          {
-            "id": "png 0.18.1",
-            "target": "png"
-          },
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "nux_runtime",
-      "name": "nux-runtime",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nux_runtime",
-            "crate_root": "lib.rs"
           }
         }
       ],
@@ -11577,7 +11544,6 @@
     "nux-render-stream 0.16.0": "bazel/cargo/nux-render-stream",
     "nux-renderer 0.16.0": "bazel/cargo/nux-renderer",
     "nux-renderer-ffi 0.16.0": "bazel/cargo/nux-renderer-ffi",
-    "nux-runtime 0.16.0": "bazel/cargo/nux-runtime",
     "nux-scene-driver 0.16.0": "bazel/cargo/nux-scene-driver",
     "nux-schema 0.16.0": "bazel/cargo/nux-schema",
     "nux-script-signature 0.16.0": "bazel/cargo/nux-script-signature",

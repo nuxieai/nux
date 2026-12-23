@@ -1,7 +1,7 @@
 //! Own a host's live video occurrences and reclaim before admitting replacements.
 //! Budgets and decode capabilities come from the host; this pool does not infer
 //! hardware acceleration from a renderer or from successful platform playback.
-use nux_runtime::video::resources::{Allocation, DecoderBudget, DecoderRequest, allocate};
+use nux_kernels::video::resources::{Allocation, DecoderBudget, DecoderRequest, allocate};
 use std::collections::BTreeMap;
 
 pub trait ManagedPlayer {

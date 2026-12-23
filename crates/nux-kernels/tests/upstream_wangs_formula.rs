@@ -4,7 +4,7 @@
 //! Outputs under test come from the translated production Wang owner. The
 //! independent scalar reference formulas and fixture math remain test oracles.
 
-use nux_runtime::source::math::{mat2d::Mat2D, vec2d::Vec2D, wangs_formula};
+use nux_kernels::math::{mat2d::Mat2D, vec2d::Vec2D, wangs_formula};
 use std::ops::{Add, Mul, Sub};
 use wangs_formula::{VectorXform, worst_case_cubic, worst_case_cubic_log2, worst_case_cubic_pow4};
 
@@ -490,7 +490,7 @@ fn wangs_formula_rational_quad_reduces() {
 
 #[test]
 fn wangs_formula_cubic_pow4_4_wide() {
-    use nux_runtime::source::math::simd::{Float4, GVec};
+    use nux_kernels::math::simd::{Float4, GVec};
     let mut random = UpstreamRand::seeded();
     let inf = f32::INFINITY;
     let nan = f32::NAN;

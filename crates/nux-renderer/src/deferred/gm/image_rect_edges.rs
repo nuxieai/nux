@@ -5,10 +5,27 @@
 //! shader insets an inner ring of vertices to where coverage reaches 1. A
 //! Screen that fades as one picture is composited this way (UNIV-5629).
 
-use super::group_opacity_pixel::png;
 use crate::native_metal::{NativeMetalContextOptions, NativeMetalFactory, ShaderCompilationMode};
 use crate::RenderMode;
 use nux_render_api::{BlendMode, Factory, ImageSampler, Renderer};
+
+fn png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            data.extend(pixel(x, y));
+            data.push(255);
+        }
+    }
+    writer.write_image_data(&data).unwrap();
+    drop(writer);
+    bytes
+}
 
 const FRAME: u32 = 300;
 const WHITE: u32 = 0xffff_ffff;

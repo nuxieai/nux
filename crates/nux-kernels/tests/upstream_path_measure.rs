@@ -1,5 +1,5 @@
 //! Complete path_measure_test.cpp at upstream 209da799.
-use nux_runtime::source::math::{path_measure::PathMeasure, raw_path::RawPath};
+use nux_kernels::math::{path_measure::PathMeasure, raw_path::RawPath};
 
 fn approx(actual: f32, expected: f32) -> bool {
     (f64::from(actual) - f64::from(expected)).abs()

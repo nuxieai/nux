@@ -6,7 +6,7 @@ use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JObject, JString, JValue},
 };
-use nux_runtime::video::playback::{Command, DecoderAction, Playback};
+use nux_kernels::video::playback::{Command, DecoderAction, Playback};
 use std::{cell::RefCell, ffi::c_void, marker::PhantomData, ptr::NonNull, rc::Rc};
 
 #[derive(Debug)]
