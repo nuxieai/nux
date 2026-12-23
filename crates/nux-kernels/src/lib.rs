@@ -18,10 +18,6 @@ pub use engine_clock::host_entropy_seed;
 /// Monotonic engine time in microseconds, also used for scripting deadlines.
 pub use engine_clock::now_micros as engine_now_micros;
 
-/// Sets the monotonic clock for import-free Wasm embedders.
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    not(feature = "js-host-seed")
-))]
+/// Sets the monotonic clock on `wasm32-unknown-unknown` embedders.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use engine_clock::set_clock as set_engine_clock;

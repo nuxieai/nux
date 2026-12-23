@@ -37,6 +37,8 @@ nux-render-stream = { path = "../nux-render-stream" }
 nux-sriv = { path = "../nux-sriv" }
 png = "0.18"
 sha2 = "0.10"
+# Retained as test-only for `tests/upstream_yoga_grid_virtual_contributions.rs`.
+taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }
 
 # Opt into the workspace panic-freedom clippy lints (root Cargo.toml).
 [lints]

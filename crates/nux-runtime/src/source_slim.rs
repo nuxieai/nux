@@ -8,12 +8,8 @@ pub use crate::async_work as r#async;
 pub use crate::engine_clock;
 /// Monotonic engine time in microseconds, also used for scripting deadlines.
 pub use crate::engine_clock::now_micros as engine_now_micros;
-/// Sets the monotonic clock for the whole engine on import-free Wasm hosts.
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    not(feature = "js-host-seed")
-))]
+/// Sets the monotonic clock for the whole engine on `wasm32-unknown-unknown` hosts.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use crate::engine_clock::set_clock as set_engine_clock;
 
 pub mod input {

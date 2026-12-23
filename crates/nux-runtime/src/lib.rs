@@ -27,12 +27,8 @@ pub use nux_kernels::host_entropy_seed;
 pub use nux_kernels::engine_now_micros;
 
 /// Sets the monotonic clock for the whole engine, including text input,
-/// scrolling, and scripting deadlines on import-free Wasm hosts.
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    not(feature = "js-host-seed")
-))]
+/// scrolling, and scripting deadlines on `wasm32-unknown-unknown` hosts.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use nux_kernels::set_engine_clock;
 
 #[path = "source_slim.rs"]

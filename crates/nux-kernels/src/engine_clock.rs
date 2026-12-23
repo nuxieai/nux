@@ -36,29 +36,59 @@ fn platform_now_micros() -> i64 {
         .as_micros() as i64
 }
 
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    feature = "js-host-seed"
-))]
-fn platform_now_micros() -> i64 {
-    use wasm_bindgen::{JsCast, JsValue};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+thread_local! {
+    static HOST_CLOCK: std::cell::Cell<Option<fn() -> i64>> = const { std::cell::Cell::new(None) };
+}
 
-    // Same browser/worker host boundary used by the existing random seed,
-    // but retain integer microseconds rather than reducing to a seed.
-    let global = js_sys::global();
-    let performance = js_sys::Reflect::get(&global, &JsValue::from_str("performance"))
-        .unwrap_or_else(|error| wasm_bindgen::throw_val(error));
-    let now = js_sys::Reflect::get(&performance, &JsValue::from_str("now"))
-        .unwrap_or_else(|error| wasm_bindgen::throw_val(error))
-        .dyn_into::<js_sys::Function>()
-        .unwrap_or_else(|error| wasm_bindgen::throw_val(error));
-    let milliseconds = now
-        .call0(&performance)
-        .unwrap_or_else(|error| wasm_bindgen::throw_val(error))
-        .as_f64()
-        .unwrap_or_else(|| wasm_bindgen::throw_str("performance.now() did not return a number"));
-    (milliseconds * 1_000.0) as i64
+/// Install a host-provided monotonic microsecond clock on `wasm32-unknown-unknown`.
+///
+/// Required for import-free Wasm embedders (without `js-host-seed`) before
+/// clock-driven runtime operations such as text-input pointer-down, scroll
+/// physics, and Luau module execution; also overrides `performance.now()` when
+/// `js-host-seed` is unified on by another workspace crate. The callback must
+/// use a consistent monotonic epoch for the entire lifetime of every runtime
+/// instance.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn set_clock(clock: fn() -> i64) {
+    HOST_CLOCK.with(|host_clock| host_clock.set(Some(clock)));
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn platform_now_micros() -> i64 {
+    if let Some(clock) = HOST_CLOCK.with(std::cell::Cell::get) {
+        return clock();
+    }
+    #[cfg(feature = "js-host-seed")]
+    {
+        use wasm_bindgen::{JsCast, JsValue};
+
+        // Same browser/worker host boundary used by the existing random seed,
+        // but retain integer microseconds rather than reducing to a seed.
+        let global = js_sys::global();
+        let performance = js_sys::Reflect::get(&global, &JsValue::from_str("performance"))
+            .unwrap_or_else(|error| wasm_bindgen::throw_val(error));
+        let now = js_sys::Reflect::get(&performance, &JsValue::from_str("now"))
+            .unwrap_or_else(|error| wasm_bindgen::throw_val(error))
+            .dyn_into::<js_sys::Function>()
+            .unwrap_or_else(|error| wasm_bindgen::throw_val(error));
+        let milliseconds = now
+            .call0(&performance)
+            .unwrap_or_else(|error| wasm_bindgen::throw_val(error))
+            .as_f64()
+            .unwrap_or_else(|| {
+                wasm_bindgen::throw_str("performance.now() did not return a number")
+            });
+        (milliseconds * 1_000.0) as i64
+    }
+    #[cfg(not(feature = "js-host-seed"))]
+    {
+        // Import-free Wasm embedders must install `source::set_engine_clock` before
+        // clock-driven operations; silently returning 0 would disable playback and
+        // Luau execution budgets. Trap directly via Wasm `unreachable` so the host
+        // contract fails closed without panic formatting.
+        core::arch::wasm32::unreachable()
+    }
 }
 
 /// Host entropy for per-VM hash seeds on `wasm32-unknown-unknown` builds that
@@ -132,44 +162,4 @@ pub fn host_entropy_seed() -> Option<(u64, u64)> {
 )))]
 pub fn host_entropy_seed() -> Option<(u64, u64)> {
     None
-}
-
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    not(feature = "js-host-seed")
-))]
-thread_local! {
-    static HOST_CLOCK: std::cell::Cell<Option<fn() -> i64>> = const { std::cell::Cell::new(None) };
-}
-
-/// Install the monotonic microsecond clock for an import-free Wasm embedder.
-///
-/// Required before clock-driven runtime operations such as text-input
-/// pointer-down, scroll physics, and Luau module execution. The callback must
-/// use a consistent monotonic epoch for the entire lifetime of every runtime instance. This explicit boundary keeps cold publisher modules free
-/// of JS imports without silently disabling the playback clock budget.
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    not(feature = "js-host-seed")
-))]
-pub fn set_clock(clock: fn() -> i64) {
-    HOST_CLOCK.with(|host_clock| host_clock.set(Some(clock)));
-}
-
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    not(feature = "js-host-seed")
-))]
-fn platform_now_micros() -> i64 {
-    if let Some(clock) = HOST_CLOCK.with(std::cell::Cell::get) {
-        return clock();
-    }
-    // Import-free Wasm embedders must install `source::set_engine_clock` before
-    // clock-driven operations; silently returning 0 would disable playback and
-    // Luau execution budgets. Trap directly via Wasm `unreachable` so the host
-    // contract fails closed without panic formatting.
-    core::arch::wasm32::unreachable()
 }

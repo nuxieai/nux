@@ -24,11 +24,7 @@
 pub use nux_engine as engine;
 pub use nux_riv_convert as riv_convert;
 pub use nux_runtime::engine_now_micros;
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    not(feature = "js-host-seed")
-))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use nux_runtime::set_engine_clock;
 pub use nux_runtime::source as runtime;
 pub use nux_runtime::{page_player, video};
