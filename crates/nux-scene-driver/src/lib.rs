@@ -59,7 +59,7 @@ use primer_plan::property::{ValueKind, Written, words};
 use primer_plan::{FlightSizeMode, SceneAsset, SharedElementKey, SharedElementTarget, field};
 use nux_machine::{CommandValue, ComponentView, EventKind, Heard, Instance, InstanceView, Key, ObjectRef, OnStack, Presented, Shown, Step, View, Write};
 use primer_plan::limits::{MAX_EVENT_SIZE, MAX_VIEW_DEPTH};
-use primer_plan::{ArmRoute, ComponentId, ElementAt, EngineEventId, EngineValue, HandlerId, IslandRow, Number, ObjectId, Plan, RegionId, RegionKind, RowId, Shows, SlotFill, StrId, TAP_EVENT, Tables, Value};
+use primer_plan::{ArmRoute, ComponentId, ElementAt, EngineEventId, EngineValue, HandlerId, IslandRow, MotionPartId, Number, ObjectId, Plan, RegionId, RegionKind, RowId, Shows, SlotFill, StrId, TAP_EVENT, Tables, Value};
 
 /// The runtime `AssetBase::name` for the platform's upright font face on an
 /// empty command-built surface (matches `primer-compile`).
@@ -195,6 +195,110 @@ pub const SCRIPT_INPUT_ARTBOARD_KIND: u16 = 621;
 /// Engine property key for `ScriptInputArtboard.artboardId`
 /// (`ScriptInputArtboardBase::artboardIdPropertyKey`).
 pub const SCRIPT_INPUT_ARTBOARD_ID_PROPERTY: u16 = 876;
+
+/// Engine type key for `LinearAnimation` (`LinearAnimationBase`).
+const LINEAR_ANIMATION_KIND: u16 = 31;
+
+/// Engine property key for `AnimationBase::namePropertyKey`.
+const ANIMATION_NAME_PROPERTY: u16 = 55;
+
+/// Engine type key for `LayerMask` (`LayerMaskBase`).
+pub const LAYER_MASK_TYPE_KEY: u16 = 154;
+
+/// A standalone command-built `LinearAnimation` definition created on a
+/// surface, paired with its ordered target object command IDs (matching
+/// `KeyedObject::objectId` slots `0..N`), ready to scrub via
+/// `nux_engine::EnginePlayer::apply_linear_animation_def_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceLinearAnimation {
+    pub name: String,
+    pub definition_id: u64,
+    pub targets: Vec<Option<u64>>,
+}
+
+/// Every standalone command-built `LinearAnimation` currently live on
+/// `component` in `state` (such as a recording component's root `keyframes`
+/// timeline), preserving table order.
+pub fn surface_linear_animations(plan: &Plan, component: ComponentId, state: &ComponentView) -> Vec<SurfaceLinearAnimation> {
+    let t = plan.tables();
+    let motions = t.motions_of(component);
+    let mut out = Vec::new();
+    for (idx, motion) in motions.iter().enumerate() {
+        let Some(live) = state.live_motions.get(idx).and_then(Option::as_ref) else {
+            continue;
+        };
+        let Some(def_part_idx) = motion.parts.start.checked_add(motion.definition) else {
+            continue;
+        };
+        let Some(def_part) = t.motion_parts.get(def_part_idx as usize) else {
+            continue;
+        };
+        if def_part.kind != LINEAR_ANIMATION_KIND {
+            continue;
+        }
+        let Some(definition_id) = live.def_base.checked_add(u64::from(motion.definition)) else {
+            continue;
+        };
+        let name = t
+            .motion_constants_of(MotionPartId(def_part_idx))
+            .and_then(|constants| {
+                constants.iter().find_map(|c| {
+                    if c.property == ANIMATION_NAME_PROPERTY
+                        && let EngineValue::Text(str_id) = c.value
+                    {
+                        t.string(str_id)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or("")
+            .to_owned();
+        let targets = live
+            .targets
+            .iter()
+            .map(|target| match target {
+                Some(ObjectRef::Id(id)) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        out.push(SurfaceLinearAnimation { name, definition_id, targets });
+    }
+    out
+}
+
+/// Looks up one standalone command-built `LinearAnimation` on `component` by
+/// authored `name`.
+pub fn surface_linear_animation(
+    plan: &Plan,
+    component: ComponentId,
+    state: &ComponentView,
+    name: &str,
+) -> Option<SurfaceLinearAnimation> {
+    surface_linear_animations(plan, component, state)
+        .into_iter()
+        .find(|anim| anim.name == name)
+}
+
+/// Command IDs of parent objects that own a command-created `LayerMask`
+/// (`kind == LAYER_MASK_TYPE_KEY`) in `writes`, deduplicated in first-seen
+/// order.
+pub fn surface_layer_mask_parents(writes: &[Write]) -> Vec<u64> {
+    let mut out = Vec::new();
+    for write in writes {
+        if let Write::Create {
+            kind,
+            parent: Some(ObjectRef::Id(parent_id)),
+            ..
+        } = write
+            && *kind == LAYER_MASK_TYPE_KEY
+            && !out.contains(parent_id)
+        {
+            out.push(*parent_id);
+        }
+    }
+    out
+}
 
 /// Engine type key for `LayoutComponent` (`LayoutComponentBase`).
 const LAYOUT_COMPONENT_KIND: u16 = 409;

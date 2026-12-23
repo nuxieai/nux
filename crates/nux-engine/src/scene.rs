@@ -6489,10 +6489,36 @@ impl Scene {
             .iter()
             .map(|&cid| self.resolve_ref(ObjectRef::Id(cid)))
             .collect();
+        self.apply_linear_animation_resolved_at(def_id, &targets, time_sec)
+    }
+
+    /// Evaluate a `LinearAnimation` definition at an explicit timestamp (`time_sec`)
+    /// with optional per-slot target `CommandId`s (preserving exact slot indices
+    /// when a slot is absent), apply all resulting property writes, and settle
+    /// layout and transforms.
+    pub fn apply_linear_animation_targets_at(
+        &mut self,
+        def_id: CommandId,
+        target_ids: &[Option<CommandId>],
+        time_sec: f32,
+    ) -> bool {
+        let targets: Vec<Option<NodeIdx>> = target_ids
+            .iter()
+            .map(|cid| cid.and_then(|id| self.resolve_ref(ObjectRef::Id(id))))
+            .collect();
+        self.apply_linear_animation_resolved_at(def_id, &targets, time_sec)
+    }
+
+    fn apply_linear_animation_resolved_at(
+        &mut self,
+        def_id: CommandId,
+        targets: &[Option<NodeIdx>],
+        time_sec: f32,
+    ) -> bool {
         self.motion_writes_scratch.clear();
         if !self.motions.apply_linear_animation_at(
             def_id,
-            &targets,
+            targets,
             time_sec,
             &mut self.motion_writes_scratch,
         ) {

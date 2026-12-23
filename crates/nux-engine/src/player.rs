@@ -1946,6 +1946,20 @@ impl EnginePlayer {
             .apply_linear_animation_at(def_id, &targets, time_sec)
     }
 
+    /// Evaluate a command-created `LinearAnimation` definition (`def_id`) with
+    /// ordered target `CommandId` slots (`target_ids`) at an explicit timestamp
+    /// (`time_sec`), syncing late assets and settling layout and transforms.
+    pub fn apply_linear_animation_def_at(
+        &mut self,
+        def_id: crate::id::CommandId,
+        target_ids: &[Option<crate::id::CommandId>],
+        time_sec: f32,
+    ) -> bool {
+        self.sync_assets();
+        self.scene
+            .apply_linear_animation_targets_at(def_id, target_ids, time_sec)
+    }
+
     /// Sync late assets and collect flattened CSS paint-order ops for interleaved rendering.
     pub fn prepare_interleaved_draw_ops(
         &mut self,
@@ -2954,6 +2968,56 @@ mod tests {
         assert!((player.scene.transforms.render_opacity(sibling) - 1.0).abs() < 1e-3);
         let _ = player.set_node_opacity_override(container, prev);
         assert!((player.scene.transforms.render_opacity(sibling) - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn apply_linear_animation_def_at_scrubs_sparse_command_targets_on_empty_file() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME, PROP_KEYFRAME_INTERP_TYPE,
+            TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::scene::PROP_OPACITY;
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        let mut player = file.instantiate(0).expect("instantiate empty");
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            // Standalone LinearAnimation targeting slot 1 (slot 0 intentionally absent).
+            .create(11, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(11), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(11), PROP_ANIM_DURATION, 60)
+            .create(12, TYPE_KEYED_OBJECT, None, None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_OBJECT_ID, 1)
+            .create(13, TYPE_KEYED_PROPERTY, None, None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYED_PROPERTY_KEY, PROP_OPACITY as u32)
+            .create(14, TYPE_KEYFRAME_DOUBLE, None, None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(14), PROP_KEYFRAME_DOUBLE_VALUE, 0.2)
+            .create(15, TYPE_KEYFRAME_DOUBLE, None, None)
+            .set_unsigned(ObjectRef::Id(15), PROP_KEYFRAME_FRAME, 60)
+            .set_unsigned(ObjectRef::Id(15), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(15), PROP_KEYFRAME_DOUBLE_VALUE, 0.8);
+
+        player.apply_command_buffer(&b.finish()).expect("apply nxcb");
+        let container = player.scene.resolve_ref(ObjectRef::Id(1)).expect("container");
+        let targets = [None, Some(1)];
+
+        assert!(player.apply_linear_animation_def_at(11, &targets, 0.5));
+        assert!((player.scene.transforms.render_opacity(container) - 0.5).abs() < 1e-3);
+
+        // Scrub backwards cleanly and reject unknown definition IDs.
+        assert!(player.apply_linear_animation_def_at(11, &targets, 0.0));
+        assert!((player.scene.transforms.render_opacity(container) - 0.2).abs() < 1e-3);
+        assert!(!player.apply_linear_animation_def_at(999, &targets, 0.5));
     }
 
     #[test]

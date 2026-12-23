@@ -684,26 +684,6 @@ fn bounded(meter: &Meter, kind: ValueKind, values: Vec<(f32, V, Curve)>) -> Vec<
     keys
 }
 
-/// Authored spring parameters for a recording custom property keyframe,
-/// patched onto the emitted `SpringInterpolatorBase` record after the
-/// animation graph builds its runtime objects.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum SpringOverride {
-    Bounce(f32),
-    Physics { stiffness: f32, damping: f32, mass: f32 },
-}
-
-fn recording_interpolation(curve: crate::emit::recording::RecordingCurve) -> (KeyFrameInterpolation, Option<SpringOverride>) {
-    use crate::emit::recording::RecordingCurve;
-    match curve {
-        RecordingCurve::Linear => (KeyFrameInterpolation::Linear, None),
-        RecordingCurve::Hold => (KeyFrameInterpolation::Hold, None),
-        RecordingCurve::Cubic { x1, y1, x2, y2 } => (KeyFrameInterpolation::Cubic { x1, y1, x2, y2 }, None),
-        RecordingCurve::SpringBounce(bounce) => (KeyFrameInterpolation::Spring { strength: 0.0 }, Some(SpringOverride::Bounce(bounce))),
-        RecordingCurve::SpringPhysics { stiffness, damping, mass } => (KeyFrameInterpolation::Spring { strength: 0.0 }, Some(SpringOverride::Physics { stiffness, damping, mass })),
-    }
-}
-
 /// A key at `frame` of `value`, as the typed model holds it: a number,
 /// a color as its one `u32`, a uint word, or a boolean. `None` for a value
 /// of any other type.
@@ -3116,6 +3096,193 @@ impl<'p> Emit<'p> {
         })
     }
 
+    /// Lower one recording component's root `keyframes` timeline into a
+    /// standalone command-route `LinearAnimation` [`PendingMotion`] (`arm: None`,
+    /// `definition` pointing directly to `LinearAnimationBase`, with its
+    /// authored block name written to `AnimationBase::namePropertyKey`).
+    #[allow(clippy::too_many_arguments)]
+    fn build_command_recording_motion(
+        &mut self,
+        board: &mut Board<'p>,
+        keys: &Keys,
+        component: ComponentId,
+        styles: &BTreeMap<u32, u32>,
+        name: &str,
+        display_name: &str,
+        motion: &Motion<'p>,
+    ) -> Result<PendingMotion, Stop> {
+        let mut targets: Vec<PendingMotionTarget> = Vec::new();
+        let mut object_ids: HashMap<String, u32> = HashMap::new();
+        let mut played: Vec<(u32, Vec<KeyedProperty>)> = Vec::new();
+        for (place, track) in self.m().each(motion.tracks.iter().enumerate()) {
+            let slot = self.command_target_slot(board, component, styles, track.object, &mut targets, &mut object_ids)?;
+            let id = format!("{name}.{place}");
+            let mut key_frames = Vec::new();
+            let mut value_type = KeyedPropertyValueType::Number;
+            for (nth, (at, value, curve)) in self.m().each(track.keys.iter().enumerate()) {
+                let Some(key) = key_frame(format!("{id}.{nth}"), *at, value, curve.clone()) else {
+                    return Err(self.fault("an animation that keys a property that is no number or color"));
+                };
+                value_type = key.value_type.clone();
+                key_frames.push(key);
+            }
+            let mix_behavior = if matches!(value_type, KeyedPropertyValueType::Uint | KeyedPropertyValueType::Boolean) {
+                KeyedPropertyMixBehavior::Discrete
+            } else {
+                KeyedPropertyMixBehavior::Interpolate
+            };
+            let keyed = KeyedProperty { id, property_key: track.key, value_type, mix_behavior, key_frames };
+            self.meter.charge(played.len().saturating_add(1));
+            match played.iter_mut().find(|(existing, _)| *existing == slot) { // unmetered: charged above
+                Some((_, properties)) => properties.push(keyed),
+                None => played.push((slot, vec![keyed])),
+            }
+        }
+        if !motion.haptics.is_empty()
+            && let Some(owner) = motion.haptic_owner
+        {
+            let slot = self.command_target_slot(board, component, styles, owner, &mut targets, &mut object_ids)?;
+            let keyed = haptic_keyed_property(self.m(), name, &motion.haptics);
+            self.meter.charge(played.len().saturating_add(1));
+            match played.iter_mut().find(|(existing, _)| *existing == slot) { // unmetered: charged above
+                Some((_, properties)) => properties.push(keyed),
+                None => played.push((slot, vec![keyed])),
+            }
+        }
+        let keyed_objects: Vec<KeyedObject> = played
+            .into_iter() // unmetered: charged as each was keyed
+            .map(|(slot, keyed_properties)| KeyedObject {
+                id: format!("{name}.s{slot}"),
+                object_key: format!("s{slot}"),
+                keyed_properties,
+            })
+            .collect();
+        let snapshot = AnimationGraphSnapshot {
+            schema_version: 1,
+            kind: "animationGraphSnapshot".to_owned(),
+            linear_animations: vec![LinearAnimation {
+                id: name.to_owned(),
+                name: Some(display_name.to_owned()),
+                artboard_id: None,
+                fps: motion.fps,
+                duration: motion.duration,
+                speed: motion.speed,
+                loop_value: 0,
+                enable_work_area: motion.work.map(|_| true),
+                work_start: motion.work.map(|(start, _)| start),
+                work_end: motion.work.map(|(_, end)| end),
+                quantize: motion.quantize.then_some(true),
+                keyed_objects,
+            }],
+            events: Vec::new(),
+            state_machines: Vec::new(),
+            view_models: Vec::new(),
+            view_model_instances: Vec::new(),
+            converters: None,
+            data_binds: Vec::new(),
+        };
+        let built = match rive_compiler_core::build_animation_graph_runtime_objects(&snapshot, &object_ids) {
+            Ok(built) => built,
+            Err(error) => return Err(self.fault(&format!("a recording animation's records could not be built: {} at {}", error.code, error.path))),
+        };
+        self.meter.charge(built.objects.len().saturating_mul(3));
+        let known: BTreeSet<&str> = built.objects.iter().map(|object| object.object_key.as_str()).collect(); // unmetered: charged above
+        let orderable: Vec<rive_compiler_core::OrderableRuntimeObject> = built
+            .objects
+            .iter() // unmetered: charged above
+            .map(|object| rive_compiler_core::OrderableRuntimeObject {
+                object_key: object.object_key.clone(),
+                stable_sort_key: object.stable_sort_key.clone(),
+                record: RuntimeObjectRecord {
+                    type_key: object.type_key,
+                    properties: object.properties.iter().map(|one| property(one.key, built_value(&one.value))).collect(), // unmetered: charged above
+                },
+                dependencies: object
+                    .dependencies
+                    .iter() // unmetered: charged above
+                    .filter(|dependency| known.contains(dependency.target_key.as_str()))
+                    .map(|dependency| rive_compiler_core::ObjectDependency { target_key: dependency.target_key.clone(), reason: dependency.reason })
+                    .collect(),
+            })
+            .collect(); // unmetered: charged above
+        let ordered = match rive_compiler_core::order_runtime_objects(&orderable) {
+            Ok(ordered) => ordered,
+            Err(error) => return Err(self.fault(&format!("a recording animation's records could not be ordered: {error}"))),
+        };
+        let parent_key = keys.get("ComponentBase::parentIdPropertyKey");
+        let animation_key = keys.get("LinearAnimationBase");
+        let interpolator_key = keys.get("InterpolatingKeyFrameBase::interpolatorIdPropertyKey");
+        let spring_type = keys.get("SpringInterpolatorBase");
+        let spring_bounce_key = keys.get("SpringInterpolatorBase::bouncePropertyKey");
+        let mut spring_bounces: HashMap<&str, f32> = HashMap::new();
+        for anim in &snapshot.linear_animations { // unmetered: single animation
+            for ko in &anim.keyed_objects {
+                for kp in &ko.keyed_properties {
+                    for kf in &kp.key_frames {
+                        if let Some(KeyFrameInterpolation::Spring { strength }) = kf.interpolation {
+                            spring_bounces.insert(kf.id.as_str(), strength);
+                        }
+                    }
+                }
+            }
+        }
+        let mut interpolators: HashMap<String, usize> = HashMap::new();
+        let mut animation: Option<u32> = None;
+        for (pos, object) in self.m().each(ordered.iter().enumerate()) {
+            if object.object_key.contains("/interpolator/") {
+                interpolators.insert(object.object_key.clone(), pos);
+            }
+            if object.record.type_key == animation_key && animation.is_none() {
+                animation = Some(u32::try_from(pos).unwrap_or(u32::MAX));
+            }
+        }
+        let Some(definition) = animation else {
+            return Err(self.fault("a command-route recording animation with no linear animation"));
+        };
+        let mut parts: Vec<PendingMotionPart> = Vec::with_capacity(ordered.len());
+        for object in self.m().each(&ordered) {
+            let named_interp = object.dependencies.iter().find_map(|dependency| interpolators.get(&dependency.target_key).copied()); // unmetered: a key's few dependencies
+            let mut constants = Vec::with_capacity(object.record.properties.len());
+            let mut wrote_interp = false;
+            let bounce_override = (object.record.type_key == spring_type)
+                .then(|| object.object_key.rsplit_once("/interpolator/").and_then(|(_, fid)| spring_bounces.get(fid).copied()))
+                .flatten();
+            for one in &object.record.properties { // unmetered: charged as ordered
+                if one.key == parent_key {
+                    continue;
+                }
+                if one.key == spring_bounce_key
+                    && let Some(bounce) = bounce_override
+                {
+                    constants.push((one.key, element::Held::Value(V::Double(bounce))));
+                } else if one.key == interpolator_key
+                    && let Some(interp_pos) = named_interp
+                {
+                    constants.push((one.key, element::Held::Object(interp_pos)));
+                    wrote_interp = true;
+                } else {
+                    constants.push((one.key, element::Held::Value(one.value.clone())));
+                }
+            }
+            if !wrote_interp
+                && let Some(interp_pos) = named_interp
+            {
+                constants.push((interpolator_key, element::Held::Object(interp_pos)));
+            }
+            parts.push(PendingMotionPart { kind: object.record.type_key, constants });
+        }
+        Ok(PendingMotion {
+            component,
+            arm: None,
+            definition,
+            targets,
+            inputs: Vec::new(),
+            triggers: Vec::new(),
+            has_events: false,
+            parts,
+        })
+    }
+
     /// Lower one command-route time-based animation (`animation=`, plus any
     /// `joins`, `animationend=`, and `animationcue=`) into a 1-layer
     /// `StateMachine` [`PendingMotion`].
@@ -3748,7 +3915,6 @@ impl<'p> Emit<'p> {
             player.tracks.extend(motion.tracks);
         }
         let mut object_ids: HashMap<String, u32> = HashMap::new();
-        let mut spring_overrides: HashMap<String, SpringOverride> = HashMap::new();
         let (mut timelines, mut layers) = (Vec::new(), Vec::new());
         let mut followed: Vec<(String, u32)> = Vec::new();
         let mut once = false;
@@ -3890,6 +4056,13 @@ impl<'p> Emit<'p> {
                 }
                 continue;
             }
+            if let Some((_, block)) = recording_block
+                && (board.is_made || motion.made_player || motion.uses_made())
+            {
+                let pending = self.build_command_recording_motion(board, keys, component, styles, &name, &block.name.text, motion)?;
+                board.made_motions.push(pending);
+                continue;
+            }
             if recording_block.is_none() && motion.follow.is_none() && command_clocks.contains(&motion.clock) {
                 let pending = self.build_command_time_motion(board, keys, component, styles, &name, motion)?;
                 board.made_motions.push(pending);
@@ -3953,55 +4126,6 @@ impl<'p> Emit<'p> {
                             Some((_, properties)) => properties.push(keyed),
                             None => rest.push((local_id, vec![keyed])),
                         }
-                    }
-                }
-            }
-            if let Some((root_anim, block)) = recording_block {
-                let rec_tracks = board.recording.as_mut().map(|rec| core::mem::take(&mut rec.tracks)).unwrap_or_default();
-                for (offset, rec_track) in self.m().each(rec_tracks.into_iter().enumerate()) {
-                    let local_id = rec_track.local_id;
-                    object_ids.insert(format!("o{local_id}"), local_id);
-                    let place = motion.tracks.len().saturating_add(offset);
-                    let id = format!("{name}.{place}");
-                    let mut key_frames = Vec::new();
-                    let mut value_type = KeyedPropertyValueType::Number;
-                    for (nth, key) in self.m().each(rec_track.keys.into_iter().enumerate()) {
-                        let frame_id = format!("{id}.{nth}");
-                        let key_frame = match key {
-                            crate::emit::recording::RecordingTagKeyedKey::Number { time_ms, value, curve } => {
-                                let (interp, spring) = recording_interpolation(curve);
-                                if let Some(spring) = spring {
-                                    spring_overrides.insert(frame_id.clone(), spring);
-                                }
-                                KeyFrame {
-                                    id: frame_id,
-                                    frame: root_anim.key(block, time_ms),
-                                    value_type: KeyedPropertyValueType::Number,
-                                    value: value.into(),
-                                    interpolation: Some(interp),
-                                }
-                            }
-                            crate::emit::recording::RecordingTagKeyedKey::Boolean { time_ms, value } => KeyFrame {
-                                id: frame_id,
-                                frame: root_anim.key(block, time_ms),
-                                value_type: KeyedPropertyValueType::Boolean,
-                                value: value.into(),
-                                interpolation: Some(KeyFrameInterpolation::Hold),
-                            },
-                        };
-                        value_type = key_frame.value_type.clone();
-                        key_frames.push(key_frame);
-                    }
-                    let mix_behavior = if value_type == KeyedPropertyValueType::Boolean {
-                        KeyedPropertyMixBehavior::Discrete
-                    } else {
-                        KeyedPropertyMixBehavior::Interpolate
-                    };
-                    let keyed = KeyedProperty { id, property_key: rec_track.property_key, value_type, mix_behavior, key_frames };
-                    self.meter.charge(played.len().saturating_add(1));
-                    match played.iter_mut().find(|(object, _)| *object == local_id) { // unmetered: charged above
-                        Some((_, properties)) => properties.push(keyed),
-                        None => played.push((local_id, vec![keyed])),
                     }
                 }
             }
@@ -4153,7 +4277,7 @@ impl<'p> Emit<'p> {
             } else {
                 u32::try_from(self.m().each(&board.timelines).filter(|record| record.type_key == animation_key).count()).unwrap_or(u32::MAX)
             };
-            self.graph(board, keys, &snapshot, &object_ids, &spring_overrides, "animations")?;
+            self.graph(board, keys, &snapshot, &object_ids, "animations")?;
             if !followed.is_empty() {
                 let name_key = keys.get("AnimationBase::namePropertyKey");
                 let animation_id_key = keys.get("AnimationFollowBase::animationIdPropertyKey");

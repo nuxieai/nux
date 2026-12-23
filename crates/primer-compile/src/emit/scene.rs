@@ -180,6 +180,9 @@ pub(super) struct Viewed<'p> {
     /// Each `scroll` element's inner content-box object, when seated or
     /// command-made children attach inside it, in the view's order.
     pub(super) content_objects: Vec<Option<ObjectId>>,
+    /// Each `nux/recording` host tag's allocated plan object (for command-route
+    /// standalone recording artboards), in source order.
+    pub(super) recording_tag_objects: Vec<Option<ObjectId>>,
     /// Each object of a part of an `svg`, by the part's span (UNIV-7827).
     pub(super) parts: HashMap<Span, ObjectId>,
     /// Each use, in the view's order.
@@ -560,9 +563,7 @@ struct Board<'m> {
 /// standalone artboard.
 pub(super) struct RecordingBoard<'m> {
     host_tags: Vec<&'m crate::checked::HostTagDecl>,
-    tags: Vec<super::recording::RecordingTag>,
     nodes: Vec<Option<super::recording::RecordingTagNode>>,
-    pub(super) tracks: Vec<super::recording::RecordingTagKeyedTrack>,
 }
 
 /// What a transition record eases ([`Emit::transitions`]): the targets of
@@ -680,7 +681,7 @@ fn transitions_of<'p>(meter: &Meter, attributes: &'p [crate::checked::AttributeD
 /// records count from while they are written, and its description.
 struct Made<'p> {
     component: ComponentId,
-    decl: &'p ElementDecl,
+    decl: Option<&'p ElementDecl>,
     at: MadeAt,
     /// Scene-file parent box local id for `Top` and `Arm` roots (read by
     /// [`Emit::veiled`] to inherit `visibility`).
@@ -2065,7 +2066,7 @@ impl<'p> Emit<'p> {
             }
         } else {
             for (index, component) in self.m().each(self.program.components.iter().enumerate()) {
-                if component.root || component.is_recording() || u32::try_from(component.view.len()).is_err() {
+                if component.root || (!self.for_recording && component.is_recording()) || u32::try_from(component.view.len()).is_err() {
                     continue;
                 }
                 if let Some(slot) = self.components_made_flags.get_mut(index) {
@@ -2312,18 +2313,16 @@ impl<'p> Emit<'p> {
     }
 
     fn encode_scene(&mut self, include_page: bool, recording_tags: Option<&mut [super::recording::RecordingTag]>) -> Scene {
-        let skip_riv_records = include_page && !self.components_in_file && !self.keep_page_file;
+        let skip_riv_records = !self.components_in_file && !self.keep_page_file;
         let Some(Filed { records, addresses, assets, all_made, .. }) = self.filed_for(include_page, recording_tags, skip_riv_records) else {
             return Scene::default();
         };
-        // Stage 8b-1 (UNIV-7604): 100% of product Nux Experiences (including
-        // `presentation="fade"`, `presentation="move"`, and `canvas` Script/Shader
-        // views now that Graphics C4 wired empty-surface script/shader registration)
-        // emit zero `.riv` scene bytes and open on `File::new_empty_surface` + host
-        // asset registration. Only standalone recordings (`!include_page`) and
-        // test-only file-route compiles (`self.components_in_file`) keep emitting
+        // Every product Nux Experience and standalone recording artboard emits
+        // zero `.riv` scene bytes and opens on `EngineFile::new_empty` + host
+        // asset registration. Only test-only file-route compiles
+        // (`self.components_in_file` / `self.keep_page_file`) keep emitting
         // `.riv` bytes.
-        if include_page && !self.components_in_file && !self.keep_page_file && all_made {
+        if !self.components_in_file && !self.keep_page_file && all_made {
             let mut timing_only: Vec<ComponentAddresses> = Vec::new();
             for component in self.m().each(addresses.components()) {
                 let Some(timing) = component.timing() else {
@@ -2703,14 +2702,16 @@ impl<'p> Emit<'p> {
                                 };
                                 let semantic_pos = made.description.semantic_position(&keys, self.m());
                                 let semantic_state_flags = semantic_pos.map_or(0, |pos| made.description.semantic_state_flags(pos, &keys, self.m()));
-                                roots.push(PlacedRootInfo {
-                                    decl: made.decl,
-                                    is_arm: is_top_arm,
-                                    first_top_node: first_top_spans.contains(&made.decl.span),
-                                    layout_pos,
-                                    semantic_pos,
-                                    semantic_state_flags,
-                                });
+                                if let Some(decl) = made.decl {
+                                    roots.push(PlacedRootInfo {
+                                        decl,
+                                        is_arm: is_top_arm,
+                                        first_top_node: first_top_spans.contains(&decl.span),
+                                        layout_pos,
+                                        semantic_pos,
+                                        semantic_state_flags,
+                                    });
+                                }
                                 if is_single_root_comp && is_top_static {
                                     root_transitions.extend(self.m().each(&made.root_transitions).copied());
                                     for (&k, &v) in self.m().each(&made.site_transitions) {
@@ -3126,21 +3127,23 @@ impl<'p> Emit<'p> {
                 }
             }
         }
-        if include_page {
-            let mut transitions: Vec<ComponentTransition> = Vec::new();
-            for (_, addresses) in self.m().each(&boards) {
-                let Some(timing) = addresses.timing() else {
-                    continue;
-                };
-                transitions.push(ComponentTransition {
-                    component: addresses.component,
-                    timing,
-                });
+        if include_page || self.for_recording {
+            if include_page {
+                let mut transitions: Vec<ComponentTransition> = Vec::new();
+                for (_, addresses) in self.m().each(&boards) {
+                    let Some(timing) = addresses.timing() else {
+                        continue;
+                    };
+                    transitions.push(ComponentTransition {
+                        component: addresses.component,
+                        timing,
+                    });
+                }
+                self.meter.charge(sorting(transitions.len()));
+                self.b.set_transitions(transitions);
             }
-            self.meter.charge(sorting(transitions.len()));
             self.meter.charge(assets.len());
             self.b.set_assets(assets.clone());
-            self.b.set_transitions(transitions);
         }
         if skip_riv_records && all_made {
             let components: Vec<ComponentAddresses> = self.m().each(boards).map(|(_, addresses)| addresses).collect();
@@ -3361,14 +3364,16 @@ impl<'p> Emit<'p> {
                         };
                         let semantic_pos = made.description.semantic_position(&keys, self.m());
                         let semantic_state_flags = semantic_pos.map_or(0, |pos| made.description.semantic_state_flags(pos, &keys, self.m()));
-                        roots.push(PlacedRootInfo {
-                            decl: made.decl,
-                            is_arm: is_top_arm,
-                            first_top_node: first_top_spans.contains(&made.decl.span),
-                            layout_pos,
-                            semantic_pos,
-                            semantic_state_flags,
-                        });
+                        if let Some(decl) = made.decl {
+                            roots.push(PlacedRootInfo {
+                                decl,
+                                is_arm: is_top_arm,
+                                first_top_node: first_top_spans.contains(&decl.span),
+                                layout_pos,
+                                semantic_pos,
+                                semantic_state_flags,
+                            });
+                        }
                         if is_single_root_comp && is_top_static {
                             root_transitions.extend(self.m().each(&made.root_transitions).copied());
                             for (&k, &v) in self.m().each(&made.site_transitions) {
@@ -3545,12 +3550,10 @@ impl<'p> Emit<'p> {
                     .each(&decl.host_tags)
                     .filter(|tag| tag.library == crate::library::RECORDING)
                     .collect();
-                self.meter.charge(tags.len().saturating_mul(2));
+                self.meter.charge(tags.len());
                 Some(RecordingBoard {
                     host_tags,
-                    tags: tags.to_vec(), // unmetered: charged above
                     nodes: vec![None; tags.len()], // unmetered: charged above
-                    tracks: Vec::new(),
                 })
             }
             _ => None,
@@ -4601,8 +4604,7 @@ impl<'p> Emit<'p> {
             converters: None,
             data_binds: Vec::new(),
         };
-        let no_springs = std::collections::HashMap::new();
-        self.graph(board, keys, &snapshot, &object_ids, &no_springs, "fade")?;
+        self.graph(board, keys, &snapshot, &object_ids, "fade")?;
         Ok(length)
     }
 
@@ -4610,16 +4612,13 @@ impl<'p> Emit<'p> {
     /// page's steps or the view's animations (`what`), whose keys name the
     /// artboard's objects by `object_ids`: its timelines after those the
     /// artboard has, its machine's inputs after the machine's own record,
-    /// and its layers after the machine's last. `spring_overrides` patches
-    /// authored bounce or physics parameters onto any recording
-    /// `SpringInterpolatorBase` records by keyframe id.
+    /// and its layers after the machine's last.
     fn graph(
         &mut self,
         board: &mut Board<'p>,
         keys: &Keys,
         snapshot: &rive_compiler_core::AnimationGraphSnapshot,
         object_ids: &std::collections::HashMap<String, u32>,
-        spring_overrides: &std::collections::HashMap<String, motion::SpringOverride>,
         what: &str,
     ) -> Gen {
         let built = match rive_compiler_core::build_animation_graph_runtime_objects(snapshot, object_ids) {
@@ -4682,26 +4681,8 @@ impl<'p> Emit<'p> {
                 interpolators.insert(object.object_key.clone(), u32::try_from(local_id).unwrap_or(u32::MAX));
             }
         }
-        let spring_type = keys.get("SpringInterpolatorBase");
-        let spring_bounce = keys.get("SpringInterpolatorBase::bouncePropertyKey");
-        let spring_stiffness = keys.get("SpringInterpolatorBase::stiffnessPropertyKey");
-        let spring_damping = keys.get("SpringInterpolatorBase::dampingPropertyKey");
-        let spring_mass = keys.get("SpringInterpolatorBase::massPropertyKey");
         for object in self.m().each(&ordered[..split]) {
             let mut record = object.record.clone();
-            if record.type_key == spring_type
-                && let Some(frame_id) = object.object_key.rsplit_once("/interpolator/").map(|(_, id)| id)
-                && let Some(spring) = spring_overrides.get(frame_id)
-            {
-                record.properties = match *spring {
-                    motion::SpringOverride::Bounce(bounce) => vec![property(spring_bounce, V::Double(bounce))],
-                    motion::SpringOverride::Physics { stiffness, damping, mass } => vec![
-                        property(spring_stiffness, V::Double(stiffness)),
-                        property(spring_damping, V::Double(damping)),
-                        property(spring_mass, V::Double(mass)),
-                    ],
-                };
-            }
             let named = object.dependencies.iter().find_map(|dependency| interpolators.get(&dependency.target_key)); // unmetered: a key's two dependencies
             if let Some(local_id) = named.copied() {
                 put(&mut record.properties, interpolator_key, V::Uint(local_id));
@@ -5059,10 +5040,9 @@ impl<'p> Emit<'p> {
         Ok(())
     }
 
-    /// Emits one recording host tag node under `parent` that draws nothing,
-    /// carries the tag's box (authored placement for `layout="box"` tags, or
-    /// zero-sized absolute for non-boxed tags), and attaches child
-    /// `CustomProperty*` records for every keyed attribute and heading range.
+    /// Emits one recording host tag node under `parent` on the command route
+    /// that draws nothing and carries the tag's box (authored placement for
+    /// `layout="box"` tags, or zero-sized absolute for non-boxed tags).
     fn drawn_host_tag(
         &mut self,
         board: &mut Board<'p>,
@@ -5072,25 +5052,50 @@ impl<'p> Emit<'p> {
         parent: u32,
         floats: bool,
     ) -> Gen {
-        use super::recording::{
-            RecordingTagKeyedKey, RecordingTagKeyedTrack, RecordingTagNode, RecordingValue, custom_property_key_number, custom_property_rest_number, shown_keys,
-        };
-        let (host_tag, rec_tag) = match board.recording.as_ref().and_then(|rec| Some((*rec.host_tags.get(tag_index)?, rec.tags.get(tag_index)?.clone()))) {
-            Some(pair) => pair,
+        use super::recording::RecordingTagNode;
+        if !board.is_made {
+            return Err(self.fault("a recording host tag on a non-made artboard"));
+        }
+        let host_tag = match board.recording.as_ref().and_then(|rec| rec.host_tags.get(tag_index).copied()) {
+            Some(host_tag) => host_tag,
             None => return Err(self.fault("a recording host tag missing from its board")),
         };
-        let node_name = match &rec_tag.id {
-            Some(id) => id.clone(),
-            None => format!("{}#{tag_index}", rec_tag.tag),
+        let Some(tag_obj) = viewed.recording_tag_objects.get(tag_index).copied().flatten() else {
+            return Err(self.fault("a recording host tag with no plan object"));
+        };
+        let node_name = match &host_tag.id {
+            Some(id) => id.text.clone(),
+            None => format!("{}#{tag_index}", host_tag.tag.text),
         };
         self.meter.charge(node_name.len());
+        let (made_at, made_parent) = match board.made_above {
+            Some(above) => {
+                let position = board
+                    .made
+                    .get(above)
+                    .and_then(|one| Some((one, parent.checked_sub(one.base)?)))
+                    .and_then(|(one, at)| Some((one, usize::try_from(at).ok()?)));
+                match position {
+                    Some((one, at)) if at < one.description.styles => {
+                        (MadeAt::Under { made: above, position: u32::try_from(at).unwrap_or(u32::MAX) }, Some(above))
+                    }
+                    _ => return Err(self.fault("a recording host tag under no object of the element above it")),
+                }
+            }
+            None => return Err(self.fault("a recording host tag with no enclosing element")),
+        };
+        let base = match board.made.last() {
+            None => MADE_BASE,
+            Some(last) => last.base.saturating_add(u32::try_from(last.description.objects.len()).unwrap_or(u32::MAX)),
+        };
         let parent_id = keys.get("ComponentBase::parentIdPropertyKey");
         let name_key = keys.get("ComponentBase::namePropertyKey");
-        let node = board.push(
+        let mut writing = element::Writing::at(self.m(), base);
+        let node = writing.push(
             keys.get("LayoutComponentBase"),
             vec![property(parent_id, V::Uint(parent)), property(name_key, V::String(node_name.clone()))],
         );
-        board.boxes.push(node);
+        writing.boxed(node);
 
         let mut css = vec![
             property(parent_id, V::Uint(node)),
@@ -5102,14 +5107,14 @@ impl<'p> Emit<'p> {
             if floats || has_pin {
                 css.push(property(keys.get("LayoutCssStyleBase::positionPropertyKey"), V::Uint(look::POSITION_ABSOLUTE)));
             }
-            let layout = board.push(keys.get("LayoutCssStyleBase"), css);
+            let layout = writing.push(keys.get("LayoutCssStyleBase"), css);
             let drawn = Drawn::host_box(node, layout);
             let program = self.program;
             for attribute in self.m().each(&host_tag.placement) {
                 let Some(property) = look::property(&attribute.name.text) else { continue };
                 match look::placement(self.m(), &program.tokens, attribute) {
                     Writer::Records(value) => {
-                        self.aimed(board, keys, viewed, drawn, property, attribute.span, &value)?;
+                        self.aimed(&mut writing, keys, viewed, drawn, property, attribute.span, &value)?;
                     }
                     Writer::Machine(_) => {
                         return Err(self.fault("a recording host tag placement that depends on the runtime environment"));
@@ -5123,147 +5128,38 @@ impl<'p> Emit<'p> {
             css.push(property(keys.get("LayoutCssStyleBase::widthPropertyKey"), V::Double(0.0)));
             css.push(property(keys.get("LayoutCssStyleBase::heightKindPropertyKey"), V::Uint(SIZE_POINTS)));
             css.push(property(keys.get("LayoutCssStyleBase::heightPropertyKey"), V::Double(0.0)));
-            board.push(keys.get("LayoutCssStyleBase"), css);
+            writing.push(keys.get("LayoutCssStyleBase"), css);
         }
 
-        let cp_num = keys.get("CustomPropertyNumberBase");
-        let cp_num_val = keys.get("CustomPropertyNumberBase::propertyValuePropertyKey");
-        let cp_bool = keys.get("CustomPropertyBooleanBase");
-        let cp_bool_val = keys.get("CustomPropertyBooleanBase::propertyValuePropertyKey");
-        let cp_str = keys.get("CustomPropertyStringBase");
-        let cp_str_val = keys.get("CustomPropertyStringBase::propertyValuePropertyKey");
+        let (description, written) = match writing.close(keys, None, Vec::new()) {
+            Ok(closed) => closed,
+            Err(detail) => return Err(self.fault(detail)),
+        };
+        board.written = board.written.saturating_add(written);
+        board.made.push(Made {
+            component: viewed.component,
+            decl: None,
+            at: made_at,
+            parent,
+            made_parent,
+            object: Some(tag_obj),
+            run_objects: Vec::new(),
+            text_object: None,
+            content_object: None,
+            part_objects: Vec::new(),
+            base,
+            description,
+            bound: Vec::new(),
+            exit_motion: None,
+            exit_joined: Vec::new(),
+            root_transitions: Vec::new(),
+            site_transitions: BTreeMap::new(),
+        });
 
-        let mut tag_tracks = Vec::new();
-        for track in self.m().each(&rec_tag.tracks) {
-            if let Some(held) = &track.held {
-                let key_name = format!("{}-key", track.attribute);
-                let progress_name = format!("{}-progress", track.attribute);
-                self.meter.charge(key_name.len().saturating_add(progress_name.len()));
-                let seg_id = board.push(
-                    cp_num,
-                    vec![
-                        property(parent_id, V::Uint(node)),
-                        property(name_key, V::String(key_name)),
-                        property(cp_num_val, V::Double(0.0)),
-                    ],
-                );
-                let prog_id = board.push(
-                    cp_num,
-                    vec![
-                        property(parent_id, V::Uint(node)),
-                        property(name_key, V::String(progress_name)),
-                        property(cp_num_val, V::Double(0.0)),
-                    ],
-                );
-                let seg_keys = self
-                    .m()
-                    .each(&held.segment_keys)
-                    .map(|k| RecordingTagKeyedKey::Number { time_ms: k.time_ms, value: k.value as f32, curve: k.curve })
-                    .collect();
-                let prog_keys = self
-                    .m()
-                    .each(&held.progress_keys)
-                    .map(|k| RecordingTagKeyedKey::Number { time_ms: k.time_ms, value: k.value as f32, curve: k.curve })
-                    .collect();
-                tag_tracks.push(RecordingTagKeyedTrack { local_id: seg_id, property_key: cp_num_val, keys: seg_keys });
-                tag_tracks.push(RecordingTagKeyedTrack { local_id: prog_id, property_key: cp_num_val, keys: prog_keys });
-
-                for (idx, key) in self.m().each(track.keys.iter().enumerate()) {
-                    let entry_name = format!("{}.{idx}", track.attribute);
-                    self.meter.charge(entry_name.len());
-                    match &key.value {
-                        RecordingValue::ElementId(opt) | RecordingValue::Id(opt) => {
-                            let value = opt.as_deref().unwrap_or(words::NONE).to_owned();
-                            self.meter.charge(value.len());
-                            board.push(
-                                cp_str,
-                                vec![
-                                    property(parent_id, V::Uint(node)),
-                                    property(name_key, V::String(entry_name)),
-                                    property(cp_str_val, V::String(value)),
-                                ],
-                            );
-                        }
-                        RecordingValue::Boolean(b) => {
-                            board.push(
-                                cp_bool,
-                                vec![
-                                    property(parent_id, V::Uint(node)),
-                                    property(name_key, V::String(entry_name)),
-                                    property(cp_bool_val, V::Bool(*b)),
-                                ],
-                            );
-                        }
-                        RecordingValue::Choice(s) | RecordingValue::Text(s) | RecordingValue::File(s) | RecordingValue::Take(s) => {
-                            self.meter.charge(s.len());
-                            board.push(
-                                cp_str,
-                                vec![
-                                    property(parent_id, V::Uint(node)),
-                                    property(name_key, V::String(entry_name)),
-                                    property(cp_str_val, V::String(s.clone())),
-                                ],
-                            );
-                        }
-                        RecordingValue::Number(_) | RecordingValue::TimeMs(_) => {
-                            let num = custom_property_key_number(&rec_tag.tag, &track.attribute, &key.value);
-                            board.push(
-                                cp_num,
-                                vec![
-                                    property(parent_id, V::Uint(node)),
-                                    property(name_key, V::String(entry_name)),
-                                    property(cp_num_val, V::Double(num)),
-                                ],
-                            );
-                        }
-                    }
-                }
-            } else {
-                let rest = custom_property_rest_number(&rec_tag, &track.attribute);
-                self.meter.charge(track.attribute.len());
-                let cp_id = board.push(
-                    cp_num,
-                    vec![
-                        property(parent_id, V::Uint(node)),
-                        property(name_key, V::String(track.attribute.clone())),
-                        property(cp_num_val, V::Double(rest)),
-                    ],
-                );
-                let num_keys = self
-                    .m()
-                    .each(&track.keys)
-                    .map(|k| RecordingTagKeyedKey::Number {
-                        time_ms: k.time_ms,
-                        value: custom_property_key_number(&rec_tag.tag, &track.attribute, &k.value),
-                        curve: k.curve,
-                    })
-                    .collect();
-                tag_tracks.push(RecordingTagKeyedTrack { local_id: cp_id, property_key: cp_num_val, keys: num_keys });
-            }
-        }
-
-        if rec_tag.range.from_ms.is_some() || rec_tag.range.to_ms.is_some() {
-            let shown_id = board.push(
-                cp_bool,
-                vec![
-                    property(parent_id, V::Uint(node)),
-                    property(name_key, V::String("shown".to_owned())),
-                    property(cp_bool_val, V::Bool(true)),
-                ],
-            );
-            let keys = self
-                .m()
-                .each(shown_keys(rec_tag.range.from_ms, rec_tag.range.to_ms))
-                .map(|(time_ms, value)| RecordingTagKeyedKey::Boolean { time_ms, value })
-                .collect();
-            tag_tracks.push(RecordingTagKeyedTrack { local_id: shown_id, property_key: cp_bool_val, keys });
-        }
-
-        if let Some(rec_board) = board.recording.as_mut() {
-            if let Some(slot) = rec_board.nodes.get_mut(tag_index) {
-                *slot = Some(RecordingTagNode { name: node_name, local_id: node });
-            }
-            rec_board.tracks.extend(tag_tracks); // unmetered: each track charged as made
+        if let Some(rec_board) = board.recording.as_mut()
+            && let Some(slot) = rec_board.nodes.get_mut(tag_index)
+        {
+            *slot = Some(RecordingTagNode { name: node_name, object: tag_obj });
         }
         Ok(())
     }
@@ -7673,7 +7569,7 @@ impl<'p> Emit<'p> {
                 viewed,
                 Made {
                     component: viewed.component,
-                    decl: element,
+                    decl: Some(element),
                     at: made_at,
                     parent,
                     made_parent: board.made_above,
@@ -7849,8 +7745,11 @@ impl<'p> Emit<'p> {
         uneased: &[&'p str],
         holder: u32,
     ) -> Result<DrawnChildren<'p>, super::Stop> {
+        let Some(decl) = made.decl else {
+            return Err(self.fault("a made element with no declaration"));
+        };
         let object_at = |place: usize| viewed.objects.get(place).copied().flatten();
-        let transitions = transitions_of(self.m(), &made.decl.attributes);
+        let transitions = transitions_of(self.m(), &decl.attributes);
         let mut own_color_eased: Option<(look::ColorSource, &'p Eased, words::Reduced)> = None;
         let mut eased_targets: Vec<(element::Aim, &'p Eased, words::Reduced, bool)> = Vec::new();
         for binding in self.m().each(&made.description.bindings) {
@@ -7906,13 +7805,13 @@ impl<'p> Emit<'p> {
         // A swipeable element springs back by its own `PropertyTransition` on
         // its drag axis (`NodeBase::xPropertyKey` or `NodeBase::yPropertyKey`),
         // even when `translate` is not bound.
-        if (made.decl.swiperight.is_some() || made.decl.swipeleft.is_some() || made.decl.swipeup.is_some() || made.decl.swipedown.is_some())
+        if (decl.swiperight.is_some() || decl.swipeleft.is_some() || decl.swipeup.is_some() || decl.swipedown.is_some())
             && let Some(eased) = transitions.and_then(|transitions| Eased::of(transitions, words::TRANSLATE))
             && let Some(reduced) = words::eased(words::TRANSLATE)
         {
-            let is_y = made.decl.swipeup.is_some()
-                || made.decl.swipedown.is_some()
-                || matches!(made.decl.drag_timeline.as_ref().map(|t| t.axis), Some(crate::checked::FollowAxis::Y));
+            let is_y = decl.swipeup.is_some()
+                || decl.swipedown.is_some()
+                || matches!(decl.drag_timeline.as_ref().map(|t| t.axis), Some(crate::checked::FollowAxis::Y));
             let axis_key = if is_y { keys.get("NodeBase::yPropertyKey") } else { keys.get("NodeBase::xPropertyKey") };
             eased_targets.push((element::Aim { position: 0, property: axis_key, kind: ValueKind::Number }, eased, reduced, false));
         }
@@ -7921,10 +7820,10 @@ impl<'p> Emit<'p> {
         // target position and interpolator position sits earlier than the
         // transition referencing it, without shifting any earlier object index.
         let is_single_root = matches!(made.at, MadeAt::Top { holder, .. } if holder == ObjectId(0))
-            && alone(&viewed.decl.view).is_some_and(|root| core::ptr::eq(root, made.decl));
+            && alone(&viewed.decl.view).is_some_and(|root| core::ptr::eq(root, decl));
         let mut interp_by_ease: BTreeMap<EaseKey, usize> = BTreeMap::new();
         let mut done: BTreeSet<(usize, u16)> = BTreeSet::new();
-        let end_event = if made.decl.transitionend.is_some() {
+        let end_event = if decl.transitionend.is_some() {
             made.object.map(motion::transition_ended_event)
         } else {
             None
@@ -7990,7 +7889,7 @@ impl<'p> Emit<'p> {
                 made.site_transitions.insert(key, u32::try_from(pt_pos).unwrap_or(u32::MAX));
             }
         }
-        let sets_color = self.m().each(&made.decl.attributes).any(|attribute| attribute.name.text == "color");
+        let sets_color = self.m().each(&decl.attributes).any(|attribute| attribute.name.text == "color");
         let next_color_eased = if sets_color {
             own_color_eased
         } else if let Ink::Worked(source) = inherits.own {

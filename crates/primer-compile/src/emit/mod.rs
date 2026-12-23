@@ -977,9 +977,9 @@ pub fn emit_with_scene(program: &Checked, header: &Header<'_>) -> Result<(Plan, 
 
 /// [`compile_with_scene_in`], with every component kept on the scene-file
 /// route instead of whole-component making by command ([`Emit::component_made`]):
-/// kept as a `#[doc(hidden)]` switch for legacy scene-file tests while
-/// `emit_recording_artboard` retains `components_in_file = true`; every product
-/// Experience compile takes the command route.
+/// kept solely as a `#[doc(hidden)]` switch for legacy scene-file tests; every
+/// product Experience compile and standalone recording artboard takes the
+/// command route.
 #[doc(hidden)]
 pub fn compile_with_scene_components_in_file(
     files: &[(&str, &str)],
@@ -1326,10 +1326,13 @@ pub(super) struct Emit<'p> {
     /// element is written.
     view_made: HashMap<(ComponentId, Span), scene::ViewMade>,
     /// Whether every component stays on the scene-file route instead of
-    /// whole-component making by command (`emit_recording_artboard` and
-    /// [`compile_with_scene_components_in_file`]): false in every product
-    /// Experience compile.
+    /// whole-component making by command ([`compile_with_scene_components_in_file`]):
+    /// false in every product Experience compile and standalone recording artboard.
     components_in_file: bool,
+    /// True while emitting a standalone recording component's command-view plan
+    /// (`emit_recording_artboard`): allows the recording component itself to be
+    /// command-made and interleaves its `nux/recording` host tags into its view.
+    for_recording: bool,
     /// Test-only switch ([`compile_with_scene_in_page_file`]): keep emitting
     /// the `.riv` `Page` shell even when every component is command-made so
     /// driver tests can run `PagePlayer::step_begin_between` on placed uses.
@@ -1900,6 +1903,8 @@ pub(super) fn emit_recording_artboard(
     let lowered = slots::lower(program, meter);
     let program = lowered.as_ref();
     let mut emit = Emit::new(program, header, meter);
+    emit.unlowered = program;
+    emit.for_recording = true;
     // Emit any non-recording components used by this recording first, in
     // dependency order, then the recording component itself.
     let mut direct_uses = emit.uses_of(comp_index);
@@ -1913,9 +1918,8 @@ pub(super) fn emit_recording_artboard(
     let mut all_indices = deps;
     all_indices.push(comp_index);
 
-    // Standalone recording artboards carry their full scene records in the
-    // `.riv` file with no runtime plan/machine.
-    emit.components_in_file = true;
+    // Standalone recording artboards run on the command route (`components_in_file = false`),
+    // emitting a standalone encoded command-view `Plan` with zero `.riv` bytes.
     emit.decide_made_and_placed();
 
     // Evaluate worked frame values for keyframes blocks referenced by these components.
@@ -1938,6 +1942,16 @@ pub(super) fn emit_recording_artboard(
             inherited_needs.get(idx).copied().unwrap_or_default(),
         );
     }
+    let Some(rec_component) = emit.components.get(comp_index).copied().flatten() else {
+        if emit.meter.out() {
+            return Err(emit.out_of_work());
+        }
+        if emit.stopped() {
+            return Err(emit.refusals_found());
+        }
+        let _ = emit.faulted(None, "a recording component with no plan row");
+        return Err(emit.refusals_found());
+    };
     let names = emit.b.scene_names();
     let scene = emit.recording_scene(tags);
     if emit.meter.out() {
@@ -1946,9 +1960,33 @@ pub(super) fn emit_recording_artboard(
     if emit.stopped() {
         return Err(emit.refusals_found());
     }
+    emit.meter.charge(emit.ops);
+    if emit.meter.out() {
+        return Err(emit.out_of_work());
+    }
+    let builder = core::mem::replace(&mut emit.b, Builder::new("", "", 0));
+    let mut tables: Tables = builder.finish();
+    emit.mark_holders(&mut tables);
+    if emit.meter.out() {
+        return Err(emit.out_of_work());
+    }
+    let provides = emit.provides(&tables);
+    let limits = primer_plan::PlanLimits::for_budget(program.budget);
+    let loaded = nux_machine::load_plan_with_limits(tables, &provides, limits)
+        .map_err(|error| emit.load_refused(&error))?;
+    let plan = primer_plan::encode_plan(loaded.tables()).map_err(|error| {
+        let _ = emit.faulted(None, &format!("a recording artboard's plan could not be encoded: {error}"));
+        emit.refusals_found()
+    })?;
+    emit.meter.charge(plan.len());
+    if emit.meter.out() {
+        return Err(emit.out_of_work());
+    }
     Ok(recording::RecordingArtboard {
         name: format!("rec_{}", recording_component.name.text),
-        scene,
+        component: rec_component,
+        plan,
+        assets: scene.assets,
         names,
     })
 }
@@ -2028,6 +2066,7 @@ impl<'p> Emit<'p> {
             view_objects: HashMap::new(),
             view_made: HashMap::new(),
             components_in_file: false,
+            for_recording: false,
             keep_page_file: false,
             components_made_flags: Vec::new(),
             placed_uses: std::collections::HashSet::default(),

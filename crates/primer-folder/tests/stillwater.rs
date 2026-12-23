@@ -539,9 +539,13 @@ component LaunchRecording
     assert!(with_recordings.recordings.iter().any(|r| r.component == "LaunchRecording" && r.file == "recordings/launch.pr"));
     for rec in &with_recordings.recordings {
         assert_eq!(rec.artboard.name, format!("rec_{}", rec.component));
-        assert!(!rec.artboard.scene.file.is_empty(), "{} artboard scene bytes must be emitted", rec.component);
+        assert!(
+            rec.artboard.plan.starts_with(&primer_plan::bytes::PLAN_MAGIC),
+            "{} artboard command-view plan bytes must be emitted",
+            rec.component
+        );
         for tag in &rec.tags {
-            assert!(tag.node.local_id > 0, "{} tag {} must have an artboard node local_id", rec.component, tag.tag);
+            assert!(tag.node.object.0 > 0, "{} tag {} must have an artboard object id", rec.component, tag.tag);
             assert!(!tag.node.name.is_empty(), "{} tag {} must have an artboard node name", rec.component, tag.tag);
         }
     }
@@ -649,12 +653,12 @@ component PhoneRecording
     let (paywall, phone) = (of("PaywallRecording"), of("PhoneRecording"));
     assert_eq!(paywall.artboard.name, "rec_PaywallRecording");
     assert!(
-        paywall.artboard.scene.file.len() > phone.artboard.scene.file.len(),
+        paywall.artboard.plan.len() > phone.artboard.plan.len(),
         "the paywall's artboard draws the Paywall and PlanCard: {} bytes against {} for the phone alone",
-        paywall.artboard.scene.file.len(),
-        phone.artboard.scene.file.len()
+        paywall.artboard.plan.len(),
+        phone.artboard.plan.len()
     );
-    assert!(paywall.tags.iter().all(|tag| tag.node.local_id > 0), "every tag has its node");
+    assert!(paywall.tags.iter().all(|tag| tag.node.object.0 > 0), "every tag has its node");
 }
 
 /// Recordings with `on`, with `task`, with both, and with `props`, `state`,
@@ -782,9 +786,13 @@ component FullMemberRecording
     assert!(with_recordings.recordings.iter().any(|r| r.component == "FullMemberRecording"));
     for rec in &with_recordings.recordings {
         assert_eq!(rec.artboard.name, format!("rec_{}", rec.component));
-        assert!(!rec.artboard.scene.file.is_empty(), "{} artboard scene bytes must be emitted", rec.component);
+        assert!(
+            rec.artboard.plan.starts_with(&primer_plan::bytes::PLAN_MAGIC),
+            "{} artboard command-view plan bytes must be emitted",
+            rec.component
+        );
         for tag in &rec.tags {
-            assert!(tag.node.local_id > 0, "{} tag {} must have an artboard node local_id", rec.component, tag.tag);
+            assert!(tag.node.object.0 > 0, "{} tag {} must have an artboard object id", rec.component, tag.tag);
         }
     }
 }

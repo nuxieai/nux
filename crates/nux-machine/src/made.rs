@@ -113,6 +113,15 @@ pub(crate) fn element_id(plan: &Plan, state: &ComponentView, element: ElementId)
     state.made.get(k).copied().flatten()?.checked_add(before)
 }
 
+/// Resolve the runtime command ID of a named command-made [`ObjectId`]
+/// belonging to `component` in its live [`ComponentView`] state, or `None`
+/// when `object` is not a made object of `component` or its enclosing arm is
+/// not currently showing.
+pub fn made_object_id(plan: &Plan, state: &ComponentView, component: ComponentId, object: ObjectId) -> Option<u64> {
+    let (element, position) = plan.made_object(component, object)?;
+    element_id(plan, state, element)?.checked_add(u64::from(position))
+}
+
 /// A region's place among its component's regions.
 fn region_index(t: &Tables, component: ComponentId, region: RegionId) -> Option<usize> {
     let row = t.components.get(component.index())?;
