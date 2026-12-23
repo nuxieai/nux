@@ -2,17 +2,9 @@
 //! Script programs and object lifecycle belong to the native File, not this seam.
 use crate::ensure;
 use crate::error::{Context, Error, Result};
-use nux_render_api::{Factory, GpuCanvasShaderProvenance};
-use nux_runtime::{ScriptError, ScriptInstance, ScriptViewModel};
 use nux_scripting::host_commands::{HostCommand, HostCommandLimits};
 use nux_scripting::vm::{ScriptExecutionLimits, ScriptVm};
-use std::{
-    any::Any,
-    cell::RefCell,
-    collections::{BTreeMap, HashMap},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{any::Any, sync::Arc};
 
 /// Explicit configuration for an exact-artifact import that exposes one
 /// caller-named, product-neutral script module.
