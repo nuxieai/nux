@@ -12,7 +12,8 @@ use nux_kernels::css_layout::paint::{
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath};
 use nux_render_api::{
     BlendMode, DeferredCanvasHostHandle, Factory, FillRule, ImageSampler, Mat2D as RenderMat2D,
-    RenderCanvasHandle, RenderImage, RenderPaint, RenderPaintStyle, RenderPath, Renderer,
+    NullRenderer, RenderCanvasHandle, RenderImage, RenderPaint, RenderPaintStyle, RenderPath,
+    Renderer,
 };
 
 use crate::compact_map::{CompactFastU64HashMap, CompactFastU64HashSet};
@@ -2433,6 +2434,104 @@ struct CoalescedBackdrop {
     source_capture_xform: Mat2D,
 }
 
+/// Failure modes for [`DrawOrder::draw_into_backdrop_root`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackdropRootDrawError {
+    /// `ExternalBackdropRoot` had invalid dimensions or a singular transform, or
+    /// the initial `resume_canvas_content` call returned `None`. `backdrop.canvas`
+    /// was NOT modified; the caller may composite it as-is and fall back to a
+    /// regular `draw(...)` on top.
+    NotStarted,
+    /// A mid-frame `resume_canvas_content` call returned `None` after a backdrop
+    /// blur split. Earlier draw commands may already have been recorded onto
+    /// `backdrop.canvas` (and its content bracket is closed); the caller must
+    /// discard `backdrop.canvas` rather than retrying this layer on top of it.
+    InterruptedMidFrame,
+}
+
+/// Host-owned offscreen canvas already populated with lower layer pixels that
+/// [`DrawOrder::draw_into_backdrop_root`] resumes as the root Backdrop Root
+/// (`NodeIdx::ROOT`) so `backdrop-filter:` boxes in this scene sample and blur
+/// pixels rendered by lower layers without allocating a fresh `SceneTex`.
+///
+/// The host retains ownership of `canvas` and composites it onto the final
+/// render target after `draw_into_backdrop_root` returns.
+#[derive(Clone)]
+pub struct ExternalBackdropRoot {
+    pub host: DeferredCanvasHostHandle,
+    pub canvas: RenderCanvasHandle,
+    /// Logical viewport width in points covered by `canvas`.
+    pub width: f32,
+    /// Logical viewport height in points covered by `canvas`.
+    pub height: f32,
+    /// Transform mapping this scene's world coordinates into `canvas` device pixels.
+    pub capture_xform: Mat2D,
+    /// Effective horizontal device-pixel scale (`canvas_px_w / width`).
+    pub scale_x: f32,
+    /// Effective vertical device-pixel scale (`canvas_px_h / height`).
+    pub scale_y: f32,
+}
+
+impl ExternalBackdropRoot {
+    /// Builds a viewport-aligned [`ExternalBackdropRoot`] mapping `(0..width, 0..height)`
+    /// into `canvas`'s full pixel dimensions. Returns `None` if `width`, `height`,
+    /// or `canvas` dimensions are non-positive or non-finite.
+    pub fn for_viewport(
+        host: DeferredCanvasHostHandle,
+        canvas: RenderCanvasHandle,
+        width: f32,
+        height: f32,
+    ) -> Option<Self> {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let (cw, ch) = {
+            let c = canvas.borrow();
+            (c.width(), c.height())
+        };
+        if cw == 0 || ch == 0 {
+            return None;
+        }
+        let scale_x = cw as f32 / width;
+        let scale_y = ch as f32 / height;
+        if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            host,
+            canvas,
+            width,
+            height,
+            capture_xform: Mat2D::from_scale(scale_x, scale_y),
+            scale_x,
+            scale_y,
+        })
+    }
+
+    fn is_valid(&self) -> bool {
+        if !self.width.is_finite()
+            || !self.height.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+            || !self.scale_x.is_finite()
+            || !self.scale_y.is_finite()
+            || self.scale_x <= 0.0
+            || self.scale_y <= 0.0
+        {
+            return false;
+        }
+        if !self.capture_xform.values().iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let mut inv = Mat2D::default();
+        if !self.capture_xform.invert(&mut inv) || !inv.values().iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let c = self.canvas.borrow();
+        c.width() > 0 && c.height() > 0
+    }
+}
+
 struct ActiveOffscreenCapture {
     kind: CaptureKind,
     host: Option<DeferredCanvasHostHandle>,
@@ -2459,6 +2558,13 @@ struct ActiveOffscreenCapture {
     /// Tracks whether `end_canvas_content` has already been called so `Drop` can
     /// unwind abandoned captures safely without double-ending.
     finished: bool,
+    /// True when this root capture was borrowed from an [`ExternalBackdropRoot`]
+    /// and must be ended without compositing onto `root_renderer`.
+    borrowed: bool,
+    /// Set when a mid-frame `resume_canvas_content` fails after a backdrop split,
+    /// preventing duplicate `end_canvas_content` calls and allowing borrowed draws
+    /// to propagate failure cleanly to the caller.
+    resume_failed: bool,
 }
 
 impl ActiveOffscreenCapture {
@@ -2533,6 +2639,8 @@ fn push_offscreen_capture(
         opacity,
         world_opacity,
         finished: false,
+        borrowed: false,
+        resume_failed: false,
     });
 }
 
@@ -4722,12 +4830,134 @@ impl DrawOrder {
         }) && let Some(mut scene_capture) = effect_stack.pop()
         {
             scene_capture.finish_content();
-            if let Some(scene_canvas) = scene_capture.canvas.as_ref() {
+            if !scene_capture.borrowed
+                && let Some(scene_canvas) = scene_capture.canvas.as_ref()
+            {
                 composite_captured_canvas(&scene_capture, scene_canvas, renderer);
             }
         }
         unwind_effect_stack(&mut effect_stack);
         stats
+    }
+
+    /// Rebuild dirty contexts and emit draw calls into a host-owned, already-populated
+    /// [`ExternalBackdropRoot`] canvas.
+    ///
+    /// Any `backdrop-filter:` boxes in this scene sample and blur the pixels already
+    /// present in `backdrop.canvas` (as well as earlier siblings of this scene). The
+    /// resumed canvas content pass is closed before returning, and the caller retains
+    /// ownership of `backdrop.canvas` for further layer draws or final compositing.
+    ///
+    /// Returns `Err(BackdropRootDrawError::NotStarted)` without modifying
+    /// `backdrop.canvas` if `backdrop` has invalid dimensions/transforms or the
+    /// initial `resume_canvas_content` returns `None`. Returns
+    /// `Err(BackdropRootDrawError::InterruptedMidFrame)` if a mid-frame resume fails
+    /// after a backdrop blur split (leaving `backdrop.canvas` closed and potentially
+    /// partially written).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_into_backdrop_root(
+        &mut self,
+        backdrop: ExternalBackdropRoot,
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &mut LayoutTable,
+        shapes: &mut ShapeTable,
+        texts: &mut TextTable,
+        media: &MediaTable,
+        videos: &VideoTable,
+        scripts: &mut ScriptTable,
+        shaders: &mut ShaderTable,
+        filters: &mut FilterTable,
+        models: &mut Model3dTable,
+        scene3d: &mut Scene3dTable,
+        input: &InputTable,
+        flights: &FlightTable,
+        factory: &mut dyn Factory,
+    ) -> Result<DrawStats, BackdropRootDrawError> {
+        if !backdrop.is_valid() {
+            return Err(BackdropRootDrawError::NotStarted);
+        }
+        let Some(mut resumed) = backdrop
+            .host
+            .borrow_mut()
+            .resume_canvas_content(backdrop.canvas.clone())
+        else {
+            return Err(BackdropRootDrawError::NotStarted);
+        };
+        resumed.transform(RenderMat2D(*backdrop.capture_xform.values()));
+
+        self.target_pool.begin_frame();
+        let ctxs_rebuilt = self.rebuild_dirty(tree, transforms, layout, flights, shaders, filters);
+        let mut stats = DrawStats {
+            ctxs_rebuilt,
+            ..DrawStats::default()
+        };
+        let mut effect_stack = Vec::new();
+        let mut clip_stack = Vec::new();
+        effect_stack.push(ActiveOffscreenCapture {
+            kind: CaptureKind::BackdropRoot {
+                node: NodeIdx::ROOT,
+            },
+            host: Some(backdrop.host),
+            canvas: Some(backdrop.canvas),
+            renderer: Some(resumed),
+            width: backdrop.width,
+            height: backdrop.height,
+            capture_scale_x: backdrop.scale_x,
+            capture_scale_y: backdrop.scale_y,
+            capture_xform: backdrop.capture_xform,
+            clip_base_len: 0,
+            backdrop_depth: 0,
+            coalesced_backdrops: NodeMap::new(),
+            world: Mat2D::default(),
+            opacity: 1.0,
+            world_opacity: 1.0,
+            finished: false,
+            borrowed: true,
+            resume_failed: false,
+        });
+
+        let mut null_renderer = NullRenderer::new();
+        self.draw_ctx(
+            StackingCtxId::ROOT,
+            tree,
+            transforms,
+            layout,
+            shapes,
+            texts,
+            media,
+            videos,
+            scripts,
+            shaders,
+            filters,
+            models,
+            scene3d,
+            input,
+            flights,
+            &mut null_renderer,
+            factory,
+            &mut effect_stack,
+            &mut clip_stack,
+            &mut stats,
+        );
+        let resume_failed = effect_stack
+            .first()
+            .is_some_and(|c| c.borrowed && c.resume_failed);
+        if effect_stack.last().is_some_and(|c| {
+            c.kind
+                == CaptureKind::BackdropRoot {
+                    node: NodeIdx::ROOT,
+                }
+        }) && let Some(mut scene_capture) = effect_stack.pop()
+        {
+            scene_capture.finish_content();
+        }
+        unwind_effect_stack(&mut effect_stack);
+        if resume_failed {
+            Err(BackdropRootDrawError::InterruptedMidFrame)
+        } else {
+            Ok(stats)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4755,6 +4985,9 @@ impl DrawOrder {
         stats: &mut DrawStats,
     ) {
         for (op_idx, &op) in ops.iter().enumerate() {
+            if effect_stack.first().is_some_and(|c| c.borrowed && c.resume_failed) {
+                break;
+            }
             // Coalesce consecutive non-overlapping sibling `backdrop-filter` contexts
             // into one mid-canvas Backdrop Root split (`UNIV-5890`).
             if let DrawOp::ChildCtx(cid) = op
@@ -4840,6 +5073,13 @@ impl DrawOrder {
         let Some(root_idx) = find_backdrop_root_index(effect_stack, first_owner) else {
             return;
         };
+        if effect_stack[root_idx].finished
+            || effect_stack[root_idx].resume_failed
+            || effect_stack[top_idx].finished
+            || effect_stack[top_idx].resume_failed
+        {
+            return;
+        }
         if effective_backdrop_depth(effect_stack, first_owner) >= MAX_BACKDROP_NESTING_DEPTH {
             return;
         }
@@ -4902,6 +5142,7 @@ impl DrawOrder {
                 }
             }
             drop(effect_stack[top_idx].renderer.take());
+            effect_stack[top_idx].finished = true;
             root_host.borrow_mut().end_canvas_content(&root_canvas);
         }
 
@@ -4970,6 +5211,15 @@ impl DrawOrder {
                     }
                 }
                 effect_stack[top_idx].renderer = Some(resumed);
+                effect_stack[top_idx].finished = false;
+            } else {
+                effect_stack[top_idx].resume_failed = true;
+                if let Some(root) = effect_stack.first_mut()
+                    && root.borrowed
+                {
+                    root.resume_failed = true;
+                }
+                return;
             }
         }
 
@@ -5010,6 +5260,9 @@ impl DrawOrder {
             .filter(|c| c.alive)
             .map_or(0, |c| c.items.len());
         for i in 0..len {
+            if effect_stack.first().is_some_and(|c| c.borrowed && c.resume_failed) {
+                break;
+            }
             let Some(op) = self
                 .ctxs
                 .get(ctx_id.as_usize())

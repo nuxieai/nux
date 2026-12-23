@@ -6351,6 +6351,13 @@ impl Scene {
         }
     }
 
+    /// Returns `true` if any awake node in the scene currently has an active
+    /// `backdrop-filter:` pass this frame (always `false` under Reduce Transparency).
+    pub fn has_active_backdrop_filter(&self) -> bool {
+        self.filters
+            .has_any_active_backdrop_filter(&self.tree, &self.flights)
+    }
+
     /// Rebuild dirty vector geometry/paints/text outlines (O(dirty)) and emit
     /// draw commands directly into `renderer` via per-stacking-context [`DrawOrder`].
     pub fn draw(
@@ -6385,6 +6392,48 @@ impl Scene {
             texts,
             draw,
         }
+    }
+
+    /// Rebuild dirty vector geometry/paints/text outlines (O(dirty)) and emit
+    /// draw commands into a host-owned, already-populated [`crate::draw_order::ExternalBackdropRoot`]
+    /// canvas so `backdrop-filter:` boxes in this scene blur pixels drawn by lower layers.
+    ///
+    /// Returns `Err(BackdropRootDrawError::NotStarted)` without touching `backdrop.canvas`
+    /// if `backdrop` is invalid or the initial `resume_canvas_content` returns `None`,
+    /// or `Err(BackdropRootDrawError::InterruptedMidFrame)` if a mid-frame resume fails
+    /// after a backdrop blur split.
+    pub fn draw_into_backdrop_root(
+        &mut self,
+        backdrop: crate::draw_order::ExternalBackdropRoot,
+        factory: &mut dyn Factory,
+    ) -> Result<FrameDrawStats, crate::draw_order::BackdropRootDrawError> {
+        let shapes = self
+            .shapes
+            .rebuild_dirty(&self.tree, &self.transforms, &self.rigs, factory);
+        let texts = self.texts.rebuild_dirty(factory);
+        let draw = self.draw_order.draw_into_backdrop_root(
+            backdrop,
+            &self.tree,
+            &self.transforms,
+            &mut self.layout,
+            &mut self.shapes,
+            &mut self.texts,
+            &self.media,
+            &self.videos,
+            &mut self.scripts,
+            &mut self.shaders,
+            &mut self.filters,
+            &mut self.models,
+            &mut self.scene3d,
+            &self.input,
+            &self.flights,
+            factory,
+        )?;
+        Ok(FrameDrawStats {
+            shapes,
+            texts,
+            draw,
+        })
     }
 
     /// Evaluate a `LinearAnimation` definition at an explicit timestamp (`time_sec`),

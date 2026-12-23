@@ -2022,6 +2022,12 @@ impl EnginePlayer {
         self.scene.text_reveal_caret_bounds(target, visible_chars)
     }
 
+    /// Returns `true` if any awake node in the active scene currently requires a
+    /// `backdrop-filter:` pass this frame (always `false` under Reduce Transparency).
+    pub fn has_active_backdrop_filter(&self) -> bool {
+        self.scene.has_active_backdrop_filter()
+    }
+
     /// Sync late assets and draw the current frame into `renderer`.
     pub fn draw(
         &mut self,
@@ -2030,6 +2036,23 @@ impl EnginePlayer {
     ) -> FrameDrawStats {
         self.sync_assets();
         self.scene.draw(renderer, factory)
+    }
+
+    /// Sync late assets and draw the current frame into a host-owned, already-populated
+    /// [`crate::draw_order::ExternalBackdropRoot`] canvas so `backdrop-filter:` boxes
+    /// in this player sample and blur pixels drawn by lower layers.
+    ///
+    /// Returns `Err(BackdropRootDrawError::NotStarted)` without touching `backdrop.canvas`
+    /// if `backdrop` is invalid or the initial `resume_canvas_content` returns `None`,
+    /// or `Err(BackdropRootDrawError::InterruptedMidFrame)` if a mid-frame resume fails
+    /// after a backdrop blur split.
+    pub fn draw_into_backdrop_root(
+        &mut self,
+        backdrop: crate::draw_order::ExternalBackdropRoot,
+        factory: &mut dyn Factory,
+    ) -> Result<FrameDrawStats, crate::draw_order::BackdropRootDrawError> {
+        self.sync_assets();
+        self.scene.draw_into_backdrop_root(backdrop, factory)
     }
 
     /// Build the flat accessibility semantics snapshot for the current frame.
