@@ -49,10 +49,7 @@ run_gate() {
     fi
     local rc
     case "$g" in
-        # The workspace run unifies tools (silver-corpus, rust-golden-runner)
-        # and testing (nux-renderer) into nux-runtime; a bare -p build
-        # skipped every test needing those seams, which rotted unseen.
-        cargo-test-runtime)  "$repo_root/tools/bazel/runtime.py" test -p nux-runtime --features tools,testing > "$cache/$g.log" 2>&1; rc=$? ;;
+        cargo-test-runtime)  "$repo_root/tools/bazel/runtime.py" test -p nux-kernels --all-features > "$cache/$g.log" 2>&1; rc=$? ;;
         cargo-test-scripting) "$repo_root/tools/bazel/runtime.py" test -p nux --features scripting > "$cache/$g.log" 2>&1; rc=$? ;;
 
         # The gate above exercises the nux crate's scripting feature, not

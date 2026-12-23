@@ -403,8 +403,7 @@ fn spirv_entry_split_leaves_what_it_cannot_cut() {
 #[test]
 fn spirv_entry_split_cuts_every_baked_test_shader() {
     use nux_ore_metal::rstb_entry_container::parseWholeModuleContainer;
-    use nux_render_api::{NullFactory, PersistentFactory};
-    use nux_runtime::source::{assets::shader_asset::ShaderAsset, factory::RuntimeFactoryHandle};
+    use nux_render_api::shader_asset::RstbIndex;
     let root = std::path::PathBuf::from(
         std::env::var_os("RIVE_RUNTIME_DIR").expect("exact pinned RIVE_RUNTIME_DIR"),
     );
@@ -454,16 +453,8 @@ fn spirv_entry_split_cuts_every_baked_test_shader() {
         let name = names[id];
         let mut envelope = vec![0];
         envelope.extend_from_slice(&data[offsets[id]..offsets[id + 1]]);
-        let mut factory = PersistentFactory::new(NullFactory);
-        let mut asset = ShaderAsset::default();
-        assert!(
-            asset.decode(
-                &envelope,
-                &RuntimeFactoryHandle::from_factory(&mut factory).unwrap()
-            ),
-            "{name}"
-        );
-        let blob = asset.find_shader(5);
+        let asset = RstbIndex::parse(&envelope).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let blob = asset.variant(5).unwrap_or(&[]);
         let mut entries = vec![];
         let mut code = None;
         let mut size = 0;

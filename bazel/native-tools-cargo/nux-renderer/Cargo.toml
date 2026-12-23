@@ -47,9 +47,9 @@ path = "lib.rs"
 "sha2" = { "version" = "0.10" }
 
 [dev-dependencies]
+"nux-kernels" = { "path" = "../nux-kernels", "default-features" = false, "features" = ["tools"] }
 "nux-render-api" = { "path" = "../nux-render-api", "features" = ["builtin-shaders-all"] }
 "nux-render-stream" = { "path" = "../nux-render-stream" }
-"nux-runtime" = { "path" = "../nux-runtime", "default-features" = false, "features" = ["tools"] }
 "pixel-compare" = { "path" = "../pixel-compare" }
 "png" = { "version" = "0.18" }
 "regex" = { "version" = "1" }

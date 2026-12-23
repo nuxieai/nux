@@ -15,7 +15,6 @@ members = [
     "crates/nux-capi",
     "crates/nux-engine",
     "crates/nux-kernels",
-    "crates/nux-runtime",
     "crates/nux-schema",
     "crates/nux-sriv",
     "crates/nux-scripting",
@@ -86,7 +85,7 @@ vk-mem = { path = "vendor/vk-mem-0.5.0" }
 
 # Panic-freedom lint discipline for the runtime crates.
 # Opted into per-crate via `lints.workspace = true` by the SDK runtime crates
-# only (nux-runtime, nux-ore-metal,
+# only (nux-kernels, nux-ore-metal,
 # nux-schema, nux, nux-capi) --
 # NOT the tools/ crates and NOT nux-scripting (active external work area).
 # These are `[lints.clippy]` entries, so they fire only under `cargo clippy`

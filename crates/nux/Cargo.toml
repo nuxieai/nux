@@ -16,9 +16,9 @@ software-decoders = [
     "nux-engine/software-decoders",
     "nux-image-codec/software-decoders",
     "nux-renderer?/software-decoders",
-    "nux-scripting?/software-decoders",
+    "nux-scripting/software-decoders",
 ]
-js-host-seed = ["nux-runtime/js-host-seed", "nux-scripting?/js-host-seed"]
+js-host-seed = ["nux-kernels/js-host-seed", "nux-scripting/js-host-seed"]
 renderer-metal = ["dep:nux-renderer", "nux-renderer/renderer-metal"]
 renderer-vulkan = ["dep:nux-renderer", "nux-renderer/renderer-vulkan", "nux-engine/builtin-shaders-spirv", "nux-render-api/builtin-shaders-spirv", "software-decoders"]
 renderer-webgpu = ["dep:nux-renderer", "nux-renderer/renderer-webgpu", "nux-engine/builtin-shaders-wgsl", "nux-render-api/builtin-shaders-wgsl"]
@@ -34,30 +34,29 @@ android-authored-wgsl = [
     "scripting",
     "nux-scripting/android-authored-wgsl",
 ]
-threading = ["nux-runtime/threading", "nux-scripting?/threading"]
+threading = ["nux-scripting/threading"]
 # Optional Luau VM backend (`nux-luau-vm`) for Tier 2 scripted nodes and
 # `nux-scripting`. Enabled automatically by `scripting` so existing callers
 # retain identical behavior; omit both for slim Tier 1 builds.
 scripting-luau = [
     "nux-engine/scripting-luau",
-    "nux-scripting?/luau",
+    "nux-scripting/luau",
 ]
 # Scripting on the safe Luau VM (`crates/nux-luau-vm`, docs/luau-safe-vm-plan.md,
 # Phase 3). `nux-capi`'s `scripting` is this feature, so the shipped artifact
 # runs the safe VM.
 scripting = [
     "scripting-luau",
-    "dep:nux-scripting",
     "nux-scripting/engine",
 ]
 
 [dependencies]
 nux-engine = { path = "../nux-engine", default-features = false }
 nux-image-codec = { path = "../nux-image-codec", default-features = false }
+nux-kernels = { path = "../nux-kernels", default-features = false, features = ["video"] }
 nux-render-api = { path = "../nux-render-api" }
 nux-renderer = { path = "../nux-renderer", optional = true, default-features = false }
-nux-runtime = { path = "../nux-runtime", default-features = false }
-nux-scripting = { path = "../nux-scripting", optional = true, default-features = false }
+nux-scripting = { path = "../nux-scripting", default-features = false }
 sha2 = "0.10"
 
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
@@ -73,7 +72,6 @@ nux-luau-common = { path = "../nux-luau-common" }
 nux-luau-compiler = { path = "../nux-luau-compiler" }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 nux = { path = ".", default-features = false, features = ["scripting"] }
-nux-runtime = { path = "../nux-runtime", default-features = false }
 nux-render-stream = { path = "../nux-render-stream" }
 nux-schema = { path = "../nux-schema", default-features = false }
 serde_json = "1"

@@ -22,17 +22,18 @@
 )]
 
 pub use nux_engine as engine;
-pub use nux_runtime::engine_now_micros;
+pub use nux_kernels as kernels;
+pub use nux_kernels::engine_now_micros;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub use nux_runtime::set_engine_clock;
-pub use nux_runtime::source as runtime;
-pub use nux_runtime::{page_player, video};
+pub use nux_kernels::set_engine_clock;
+pub mod page_player;
+pub use nux_kernels::video;
 // Renderer DTOs have their own namespace; the primary math names below are
 // the types accepted and returned by the native runtime owners.
 pub use nux_render_api as render_api;
-pub use runtime::{
+pub use nux_kernels::{
     math::{aabb::Aabb, mat2d::Mat2D, path_types::PathVerb, raw_path::RawPath, vec2d::Vec2D},
-    text_engine::{FontRef, TextAlign, TextOrigin, TextOverflow, TextSizing, TextWrap},
+    text::text_engine::{FontRef, TextAlign, TextOrigin, TextOverflow, TextSizing, TextWrap},
 };
 
 pub use nux_render_api::{
@@ -83,7 +84,7 @@ pub use nux_renderer::{RenderMode, RendererError};
 ))]
 pub use nux_renderer::{WebGl2Factory, WebGl2Frame};
 
-pub use nux_runtime::{
+pub use nux_scripting::{
     RuntimeBlobAsset, RuntimeFontAssetOwners, RuntimeImageAssetOwners, RuntimeScriptProgram,
     ScriptAssetRegistration, ScriptAssetRegistrationResult, ScriptDataConverterMethod,
     ScriptDataConverterOptionalCall, ScriptError, ScriptHost, ScriptInstance, ScriptMethod,

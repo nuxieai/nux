@@ -1,7 +1,7 @@
 // Complete direct port of pinned `tests/unit_tests/runtime/aabb_test.cpp`, plus
 // focused source-authority coverage for operations absent from that test file.
 
-use nux_runtime::source::math::{
+use nux_kernels::math::{
     aabb::{Aabb, IAabb, TAabb},
     vec2d::Vec2D,
 };

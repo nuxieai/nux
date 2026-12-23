@@ -1509,26 +1509,26 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
 fn external_canvas_script_backend_haptics_and_constant_parity() {
     use nux::engine::{EngineHapticCommandKind, ObjectRef};
 
-    // Guard parity between nux-engine and nux-runtime haptic constants/presets.
+    // Guard parity between nux-engine and nux-scripting haptic constants/presets.
     assert_eq!(
         nux::engine::HAPTIC_PRESET_NAMES,
-        nux_runtime::SCRIPT_HAPTIC_PRESET_NAMES
+        nux_scripting::SCRIPT_HAPTIC_PRESET_NAMES
     );
     assert_eq!(
         nux::engine::MAX_SCRIPT_HAPTIC_PULSES_PER_CALL,
-        nux_runtime::MAX_SCRIPT_HAPTIC_PULSES_PER_CALL
+        nux_scripting::MAX_SCRIPT_HAPTIC_PULSES_PER_CALL
     );
     assert_eq!(
         nux::engine::MAX_SCRIPT_HAPTIC_AT_MS,
-        nux_runtime::MAX_SCRIPT_HAPTIC_AT_MS
+        nux_scripting::MAX_SCRIPT_HAPTIC_AT_MS
     );
     assert_eq!(
         nux::engine::MIN_HAPTIC_DURATION_MS,
-        nux_runtime::MIN_SCRIPT_HAPTIC_DURATION_MS
+        nux_scripting::MIN_SCRIPT_HAPTIC_DURATION_MS
     );
     assert_eq!(
         nux::engine::MAX_HAPTIC_DURATION_MS,
-        nux_runtime::MAX_SCRIPT_HAPTIC_DURATION_MS
+        nux_scripting::MAX_SCRIPT_HAPTIC_DURATION_MS
     );
 
     let bytecode = compile_luau_envelope(

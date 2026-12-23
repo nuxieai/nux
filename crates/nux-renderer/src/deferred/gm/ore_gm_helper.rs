@@ -580,7 +580,7 @@ pub(super) fn shader(ctx: &mut dyn ContextApi, id: u32) -> AnyResourceHandle {
     try_shader(ctx, id).unwrap_or_else(|| panic!("GM shader: {}", ctx.lastError()))
 }
 pub(super) fn try_shader(ctx: &mut dyn ContextApi, id: u32) -> Option<AnyResourceHandle> {
-    use nux_runtime::source::{assets::shader_asset::ShaderAsset, factory::RuntimeFactoryHandle};
+    use nux_render_api::shader_asset::RstbIndex;
     let header = fixture("gm/ore_gm_shaders.rstb.hpp");
     assert_eq!(
         format!("{:x}", Sha256::digest(&header)),
@@ -610,14 +610,9 @@ pub(super) fn try_shader(ctx: &mut dyn ContextApi, id: u32) -> Option<AnyResourc
     ];
     let mut envelope = vec![0];
     envelope.extend_from_slice(&bytes[OFFSETS[id as usize]..OFFSETS[id as usize + 1]]);
-    let mut null = PersistentFactory::new(NullFactory);
-    let mut asset = ShaderAsset::default();
-    assert!(asset.decode(
-        &envelope,
-        &RuntimeFactoryHandle::from_factory(&mut null).unwrap()
-    ));
-    let blob = asset.find_shader(2);
-    let binding_map = asset.find_shader(10);
+    let asset = RstbIndex::parse(&envelope).expect("valid RSTB shader fixture");
+    let blob = asset.variant(2).unwrap_or(&[]);
+    let binding_map = asset.variant(10).unwrap_or(&[]);
     assert!(!blob.is_empty() && !binding_map.is_empty());
     let mut views = Vec::new();
     let mut code = None;
@@ -636,10 +631,10 @@ pub(super) fn try_shader(ctx: &mut dyn ContextApi, id: u32) -> Option<AnyResourc
         .iter()
         .flat_map(|pair| {
             [
-                pair.tex_group,
-                pair.tex_binding,
-                pair.samp_group,
-                pair.samp_binding,
+                pair.texture_group,
+                pair.texture_binding,
+                pair.sampler_group,
+                pair.sampler_binding,
             ]
         })
         .collect::<Vec<_>>();

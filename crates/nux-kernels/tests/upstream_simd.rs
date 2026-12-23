@@ -1,13 +1,13 @@
 //! Pinned SIMD cases exercise the translated production SIMD owner.
 //! Scalar reference expressions remain only as independent expected results.
 
-use nux_runtime::source::math::simd::{self, GVec};
-use nux_runtime::source::math::simd_gvec_polyfill::compare;
+use nux_kernels::math::simd::{self, GVec};
+use nux_kernels::math::simd_gvec_polyfill::compare;
 
 // Supplemental compile-time coverage for e8d647fd's constexpr bit_cast.
 const _: () = {
     // SAFETY: f32/u32 have equal size and every source bit pattern is a valid u32.
-    let bits = unsafe { nux_runtime::source::math::math_types::bit_cast::<u32, f32>(-0.0) };
+    let bits = unsafe { nux_kernels::math::math_types::bit_cast::<u32, f32>(-0.0) };
     assert!(bits == 0x8000_0000);
 };
 

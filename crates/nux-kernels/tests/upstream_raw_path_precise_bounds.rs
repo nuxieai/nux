@@ -1,7 +1,7 @@
 //! Complete "compute precise bounds of a raw path" case from bounds_test.cpp
 //! at upstream af45192d7335c988bb7fe34ef2e9f8413e9b7a85.
 
-use nux_runtime::source::math::{mat2d::Mat2D, raw_path::RawPath, vec2d::Vec2D};
+use nux_kernels::math::{mat2d::Mat2D, raw_path::RawPath, vec2d::Vec2D};
 
 fn approx(actual: f32, expected: f32) -> bool {
     // Catch Approx widens operands to double and defaults to 100 * float epsilon.

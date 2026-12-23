@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-nux-runtime = { path = "../nux-runtime", default-features = false }
+nux-kernels = { path = "../nux-kernels", default-features = false, features = ["video"] }
 nux-render-api = { path = "../nux-render-api" }
 
 [build-dependencies]

@@ -184,7 +184,7 @@ check:
 # Independently selectable runtime package cuts. The Apple target compiles the
 # actual five-slice nux-capi distribution root instead of a host-only cfg shell.
 crate-seams-baseline-check:
-	$(RUST_BUILD) check -p nux-runtime --no-default-features --lib
+	$(RUST_BUILD) check -p nux-kernels --no-default-features --lib
 
 crate-seams-browser-check:
 	RUSTC="$$(rustup which --toolchain stable rustc)" \
@@ -214,7 +214,6 @@ crate-seams-full-check:
 TEST_ARGS ?=
 test: fixtures cpp-probe
 	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" RIVE_CPP_PROBE="$(CPP_PROBE)" $(RUST_BUILD) test --workspace $(TEST_ARGS)
-	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" $(RUST_BUILD) test -p nux-runtime --features scriptnet --lib --test upstream_scriptnet_net_policy
 
 # --- Tool-check gates: the tool's unit tests and the check it performs are
 # independent verdicts, so neither is allowed to hide the other -------------
@@ -327,8 +326,7 @@ luau-abort-gate:
 # --- Panic-free runtime suites under -Cpanic=abort (UNIV-8682) ----------------
 # Builds and executes the promoted runtime crates' unit and integration test
 # suites under NUX_RUNTIME_PANIC=abort (excluding explicit unwind-boundary
-# panic-injection tests in nux-capi that deliberately test catch_unwind, the
-# pre-existing stale UNIV-8447 integration tests in nux-runtime/nux-video-host,
+# panic-injection tests in nux-capi that deliberately test catch_unwind
 # and the pre-existing stale UNIV-8696 Android view-model integration tests).
 NUX_CAPI_ABORT_SKIP_TESTS = \
 	--skip executor::tests::worker_failure_releases_abandoned_jobs_once_before_termination \
@@ -348,7 +346,7 @@ runtime-abort-gate:
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
 		-p nux-video-host --lib
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
-		-p nux-runtime --lib
+		-p nux-kernels --all-features
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
 		-p nux-scripting --no-default-features --lib --test work_pool --test work_task
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
@@ -377,7 +375,7 @@ runtime-abort-gate:
 # Library targets only (src/); deliberately NOT tests and NOT tools/.
 # NOTE: `$(RUST_BUILD) clippy -- -D lint` is not used because trailing flags
 # leak to dependency crates; the per-crate lints tables scope correctly.
-LINT_GATE_DENY_CRATES = nux nux-schema nux-image-codec nux-apple-product-extension nux-project-data nux-sriv nux-video-host nux-runtime nux-capi nux-luau-common nux-luau-bytecode nux-luau-ast nux-luau-compiler nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
+LINT_GATE_DENY_CRATES = nux nux-schema nux-image-codec nux-apple-product-extension nux-project-data nux-sriv nux-video-host nux-capi nux-luau-common nux-luau-bytecode nux-luau-ast nux-luau-compiler nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
 LINT_GATE_WARN_CRATES = nux-engine nux-model3d nux-render-api nux-kernels nux-ore-metal nux-renderer
 
 .PHONY: lint-gate lint-gate-android
@@ -389,14 +387,12 @@ lint-gate:
 		echo "== lint-gate (deny): $$crate =="; \
 		$(RUST_BUILD) clippy -p $$crate --lib --quiet; \
 	done; \
-	echo "== lint-gate (deny, features): nux-runtime --features threading =="; \
-	$(RUST_BUILD) clippy -p nux-runtime --features threading --lib --quiet; \
 	echo "== lint-gate (deny, features): nux-scripting --features engine,threading =="; \
 	$(RUST_BUILD) clippy -p nux-scripting --features engine,threading --lib --quiet; \
 	echo "== lint-gate (deny, wasm): nux-scripting engine wasm =="; \
 	$(RUST_BUILD) clippy -p nux-scripting --no-default-features --features engine,js-host-seed --lib --target wasm32-unknown-unknown --quiet; \
-	echo "== lint-gate (deny, wasm): nux-runtime import-free wasm =="; \
-	$(RUST_BUILD) clippy -p nux-runtime --no-default-features --lib --target wasm32-unknown-unknown --quiet; \
+	echo "== lint-gate (deny, wasm): nux-kernels import-free wasm =="; \
+	$(RUST_BUILD) clippy -p nux-kernels --no-default-features --lib --target wasm32-unknown-unknown --quiet; \
 	echo "== lint-gate (deny, wasm): nux-video-host wasm =="; \
 	$(RUST_BUILD) clippy -p nux-video-host --lib --target wasm32-unknown-unknown --quiet; \
 	echo "== lint-gate (deny, features): nux-capi Android Vulkan =="; \
@@ -443,11 +439,10 @@ feature-compile-gate-portable:
 		"nux-image-codec --features icc" "$(RUST_BUILD) test -p nux-image-codec --features icc --lib" \
 		"nux-image-codec --no-default-features" "$(RUST_BUILD) test -p nux-image-codec --no-default-features --lib" \
 		"nux-model3d --no-default-features" "$(RUST_BUILD) test -p nux-model3d --no-default-features --lib" \
-		"nux-runtime --features editor" "$(RUST_BUILD) test -p nux-runtime --features editor --lib --test editor_stroke_invalidation" \
-		"nux-runtime --features threading" "$(RUST_BUILD) check -p nux-runtime --features threading --lib" \
+		"nux-kernels --features video" "$(RUST_BUILD) test -p nux-kernels --features video --lib" \
+		"nux-kernels --features tools" "$(RUST_BUILD) check -p nux-kernels --features tools --lib --tests" \
 		"nux-scripting --features threading" "$(RUST_BUILD) check -p nux-scripting --no-default-features --features threading --lib --test work_pool --test work_task" \
 		"nux-scripting --features engine,js-host-seed" "$(RUST_BUILD) check -p nux-scripting --no-default-features --features engine,js-host-seed --lib" \
-		"nux-runtime --features tools" "$(RUST_BUILD) check -p nux-runtime --features tools --lib --tests" \
 		"nux-ore-metal --features tools" "$(RUST_BUILD) test -p nux-ore-metal --features tools --lib" \
 		"nux-renderer --features with-rive-path-query tests" "$(RUST_BUILD) test -p nux-renderer --no-default-features --features with-rive-path-query --lib" \
 		"nux-renderer exact Vulkan" "$(RUST_BUILD) check --locked -p nux-renderer --no-default-features --features renderer-vulkan" \

@@ -1,4 +1,4 @@
-use nux_runtime::source::math::{mat2d::Mat2D, vec2d::Vec2D};
+use nux_kernels::math::{mat2d::Mat2D, vec2d::Vec2D};
 
 /// Pinned `Mat2D::mapBoundingBox` evaluates its SIMD affine expression before
 /// adding translation. This cancellation-heavy case distinguishes that order

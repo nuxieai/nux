@@ -12,11 +12,16 @@ strict-fp = []
 tools = []
 # Supplies the monotonic browser clock and VM hash entropy on wasm32.
 js-host-seed = ["dep:js-sys", "dep:wasm-bindgen"]
+# Pure-Rust video playback, readiness, captions, sync, and resource budgeting
+# state machines shared by `nux` and `nux-video-host`.
+video = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
 harfrust = "0.12"
 nux-render-api = { path = "../nux-render-api" }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 skrifa = { version = "0.45.1", default-features = false, features = ["std"] }
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }
 unicode-bidi = "0.3.18"

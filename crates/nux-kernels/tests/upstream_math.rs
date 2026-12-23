@@ -4,7 +4,7 @@ use math_types::{
     cmp_equal, cmp_greater, cmp_greater_equal, cmp_less, cmp_less_equal, cmp_not_equal,
     positive_mod,
 };
-use nux_runtime::source::math::{bitwise, math_types};
+use nux_kernels::math::{bitwise, math_types};
 
 #[test]
 fn translated_constants_preserve_upstream_f32_bits() {

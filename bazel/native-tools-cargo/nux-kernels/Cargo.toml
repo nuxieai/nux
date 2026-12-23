@@ -16,12 +16,15 @@ path = "lib.rs"
 "strict-fp" = []
 "tools" = []
 "js-host-seed" = ["dep:js-sys", "dep:wasm-bindgen"]
-"default" = ["js-host-seed", "tools"]
+"video" = ["dep:serde", "dep:serde_json"]
+"default" = ["js-host-seed", "tools", "video"]
 
 [dependencies]
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
 "harfrust" = { "version" = "0.12" }
 "nux-render-api" = { "path" = "../nux-render-api" }
+"serde" = { "version" = "1", "features" = ["derive"], "optional" = true }
+"serde_json" = { "version" = "1", "optional" = true }
 "skrifa" = { "version" = "0.45.1", "default-features" = false, "features" = ["std"], "path" = "../skrifa" }
 "taffy" = { "version" = "=0.15.0", "default-features" = false, "features" = ["block_layout", "content_size", "detailed_layout_info", "flexbox", "grid", "std", "taffy_tree"], "path" = "../taffy" }
 "unicode-bidi" = { "version" = "0.3.18" }

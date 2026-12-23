@@ -26,7 +26,6 @@ nux-render-api = { path = "../nux-render-api" }
 anyhow = "1"
 nux-image-codec = { path = "../nux-image-codec" }
 nux-renderer = { path = "../nux-renderer" }
-nux-runtime = { path = "../nux-runtime" }
 nux-render-stream = { path = "../nux-render-stream" }
 sha2 = "0.10"
 
