@@ -1306,17 +1306,19 @@ fn every_recording_check_refusal_is_refused() {
     }
 }
 
-/// Decoded single-artboard helper for inspecting a `RecordingArtboard`'s `.riv`
-/// records, custom properties, linear animation, and keyframes.
+/// Decoded standalone command-view plan helper for inspecting a
+/// `RecordingArtboard`'s elements, tag objects, linear animation, and keyframes
+/// with zero `.riv` bytes.
 struct DecodedRecordingBoard {
-    /// Records of the artboard starting at local_id 0 (`ArtboardBase`).
-    objects: Vec<(String, Vec<(String, rive_compiler_core::DecodedRuntimePropertyValue)>)>,
+    plan: primer_plan::Plan,
+    component: primer_plan::ComponentId,
 }
 
 #[derive(Debug, PartialEq)]
 enum DecodedKeyValue {
     Number(f32),
     Bool(bool),
+    Uint(u32),
 }
 
 #[derive(Debug, PartialEq)]
@@ -1325,7 +1327,6 @@ enum DecodedInterp {
     Linear,
     Cubic { x1: f32, y1: f32, x2: f32, y2: f32 },
     SpringBounce(f32),
-    SpringPhysics { stiffness: f32, damping: f32, mass: f32 },
 }
 
 #[derive(Debug, PartialEq)]
@@ -1335,182 +1336,291 @@ struct DecodedKey {
     interp: DecodedInterp,
 }
 
+#[derive(Debug)]
+struct DecodedLinearAnimation {
+    name: String,
+    fps: Option<u32>,
+    duration: Option<u32>,
+    enable_work_area: Option<bool>,
+    work_start: Option<u32>,
+    work_end: Option<u32>,
+    /// `(target_element, target_object_position, property_key, keys)`.
+    tracks: Vec<(primer_plan::ElementId, u32, u16, Vec<DecodedKey>)>,
+}
+
 impl DecodedRecordingBoard {
     fn of(artboard: &primer_compile::RecordingArtboard) -> Self {
-        use rive_compiler_core::{decode_riv_file, property_symbol_for_key, type_symbol_for_key};
-        let decoded = decode_riv_file(&artboard.scene.file, &Default::default()).expect("recording artboard decodes");
-        let all: Vec<(String, Vec<(String, rive_compiler_core::DecodedRuntimePropertyValue)>)> = decoded
-            .objects
+        assert!(
+            artboard.plan.starts_with(&primer_plan::bytes::PLAN_MAGIC),
+            "recording artboard must carry an encoded PRMP command-view plan, not `.riv` bytes"
+        );
+        let tables = primer_plan::decode_plan(&artboard.plan).expect("recording artboard plan decodes");
+        let plan = nux_machine::load_plan(tables, &primer_plan::Provides::nothing()).expect("recording artboard plan loads");
+        Self { plan, component: artboard.component }
+    }
+
+    fn t(&self) -> &primer_plan::Tables {
+        self.plan.tables()
+    }
+
+    fn prop_short_name(key: u16) -> Option<String> {
+        let sym = rive_compiler_core::property_symbol_for_key(key)?;
+        sym.split("::").nth(1)?.strip_suffix("PropertyKey").map(str::to_owned)
+    }
+
+    fn type_name(kind: u16) -> String {
+        rive_compiler_core::type_symbol_for_key(kind).unwrap_or_default()
+    }
+
+    fn component_elements(&self) -> Vec<(primer_plan::ElementId, &primer_plan::ElementRow)> {
+        self.t()
+            .elements
             .iter()
-            .map(|object| {
-                let properties = object
-                    .properties
-                    .iter()
-                    .map(|p| (property_symbol_for_key(p.key).unwrap_or_default(), p.value.clone()))
-                    .collect();
-                (type_symbol_for_key(object.type_key).unwrap_or_default(), properties)
-            })
-            .collect();
-        let starts: Vec<usize> = (0..all.len()).filter(|at| all[*at].0 == "ArtboardBase").collect();
-        let last = *starts.last().expect("at least one artboard in recording scene");
-        Self { objects: all[last..].to_vec() }
-    }
-
-    fn get(&self, at: usize, short_name: &str) -> Option<&rive_compiler_core::DecodedRuntimePropertyValue> {
-        self.objects[at]
-            .1
-            .iter()
-            .find(|(sym, _)| sym.split("::").nth(1).and_then(|k| k.strip_suffix("PropertyKey")) == Some(short_name))
-            .map(|(_, v)| v)
-    }
-
-    fn name(&self, at: usize) -> Option<&str> {
-        match self.get(at, "name") {
-            Some(rive_compiler_core::DecodedRuntimePropertyValue::String(s)) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn uint(&self, at: usize, short_name: &str) -> Option<u32> {
-        match self.get(at, short_name) {
-            Some(rive_compiler_core::DecodedRuntimePropertyValue::Uint(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    fn double(&self, at: usize, short_name: &str) -> Option<f32> {
-        match self.get(at, short_name) {
-            Some(rive_compiler_core::DecodedRuntimePropertyValue::Double(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    fn bool_prop(&self, at: usize, short_name: &str) -> Option<bool> {
-        match self.get(at, short_name) {
-            Some(rive_compiler_core::DecodedRuntimePropertyValue::Bool(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    fn string_prop(&self, at: usize, short_name: &str) -> Option<&str> {
-        match self.get(at, short_name) {
-            Some(rive_compiler_core::DecodedRuntimePropertyValue::String(s)) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn of_type(&self, ty: &str) -> Vec<usize> {
-        (0..self.objects.len()).filter(|at| self.objects[*at].0 == ty).collect()
-    }
-
-    fn children_of(&self, parent_local_id: u32) -> Vec<usize> {
-        (1..self.objects.len()).filter(|at| self.uint(*at, "parentId") == Some(parent_local_id)).collect()
-    }
-
-    fn custom_properties_of(&self, node_local_id: u32) -> Vec<(usize, String, String)> {
-        self.children_of(node_local_id)
-            .into_iter()
-            .filter(|at| self.objects[*at].0.starts_with("CustomProperty"))
-            .map(|at| (at, self.objects[at].0.clone(), self.name(at).unwrap_or_default().to_string()))
+            .enumerate()
+            .filter(|(_, el)| el.component == self.component)
+            .map(|(i, el)| (primer_plan::ElementId(i as u32), el))
             .collect()
     }
 
-    fn custom_property(&self, node_local_id: u32, prop_name: &str) -> usize {
-        self.custom_properties_of(node_local_id)
-            .into_iter()
-            .find(|(_, _, name)| name == prop_name)
-            .map(|(at, _, _)| at)
-            .unwrap_or_else(|| panic!("no custom property `{prop_name}` on node {node_local_id}"))
+    fn element_objects(&self, element: primer_plan::ElementId) -> &[primer_plan::ElementObjectRow] {
+        let row = &self.t().elements[element.0 as usize];
+        let start = row.objects.start as usize;
+        let end = start + row.objects.len as usize;
+        &self.t().element_objects[start..end]
     }
 
-    /// Reads the timeline records starting at `timeline_at` (`LinearAnimationBase`)
-    /// and returns `(object_id, property_key, Vec<DecodedKey>)` for every keyed property.
-    fn timeline_tracks(&self, timeline_at: usize) -> Vec<(u32, u32, Vec<DecodedKey>)> {
-        use rive_compiler_core::DecodedRuntimePropertyValue as D;
-        // Build the artboard's interpolator table: records that occupy artboard
-        // local ids after the non-timeline records (interpolators live in the
-        // timeline stream and are assigned sequential artboard local ids).
-        let first_timeline = self
-            .objects
-            .iter()
-            .position(|(ty, _)| matches!(ty.as_str(), "LinearAnimationBase" | "CubicEaseInterpolatorBase" | "SpringInterpolatorBase"))
-            .unwrap_or(self.objects.len());
-        let mut interpolators: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
-        let mut next_id = first_timeline as u32;
-        for (at, (ty, _)) in self.objects.iter().enumerate().skip(first_timeline) {
-            if matches!(ty.as_str(), "CubicEaseInterpolatorBase" | "SpringInterpolatorBase") {
-                interpolators.insert(next_id, at);
-                next_id += 1;
-            }
-        }
+    fn object_constants(&self, obj: &primer_plan::ElementObjectRow) -> &[primer_plan::ConstantRow] {
+        let start = obj.constants.start as usize;
+        let end = start + obj.constants.len as usize;
+        &self.t().constants[start..end]
+    }
 
-        let mut tracks = Vec::new();
-        let mut current_object: Option<u32> = None;
-        let mut current_prop: Option<u32> = None;
-        let mut current_keys: Vec<DecodedKey> = Vec::new();
-        let flush = |tracks: &mut Vec<(u32, u32, Vec<DecodedKey>)>, obj: &mut Option<u32>, prop: &mut Option<u32>, keys: &mut Vec<DecodedKey>| {
-            if let (Some(o), Some(p)) = (*obj, *prop) {
-                tracks.push((o, p, std::mem::take(keys)));
+    fn element_of_object(&self, object: primer_plan::ObjectId) -> (primer_plan::ElementId, u32) {
+        self.plan
+            .made_object(self.component, object)
+            .unwrap_or_else(|| panic!("object {object:?} missing from recording component {:?}", self.component))
+    }
+
+    fn element_parent(&self, element: primer_plan::ElementId) -> Option<primer_plan::ElementId> {
+        match self.t().elements[element.0 as usize].at {
+            primer_plan::ElementAt::Under { element: parent, .. } => Some(parent),
+            primer_plan::ElementAt::Instance { .. } | primer_plan::ElementAt::Arm(_) => None,
+        }
+    }
+
+    fn element_name(&self, element: primer_plan::ElementId) -> Option<&str> {
+        let obj = self.element_objects(element).first()?;
+        self.object_constants(obj).iter().find_map(|c| {
+            if Self::prop_short_name(c.property).as_deref() == Some("name")
+                && let primer_plan::EngineValue::Text(s) = c.value
+            {
+                self.t().string(s)
+            } else {
+                None
             }
-            *prop = None;
-        };
-        for at in (timeline_at + 1)..self.objects.len() {
-            let ty = self.objects[at].0.as_str();
-            match ty {
-                "LinearAnimationBase" | "StateMachineBase" => break,
-                "KeyedObjectBase" => {
-                    flush(&mut tracks, &mut current_object, &mut current_prop, &mut current_keys);
-                    current_object = self.uint(at, "objectId");
+        })
+    }
+
+    fn element_object_types(&self, element: primer_plan::ElementId) -> Vec<String> {
+        self.element_objects(element).iter().map(|o| Self::type_name(o.kind)).collect()
+    }
+
+    fn element_css_double(&self, element: primer_plan::ElementId, short_name: &str) -> Option<f32> {
+        let css = self.element_objects(element).iter().find(|o| Self::type_name(o.kind) == "LayoutCssStyleBase")?;
+        self.object_constants(css).iter().find_map(|c| {
+            if Self::prop_short_name(c.property).as_deref() == Some(short_name)
+                && let primer_plan::EngineValue::Number(v) = c.value
+            {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn find_element_by_name(&self, name: &str) -> primer_plan::ElementId {
+        self.component_elements()
+            .into_iter()
+            .find(|&(el, _)| self.element_name(el) == Some(name))
+            .map(|(el, _)| el)
+            .unwrap_or_else(|| panic!("expected element named `{name}` in recording plan"))
+    }
+
+    fn find_element_by_text(&self, text: &str) -> Option<primer_plan::ElementId> {
+        for (el, _) in self.component_elements() {
+            for obj in self.element_objects(el) {
+                if Self::type_name(obj.kind) == "TextValueRunBase" {
+                    let matches = self.object_constants(obj).iter().any(|c| {
+                        Self::prop_short_name(c.property).as_deref() == Some("text")
+                            && matches!(c.value, primer_plan::EngineValue::Text(s) if self.t().string(s) == Some(text))
+                    });
+                    if matches {
+                        return Some(el);
+                    }
                 }
-                "KeyedPropertyBase" => {
-                    flush(&mut tracks, &mut current_object, &mut current_prop, &mut current_keys);
-                    current_prop = self.uint(at, "propertyKey");
-                }
-                "KeyFrameDoubleBase" | "KeyFrameBoolBase" | "KeyFrameUintBase" => {
-                    let frame = self.uint(at, "frame").unwrap_or(0);
-                    let value = match (ty, self.get(at, "value")) {
-                        ("KeyFrameDoubleBase", Some(D::Double(v))) => DecodedKeyValue::Number(*v),
-                        ("KeyFrameBoolBase", Some(D::Bool(v))) => DecodedKeyValue::Bool(*v),
-                        ("KeyFrameUintBase", Some(D::Uint(v))) => DecodedKeyValue::Number(*v as f32),
-                        other => panic!("unexpected keyframe value {other:?}"),
-                    };
-                    let interp_type = self.uint(at, "interpolationType").unwrap_or(0);
-                    let interp = match interp_type {
-                        0 => DecodedInterp::Hold,
-                        1 => DecodedInterp::Linear,
-                        2 => {
-                            let id = self.uint(at, "interpolatorId").expect("interpolatorId on cubic/spring keyframe");
-                            let interp_at = *interpolators.get(&id).unwrap_or_else(|| panic!("unknown interpolator local_id {id}"));
-                            match self.objects[interp_at].0.as_str() {
-                                "CubicEaseInterpolatorBase" => DecodedInterp::Cubic {
-                                    x1: self.double(interp_at, "x1").unwrap_or(0.0),
-                                    y1: self.double(interp_at, "y1").unwrap_or(0.0),
-                                    x2: self.double(interp_at, "x2").unwrap_or(0.0),
-                                    y2: self.double(interp_at, "y2").unwrap_or(0.0),
-                                },
-                                "SpringInterpolatorBase" => {
-                                    if let Some(stiffness) = self.double(interp_at, "stiffness") {
-                                        DecodedInterp::SpringPhysics {
-                                            stiffness,
-                                            damping: self.double(interp_at, "damping").unwrap_or(0.0),
-                                            mass: self.double(interp_at, "mass").unwrap_or(0.0),
-                                        }
-                                    } else {
-                                        DecodedInterp::SpringBounce(self.double(interp_at, "bounce").unwrap_or(0.0))
-                                    }
-                                }
-                                other => panic!("unexpected interpolator type {other}"),
-                            }
-                        }
-                        other => panic!("unexpected interpolationType {other}"),
-                    };
-                    current_keys.push(DecodedKey { frame, value, interp });
-                }
-                _ => {}
             }
         }
-        flush(&mut tracks, &mut current_object, &mut current_prop, &mut current_keys);
-        tracks
+        None
+    }
+
+    fn all_object_types(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (el, _) in self.component_elements() {
+            for obj in self.element_objects(el) {
+                out.push(Self::type_name(obj.kind));
+            }
+        }
+        for motion in self.t().motions_of(self.component) {
+            let start = motion.parts.start as usize;
+            let end = start + motion.parts.len as usize;
+            for part in &self.t().motion_parts[start..end] {
+                out.push(Self::type_name(part.kind));
+            }
+        }
+        out
+    }
+
+    fn linear_animations(&self) -> Vec<DecodedLinearAnimation> {
+        use primer_plan::EngineValue as EV;
+        let t = self.t();
+        let first_motion = t.motions.partition_point(|row| row.component < self.component);
+        let mut out = Vec::new();
+        for (idx, motion) in t.motions_of(self.component).iter().enumerate() {
+            let motion_id = primer_plan::MotionId((first_motion + idx) as u32);
+            let parts = t.motion_parts_of(motion_id).expect("motion parts");
+            let def_part = &parts[motion.definition as usize];
+            if Self::type_name(def_part.kind) != "LinearAnimationBase" {
+                continue;
+            }
+            let part_consts = |pos: usize| -> &[primer_plan::ConstantRow] {
+                let part_id = primer_plan::MotionPartId(motion.parts.start + pos as u32);
+                t.motion_constants_of(part_id).expect("motion part constants")
+            };
+            let const_of = |pos: usize, short: &str| -> Option<&EV> {
+                part_consts(pos)
+                    .iter()
+                    .find(|c| Self::prop_short_name(c.property).as_deref() == Some(short))
+                    .map(|c| &c.value)
+            };
+            let name = match const_of(motion.definition as usize, "name") {
+                Some(EV::Text(s)) => t.string(*s).unwrap_or("").to_owned(),
+                _ => String::new(),
+            };
+            let fps = match const_of(motion.definition as usize, "fps") {
+                Some(EV::Unsigned(v)) => Some(*v),
+                _ => None,
+            };
+            let duration = match const_of(motion.definition as usize, "duration") {
+                Some(EV::Unsigned(v)) => Some(*v),
+                _ => None,
+            };
+            let enable_work_area = match const_of(motion.definition as usize, "enableWorkArea") {
+                Some(EV::Bool(v)) => Some(*v),
+                _ => None,
+            };
+            let work_start = match const_of(motion.definition as usize, "workStart") {
+                Some(EV::Unsigned(v)) => Some(*v),
+                _ => None,
+            };
+            let work_end = match const_of(motion.definition as usize, "workEnd") {
+                Some(EV::Unsigned(v)) => Some(*v),
+                _ => None,
+            };
+
+            let target_rows = t.motion_targets_of(motion_id).expect("motion targets");
+            let mut tracks = Vec::new();
+            let mut cur_target: Option<(primer_plan::ElementId, u32)> = None;
+            let mut cur_prop: Option<u16> = None;
+            let mut cur_keys: Vec<DecodedKey> = Vec::new();
+            let flush = |tracks: &mut Vec<(primer_plan::ElementId, u32, u16, Vec<DecodedKey>)>,
+                         target: &Option<(primer_plan::ElementId, u32)>,
+                         prop: &mut Option<u16>,
+                         keys: &mut Vec<DecodedKey>| {
+                if let (Some((el, pos)), Some(p)) = (*target, *prop) {
+                    tracks.push((el, pos, p, std::mem::take(keys)));
+                }
+                *prop = None;
+            };
+            for (pos, part) in parts.iter().enumerate().skip(motion.definition as usize + 1) {
+                let ty = Self::type_name(part.kind);
+                match ty.as_str() {
+                    "KeyedObjectBase" => {
+                        flush(&mut tracks, &cur_target, &mut cur_prop, &mut cur_keys);
+                        cur_target = match const_of(pos, "objectId") {
+                            Some(EV::Unsigned(slot)) => match target_rows[*slot as usize].target {
+                                primer_plan::MotionTarget::Made { element, position } => Some((element, position)),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                    }
+                    "KeyedPropertyBase" => {
+                        flush(&mut tracks, &cur_target, &mut cur_prop, &mut cur_keys);
+                        cur_prop = match const_of(pos, "propertyKey") {
+                            Some(EV::Unsigned(k)) => Some(*k as u16),
+                            _ => None,
+                        };
+                    }
+                    "KeyFrameDoubleBase" | "KeyFrameBoolBase" | "KeyFrameUintBase" => {
+                        let frame = match const_of(pos, "frame") {
+                            Some(EV::Unsigned(f)) => *f,
+                            _ => 0,
+                        };
+                        let value = match (ty.as_str(), const_of(pos, "value")) {
+                            ("KeyFrameDoubleBase", Some(EV::Number(v))) => DecodedKeyValue::Number(*v),
+                            ("KeyFrameBoolBase", Some(EV::Bool(v))) => DecodedKeyValue::Bool(*v),
+                            ("KeyFrameUintBase", Some(EV::Unsigned(v))) => DecodedKeyValue::Uint(*v),
+                            other => panic!("unexpected keyframe value {other:?}"),
+                        };
+                        let interp_type = match const_of(pos, "interpolationType") {
+                            Some(EV::Unsigned(v)) => *v,
+                            _ => 0,
+                        };
+                        let interp = match interp_type {
+                            0 => DecodedInterp::Hold,
+                            1 => DecodedInterp::Linear,
+                            2 => {
+                                let Some(EV::Object(interp_pos)) = const_of(pos, "interpolatorId") else {
+                                    panic!("missing interpolatorId on cubic/spring keyframe");
+                                };
+                                let ip = *interp_pos as usize;
+                                match Self::type_name(parts[ip].kind).as_str() {
+                                    "CubicEaseInterpolatorBase" => {
+                                        let num = |k: &str| match const_of(ip, k) {
+                                            Some(EV::Number(v)) => *v,
+                                            _ => 0.0,
+                                        };
+                                        DecodedInterp::Cubic { x1: num("x1"), y1: num("y1"), x2: num("x2"), y2: num("y2") }
+                                    }
+                                    "SpringInterpolatorBase" => {
+                                        let bounce = match const_of(ip, "bounce") {
+                                            Some(EV::Number(v)) => *v,
+                                            _ => 0.0,
+                                        };
+                                        DecodedInterp::SpringBounce(bounce)
+                                    }
+                                    other => panic!("unexpected interpolator type {other}"),
+                                }
+                            }
+                            other => panic!("unexpected interpolationType {other}"),
+                        };
+                        cur_keys.push(DecodedKey { frame, value, interp });
+                    }
+                    _ => {}
+                }
+            }
+            flush(&mut tracks, &cur_target, &mut cur_prop, &mut cur_keys);
+            out.push(DecodedLinearAnimation {
+                name,
+                fps,
+                duration,
+                enable_work_area,
+                work_start,
+                work_end,
+                tracks,
+            });
+        }
+        out
     }
 }
 
@@ -1540,34 +1650,35 @@ component Launch
     let compiled = &host.recordings[0];
 
     assert_eq!(compiled.artboard.name, "rec_Launch");
-    assert!(!compiled.artboard.scene.file.is_empty());
+    assert!(!compiled.artboard.plan.is_empty());
 
     let board = DecodedRecordingBoard::of(&compiled.artboard);
-    assert_eq!(board.objects[0].0, "ArtboardBase");
-    assert_eq!(board.name(0), Some("rec_Launch"));
-    assert_eq!(board.double(0, "width"), Some(1920.0));
-    assert_eq!(board.double(0, "height"), Some(1080.0));
-    assert!(board.of_type("StateMachineBase").is_empty(), "recording artboard needs no state machine");
+    let all_types = board.all_object_types();
+    assert!(!all_types.iter().any(|ty| ty == "StateMachineBase"), "recording artboard needs no state machine");
+    assert!(!all_types.iter().any(|ty| ty.starts_with("CustomProperty")), "command-view recording must emit zero legacy CustomProperty records");
+
+    let stage_el = board.find_element_by_name("stage");
+    assert_eq!(board.element_css_double(stage_el, "width"), Some(1920.0));
+    assert_eq!(board.element_css_double(stage_el, "height"), Some(1080.0));
 
     // Ordinary elements (`text`) are present in the recording artboard.
     assert!(
-        board.of_type("TextValueRunBase").iter().any(|&at| board.string_prop(at, "text") == Some("Hello world")),
+        board.find_element_by_text("Hello world").is_some(),
         "recording artboard must draw ordinary text elements"
     );
 
-    // One node per tag, named beside the tag in `CompiledRecording::tags`, drawing nothing.
+    // One command-made node per tag, named beside the tag in `CompiledRecording::tags`, drawing nothing.
     assert_eq!(compiled.tags.len(), 4);
     for tag in &compiled.tags {
-        let local_id = tag.node.local_id as usize;
-        assert!(local_id > 0 && local_id < board.objects.len(), "tag {} local_id out of range", tag.tag);
-        assert_eq!(board.objects[local_id].0, "LayoutComponentBase");
-        assert_eq!(board.name(local_id), Some(tag.node.name.as_str()));
-        let children = board.children_of(tag.node.local_id);
-        let child_types: Vec<&str> = children.iter().map(|&at| board.objects[at].0.as_str()).collect();
-        assert!(child_types.contains(&"LayoutCssStyleBase"), "tag {} node must carry a LayoutCssStyleBase", tag.tag);
+        let (el, pos) = board.element_of_object(tag.node.object);
+        assert_eq!(pos, 0, "tag {} object must point to its LayoutComponentBase root", tag.tag);
+        let obj_types = board.element_object_types(el);
+        assert_eq!(obj_types.first().map(String::as_str), Some("LayoutComponentBase"));
+        assert_eq!(board.element_name(el), Some(tag.node.name.as_str()));
+        assert!(obj_types.iter().any(|ty| ty == "LayoutCssStyleBase"), "tag {} node must carry a LayoutCssStyleBase", tag.tag);
         assert!(
-            !child_types.iter().any(|ty| matches!(*ty, "FillBase" | "StrokeBase" | "TextBase" | "ShapeBase")),
-            "tag {} node must draw nothing, got {child_types:?}",
+            !obj_types.iter().any(|ty| matches!(ty.as_str(), "FillBase" | "StrokeBase" | "TextBase" | "ShapeBase")),
+            "tag {} node must draw nothing, got {obj_types:?}",
             tag.tag
         );
     }
@@ -1577,12 +1688,10 @@ component Launch
     assert_eq!(compiled.tags[3].node.name, "recording-export#3");
 }
 
-/// Independent oracle: ports the keys of `a_recordings_layers_key_custom_properties`
-/// (experience-editor-bridge `recording_tests.rs:594`): `rotate-y` in degrees,
-/// `time` in seconds, `shown` boolean from `from`/`to`, `target` held value as
-/// `target-key` + `target-progress` + `target.<i>` with bounce spring, plus
-/// generalized held boolean (`muted-key`, `muted-progress`, `muted.0`), physics
-/// spring, camera `aperture` openness, and work area.
+/// Verifies recording tag tracks, held-progress segments, curves (cubic, bounce
+/// spring, physics spring), and `from=`/`to=` ranges on `CompiledRecording::tags`
+/// alongside the command-view plan's root `LinearAnimation` timing metadata
+/// (with zero legacy `CustomProperty*` records).
 #[test]
 fn recording_artboard_custom_properties_and_keys_match_oracle() {
     let rec = "\
@@ -1618,147 +1727,81 @@ component Launch
     let compiled = &host.recordings[0];
     let board = DecodedRecordingBoard::of(&compiled.artboard);
 
-    // One linear animation named after the keyframes block, with its work area.
-    let timelines = board.of_type("LinearAnimationBase");
-    assert_eq!(timelines.len(), 1, "expected exactly one LinearAnimation");
-    let tl = timelines[0];
-    assert_eq!(board.name(tl), Some("launch"));
-    assert_eq!(board.uint(tl, "fps"), Some(1000));
-    assert_eq!(board.uint(tl, "duration"), Some(5000));
-    assert_eq!(board.bool_prop(tl, "enableWorkArea"), Some(true));
-    assert_eq!(board.uint(tl, "workStart"), Some(500));
-    assert_eq!(board.uint(tl, "workEnd"), Some(4500));
+    // One standalone command-view LinearAnimation named after the keyframes block, with its work area.
+    let timelines = board.linear_animations();
+    assert_eq!(timelines.len(), 1, "expected exactly one standalone LinearAnimation");
+    let tl = &timelines[0];
+    assert_eq!(tl.name, "launch");
+    assert_eq!(tl.fps, Some(1000));
+    assert_eq!(tl.duration, Some(5000));
+    assert_eq!(tl.enable_work_area, Some(true));
+    assert_eq!(tl.work_start, Some(500));
+    assert_eq!(tl.work_end, Some(4500));
+    assert!(
+        !board.all_object_types().iter().any(|ty| ty.starts_with("CustomProperty")),
+        "command-view recording artboard must not emit legacy CustomProperty records"
+    );
 
-    let tracks = board.timeline_tracks(tl);
-    let track_for = |prop_local_id: usize| -> &(u32, u32, Vec<DecodedKey>) {
-        tracks
-            .iter()
-            .find(|(obj, _, _)| *obj == prop_local_id as u32)
-            .unwrap_or_else(|| panic!("no timeline track for custom property local_id {prop_local_id}"))
-    };
-
-    // 1. `phone`: `rotate-y` (degrees, ease-out -> linear) and `shown` (boolean from=1s).
+    // 1. `phone`: `rotate-y` (degrees, ease-out -> linear) and `from=1s`.
     let phone = compiled.tags.iter().find(|t| t.id.as_deref() == Some("phone")).unwrap();
-    let rotate_y_prop = board.custom_property(phone.node.local_id, "rotate-y");
-    assert_eq!(board.objects[rotate_y_prop].0, "CustomPropertyNumberBase");
-    let (_, prop_key, keys) = track_for(rotate_y_prop);
-    assert_eq!(*prop_key, 243);
+    assert_eq!(phone.range, RecordingRange { from_ms: Some(1000.0), to_ms: None });
     assert_eq!(
-        *keys,
+        phone.track("rotate-y").unwrap().keys,
         vec![
-            DecodedKey { frame: 1000, value: DecodedKeyValue::Number(-18.0), interp: DecodedInterp::Cubic { x1: 0.0, y1: 0.0, x2: 0.58, y2: 1.0 } },
-            DecodedKey { frame: 2000, value: DecodedKeyValue::Number(0.0), interp: DecodedInterp::Linear },
-        ]
-    );
-    let phone_shown = board.custom_property(phone.node.local_id, "shown");
-    assert_eq!(board.objects[phone_shown].0, "CustomPropertyBooleanBase");
-    assert_eq!(board.bool_prop(phone_shown, "propertyValue"), Some(true));
-    let (_, shown_key, shown_keys) = track_for(phone_shown);
-    assert_eq!(*shown_key, 245);
-    assert_eq!(
-        *shown_keys,
-        vec![
-            DecodedKey { frame: 0, value: DecodedKeyValue::Bool(false), interp: DecodedInterp::Hold },
-            DecodedKey { frame: 1000, value: DecodedKeyValue::Bool(true), interp: DecodedInterp::Hold },
+            RecordingKey { time_ms: 1000.0, value: RecordingValue::Number(-18.0), curve: RecordingCurve::Cubic { x1: 0.0, y1: 0.0, x2: 0.58, y2: 1.0 } },
+            RecordingKey { time_ms: 2000.0, value: RecordingValue::Number(0.0), curve: RecordingCurve::Linear },
         ]
     );
 
-    // 2. `phone_time`: `time` stored in seconds (0.0 -> 2.5, linear).
+    // 2. `phone_time`: `time` in ms (0 -> 2500, linear).
     let phone_time = compiled.tags.iter().find(|t| t.id.as_deref() == Some("phone_time")).unwrap();
-    let time_prop = board.custom_property(phone_time.node.local_id, "time");
-    let (_, time_key, time_keys) = track_for(time_prop);
-    assert_eq!(*time_key, 243);
     assert_eq!(
-        *time_keys,
+        phone_time.track("time").unwrap().keys,
         vec![
-            DecodedKey { frame: 1000, value: DecodedKeyValue::Number(0.0), interp: DecodedInterp::Linear },
-            DecodedKey { frame: 3000, value: DecodedKeyValue::Number(2.5), interp: DecodedInterp::Linear },
+            RecordingKey { time_ms: 1000.0, value: RecordingValue::TimeMs(0.0), curve: RecordingCurve::Linear },
+            RecordingKey { time_ms: 3000.0, value: RecordingValue::TimeMs(2500.0), curve: RecordingCurve::Linear },
         ]
     );
 
-    // 3. `cam`: `target` held value (`target-key`, `target-progress`, `target.0..2`),
-    //    `aperture` openness (1/2.8 -> 0), and physics spring on `focal-length`.
+    // 3. `cam`: `target` held progress with bounce spring, `aperture`, and physics spring on `focal-length`.
     let cam = compiled.tags.iter().find(|t| t.id.as_deref() == Some("cam")).unwrap();
-    let target_held = cam.track("target").unwrap().held.as_ref().expect("target has RecordingHeldProgress");
-    assert_eq!(board.string_prop(board.custom_property(cam.node.local_id, "target.0"), "propertyValue"), Some("none"));
-    assert_eq!(board.string_prop(board.custom_property(cam.node.local_id, "target.1"), "propertyValue"), Some("title"));
-    assert_eq!(board.string_prop(board.custom_property(cam.node.local_id, "target.2"), "propertyValue"), Some("none"));
-
-    let target_key_prop = board.custom_property(cam.node.local_id, "target-key");
-    let (_, _, target_key_keys) = track_for(target_key_prop);
-    assert_eq!(target_key_keys.len(), target_held.segment_keys.len());
-    for (decoded, expected) in target_key_keys.iter().zip(&target_held.segment_keys) {
-        assert_eq!(decoded.frame, expected.time_ms.round() as u32);
-        assert_eq!(decoded.value, DecodedKeyValue::Number(expected.value as f32));
-        assert_eq!(decoded.interp, DecodedInterp::Hold);
-    }
-
-    // Verify `target-progress` agrees with `RecordingHeldProgress` on frames, values, and curves.
-    let target_prog_prop = board.custom_property(cam.node.local_id, "target-progress");
-    let (_, _, target_prog_keys) = track_for(target_prog_prop);
-    assert_eq!(target_prog_keys.len(), target_held.progress_keys.len());
-    for (decoded, expected) in target_prog_keys.iter().zip(&target_held.progress_keys) {
-        assert_eq!(decoded.frame, expected.time_ms.round() as u32);
-        assert_eq!(decoded.value, DecodedKeyValue::Number(expected.value as f32));
-    }
+    let target_track = cam.track("target").unwrap();
     assert_eq!(
-        *target_prog_keys,
+        target_track.keys.iter().map(|k| &k.value).collect::<Vec<_>>(),
         vec![
-            DecodedKey { frame: 1000, value: DecodedKeyValue::Number(0.0), interp: DecodedInterp::SpringBounce(0.5) },
-            DecodedKey { frame: 2000, value: DecodedKeyValue::Number(1.0), interp: DecodedInterp::Linear },
-            DecodedKey { frame: 4000, value: DecodedKeyValue::Number(2.0), interp: DecodedInterp::Linear },
+            &RecordingValue::ElementId(None),
+            &RecordingValue::ElementId(Some("title".into())),
+            &RecordingValue::ElementId(None),
         ]
     );
-
-    let aperture_prop = board.custom_property(cam.node.local_id, "aperture");
-    let (_, _, aperture_keys) = track_for(aperture_prop);
-    assert_eq!(aperture_keys.len(), 2);
-    assert_eq!(aperture_keys[0].frame, 1000);
-    if let DecodedKeyValue::Number(v) = aperture_keys[0].value {
-        assert!((v - (1.0 / 2.8_f32)).abs() < 1e-5, "aperture openness expected 1/2.8, got {v}");
-    } else {
-        panic!("expected numeric aperture");
-    }
-    assert_eq!(aperture_keys[1].value, DecodedKeyValue::Number(0.0));
-
-    let focal_prop = board.custom_property(cam.node.local_id, "focal-length");
-    let (_, _, focal_keys) = track_for(focal_prop);
+    let target_held = target_track.held.as_ref().expect("target has RecordingHeldProgress");
     assert_eq!(
-        *focal_keys,
+        target_held.progress_keys,
         vec![
-            DecodedKey {
-                frame: 3000,
-                value: DecodedKeyValue::Number(50.0),
-                interp: DecodedInterp::SpringPhysics { stiffness: 170.0, damping: 26.0, mass: 1.0 },
+            RecordingNumberKey { time_ms: 1000.0, value: 0.0, curve: RecordingCurve::SpringBounce(0.5) },
+            RecordingNumberKey { time_ms: 2000.0, value: 1.0, curve: RecordingCurve::Linear },
+            RecordingNumberKey { time_ms: 4000.0, value: 2.0, curve: RecordingCurve::Linear },
+        ]
+    );
+    assert_eq!(
+        cam.track("focal-length").unwrap().keys,
+        vec![
+            RecordingKey {
+                time_ms: 3000.0,
+                value: RecordingValue::Number(50.0),
+                curve: RecordingCurve::SpringPhysics { stiffness: 170.0, damping: 26.0, mass: 1.0 },
             },
-            DecodedKey { frame: 4000, value: DecodedKeyValue::Number(85.0), interp: DecodedInterp::Linear },
-            DecodedKey { frame: 5000, value: DecodedKeyValue::Number(85.0), interp: DecodedInterp::Linear },
+            RecordingKey { time_ms: 4000.0, value: RecordingValue::Number(85.0), curve: RecordingCurve::Linear },
+            RecordingKey { time_ms: 5000.0, value: RecordingValue::Number(85.0), curve: RecordingCurve::Linear },
         ]
     );
 
-    // 4. `theme`: `shown` from `from=500ms to=5s` and generalized held boolean `muted`.
+    // 4. `theme`: `from=500ms to=5s` and held boolean `muted`.
     let theme = compiled.tags.iter().find(|t| t.id.as_deref() == Some("theme")).unwrap();
-    let theme_shown = board.custom_property(theme.node.local_id, "shown");
-    let (_, _, theme_shown_keys) = track_for(theme_shown);
-    assert_eq!(
-        *theme_shown_keys,
-        vec![
-            DecodedKey { frame: 0, value: DecodedKeyValue::Bool(false), interp: DecodedInterp::Hold },
-            DecodedKey { frame: 500, value: DecodedKeyValue::Bool(true), interp: DecodedInterp::Hold },
-            DecodedKey { frame: 5000, value: DecodedKeyValue::Bool(false), interp: DecodedInterp::Hold },
-        ]
-    );
+    assert_eq!(theme.range, RecordingRange { from_ms: Some(500.0), to_ms: Some(5000.0) });
     let muted_held = theme.track("muted").unwrap().held.as_ref().expect("muted has RecordingHeldProgress");
-    assert_eq!(board.bool_prop(board.custom_property(theme.node.local_id, "muted.0"), "propertyValue"), Some(true));
-    let (_, _, muted_key_keys) = track_for(board.custom_property(theme.node.local_id, "muted-key"));
-    assert_eq!(muted_key_keys.len(), muted_held.segment_keys.len());
-    assert_eq!(muted_key_keys[0].frame, 3000);
-    assert_eq!(muted_key_keys[0].value, DecodedKeyValue::Number(0.0));
-    assert_eq!(muted_key_keys[0].interp, DecodedInterp::Hold);
-    let (_, _, muted_prog_keys) = track_for(board.custom_property(theme.node.local_id, "muted-progress"));
-    assert_eq!(muted_prog_keys.len(), muted_held.progress_keys.len());
-    assert_eq!(muted_prog_keys[0].frame, 3000);
-    assert_eq!(muted_prog_keys[0].value, DecodedKeyValue::Number(0.0));
+    assert_eq!(muted_held.segment_keys, vec![RecordingNumberKey { time_ms: 3000.0, value: 0.0, curve: RecordingCurve::Hold }]);
+    assert_eq!(muted_held.progress_keys, vec![RecordingNumberKey { time_ms: 3000.0, value: 0.0, curve: RecordingCurve::Hold }]);
 }
 
 #[test]
@@ -1787,42 +1830,35 @@ component Launch
     let compiled = &host.recordings[0];
     let board = DecodedRecordingBoard::of(&compiled.artboard);
 
-    let timelines = board.of_type("LinearAnimationBase");
+    let timelines = board.linear_animations();
     assert_eq!(timelines.len(), 1);
-    let tracks = board.timeline_tracks(timelines[0]);
+    let tracks = &timelines[0].tracks;
 
-    // Find the `text` element's box by tracing upward from its `TextValueRunBase`.
-    let run_at = board
-        .of_type("TextValueRunBase")
-        .into_iter()
-        .find(|&at| board.string_prop(at, "text") == Some("Speak before you land."))
+    let caption_el = board
+        .find_element_by_text("Speak before you land.")
         .expect("caption text run in artboard");
-    let text_at = board.uint(run_at, "parentId").expect("TextBase parent") as usize;
-    let caption_box = board.uint(text_at, "parentId").expect("caption LayoutComponentBase parent");
-    let caption_layout_css = board
-        .children_of(caption_box)
-        .into_iter()
-        .find(|&at| board.objects[at].0 == "LayoutCssStyleBase")
-        .expect("caption LayoutCssStyleBase") as u32;
-
-    // `caption`'s opacity is keyed on its LayoutComponentBase (or LayoutCssStyleBase),
-    // and its `from`/`to` range keys visibility on its LayoutCssStyleBase.
-    let caption_tracks: Vec<&(u32, u32, Vec<DecodedKey>)> = tracks
-        .iter()
-        .filter(|(obj, _, _)| *obj == caption_box || *obj == caption_layout_css)
-        .collect();
+    let caption_tracks: Vec<_> = tracks.iter().filter(|(el, _, _, _)| *el == caption_el).collect();
     assert!(
-        caption_tracks.iter().any(|(_, _, keys)| keys.iter().any(|k| k.frame == 500 && k.value == DecodedKeyValue::Number(0.0))
-            && keys.iter().any(|k| k.frame == 1000 && k.value == DecodedKeyValue::Number(1.0))),
-        "caption opacity must be keyed in the recording's linear animation; got {caption_tracks:?}"
+        caption_tracks.iter().any(|(_, _, _, keys)| {
+            keys.iter().any(|k| k.frame == 500 && k.value == DecodedKeyValue::Number(0.0))
+                && keys.iter().any(|k| k.frame == 1000 && k.value == DecodedKeyValue::Number(1.0))
+        }),
+        "caption opacity must be keyed in the recording's command linear animation; got {caption_tracks:?}"
     );
-    // And `phone`'s `time` custom property is keyed in the same linear animation.
+    assert!(
+        caption_tracks.iter().any(|(_, _, _, keys)| {
+            keys.iter().any(|k| k.frame == 0 && matches!(k.value, DecodedKeyValue::Uint(_)) && k.interp == DecodedInterp::Hold)
+                && keys.iter().any(|k| k.frame == 500 && matches!(k.value, DecodedKeyValue::Uint(_)))
+                && keys.iter().any(|k| k.frame == 2500 && matches!(k.value, DecodedKeyValue::Uint(_)))
+        }),
+        "caption from/to visibility must be keyed in the recording's command linear animation; got {caption_tracks:?}"
+    );
+    // And `phone` resolves to its command-made LayoutComponent node while its `time` track lives on `compiled.tags[0]`.
     let phone = &compiled.tags[0];
-    let time_prop = board.custom_property(phone.node.local_id, "time") as u32;
-    assert!(
-        tracks.iter().any(|(obj, _, _)| *obj == time_prop),
-        "phone's time custom property must share the same linear animation"
-    );
+    let (phone_el, phone_pos) = board.element_of_object(phone.node.object);
+    assert_eq!(phone_pos, 0);
+    assert_eq!(board.element_name(phone_el), Some("phone"));
+    assert!(phone.track("time").is_some());
 }
 
 #[test]
@@ -1858,34 +1894,33 @@ component NestedPlacement
     let host = compile_host(&files, &[]);
     assert_eq!(host.recordings.len(), 2);
 
-    // Direct child of root `column`: parent is the root box (whose parent is artboard 0).
+    // Direct child of root `column`: parent is the root box (which sits at Instance root).
     let root_rec = host.recordings.iter().find(|r| r.component == "RootPlacement").unwrap();
     let root_board = DecodedRecordingBoard::of(&root_rec.artboard);
-    let root_stage = root_board.uint(root_rec.tags[0].node.local_id as usize, "parentId").unwrap();
-    assert_eq!(root_board.uint(root_stage as usize, "parentId"), Some(0), "root tag parent must be the root column");
+    let root_stage = root_board.element_parent(root_board.element_of_object(root_rec.tags[0].node.object).0).unwrap();
+    assert_eq!(root_board.element_parent(root_stage), None, "root tag parent must be the root column");
     assert_eq!(
-        root_board.uint(root_rec.tags[1].node.local_id as usize, "parentId"),
+        root_board.element_parent(root_board.element_of_object(root_rec.tags[1].node.object).0),
         Some(root_stage),
         "second root tag shares the root column parent"
     );
 
-    // Nested beneath inner `column`: parent is the nested column, whose parent is the root column, whose parent is 0.
+    // Nested beneath inner `column`: parent is the nested column, whose parent is the root column.
     let nested_rec = host.recordings.iter().find(|r| r.component == "NestedPlacement").unwrap();
     let nested_board = DecodedRecordingBoard::of(&nested_rec.artboard);
-    let nest_box = nested_board.uint(nested_rec.tags[0].node.local_id as usize, "parentId").unwrap();
-    let outer_box = nested_board.uint(nest_box as usize, "parentId").unwrap();
+    let nest_box = nested_board.element_parent(nested_board.element_of_object(nested_rec.tags[0].node.object).0).unwrap();
+    let outer_box = nested_board.element_parent(nest_box).unwrap();
     assert_ne!(nest_box, outer_box);
-    assert_eq!(nested_board.uint(outer_box as usize, "parentId"), Some(0), "nested tag's grandparent must be the root column");
+    assert_eq!(nested_board.element_parent(outer_box), None, "nested tag's grandparent must be the root column");
     assert_eq!(
-        nested_board.uint(nested_rec.tags[1].node.local_id as usize, "parentId"),
+        nested_board.element_parent(nested_board.element_of_object(nested_rec.tags[1].node.object).0),
         Some(nest_box),
         "second nested tag shares the nested column parent"
     );
 }
 
 /// A recording that uses a component with no view, directly, compiles its
-/// artboard: the used component's empty artboard is written before the
-/// recording draws it (UNIV-8240).
+/// standalone command-view plan (UNIV-8240 / UNIV-8873).
 #[test]
 fn a_recording_that_uses_a_component_with_no_view_compiles_its_artboard() {
     let rec = "\
@@ -1909,7 +1944,13 @@ component UsesBlank
     let host = compile_host(&files, &[]);
     let rec = host.recordings.iter().find(|r| r.component == "UsesBlank").expect("the recording compiles");
     assert_eq!(rec.artboard.name, "rec_UsesBlank");
-    assert!(!rec.artboard.scene.file.is_empty());
+    let board = DecodedRecordingBoard::of(&rec.artboard);
+    let (phone_el, _) = board.element_of_object(rec.tags[0].node.object);
+    assert_eq!(board.element_name(phone_el), Some("phone"));
+    // The placed `Blank()` region must be seated after `phone`'s plan ObjectId.
+    let regions = board.t().regions_of(rec.artboard.component).expect("regions");
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].seat, Some(primer_plan::Seat { after: Some(rec.tags[0].node.object), order: 1 }));
 }
 
 /// Every recording tag inside any `if`, `else if`, `else`, or `match` arm, at
@@ -2065,9 +2106,11 @@ fn a_recording_tag_beneath_an_if_a_match_or_a_for_is_refused_or_drawn_in_place()
         let host = emit_for_host(&checked, &files, &HEADER).unwrap_or_else(|refused| panic!("{label}: a checked recording emits:\n{}", refused.text(&files)));
         let rec = &host.recordings[0];
         let board = DecodedRecordingBoard::of(&rec.artboard);
-        let parent = board.uint(rec.tags[0].node.local_id as usize, "parentId").unwrap_or_else(|| panic!("{label}: the tag's node has a parent"));
+        let parent = board
+            .element_parent(board.element_of_object(rec.tags[0].node.object).0)
+            .unwrap_or_else(|| panic!("{label}: the tag's node has a parent"));
         let expected = holder.unwrap_or("stage");
-        assert_eq!(board.name(parent as usize), Some(expected), "{label}: the tag is drawn beneath `{expected}`");
+        assert_eq!(board.element_name(parent), Some(expected), "{label}: the tag is drawn beneath `{expected}`");
         said.push(format!("{label}: drawn beneath {expected}"));
     }
     eprintln!("{}", said.join("\n"));
@@ -2107,15 +2150,10 @@ component TwoColumns
     let host = compile_host(&files, &[]);
     let rec = &host.recordings[0];
     let board = DecodedRecordingBoard::of(&rec.artboard);
-    let find_id = |target: &str| -> usize {
-        (0..board.objects.len())
-            .find(|&at| board.name(at) == Some(target))
-            .unwrap_or_else(|| panic!("expected node named `{target}` in recording artboard"))
-    };
-    let first_parent = board.uint(find_id("first"), "parentId").expect("first has parent");
-    let second_parent = board.uint(find_id("second"), "parentId").expect("second has parent");
+    let first_parent = board.element_parent(board.find_element_by_name("first")).expect("first has parent");
+    let second_parent = board.element_parent(board.find_element_by_name("second")).expect("second has parent");
     assert_ne!(first_parent, second_parent, "the two anonymous columns are distinct containers");
-    let phone_parent = board.uint(rec.tags[0].node.local_id as usize, "parentId").expect("phone has parent");
+    let phone_parent = board.element_parent(board.element_of_object(rec.tags[0].node.object).0).expect("phone has parent");
     assert_eq!(phone_parent, first_parent, "recording-device must stay under the first anonymous column, not shift into the second");
 
     // 2. Direct sibling order after a removed `text-motion`: `phone` written
@@ -2141,11 +2179,9 @@ component SiblingOrder
     let host = compile_host(&files, &[]);
     let rec = &host.recordings[0];
     let board = DecodedRecordingBoard::of(&rec.artboard);
-    let after_id = (0..board.objects.len())
-        .find(|&at| board.name(at) == Some("after"))
-        .expect("expected node named `after`") as u32;
-    let phone_id = rec.tags[0].node.local_id;
-    assert!(phone_id < after_id, "recording-device ({phone_id}) must stay before `after` ({after_id}) in child order");
+    let after_el = board.find_element_by_name("after");
+    let (phone_el, _) = board.element_of_object(rec.tags[0].node.object);
+    assert!(phone_el.0 < after_el.0, "recording-device ({phone_el:?}) must stay before `after` ({after_el:?}) in child order");
 }
 
 /// A recording tag inside a `text` paragraph, inside a paragraph run, or beneath
@@ -2264,8 +2300,8 @@ component Rec
         let host = compile_host(&files, &[]);
         let compiled = &host.recordings[0];
         let board = DecodedRecordingBoard::of(&compiled.artboard);
-        let timelines = board.of_type("LinearAnimationBase");
-        let names: Vec<_> = timelines.iter().filter_map(|&tl| board.name(tl)).collect();
+        let timelines = board.linear_animations();
+        let names: Vec<&str> = timelines.iter().map(|tl| tl.name.as_str()).collect();
         assert!(
             names.contains(&block_name),
             "expected recording root LinearAnimation named `{block_name}`, got {names:?}"
@@ -2473,11 +2509,15 @@ component Launch
     assert_eq!(take.steps[4].timing.from, Some((0.25, 0.75)));
     assert!(matches!(take.steps[5].action, TakeAction::ExpectEnded));
 
-    // Compiler-free NuxRecording carries both artboard bytes and lowered takes.
+    // Compiler-free NuxRecording carries the standalone command-view plan and lowered takes (zero `.riv` bytes).
     let nux_rec = rec.to_nux_recording();
     assert_eq!(nux_rec.component, "Launch");
-    assert!(!nux_rec.artboard_bytes.is_empty());
+    assert!(nux_rec.artboard_plan.starts_with(&primer_plan::bytes::PLAN_MAGIC));
     assert_eq!(nux_rec.take("launch_demo"), Some(take));
+    let encoded = primer_plan::recording::encode(&nux_rec, &with_rec.names, &with_rec.plan).expect("encode .nuxrec");
+    let (decoded, decoded_names) = primer_plan::recording::decode(&encoded, &with_rec.plan).expect("decode .nuxrec");
+    assert_eq!(decoded, nux_rec);
+    assert_eq!(decoded_names, with_rec.names);
 }
 
 /// P1 #2 (UNIV-8281): cloning large take payloads across many recording

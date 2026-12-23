@@ -22,7 +22,7 @@ type Writer = PlanWriter<RecordingError>;
 pub const RECORDING_MAGIC: [u8; 4] = *b"PRMR";
 /// Format version of the `.nuxrec` binary container. Kept strictly separate from
 /// `PLAN_FORMAT_VERSION` because recordings never ship.
-pub const RECORDING_FORMAT_VERSION: u16 = 3;
+pub const RECORDING_FORMAT_VERSION: u16 = 4;
 
 const MOST: u32 = u32::MAX;
 const MAX_PLAIN_DEPTH: u8 = 32;
@@ -82,11 +82,14 @@ pub struct NuxRecording {
     pub work_end_ms: f64,
     /// Each `nux/recording` tag in the component's view, in source order.
     pub tags: Vec<NuxRecordingTag>,
-    /// Artboard name written into the standalone recording scene (`rec_<Component>`).
+    /// Artboard name of the standalone recording (`rec_<Component>`).
     pub artboard_name: String,
-    /// Standalone `.riv` scene bytes for this recording alone.
-    pub artboard_bytes: Vec<u8>,
-    /// Assets referenced by `artboard_bytes`, in order.
+    /// Recording component row inside [`Self::artboard_plan`].
+    pub artboard_component: ComponentId,
+    /// Standalone encoded command-view [`Plan`] bytes for this recording alone
+    /// (zero `.riv` bytes; empty when compiled without scene output).
+    pub artboard_plan: Vec<u8>,
+    /// Assets referenced by `artboard_plan`, in order.
     pub artboard_assets: Vec<SceneAsset>,
     /// Compiled take programs referenced by `recording-device` tags in this recording.
     pub takes: Vec<TakeProgram>,
@@ -111,8 +114,8 @@ pub struct NuxRecordingTag {
     pub tag: String,
     /// Node name written on the tag's `LayoutComponent` inside the recording artboard.
     pub node_name: String,
-    /// Zero-based local object id of the tag's node inside the recording artboard.
-    pub local_id: u32,
+    /// Plan object id of the tag's `LayoutComponent` node inside the recording component.
+    pub object: ObjectId,
     pub attributes: Vec<NuxRecordingAttribute>,
     pub from_ms: Option<f64>,
     pub to_ms: Option<f64>,
@@ -335,7 +338,8 @@ fn write_recording(w: &mut Writer, rec: &NuxRecording) -> Result<(), RecordingEr
         work_end_ms,
         tags,
         artboard_name,
-        artboard_bytes,
+        artboard_component,
+        artboard_plan,
         artboard_assets,
         takes,
     } = rec;
@@ -349,8 +353,9 @@ fn write_recording(w: &mut Writer, rec: &NuxRecording) -> Result<(), RecordingEr
     write_f64(w, *work_end_ms)?;
     w.list("tags", tags, MOST, write_tag)?;
     w.text("artboard_name", artboard_name, MOST)?;
-    w.len("artboard_bytes", artboard_bytes.len(), MOST)?;
-    w.raw(artboard_bytes);
+    w.u32(artboard_component.0);
+    w.len("artboard_plan", artboard_plan.len(), MOST)?;
+    w.raw(artboard_plan);
     w.list("artboard_assets", artboard_assets, MOST, write_asset)?;
     w.list("takes", takes, MOST, write_take)?;
     Ok(())
@@ -367,7 +372,8 @@ fn read_recording(r: &mut Reader<'_>) -> Result<NuxRecording, RecordingError> {
     let work_end_ms = read_f64(r)?;
     let tags = r.list("tags", MOST, 16, read_tag)?;
     let artboard_name = r.text("artboard_name", MOST)?;
-    let artboard_bytes = r.bytes("artboard_bytes", MOST)?;
+    let artboard_component = ComponentId(r.u32()?);
+    let artboard_plan = r.bytes("artboard_plan", MOST)?;
     let artboard_assets = r.list("artboard_assets", MOST, 2, read_asset)?;
     let takes = r.list("takes", MOST, 16, read_take)?;
     Ok(NuxRecording {
@@ -381,20 +387,21 @@ fn read_recording(r: &mut Reader<'_>) -> Result<NuxRecording, RecordingError> {
         work_end_ms,
         tags,
         artboard_name,
-        artboard_bytes,
+        artboard_component,
+        artboard_plan,
         artboard_assets,
         takes,
     })
 }
 
 fn write_tag(w: &mut Writer, tag: &NuxRecordingTag) -> Result<(), RecordingError> {
-    let NuxRecordingTag { id, tag: name, node_name, local_id, attributes, from_ms, to_ms, tracks } = tag;
+    let NuxRecordingTag { id, tag: name, node_name, object, attributes, from_ms, to_ms, tracks } = tag;
     if let Some(id) = w.mark(id.as_deref()) {
         w.text("id", id, MOST)?;
     }
     w.text("tag", name, MOST)?;
     w.text("node_name", node_name, MOST)?;
-    w.u32(*local_id);
+    w.u32(object.0);
     w.list("attributes", attributes, MOST, |w, attr| {
         w.text("attr_name", &attr.name, MOST)?;
         write_rec_value(w, &attr.value)
@@ -412,7 +419,7 @@ fn read_tag(r: &mut Reader<'_>) -> Result<NuxRecordingTag, RecordingError> {
     let id = r.optional(|r| r.text("id", MOST))?;
     let tag = r.text("tag", MOST)?;
     let node_name = r.text("node_name", MOST)?;
-    let local_id = r.u32()?;
+    let object = ObjectId(r.u32()?);
     let attributes = r.list("attributes", MOST, 5, |r| {
         let name = r.text("attr_name", MOST)?;
         let value = read_rec_value(r)?;
@@ -421,7 +428,7 @@ fn read_tag(r: &mut Reader<'_>) -> Result<NuxRecordingTag, RecordingError> {
     let from_ms = r.optional(read_f64)?;
     let to_ms = r.optional(read_f64)?;
     let tracks = r.list("tracks", MOST, 9, read_track)?;
-    Ok(NuxRecordingTag { id, tag, node_name, local_id, attributes, from_ms, to_ms, tracks })
+    Ok(NuxRecordingTag { id, tag, node_name, object, attributes, from_ms, to_ms, tracks })
 }
 
 fn write_rec_value(w: &mut Writer, value: &NuxRecordingValue) -> Result<(), RecordingError> {
@@ -1098,7 +1105,7 @@ mod tests {
                 id: Some("phone".to_owned()),
                 tag: "recording-device".to_owned(),
                 node_name: "phone".to_owned(),
-                local_id: 3,
+                object: ObjectId(3),
                 attributes: vec![
                     NuxRecordingAttribute { name: "take".to_owned(), value: NuxRecordingValue::Take("demo".to_owned()) },
                     NuxRecordingAttribute { name: "look".to_owned(), value: NuxRecordingValue::Choice("none".to_owned()) },
@@ -1119,7 +1126,8 @@ mod tests {
                 }],
             }],
             artboard_name: "rec_Launch".to_owned(),
-            artboard_bytes: vec![1, 2, 3, 4],
+            artboard_component: ComponentId(1),
+            artboard_plan: vec![1, 2, 3, 4],
             artboard_assets: vec![SceneAsset::PlatformFont { italic: false }],
             takes: vec![TakeProgram {
                 name: "demo".to_owned(),
@@ -1172,5 +1180,12 @@ mod tests {
         // Wrong plan identity must be rejected.
         let other = minimal_plan("other-exp");
         assert!(matches!(decode(&bytes, &other), Err(RecordingError::OtherPlan { .. })));
+
+        // Legacy v3 `.nuxrec` blobs must be cleanly rejected with UnknownVersion.
+        let mut stale = bytes.clone();
+        if let Some(version_bytes) = stale.get_mut(4..6) {
+            version_bytes.copy_from_slice(&3u16.to_le_bytes());
+        }
+        assert_eq!(decode(&stale, &plan), Err(RecordingError::UnknownVersion { found: 3, known: RECORDING_FORMAT_VERSION }));
     }
 }

@@ -168,6 +168,13 @@ struct Walk<'w, 'p> {
     /// Whether the node being placed is inside a `keep if` region (so guarded
     /// child uses emit `RegionKind::Hidden` to preserve component state).
     in_keep: bool,
+    /// When emitting a recording component's command-view plan: its
+    /// `nux/recording` host tags (stripped from `component.view`), the current
+    /// enclosing element span path, and the allocated plan [`ObjectId`] per
+    /// tag (preserving exact sibling seat order beside seated uses/arms).
+    recording_host_tags: &'w [&'p crate::checked::HostTagDecl],
+    recording_path: Vec<Span>,
+    recording_tag_objects: &'w mut Vec<Option<ObjectId>>,
 }
 
 /// A side of an `if`, or a case of a `match`, a node is on, inside an
@@ -1333,6 +1340,15 @@ impl<'p> Emit<'p> {
         let heard = semantics::heard(self.m(), program, &component.view);
         // In the view's file, for a refusal of a node ([`Self::node`]).
         self.at = (cx.file, component.span);
+        let recording_host_tags: Vec<&'p crate::checked::HostTagDecl> = if self.for_recording && component.is_recording() {
+            self.m()
+                .each(&component.host_tags)
+                .filter(|tag| tag.library == crate::library::RECORDING)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut recording_tag_objects = vec![None; recording_host_tags.len()];
         let mut parts = Vec::new();
         let mut walk = Walk {
             checked,
@@ -1352,8 +1368,15 @@ impl<'p> Emit<'p> {
             flow_top: false,
             stack_mode: 0,
             in_keep: false,
+            recording_host_tags: &recording_host_tags,
+            recording_path: Vec::new(),
+            recording_tag_objects: &mut recording_tag_objects,
         };
         if self.place(id, &component.view, root, None, &inks, &heard, &mut walk).is_err() {
+            return;
+        }
+        if !recording_host_tags.is_empty() && self.m().each(&recording_tag_objects).any(Option::is_none) {
+            let _ = self.fault("a recording tag whose place no view element holds");
             return;
         }
         self.emit_system_bars(component, id, root, cx);
@@ -1841,7 +1864,7 @@ impl<'p> Emit<'p> {
         let text_objects = self.m().each(&placed).map(|one| one.text_object).collect();
         let content_objects = self.m().each(&placed).map(|one| one.content_object).collect();
         let parts = self.m().each(&parts).filter_map(|one| Some((one.element.span, one.object?))).collect();
-        self.viewed.push(Viewed { component: id, decl: component, objects, text_objects, content_objects, parts, uses: viewed_uses, fors, handlers, regions: ifs, inks, file_sizer, file_ink, heard, places });
+        self.viewed.push(Viewed { component: id, decl: component, objects, text_objects, content_objects, recording_tag_objects, parts, uses: viewed_uses, fors, handlers, regions: ifs, inks, file_sizer, file_ink, heard, places });
     }
 
     /// Each node of `nodes` placed in order, and each `if` and use among
@@ -1867,6 +1890,138 @@ impl<'p> Emit<'p> {
             .is_some_and(|parent| parent.element.tag.text == "stack");
         let top_flow = top_level.then(|| super::scene::flow_node_index(self.m(), nodes, true)).flatten();
         let stack_flow = parent_is_stack.then(|| super::scene::flow_node_index(self.m(), nodes, false)).flatten();
+        if !walk.recording_host_tags.is_empty() {
+            enum ChildItem<'n> {
+                View(&'n ViewNode),
+                HostTag(usize),
+            }
+            let meter = self.m();
+            let matching: Vec<(usize, crate::syntax::Pos)> = meter
+                .each(walk.recording_host_tags.iter().enumerate())
+                .filter(|(idx, tag)| {
+                    walk.recording_tag_objects.get(*idx).is_some_and(Option::is_none)
+                        && tag.place.parents.len() == walk.recording_path.len()
+                        && meter.each(tag.place.parents.iter().zip(&walk.recording_path)).all(|(parent, span)| parent.span == *span)
+                })
+                .map(|(idx, tag)| (idx, tag.span.start))
+                .collect();
+            self.meter.charge(nodes.len().saturating_add(matching.len()));
+            let mut items: Vec<ChildItem<'p>> = Vec::with_capacity(nodes.len().saturating_add(matching.len()));
+            let (mut node_cursor, mut tag_cursor) = (0usize, 0usize);
+            while node_cursor < nodes.len() || tag_cursor < matching.len() {
+                if !self.meter.charge(1) {
+                    return Err(super::Stop);
+                }
+                if let Some(&(tag_index, tag_start)) = matching.get(tag_cursor)
+                    && nodes.get(node_cursor).is_none_or(|node| tag_start < node.span().start)
+                {
+                    items.push(ChildItem::HostTag(tag_index));
+                    tag_cursor = tag_cursor.saturating_add(1);
+                } else if let Some(node) = nodes.get(node_cursor) {
+                    items.push(ChildItem::View(node));
+                    node_cursor = node_cursor.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            let pinned = |attributes: &[AttributeDecl]| {
+                meter.each(attributes).any(|attribute| words::PINS.contains(&attribute.name.text.as_str())) // unmetered: four words
+            };
+            let merged_stack_flow = parent_is_stack.then(|| {
+                meter.each(&items).position(|item| match item {
+                    ChildItem::View(ViewNode::Element(element)) => !pinned(element.attributes.as_slice()),
+                    ChildItem::View(ViewNode::Use(used)) => !used.placement_carrier && !pinned(used.attributes.as_slice()),
+                    ChildItem::View(_) => false,
+                    ChildItem::HostTag(tag_index) => walk
+                        .recording_host_tags
+                        .get(*tag_index)
+                        .is_some_and(|tag| tag.boxed && !pinned(tag.placement.as_slice())),
+                })
+            }).flatten();
+            let mut after = initial_after;
+            let mut seatable = true;
+            let mut next_order: usize = 0;
+            for (pos, item) in self.m().each(items.iter().enumerate()) {
+                match *item {
+                    ChildItem::HostTag(tag_index) => {
+                        let Some(tag) = walk.recording_host_tags.get(tag_index) else {
+                            return Err(self.fault("a recording host tag missing from its view"));
+                        };
+                        let node_name = match &tag.id {
+                            Some(name) => name.text.clone(),
+                            None => format!("{}#{tag_index}", tag.tag.text),
+                        };
+                        self.meter.charge(node_name.len().saturating_add(1));
+                        let tag_obj = self.b.object(id, &node_name);
+                        if let Some(slot) = walk.recording_tag_objects.get_mut(tag_index) {
+                            *slot = Some(tag_obj);
+                        }
+                        after = Some(tag_obj);
+                        seatable = true;
+                        next_order = next_order.saturating_add(1);
+                    }
+                    ChildItem::View(node) => {
+                        let order = next_order;
+                        let slots_needed = match node {
+                            ViewNode::If { .. } if has_direct_children(self.m(), node) => 2,
+                            ViewNode::Match { cases, .. } if has_direct_children(self.m(), node) => cases.len().max(1),
+                            _ => 1,
+                        };
+                        next_order = next_order.saturating_add(slots_needed);
+                        let top = made_top(self, Some(node), walk.made, walk.component_made);
+                        let use_placed = matches!(node, ViewNode::Use(used) | ViewNode::For(ForDecl { row: used, .. }) if self.use_placed(walk.checked, used));
+                        let node_children = has_direct_children(self.m(), node);
+                        let region_seated = walk.created.any_in(node) || use_placed || node_children;
+                        let next = match items.get(pos.saturating_add(1)) {
+                            Some(ChildItem::View(next)) => Some(*next),
+                            Some(ChildItem::HostTag(_)) | None => None,
+                        };
+                        walk.seats_next = !top
+                            && (made_top(self, next, walk.made, walk.component_made)
+                                || next.is_some_and(|next| {
+                                    walk.created.any_in(next)
+                                        || matches!(next, ViewNode::Use(used) | ViewNode::For(ForDecl { row: used, .. }) if self.use_placed(walk.checked, used))
+                                        || has_direct_children(self.m(), next)
+                                }));
+                        walk.seat = (top || region_seated).then(|| match u32::try_from(order) {
+                            Ok(order) if seatable => Ok(Seat { after, order }),
+                            Ok(_) => Err("an element made with its instance right after an `if`, a `match`, a `for` or a use"),
+                            Err(_) => Err("an element made with its instance past the places a seat holds"),
+                        });
+                        walk.flow_top = top_level && top_flow == Some(order);
+                        walk.stack_mode = if parent_is_stack {
+                            if merged_stack_flow == Some(pos) { 1 } else { 2 }
+                        } else {
+                            0
+                        };
+                        let side = self.node(id, node, false, holder, inks, heard, walk);
+                        walk.seats_next = false;
+                        walk.seat = None;
+                        walk.flow_top = false;
+                        walk.stack_mode = 0;
+                        match (node, side?) {
+                            (ViewNode::Element(_), _) if top => {}
+                            (ViewNode::Element(_), Some(Side::Object(object))) => {
+                                after = Some(object);
+                                seatable = true;
+                            }
+                            (ViewNode::Element(_), _) => {
+                                after = None;
+                                seatable = true;
+                            }
+                            (ViewNode::Children { .. }, _) => {}
+                            (ViewNode::If { .. } | ViewNode::Match { .. }, _) if walk.created.all_in(node) || node_children => {}
+                            (ViewNode::Use(used) | ViewNode::For(ForDecl { row: used, .. }), _) if self.use_placed(walk.checked, used) => {}
+                            _ => {
+                                after = None;
+                                seatable = false;
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         let mut after = initial_after;
         let mut seatable = true;
         let mut next_order: usize = 0;
@@ -2538,7 +2693,14 @@ impl<'p> Emit<'p> {
         let prev_flow_top = core::mem::replace(&mut walk.flow_top, false);
         let prev_stack_mode = core::mem::replace(&mut walk.stack_mode, 0);
         let child_holder = content_object.or(object).unwrap_or(holder);
+        let pushed_recording_path = !walk.recording_host_tags.is_empty();
+        if pushed_recording_path {
+            walk.recording_path.push(element.span);
+        }
         let result = self.place(id, &element.children, child_holder, text_object, inks, heard, walk);
+        if pushed_recording_path {
+            walk.recording_path.pop();
+        }
         walk.stack_mode = prev_stack_mode;
         walk.flow_top = prev_flow_top;
         walk.made = around;

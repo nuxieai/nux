@@ -1193,7 +1193,7 @@ fn validate_model3d_assets(
     let all_assets = built
         .scene_assets
         .iter()
-        .chain(built.recordings.iter().flat_map(|rec| rec.artboard.scene.assets.iter()));
+        .chain(built.recordings.iter().flat_map(|rec| rec.artboard.assets.iter()));
     for asset in all_assets {
         let SceneAsset::Model3d { path } = asset else {
             continue;

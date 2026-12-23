@@ -28,16 +28,34 @@ use crate::refusals::Refused;
 use crate::take_clock::{self, StepTiming, SwipeDirection};
 use crate::words;
 
-/// One recording component's standalone artboard, built by Nux's own view emit
-/// apart from [`super::ForHost::scene`] and [`super::ForHost::names`].
-#[derive(Debug, Clone, Default, PartialEq)]
+/// One recording component's standalone command-built artboard, built by Nux's
+/// own view emit apart from [`super::ForHost::scene`] and
+/// [`super::ForHost::names`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct RecordingArtboard {
-    /// Artboard name written into the scene (`rec_<Component>`).
+    /// Artboard name (`rec_<Component>`).
     pub name: String,
-    /// Standalone `.riv` scene (bytes, addresses, assets) for this recording alone.
-    pub scene: super::scene::Scene,
+    /// Recording component row inside [`Self::plan`].
+    pub component: primer_plan::ComponentId,
+    /// Standalone encoded command-view [`primer_plan::Plan`] bytes for this
+    /// recording alone (zero `.riv` bytes; empty when compiled without scenes).
+    pub plan: Vec<u8>,
+    /// Assets referenced by [`Self::plan`], in deterministic order.
+    pub assets: Vec<primer_plan::SceneAsset>,
     /// Standalone object names for this recording alone.
     pub names: primer_plan::SceneNames,
+}
+
+impl Default for RecordingArtboard {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            component: primer_plan::ComponentId(0),
+            plan: Vec::new(),
+            assets: Vec::new(),
+            names: primer_plan::SceneNames::default(),
+        }
+    }
 }
 
 /// One compiled recording, exposed on [`super::ForHost::recordings`] and
@@ -90,22 +108,29 @@ impl CompiledRecording {
             work_end_ms: self.work_end_ms,
             tags: self.tags.iter().map(to_nux_tag).collect(),
             artboard_name: self.artboard.name.clone(),
-            artboard_bytes: self.artboard.scene.file.clone(),
-            artboard_assets: self.artboard.scene.assets.clone(),
+            artboard_component: self.artboard.component,
+            artboard_plan: self.artboard.plan.clone(),
+            artboard_assets: self.artboard.assets.clone(),
             takes: self.takes.clone(),
         }
     }
 }
 
 /// Where a [`RecordingTag`]'s node lives inside [`CompiledRecording::artboard`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordingTagNode {
     /// Name written on the tag's `LayoutComponent` node (`ComponentBase::namePropertyKey`):
     /// its authored `id` when present, or a unique fallback (`<tag>#<index>`).
     pub name: String,
-    /// Zero-based local object id of the tag's `LayoutComponent` node within
-    /// the recording artboard's records (counting from the artboard at `0`).
-    pub local_id: u32,
+    /// Plan object id of the tag's `LayoutComponent` node inside the recording
+    /// component's standalone command-view plan.
+    pub object: primer_plan::ObjectId,
+}
+
+impl Default for RecordingTagNode {
+    fn default() -> Self {
+        Self { name: String::new(), object: primer_plan::ObjectId(0) }
+    }
 }
 
 /// One `nux/recording` tag inside a recording component's view.
@@ -684,7 +709,7 @@ fn to_nux_tag(tag: &RecordingTag) -> NuxRecordingTag {
         id: tag.id.clone(),
         tag: tag.tag.clone(),
         node_name: tag.node.name.clone(),
-        local_id: tag.node.local_id,
+        object: tag.node.object,
         attributes: tag
             .attributes
             .iter()
@@ -907,54 +932,6 @@ fn emit_box_attribute(attr: &AttributeDecl) -> Option<RecordingBoxAttribute> {
         _ => return None,
     };
     Some(RecordingBoxAttribute { name: attr.name.text.clone(), value })
-}
-
-/// One custom property track on a recording tag node, collected while tag
-/// nodes are drawn so the recording's linear animation can key it.
-pub(super) struct RecordingTagKeyedTrack {
-    pub(super) local_id: u32,
-    pub(super) property_key: u16,
-    pub(super) keys: Vec<RecordingTagKeyedKey>,
-}
-
-/// One key inside a [`RecordingTagKeyedTrack`].
-pub(super) enum RecordingTagKeyedKey {
-    Number { time_ms: f64, value: f32, curve: RecordingCurve },
-    Boolean { time_ms: f64, value: bool },
-}
-
-/// Number stored in a recording tag node's `CustomPropertyNumber` for a key
-/// value: degrees stay degrees, times are stored in seconds, and camera
-/// `aperture` is stored as openness (`1 / f`, `0` for off).
-pub(super) fn custom_property_key_number(tag_kind: &str, attr: &str, value: &RecordingValue) -> f32 {
-    match value {
-        RecordingValue::TimeMs(ms) => (*ms / 1000.0) as f32,
-        RecordingValue::Number(n) => {
-            let held = if tag_kind == library::RECORDING_CAMERA && attr == "aperture" && *n != 0.0 {
-                1.0 / *n
-            } else {
-                *n
-            };
-            held as f32
-        }
-        _ => 0.0,
-    }
-}
-
-/// Resting number stored on a recording tag node's `CustomPropertyNumber` for
-/// attribute `attr`, matching [`custom_property_key_number`].
-pub(super) fn custom_property_rest_number(tag: &RecordingTag, attr: &str) -> f32 {
-    tag.attribute(attr).map_or(0.0, |value| custom_property_key_number(&tag.tag, attr, value))
-}
-
-/// Hold keys for the `shown` boolean custom property produced from a heading's
-/// `from=` / `to=` range, matching the older form's `shown_keys`.
-pub(super) fn shown_keys(from_ms: Option<f64>, to_ms: Option<f64>) -> Vec<(f64, bool)> {
-    match (from_ms.filter(|f| *f > 0.0), to_ms) {
-        (_, Some(to)) if to <= 0.0 => vec![(0.0, false)],
-        (Some(from), to) => [(0.0, false), (from, true)].into_iter().chain(to.map(|t| (t, false))).collect(),
-        (None, to) => [(0.0, true)].into_iter().chain(to.map(|t| (t, false))).collect(),
-    }
 }
 
 #[cfg(test)]

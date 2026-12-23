@@ -297,6 +297,21 @@ rust_test(
 )
 
 rust_test(
+    name = "nux-scene-driver__test_recording_command_view",
+    crate_name = "recording_command_view",
+    crate_root = "tests/recording_command_view.rs",
+    srcs = _test_sources,
+    compile_data = _compile_data,
+    data = _compile_data + [],
+    edition = "2024",
+    version = "0.16.0",
+    crate_features = ["default"],
+    deps = [":nux-scene-driver__test"] + ["//crates/nux-machine:nux-machine__test", "//crates/nux-render-api:nux-render-api__test", "//crates/nux-scripting:nux-scripting__test", "//crates/nux:nux__test", "//crates/primer-compile:primer-compile__test", "//crates/primer-folder:primer-folder__test", "//crates/primer-plan:primer-plan__test"],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-scene-driver"),
+    rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-scene-driver"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+)
+
+rust_test(
     name = "nux-scene-driver__test_rows",
     crate_name = "rows",
     crate_root = "tests/rows.rs",

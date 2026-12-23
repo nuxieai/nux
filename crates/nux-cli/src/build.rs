@@ -1019,7 +1019,6 @@ fn write_recordings(out: &Path, built: &primer_folder::Built) -> Result<(), Said
         fs::write(&path, &bytes).map_err(|error| not_written(&path, &error.to_string()))?;
         let assets: Vec<String> = recording
             .artboard
-            .scene
             .assets
             .iter()
             .map(|asset| match asset {
