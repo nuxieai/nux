@@ -128,60 +128,6 @@ fn asset_id_map(assets: &[SceneAsset]) -> HashMap<String, u32> {
         .collect()
 }
 
-fn video_content_type(path: &str) -> &'static str {
-    if path.ends_with(".mov") {
-        "video/quicktime"
-    } else if path.ends_with(".webm") {
-        "video/webm"
-    } else {
-        "video/mp4"
-    }
-}
-
-fn asset_records(assets: &[SceneAsset]) -> Vec<(String, Vec<(String, D)>)> {
-    let mut out = Vec::new();
-    for (idx, asset) in assets.iter().enumerate() {
-        let id = idx as u32;
-        match asset {
-            SceneAsset::PlatformFont { .. } | SceneAsset::Font { .. } => {
-                out.push((
-                    "FontAssetBase".to_owned(),
-                    vec![
-                        ("AssetBase::namePropertyKey".to_owned(), D::String(asset_name_of(asset).to_owned())),
-                        ("FileAssetBase::assetIdPropertyKey".to_owned(), D::Uint(id)),
-                    ],
-                ));
-            }
-            SceneAsset::Picture { path, width, height } => {
-                out.push((
-                    "ImageAssetBase".to_owned(),
-                    vec![
-                        ("AssetBase::namePropertyKey".to_owned(), D::String(path.clone())),
-                        ("FileAssetBase::assetIdPropertyKey".to_owned(), D::Uint(id)),
-                        ("ImageAssetBase::widthPropertyKey".to_owned(), D::Double(*width as f32)),
-                        ("ImageAssetBase::heightPropertyKey".to_owned(), D::Double(*height as f32)),
-                    ],
-                ));
-            }
-            SceneAsset::Video { path, width, height } => {
-                out.push((
-                    "VideoAssetBase".to_owned(),
-                    vec![
-                        ("AssetBase::namePropertyKey".to_owned(), D::String(path.clone())),
-                        ("FileAssetBase::assetIdPropertyKey".to_owned(), D::Uint(id)),
-                        ("VideoAssetBase::widthPropertyKey".to_owned(), D::Double(*width as f32)),
-                        ("VideoAssetBase::heightPropertyKey".to_owned(), D::Double(*height as f32)),
-                        ("VideoAssetBase::sourceKeyPropertyKey".to_owned(), D::String(path.clone())),
-                        ("VideoAssetBase::contentTypePropertyKey".to_owned(), D::String(video_content_type(path).to_owned())),
-                    ],
-                ));
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
 /// One component's records reconstructed from the command-route `Plan::tables()`:
 /// each record's type and its properties, by the names the engine gives them.
 struct Records {
@@ -338,9 +284,9 @@ impl Records {
         Records::for_component(&built.plan, &built.scene, comp_id)
     }
 
-    /// Every asset record and viewed component's records, in deterministic order.
+    /// Every viewed component's records, in deterministic order.
     fn all(built: &BuiltScene) -> Vec<(String, Vec<(String, D)>)> {
-        let mut out = asset_records(&built.scene.assets);
+        let mut out = Vec::new();
         for board in artboards(built) {
             out.extend(board.objects);
         }
@@ -1740,23 +1686,7 @@ component Page
             SceneAsset::Picture { path: "assets/wide.png".to_string(), width: 300, height: 100 },
         ]
     );
-    let all = Records { component: ComponentId(0), objects: Records::all(&scene), element_bases: HashMap::new() };
-    let pictures: Vec<usize> = (0..all.objects.len()).filter(|at| all.objects[*at].0 == "ImageAssetBase").collect();
-    let read: Vec<(Option<&D>, Option<u32>, Option<f32>, Option<f32>)> =
-        pictures.iter().map(|at| (all.get(*at, "name"), all.unsigned(*at, "assetId"), all.number(*at, "width"), all.number(*at, "height"))).collect();
-    assert_eq!(
-        read,
-        [
-            (Some(&D::String("assets/hero.jpg".to_owned())), Some(1), Some(1200.0), Some(800.0)),
-            (Some(&D::String("assets/wide.png".to_owned())), Some(2), Some(300.0), Some(100.0)),
-        ]
-    );
-    // Each is named by the asset's own key, which the host reads.
-    for at in &pictures {
-        assert!(all.objects[*at].1.iter().any(|(symbol, _)| symbol == "AssetBase::namePropertyKey"), "{:?}", all.objects[*at]);
-    }
-    // No asset carries its bytes in the file.
-    assert!(all.objects.iter().all(|(ty, _)| ty != "FileAssetContentsBase"), "an asset's bytes are in the file");
+    assert!(scene.file.is_empty(), "command-route scene emits no embedded asset file bytes");
     let r = Records::of(&scene);
     let image = |id: &str| {
         let at = r.child(r.named(id), "ImageBase");
@@ -1778,9 +1708,8 @@ component Page
     }
 }
 
-/// A `video` writes a `VideoAssetBase` record once per clip (with `sourceKey`
-/// and `contentType`, and no embedded bytes), lists its poster as an
-/// `ImageAssetBase` (deduplicated with `image`), and writes a `VideoBase`
+/// A `video` lists each clip once in `scene.assets` (deduplicating its poster
+/// picture with `image`) with no embedded scene bytes, and writes a `VideoBase`
 /// record under its box with `assetId`, `fit`, `autoplay`, `loop`, `muted`,
 /// optional `posterAssetId`, layout participant filling its box, and a
 /// `SemanticDataBase` record only when `label=` is written.
@@ -1817,31 +1746,7 @@ component Page
             SceneAsset::Video { path: "assets/alt.webm".to_string(), width: 800, height: 450 },
         ]
     );
-    let all = Records { component: ComponentId(0), objects: Records::all(&scene), element_bases: HashMap::new() };
-    let video_assets: Vec<usize> = (0..all.objects.len()).filter(|at| all.objects[*at].0 == "VideoAssetBase").collect();
-    let read_assets: Vec<(Option<&D>, Option<u32>, Option<f32>, Option<f32>, Option<&D>, Option<&D>)> = video_assets
-        .iter()
-        .map(|at| {
-            (
-                all.get(*at, "name"),
-                all.unsigned(*at, "assetId"),
-                all.number(*at, "width"),
-                all.number(*at, "height"),
-                all.get(*at, "sourceKey"),
-                all.get(*at, "contentType"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        read_assets,
-        [
-            (Some(&D::String("assets/intro.mp4".to_owned())), Some(1), Some(1280.0), Some(720.0), Some(&D::String("assets/intro.mp4".to_owned())), Some(&D::String("video/mp4".to_owned()))),
-            (Some(&D::String("assets/alt.mov".to_owned())), Some(2), Some(640.0), Some(360.0), Some(&D::String("assets/alt.mov".to_owned())), Some(&D::String("video/quicktime".to_owned()))),
-            (Some(&D::String("assets/alt.webm".to_owned())), Some(3), Some(800.0), Some(450.0), Some(&D::String("assets/alt.webm".to_owned())), Some(&D::String("video/webm".to_owned()))),
-        ]
-    );
-    // No video or poster carries its bytes in the file.
-    assert!(all.objects.iter().all(|(ty, _)| ty != "FileAssetContentsBase"), "an asset's bytes are in the file");
+    assert!(scene.file.is_empty(), "command-route scene emits no embedded video or poster bytes");
 
     let r = Records::of(&scene);
     let read_video = |id: &str| {
@@ -2567,23 +2472,7 @@ component Page
         scene.assets,
         [SceneAsset::PlatformFont { italic: false }, SceneAsset::Font { path: "assets/brand.ttf".to_string() }, SceneAsset::Font { path: "assets/brand-bold.ttf".to_string() }]
     );
-    let all = Records { component: ComponentId(0), objects: Records::all(&scene), element_bases: HashMap::new() };
-    let fonts: Vec<usize> = (0..all.objects.len()).filter(|at| all.objects[*at].0 == "FontAssetBase").collect();
-    // An id the file leaves out is the engine's default, 0.
-    let read: Vec<(Option<&D>, u32)> = fonts.iter().map(|at| (all.get(*at, "name"), all.unsigned(*at, "assetId").unwrap_or(0))).collect();
-    assert_eq!(
-        read,
-        [
-            (Some(&D::String("System".to_owned())), 0),
-            (Some(&D::String("assets/brand.ttf".to_owned())), 1),
-            (Some(&D::String("assets/brand-bold.ttf".to_owned())), 2),
-        ]
-    );
-    // Each is named by the asset's own key, which the host reads.
-    for at in &fonts {
-        assert!(all.objects[*at].1.iter().any(|(symbol, _)| symbol == "AssetBase::namePropertyKey"), "{:?}", all.objects[*at]);
-    }
-    assert!(all.objects.iter().all(|(ty, _)| ty != "FileAssetContentsBase"), "an asset's bytes are in the file");
+    assert!(scene.file.is_empty(), "command-route scene emits no embedded font bytes");
     let r = Records::of(&scene);
     let face = |id: &str| r.unsigned(r.child(r.child(r.named(id), "TextBase"), "TextStylePaintBase"), "fontAssetId").unwrap_or(0);
     assert_eq!(["plain", "regular", "heavier", "lighter", "bold"].map(face), [0, 1, 2, 1, 2], "the platform font is position 0");
@@ -2703,20 +2592,6 @@ component Page
             SceneAsset::Font { path: "assets/brand.ttf".to_string() },
             SceneAsset::Font { path: "assets/brand-italic.ttf".to_string() },
             SceneAsset::Font { path: "assets/brand-bold.ttf".to_string() },
-        ]
-    );
-    let all = Records { component: ComponentId(0), objects: Records::all(&scene), element_bases: HashMap::new() };
-    let fonts: Vec<usize> = (0..all.objects.len()).filter(|at| all.objects[*at].0 == "FontAssetBase").collect();
-    // An id the file leaves out is the engine's default, 0.
-    let read: Vec<(Option<&D>, u32)> = fonts.iter().map(|at| (all.get(*at, "name"), all.unsigned(*at, "assetId").unwrap_or(0))).collect();
-    assert_eq!(
-        read,
-        [
-            (Some(&D::String("System".to_owned())), 0),
-            (Some(&D::String("System Italic".to_owned())), 1),
-            (Some(&D::String("assets/brand.ttf".to_owned())), 2),
-            (Some(&D::String("assets/brand-italic.ttf".to_owned())), 3),
-            (Some(&D::String("assets/brand-bold.ttf".to_owned())), 4),
         ]
     );
     let r = Records::of(&scene);
@@ -2877,10 +2752,6 @@ component Page
     let files = [("main.pr", MAIN), ("page.pr", page)];
     let (_, _, scene) = compile_in_built(&files, &folder, &[]);
     assert_eq!(scene.assets, [SceneAsset::PlatformFont { italic: true }, SceneAsset::Font { path: "assets/mark.ttf".to_string() }]);
-    let all = Records { component: ComponentId(0), objects: Records::all(&scene), element_bases: HashMap::new() };
-    let fonts: Vec<usize> = (0..all.objects.len()).filter(|at| all.objects[*at].0 == "FontAssetBase").collect();
-    let read: Vec<(Option<&D>, u32)> = fonts.iter().map(|at| (all.get(*at, "name"), all.unsigned(*at, "assetId").unwrap_or(0))).collect();
-    assert_eq!(read, [(Some(&D::String("System Italic".to_owned())), 0), (Some(&D::String("assets/mark.ttf".to_owned())), 1)]);
     let r = Records::of(&scene);
     let face = |id: &str| r.unsigned(r.child(r.child(r.named(id), "TextBase"), "TextStylePaintBase"), "fontAssetId").unwrap_or(0);
     assert_eq!(["aside", "marked", "upright"].map(face), [0, 1, 1]);
