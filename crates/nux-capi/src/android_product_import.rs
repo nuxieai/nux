@@ -328,7 +328,7 @@ end
     }
 
     fn run_empty_surface_shader_probe(mode: EmptySurfaceShaderMode) -> (bool, usize) {
-        use nux::engine::{NxcbBuilder, ObjectRef};
+        use runtime_test_support::nxcb_wire::{WireCommandBuffer, WireObjectRef};
 
         let shader = shader_payload();
         let mut script = vec![0];
@@ -470,28 +470,33 @@ end
         );
 
         let kind = |name: &str| definition_by_name(name).expect("schema type").type_key.int;
-        let mut builder = NxcbBuilder::new();
+        let mut builder = WireCommandBuffer::new(crate::NUX_SCENE_COMMAND_SCHEMA_DIGEST);
         builder
-            .create(1, kind("LayoutComponent"), Some(ObjectRef::Loaded(0)), None)
+            .create(
+                1,
+                kind("LayoutComponent"),
+                Some(WireObjectRef::Loaded(0)),
+                None,
+            )
             .create(
                 2,
                 kind("LayoutComponentStyle"),
-                Some(ObjectRef::Id(1)),
+                Some(WireObjectRef::Id(1)),
                 None,
             )
             .set_id(
-                ObjectRef::Id(1),
+                WireObjectRef::Id(1),
                 property_key("LayoutComponent", "styleId"),
-                ObjectRef::Id(2),
+                WireObjectRef::Id(2),
             )
             .create(
                 10,
                 kind("ScriptedDrawable"),
-                Some(ObjectRef::Id(1)),
-                Some(ObjectRef::Id(2)),
+                Some(WireObjectRef::Id(1)),
+                Some(WireObjectRef::Id(2)),
             )
             .set_asset(
-                ObjectRef::Id(10),
+                WireObjectRef::Id(10),
                 property_key("ScriptedDrawable", "scriptAssetId"),
                 "ShaderProbe",
             );

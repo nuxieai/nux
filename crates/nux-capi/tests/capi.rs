@@ -166,14 +166,9 @@ unsafe extern "C" fn counting_restore(user_data: *mut c_void) {
 }
 
 fn populate_solid_rect(instance: *mut NuxArtboardInstance) {
-    use nux::engine::nxcb::NxcbBuilder;
-    use nux::engine::shape::{
-        PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_RECTANGLE,
-        TYPE_SHAPE, TYPE_SOLID_COLOR,
-    };
-    use nux::engine::ObjectRef;
     use nux_capi::{
-        NuxPlayer, NuxPlayerDriver, NuxPlayerDriverRound, NuxPlayerStep, NuxPlayerStepResult,
+        NUX_SCENE_COMMAND_OBJECT_LOADED, NUX_SCENE_COMMAND_SCHEMA_DIGEST, NuxPlayer,
+        NuxPlayerDriver, NuxPlayerDriverRound, NuxPlayerStep, NuxPlayerStepResult,
         NuxSceneCommandOutcome, NuxSceneObject, NuxSceneWriter, nux_player_driver_clear,
         nux_player_driver_set, nux_player_free, nux_player_new_static, nux_player_step,
         nux_player_step_result_free, nux_scene_writer_apply_commands,
@@ -189,19 +184,15 @@ fn populate_solid_rect(instance: *mut NuxArtboardInstance) {
             return NuxStatus::Ok;
         }
         *applied = true;
-        let mut b = NxcbBuilder::new();
-        b.create(1, 409, Some(ObjectRef::Loaded(0)), None)
-            .create(2, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
-            .create(3, TYPE_RECTANGLE, Some(ObjectRef::Id(2)), None)
-            .set_number(ObjectRef::Id(3), PROP_PATH_WIDTH, 80.0)
-            .set_number(ObjectRef::Id(3), PROP_PATH_HEIGHT, 40.0)
-            .create(4, TYPE_FILL, Some(ObjectRef::Id(2)), None)
-            .create(5, TYPE_SOLID_COLOR, Some(ObjectRef::Id(4)), None)
-            .set_color(ObjectRef::Id(5), PROP_SOLID_COLOR_VALUE, 0xff11_2233);
-        let bytes = b.finish();
+        let bytes = runtime_test_support::nxcb_wire::solid_rect_batch(
+            NUX_SCENE_COMMAND_SCHEMA_DIGEST,
+            80.0,
+            40.0,
+            0xff11_2233,
+        );
         let mut root: NuxSceneObject = unsafe { std::mem::zeroed() };
         root.struct_size = std::mem::size_of::<NuxSceneObject>() as u32;
-        root.object_kind = nux_capi::NUX_SCENE_COMMAND_OBJECT_LOADED;
+        root.object_kind = NUX_SCENE_COMMAND_OBJECT_LOADED;
         root.local_id = 0;
         let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
         outcome.struct_size = std::mem::size_of::<NuxSceneCommandOutcome>() as u32;
