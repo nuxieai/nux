@@ -97,6 +97,16 @@ typedef struct SmokeDriver
 #define SMOKE_WIDTH_PROPERTY_KEY 7
 /* LayoutComponentBase::clipPropertyKey. */
 #define SMOKE_CLIP_PROPERTY_KEY 196
+#define SMOKE_TYPE_LAYOUT_COMPONENT 409
+#define SMOKE_TYPE_SHAPE 3
+#define SMOKE_TYPE_RECTANGLE 7
+#define SMOKE_TYPE_SOLID_COLOR 18
+#define SMOKE_TYPE_FILL 20
+#define SMOKE_PROP_NODE_X 13
+#define SMOKE_PROP_NODE_Y 14
+#define SMOKE_PROP_PATH_WIDTH 20
+#define SMOKE_PROP_PATH_HEIGHT 21
+#define SMOKE_PROP_SOLID_COLOR_VALUE 37
 
 static void smoke_put(uint8_t* at, uint64_t value, size_t size)
 {
@@ -104,6 +114,97 @@ static void smoke_put(uint8_t* at, uint64_t value, size_t size)
     {
         at[i] = (uint8_t)(value >> (8 * i));
     }
+}
+
+static size_t smoke_append_create(uint8_t* out,
+                                  size_t offset,
+                                  uint64_t id,
+                                  uint16_t kind,
+                                  uint32_t parent_kind,
+                                  uint64_t parent_val)
+{
+    /* Header (8) + id (8) + kind (2) + pad (2) + parent ref (12) + after ref (12). */
+    const size_t record_length = 44;
+    uint8_t* r = out + offset;
+    memset(r, 0, record_length);
+    smoke_put(r, NUX_SCENE_COMMAND_TAG_CREATE, 2);
+    smoke_put(r + 4, record_length, 4);
+    smoke_put(r + 8, id, 8);
+    smoke_put(r + 16, kind, 2);
+    smoke_put(r + 20, parent_kind, 4);
+    smoke_put(r + 24, parent_val, 8);
+    smoke_put(r + 32, NUX_SCENE_COMMAND_OBJECT_NONE, 4);
+    return offset + record_length;
+}
+
+static size_t smoke_append_set4(uint8_t* out,
+                                size_t offset,
+                                uint32_t target_kind,
+                                uint64_t target_val,
+                                uint16_t key,
+                                uint8_t value_kind,
+                                uint32_t bits)
+{
+    const size_t record_length = 28;
+    uint8_t* r = out + offset;
+    memset(r, 0, record_length);
+    smoke_put(r, NUX_SCENE_COMMAND_TAG_SET, 2);
+    smoke_put(r + 4, record_length, 4);
+    smoke_put(r + 8, target_kind, 4);
+    smoke_put(r + 12, target_val, 8);
+    smoke_put(r + 20, key, 2);
+    r[22] = value_kind;
+    smoke_put(r + 24, bits, 4);
+    return offset + record_length;
+}
+
+static uint32_t smoke_f32_bits(float value)
+{
+    uint32_t bits = 0;
+    memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
+
+/* Populate a solid-filled rectangle under root artboard 0 so draw callbacks
+ * render real paths and paint objects. */
+static size_t smoke_solid_rect_batch(uint8_t* out, size_t cap)
+{
+    size_t len = NUX_SCENE_COMMAND_BUFFER_HEADER_SIZE;
+    memset(out, 0, len);
+    smoke_put(out, NUX_SCENE_COMMAND_BUFFER_MAGIC, 4);
+    smoke_put(out + 4, NUX_SCENE_COMMAND_BUFFER_REVISION, 2);
+    smoke_put(out + 16, NUX_SCENE_COMMAND_SCHEMA_DIGEST, 8);
+
+    len = smoke_append_create(out, len, 1, SMOKE_TYPE_LAYOUT_COMPONENT,
+                              NUX_SCENE_COMMAND_OBJECT_LOADED, 0);
+    len = smoke_append_create(out, len, 2, SMOKE_TYPE_SHAPE,
+                              NUX_SCENE_COMMAND_OBJECT_ID, 1);
+    len = smoke_append_set4(out, len, NUX_SCENE_COMMAND_OBJECT_ID, 2,
+                            SMOKE_PROP_NODE_X, NUX_SCENE_COMMAND_VALUE_NUMBER,
+                            smoke_f32_bits(160.0f));
+    len = smoke_append_set4(out, len, NUX_SCENE_COMMAND_OBJECT_ID, 2,
+                            SMOKE_PROP_NODE_Y, NUX_SCENE_COMMAND_VALUE_NUMBER,
+                            smoke_f32_bits(120.0f));
+    len = smoke_append_create(out, len, 3, SMOKE_TYPE_RECTANGLE,
+                              NUX_SCENE_COMMAND_OBJECT_ID, 2);
+    len = smoke_append_set4(out, len, NUX_SCENE_COMMAND_OBJECT_ID, 3,
+                            SMOKE_PROP_PATH_WIDTH,
+                            NUX_SCENE_COMMAND_VALUE_NUMBER,
+                            smoke_f32_bits(120.0f));
+    len = smoke_append_set4(out, len, NUX_SCENE_COMMAND_OBJECT_ID, 3,
+                            SMOKE_PROP_PATH_HEIGHT,
+                            NUX_SCENE_COMMAND_VALUE_NUMBER,
+                            smoke_f32_bits(80.0f));
+    len = smoke_append_create(out, len, 4, SMOKE_TYPE_FILL,
+                              NUX_SCENE_COMMAND_OBJECT_ID, 2);
+    len = smoke_append_create(out, len, 5, SMOKE_TYPE_SOLID_COLOR,
+                              NUX_SCENE_COMMAND_OBJECT_ID, 4);
+    len = smoke_append_set4(out, len, NUX_SCENE_COMMAND_OBJECT_ID, 5,
+                            SMOKE_PROP_SOLID_COLOR_VALUE,
+                            NUX_SCENE_COMMAND_VALUE_COLOR, 0xff22aa55u);
+    CHECK(len <= cap);
+    smoke_put(out + 8, len, 8);
+    return len;
 }
 
 /* A command buffer of one Set of the artboard (loaded object 0): `key` to
@@ -174,6 +275,16 @@ static void smoke_apply_commands(NuxSceneWriter* writer,
           NUX_STATUS_OK);
     CHECK(outcome.refusal == NUX_SCENE_COMMAND_REFUSAL_NONE);
     CHECK(outcome.created_count == 0);
+
+    uint8_t rect_batch[512];
+    size_t rect_length = smoke_solid_rect_batch(rect_batch, sizeof rect_batch);
+    outcome = (NuxSceneCommandOutcome){.struct_size =
+                                           sizeof(NuxSceneCommandOutcome)};
+    CHECK(nux_scene_writer_apply_commands(writer, artboard, rect_batch,
+                                          rect_length, &outcome) ==
+          NUX_STATUS_OK);
+    CHECK(outcome.refusal == NUX_SCENE_COMMAND_REFUSAL_NONE);
+    CHECK(outcome.created_count == 5);
 
     batch[0] = 'X';
     outcome = (NuxSceneCommandOutcome){.struct_size =
@@ -493,13 +604,24 @@ static int run_smoke(int argc, char** argv)
     CHECK(nux_player_driver_set(player, &driver_table) == NUX_STATUS_OK);
 
     CHECK(nux_artboard_instance_draw(instance) == NUX_STATUS_OK);
+    size_t draw_paths_after_first = counters.draw_paths;
+    size_t made_after_first_draw = counters.made;
+    size_t released_after_first_draw = counters.released;
+    CHECK(draw_paths_after_first > 0);
+    CHECK(counters.saves > 0);
+    CHECK(counters.saves == counters.restores);
+    CHECK(made_after_first_draw > 0);
     CHECK(nux_artboard_instance_draw(instance) == NUX_STATUS_OK);
+    CHECK(counters.draw_paths > draw_paths_after_first);
+    CHECK(counters.made == made_after_first_draw);
+    CHECK(counters.released == released_after_first_draw);
     CHECK(counters.saves == counters.restores);
     /* Deliberately release public parents first. The player retains the native
      * artboard occurrence and renderer binding through its own last release. */
     CHECK(nux_file_free(file) == NUX_STATUS_OK);
     CHECK(nux_artboard_instance_free(instance) == NUX_STATUS_OK);
     CHECK(nux_player_info(player, &player_info) == NUX_STATUS_OK);
+    CHECK(counters.made != counters.released);
     CHECK(smoke_driver.releases == 2);
     CHECK(nux_player_free(player) == NUX_STATUS_OK);
     CHECK(smoke_driver.releases == 3);
