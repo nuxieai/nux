@@ -5,7 +5,7 @@
 //! written to the caller, which keys a DashPath where it draws as SVG does
 //! (one contour, drawn on from its start) and drops the baked contours.
 use super::*;
-use rive_compiler_core::portable_math::PortableMath;
+use nuxie_scene_compiler::portable_math::PortableMath;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy)]

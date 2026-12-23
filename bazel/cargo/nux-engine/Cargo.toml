@@ -34,4 +34,3 @@ path = "lib.rs"
 "nux-luau-common" = { "path" = "../nux-luau-common" }
 "nux-luau-compiler" = { "path" = "../nux-luau-compiler" }
 "nux-ore-metal" = { "path" = "../nux-ore-metal" }
-"nux-schema" = { "path" = "../nux-schema", "default-features" = false }

@@ -119,7 +119,7 @@ use super::scene_addresses::{
     ARTBOARD_RECORD, Addresses, ArmAddress, ComponentAddresses, FaceSlot, FaceTable, FieldAddress, Fit, HandlerAddress, HostAddress, Lent, MachineInput, NestedInput, ObjectAddress, PAGE_ROWS,
     PageAddress, PropertyAddress, Target, found, keyed,
 };
-use rive_compiler_core::{RuntimeObjectRecord, RuntimeProperty, RuntimePropertyValue as V};
+use super::animation_graph::{RuntimeObjectRecord, RuntimeProperty, RuntimePropertyValue as V};
 // A drawing's numbers, held to a 32-bit float the one way the walk holds
 // them (`rive_compiler_svg::held_f32`): its box, its fit, its points,
 // its strokes and its fades.
@@ -360,11 +360,9 @@ struct Drawing<'p> {
 /// addresses and assets, and each artboard's elements as their
 /// descriptions are written in it, by the artboard's first record in the
 /// file.
-struct Filed<'p> {
-    records: Vec<RuntimeObjectRecord>,
+struct Filed {
     addresses: Addresses,
     assets: Vec<SceneAsset>,
-    boards: Vec<(u32, Vec<element::Placed<'p>>)>,
     /// True when every viewed component in this compile is wholly command-made
     /// (zero scene-file `placed` elements and zero nested-artboard hosts).
     all_made: bool,
@@ -1397,21 +1395,6 @@ pub(super) fn dash_lengths(dash: &rive_compiler_svg::VectorDash) -> Option<[f64;
 /// A picture's side in pixels as the engine holds it, an `f32`. The
 /// checker lets no side past [`crate::limits::MAX_PICTURE_SIDE`], 8,192,
 /// which a `u16` holds and an `f32` holds exactly.
-
-/// A property's value as the typed animation model writes it, as a record
-/// holds it.
-pub(super) fn built_value(value: &rive_compiler_core::RuntimeGraphPropertyValueSpec) -> V {
-    use rive_compiler_core::RuntimeGraphPropertyValueSpec as Built;
-    match value {
-        Built::Uint(value) => V::Uint(*value),
-        Built::String(value) => V::String(value.clone()),
-        Built::Double(value) => V::Double(*value),
-        Built::Color(value) => V::Color(*value),
-        Built::Bool(value) => V::Bool(*value),
-        Built::Bytes(value) => V::Bytes(value.clone()),
-    }
-}
-
 fn picture_side(pixels: u32) -> f32 {
     f32::from(u16::try_from(pixels).unwrap_or(u16::MAX))
 }
@@ -1964,11 +1947,10 @@ impl<'p> Emit<'p> {
     /// (`flight_keys`), and which placed components need root `SemanticDataBase`
     /// records for screen-reader hiding (`placed_site_hidden`).
     ///
-    /// With all scene-file gates lifted (Stage 5 Cut 7), every non-root,
-    /// non-recording component in a product compile is unconditionally made by
-    /// command and every `use` / `for` site inside it is unconditionally placed.
-    /// Only the standalone recording emitter and `#[doc(hidden)]` file-oracle
-    /// test switches set `components_in_file`.
+    /// With all scene-file gates lifted, every non-root component in a product
+    /// compile (and the recording component in a standalone recording compile)
+    /// is unconditionally made by command and every `use` / `for` site inside
+    /// it is unconditionally placed.
     pub(super) fn decide_made_and_placed(&mut self) {
         let count = self.program.components.len();
         self.components_made_flags = vec![false; count]; // unmetered: one per component
@@ -1980,65 +1962,25 @@ impl<'p> Emit<'p> {
             let moves = moves::of(self.program, meter);
             for (component, ids) in meter.each(&moves.keyed) {
                 if let Some(map) = self.flight_keys.get_mut(component.0) {
-                    for (at, id) in meter.each(ids.iter().enumerate()) {
-                        let key = if self.components_in_file {
-                            u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1)
-                        } else {
-                            primer_plan::property::flight_key_hash(id)
-                        };
-                        map.insert(*id, key);
+                    for id in meter.each(ids) {
+                        map.insert(*id, primer_plan::property::flight_key_hash(id));
                     }
                 }
             }
         }
-        if self.components_in_file {
-            // Standalone recording artboards and test-only oracle switches keep
-            // regular components in the scene file. Synthetic slot-fill
-            // components (`slot_fill.is_some()`) and components transitively
-            // used inside them stay command-made so `RegionKind::Children` can
-            // seat them in both modes.
-            let mut slot_reachable = vec![false; count]; // unmetered: one per component
-            let mut slot_queue: Vec<usize> = Vec::new();
-            for (index, component) in self.m().each(self.program.components.iter().enumerate()) {
-                if component.slot_fill.is_some()
-                    && let Some(slot) = slot_reachable.get_mut(index)
-                {
-                    *slot = true;
-                    slot_queue.push(index);
-                }
+        for (index, component) in self.m().each(self.program.components.iter().enumerate()) {
+            if component.root || (!self.for_recording && component.is_recording()) || u32::try_from(component.view.len()).is_err() {
+                continue;
             }
-            if slot_queue.is_empty() {
-                return;
+            if let Some(slot) = self.components_made_flags.get_mut(index) {
+                *slot = true;
             }
-            // unmetered: each component visited at most once
-            while let Some(idx) = slot_queue.pop() {
-                let Some(component) = self.program.components.get(idx) else { continue };
-                let mut used_ids = Vec::new();
-                super::view::uses(self.m(), &component.view, &mut used_ids);
-                for target in self.m().each(used_ids) {
-                    if let Some(flag) = slot_reachable.get_mut(target)
-                        && !*flag
-                    {
-                        *flag = true;
-                        slot_queue.push(target);
-                    }
-                }
+        }
+        for (index, component) in self.m().each(self.program.components.iter().enumerate()) {
+            if !self.components_made_flags.get(index).copied().unwrap_or(false) {
+                continue;
             }
-            for (index, component) in self.m().each(self.program.components.iter().enumerate()) {
-                if !component.root
-                    && !component.is_recording()
-                    && slot_reachable.get(index).copied().unwrap_or(false)
-                    && u32::try_from(component.view.len()).is_ok()
-                    && let Some(slot) = self.components_made_flags.get_mut(index)
-                {
-                    *slot = true;
-                }
-            }
-            for (index, component) in self.m().each(self.program.components.iter().enumerate()) {
-                if !self.components_made_flags.get(index).copied().unwrap_or(false) {
-                    continue;
-                }
-                let checked = crate::checked::ComponentId(index);
+            let checked = crate::checked::ComponentId(index);
                 let mut pending: Vec<&'p ViewNode> = self.m().each(&component.view).collect();
                 // unmetered: each node once, charged as pushed
                 while let Some(node) = pending.pop() {
@@ -2064,46 +2006,6 @@ impl<'p> Emit<'p> {
                     }
                 }
             }
-        } else {
-            for (index, component) in self.m().each(self.program.components.iter().enumerate()) {
-                if component.root || (!self.for_recording && component.is_recording()) || u32::try_from(component.view.len()).is_err() {
-                    continue;
-                }
-                if let Some(slot) = self.components_made_flags.get_mut(index) {
-                    *slot = true;
-                }
-            }
-            for (index, component) in self.m().each(self.program.components.iter().enumerate()) {
-                if !self.components_made_flags.get(index).copied().unwrap_or(false) {
-                    continue;
-                }
-                let checked = crate::checked::ComponentId(index);
-                let mut pending: Vec<&'p ViewNode> = self.m().each(&component.view).collect();
-                // unmetered: each node once, charged as pushed
-                while let Some(node) = pending.pop() {
-                    match node {
-                        ViewNode::Use(used) | ViewNode::For(ForDecl { row: used, .. }) => {
-                            if self.components_made_flags.get(used.component.0).copied().unwrap_or(false) {
-                                self.placed_uses.insert((checked, used.span));
-                            }
-                        }
-                        ViewNode::Element(element) => pending.extend(self.m().each(&element.children)),
-                        ViewNode::If { then, otherwise, .. } => {
-                            pending.push(then);
-                            if let Some(otherwise) = otherwise {
-                                pending.push(otherwise);
-                            }
-                        }
-                        ViewNode::Match { cases, .. } => {
-                            for case in self.m().each(cases) {
-                                pending.push(&case.shows);
-                            }
-                        }
-                        ViewNode::Children { .. } => {}
-                    }
-                }
-            }
-        }
         // Mark every made component that at least one placed site may hide
         // from a screen reader, so its root elements carry a `SemanticDataBase`
         // child under their box.
@@ -2313,73 +2215,49 @@ impl<'p> Emit<'p> {
     }
 
     fn encode_scene(&mut self, include_page: bool, recording_tags: Option<&mut [super::recording::RecordingTag]>) -> Scene {
-        let skip_riv_records = !self.components_in_file && !self.keep_page_file;
-        let Some(Filed { records, addresses, assets, all_made, .. }) = self.filed_for(include_page, recording_tags, skip_riv_records) else {
+        let Some(Filed { addresses, assets, all_made }) = self.filed_for(include_page, recording_tags, true) else {
             return Scene::default();
         };
+        if !all_made {
+            let _ = self.faulted(None, "unexpected scene-file component on command-only route");
+            return Scene::default();
+        }
         // Every product Nux Experience and standalone recording artboard emits
         // zero `.riv` scene bytes and opens on `EngineFile::new_empty` + host
-        // asset registration. Only test-only file-route compiles
-        // (`self.components_in_file` / `self.keep_page_file`) keep emitting
-        // `.riv` bytes.
-        if !self.components_in_file && !self.keep_page_file && all_made {
-            let mut timing_only: Vec<ComponentAddresses> = Vec::new();
-            for component in self.m().each(addresses.components()) {
-                let Some(timing) = component.timing() else {
-                    continue;
-                };
-                if let Some(one) = ComponentAddresses::new(
-                    component.component,
-                    0,
-                    0,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .map(|one| one.with_timing(Some(timing)))
-                {
-                    timing_only.push(one);
-                }
-            }
-            self.meter.charge(sorting(timing_only.len()));
-            let empty_addresses = if timing_only.is_empty() {
-                Addresses::default()
-            } else {
-                Addresses::new(timing_only).unwrap_or_default()
+        // asset registration.
+        let mut timing_only: Vec<ComponentAddresses> = Vec::new();
+        for component in self.m().each(addresses.components()) {
+            let Some(timing) = component.timing() else {
+                continue;
             };
-            return Scene { file: Vec::new(), addresses: empty_addresses, assets };
+            if let Some(one) = ComponentAddresses::new(
+                component.component,
+                0,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .map(|one| one.with_timing(Some(timing)))
+            {
+                timing_only.push(one);
+            }
         }
-        let header = rive_compiler_core::RuntimeHeaderInput {
-            major_version: rive_compiler_core::PUBLISHED_SCENE_FORMAT_MAJOR,
-            minor_version: rive_compiler_core::PUBLISHED_SCENE_FORMAT_MINOR,
-            file_id: 0,
-            property_field_types: rive_compiler_core::derive_header_property_field_types(&records),
+        self.meter.charge(sorting(timing_only.len()));
+        let empty_addresses = if timing_only.is_empty() {
+            Addresses::default()
+        } else {
+            Addresses::new(timing_only).unwrap_or_default()
         };
-        match rive_compiler_core::encode_riv_file(&header, &records) {
-            Ok(file) => {
-                self.meter.charge(file.len());
-                Scene { file, addresses, assets }
-            }
-            Err(error) => {
-                let _ = self.faulted(None, &format!("the view's records could not be written: {error}"));
-                Scene::default()
-            }
-        }
+        Scene { file: Vec::new(), addresses: empty_addresses, assets }
     }
 
     /// Populates the plan's element tables (`made_rows`) for views with
     /// command-made elements when [`Self::scene`] was not called.
     pub(super) fn populate_made(&mut self) {
         let _ = self.filed_for(true, None, true);
-    }
-
-    /// The file's records, before they are encoded, and their addresses
-    /// and assets; with each artboard's elements as their descriptions
-    /// are written in it ([`Filed`]). None once a fault is recorded.
-    fn filed(&mut self) -> Option<Filed<'p>> {
-        self.filed_for(true, None, false)
     }
 
     /// If `start` is a single-use wrapper whose view is `[ViewNode::Use(_)]`
@@ -2601,7 +2479,7 @@ impl<'p> Emit<'p> {
         include_page: bool,
         mut recording_tags: Option<&mut [super::recording::RecordingTag]>,
         skip_riv_records: bool,
-    ) -> Option<Filed<'p>> {
+    ) -> Option<Filed> {
         let keys = match Keys::find() {
             Ok(keys) => keys,
             Err(missing) => {
@@ -2633,7 +2511,7 @@ impl<'p> Emit<'p> {
         let rows = self.stack_shown();
         let mut page_steps = Vec::new();
         let mut next_artboard: u32 = 0;
-        let mut all_made = !self.components_in_file;
+        let mut all_made = true;
         for one in self.m().each(&viewed) {
             let artboard = next_artboard;
             self.meter.charge(super::code::find(faded.len(), 1).saturating_add(rows.len()).saturating_add(named.len()));
@@ -3153,10 +3031,8 @@ impl<'p> Emit<'p> {
                 return None;
             };
             return Some(Filed {
-                records: Vec::new(),
                 addresses,
                 assets,
-                boards: Vec::new(),
                 all_made,
             });
         }
@@ -3210,7 +3086,8 @@ impl<'p> Emit<'p> {
             Some(page) => addresses.with_page(page),
             None => addresses,
         };
-        Some(Filed { records, addresses, assets, boards: placed, all_made })
+        let _ = (records, placed);
+        Some(Filed { addresses, assets, all_made })
     }
 
     /// Lowers only `target` (and any transitive child components it uses) and
@@ -3397,7 +3274,7 @@ impl<'p> Emit<'p> {
 
     fn lowered_engine_value(key: u16, held: &element::Held) -> crate::lowering::EngineValue {
         use crate::lowering::EngineValue as E;
-        let bool_field = || rive_compiler_core::property_field_type_metadata(key).is_some_and(|metadata| metadata.field_type == rive_compiler_core::CoreFieldType::Bool);
+        let bool_field = || super::engine_keys::property_field_type(key) == Some(super::engine_keys::CoreFieldType::Bool);
         match held {
             element::Held::Value(V::Uint(value)) if bool_field() => E::Bool(*value != 0),
             element::Held::Value(V::Uint(value)) => E::Unsigned(*value),
@@ -3603,15 +3480,8 @@ impl<'p> Emit<'p> {
             animator_by_command: false,
             flying: self
                 .m()
-                .each(shows.keyed.iter().enumerate())
-                .map(|(at, id)| {
-                    let key = if self.components_in_file {
-                        u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1)
-                    } else {
-                        primer_plan::property::flight_key_hash(id)
-                    };
-                    (*id, key)
-                })
+                .each(shows.keyed.iter())
+                .map(|id| (*id, primer_plan::property::flight_key_hash(id)))
                 .collect(),
             ided: BTreeSet::new(),
             drawn: crate::map::Drawn::default(),
@@ -4241,7 +4111,7 @@ impl<'p> Emit<'p> {
         // Each flight record: its key, counted from 1 on this artboard, and
         // its local id.
         let mut flights: u32 = 0;
-        let mut flight = |board: &mut Board<'p>, mode: rive_compiler_core::flight_rules::SizeMode| {
+        let mut flight = |board: &mut Board<'p>, mode: nuxie_scene_compiler::flight_rules::SizeMode| {
             flights = flights.saturating_add(1);
             let local_id = board.push(keys.get("LiveFlightBase"), vec![property(parent, V::Uint(0)), property(key_key, V::Uint(flights)), property(size_key, V::Uint(mode.value()))]);
             (flights, local_id)
@@ -4335,7 +4205,7 @@ impl<'p> Emit<'p> {
     /// with the engine compiler's typed animation model: a timeline for
     /// each half of each step, keying the opacity of `carrier` from 0 to 1
     /// arriving and from 1 to 0 leaving, at a step's default length and
-    /// curve ([`rive_compiler_core::step_defaults::step_defaults`]), each
+    /// curve ([`nuxie_scene_compiler::step_defaults::step_defaults`]), each
     /// turning on its clip, when it has one, and the backdrop at its start
     /// ([`Self::fade_box`], [`Self::backdrop`]), and flying each flight
     /// record of the half from its start to its end along the same curve,
@@ -4353,12 +4223,12 @@ impl<'p> Emit<'p> {
     /// length.
     fn played(&mut self, board: &mut Board<'p>, keys: &Keys, carrier: Carrier, plays: &[Play], ended: (u32, u32)) -> Result<u32, super::Stop> {
         use primer_plan::step_inputs::{PHASE_ENTERING, PHASE_EXITING, PHASE_INPUT, STEP_INPUT};
-        use rive_compiler_core::{
+        use super::animation_graph::{
             AnimationGraphSnapshot, ExitTimeMode, KeyFrame, KeyFrameInterpolation, KeyedObject, KeyedProperty, KeyedPropertyMixBehavior, KeyedPropertyValueType, LayerState, LinearAnimation,
-            StateMachine, StateMachineInput, StateMachineLayer, StateTransition, StateTransitionCondition, TransitionComparator,
+            StateFireAction, StateFireOccurs, StateMachine, StateMachineInput, StateMachineLayer, StateTransition, StateTransitionCondition, TransitionComparator,
         };
-        let defaults = rive_compiler_core::step_defaults::step_defaults();
-        let Some(curve) = rive_compiler_core::step_defaults::CubicBezier::parse(&defaults.curve) else {
+        let defaults = nuxie_scene_compiler::step_defaults::step_defaults();
+        let Some(curve) = nuxie_scene_compiler::step_defaults::CubicBezier::parse(&defaults.curve) else {
             return Err(self.fault("a step's default curve that is no cubic-bezier"));
         };
         let length = defaults.duration_ms;
@@ -4554,10 +4424,10 @@ impl<'p> Emit<'p> {
                 LayerState::Animation { id: state("playing"), animation_id: Some(animation.to_owned()), speed: None, random: None, reset: Some(true), fire_actions: Vec::new() },
                 still(
                     state("ended"),
-                    vec![rive_compiler_core::animation_graph::StateFireAction::FireEvent {
+                    vec![StateFireAction::FireEvent {
                         id: state("ended.fire"),
                         event_object_key: event.to_owned(),
-                        occurs: Some(rive_compiler_core::animation_graph::StateFireOccurs::AtStart),
+                        occurs: Some(StateFireOccurs::AtStart),
                     }],
                 ),
                 LayerState::Animation { id: state("restoring"), animation_id: Some(REST.to_owned()), speed: None, random: None, reset: Some(true), fire_actions: Vec::new() },
@@ -4572,7 +4442,7 @@ impl<'p> Emit<'p> {
             }
             transitions.push(transition(state("end"), &state("playing"), &state("ended"), Vec::new(), true));
             transitions.push(transition(state("restored"), &state("restoring"), &state("idle"), Vec::new(), true));
-            StateMachineLayer { id: name.to_owned(), generated: false, name: Some(name.to_owned()), states, transitions }
+            StateMachineLayer { id: name.to_owned(), name: Some(name.to_owned()), states, transitions }
         };
         // Each step's two halves, arriving first, and their layers.
         let (mut halves, mut layers) = (Vec::new(), Vec::new());
@@ -4584,10 +4454,7 @@ impl<'p> Emit<'p> {
             layers.push(layer(&play.exiting.layer, &play.exiting.timeline, PHASE_EXITING, exited, play.number));
         }
         let snapshot = AnimationGraphSnapshot {
-            schema_version: 1,
-            kind: "animationGraphSnapshot".to_owned(),
             linear_animations: [halves, vec![rest, still]].concat(),
-            events: Vec::new(),
             state_machines: vec![StateMachine {
                 id: "machine".to_owned(),
                 name: None,
@@ -4596,13 +4463,8 @@ impl<'p> Emit<'p> {
                     StateMachineInput::Number { id: "phase".to_owned(), name: PHASE_INPUT.to_owned(), default_value: None },
                     StateMachineInput::Number { id: "step".to_owned(), name: STEP_INPUT.to_owned(), default_value: None },
                 ],
-                listeners: Vec::new(),
                 layers,
             }],
-            view_models: Vec::new(),
-            view_model_instances: Vec::new(),
-            converters: None,
-            data_binds: Vec::new(),
         };
         self.graph(board, keys, &snapshot, &object_ids, "fade")?;
         Ok(length)
@@ -4617,11 +4479,11 @@ impl<'p> Emit<'p> {
         &mut self,
         board: &mut Board<'p>,
         keys: &Keys,
-        snapshot: &rive_compiler_core::AnimationGraphSnapshot,
+        snapshot: &super::animation_graph::AnimationGraphSnapshot,
         object_ids: &std::collections::HashMap<String, u32>,
         what: &str,
     ) -> Gen {
-        let built = match rive_compiler_core::build_animation_graph_runtime_objects(snapshot, object_ids) {
+        let built = match super::animation_graph::build_animation_graph_runtime_objects(snapshot, object_ids) {
             Ok(built) => built,
             Err(error) => return Err(self.fault(&format!("the {what}'s records could not be built: {} at {}", error.code, error.path))),
         };
@@ -4633,22 +4495,22 @@ impl<'p> Emit<'p> {
         // ordering.
         self.meter.charge(built.objects.len().saturating_mul(3));
         let known: BTreeSet<&str> = built.objects.iter().map(|object| object.object_key.as_str()).collect(); // unmetered: charged above
-        let orderable: Vec<rive_compiler_core::OrderableRuntimeObject> = built
+        let orderable: Vec<super::animation_graph::OrderableRuntimeObject> = built
             .objects
             .iter() // unmetered: charged above
-            .map(|object| rive_compiler_core::OrderableRuntimeObject {
+            .map(|object| super::animation_graph::OrderableRuntimeObject {
                 object_key: object.object_key.clone(),
                 stable_sort_key: object.stable_sort_key.clone(),
-                record: RuntimeObjectRecord { type_key: object.type_key, properties: object.properties.iter().map(|one| property(one.key, built_value(&one.value))).collect() }, // unmetered: a record's properties, charged above
+                record: RuntimeObjectRecord { type_key: object.type_key, properties: object.properties.clone() },
                 dependencies: object
                     .dependencies
                     .iter() // unmetered: as above
                     .filter(|dependency| known.contains(dependency.target_key.as_str()))
-                    .map(|dependency| rive_compiler_core::ObjectDependency { target_key: dependency.target_key.clone(), reason: dependency.reason })
+                    .map(|dependency| super::animation_graph::ObjectDependency { target_key: dependency.target_key.clone(), reason: dependency.reason })
                     .collect(),
             })
             .collect(); // unmetered: as above
-        let ordered = match rive_compiler_core::order_runtime_objects(&orderable) {
+        let ordered = match super::animation_graph::order_runtime_objects(&orderable) {
             Ok(ordered) => ordered,
             Err(error) => return Err(self.fault(&format!("the {what}'s records could not be ordered: {error}"))),
         };
@@ -4697,7 +4559,7 @@ impl<'p> Emit<'p> {
         let had_u32 = u32::try_from(had).unwrap_or(u32::MAX);
         for (at, input) in self.m().each(snapshot.state_machines.iter().flat_map(|machine| machine.inputs.iter()).enumerate()) {
             let name = match input {
-                rive_compiler_core::StateMachineInput::Number { name, .. } | rive_compiler_core::StateMachineInput::Boolean { name, .. } | rive_compiler_core::StateMachineInput::Trigger { name, .. } => name,
+                super::animation_graph::StateMachineInput::Number { name, .. } | super::animation_graph::StateMachineInput::Boolean { name, .. } | super::animation_graph::StateMachineInput::Trigger { name, .. } => name,
             };
             board.inputs.push((name.clone(), had_u32.saturating_add(u32::try_from(at).unwrap_or(u32::MAX))));
         }
@@ -5503,12 +5365,8 @@ impl<'p> Emit<'p> {
                         super::INHERITED_FLIGHT_KEY,
                         primer_plan::SiteTarget { arm, root: 0, position: root_info.layout_pos, property: flight_key, kind: ValueKind::Unsigned },
                     ));
-                } else if let Some(hash) = if self.components_in_file {
-                    board.flight_key(static_key)
                 } else {
-                    Some(primer_plan::property::flight_key_hash(static_key))
-                } {
-                    const_map.insert((0, root_info.layout_pos, flight_key), primer_plan::EngineValue::Unsigned(hash));
+                    const_map.insert((0, root_info.layout_pos, flight_key), primer_plan::EngineValue::Unsigned(primer_plan::property::flight_key_hash(static_key)));
                 }
                 if let Some(owner_checked) = board.checked {
                     self.meter.charge(static_key.len());
@@ -7363,13 +7221,7 @@ impl<'p> Emit<'p> {
         let element_static_shared = element.shared_element.as_ref().and_then(moves::static_shared_key);
         let element_dynamic_shared = element.shared_element.as_ref().is_some_and(moves::is_dynamic_shared_key);
         let element_suppressed_flight = board.inherited_suppress_flight && element_static_shared.and_then(|s| board.flight_key(s)).is_some();
-        let element_flight_key = element_static_shared.and_then(|s| {
-            if self.components_in_file {
-                board.flight_key(s)
-            } else {
-                Some(primer_plan::property::flight_key_hash(s))
-            }
-        });
+        let element_flight_key = element_static_shared.map(primer_plan::property::flight_key_hash);
         if element_suppressed_flight {
             let flight_key = keys.get("LayoutCssStyleBase::flightKeyPropertyKey");
             read_bound.push((super::INHERITED_FLIGHT_KEY, vec![(Target { local_id: layout, property: flight_key, kind: ValueKind::Unsigned }, false)]));
@@ -8244,7 +8096,7 @@ impl<'p> Emit<'p> {
     /// carries.
     fn engine_value(&mut self, key: u16, held: &element::Held) -> primer_plan::EngineValue {
         use primer_plan::EngineValue as E;
-        let bool_field = || rive_compiler_core::property_field_type_metadata(key).is_some_and(|metadata| metadata.field_type == rive_compiler_core::CoreFieldType::Bool);
+        let bool_field = || super::engine_keys::property_field_type(key) == Some(super::engine_keys::CoreFieldType::Bool);
         match held {
             element::Held::Value(V::Uint(value)) if bool_field() => E::Bool(*value != 0),
             element::Held::Value(V::Uint(value)) => E::Unsigned(*value),
@@ -9602,7 +9454,7 @@ impl<'p> Emit<'p> {
                             ValueKind::Bool,
                         ),
                         // `ShaderInputIntBase::valuePropertyKey` (63042) is `FieldKind::Double`
-                        // in `nux-schema`, so `nux-engine` requires `BorrowedValue::Number`
+                        // in the engine schema, so `nux-engine` requires `BorrowedValue::Number`
                         // (exact for integers in `-16_777_216..=16_777_216`; see `nux-engine/src/shader.rs`).
                         crate::checked::ShaderInputKind::Int
                         | crate::checked::ShaderInputKind::Uint => (
@@ -10344,40 +10196,31 @@ mod tests {
     }
 
     /// Writing the scene leaves the plan exactly as it is written alone,
-    /// emitting zero `.riv` bytes on the default command route while the
-    /// test-only file-route switch still writes scene-file records.
+    /// emitting zero `.riv` bytes on the command route.
     #[test]
     fn the_records_leave_the_plan_as_it_is() {
         let plan = compile(&FILES, "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&FILES)));
         let (with, _, scene) = compile_with_scene(&FILES, "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&FILES)));
         assert_eq!(with, plan);
         assert!(scene.file.is_empty());
-        let (_, _, file_scene) = crate::compile_with_scene_components_in_file(&FILES, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&FILES)));
-        assert!(!file_scene.file.is_empty());
     }
 
-    /// Each handler, bound key and `if` side of the counter has an address on
-    /// the file route, and the platform font is the file's one asset on both
-    /// routes (with empty `.riv` bytes and addresses on the command route).
+    /// Each handler, bound key and `if` side of the counter lands in the
+    /// command-route tables, with empty `.riv` bytes and the platform font as
+    /// the scene's one asset.
     #[test]
     fn every_row_of_the_view_has_an_address() {
-        let (plan, _, scene) = crate::compile_with_scene_components_in_file(&FILES, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&FILES)));
+        let (plan, _, cmd_scene) = compile_with_scene(&FILES, "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&FILES)));
         let t = plan.tables();
-        assert_eq!(scene.addresses.components().len(), 1, "one component has a view");
-        let counter = &scene.addresses.components()[0];
         let made_objects: std::collections::HashSet<_> = t.element_objects.iter().filter_map(|one| one.object).collect();
-        let made_handlers = t.handlers.iter().filter(|handler| made_objects.contains(&handler.object)).count();
-        assert_eq!(counter.handlers().len().saturating_add(made_handlers), t.handlers.len());
+        assert_eq!(t.handlers.iter().filter(|handler| made_objects.contains(&handler.object)).count(), t.handlers.len());
         let created_bindings: std::collections::HashSet<_> = t.binding_targets.iter().map(|target| target.binding).collect();
-        assert_eq!(counter.properties().len().saturating_add(created_bindings.len()), t.bindings.len());
+        assert_eq!(created_bindings.len(), t.bindings.len());
         assert_eq!(
-            counter.arms().len().saturating_add(t.arms.iter().filter(|arm| arm.route == primer_plan::ArmRoute::Created).count()),
+            t.arms.iter().filter(|arm| arm.route == primer_plan::ArmRoute::Created).count(),
             1,
             "the `if` has one side"
         );
-        assert_eq!(scene.assets, [SceneAsset::PlatformFont { italic: false }]);
-
-        let (_, _, cmd_scene) = compile_with_scene(&FILES, "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&FILES)));
         assert!(cmd_scene.file.is_empty());
         assert_eq!(cmd_scene.addresses, super::Addresses::default());
         assert_eq!(cmd_scene.assets, [SceneAsset::PlatformFont { italic: false }]);
@@ -10440,9 +10283,9 @@ component Clip
             "video in `if` arm takes Created route: {:?}",
             t.arms
         );
-        let is_prop = |prop: u16, sym: &str| rive_compiler_core::property_symbol_for_key(prop).as_deref() == Some(sym);
+        let is_prop = |prop: u16, sym: &str| crate::engine_keys::property_symbol_for_key(prop) == Some(sym);
         assert!(
-            t.element_objects.iter().any(|obj| rive_compiler_core::type_symbol_for_key(obj.kind).as_deref() == Some("VideoBase")),
+            t.element_objects.iter().any(|obj| crate::engine_keys::type_symbol_for_key(obj.kind) == Some("VideoBase")),
             "VideoBase emitted on command route"
         );
         assert!(

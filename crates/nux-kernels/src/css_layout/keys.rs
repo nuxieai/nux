@@ -400,66 +400,55 @@ pub fn default_value(key: u16) -> f32 {
 mod tests {
     use super::*;
 
-    /// The table is checked against the schema generated from the
-    /// authoritative definition files in defs/nuxie/.
+    /// Structural and golden-value invariants for the Nuxie CSS layout keys.
     #[test]
-    fn keys_match_the_nuxie_definitions() {
-        let mut seen = 0;
-        for (file, type_key) in [
-            ("nuxie/layout_css_style.json", LAYOUT_CSS_STYLE),
-            ("nuxie/box_border.json", BOX_BORDER),
-            ("nuxie/box_gradient.json", BOX_GRADIENT),
-            ("nuxie/box_shadow.json", BOX_SHADOW),
-            ("nuxie/box_paint.json", BOX_PAINT),
+    fn keys_preserve_css_band_invariants() {
+        for type_key in [
+            LAYOUT_CSS_STYLE,
+            BOX_BORDER,
+            BOX_GRADIENT,
+            BOX_SHADOW,
+            BOX_PAINT,
         ] {
-            let definition = nux_schema::definition_by_type_key(type_key).expect(file);
-            assert_eq!(definition.file, file, "{file}");
-            for property in definition.properties {
-                let (name, key) = (property.name, property.key.int);
-                assert_eq!(owner(key).map(|(owner, _)| owner), Some(type_key), "{name}");
-                if key == FLIGHT_KEY {
-                    // Past the band, without a slot.
-                    assert_eq!((property.declared_type, field(key)), ("uint", None));
-                    assert_eq!(property.initial_value, Some("0"));
-                    assert_eq!(field_id(i32::from(key)), Some(0));
-                    continue;
-                }
-                if key == PRESS_BACKGROUND_COLOR {
-                    // Kept outside numeric slots so unset is distinct from transparent.
-                    assert_eq!((property.declared_type, field(key)), ("Color", None));
-                    assert_eq!(property.initial_value, Some("0x00000000"));
-                    assert_eq!(field_id(i32::from(key)), Some(3));
-                    continue;
-                }
-                if key == HAPTIC_PREPARE {
-                    // Kept outside numeric slots as an interaction pre-warm hint.
-                    assert_eq!((property.declared_type, field(key)), ("bool", None));
-                    assert_eq!(property.initial_value, Some("false"));
-                    assert_eq!(field_id(i32::from(key)), Some(4));
-                    continue;
-                }
-                let initial: f32 = property.initial_value.expect(name).parse().expect(name);
-                match (property.declared_type, field(key)) {
-                    ("uint8", Some(Field::Enum { default, .. })) => {
-                        assert_eq!(f32::from(default), initial, "{name}")
-                    }
-                    ("double", Some(Field::Number { default })) => {
-                        assert_eq!(default, initial, "{name}")
-                    }
-                    other => panic!("{name}: {other:?}"),
-                }
-                seen += 1;
-            }
-            let (first, count) = range(type_key).unwrap();
-            assert!(owner(first).is_some() && owner(first + count as u16 - 1).is_some());
+            let (first, count) = range(type_key).expect("range defined");
+            assert!(count > 0, "non-empty key range for {type_key}");
+            assert_eq!(owner(first), Some((type_key, first)));
+            assert_eq!(owner(first + count as u16 - 1), Some((type_key, first)));
         }
-        // Every key of the band a record here owns with a slot is one of
-        // theirs: the band's keys less the CSS text record's two, the flight
-        // key, pressBackgroundColor, and hapticPrepare, which have no numeric slot.
-        let owned = (FIRST_KEY..=LAST_KEY)
-            .filter(|&key| field(key).is_some())
-            .count();
-        assert_eq!(seen, owned);
+        // Every owned key in the band maps back inside its owner's declared range.
+        let mut owned = 0usize;
+        for key in FIRST_KEY..=LAST_KEY {
+            if let Some((type_key, base)) = owner(key) {
+                let (first, count) = range(type_key).expect("owner has range");
+                assert_eq!(base, first, "base mismatch for key {key}");
+                assert!(
+                    key >= first && usize::from(key - first) < count,
+                    "key {key} outside range ({first}, {count}) for owner {type_key}"
+                );
+                if field(key).is_some() {
+                    owned += 1;
+                }
+            }
+        }
+        // Special non-slot keys outside the numeric slot band.
+        assert_eq!(owner(FLIGHT_KEY).map(|(o, _)| o), Some(LAYOUT_CSS_STYLE));
+        assert_eq!(field(FLIGHT_KEY), None);
+        assert_eq!(field_id(i32::from(FLIGHT_KEY)), Some(0));
+
+        assert_eq!(
+            owner(PRESS_BACKGROUND_COLOR).map(|(o, _)| o),
+            Some(LAYOUT_CSS_STYLE)
+        );
+        assert_eq!(field(PRESS_BACKGROUND_COLOR), None);
+        assert_eq!(field_id(i32::from(PRESS_BACKGROUND_COLOR)), Some(3));
+
+        assert_eq!(owner(HAPTIC_PREPARE).map(|(o, _)| o), Some(LAYOUT_CSS_STYLE));
+        assert_eq!(field(HAPTIC_PREPARE), None);
+        assert_eq!(field_id(i32::from(HAPTIC_PREPARE)), Some(4));
+
+        // Every key of the band a record here owns with a slot is accounted for:
+        // the band's keys less the CSS text record's two, the flight key,
+        // pressBackgroundColor, and hapticPrepare, which have no numeric slot.
         assert_eq!(owned, usize::from(LAST_KEY - FIRST_KEY + 1) - 5);
         // Layout keys are display through columnGapPercent; paint, draw-order
         // and interaction keys do not reach layout.

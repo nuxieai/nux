@@ -1,6 +1,6 @@
 //! SVG paint servers resolved into native Rive gradient coordinates and stops.
 use super::*;
-use rive_compiler_core::portable_math::PortableMath;
+use nuxie_scene_compiler::portable_math::PortableMath;
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

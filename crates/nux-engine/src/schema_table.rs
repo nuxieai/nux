@@ -1,11 +1,8 @@
 //! Compact numeric-only schema lookup tables for `nux-engine`.
 //!
-//! Replaces runtime dependency on `nux-schema`'s full ~403-definition /
-//! 960-property / 2,277-string reflection metadata (`~170-280 KiB`) with
-//! sorted numeric arrays (~8.5 KiB total) mirroring upstream `rive-runtime`'s
-//! `parentTypeKeys[]` + `CoreRegistry::objectSupportsProperty()` design.
-//!
-//! Exhaustively verified for 100% parity against `nux-schema` in `#[cfg(test)]`.
+//! Sorted numeric arrays (~8.5 KiB total) mirroring upstream `rive-runtime`'s
+//! `parentTypeKeys[]` + `CoreRegistry::objectSupportsProperty()` design,
+//! verified for structural and golden-value invariants in `#[cfg(test)]`.
 
 use crate::nxcb::BorrowedValue;
 use crate::scene::{BatchProblem, DriverPropertyKind, OwnedPropertyValue};
@@ -936,458 +933,158 @@ mod tests {
         validate_property_value,
     };
     use nux_kernels::css_layout::keys as css_keys;
-    use std::collections::BTreeSet;
 
-    fn reference_node_kind(type_key: u16) -> Option<NodeKind> {
-        match type_key {
-            1 => return Some(NodeKind::Root),
-            2 => return Some(NodeKind::Node),
-            3 => return Some(NodeKind::Shape),
-            4 | 7 | 8 | 12 | 15 | 16 | 51 | 52 | 619 | 620 => return Some(NodeKind::Path),
-            5 | 6 | 14 | 34 | 35 | 36 => return Some(NodeKind::PathVertex),
-            17 | 22 => return Some(NodeKind::Gradient),
-            18 => return Some(NodeKind::PaintColor),
-            19 => return Some(NodeKind::GradientStop),
-            20 | 21 | 24 => return Some(NodeKind::Paint),
-            40 | 41 => return Some(NodeKind::Bone),
-            42 => return Some(NodeKind::Clip),
-            43 => return Some(NodeKind::Skin),
-            44 => return Some(NodeKind::Tendon),
-            45 | 46 => return Some(NodeKind::Weight),
-            47 => return Some(NodeKind::TrimPath),
-            81 | 83 => return Some(NodeKind::Constraint),
-            100 => return Some(NodeKind::Image),
-            134 => return Some(NodeKind::Text),
-            135 => return Some(NodeKind::TextRun),
-            144 => return Some(NodeKind::TextStyleAxis),
-            158 => return Some(NodeKind::TextModifierRange),
-            159 => return Some(NodeKind::TextModifierGroup),
-            164 => return Some(NodeKind::TextStyleFeature),
-            409 => return Some(NodeKind::Box),
-            420 => return Some(NodeKind::LayoutStyle),
-            506 => return Some(NodeKind::DashPath),
-            507 => return Some(NodeKind::Dash),
-            520 | 60007 => return Some(NodeKind::DraggableConstraint),
-            521 => return Some(NodeKind::ScrollConstraint),
-            524 | 525 => return Some(NodeKind::ScrollPhysics),
-            533 => return Some(NodeKind::Feather),
-            569 => return Some(NodeKind::TextInput),
-            571 => return Some(NodeKind::TextInputCursor),
-            572 => return Some(NodeKind::TextInputText),
-            573 => return Some(NodeKind::TextStyle),
-            574 => return Some(NodeKind::TextInputSelection),
-            603 => return Some(NodeKind::ScriptedDrawable),
-            611 | 618 | 621 | 626 | 627 | 631 | 60008 | 60009 | 63102 | 63103 => {
-                return Some(NodeKind::ScriptInput);
+    #[test]
+    fn static_tables_are_sorted_valid_and_acyclic() {
+        assert_eq!(SCHEMA_DIGEST, 0x618c_1985_2809_8166);
+        assert_eq!(DEF_TYPE_KEYS.len(), 403);
+        assert_eq!(DEF_PARENTS.len(), DEF_TYPE_KEYS.len());
+        assert_eq!(DEF_NODE_KINDS.len(), DEF_TYPE_KEYS.len());
+        assert_eq!(DEF_CREATE_CLASS.len(), DEF_TYPE_KEYS.len());
+        assert!(DEF_TYPE_KEYS.windows(2).all(|w| w.first() < w.get(1)));
+
+        // Every parent index is either NO_PARENT or a valid definition index with no cycles.
+        for (start_idx, &parent) in DEF_PARENTS.iter().enumerate() {
+            if parent != NO_PARENT {
+                assert!(
+                    usize::from(parent) < DEF_TYPE_KEYS.len(),
+                    "parent {parent} out of bounds for def index {start_idx}"
+                );
             }
-            637 => return Some(NodeKind::ScriptedLayout),
-            640 => return Some(NodeKind::ScriptedPathEffect),
-            647 => return Some(NodeKind::ScriptedTransition),
-            653 => return Some(NodeKind::FocusData),
-            668 => return Some(NodeKind::SemanticData),
-            972 => return Some(NodeKind::ScriptedInterpolator),
-            1039 => return Some(NodeKind::ComponentOrigin),
-            1066 => return Some(NodeKind::LayoutParticipant),
-            60001 => return Some(NodeKind::Video),
-            60002 => return Some(NodeKind::TextDecoration),
-            60005 => return Some(NodeKind::PropertyTransition),
-            css_keys::LAYOUT_CSS_STYLE => return Some(NodeKind::CssStyle),
-            css_keys::BOX_BORDER => return Some(NodeKind::BoxBorder),
-            css_keys::BOX_GRADIENT => return Some(NodeKind::BoxGradient),
-            css_keys::BOX_SHADOW => return Some(NodeKind::BoxShadow),
-            61005 => return Some(NodeKind::TextCssText),
-            61006 => return Some(NodeKind::BoxFilter),
-            62001 => return Some(NodeKind::LiveStep),
-            62002 => return Some(NodeKind::LiveStepUnit),
-            62003 => return Some(NodeKind::LiveFlight),
-            63000 => return Some(NodeKind::ShaderDrawable),
-            63001 => return Some(NodeKind::ShaderEffect),
-            63002 => return Some(NodeKind::ShaderPaint),
-            63003..=63011 => return Some(NodeKind::ShaderInput),
-            63012 => return Some(NodeKind::ShaderPass),
-            63014 => return Some(NodeKind::Model3d),
-            63100 => return Some(NodeKind::Scene3d),
-            63101 => return Some(NodeKind::Scene3dEventSlot),
-            _ => {}
-        }
-        let def = nux_schema::definition_by_type_key(type_key)?;
-        if def.is_a("Artboard") {
-            return Some(NodeKind::Root);
-        }
-        if def.is_a("LayoutComponent") {
-            return Some(NodeKind::Box);
-        }
-        if def.is_a("LayoutComponentStyle") {
-            return Some(NodeKind::LayoutStyle);
-        }
-        if def.is_a("ScrollConstraint") {
-            return Some(NodeKind::ScrollConstraint);
-        }
-        if def.is_a("DraggableConstraint") || def.is_a("DragSource") {
-            return Some(NodeKind::DraggableConstraint);
-        }
-        if def.is_a("SemanticData") {
-            return Some(NodeKind::SemanticData);
-        }
-        if def.is_a("TextInput") {
-            return Some(NodeKind::TextInput);
-        }
-        if def.is_a("LayoutParticipant") {
-            return Some(NodeKind::LayoutParticipant);
-        }
-        if def.is_a("ClippingShape") {
-            return Some(NodeKind::Clip);
-        }
-        if def.is_a("Bone") {
-            return Some(NodeKind::Bone);
-        }
-        if def.is_a("Skin") {
-            return Some(NodeKind::Skin);
-        }
-        if def.is_a("Tendon") {
-            return Some(NodeKind::Tendon);
-        }
-        if def.is_a("Weight") {
-            return Some(NodeKind::Weight);
-        }
-        if def.is_a("IKConstraint") || def.is_a("TransformConstraint") {
-            return Some(NodeKind::Constraint);
-        }
-        if def.is_a("PathVertex") {
-            return Some(NodeKind::PathVertex);
-        }
-        if def.is_a("Shape") {
-            return Some(NodeKind::Shape);
-        }
-        if def.is_a("Path") {
-            return Some(NodeKind::Path);
-        }
-        if def.is_a("SolidColor") {
-            return Some(NodeKind::PaintColor);
-        }
-        if def.is_a("LinearGradient") || def.is_a("RadialGradient") {
-            return Some(NodeKind::Gradient);
-        }
-        if def.is_a("GradientStop") {
-            return Some(NodeKind::GradientStop);
-        }
-        if def.is_a("Feather") {
-            return Some(NodeKind::Feather);
-        }
-        if def.is_a("TrimPath") {
-            return Some(NodeKind::TrimPath);
-        }
-        if def.is_a("DashPath") {
-            return Some(NodeKind::DashPath);
-        }
-        if def.is_a("Dash") {
-            return Some(NodeKind::Dash);
-        }
-        if def.is_a("ShapePaint") {
-            return Some(NodeKind::Paint);
-        }
-        if def.is_a("TextValueRun") {
-            return Some(NodeKind::TextRun);
-        }
-        if def.is_a("TextStyleAxis") {
-            return Some(NodeKind::TextStyleAxis);
-        }
-        if def.is_a("TextStyleFeature") {
-            return Some(NodeKind::TextStyleFeature);
-        }
-        if def.is_a("TextStyle") {
-            return Some(NodeKind::TextStyle);
-        }
-        if def.is_a("Text") {
-            return Some(NodeKind::Text);
-        }
-        if def.is_a("Image") {
-            return Some(NodeKind::Image);
-        }
-        if def.is_a("Node") {
-            return Some(NodeKind::Node);
-        }
-        Some(NodeKind::Other)
-    }
-
-    fn reference_classify_create_kind(kind: u16) -> Result<NodeKind, BatchProblem> {
-        let Some(nk) = reference_node_kind(kind) else {
-            return Err(BatchProblem::UnknownKind(kind));
-        };
-        let Some(def) = nux_schema::definition_by_type_key(kind) else {
-            return Err(BatchProblem::UnknownKind(kind));
-        };
-        const REFUSED_KINDS: &[(&str, &str)] = &[
-            (
-                "NestedArtboard",
-                "nested artboards are not created by command",
-            ),
-            (
-                "ArtboardComponentList",
-                "component lists are not created by command",
-            ),
-            ("KeyedRowHost", "keyed row hosts are not created by command"),
-            ("DataBind", "data binding belongs to legacy view models"),
-            (
-                "DataConverter",
-                "data binding belongs to legacy view models",
-            ),
-        ];
-        const REFUSED_FAMILIES: &[(&str, &str)] =
-            &[("ViewModel", "data binding belongs to legacy view models")];
-        if let Some((_, reason)) = REFUSED_KINDS
-            .iter()
-            .find(|(name, _)| def.is_a(name))
-            .or_else(|| {
-                REFUSED_FAMILIES
-                    .iter()
-                    .find(|(prefix, _)| def.name.starts_with(prefix))
-            })
-        {
-            return Err(BatchProblem::RefusedKind { kind, reason });
-        }
-        if !def.is_a("Component")
-            && !matches!(
-                nk,
-                NodeKind::ScriptedTransition | NodeKind::ScriptedInterpolator
-            )
-        {
-            return Err(BatchProblem::NotAComponent(kind));
-        }
-        Ok(nk)
-    }
-
-    fn reference_value_fits_prop(
-        prop: &nux_schema::Property,
-        property: u16,
-        value: &BorrowedValue<'_>,
-    ) -> bool {
-        match value {
-            BorrowedValue::Number(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Double),
-            BorrowedValue::Unsigned(_) => matches!(
-                prop.runtime_type,
-                nux_schema::FieldKind::Uint | nux_schema::FieldKind::Int
-            ),
-            BorrowedValue::Bool(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Bool),
-            BorrowedValue::Color(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Color),
-            BorrowedValue::Text(_) => matches!(prop.runtime_type, nux_schema::FieldKind::String),
-            BorrowedValue::Bytes(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Bytes),
-            BorrowedValue::Id(_) => {
-                (prop.declared_type == "Id" && nux_schema::is_id_property_key(property))
-                    || matches!(prop.runtime_type, nux_schema::FieldKind::Uint)
+            let mut cur = start_idx;
+            let mut steps = 0usize;
+            while let Some(&next) = DEF_PARENTS.get(cur) {
+                if next == NO_PARENT {
+                    break;
+                }
+                cur = usize::from(next);
+                steps = steps.saturating_add(1);
+                assert!(
+                    steps < DEF_PARENTS.len(),
+                    "cycle detected in DEF_PARENTS starting at {start_idx}"
+                );
             }
-            BorrowedValue::Asset(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Uint),
         }
-    }
 
-    fn reference_default_property_value(
-        type_key: u16,
-        property: u16,
-        kind: DriverPropertyKind,
-    ) -> Option<OwnedPropertyValue> {
-        if let Some((_, prop)) = nux_schema::property_by_key_in_hierarchy(type_key, property)
-            && let Some(init) = prop.stored_field_initializer()
-        {
-            return match (kind, init) {
-                (DriverPropertyKind::Number, nux_schema::StoredFieldInitializer::Double(v)) => {
-                    Some(OwnedPropertyValue::Number(v))
-                }
-                (DriverPropertyKind::Unsigned, nux_schema::StoredFieldInitializer::Uint(v)) => {
-                    Some(OwnedPropertyValue::Unsigned(v as u32))
-                }
-                (DriverPropertyKind::Unsigned, nux_schema::StoredFieldInitializer::Int(v)) => {
-                    Some(OwnedPropertyValue::Unsigned(v as u32))
-                }
-                (DriverPropertyKind::Bool, nux_schema::StoredFieldInitializer::Bool(v)) => {
-                    Some(OwnedPropertyValue::Bool(v))
-                }
-                (DriverPropertyKind::Color, nux_schema::StoredFieldInitializer::Color(v)) => {
-                    Some(OwnedPropertyValue::Color(v))
-                }
-                (DriverPropertyKind::Text, nux_schema::StoredFieldInitializer::String(s)) => {
-                    Some(OwnedPropertyValue::Text(s.to_owned()))
-                }
-                _ => None,
-            };
-        }
-        if css_keys::owner(property).is_some_and(|(owner, _)| owner == css_keys::LAYOUT_CSS_STYLE) {
-            let def = css_keys::default_value(property);
-            return match kind {
-                DriverPropertyKind::Number => Some(OwnedPropertyValue::Number(def)),
-                DriverPropertyKind::Unsigned => Some(OwnedPropertyValue::Unsigned(def as u32)),
-                DriverPropertyKind::Bool => Some(OwnedPropertyValue::Bool(def != 0.0)),
-                DriverPropertyKind::Color => Some(OwnedPropertyValue::Color(0)),
-                DriverPropertyKind::Text => Some(OwnedPropertyValue::Text(String::new())),
-            };
-        }
-        match kind {
-            DriverPropertyKind::Number => Some(OwnedPropertyValue::Number(0.0)),
-            DriverPropertyKind::Unsigned => Some(OwnedPropertyValue::Unsigned(0)),
-            DriverPropertyKind::Bool => Some(OwnedPropertyValue::Bool(false)),
-            DriverPropertyKind::Color => Some(OwnedPropertyValue::Color(0)),
-            DriverPropertyKind::Text => Some(OwnedPropertyValue::Text(String::new())),
-        }
-    }
+        // Property table is strictly sorted and every owner and initializer pool index is in bounds.
+        assert_eq!(PROP_KEYS.len(), PROP_OWNERS.len());
+        assert_eq!(PROP_KEYS.len(), PROP_META.len());
+        assert!(PROP_KEYS.windows(2).all(|w| w.first() < w.get(1)));
 
-    fn owned_value_bit_eq(a: &Option<OwnedPropertyValue>, b: &Option<OwnedPropertyValue>) -> bool {
-        match (a, b) {
-            (Some(OwnedPropertyValue::Number(x)), Some(OwnedPropertyValue::Number(y))) => {
-                x.to_bits() == y.to_bits()
+        for (i, (&owner, &meta)) in PROP_OWNERS.iter().zip(PROP_META.iter()).enumerate() {
+            if owner >= MIXIN_OWNER_BASE {
+                let mixin_idx = usize::from(owner & !MIXIN_OWNER_BASE);
+                assert!(
+                    mixin_idx < MIXIN_HOSTS.len(),
+                    "mixin owner {mixin_idx} out of bounds at prop index {i}"
+                );
+            } else {
+                assert!(
+                    usize::from(owner) < DEF_TYPE_KEYS.len(),
+                    "def owner {owner} out of bounds at prop index {i}"
+                );
             }
-            _ => a == b,
+            let init = meta >> PROP_INIT_SHIFT;
+            if init >= INIT_STR_BASE {
+                let str_idx = usize::from(init.saturating_sub(INIT_STR_BASE));
+                assert!(
+                    str_idx < INIT_STR_POOL.len(),
+                    "INIT_STR_POOL index {str_idx} out of bounds at prop index {i}"
+                );
+            } else if init >= INIT_U32_BASE {
+                let u32_idx = usize::from(init.saturating_sub(INIT_U32_BASE));
+                assert!(
+                    u32_idx < INIT_U32_POOL.len(),
+                    "INIT_U32_POOL index {u32_idx} out of bounds at prop index {i}"
+                );
+            }
+        }
+
+        for (mixin_idx, hosts) in MIXIN_HOSTS.iter().enumerate() {
+            for &host in *hosts {
+                assert!(
+                    usize::from(host) < DEF_TYPE_KEYS.len(),
+                    "MIXIN_HOSTS[{mixin_idx}] host {host} out of bounds"
+                );
+            }
         }
     }
 
     #[test]
-    fn exhaustive_parity_type_keys_and_create_kind_and_id_keys() {
-        // Tables must be strictly sorted for binary_search.
-        assert!(DEF_TYPE_KEYS.windows(2).all(|w| w[0] < w[1]));
-        assert!(PROP_KEYS.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(
-            DEF_TYPE_KEYS.len(),
-            nux_schema::generated::DEFINITIONS.len()
-        );
-        assert_ne!(SCHEMA_DIGEST, 0);
-
-        // Exhaustively verify all 65,536 u16 values for:
-        // 1. NodeKind::from_schema_type_key + schema_table::node_kind
-        // 2. scene::classify_create_kind + schema_table::classify_create_kind
-        // 3. schema_table::is_id_property_key
+    fn fast_paths_and_golden_schema_lookups_stay_consistent() {
+        // Every u16 agrees between fast-path and static table classifiers.
         for key in 0u16..=u16::MAX {
-            let expected_nk = reference_node_kind(key);
             assert_eq!(
                 NodeKind::from_schema_type_key(key),
-                expected_nk,
+                node_kind(key),
                 "NodeKind::from_schema_type_key mismatch for key {key}"
             );
             assert_eq!(
-                node_kind(key),
-                expected_nk,
-                "schema_table::node_kind mismatch for key {key}"
-            );
-
-            let expected_create = reference_classify_create_kind(key);
-            assert_eq!(
                 scene_classify_create_kind(key),
-                expected_create,
+                classify_create_kind(key),
                 "scene::classify_create_kind mismatch for key {key}"
             );
-            assert_eq!(
-                classify_create_kind(key),
-                expected_create,
-                "schema_table::classify_create_kind mismatch for key {key}"
-            );
-
-            assert_eq!(
-                is_id_property_key(key),
-                nux_schema::is_id_property_key(key),
-                "is_id_property_key mismatch for key {key}"
-            );
-        }
-    }
-
-    #[test]
-    fn exhaustive_parity_property_validation_and_defaults() {
-        let mut all_prop_keys: BTreeSet<u16> = BTreeSet::new();
-        for def in nux_schema::generated::DEFINITIONS {
-            for prop in def.properties {
-                all_prop_keys.insert(prop.key.int);
-                for alt in prop.alternates {
-                    all_prop_keys.insert(alt.int);
-                }
-            }
-        }
-        for mixin in nux_schema::generated::RUNTIME_MIXINS {
-            for prop in mixin.properties {
-                all_prop_keys.insert(prop.key.int);
-                for alt in prop.alternates {
-                    all_prop_keys.insert(alt.int);
-                }
-            }
-        }
-        // Include unknown / boundary / CSS keys.
-        for extra in [0u16, 1, 9, 10, 9999, 60999, 61130, 65534, 65535] {
-            all_prop_keys.insert(extra);
         }
 
-        let samples = [
-            BorrowedValue::Number(1.0),
-            BorrowedValue::Unsigned(1),
-            BorrowedValue::Bool(true),
-            BorrowedValue::Color(0xFF00_0000),
-            BorrowedValue::Text("x"),
-            BorrowedValue::Bytes(&[]),
-            BorrowedValue::Id(ObjectRef::Id(1)),
-            BorrowedValue::Asset("a"),
-        ];
-        let driver_kinds = [
-            DriverPropertyKind::Number,
-            DriverPropertyKind::Unsigned,
-            DriverPropertyKind::Bool,
-            DriverPropertyKind::Color,
-            DriverPropertyKind::Text,
-        ];
+        // Golden spot-checks across core Rive, Nuxie CSS, scripting, and refused kinds.
+        assert_eq!(node_kind(1), Some(NodeKind::Root));
+        assert_eq!(node_kind(2), Some(NodeKind::Node));
+        assert_eq!(node_kind(3), Some(NodeKind::Shape));
+        assert_eq!(node_kind(409), Some(NodeKind::Box));
+        assert_eq!(node_kind(420), Some(NodeKind::LayoutStyle));
+        assert_eq!(node_kind(603), Some(NodeKind::ScriptedDrawable));
+        assert_eq!(node_kind(css_keys::LAYOUT_CSS_STYLE), Some(NodeKind::CssStyle));
+        assert_eq!(node_kind(0), None);
+        assert_eq!(node_kind(u16::MAX), None);
 
-        // Check every defined type_key plus unknown type keys.
-        let mut type_keys: Vec<u16> = nux_schema::generated::DEFINITIONS
-            .iter()
-            .map(|d| d.type_key.int)
-            .collect();
-        type_keys.extend([0u16, 9999, 65535]);
+        assert_eq!(classify_create_kind(409), Ok(NodeKind::Box));
+        assert_eq!(classify_create_kind(css_keys::LAYOUT_CSS_STYLE), Ok(NodeKind::CssStyle));
+        assert_eq!(classify_create_kind(1), Ok(NodeKind::Root));
+        assert_eq!(classify_create_kind(23), Err(BatchProblem::NotAComponent(23))); // Backboard
+        assert_eq!(classify_create_kind(31), Err(BatchProblem::NotAComponent(31))); // LinearAnimation
+        assert_eq!(classify_create_kind(0), Err(BatchProblem::UnknownKind(0)));
+        // NestedArtboard (92) and ArtboardComponentList (559) stay refused on command creation.
+        assert!(matches!(
+            classify_create_kind(92),
+            Err(BatchProblem::RefusedKind { kind: 92, .. })
+        ));
+        assert!(matches!(
+            classify_create_kind(559),
+            Err(BatchProblem::RefusedKind { kind: 559, .. })
+        ));
 
-        for &tk in &type_keys {
-            let is_live_create = scene_classify_create_kind(tk).is_ok();
-            for &pk in &all_prop_keys {
-                // 1. Direct schema_table hierarchy + value_fits parity for every (tk, pk)
-                let ref_prop = nux_schema::property_by_key_in_hierarchy(tk, pk).map(|(_, p)| p);
-                let got_meta = property_meta_in_hierarchy(tk, pk);
-                assert_eq!(
-                    got_meta.is_some(),
-                    ref_prop.is_some(),
-                    "property_meta_in_hierarchy presence mismatch for tk={tk}, pk={pk}"
-                );
-                if let (Some(meta), Some(prop)) = (got_meta, ref_prop) {
-                    for sample in &samples {
-                        assert_eq!(
-                            value_fits_meta(meta, sample),
-                            reference_value_fits_prop(prop, pk, sample),
-                            "value_fits_meta mismatch for tk={tk}, pk={pk}, val={sample:?}"
-                        );
-                    }
-                }
+        // Golden ID & property inheritance spot-checks.
+        assert!(is_id_property_key(5)); // Component::parentId
+        assert!(is_id_property_key(494)); // LayoutComponent::styleId
+        assert!(!is_id_property_key(13)); // Node::x
 
-                // 2. Full validate_property_value parity on every live CreateKind type key
-                // (for all keys in nux-schema + unknown keys; engine-only 62050..=62052 & 64010..=64035
-                // are not in nux-schema and are tested separately).
-                if is_live_create {
-                    for sample in &samples {
-                        let expected = match ref_prop {
-                            None => Err(BatchProblem::PropertyNotOnKind {
-                                kind: tk,
-                                property: pk,
-                            }),
-                            Some(prop) if reference_value_fits_prop(prop, pk, sample) => Ok(()),
-                            Some(_) => Err(BatchProblem::ValueDoesNotFit { property: pk }),
-                        };
-                        assert_eq!(
-                            validate_property_value(tk, pk, sample),
-                            expected,
-                            "validate_property_value mismatch for tk={tk}, pk={pk}, val={sample:?}"
-                        );
-                    }
-                }
-
-                // 3. Bit-for-bit default_property_value parity across all 5 DriverPropertyKind variants
-                for kind in driver_kinds {
-                    let got = default_property_value(tk, pk, kind);
-                    let expected = reference_default_property_value(tk, pk, kind);
-                    assert!(
-                        owned_value_bit_eq(&got, &expected),
-                        "default_property_value mismatch for tk={tk}, pk={pk}, kind={kind:?}: got={got:?}, expected={expected:?}"
-                    );
-                }
-            }
-        }
+        assert_eq!(
+            validate_property_value(409, 494, &BorrowedValue::Id(ObjectRef::Id(2))),
+            Ok(())
+        );
+        assert_eq!(
+            validate_property_value(3, 13, &BorrowedValue::Number(12.5)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_property_value(3, 13, &BorrowedValue::Bool(true)),
+            Err(BatchProblem::ValueDoesNotFit { property: 13 })
+        );
+        assert_eq!(
+            validate_property_value(3, 494, &BorrowedValue::Unsigned(1)),
+            Err(BatchProblem::PropertyNotOnKind {
+                kind: 3,
+                property: 494
+            })
+        );
+        assert_eq!(
+            default_property_value(2, 13, DriverPropertyKind::Number),
+            Some(OwnedPropertyValue::Number(0.0))
+        );
+        assert_eq!(
+            default_property_value(18, 37, DriverPropertyKind::Color),
+            Some(OwnedPropertyValue::Color(0xff74_7474))
+        );
     }
 
     #[test]

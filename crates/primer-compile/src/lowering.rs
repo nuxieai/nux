@@ -1526,8 +1526,8 @@ fn written_to_engine_value(key: u16, written: primer_plan::property::Written) ->
     match written {
         primer_plan::property::Written::Number(v) => EngineValue::Number(v),
         primer_plan::property::Written::Unsigned(v) => {
-            let is_bool = rive_compiler_core::property_field_type_metadata(key)
-                .is_some_and(|m| m.field_type == rive_compiler_core::CoreFieldType::Bool);
+            let is_bool = crate::emit::engine_keys::property_field_type(key)
+                == Some(crate::emit::engine_keys::CoreFieldType::Bool);
             if is_bool {
                 EngineValue::Bool(v != 0)
             } else {

@@ -39,7 +39,6 @@ nux-luau-common = { path = "../nux-luau-common" }
 nux-luau-compiler = { path = "../nux-luau-compiler" }
 nux = { path = "../nux", default-features = false }
 nux-render-api = { path = "../nux-render-api" }
-nux-schema = { path = "../nux-schema", default-features = false }
 serde_json = "1"
 sha2 = "0.10"
 runtime-test-support = { path = "../../tools/runtime-test-support" }

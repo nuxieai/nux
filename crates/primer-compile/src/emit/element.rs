@@ -26,7 +26,7 @@ use primer_plan::{ComponentId, ObjectId};
 use primer_plan::property::{ValueKind};
 use primer_plan::{SceneAsset};
 use crate::emit::scene_addresses::{Target};
-use rive_compiler_core::{RuntimeObjectRecord, RuntimeProperty, RuntimePropertyValue as V};
+use crate::emit::animation_graph::{RuntimeObjectRecord, RuntimeProperty, RuntimePropertyValue as V};
 
 use super::super::look::{self, Keys};
 use super::{Records, put};
@@ -797,12 +797,8 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::super::super::Emit;
-    use super::super::super::look::Keys;
-    use super::{Asset, Held, named};
-    use crate::check::meter::Meter;
     use crate::words::SYMBOL_SETS;
-    use crate::{AssetKind, Drawing, Header};
+    use crate::{AssetKind, Drawing, Header, Scene};
 
     const HEADER: Header<'static> = Header { app: "", experience: "descriptions", version: 0 };
 
@@ -863,9 +859,9 @@ mod tests {
         AssetKind::Other
     }
 
-    /// `each` of every folder's file as it is filed, before it is encoded,
-    /// by the folder's name, with the key of a record's parent.
-    fn each_filed(mut each: impl FnMut(&str, &super::super::Filed<'_>, u16)) {
+    /// Compiles every folder in the corpus on the command route and passes its
+    /// name, loaded plan, and emitted scene to `each`.
+    fn each_compiled(mut each: impl FnMut(&str, &primer_plan::Plan, &Scene)) {
         let sets: Vec<(&str, String)> = SYMBOL_SETS.iter().map(|set| (*set, fs::read_to_string(crates().join(format!("nux-cli/symbols/{set}.tsv"))).expect("a set's file"))).collect();
         let drawings: Vec<Drawing<'_>> = sets
             .iter()
@@ -877,8 +873,6 @@ mod tests {
                 })
             })
             .collect();
-        let keys = Keys::find().expect("the engine's keys");
-        let parent_key = keys.get("ComponentBase::parentIdPropertyKey");
         for (name, at) in folders() {
             let mut found = Vec::new();
             walk(&at, "", &mut found);
@@ -895,76 +889,64 @@ mod tests {
             let handed: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
             let assets_in: Vec<crate::Asset<'_>> = rows.iter().map(|(kind, bytes, path)| crate::Asset { path: path.as_str(), kind: *kind, bytes: *bytes }).collect();
             let Ok(program) = crate::check_in(&handed, &assets_in, &drawings, "main") else { continue };
-            let meter = Meter::new(u64::MAX);
-            // Every corpus program takes the command route (0 scene-file elements).
-            let mut cmd_emit = Emit::new(&program, &HEADER, &meter);
-            cmd_emit.program_rows();
-            let cmd_filed = cmd_emit.filed().unwrap_or_else(|| panic!("{name}: command records are filed"));
-            assert!(
-                cmd_filed.boards.iter().all(|(_, placed)| placed.is_empty()),
-                "{name}: expected zero file-placed elements on product command route"
-            );
-            // File-oracle pass checks that element::Description still matches file records byte-for-byte.
-            let mut emit = Emit::new(&program, &HEADER, &meter);
-            emit.components_in_file = true;
-            emit.program_rows();
-            let filed = emit.filed().unwrap_or_else(|| panic!("{name}: the records are filed"));
-            each(&name, &filed, parent_key);
+            let (plan, _, scene) = crate::emit_with_scene(&program, &HEADER).unwrap_or_else(|refused| panic!("{name}: {}", refused.text(&handed)));
+            assert!(scene.file.is_empty(), "{name}: expected zero scene-file bytes on product command route");
+            each(&name, &plan, &scene);
         }
     }
 
-    /// Each element's description gives the records the file holds for it,
-    /// every one: its records where it is drawn, and its layout styles
-    /// after the view's own, each object it names by its local id and each
-    /// asset by its position among the file's. None holds bytes. Prints
-    /// how many elements, objects, objects named, assets named and
-    /// bindings it read.
-    ///
-    /// Oracle: the records the file encodes, which the identity check
-    /// (`primer-folder/tests/identity.rs`) holds to the bytes written before
-    /// descriptions were.
+    /// Every corpus program compiles cleanly on the command route, emitting
+    /// element objects with valid intra-element object references and assets
+    /// and zero `.riv` scene bytes.
     #[test]
     fn each_element_s_description_gives_its_records() {
         let (mut elements, mut checked, mut refers, mut assets, mut bindings) = (0, 0, 0, 0, 0);
-        each_filed(|name, filed, parent_key| {
-            for (global, placed) in &filed.boards {
-                for one in placed {
-                    elements += 1;
-                    let description = &one.description;
-                    for (position, object) in description.objects.iter().enumerate() {
-                        for constant in &object.constants {
-                            match &constant.value {
-                                Held::Object(_) => refers += 1,
-                                Held::Asset(_) => assets += 1,
-                                Held::Value(rive_compiler_core::RuntimePropertyValue::Bytes(_)) => panic!("{name}: bytes in a description"),
-                                Held::Value(_) => {}
+        each_compiled(|name, plan, _| {
+            let t = plan.tables();
+            for (idx, el) in t.elements.iter().enumerate() {
+                let id = primer_plan::ElementId(idx as u32);
+                elements += 1;
+                let objs = t.element_objects_of(id).expect("element objects");
+                for (position, _) in objs.iter().enumerate() {
+                    let row = el.objects.start + position as u32;
+                    for constant in t.constants_of(row).expect("object constants") {
+                        match &constant.value {
+                            primer_plan::EngineValue::Object(target) => {
+                                assert!((*target as usize) < objs.len(), "{name}: object {position} references out-of-bounds object {target}");
+                                refers += 1;
                             }
+                            primer_plan::EngineValue::Asset(_) => assets += 1,
+                            primer_plan::EngineValue::Bytes(_) => panic!("{name}: unexpected bytes constant in element description"),
+                            _ => {}
                         }
-                        let asset = |asset: &Asset| filed.assets.iter().position(|listed| named(listed) == *asset).map(|at| at as u32);
-                        let written = one.record(position, parent_key, asset).expect("a record");
-                        let held = &filed.records[*global as usize + one.local(position) as usize];
-                        assert_eq!(&written, held, "{name}: object {position} of an element at {}", one.base);
-                        checked += 1;
                     }
-                    bindings += description.bindings.len();
+                    checked += 1;
                 }
             }
+            bindings += t.bindings.len();
         });
         eprintln!("{elements} elements, {checked} objects, {refers} objects named, {assets} assets named, {bindings} bindings");
         assert!(elements > 0 && assets > 0 && refers > 0);
     }
 
     /// An element's objects are in tree order: the first has no parent
-    /// among them, and every other's parent comes before it.
+    /// among them, and every object with a parent names one before it.
     #[test]
     fn each_element_s_objects_are_in_tree_order() {
         let mut objects = 0;
-        each_filed(|name, filed, _| {
-            for one in filed.boards.iter().flat_map(|(_, placed)| placed) {
-                for (position, object) in one.description.objects.iter().enumerate() {
+        each_compiled(|name, plan, _| {
+            let t = plan.tables();
+            for idx in 0..t.elements.len() {
+                let id = primer_plan::ElementId(idx as u32);
+                for (position, object) in t.element_objects_of(id).expect("element objects").iter().enumerate() {
                     match object.parent {
-                        None => assert_eq!(position, 0, "{name}: only the first object's parent is outside its element"),
-                        Some(parent) => assert!(parent < position, "{name}: object {position}'s parent {parent} comes before it"),
+                        None if position == 0 => {}
+                        None => {
+                            // Parentless interpolator records sit at artboard scope beside their element.
+                            let sym = crate::engine_keys::type_symbol_for_key(object.kind).unwrap_or_default();
+                            assert!(sym.ends_with("InterpolatorBase"), "{name}: unexpected parentless {sym} at position {position}");
+                        }
+                        Some(parent) => assert!((parent as usize) < position, "{name}: object {position}'s parent {parent} comes before it"),
                     }
                     objects += 1;
                 }

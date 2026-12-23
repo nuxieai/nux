@@ -16,7 +16,7 @@ path = "lib.rs"
 "primer-map" = { "path" = "../primer-map" }
 "primer-plan" = { "path" = "../primer-plan" }
 "nux-machine" = { "path" = "../nux-machine" }
-"rive-compiler-core" = { "path" = "../rive-compiler-core" }
+"nuxie-scene-compiler" = { "path" = "../nuxie-scene-compiler" }
 "rive-compiler-svg" = { "path" = "../rive-compiler-svg" }
 
 [dev-dependencies]

@@ -11,8 +11,8 @@ primer-map = { path = "../primer-map" }
 primer-plan = { path = "../primer-plan" }
 # Judges whether a task is standing: its waiting condition at the start.
 nux-machine = { path = "../nux-machine" }
-# Writes the engine's records of each view, its keys from the engine's own registry.
-rive-compiler-core = { path = "../rive-compiler-core" }
+# Easing, flight rules, step defaults, and animation hold checks shared with the scene compiler.
+nuxie-scene-compiler = { path = "../nuxie-scene-compiler" }
 # Reads a `symbol`'s drawing into shapes, as the editor reads its own icons.
 rive-compiler-svg = { path = "../rive-compiler-svg" }
 

@@ -1,5 +1,5 @@
 //! Internal legacy address types used only by standalone `.nuxrec` recording
-//! artboards and compiler scene-file tests (`compile_with_scene_components_in_file`).
+//! artboards and compiler scene tests.
 //! Product Experiences emit command-built `plan.bin` tables alone and never
 //! serialize or read these types.
 

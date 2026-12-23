@@ -5,13 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use primer_compile::{
-    Asset, AssetKind, Header, check_in, compile_with_scene_components_in_file, compile_with_scene_in,
-};
-use primer_plan::SceneAsset;
-use rive_compiler_core::{
-    DecodedRuntimePropertyValue, decode_riv_file, property_symbol_for_key, type_symbol_for_key,
-};
+use primer_compile::engine_keys::{property_symbol_for_key, type_symbol_for_key};
+use primer_compile::{Asset, AssetKind, Header, check_in, compile_with_scene_in};
+use primer_plan::{EngineValue, SceneAsset};
 
 const HEADER: Header<'static> = Header { app: "app", experience: "shader-model3d-test", version: 1 };
 
@@ -124,11 +120,8 @@ fn compiles_declarative_shaders_effects_paints_and_model3d_with_zero_luau() {
         ("shaders/foil.wgsl", FOIL_WGSL),
     ];
 
-    let (_, _, scene) = compile_with_scene_in(&files, ASSETS, &[], "main", &HEADER)
+    let (plan, _, scene) = compile_with_scene_in(&files, ASSETS, &[], "main", &HEADER)
         .expect("declarative shaders + model3d must compile cleanly on command route");
-    let (_, _, file_scene) =
-        compile_with_scene_components_in_file(&files, ASSETS, &[], "main", &HEADER)
-            .expect("declarative shaders + model3d must compile cleanly on file route");
 
     // Zero Luau scripts in SceneAsset list!
     assert!(
@@ -141,12 +134,12 @@ fn compiles_declarative_shaders_effects_paints_and_model3d_with_zero_luau() {
     assert!(scene.assets.contains(&SceneAsset::Model3d { path: "assets/trophy.glb".to_owned() }));
     assert!(scene.assets.contains(&SceneAsset::Picture { path: "assets/hero.png".to_owned(), width: 256, height: 256 }));
 
-    // Verify all emitted schema object records exist in the encoded .riv stream.
-    let decoded = decode_riv_file(&file_scene.file, &BTreeMap::new()).expect("decode emitted scene records");
-    let type_names: Vec<String> = decoded
-        .objects
+    // Verify all emitted schema object records exist in the command-route plan tables.
+    let type_names: Vec<&str> = plan
+        .tables()
+        .element_objects
         .iter()
-        .filter_map(|obj| type_symbol_for_key(obj.type_key))
+        .filter_map(|obj| type_symbol_for_key(obj.kind))
         .collect();
     for expected in [
         "ShaderDrawableBase",
@@ -158,11 +151,9 @@ fn compiles_declarative_shaders_effects_paints_and_model3d_with_zero_luau() {
         "ShaderInputVec2Base",
         "ShaderInputImageBase",
         "Model3dBase",
-        "Model3dAssetBase",
-        "ShaderAssetBase",
     ] {
         assert!(
-            type_names.iter().any(|name| name == expected),
+            type_names.iter().any(|&name| name == expected),
             "expected emitted record `{expected}`, got types: {type_names:?}"
         );
     }
@@ -393,31 +384,17 @@ fn paint(p: NuxPaint) -> vec4<f32> {
     return vec4<f32>(wave, edge, 1.0, 1.0);
 }
 "#;
-    let collect_paint_parents = |file_bytes: &[u8]| -> Vec<String> {
-        let decoded = decode_riv_file(file_bytes, &BTreeMap::new()).expect("decode riv");
-        let mut current_board: Vec<(String, Option<u32>)> = Vec::new();
+    let collect_paint_parents = |plan: &primer_plan::Plan| -> Vec<String> {
+        let t = plan.tables();
         let mut parents: Vec<String> = Vec::new();
-        for obj in &decoded.objects {
-            let ty = type_symbol_for_key(obj.type_key).unwrap_or_default();
-            if ty == "ArtboardBase" {
-                current_board.clear();
-            }
-            let parent_id = obj.properties.iter().find_map(|p| {
-                let sym = property_symbol_for_key(p.key)?;
-                if sym == "ComponentBase::parentIdPropertyKey" {
-                    match p.value {
-                        DecodedRuntimePropertyValue::Uint(id) => Some(id),
-                        _ => None,
-                    }
-                } else {
-                    None
+        for ei in 0..t.elements.len() {
+            let objs = t.element_objects_of(primer_plan::ElementId(ei as u32)).expect("objects");
+            for obj in objs {
+                if type_symbol_for_key(obj.kind) == Some("ShaderPaintBase") {
+                    let pid = obj.parent.expect("ShaderPaintBase must have parent") as usize;
+                    parents.push(type_symbol_for_key(objs[pid].kind).unwrap_or_default().to_owned());
                 }
-            });
-            if ty == "ShaderPaintBase" {
-                let pid = parent_id.expect("ShaderPaintBase must have parentId") as usize;
-                parents.push(current_board[pid].0.clone());
             }
-            current_board.push((ty, parent_id));
         }
         parents
     };
@@ -433,11 +410,8 @@ fn paint(p: NuxPaint) -> vec4<f32> {
 "##,
     );
     let mixed_stroke_files = [("main.pr", mixed_stroke_src.as_str()), ("shaders/stroke.wgsl", stroke_wgsl)];
-    let (_, _, scene) = compile_with_scene_in(&mixed_stroke_files, ASSETS, &[], "main", &HEADER)
+    let (mixed_stroke_plan, _, scene) = compile_with_scene_in(&mixed_stroke_files, ASSETS, &[], "main", &HEADER)
         .expect("svg stroke_uv shader-paint must compile cleanly on command route");
-    let (_, _, file_scene) =
-        compile_with_scene_components_in_file(&mixed_stroke_files, ASSETS, &[], "main", &HEADER)
-            .expect("svg stroke_uv shader-paint must compile cleanly on file route");
 
     assert!(
         !scene.assets.iter().any(|a| matches!(a, SceneAsset::Script { .. })),
@@ -445,7 +419,7 @@ fn paint(p: NuxPaint) -> vec4<f32> {
     );
     assert!(scene.assets.contains(&SceneAsset::Shader { path: "shaders/stroke.wgsl".to_owned() }));
     assert_eq!(
-        collect_paint_parents(&file_scene.file),
+        collect_paint_parents(&mixed_stroke_plan),
         vec!["ShapeBase".to_owned()],
         "stroke_uv shader-paint must attach only to the stroked ShapeBase, skipping the fill-only circle"
     );
@@ -459,17 +433,17 @@ fn paint(p: NuxPaint) -> vec4<f32> {
 "##,
     );
     let mixed_fill_files = [("main.pr", mixed_fill_src.as_str()), ("shaders/foil.wgsl", FOIL_WGSL)];
-    let (_, _, fill_file_scene) =
-        compile_with_scene_components_in_file(&mixed_fill_files, ASSETS, &[], "main", &HEADER)
+    let (fill_plan, _, _) =
+        compile_with_scene_in(&mixed_fill_files, ASSETS, &[], "main", &HEADER)
             .expect("svg fill shader-paint must compile cleanly");
     assert_eq!(
-        collect_paint_parents(&fill_file_scene.file),
+        collect_paint_parents(&fill_plan),
         vec!["ShapeBase".to_owned(), "ShapeBase".to_owned()],
         "non-stroke_uv shader-paint must attach to every emitted SVG ShapeBase"
     );
 
-    // 3. Fill-only SVG with reactive `p.stroke_uv` shader-paint compiles cleanly on BOTH
-    //    command route and file route without emitting orphaned bindings or synthesized strokes.
+    // 3. Fill-only SVG with reactive `p.stroke_uv` shader-paint compiles cleanly on
+    //    command route without emitting orphaned bindings or synthesized strokes.
     let fill_only_src = program_shell(
         r##"      svg id="dot" viewBox="0 0 24 24" width=24 height=24
         circle cx=12 cy=12 r=8 fill="#ffffff"
@@ -477,13 +451,10 @@ fn paint(p: NuxPaint) -> vec4<f32> {
 "##,
     );
     let fill_only_files = [("main.pr", fill_only_src.as_str()), ("shaders/stroke.wgsl", stroke_wgsl)];
-    compile_with_scene_in(&fill_only_files, ASSETS, &[], "main", &HEADER)
+    let (fill_only_plan, _, _) = compile_with_scene_in(&fill_only_files, ASSETS, &[], "main", &HEADER)
         .expect("fill-only svg with reactive stroke_uv shader-paint must compile cleanly on command route");
-    let (_, _, fill_only_file_scene) =
-        compile_with_scene_components_in_file(&fill_only_files, ASSETS, &[], "main", &HEADER)
-            .expect("fill-only svg with stroke_uv shader-paint must compile cleanly on file route");
     assert!(
-        collect_paint_parents(&fill_only_file_scene.file).is_empty(),
+        collect_paint_parents(&fill_only_plan).is_empty(),
         "fill-only svg must not receive synthesized stroke_uv ShaderPaintBase"
     );
 
@@ -508,13 +479,10 @@ fn paint(p: NuxPaint) -> vec4<f32> {
 "##,
     );
     let decoy_files = [("main.pr", decoy_src.as_str()), ("shaders/decoy.wgsl", decoy_stroke_wgsl)];
-    compile_with_scene_in(&decoy_files, ASSETS, &[], "main", &HEADER)
+    let (decoy_plan, _, _) = compile_with_scene_in(&decoy_files, ASSETS, &[], "main", &HEADER)
         .expect("fill-only svg with comment/local stroke_uv decoy must compile on command route");
-    let (_, _, decoy_file_scene) =
-        compile_with_scene_components_in_file(&decoy_files, ASSETS, &[], "main", &HEADER)
-            .expect("fill-only svg with comment/local stroke_uv decoy must compile on file route");
     assert_eq!(
-        collect_paint_parents(&decoy_file_scene.file),
+        collect_paint_parents(&decoy_plan),
         vec!["ShapeBase".to_owned()],
         "comment or local variable named stroke_uv must not suppress fill-only SVG ShaderPaintBase"
     );
@@ -560,69 +528,48 @@ fn svg_trim_attributes_emit_trim_path_base_under_stroke_and_support_keyframes() 
     let static_files = [("main.pr", static_src.as_str())];
     let (plan, _, _) = compile_with_scene_in(&static_files, ASSETS, &[], "main", &HEADER)
         .expect("static svg trim attributes must compile on command route");
-    let (_, _, file_scene) =
-        compile_with_scene_components_in_file(&static_files, ASSETS, &[], "main", &HEADER)
-            .expect("static svg trim attributes must compile on file route");
 
-    // Inspect emitted TrimPathBase records in the file route.
-    let decoded = decode_riv_file(&file_scene.file, &BTreeMap::new()).expect("decode file");
-    let mut current_board: Vec<(String, Option<u32>)> = Vec::new();
+    // Inspect emitted TrimPathBase records on the command route.
+    let t = plan.tables();
     let mut trim_records: Vec<(f32, f32, f32)> = Vec::new();
     let mut trim_type_key: Option<u16> = None;
-    for obj in &decoded.objects {
-        let ty = type_symbol_for_key(obj.type_key).unwrap_or_default();
-        if ty == "ArtboardBase" {
-            current_board.clear();
-        }
-        let parent_id = obj.properties.iter().find_map(|p| {
-            let sym = property_symbol_for_key(p.key)?;
-            if sym == "ComponentBase::parentIdPropertyKey" {
-                match p.value {
-                    DecodedRuntimePropertyValue::Uint(id) => Some(id),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        });
-        if ty == "TrimPathBase" {
-            trim_type_key = Some(obj.type_key);
-            let pid = parent_id.expect("TrimPathBase parentId") as usize;
-            assert_eq!(current_board[pid].0, "StrokeBase", "TrimPathBase must sit under StrokeBase");
-            let grand_id = current_board[pid].1.expect("StrokeBase parentId") as usize;
-            assert_eq!(current_board[grand_id].0, "ShapeBase", "StrokeBase must sit under ShapeBase");
-            let get_f32 = |sym_name: &str| {
-                obj.properties.iter().find_map(|p| {
-                    let sym = property_symbol_for_key(p.key)?;
-                    if sym == sym_name {
-                        match p.value {
-                            DecodedRuntimePropertyValue::Double(v) => Some(v),
+    for (ei, el) in t.elements.iter().enumerate() {
+        let objs = t.element_objects_of(primer_plan::ElementId(ei as u32)).expect("objects");
+        for (pos, obj) in objs.iter().enumerate() {
+            if type_symbol_for_key(obj.kind) == Some("TrimPathBase") {
+                trim_type_key = Some(obj.kind);
+                let pid = obj.parent.expect("TrimPathBase parent") as usize;
+                assert_eq!(type_symbol_for_key(objs[pid].kind), Some("StrokeBase"), "TrimPathBase must sit under StrokeBase");
+                let grand_id = objs[pid].parent.expect("StrokeBase parent") as usize;
+                assert_eq!(type_symbol_for_key(objs[grand_id].kind), Some("ShapeBase"), "StrokeBase must sit under ShapeBase");
+                let row = el.objects.start + pos as u32;
+                let constants = t.constants_of(row).expect("constants");
+                let get_f32 = |sym_name: &str| {
+                    constants.iter().find_map(|c| {
+                        (property_symbol_for_key(c.property) == Some(sym_name))
+                            .then_some(match c.value {
+                                EngineValue::Number(v) => Some(v),
+                                _ => None,
+                            })
+                            .flatten()
+                    })
+                };
+                let mode = constants.iter().find_map(|c| {
+                    (property_symbol_for_key(c.property) == Some("TrimPathBase::modeValuePropertyKey"))
+                        .then_some(match c.value {
+                            EngineValue::Unsigned(v) => Some(v),
                             _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                })
-            };
-            let mode = obj.properties.iter().find_map(|p| {
-                let sym = property_symbol_for_key(p.key)?;
-                if sym == "TrimPathBase::modeValuePropertyKey" {
-                    match p.value {
-                        DecodedRuntimePropertyValue::Uint(v) => Some(v),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            });
-            assert_eq!(mode, Some(1), "TrimPathBase mode must be Sequential (1)");
-            trim_records.push((
-                get_f32("TrimPathBase::startPropertyKey").expect("start"),
-                get_f32("TrimPathBase::endPropertyKey").expect("end"),
-                get_f32("TrimPathBase::offsetPropertyKey").expect("offset"),
-            ));
+                        })
+                        .flatten()
+                });
+                assert_eq!(mode, Some(1), "TrimPathBase mode must be Sequential (1)");
+                trim_records.push((
+                    get_f32("TrimPathBase::startPropertyKey").expect("start"),
+                    get_f32("TrimPathBase::endPropertyKey").expect("end"),
+                    get_f32("TrimPathBase::offsetPropertyKey").expect("offset"),
+                ));
+            }
         }
-        current_board.push((ty, parent_id));
     }
     assert_eq!(trim_records.len(), 7, "all 7 stroked SVG parts must emit TrimPathBase");
     // Check that the path's exact (0.1, 0.75, -0.25) record is present.
@@ -630,15 +577,7 @@ fn svg_trim_attributes_emit_trim_path_base_under_stroke_and_support_keyframes() 
         trim_records.iter().any(|&(s, e, o)| (s - 0.1).abs() < 1e-5 && (e - 0.75).abs() < 1e-5 && (o + 0.25).abs() < 1e-5),
         "expected path trim (0.1, 0.75, -0.25) in {trim_records:?}"
     );
-    // Also verify command-made plan emitted TrimPathBase objects.
     let trim_type = trim_type_key.expect("TrimPathBase type key");
-    let cmd_trim_count = plan
-        .tables()
-        .element_objects
-        .iter()
-        .filter(|obj| obj.kind == trim_type)
-        .count();
-    assert_eq!(cmd_trim_count, 7, "command route must also emit 7 TrimPathBase objects");
 
     // 2. Keyed `trim-end` in `keyframes` compiles cleanly and emits TrimPathBase even when not authored statically.
     let anim_src = r##"routes nav
@@ -719,25 +658,18 @@ component Home
         path id="line" d="M 0 20 L 100 20" fill="none" stroke="#ffffff" stroke-width=4 stroke-dasharray="10 90" trim-start=0.6 trim-end=0.7 animation="overshoot_trim 1s cubic-bezier(0.2, 1.8, 0.4, 1.8)"
 "##;
     let overshoot_files = [("main.pr", overshoot_src)];
-    let (_, _, overshoot_scene) =
-        compile_with_scene_components_in_file(&overshoot_files, ASSETS, &[], "main", &HEADER)
-            .expect("static dash + overshoot trim animation must compile on file route");
-    let decoded = decode_riv_file(&overshoot_scene.file, &BTreeMap::new()).expect("decode riv");
-    let mut saw_dash_path = false;
-    let mut saw_trim_path = false;
+    let (overshoot_plan, _, _) =
+        compile_with_scene_in(&overshoot_files, ASSETS, &[], "main", &HEADER)
+            .expect("static dash + overshoot trim animation must compile on command route");
+    let ot = overshoot_plan.tables();
+    let saw_dash_path = ot.element_objects.iter().any(|obj| type_symbol_for_key(obj.kind) == Some("DashPathBase"));
+    let saw_trim_path = ot.element_objects.iter().any(|obj| type_symbol_for_key(obj.kind) == Some("TrimPathBase"));
     let mut max_keyframe_double = 0.0f64;
-    for obj in &decoded.objects {
-        let ty = type_symbol_for_key(obj.type_key).unwrap_or_default();
-        if ty == "DashPathBase" {
-            saw_dash_path = true;
-        }
-        if ty == "TrimPathBase" {
-            saw_trim_path = true;
-        }
-        if ty == "KeyFrameDoubleBase" {
-            for prop in &obj.properties {
-                if property_symbol_for_key(prop.key).as_deref() == Some("KeyFrameDoubleBase::valuePropertyKey")
-                    && let DecodedRuntimePropertyValue::Double(v) = prop.value
+    for (pi, part) in ot.motion_parts.iter().enumerate() {
+        if type_symbol_for_key(part.kind) == Some("KeyFrameDoubleBase") {
+            for prop in ot.motion_constants_of(primer_plan::MotionPartId(pi as u32)).unwrap_or_default() {
+                if property_symbol_for_key(prop.property) == Some("KeyFrameDoubleBase::valuePropertyKey")
+                    && let EngineValue::Number(v) = prop.value
                 {
                     max_keyframe_double = max_keyframe_double.max(f64::from(v));
                 }
@@ -781,9 +713,6 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
 
     let (plan, _, scene) = compile_with_scene_in(&files, ASSETS, &[], "main", &HEADER)
         .expect("shader with literal depth=true and reactive depth=active must compile on command route");
-    let (_, _, file_scene) =
-        compile_with_scene_components_in_file(&files, ASSETS, &[], "main", &HEADER)
-            .expect("shader with depth=true must compile on file route");
 
     assert!(
         !scene.assets.iter().any(|a| matches!(a, SceneAsset::Script { .. })),
@@ -794,29 +723,19 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
     // `depth=active` emits as a live binding on property 63019.
     let tables = plan.tables();
     assert!(
-        tables.constants.iter().any(|c| {
-            c.property == 63019 && matches!(c.value, primer_plan::EngineValue::Bool(true))
+        tables.element_objects.iter().enumerate().any(|(row, obj)| {
+            type_symbol_for_key(obj.kind) == Some("ShaderDrawableBase")
+                && tables.constants_of(row as u32).unwrap_or_default().iter().any(|c| {
+                    c.property == 63019
+                        && property_symbol_for_key(c.property) == Some("ShaderDrawableBase::depthPropertyKey")
+                        && matches!(c.value, EngineValue::Bool(true))
+                })
         }),
-        "fixed depth=true must emit constant Bool(true) on property 63019"
+        "fixed depth=true must emit ShaderDrawableBase::depthPropertyKey = Bool(true)"
     );
     assert!(
         tables.bindings.iter().any(|b| tables.string(b.key) == Some("depth")),
         "reactive depth=active must emit a `depth` binding"
-    );
-
-    // File route: decoded .riv contains ShaderDrawableBase::depthPropertyKey = Bool(true).
-    let decoded = decode_riv_file(&file_scene.file, &BTreeMap::new()).expect("decode riv");
-    let has_depth_true = decoded.objects.iter().any(|obj| {
-        type_symbol_for_key(obj.type_key).as_deref() == Some("ShaderDrawableBase")
-            && obj.properties.iter().any(|p| {
-                property_symbol_for_key(p.key).as_deref()
-                    == Some("ShaderDrawableBase::depthPropertyKey")
-                    && matches!(p.value, DecodedRuntimePropertyValue::Bool(true))
-            })
-    });
-    assert!(
-        has_depth_true,
-        "decoded .riv must include ShaderDrawableBase::depthPropertyKey = Bool(true)"
     );
 
     // Non-boolean `depth="yes"` is refused cleanly.
@@ -900,9 +819,6 @@ fn fs_display(in: NuxVert) -> @location(0) vec4<f32> {
 
     let (plan, _, scene) = compile_with_scene_in(&files, ASSETS, &[], "main", &HEADER)
         .expect("Tier 2 model3d presets/shadow and per-pass feedback shader must compile on command route");
-    let (_, _, file_scene) =
-        compile_with_scene_components_in_file(&files, ASSETS, &[], "main", &HEADER)
-            .expect("Tier 2 model3d presets/shadow and per-pass feedback shader must compile on file route");
 
     assert!(
         !scene.assets.iter().any(|a| matches!(a, SceneAsset::Script { .. })),
@@ -910,55 +826,35 @@ fn fs_display(in: NuxVert) -> @location(0) vec4<f32> {
     );
 
     let tables = plan.tables();
-    assert!(
-        tables.constants.iter().any(|c| {
-            c.property == 63067 && matches!(c.value, primer_plan::EngineValue::Unsigned(4))
-        }),
-        "environment=\"sunset\" must emit Uint(4) on property 63067"
-    );
-    assert!(
-        tables.constants.iter().any(|c| {
-            c.property == 63067 && matches!(c.value, primer_plan::EngineValue::Unsigned(5))
-        }),
-        "environment=\"neon\" must emit Uint(5) on property 63067"
-    );
-    assert!(
-        tables.constants.iter().any(|c| {
-            c.property == 63073 && matches!(c.value, primer_plan::EngineValue::Bool(true))
-        }),
-        "literal shadow=true must emit Bool(true) on property 63073"
-    );
-    assert!(
-        tables.bindings.iter().any(|b| tables.string(b.key) == Some("shadow")),
-        "reactive shadow=active must emit a `shadow` binding"
-    );
-
-    let decoded = decode_riv_file(&file_scene.file, &BTreeMap::new()).expect("decode riv");
     let mut saw_sunset = false;
     let mut saw_neon = false;
     let mut saw_shadow_true = false;
-    for obj in &decoded.objects {
-        if type_symbol_for_key(obj.type_key).as_deref() != Some("Model3dBase") {
+    for (row, obj) in tables.element_objects.iter().enumerate() {
+        if type_symbol_for_key(obj.kind) != Some("Model3dBase") {
             continue;
         }
-        for p in &obj.properties {
-            match (property_symbol_for_key(p.key).as_deref(), &p.value) {
-                (Some("Model3dBase::environmentPresetPropertyKey"), DecodedRuntimePropertyValue::Uint(4)) => {
+        for c in tables.constants_of(row as u32).unwrap_or_default() {
+            match (c.property, property_symbol_for_key(c.property), &c.value) {
+                (63067, Some("Model3dBase::environmentPresetPropertyKey"), EngineValue::Unsigned(4)) => {
                     saw_sunset = true;
                 }
-                (Some("Model3dBase::environmentPresetPropertyKey"), DecodedRuntimePropertyValue::Uint(5)) => {
+                (63067, Some("Model3dBase::environmentPresetPropertyKey"), EngineValue::Unsigned(5)) => {
                     saw_neon = true;
                 }
-                (Some("Model3dBase::shadowPropertyKey"), DecodedRuntimePropertyValue::Bool(true)) => {
+                (63073, Some("Model3dBase::shadowPropertyKey"), EngineValue::Bool(true)) => {
                     saw_shadow_true = true;
                 }
                 _ => {}
             }
         }
     }
-    assert!(saw_sunset, "decoded .riv must include Model3dBase environment=sunset (4)");
-    assert!(saw_neon, "decoded .riv must include Model3dBase environment=neon (5)");
-    assert!(saw_shadow_true, "decoded .riv must include Model3dBase shadow=true");
+    assert!(saw_sunset, "Model3dBase environment=sunset (4) must be emitted");
+    assert!(saw_neon, "Model3dBase environment=neon (5) must be emitted");
+    assert!(saw_shadow_true, "Model3dBase shadow=true must be emitted");
+    assert!(
+        tables.bindings.iter().any(|b| tables.string(b.key) == Some("shadow")),
+        "reactive shadow=active must emit a `shadow` binding"
+    );
 
     // Non-bool `shadow="yes"` and unknown `environment="mars"` are refused with helpful messages.
     let bad_shadow = program_shell(
@@ -1102,9 +998,6 @@ component Home
 
     let (plan, _, scene) = compile_with_scene_in(&files, &assets, &[], "main", &HEADER)
         .expect("scene3d must compile cleanly on command route");
-    let (_, _, file_scene) =
-        compile_with_scene_components_in_file(&files, &assets, &[], "main", &HEADER)
-            .expect("scene3d must compile cleanly on file route");
 
     // Verify all referenced script, model, material, effect, image, and video assets are registered.
     assert!(scene.assets.contains(&SceneAsset::Script { path: "scripts/arena.luau".to_owned() }));
@@ -1130,12 +1023,11 @@ component Home
         );
     }
 
-    // Decode .riv records and verify Scene3d, Scene3dEventSlot, ScriptInput*, and ShaderEffect records.
-    let decoded = decode_riv_file(&file_scene.file, &BTreeMap::new()).expect("decode scene3d riv");
-    let type_names: Vec<String> = decoded
-        .objects
+    // Verify Scene3d, Scene3dEventSlot, ScriptInput*, and ShaderEffect records in plan tables.
+    let type_names: Vec<&str> = tables
+        .element_objects
         .iter()
-        .filter_map(|obj| type_symbol_for_key(obj.type_key))
+        .filter_map(|obj| type_symbol_for_key(obj.kind))
         .collect();
     for expected in [
         "Scene3dBase",
@@ -1150,29 +1042,26 @@ component Home
         "ScriptInputModel3dBase",
         "ScriptInputMaterial3dBase",
         "ShaderEffectBase",
-        "ScriptAssetBase",
-        "Model3dAssetBase",
-        "ShaderAssetBase",
     ] {
         assert!(
-            type_names.iter().any(|n| n == expected),
-            "expected `{expected}` in decoded .riv records, got: {type_names:?}"
+            type_names.iter().any(|&n| n == expected),
+            "expected `{expected}` in emitted plan records, got: {type_names:?}"
         );
     }
 
-    // Verify Scene3dBase fixed settings & all 5 Scene3dEventSlot payload kinds.
+    // Verify Scene3dBase fixed settings & all Scene3dEventSlot payload kinds.
     let mut saw_tm = false;
     let mut saw_shadow = false;
     let mut saw_reduce = false;
     let mut event_slots: BTreeMap<String, u32> = BTreeMap::new();
-    for obj in &decoded.objects {
-        match type_symbol_for_key(obj.type_key).as_deref() {
+    for (row, obj) in tables.element_objects.iter().enumerate() {
+        match type_symbol_for_key(obj.kind) {
             Some("Scene3dBase") => {
-                for p in &obj.properties {
-                    match (property_symbol_for_key(p.key).as_deref(), &p.value) {
-                        (Some("Scene3dBase::toneMappingPropertyKey"), DecodedRuntimePropertyValue::Uint(1)) => saw_tm = true,
-                        (Some("Scene3dBase::shadowModePropertyKey"), DecodedRuntimePropertyValue::Uint(2)) => saw_shadow = true,
-                        (Some("Scene3dBase::reduceMotionPolicyPropertyKey"), DecodedRuntimePropertyValue::Uint(1)) => saw_reduce = true,
+                for c in tables.constants_of(row as u32).unwrap_or_default() {
+                    match (property_symbol_for_key(c.property), &c.value) {
+                        (Some("Scene3dBase::toneMappingPropertyKey"), EngineValue::Unsigned(1)) => saw_tm = true,
+                        (Some("Scene3dBase::shadowModePropertyKey"), EngineValue::Unsigned(2)) => saw_shadow = true,
+                        (Some("Scene3dBase::reduceMotionPolicyPropertyKey"), EngineValue::Unsigned(1)) => saw_reduce = true,
                         _ => {}
                     }
                 }
@@ -1180,10 +1069,12 @@ component Home
             Some("Scene3dEventSlotBase") => {
                 let mut name = String::new();
                 let mut kind = 0u32;
-                for p in &obj.properties {
-                    match (property_symbol_for_key(p.key).as_deref(), &p.value) {
-                        (Some("ComponentBase::namePropertyKey"), DecodedRuntimePropertyValue::String(s)) => name = s.clone(),
-                        (Some("Scene3dEventSlotBase::payloadKindPropertyKey"), DecodedRuntimePropertyValue::Uint(k)) => kind = *k,
+                for c in tables.constants_of(row as u32).unwrap_or_default() {
+                    match (property_symbol_for_key(c.property), &c.value) {
+                        (Some("ComponentBase::namePropertyKey"), EngineValue::Text(s)) => {
+                            name = tables.string(*s).unwrap_or_default().to_owned();
+                        }
+                        (Some("Scene3dEventSlotBase::payloadKindPropertyKey"), EngineValue::Unsigned(k)) => kind = *k,
                         _ => {}
                     }
                 }

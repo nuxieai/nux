@@ -1364,12 +1364,12 @@ impl DecodedRecordingBoard {
     }
 
     fn prop_short_name(key: u16) -> Option<String> {
-        let sym = rive_compiler_core::property_symbol_for_key(key)?;
+        let sym = primer_compile::engine_keys::property_symbol_for_key(key)?;
         sym.split("::").nth(1)?.strip_suffix("PropertyKey").map(str::to_owned)
     }
 
     fn type_name(kind: u16) -> String {
-        rive_compiler_core::type_symbol_for_key(kind).unwrap_or_default()
+        primer_compile::engine_keys::type_symbol_for_key(kind).unwrap_or_default().to_owned()
     }
 
     fn component_elements(&self) -> Vec<(primer_plan::ElementId, &primer_plan::ElementRow)> {

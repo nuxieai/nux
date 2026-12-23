@@ -31,9 +31,6 @@ path = "lib.rs"
 "unicode-properties" = { "version" = "0.1.4", "default-features" = false, "features" = ["general-category"] }
 "unicode-script" = { "version" = "0.5.8" }
 
-[dev-dependencies]
-"nux-schema" = { "path" = "../nux-schema", "default-features" = false }
-
 [target."cfg(not(all(target_arch = \"wasm32\", target_os = \"unknown\")))".dependencies]
 "libc" = { "version" = "0.2" }
 

@@ -62,7 +62,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rive_compiler_core::easing::{Easing, parse_easing};
+use nuxie_scene_compiler::easing::{Easing, parse_easing};
 
 use super::{Checker, Site};
 use super::look::Within;

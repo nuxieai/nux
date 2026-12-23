@@ -44,7 +44,6 @@ path = "lib.rs"
 "ed25519-dalek" = { "version" = "2", "default-features" = false, "features" = ["std"] }
 "nux" = { "path" = "../nux", "default-features" = false, "features" = ["scripting"] }
 "nux-render-stream" = { "path" = "../nux-render-stream" }
-"nux-schema" = { "path" = "../nux-schema", "default-features" = false }
 "serde_json" = { "version" = "1" }
 "runtime-test-support" = { "path" = "../runtime-test-support" }
 

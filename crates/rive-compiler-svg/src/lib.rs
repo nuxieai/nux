@@ -12,7 +12,7 @@ pub use number::{HeldText, held_numbers, held_path_numbers, listed_numbers, read
 mod opacity;
 mod stylesheet;
 use editable::{paint, refuse};
-use rive_compiler_core::portable_math::PortableMath;
+use nuxie_scene_compiler::portable_math::PortableMath;
 mod geometry_edit;
 pub use editable::{
     SvgArtwork, SvgCssSize, SvgElement, SvgLayer, SvgRefusal, SvgUnsupported, WalkOptions,
@@ -23,114 +23,16 @@ pub use geometry_edit::{SvgGeometryEdit, edit_geometry, svg_number, viewport_tra
 pub use gradient::{VectorGradient, VectorGradientStop};
 use std::{f64::consts::FRAC_PI_2, str::FromStr};
 
-use rive_compiler_core::{
-    COMPILER_VERSION, DependencyReason, PUBLISHED_SCENE_FORMAT_MAJOR, PUBLISHED_SCENE_FORMAT_MINOR,
-    RuntimeGraphCompileError, RuntimeGraphCompileReport, RuntimeGraphCompileSpec,
-    RuntimeGraphDependencySpec, RuntimeGraphObjectSpec, RuntimeGraphPropertySpec,
-    RuntimeGraphPropertyValueSpec, compile_runtime_graph_bundle,
-    compile_runtime_graph_bundle_verified,
-};
 use roxmltree::Node;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use svgtypes::{Color, Paint, PathParser, PathSegment, PointsParser, Transform, ViewBox};
 use thiserror::Error;
-
-pub const SVG_TO_RIVE_LOWERER_VERSION: &str = "svg-to-rive.v11";
-
-const TYPE_ARTBOARD: u16 = 1;
-const TYPE_NODE: u16 = 2;
-const TYPE_SHAPE: u16 = 3;
-const TYPE_STRAIGHT_VERTEX: u16 = 5;
-const TYPE_CUBIC_DETACHED_VERTEX: u16 = 6;
-const TYPE_POINTS_PATH: u16 = 16;
-const TYPE_SOLID_COLOR: u16 = 18;
-const TYPE_FILL: u16 = 20;
-const TYPE_BACKBOARD: u16 = 23;
-const TYPE_STROKE: u16 = 24;
-
-const PROP_COMPONENT_NAME: u16 = 4;
-const PROP_LAYOUT_WIDTH: u16 = 7;
-const PROP_LAYOUT_HEIGHT: u16 = 8;
-const PROP_PATH_FLAGS: u16 = 128;
-const PROP_PATH_IS_HOLE: u16 = 770;
-const PROP_VERTEX_X: u16 = 24;
-const PROP_VERTEX_Y: u16 = 25;
-const PROP_POINTS_PATH_IS_CLOSED: u16 = 32;
-const PROP_COLOR_VALUE: u16 = 37;
-const PROP_FILL_RULE: u16 = 40;
-const PROP_STROKE_THICKNESS: u16 = 47;
-const PROP_STROKE_CAP: u16 = 48;
-const PROP_STROKE_JOIN: u16 = 49;
-const PROP_CUBIC_DETACHED_IN_ROTATION: u16 = 84;
-const PROP_CUBIC_DETACHED_IN_DISTANCE: u16 = 85;
-const PROP_CUBIC_DETACHED_OUT_ROTATION: u16 = 86;
-const PROP_CUBIC_DETACHED_OUT_DISTANCE: u16 = 87;
 
 const DEFAULT_FILL_RULE_NON_ZERO: u32 = 0;
 const FILL_RULE_EVEN_ODD: u32 = 1;
 const DEFAULT_CURRENT_COLOR: u32 = 0xff00_0000;
-const DEFAULT_MAX_OBJECTS: usize = 8192;
-const DEFAULT_MAX_VERTICES: usize = 4096;
 const CIRCLE_KAPPA: f64 = 0.552_284_749_830_793_6;
 const TWO_PI: f64 = std::f64::consts::PI * 2.0;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SvgToRiveOptions {
-    #[serde(default = "default_artboard_name")]
-    pub artboard_name: String,
-    #[serde(default = "default_current_color")]
-    pub current_color: u32,
-    #[serde(default = "default_max_objects")]
-    pub max_objects: usize,
-    #[serde(default = "default_max_vertices")]
-    pub max_vertices: usize,
-    #[serde(default = "default_verify_roundtrip")]
-    pub verify_roundtrip: bool,
-}
-
-impl Default for SvgToRiveOptions {
-    fn default() -> Self {
-        Self {
-            artboard_name: default_artboard_name(),
-            current_color: default_current_color(),
-            max_objects: default_max_objects(),
-            max_vertices: default_max_vertices(),
-            verify_roundtrip: default_verify_roundtrip(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SvgToRiveOutput {
-    pub riv_bytes: Vec<u8>,
-    pub report: RuntimeGraphCompileReport,
-    pub metadata: SvgToRiveMetadata,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SvgRuntimeGraph {
-    pub spec: RuntimeGraphCompileSpec,
-    pub metadata: SvgToRiveMetadata,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SvgToRiveMetadata {
-    pub schema: String,
-    pub cache_key: String,
-    pub source_sha256: String,
-    pub lowerer_version: String,
-    pub compiler_version: String,
-    pub artboard_name: String,
-    pub view_box: SvgViewBox,
-    pub object_count: usize,
-    pub shape_count: usize,
-    pub vertex_count: usize,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,399 +68,6 @@ pub enum SvgToRiveError {
     InvalidPath,
     #[error("svg transform is invalid")]
     InvalidTransform,
-    #[error("{kind} limit exceeded: {actual} > {max}")]
-    LimitExceeded {
-        kind: &'static str,
-        actual: usize,
-        max: usize,
-    },
-    #[error(transparent)]
-    Compile(#[from] RuntimeGraphCompileError),
-}
-
-pub fn compile_svg_to_rive(
-    svg_markup: &str,
-    options: SvgToRiveOptions,
-) -> Result<SvgToRiveOutput, SvgToRiveError> {
-    let graph = lower_svg_to_runtime_graph(svg_markup, options.clone())?;
-    let compiled = if options.verify_roundtrip {
-        compile_runtime_graph_bundle_verified(&graph.spec)?
-    } else {
-        compile_runtime_graph_bundle(&graph.spec)?
-    };
-    Ok(SvgToRiveOutput {
-        riv_bytes: compiled.riv_bytes,
-        report: compiled.report,
-        metadata: graph.metadata,
-    })
-}
-
-pub fn lower_svg_to_runtime_graph(
-    svg_markup: &str,
-    options: SvgToRiveOptions,
-) -> Result<SvgRuntimeGraph, SvgToRiveError> {
-    let icon = parse_vector_icon(svg_markup, options.current_color)?;
-    if icon.shapes.is_empty() {
-        return Err(SvgToRiveError::UnsupportedElement);
-    }
-
-    let source_sha256 = sha256_hex(svg_markup.as_bytes());
-    let artboard_name = sanitize_artboard_name(&options.artboard_name);
-    let mut objects = base_scene_objects(&artboard_name, icon.view_box);
-    let mut vertex_count = 0usize;
-    append_icon_objects(&mut objects, &icon, &mut vertex_count);
-
-    if vertex_count > options.max_vertices {
-        return Err(SvgToRiveError::LimitExceeded {
-            kind: "vertex",
-            actual: vertex_count,
-            max: options.max_vertices,
-        });
-    }
-    if objects.len() > options.max_objects {
-        return Err(SvgToRiveError::LimitExceeded {
-            kind: "object",
-            actual: objects.len(),
-            max: options.max_objects,
-        });
-    }
-
-    if objects.iter().any(|object| object.type_key == 42) {
-        let spec = RuntimeGraphCompileSpec {
-            objects: objects.clone(),
-            ..Default::default()
-        };
-        let ids = rive_compiler_core::runtime_graph_artboard_local_object_ids_by_object_key(&spec)?;
-        for object in objects.iter_mut().filter(|object| object.type_key == 42) {
-            let source = object
-                .dependencies
-                .iter()
-                .find(|d| d.reason == DependencyReason::ExplicitReference)
-                .expect("clip has a source");
-            object
-                .properties
-                .push(uint_property(92, ids[&source.target_key]));
-        }
-    }
-    let metadata = SvgToRiveMetadata {
-        schema: "nuxie.svg-to-rive.metadata.v1".to_string(),
-        cache_key: svg_cache_key(&source_sha256, &options, &artboard_name),
-        source_sha256,
-        lowerer_version: SVG_TO_RIVE_LOWERER_VERSION.to_string(),
-        compiler_version: COMPILER_VERSION.to_string(),
-        artboard_name,
-        view_box: icon.view_box,
-        object_count: objects.len(),
-        shape_count: icon.shapes.len(),
-        vertex_count,
-    };
-
-    Ok(SvgRuntimeGraph {
-        spec: RuntimeGraphCompileSpec {
-            major_version: PUBLISHED_SCENE_FORMAT_MAJOR,
-            minor_version: PUBLISHED_SCENE_FORMAT_MINOR,
-            file_id: 1,
-            objects,
-            animation_target_bindings: Vec::new(),
-        },
-        metadata,
-    })
-}
-
-fn base_scene_objects(artboard_name: &str, view_box: SvgViewBox) -> Vec<RuntimeGraphObjectSpec> {
-    vec![
-        RuntimeGraphObjectSpec {
-            object_key: "backboard".to_string(),
-            stable_sort_key: "000_backboard".to_string(),
-            type_key: TYPE_BACKBOARD,
-            properties: Vec::new(),
-            dependencies: Vec::new(),
-        },
-        RuntimeGraphObjectSpec {
-            object_key: "artboard_icon".to_string(),
-            stable_sort_key: "100_artboard_icon".to_string(),
-            type_key: TYPE_ARTBOARD,
-            properties: vec![
-                string_property(PROP_COMPONENT_NAME, artboard_name),
-                double_property(PROP_LAYOUT_WIDTH, view_box.width),
-                double_property(PROP_LAYOUT_HEIGHT, view_box.height),
-            ],
-            dependencies: vec![parent_dependency("backboard")],
-        },
-    ]
-}
-
-fn append_icon_objects(
-    objects: &mut Vec<RuntimeGraphObjectSpec>,
-    icon: &VectorIcon,
-    vertex_count: &mut usize,
-) {
-    let root_key = "icon_root".to_string();
-    objects.push(RuntimeGraphObjectSpec {
-        object_key: root_key.clone(),
-        stable_sort_key: "200_icon_root".to_string(),
-        type_key: TYPE_NODE,
-        properties: Vec::new(),
-        dependencies: vec![parent_dependency("artboard_icon")],
-    });
-
-    for (shape_index, shape) in icon.shapes.iter().enumerate() {
-        let shape_paint_order = icon.shapes.len().saturating_sub(shape_index + 1);
-        let shape_key = format!("icon_shape/{shape_index}");
-        objects.push(RuntimeGraphObjectSpec {
-            object_key: shape_key.clone(),
-            stable_sort_key: format!("300_shape_{shape_paint_order:04}_{shape_index:04}"),
-            type_key: TYPE_SHAPE,
-            properties: Vec::new(),
-            dependencies: vec![parent_dependency(&root_key)],
-        });
-
-        for (contour_index, contour) in shape.contours.iter().enumerate() {
-            let path_key = format!("icon_path/{shape_index}/{contour_index}");
-            objects.push(RuntimeGraphObjectSpec {
-                object_key: path_key.clone(),
-                stable_sort_key: format!("400_path_{shape_index:04}_{contour_index:04}"),
-                type_key: TYPE_POINTS_PATH,
-                properties: {
-                    let mut properties = Vec::new();
-                    if contour.closed {
-                        properties.push(bool_property(PROP_POINTS_PATH_IS_CLOSED, true));
-                    }
-                    if contour.path_flags != 0 {
-                        properties.push(uint_property(PROP_PATH_FLAGS, contour.path_flags));
-                    }
-                    if contour.is_hole {
-                        properties.push(bool_property(PROP_PATH_IS_HOLE, true));
-                    }
-                    properties
-                },
-                dependencies: vec![parent_dependency(&shape_key)],
-            });
-
-            for (vertex_index, vertex) in contour.vertices.iter().enumerate() {
-                *vertex_count += 1;
-                objects.push(RuntimeGraphObjectSpec {
-                    object_key: format!("icon_vertex/{shape_index}/{contour_index}/{vertex_index}"),
-                    stable_sort_key: format!(
-                        "500_vertex_{shape_index:04}_{contour_index:04}_{vertex_index:04}"
-                    ),
-                    type_key: vertex_type_key(vertex),
-                    properties: vertex_properties(vertex),
-                    dependencies: vec![parent_dependency(&path_key)],
-                });
-            }
-        }
-
-        for (clip_index, clip) in shape.clips.iter().enumerate() {
-            let source = format!("icon_clip_source/{shape_index}/{clip_index}");
-            objects.push(RuntimeGraphObjectSpec {
-                object_key: source.clone(),
-                stable_sort_key: format!("310_clip_source_{shape_index:04}_{clip_index:04}"),
-                type_key: TYPE_SHAPE,
-                properties: Vec::new(),
-                dependencies: vec![parent_dependency(&root_key)],
-            });
-            for (contour_index, contour) in clip.contours.iter().enumerate() {
-                let path = format!("{source}/path/{contour_index}");
-                objects.push(RuntimeGraphObjectSpec {
-                    object_key: path.clone(),
-                    stable_sort_key: format!(
-                        "410_clip_path_{shape_index:04}_{clip_index:04}_{contour_index:04}"
-                    ),
-                    type_key: TYPE_POINTS_PATH,
-                    properties: vec![bool_property(PROP_POINTS_PATH_IS_CLOSED, contour.closed)],
-                    dependencies: vec![parent_dependency(&source)],
-                });
-                for (i, vertex) in contour.vertices.iter().enumerate() {
-                    *vertex_count += 1;
-                    objects.push(RuntimeGraphObjectSpec{object_key:format!("{path}/vertex/{i}"),stable_sort_key:format!("510_clip_vertex_{shape_index:04}_{clip_index:04}_{contour_index:04}_{i:04}"),type_key:vertex_type_key(vertex),properties:vertex_properties(vertex),dependencies:vec![parent_dependency(&path)]});
-                }
-            }
-            objects.push(RuntimeGraphObjectSpec {
-                object_key: format!("icon_clip/{shape_index}/{clip_index}"),
-                stable_sort_key: format!("950_clip_{shape_index:04}_{clip_index:04}"),
-                type_key: 42,
-                properties: vec![uint_property(93, clip.fill_rule)],
-                dependencies: vec![
-                    parent_dependency(&shape_key),
-                    RuntimeGraphDependencySpec {
-                        target_key: source,
-                        reason: DependencyReason::ExplicitReference,
-                    },
-                ],
-            });
-        }
-
-        if let Some(fill) = shape.fill {
-            let fill_key = format!("icon_fill/{shape_index}");
-            objects.push(RuntimeGraphObjectSpec {
-                object_key: fill_key.clone(),
-                stable_sort_key: format!("600_fill_{shape_index:04}"),
-                type_key: TYPE_FILL,
-                properties: {
-                    let mut properties = Vec::new();
-                    if shape.fill_rule != DEFAULT_FILL_RULE_NON_ZERO {
-                        properties.push(uint_property(PROP_FILL_RULE, shape.fill_rule));
-                    }
-                    properties
-                },
-                dependencies: vec![parent_dependency(&shape_key)],
-            });
-            if let Some(gradient) = &shape.fill_gradient {
-                append_gradient(
-                    objects,
-                    gradient,
-                    &fill_key,
-                    &format!("icon_fill_color/{shape_index}"),
-                    &format!("700_fill_color_{shape_index:04}"),
-                );
-            } else {
-                objects.push(RuntimeGraphObjectSpec {
-                    object_key: format!("icon_fill_color/{shape_index}"),
-                    stable_sort_key: format!("700_fill_color_{shape_index:04}"),
-                    type_key: TYPE_SOLID_COLOR,
-                    properties: vec![color_property(PROP_COLOR_VALUE, fill.color)],
-                    dependencies: vec![parent_dependency(&fill_key)],
-                });
-            }
-        }
-
-        if let Some(stroke) = shape.stroke {
-            let stroke_parent = if let Some(contours) = &shape.stroke_contours {
-                let stroke_shape = format!("icon_stroke_shape/{shape_index}");
-                objects.push(RuntimeGraphObjectSpec {
-                    object_key: stroke_shape.clone(),
-                    stable_sort_key: format!("320_stroke_shape_{shape_index:04}"),
-                    type_key: TYPE_SHAPE,
-                    properties: Vec::new(),
-                    dependencies: vec![parent_dependency(&shape_key)],
-                });
-                for (i, contour) in contours.iter().enumerate() {
-                    let path = format!("{stroke_shape}/path/{i}");
-                    objects.push(RuntimeGraphObjectSpec {
-                        object_key: path.clone(),
-                        stable_sort_key: format!("420_dash_path_{shape_index:04}_{i:04}"),
-                        type_key: TYPE_POINTS_PATH,
-                        properties: vec![bool_property(PROP_POINTS_PATH_IS_CLOSED, contour.closed)],
-                        dependencies: vec![parent_dependency(&stroke_shape)],
-                    });
-                    for (j, vertex) in contour.vertices.iter().enumerate() {
-                        *vertex_count += 1;
-                        objects.push(RuntimeGraphObjectSpec {
-                            object_key: format!("{path}/vertex/{j}"),
-                            stable_sort_key: format!(
-                                "520_dash_vertex_{shape_index:04}_{i:04}_{j:04}"
-                            ),
-                            type_key: vertex_type_key(vertex),
-                            properties: vertex_properties(vertex),
-                            dependencies: vec![parent_dependency(&path)],
-                        });
-                    }
-                }
-                stroke_shape
-            } else {
-                shape_key.clone()
-            };
-            let stroke_key = format!("icon_stroke/{shape_index}");
-            objects.push(RuntimeGraphObjectSpec {
-                object_key: stroke_key.clone(),
-                stable_sort_key: format!("800_stroke_{shape_index:04}"),
-                type_key: TYPE_STROKE,
-                properties: {
-                    let mut properties = Vec::new();
-                    if (stroke.width - 1.0).abs() > f64::EPSILON {
-                        properties.push(double_property(PROP_STROKE_THICKNESS, stroke.width));
-                    }
-                    if stroke.cap != 0 {
-                        properties.push(uint_property(PROP_STROKE_CAP, stroke.cap));
-                    }
-                    if stroke.join != 0 {
-                        properties.push(uint_property(PROP_STROKE_JOIN, stroke.join));
-                    }
-                    properties
-                },
-                dependencies: vec![parent_dependency(&stroke_parent)],
-            });
-            if let Some(gradient) = &shape.stroke_gradient {
-                append_gradient(
-                    objects,
-                    gradient,
-                    &stroke_key,
-                    &format!("icon_stroke_color/{shape_index}"),
-                    &format!("900_stroke_color_{shape_index:04}"),
-                );
-            } else {
-                objects.push(RuntimeGraphObjectSpec {
-                    object_key: format!("icon_stroke_color/{shape_index}"),
-                    stable_sort_key: format!("900_stroke_color_{shape_index:04}"),
-                    type_key: TYPE_SOLID_COLOR,
-                    properties: vec![color_property(PROP_COLOR_VALUE, stroke.color)],
-                    dependencies: vec![parent_dependency(&stroke_key)],
-                });
-            }
-        }
-    }
-}
-
-fn append_gradient(
-    objects: &mut Vec<RuntimeGraphObjectSpec>,
-    gradient: &VectorGradient,
-    parent: &str,
-    key: &str,
-    sort: &str,
-) {
-    objects.push(RuntimeGraphObjectSpec {
-        object_key: key.into(),
-        stable_sort_key: sort.into(),
-        type_key: if gradient.radial { 17 } else { 22 },
-        properties: vec![
-            double_property(42, gradient.start_x),
-            double_property(33, gradient.start_y),
-            double_property(34, gradient.end_x),
-            double_property(35, gradient.end_y),
-        ],
-        dependencies: vec![parent_dependency(parent)],
-    });
-    for (i, stop) in gradient.stops.iter().enumerate() {
-        objects.push(RuntimeGraphObjectSpec {
-            object_key: format!("{key}/stop/{i}"),
-            stable_sort_key: format!("{sort}_stop_{i:04}"),
-            type_key: 19,
-            properties: vec![
-                color_property(38, stop.color),
-                double_property(39, stop.position),
-            ],
-            dependencies: vec![parent_dependency(key)],
-        });
-    }
-}
-
-fn vertex_type_key(vertex: &VectorVertex) -> u16 {
-    if vertex_has_cubic_handles(vertex) {
-        TYPE_CUBIC_DETACHED_VERTEX
-    } else {
-        TYPE_STRAIGHT_VERTEX
-    }
-}
-
-fn vertex_has_cubic_handles(vertex: &VectorVertex) -> bool {
-    vertex.in_distance.abs() > f64::EPSILON || vertex.out_distance.abs() > f64::EPSILON
-}
-
-fn vertex_properties(vertex: &VectorVertex) -> Vec<RuntimeGraphPropertySpec> {
-    let mut properties = vec![
-        double_property(PROP_VERTEX_X, vertex.x),
-        double_property(PROP_VERTEX_Y, vertex.y),
-    ];
-    if vertex_has_cubic_handles(vertex) {
-        properties.extend([
-            double_property(PROP_CUBIC_DETACHED_IN_ROTATION, vertex.in_rotation),
-            double_property(PROP_CUBIC_DETACHED_IN_DISTANCE, vertex.in_distance),
-            double_property(PROP_CUBIC_DETACHED_OUT_ROTATION, vertex.out_rotation),
-            double_property(PROP_CUBIC_DETACHED_OUT_DISTANCE, vertex.out_distance),
-        ]);
-    }
-    properties
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1262,6 +771,10 @@ fn push_painted_shape_with_policy<'a, N: SvgElement<'a>>(
         computed_stroke,
     });
     Ok(())
+}
+
+fn vertex_has_cubic_handles(vertex: &VectorVertex) -> bool {
+    vertex.in_distance.abs() > f64::EPSILON || vertex.out_distance.abs() > f64::EPSILON
 }
 
 fn split_stroke_only_open_straight_contours(contours: Vec<VectorContour>) -> Vec<VectorContour> {
@@ -2473,48 +1986,6 @@ pub fn held_f32(value: f64) -> Option<f32> {
     Some(value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32)
 }
 
-fn parent_dependency(target_key: &str) -> RuntimeGraphDependencySpec {
-    RuntimeGraphDependencySpec {
-        target_key: target_key.to_string(),
-        reason: DependencyReason::ParentChild,
-    }
-}
-
-fn string_property(key: u16, value: impl Into<String>) -> RuntimeGraphPropertySpec {
-    RuntimeGraphPropertySpec {
-        key,
-        value: RuntimeGraphPropertyValueSpec::String(value.into()),
-    }
-}
-
-fn double_property(key: u16, value: f64) -> RuntimeGraphPropertySpec {
-    RuntimeGraphPropertySpec {
-        key,
-        value: RuntimeGraphPropertyValueSpec::Double(stored_f32(value)),
-    }
-}
-
-fn uint_property(key: u16, value: u32) -> RuntimeGraphPropertySpec {
-    RuntimeGraphPropertySpec {
-        key,
-        value: RuntimeGraphPropertyValueSpec::Uint(value),
-    }
-}
-
-fn bool_property(key: u16, value: bool) -> RuntimeGraphPropertySpec {
-    RuntimeGraphPropertySpec {
-        key,
-        value: RuntimeGraphPropertyValueSpec::Bool(value),
-    }
-}
-
-fn color_property(key: u16, value: u32) -> RuntimeGraphPropertySpec {
-    RuntimeGraphPropertySpec {
-        key,
-        value: RuntimeGraphPropertyValueSpec::Color(value),
-    }
-}
-
 /// `value` as a record stores it, held ([`held_f32`]), where it cannot be
 /// `NaN`: every value written so was held by the walk already (a shape's
 /// numbers, its stroke's width, a gradient's ends) or is worked out of
@@ -2526,136 +1997,74 @@ pub fn stored_f32(value: f64) -> f32 {
     held_f32(value).unwrap_or(0.0)
 }
 
-fn sanitize_artboard_name(value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        default_artboard_name()
-    } else {
-        trimmed.chars().take(128).collect()
-    }
-}
-
-fn svg_cache_key(source_sha256: &str, options: &SvgToRiveOptions, artboard_name: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(SVG_TO_RIVE_LOWERER_VERSION.as_bytes());
-    hasher.update([0]);
-    hasher.update(COMPILER_VERSION.as_bytes());
-    hasher.update([0]);
-    hasher.update(source_sha256.as_bytes());
-    hasher.update([0]);
-    hasher.update(artboard_name.as_bytes());
-    hasher.update([0]);
-    hasher.update(options.current_color.to_le_bytes());
-    hasher.update(options.max_objects.to_le_bytes());
-    hasher.update(options.max_vertices.to_le_bytes());
-    format!("riv-icon-{}", hex_lower(&hasher.finalize()))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex_lower(&Sha256::digest(bytes))
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(hex_digit(byte >> 4));
-        out.push(hex_digit(byte & 0x0f));
-    }
-    out
-}
-
-fn hex_digit(value: u8) -> char {
-    match value {
-        0..=9 => (b'0' + value) as char,
-        _ => (b'a' + value - 10) as char,
-    }
-}
-
-fn default_artboard_name() -> String {
-    "Icon".to_string()
-}
-
-fn default_current_color() -> u32 {
-    DEFAULT_CURRENT_COLOR
-}
-
-fn default_max_objects() -> usize {
-    DEFAULT_MAX_OBJECTS
-}
-
-fn default_max_vertices() -> usize {
-    DEFAULT_MAX_VERTICES
-}
-
-fn default_verify_roundtrip() -> bool {
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rive_compiler_core::{DecodeFieldType, DecodedRuntimePropertyValue, decode_riv_file};
-    use std::collections::BTreeMap;
+
+    fn vertex_count(icon: &VectorIcon) -> usize {
+        icon.shapes
+            .iter()
+            .flat_map(|shape| shape.contours.iter())
+            .map(|contour| contour.vertices.len())
+            .sum()
+    }
 
     #[test]
-    fn compiles_simple_current_color_icon_to_riv() {
-        let output = compile_svg_to_rive(
+    fn parses_simple_current_color_icon() {
+        let icon = parse_vector_icon(
             r##"<svg viewBox="0 0 24 24" fill="none" color="#112233">
                 <path d="M4 12 L20 12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
             </svg>"##,
-            SvgToRiveOptions::default(),
+            DEFAULT_CURRENT_COLOR,
         )
-        .expect("icon should compile");
+        .expect("icon should parse");
 
-        assert!(!output.riv_bytes.is_empty());
-        assert_eq!(&output.riv_bytes[..6], b"RIVE\x07\x03");
-        assert_eq!(PUBLISHED_SCENE_FORMAT_MAJOR, 7);
-        assert_eq!(PUBLISHED_SCENE_FORMAT_MINOR, 3);
-        assert_eq!(output.report.major_version, PUBLISHED_SCENE_FORMAT_MAJOR);
-        assert_eq!(output.report.minor_version, PUBLISHED_SCENE_FORMAT_MINOR);
-        assert_eq!(output.metadata.lowerer_version, "svg-to-rive.v11");
-        assert_eq!(output.metadata.artboard_name, "Icon");
-        assert_eq!(output.metadata.view_box.width, 24.0);
-        assert_eq!(output.metadata.shape_count, 1);
-        assert_eq!(output.metadata.vertex_count, 2);
+        assert_eq!(icon.view_box.width, 24.0);
+        assert_eq!(icon.view_box.height, 24.0);
+        assert_eq!(icon.shapes.len(), 1);
+        assert_eq!(vertex_count(&icon), 2);
+        let stroke = icon.shapes[0].stroke.expect("stroke");
+        assert_eq!(stroke.color, 0xff11_2233);
+        assert_eq!(stroke.width, 2.0);
+        assert_eq!(stroke.cap, 1);
     }
 
     #[test]
     fn lowers_circle_to_cubic_vertices() {
-        let graph = lower_svg_to_runtime_graph(
+        let icon = parse_vector_icon(
             r##"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#ff0000"/></svg>"##,
-            SvgToRiveOptions::default(),
+            DEFAULT_CURRENT_COLOR,
         )
-        .expect("icon should lower");
+        .expect("icon should parse");
 
-        assert_eq!(graph.metadata.vertex_count, 5);
+        assert_eq!(vertex_count(&icon), 5);
         assert!(
-            graph
-                .spec
-                .objects
+            icon.shapes[0]
+                .contours
                 .iter()
-                .any(|object| object.type_key == TYPE_CUBIC_DETACHED_VERTEX)
+                .flat_map(|contour| contour.vertices.iter())
+                .any(vertex_has_cubic_handles)
         );
     }
 
     #[test]
     fn lowers_path_arcs_to_cubic_vertices() {
-        let graph = lower_svg_to_runtime_graph(
+        let icon = parse_vector_icon(
             r##"<svg viewBox="0 0 24 24" fill="none">
                 <path d="M12 2 A10 10 0 1 0 12 22" stroke="#000" stroke-width="2"/>
             </svg>"##,
-            SvgToRiveOptions::default(),
+            DEFAULT_CURRENT_COLOR,
         )
         .expect("arcs should lower to cubic vertices");
 
-        assert_eq!(graph.metadata.shape_count, 1);
-        assert_eq!(graph.metadata.vertex_count, 3);
+        assert_eq!(icon.shapes.len(), 1);
+        assert_eq!(vertex_count(&icon), 3);
         assert!(
-            graph
-                .spec
-                .objects
+            icon.shapes[0]
+                .contours
                 .iter()
-                .any(|object| object.type_key == TYPE_CUBIC_DETACHED_VERTEX)
+                .flat_map(|contour| contour.vertices.iter())
+                .any(vertex_has_cubic_handles)
         );
     }
 
@@ -2674,41 +2083,33 @@ mod tests {
 
     #[test]
     fn lowers_zero_radius_arc_to_line() {
-        let graph = lower_svg_to_runtime_graph(
+        let icon = parse_vector_icon(
             r##"<svg viewBox="0 0 24 24" fill="none">
                 <path d="M4 4 A0 10 0 0 1 20 20" stroke="#000" stroke-width="2"/>
             </svg>"##,
-            SvgToRiveOptions::default(),
+            DEFAULT_CURRENT_COLOR,
         )
         .expect("zero radius arcs should lower to line-compatible cubic vertices");
 
-        assert_eq!(graph.metadata.vertex_count, 2);
+        assert_eq!(vertex_count(&icon), 2);
     }
 
     #[test]
     fn lowers_inherited_parent_fill_paint() {
-        let graph = lower_svg_to_runtime_graph(
+        let icon = parse_vector_icon(
             r##"<svg viewBox="0 0 24 24" fill="none">
                 <g fill="#ff0000">
                     <path fill="inherit" d="M4 4 H20 V20 H4 Z"/>
                 </g>
             </svg>"##,
-            SvgToRiveOptions::default(),
+            DEFAULT_CURRENT_COLOR,
         )
-        .expect("inherited fill should lower");
+        .expect("inherited fill should parse");
 
-        let fill_colors: Vec<_> = graph
-            .spec
-            .objects
+        let fill_colors: Vec<_> = icon
+            .shapes
             .iter()
-            .filter(|object| object.type_key == TYPE_SOLID_COLOR)
-            .flat_map(|object| object.properties.iter())
-            .filter_map(|property| match &property.value {
-                RuntimeGraphPropertyValueSpec::Color(color) if property.key == PROP_COLOR_VALUE => {
-                    Some(*color)
-                }
-                _ => None,
-            })
+            .filter_map(|shape| shape.fill.map(|fill| fill.color))
             .collect();
 
         assert_eq!(fill_colors, vec![0xffff_0000]);
@@ -2716,68 +2117,40 @@ mod tests {
 
     #[test]
     fn lowers_inherited_parent_none_fill() {
-        let graph = lower_svg_to_runtime_graph(
+        let icon = parse_vector_icon(
             r##"<svg viewBox="0 0 24 24" fill="none" stroke="#123456">
                 <path fill="inherit" stroke="inherit" d="M4 12 H20"/>
             </svg>"##,
-            SvgToRiveOptions::default(),
+            DEFAULT_CURRENT_COLOR,
         )
-        .expect("inherited none fill should lower");
+        .expect("inherited none fill should parse");
 
-        assert!(
-            !graph
-                .spec
-                .objects
-                .iter()
-                .any(|object| object.type_key == TYPE_FILL)
-        );
-        assert!(
-            graph
-                .spec
-                .objects
-                .iter()
-                .any(|object| object.type_key == TYPE_STROKE)
-        );
+        assert!(icon.shapes[0].fill.is_none());
+        assert!(icon.shapes[0].stroke.is_some());
     }
 
     #[test]
     fn lowers_scaled_stroke_width() {
-        let graph = lower_svg_to_runtime_graph(
+        let icon = parse_vector_icon(
             r##"<svg viewBox="0 0 24 24" fill="none">
                 <g transform="scale(2)">
                     <path d="M4 6 H10" stroke="#000" stroke-width="1"/>
                 </g>
             </svg>"##,
-            SvgToRiveOptions::default(),
+            DEFAULT_CURRENT_COLOR,
         )
-        .expect("scaled stroke should lower");
+        .expect("scaled stroke should parse");
 
-        let stroke_width = graph
-            .spec
-            .objects
-            .iter()
-            .find(|object| object.type_key == TYPE_STROKE)
-            .and_then(|object| {
-                object
-                    .properties
-                    .iter()
-                    .find(|property| property.key == PROP_STROKE_THICKNESS)
-            })
-            .map(|property| &property.value);
-
-        assert_eq!(
-            stroke_width,
-            Some(&RuntimeGraphPropertyValueSpec::Double(2.0))
-        );
+        assert_eq!(icon.shapes[0].stroke.map(|stroke| stroke.width), Some(2.0));
     }
 
     #[test]
     fn rejects_inline_unsupported_effects() {
-        let result = lower_svg_to_runtime_graph(
+        let result = parse_vector_icon(
             r##"<svg viewBox="0 0 24 24">
                 <path style="clip-path:url(#clip)" d="M4 4 H20 V20 H4 Z" fill="#000"/>
             </svg>"##,
-            SvgToRiveOptions::default(),
+            DEFAULT_CURRENT_COLOR,
         );
 
         assert!(matches!(
@@ -2791,7 +2164,7 @@ mod tests {
 
     #[test]
     fn resolves_paint_servers_before_their_solid_fallbacks() {
-        let result = lower_svg_to_runtime_graph(
+        let icon = parse_vector_icon(
             r##"<svg viewBox="0 0 24 24">
                 <defs>
                     <linearGradient id="grad">
@@ -2801,102 +2174,55 @@ mod tests {
                 </defs>
                 <path fill="url(#grad) #000" d="M4 4 H20 V20 H4 Z"/>
             </svg>"##,
-            SvgToRiveOptions::default(),
-        );
+            DEFAULT_CURRENT_COLOR,
+        )
+        .expect("gradient paint server should parse");
 
-        let graph = result.unwrap();
-        assert!(
-            graph
-                .spec
-                .objects
-                .iter()
-                .any(|object| object.type_key == 22)
-        );
-        assert!(
-            !graph
-                .spec
-                .objects
-                .iter()
-                .any(|object| object.type_key == 18)
-        );
+        let gradient = icon.shapes[0]
+            .fill_gradient
+            .as_ref()
+            .expect("linear gradient should resolve");
+        assert!(!gradient.radial);
+        assert_eq!(gradient.stops.len(), 2);
     }
 
     #[test]
     fn lowers_even_odd_fill_without_inventing_holes() {
-        let graph = lower_svg_to_runtime_graph(
+        let icon = parse_vector_icon(
             r##"<svg viewBox="0 0 24 24">
                 <path fill="#000" fill-rule="evenodd" d="M2 2 H22 V22 H2 Z M8 8 H16 V16 H8"/>
             </svg>"##,
-            SvgToRiveOptions::default(),
+            DEFAULT_CURRENT_COLOR,
         )
-        .expect("evenodd compound path should lower");
+        .expect("evenodd compound path should parse");
 
-        let fill_rule = graph
-            .spec
-            .objects
-            .iter()
-            .find(|object| object.type_key == TYPE_FILL)
-            .and_then(|object| {
-                object
-                    .properties
-                    .iter()
-                    .find(|property| property.key == PROP_FILL_RULE)
-            })
-            .map(|property| &property.value);
-        assert_eq!(
-            fill_rule,
-            Some(&RuntimeGraphPropertyValueSpec::Uint(FILL_RULE_EVEN_ODD))
+        assert_eq!(icon.shapes[0].fill_rule, FILL_RULE_EVEN_ODD);
+        assert!(
+            icon.shapes[0]
+                .contours
+                .iter()
+                .all(|contour| !contour.is_hole)
         );
-
-        let hole_paths = graph
-            .spec
-            .objects
-            .iter()
-            .filter(|object| object.type_key == TYPE_POINTS_PATH)
-            .filter(|object| {
-                object.properties.iter().any(|property| {
-                    property.key == PROP_PATH_IS_HOLE
-                        && property.value == RuntimeGraphPropertyValueSpec::Bool(true)
-                })
-            })
-            .count();
-        assert_eq!(hole_paths, 0);
     }
 
     #[test]
-    fn compiles_polyline_as_open_points_path() {
-        let output = compile_svg_to_rive(
+    fn parses_polyline_as_open_contours() {
+        let icon = parse_vector_icon(
             r##"<svg viewBox="0 0 24 24" fill="none">
                 <polyline points="4,13 9,18 20,6" stroke="#10b981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>"##,
-            SvgToRiveOptions::default(),
+            DEFAULT_CURRENT_COLOR,
         )
-        .expect("polyline should compile");
-        let mut fallback = BTreeMap::new();
-        fallback.insert(PROP_POINTS_PATH_IS_CLOSED, DecodeFieldType::Bool);
-        let decoded = decode_riv_file(&output.riv_bytes, &fallback).expect("riv should decode");
-        let points_paths: Vec<_> = decoded
-            .objects
-            .iter()
-            .filter(|object| object.type_key == TYPE_POINTS_PATH)
-            .collect();
-        assert_eq!(
-            points_paths.len(),
-            2,
-            "stroke-only open polylines should lower to one path per segment"
-        );
-        let is_closed = points_paths[0]
-            .properties
-            .iter()
-            .find(|property| property.key == PROP_POINTS_PATH_IS_CLOSED)
-            .map(|property| &property.value);
+        .expect("polyline should parse");
 
+        assert_eq!(
+            icon.shapes[0].contours.len(),
+            2,
+            "stroke-only open polylines should lower to one contour per segment"
+        );
         assert!(
-            matches!(
-                is_closed,
-                None | Some(DecodedRuntimePropertyValue::Bool(false))
-            ),
-            "polyline points path must not serialize as closed: {is_closed:?}"
+            icon.shapes[0].contours.iter().all(|contour| !contour.closed),
+            "polyline contours must stay open"
         );
     }
 }

@@ -1,4 +1,4 @@
-.PHONY: rust-sources-fresh rust-runner-provenance-test runtime-differential-report-test fixtures schema check test inspect cpp-probe cpp-probe-scripted blob-differential cpp-atlas-mask-oracle cpp-atlas-mask-oracle-preflight golden-runner scripted-golden-runner cpp-oracle-workspace-tests renderer-replay renderer-references renderer-shaders-check renderer-decoder-oracle renderer-rust-replay-release renderer-metal-reference-bootstrap renderer-metal-reference-replay renderer-metal-reference-check renderer-metal-oracle-tracers renderer-metal-atomic-oracle-tracer renderer-native-metal-tracer-binary ore-metal-binding-witness ore-metal-authenticated-gpu-canvas renderer-dawn-reference-bootstrap renderer-dawn-reference-replay renderer-dawn-reference-check renderer-dawn-live-reference-bootstrap renderer-dawn-live-reference-replay renderer-dawn-live-reference-check renderer-golden-same-runner renderer-stub-baseline perf-compare perf-corpus perf-corpus-check perf-runtime-ref-check perf-hot-loop perf-json perf-gate-measure perf-gate perf-gate-tighten capi-smoke nux-capi-layout-contract nux-capi-surface-contract nux-capi-distribution-contract-test nux-capi-distribution-contract-gate nux-capi-pr-gate nux-capi-distribution-plan nux-capi-xcframeworks nux-capi-android-contract-test nux-capi-android-plan nux-capi-android crate-seams-baseline-check crate-seams-browser-check crate-seams-apple-check crate-seams-full-check
+.PHONY: rust-sources-fresh rust-runner-provenance-test runtime-differential-report-test fixtures check test inspect cpp-probe cpp-probe-scripted blob-differential cpp-atlas-mask-oracle cpp-atlas-mask-oracle-preflight golden-runner scripted-golden-runner cpp-oracle-workspace-tests renderer-replay renderer-references renderer-shaders-check renderer-decoder-oracle renderer-rust-replay-release renderer-metal-reference-bootstrap renderer-metal-reference-replay renderer-metal-reference-check renderer-metal-oracle-tracers renderer-metal-atomic-oracle-tracer renderer-native-metal-tracer-binary ore-metal-binding-witness ore-metal-authenticated-gpu-canvas renderer-dawn-reference-bootstrap renderer-dawn-reference-replay renderer-dawn-reference-check renderer-dawn-live-reference-bootstrap renderer-dawn-live-reference-replay renderer-dawn-live-reference-check renderer-golden-same-runner renderer-stub-baseline perf-compare perf-corpus perf-corpus-check perf-runtime-ref-check perf-hot-loop perf-json perf-gate-measure perf-gate perf-gate-tighten capi-smoke nux-capi-layout-contract nux-capi-surface-contract nux-capi-distribution-contract-test nux-capi-distribution-contract-gate nux-capi-pr-gate nux-capi-distribution-plan nux-capi-xcframeworks nux-capi-android-contract-test nux-capi-android-plan nux-capi-android crate-seams-baseline-check crate-seams-browser-check crate-seams-apple-check crate-seams-full-check
 .PHONY: runtime-source-correspondence-check renderer-shader-authority renderer-shader-authority-check
 .PHONY: renderer-metal-msaa-contract renderer-metal-msaa-probe renderer-metal-cpp-parity renderer-metal-wgpu-diagnostic renderer-metal-wgpu-parity
 .PHONY: renderer-native-metal-replay
@@ -152,22 +152,6 @@ RUST_BUILD ?= python3 "$(CURDIR)/tools/bazel/runtime.py"
 
 fixtures:
 	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" tools/fetch-test-assets.sh
-
-# The immutable last-public defs are reconciled with current generated C++
-# authority before applying definitions ported ahead of the sequential sync.
-SCHEMA_OVERLAY_DIR ?= $(CURDIR)/defs/upstream-overlay
-SCHEMA_RECONCILIATION_DIR ?= $(CURDIR)/defs/upstream-reconciliation
-
-schema:
-	@test "$$(git -C "$(RIVE_RUNTIME_DIR)" rev-parse HEAD)" = "$(RIVE_RUNTIME_REF)" || { echo "schema requires the pinned RIVE_RUNTIME_REF checkout" >&2; exit 1; }
-	$(RUST_BUILD) run -p nux-codegen -- changed-callbacks --headers "$(RIVE_RUNTIME_DIR)/include/rive/generated" --out crates/nux-schema/src/generated/changed_callbacks.rs
-	@defs="$$(mktemp -d)"; \
-	cp -R "$(DEFS_DIR)/." "$$defs/" && \
-	cp -R "$(SCHEMA_RECONCILIATION_DIR)/." "$$defs/" && \
-	cp -R "$(SCHEMA_OVERLAY_DIR)/." "$$defs/" && \
-	$(RUST_BUILD) run -p nux-codegen -- --defs "$$defs" --out crates/nux-schema/src/generated/schema.rs; \
-	status=$$?; rm -rf "$$defs"; exit $$status
-	cargo fmt --all
 
 .PHONY: fmt fmt-check
 # Keep formatting rooted at the current workspace so linked worktrees use the
@@ -375,7 +359,7 @@ runtime-abort-gate:
 # Library targets only (src/); deliberately NOT tests and NOT tools/.
 # NOTE: `$(RUST_BUILD) clippy -- -D lint` is not used because trailing flags
 # leak to dependency crates; the per-crate lints tables scope correctly.
-LINT_GATE_DENY_CRATES = nux nux-schema nux-image-codec nux-apple-product-extension nux-project-data nux-sriv nux-video-host nux-capi nux-luau-common nux-luau-bytecode nux-luau-ast nux-luau-compiler nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
+LINT_GATE_DENY_CRATES = nux nux-image-codec nux-apple-product-extension nux-project-data nux-sriv nux-video-host nux-capi nux-luau-common nux-luau-bytecode nux-luau-ast nux-luau-compiler nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
 LINT_GATE_WARN_CRATES = nux-engine nux-model3d nux-render-api nux-kernels nux-ore-metal nux-renderer
 
 .PHONY: lint-gate lint-gate-android

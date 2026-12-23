@@ -1,5 +1,4 @@
-use rive_compiler_core::RuntimeGraphPropertyValueSpec;
-use rive_compiler_svg::{lower_svg_to_runtime_graph, parse_vector_icon, SvgToRiveOptions};
+use rive_compiler_svg::parse_vector_icon;
 
 #[test]
 fn paint_opacity_overrides_inherited_values() {
@@ -33,21 +32,10 @@ fn inverse_scales_preserve_stroke_width() {
 }
 
 #[test]
-fn evenodd_remains_semantic_in_vector_and_scene() {
+fn evenodd_remains_semantic_in_vector_icon() {
     let svg = include_str!("fixtures/intersecting-evenodd.svg");
     let icon = parse_vector_icon(svg, 0xff000000).unwrap();
     assert_eq!(icon.shapes[0].fill_rule, 1);
-    let graph = lower_svg_to_runtime_graph(svg, SvgToRiveOptions::default()).unwrap();
-    let fill = graph
-        .spec
-        .objects
-        .iter()
-        .find(|o| o.type_key == 20)
-        .unwrap();
-    assert_eq!(
-        fill.properties.iter().find(|p| p.key == 40).unwrap().value,
-        RuntimeGraphPropertyValueSpec::Uint(1)
-    );
 }
 
 #[test]
@@ -120,35 +108,7 @@ fn unsupported_features_report_location_without_source_payload() {
 }
 
 #[test]
-fn cache_identity_is_deterministic_and_retires_v9_outputs() {
-    let svg = include_str!("fixtures/nonzero.svg");
-    let options = SvgToRiveOptions::default();
-    let first = lower_svg_to_runtime_graph(svg, options.clone())
-        .unwrap()
-        .metadata;
-    let again = lower_svg_to_runtime_graph(svg, options.clone())
-        .unwrap()
-        .metadata;
-    assert_eq!(first.cache_key, again.cache_key);
-    // Recorded v9 key for this source/options on the supported 64-bit worker host.
-    assert_ne!(
-        first.cache_key,
-        "riv-icon-3b9ed7ce61d52d191d3643e645a7236b44e237f7bf3d9855e1b5fd7bd780bf90"
-    );
-    assert_ne!(first.lowerer_version, "svg-to-rive.v9");
-    let recolored = lower_svg_to_runtime_graph(
-        svg,
-        SvgToRiveOptions {
-            current_color: 0xff123456,
-            ..options
-        },
-    )
-    .unwrap();
-    assert_ne!(first.cache_key, recolored.metadata.cache_key);
-}
-
-#[test]
-fn svg_artwork_gradients_compile_as_native_paint() {
+fn svg_artwork_gradients_parse_as_native_paint() {
     let svg = r##"<svg viewBox="0 0 100 100"><defs>
       <linearGradient id="base"><stop stop-color="#ff0000"/><stop offset="100%" stop-color="#0000ff" stop-opacity=".5"/></linearGradient>
       <linearGradient id="paint" href="#base" gradientUnits="userSpaceOnUse" x1="10" x2="90" gradientTransform="translate(0 5)"/>
@@ -158,77 +118,32 @@ fn svg_artwork_gradients_compile_as_native_paint() {
     let imported =
         rive_compiler_svg::walk_editable_svg(document.root_element(), 0xff000000).unwrap();
     assert_eq!(imported.layers.len(), 1);
-    let output = rive_compiler_svg::compile_svg_to_rive(svg, SvgToRiveOptions::default()).unwrap();
-    let decoded =
-        rive_compiler_core::decode_riv_file(&output.riv_bytes, &Default::default()).unwrap();
-    assert!(decoded.objects.iter().any(|o| o.type_key == 22));
-    assert!(decoded.objects.iter().any(|o| o.type_key == 17));
-    assert_eq!(
-        decoded.objects.iter().filter(|o| o.type_key == 19).count(),
-        4
-    );
+    let icon = parse_vector_icon(svg, 0xff000000).unwrap();
+    let fill_grad = icon.shapes[0].fill_gradient.as_ref().unwrap();
+    let stroke_grad = icon.shapes[0].stroke_gradient.as_ref().unwrap();
+    assert!(!fill_grad.radial);
+    assert!(stroke_grad.radial);
+    assert_eq!(fill_grad.stops.len() + stroke_grad.stops.len(), 4);
 }
 
 #[test]
 fn gradient_affine_coordinates_and_spread_match_svg_scalar_fields() {
     let svg = r##"<svg viewBox="0 0 200 200"><defs><linearGradient id="ink" gradientUnits="userSpaceOnUse" x2="100" y2="100"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs><rect width="100" height="100" transform="scale(2 1)" fill="url(#ink)"/></svg>"##;
-    let graph = lower_svg_to_runtime_graph(svg, Default::default()).unwrap();
-    let gradient = graph
-        .spec
-        .objects
-        .iter()
-        .find(|o| o.type_key == 22)
-        .unwrap();
+    let icon = parse_vector_icon(svg, 0xff000000).unwrap();
+    let gradient = icon.shapes[0].fill_gradient.as_ref().unwrap();
+    assert!(!gradient.radial);
     // t=(x/2+y)/200, so the transformed gradient vector is (80,160).
-    for (key, expected) in [(34, 80.0), (35, 160.0)] {
-        assert_eq!(
-            gradient
-                .properties
-                .iter()
-                .find(|p| p.key == key)
-                .unwrap()
-                .value,
-            RuntimeGraphPropertyValueSpec::Double(expected)
-        );
-    }
+    assert_eq!(gradient.end_x as f32, 80.0);
+    assert_eq!(gradient.end_y as f32, 160.0);
     for spread in ["repeat", "reflect"] {
         let svg = format!(
             r##"<svg viewBox="-10 0 40 20"><defs><linearGradient id="ink" gradientUnits="userSpaceOnUse" x2="10" spreadMethod="{spread}"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs><rect x="-10" y="5" width="40" height="10" fill="url(#ink)"/></svg>"##
         );
-        let graph = lower_svg_to_runtime_graph(&svg, Default::default()).unwrap();
-        let gradient = graph
-            .spec
-            .objects
-            .iter()
-            .find(|o| o.type_key == 22)
-            .unwrap();
-        assert_eq!(
-            gradient
-                .properties
-                .iter()
-                .find(|p| p.key == 42)
-                .unwrap()
-                .value,
-            RuntimeGraphPropertyValueSpec::Double(0.0)
-        );
-        assert_eq!(
-            gradient
-                .properties
-                .iter()
-                .find(|p| p.key == 34)
-                .unwrap()
-                .value,
-            RuntimeGraphPropertyValueSpec::Double(40.0)
-        );
-        assert_eq!(
-            graph
-                .spec
-                .objects
-                .iter()
-                .filter(|o| o.type_key == 19)
-                .count(),
-            8
-        );
+        let icon = parse_vector_icon(&svg, 0xff000000).unwrap();
+        let gradient = icon.shapes[0].fill_gradient.as_ref().unwrap();
+        assert_eq!(gradient.start_x as f32, 0.0);
+        assert_eq!(gradient.end_x as f32, 40.0);
+        assert_eq!(gradient.stops.len(), 8);
     }
 }
 
@@ -240,9 +155,8 @@ fn real_export_and_local_use_artwork_import_without_images() {
     ] {
         let document = roxmltree::Document::parse(svg).unwrap();
         rive_compiler_svg::walk_editable_svg(document.root_element(), 0xff000000).unwrap();
-        let graph = lower_svg_to_runtime_graph(svg, Default::default()).unwrap();
-        assert!(graph.metadata.shape_count >= 2);
-        assert!(!graph.spec.objects.iter().any(|o| o.type_key == 100));
+        let icon = parse_vector_icon(svg, 0xff000000).unwrap();
+        assert!(icon.shapes.len() >= 2);
     }
 }
 
@@ -264,18 +178,12 @@ fn xml_stylesheet_artwork_uses_the_same_presentation_cascade() {
 }
 
 #[test]
-fn native_svg_clip_references_use_artboard_local_shape_ids() {
-    let svg="<svg viewBox='0 0 100 100'><defs><clipPath id='cut'><circle cx='50' cy='50' r='30'/></clipPath></defs><rect width='100' height='100' fill='red' clip-path='url(#cut)'/></svg>";
-    let output = rive_compiler_svg::compile_svg_to_rive(svg, Default::default()).unwrap();
-    let decoded =
-        rive_compiler_core::decode_riv_file(&output.riv_bytes, &Default::default()).unwrap();
-    let clip = decoded.objects.iter().find(|o| o.type_key == 42).unwrap();
-    let source = clip.properties.iter().find(|p| p.key == 92).unwrap();
-    let rive_compiler_core::DecodedRuntimePropertyValue::Uint(id) = source.value else {
-        panic!("clip source is an id")
-    };
-    assert!(id > 0);
-    assert_eq!(decoded.objects[id as usize + 1].type_key, 3);
+fn native_svg_clips_preserve_clip_contours() {
+    let svg = "<svg viewBox='0 0 100 100'><defs><clipPath id='cut'><circle cx='50' cy='50' r='30'/></clipPath></defs><rect width='100' height='100' fill='red' clip-path='url(#cut)'/></svg>";
+    let icon = parse_vector_icon(svg, 0xff000000).unwrap();
+    assert_eq!(icon.shapes.len(), 1);
+    assert_eq!(icon.shapes[0].clips.len(), 1);
+    assert!(!icon.shapes[0].clips[0].contours.is_empty());
 }
 
 #[test]
@@ -296,7 +204,6 @@ fn svg_dashes_keep_native_curve_handles_and_reset_each_subpath() {
         .iter()
         .flat_map(|p| &p.vertices)
         .any(|v| v.in_distance > 0.0 || v.out_distance > 0.0));
-    rive_compiler_svg::compile_svg_to_rive(svg, Default::default()).unwrap();
 }
 
 #[test]

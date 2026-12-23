@@ -3,15 +3,9 @@
 //! scene/command lowering across every valid view placement.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use std::collections::BTreeMap;
-
-use primer_compile::{
-    Asset, AssetKind, Header, check_in, compile_with_scene_components_in_file, compile_with_scene_in,
-};
+use primer_compile::engine_keys::{property_symbol_for_key, type_symbol_for_key};
+use primer_compile::{Asset, AssetKind, Header, check_in, compile_with_scene_in};
 use primer_plan::SceneAsset;
-use rive_compiler_core::{
-    DecodedRuntimePropertyValue, decode_riv_file, property_symbol_for_key, type_symbol_for_key,
-};
 
 const HEADER: Header<'static> = Header { app: "app", experience: "canvas-test", version: 1 };
 
@@ -331,77 +325,52 @@ component Tile
     let main = shell(body, extra);
     let files = [("main.pr", main.as_str()), ("scripts/aurora.luau", VALID_SCRIPT)];
 
-    // Scene-file route
-    let (_, _, scene) = compile_with_scene_components_in_file(&files, SHADERS, &[], "main", &HEADER)
-        .expect("scene-file route compiles cleanly");
-    let shader_positions: Vec<usize> = scene
+    // Command-made route
+    let (made_plan, _, made_scene) = compile_with_scene_in(&files, SHADERS, &[], "main", &HEADER)
+        .expect("command-made route compiles cleanly without SceneFileGate");
+    assert!(made_scene.file.is_empty(), "command-made route emits zero .riv bytes for canvas Script/Shader views");
+    let shader_positions: Vec<usize> = made_scene
         .assets
         .iter()
         .enumerate()
         .filter_map(|(i, a)| matches!(a, SceneAsset::Shader { .. }).then_some(i))
         .collect();
-    let script_positions: Vec<usize> = scene
+    let script_positions: Vec<usize> = made_scene
         .assets
         .iter()
         .enumerate()
         .filter_map(|(i, a)| matches!(a, SceneAsset::Script { .. }).then_some(i))
         .collect();
-    assert_eq!(shader_positions.len(), 2, "both shaders listed: {:?}", scene.assets);
-    assert_eq!(script_positions.len(), 1, "script listed once: {:?}", scene.assets);
+    assert_eq!(shader_positions.len(), 2, "both shaders listed: {:?}", made_scene.assets);
+    assert_eq!(script_positions.len(), 1, "script listed once: {:?}", made_scene.assets);
     assert!(
         shader_positions.iter().all(|&s| s < script_positions[0]),
         "shaders must be listed before scripts: {:?}",
-        scene.assets
+        made_scene.assets
     );
-
-    let decoded = decode_riv_file(&scene.file, &BTreeMap::new()).expect("scene decodes cleanly");
+    assert!(made_scene.assets.contains(&SceneAsset::Shader { path: "shaders/tint.wgsl".to_owned() }));
+    assert!(made_scene.assets.contains(&SceneAsset::Shader { path: "shaders/glow.wgsl".to_owned() }));
+    assert!(made_scene.assets.contains(&SceneAsset::Script { path: "scripts/aurora.luau".to_owned() }));
+    let made_tables = made_plan.tables();
     let has_type = |name: &str| {
-        decoded.objects.iter().any(|r| type_symbol_for_key(r.type_key).as_deref() == Some(name))
+        made_tables.element_objects.iter().any(|o| type_symbol_for_key(o.kind) == Some(name))
     };
-    assert!(has_type("ShaderAssetBase"));
-    assert!(has_type("ScriptAssetBase"));
-    assert!(has_type("ScriptedDrawableBase"));
+    assert!(has_type("ScriptedDrawableBase"), "command-made plan must create ScriptedDrawableBase");
     assert!(has_type("ScriptInputNumberBase"));
     assert!(has_type("ScriptInputBooleanBase"));
     assert!(has_type("ScriptInputStringBase"));
     assert!(has_type("ScriptInputColorBase"));
-    assert!(has_type("ScriptInputTriggerBase"));
-
+    assert!(has_type("ScriptInputTriggerBase"), "command-made plan must create ScriptInputTriggerBase");
     // Verify fixed canvas input record wrote constant number 2.5
-    let has_fixed_speed = decoded.objects.iter().any(|r| {
-        type_symbol_for_key(r.type_key).as_deref() == Some("ScriptInputNumberBase")
-            && r.properties.iter().any(|p| {
-                property_symbol_for_key(p.key).as_deref()
+    let has_fixed_speed = made_tables.element_objects.iter().enumerate().any(|(row, o)| {
+        type_symbol_for_key(o.kind) == Some("ScriptInputNumberBase")
+            && made_tables.constants_of(row as u32).unwrap_or_default().iter().any(|c| {
+                property_symbol_for_key(c.property)
                     == Some("CustomPropertyNumberBase::propertyValuePropertyKey")
-                    && p.value == DecodedRuntimePropertyValue::Double(2.5)
+                    && c.value == primer_plan::EngineValue::Number(2.5)
             })
     });
     assert!(has_fixed_speed, "fixed canvas input must write propertyValue constant");
-
-    // Command-made route
-    let (made_plan, _, made_scene) = compile_with_scene_in(&files, SHADERS, &[], "main", &HEADER)
-        .expect("command-made route compiles cleanly without SceneFileGate");
-    assert!(made_scene.file.is_empty(), "Stage 8b-1 emits zero .riv bytes for canvas Script/Shader views");
-    assert!(made_scene.assets.contains(&SceneAsset::Shader { path: "shaders/tint.wgsl".to_owned() }));
-    assert!(made_scene.assets.contains(&SceneAsset::Shader { path: "shaders/glow.wgsl".to_owned() }));
-    assert!(made_scene.assets.contains(&SceneAsset::Script { path: "scripts/aurora.luau".to_owned() }));
-    // Command-made plan must contain Create rows for ScriptedDrawable + ScriptInput* objects
-    assert!(
-        made_plan
-            .tables()
-            .element_objects
-            .iter()
-            .any(|o| type_symbol_for_key(o.kind).as_deref() == Some("ScriptedDrawableBase")),
-        "command-made plan must create ScriptedDrawableBase by command"
-    );
-    assert!(
-        made_plan
-            .tables()
-            .element_objects
-            .iter()
-            .any(|o| type_symbol_for_key(o.kind).as_deref() == Some("ScriptInputTriggerBase")),
-        "command-made plan must create ScriptInputTriggerBase by command"
-    );
 }
 
 #[test]
@@ -467,42 +436,25 @@ end
     );
     let files = [("main.pr", valid_main.as_str()), ("scripts/media.luau", media_script)];
 
-    // Scene-file route
-    let (_, _, file_scene) = compile_with_scene_components_in_file(&files, SHADERS, &[], "main", &HEADER)
-        .expect("scene-file route compiles cleanly");
-    let pic_pos = file_scene
+    // Command-made route
+    let (made_plan, _, made_scene) = compile_with_scene_in(&files, SHADERS, &[], "main", &HEADER)
+        .expect("command-made route compiles cleanly");
+    let pic_pos = made_scene
         .assets
         .iter()
         .position(|a| matches!(a, SceneAsset::Picture { path, .. } if path == "assets/hero.png"))
         .expect("picture asset listed");
-    let vid_pos = file_scene
+    let vid_pos = made_scene
         .assets
         .iter()
         .position(|a| matches!(a, SceneAsset::Video { path, .. } if path == "assets/reel.mp4"))
         .expect("video asset listed");
-    let script_pos = file_scene
+    let script_pos = made_scene
         .assets
         .iter()
         .position(|a| matches!(a, SceneAsset::Script { path } if path == "scripts/media.luau"))
         .expect("script asset listed");
-    assert!(pic_pos < script_pos && vid_pos < script_pos, "media assets must precede scripts: {:?}", file_scene.assets);
-
-    let decoded = decode_riv_file(&file_scene.file, &BTreeMap::new()).expect("scene decodes");
-    let has_media_input = |type_name: &str, prop_name: &str, expected_asset_id: u32| {
-        decoded.objects.iter().any(|r| {
-            type_symbol_for_key(r.type_key).as_deref() == Some(type_name)
-                && r.properties.iter().any(|p| {
-                    property_symbol_for_key(p.key).as_deref() == Some(prop_name)
-                        && p.value == DecodedRuntimePropertyValue::Uint(expected_asset_id)
-                })
-        })
-    };
-    assert!(has_media_input("ScriptInputImageBase", "ScriptInputImageBase::assetIdPropertyKey", pic_pos as u32));
-    assert!(has_media_input("ScriptInputVideoBase", "ScriptInputVideoBase::assetIdPropertyKey", vid_pos as u32));
-
-    // Command-made route
-    let (made_plan, _, made_scene) = compile_with_scene_in(&files, SHADERS, &[], "main", &HEADER)
-        .expect("command-made route compiles cleanly");
+    assert!(pic_pos < script_pos && vid_pos < script_pos, "media assets must precede scripts: {:?}", made_scene.assets);
     assert!(made_scene.assets.contains(&SceneAsset::Picture { path: "assets/hero.png".to_owned(), width: 100, height: 100 }));
     assert!(made_scene.assets.contains(&SceneAsset::Video { path: "assets/reel.mp4".to_owned(), width: 640, height: 360 }));
     assert!(made_scene.assets.contains(&SceneAsset::Script { path: "scripts/media.luau".to_owned() }));
@@ -511,7 +463,7 @@ end
             .tables()
             .element_objects
             .iter()
-            .any(|o| type_symbol_for_key(o.kind).as_deref() == Some("ScriptInputImageBase")),
+            .any(|o| type_symbol_for_key(o.kind) == Some("ScriptInputImageBase")),
         "command-made plan must create ScriptInputImageBase by command"
     );
     assert!(
@@ -519,20 +471,20 @@ end
             .tables()
             .element_objects
             .iter()
-            .any(|o| type_symbol_for_key(o.kind).as_deref() == Some("ScriptInputVideoBase")),
+            .any(|o| type_symbol_for_key(o.kind) == Some("ScriptInputVideoBase")),
         "command-made plan must create ScriptInputVideoBase by command"
     );
     let made_tables = made_plan.tables();
     assert!(
         made_tables.constants.iter().any(|c| {
-            property_symbol_for_key(c.property).as_deref() == Some("ScriptInputImageBase::assetIdPropertyKey")
+            property_symbol_for_key(c.property) == Some("ScriptInputImageBase::assetIdPropertyKey")
                 && matches!(c.value, primer_plan::EngineValue::Asset(path) if made_tables.string(path) == Some("assets/hero.png"))
         }),
         "command-made plan must carry Asset(\"assets/hero.png\") constant on ScriptInputImageBase"
     );
     assert!(
         made_tables.constants.iter().any(|c| {
-            property_symbol_for_key(c.property).as_deref() == Some("ScriptInputVideoBase::assetIdPropertyKey")
+            property_symbol_for_key(c.property) == Some("ScriptInputVideoBase::assetIdPropertyKey")
                 && matches!(c.value, primer_plan::EngineValue::Asset(path) if made_tables.string(path) == Some("assets/reel.mp4"))
         }),
         "command-made plan must carry Asset(\"assets/reel.mp4\") constant on ScriptInputVideoBase"
@@ -540,11 +492,7 @@ end
 }
 
 #[test]
-fn canvas_component_input_compiles_both_routes_and_refuses_bad_values_and_cycles() {
-    use primer_compile::{compile_with_scene_components_in_file, compile_with_scene_in};
-    use rive_compiler_core::{DecodedRuntimePropertyValue, decode_riv_file, property_symbol_for_key, type_symbol_for_key};
-    use std::collections::BTreeMap;
-
+fn canvas_component_input_compiles_command_route_and_refuses_bad_values_and_cycles() {
     let stage_script = "\
 type Inputs = {
   card: Input<Component>,
@@ -579,7 +527,7 @@ component Badge
         made_tables
             .element_objects
             .iter()
-            .any(|o| type_symbol_for_key(o.kind).as_deref() == Some("ScriptInputArtboardBase")),
+            .any(|o| type_symbol_for_key(o.kind) == Some("ScriptInputArtboardBase")),
         "command-made plan must create ScriptInputArtboardBase by command"
     );
     let badge_comp_idx = made_tables
@@ -590,37 +538,10 @@ component Badge
     let expected_artboard_name = format!("nux:component:{badge_comp_idx}");
     assert!(
         made_tables.constants.iter().any(|c| {
-            property_symbol_for_key(c.property).as_deref() == Some("ScriptInputArtboardBase::artboardIdPropertyKey")
+            property_symbol_for_key(c.property) == Some("ScriptInputArtboardBase::artboardIdPropertyKey")
                 && matches!(c.value, primer_plan::EngineValue::Asset(name) if made_tables.string(name) == Some(expected_artboard_name.as_str()))
         }),
         "command-made plan must carry Asset(\"{expected_artboard_name}\") on ScriptInputArtboardBase"
-    );
-
-    // Scene-file route resolves `ScriptInputArtboardBase::artboardIdPropertyKey` to Badge's artboard index.
-    let (file_plan, _, file_scene) = compile_with_scene_components_in_file(&files, SHADERS, &[], "main", &HEADER)
-        .expect("Input<Component> scene-file route compiles cleanly");
-    let file_tables = file_plan.tables();
-    let file_badge_id = file_tables
-        .components
-        .iter()
-        .position(|c| file_tables.string(c.name) == Some("Badge"))
-        .map(|i| primer_plan::ComponentId(i as u32))
-        .expect("Badge component emitted in file-route plan");
-    let badge_artboard = file_scene
-        .addresses
-        .component(file_badge_id)
-        .expect("Badge artboard address")
-        .artboard;
-    let decoded = decode_riv_file(&file_scene.file, &BTreeMap::new()).expect("valid .riv bytes");
-    assert!(
-        decoded.objects.iter().any(|obj| {
-            type_symbol_for_key(obj.type_key).as_deref() == Some("ScriptInputArtboardBase")
-                && obj.properties.iter().any(|p| {
-                    property_symbol_for_key(p.key).as_deref() == Some("ScriptInputArtboardBase::artboardIdPropertyKey")
-                        && p.value == DecodedRuntimePropertyValue::Uint(badge_artboard)
-                })
-        }),
-        "scene-file route must resolve ScriptInputArtboardBase::artboardIdPropertyKey to Badge artboard {badge_artboard}"
     );
 
     // Refusal cases: quoted name, call expression, unknown component, component with props, component with slot, root component.

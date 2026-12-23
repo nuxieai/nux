@@ -53,18 +53,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use primer_plan::{ArmId, ComponentId, ObjectId, Value};
 use primer_plan::property::{FilterPart, ShadowPart, ValueKind};
 use crate::emit::scene_addresses::{ObjectAddress, Target};
-use rive_compiler_core::{RuntimeObjectRecord, RuntimePropertyValue as V};
+use crate::emit::animation_graph::{
+    AnimationGraphSnapshot, BlendAnimation1D, BlendAnimationDirect, BlendValueSource, ExitTimeMode, KeyFrame, KeyFrameElasticEasing, KeyFrameInterpolation, KeyedObject, KeyedProperty,
+    KeyedPropertyMixBehavior, KeyedPropertyValueType, LayerState, LinearAnimation, ObjectDependency, OrderableRuntimeObject, RuntimeObjectRecord, RuntimePropertyValue as V, StateFireAction,
+    StateFireOccurs, StateMachine, StateMachineInput, StateMachineLayer, StateTransition, StateTransitionCondition, TransitionComparator, build_animation_graph_runtime_objects, order_runtime_objects,
+};
 use rive_compiler_svg::stored_f32 as stored;
-use rive_compiler_core::{
-    AnimationGraphSnapshot, ExitTimeMode, KeyFrame, KeyFrameInterpolation, KeyedObject, KeyedProperty, KeyedPropertyMixBehavior, KeyedPropertyValueType, LayerState, LinearAnimation, StateMachine,
-    StateMachineInput, StateMachineLayer, StateTransition, StateTransitionCondition, TransitionComparator,
-};
-use rive_compiler_core::animation_graph::{
-    BlendAnimation1D, BlendAnimationDirect, BlendValueSource, StateFireAction, StateFireOccurs,
-};
 
 use super::{
-    Board, Drawn, OriginNodes, PartRecords, PendingFollow, PendingFollowPart, PendingFollowRef, PendingMotion, PendingMotionPart, PendingMotionTarget, Texted, Viewed, built_value, element, property,
+    Board, Drawn, OriginNodes, PartRecords, PendingFollow, PendingFollowPart, PendingFollowRef, PendingMotion, PendingMotionPart, PendingMotionTarget, Texted, Viewed, element, property,
 };
 use crate::emit::bound;
 use crate::check::meter::Meter;
@@ -240,7 +237,7 @@ fn haptic_beats(meter: &Meter, animation: &Animation, block: &KeyframesDecl) -> 
 /// Build the `KeyedProperty` for a timeline's `KeyFrameHaptic` track (`property_key = 0`).
 ///
 /// Coalesces any coincident rounded integer frames (newest wins) so the emitted
-/// `KeyFrameHaptic` list always satisfies `rive-compiler-core`'s unique-frame invariant.
+/// `KeyFrameHaptic` list always satisfies the animation graph's unique-frame invariant.
 fn haptic_keyed_property(meter: &Meter, id_prefix: &str, beats: &[HapticBeat]) -> KeyedProperty {
     let id = format!("{id_prefix}.haptic");
     let mut resolved: Vec<(u32, f32, u32, f32)> = Vec::new();
@@ -2752,8 +2749,6 @@ impl<'p> Emit<'p> {
             })
             .collect();
         let snapshot = AnimationGraphSnapshot {
-            schema_version: 1,
-            kind: "animationGraphSnapshot".to_owned(),
             linear_animations: vec![LinearAnimation {
                 id: name.to_owned(),
                 name: Some(name.to_owned()),
@@ -2768,38 +2763,33 @@ impl<'p> Emit<'p> {
                 quantize: quantize.then_some(true),
                 keyed_objects,
             }],
-            events: Vec::new(),
             state_machines: Vec::new(),
-            view_models: Vec::new(),
-            view_model_instances: Vec::new(),
-            converters: None,
-            data_binds: Vec::new(),
         };
-        let built = match rive_compiler_core::build_animation_graph_runtime_objects(&snapshot, &object_ids) {
+        let built = match build_animation_graph_runtime_objects(&snapshot, &object_ids) {
             Ok(built) => built,
             Err(error) => return Err(self.fault(&format!("a follow animation's records could not be built: {} at {}", error.code, error.path))),
         };
         self.meter.charge(built.objects.len().saturating_mul(3));
         let known: BTreeSet<&str> = built.objects.iter().map(|object| object.object_key.as_str()).collect(); // unmetered: charged above
-        let orderable: Vec<rive_compiler_core::OrderableRuntimeObject> = built
+        let orderable: Vec<OrderableRuntimeObject> = built
             .objects
             .iter() // unmetered: charged above
-            .map(|object| rive_compiler_core::OrderableRuntimeObject {
+            .map(|object| OrderableRuntimeObject {
                 object_key: object.object_key.clone(),
                 stable_sort_key: object.stable_sort_key.clone(),
                 record: RuntimeObjectRecord {
                     type_key: object.type_key,
-                    properties: object.properties.iter().map(|one| property(one.key, built_value(&one.value))).collect(), // unmetered: charged above
+                    properties: object.properties.clone(),
                 },
                 dependencies: object
                     .dependencies
                     .iter() // unmetered: charged above
                     .filter(|dependency| known.contains(dependency.target_key.as_str()))
-                    .map(|dependency| rive_compiler_core::ObjectDependency { target_key: dependency.target_key.clone(), reason: dependency.reason })
+                    .map(|dependency| ObjectDependency { target_key: dependency.target_key.clone(), reason: dependency.reason })
                     .collect(),
             })
             .collect(); // unmetered: charged above
-        let ordered = match rive_compiler_core::order_runtime_objects(&orderable) {
+        let ordered = match order_runtime_objects(&orderable) {
             Ok(ordered) => ordered,
             Err(error) => return Err(self.fault(&format!("a follow animation's records could not be ordered: {error}"))),
         };
@@ -2931,41 +2921,34 @@ impl<'p> Emit<'p> {
         layer_extra: &[Vec<(u16, V)>],
     ) -> Result<PendingMotion, Stop> {
         let snapshot = AnimationGraphSnapshot {
-            schema_version: 1,
-            kind: "animationGraphSnapshot".to_owned(),
             linear_animations: timelines,
-            events: Vec::new(),
             state_machines: vec![state_machine],
-            view_models: Vec::new(),
-            view_model_instances: Vec::new(),
-            converters: None,
-            data_binds: Vec::new(),
         };
-        let built = match rive_compiler_core::build_animation_graph_runtime_objects(&snapshot, object_ids) {
+        let built = match build_animation_graph_runtime_objects(&snapshot, object_ids) {
             Ok(built) => built,
             Err(error) => return Err(self.fault(&format!("a command motion's records could not be built: {} at {}", error.code, error.path))),
         };
         self.meter.charge(built.objects.len().saturating_mul(3));
         let known: BTreeSet<&str> = built.objects.iter().map(|object| object.object_key.as_str()).collect(); // unmetered: charged above
-        let orderable: Vec<rive_compiler_core::OrderableRuntimeObject> = built
+        let orderable: Vec<OrderableRuntimeObject> = built
             .objects
             .iter() // unmetered: charged above
-            .map(|object| rive_compiler_core::OrderableRuntimeObject {
+            .map(|object| OrderableRuntimeObject {
                 object_key: object.object_key.clone(),
                 stable_sort_key: object.stable_sort_key.clone(),
                 record: RuntimeObjectRecord {
                     type_key: object.type_key,
-                    properties: object.properties.iter().map(|one| property(one.key, built_value(&one.value))).collect(), // unmetered: charged above
+                    properties: object.properties.clone(),
                 },
                 dependencies: object
                     .dependencies
                     .iter() // unmetered: charged above
                     .filter(|dependency| known.contains(dependency.target_key.as_str()))
-                    .map(|dependency| rive_compiler_core::ObjectDependency { target_key: dependency.target_key.clone(), reason: dependency.reason })
+                    .map(|dependency| ObjectDependency { target_key: dependency.target_key.clone(), reason: dependency.reason })
                     .collect(),
             })
             .collect(); // unmetered: charged above
-        let ordered = match rive_compiler_core::order_runtime_objects(&orderable) {
+        let ordered = match order_runtime_objects(&orderable) {
             Ok(ordered) => ordered,
             Err(error) => return Err(self.fault(&format!("a command motion's records could not be ordered: {error}"))),
         };
@@ -3158,8 +3141,6 @@ impl<'p> Emit<'p> {
             })
             .collect();
         let snapshot = AnimationGraphSnapshot {
-            schema_version: 1,
-            kind: "animationGraphSnapshot".to_owned(),
             linear_animations: vec![LinearAnimation {
                 id: name.to_owned(),
                 name: Some(display_name.to_owned()),
@@ -3174,38 +3155,33 @@ impl<'p> Emit<'p> {
                 quantize: motion.quantize.then_some(true),
                 keyed_objects,
             }],
-            events: Vec::new(),
             state_machines: Vec::new(),
-            view_models: Vec::new(),
-            view_model_instances: Vec::new(),
-            converters: None,
-            data_binds: Vec::new(),
         };
-        let built = match rive_compiler_core::build_animation_graph_runtime_objects(&snapshot, &object_ids) {
+        let built = match build_animation_graph_runtime_objects(&snapshot, &object_ids) {
             Ok(built) => built,
             Err(error) => return Err(self.fault(&format!("a recording animation's records could not be built: {} at {}", error.code, error.path))),
         };
         self.meter.charge(built.objects.len().saturating_mul(3));
         let known: BTreeSet<&str> = built.objects.iter().map(|object| object.object_key.as_str()).collect(); // unmetered: charged above
-        let orderable: Vec<rive_compiler_core::OrderableRuntimeObject> = built
+        let orderable: Vec<OrderableRuntimeObject> = built
             .objects
             .iter() // unmetered: charged above
-            .map(|object| rive_compiler_core::OrderableRuntimeObject {
+            .map(|object| OrderableRuntimeObject {
                 object_key: object.object_key.clone(),
                 stable_sort_key: object.stable_sort_key.clone(),
                 record: RuntimeObjectRecord {
                     type_key: object.type_key,
-                    properties: object.properties.iter().map(|one| property(one.key, built_value(&one.value))).collect(), // unmetered: charged above
+                    properties: object.properties.clone(),
                 },
                 dependencies: object
                     .dependencies
                     .iter() // unmetered: charged above
                     .filter(|dependency| known.contains(dependency.target_key.as_str()))
-                    .map(|dependency| rive_compiler_core::ObjectDependency { target_key: dependency.target_key.clone(), reason: dependency.reason })
+                    .map(|dependency| ObjectDependency { target_key: dependency.target_key.clone(), reason: dependency.reason })
                     .collect(),
             })
             .collect(); // unmetered: charged above
-        let ordered = match rive_compiler_core::order_runtime_objects(&orderable) {
+        let ordered = match order_runtime_objects(&orderable) {
             Ok(ordered) => ordered,
             Err(error) => return Err(self.fault(&format!("a recording animation's records could not be ordered: {error}"))),
         };
@@ -3463,8 +3439,7 @@ impl<'p> Emit<'p> {
             name: motion.authored_block.clone(),
             artboard_id: None,
             inputs: Vec::new(),
-            listeners: Vec::new(),
-            layers: vec![StateMachineLayer { id: format!("{name}.layer"), generated: false, name: Some(name.to_owned()), states, transitions }],
+            layers: vec![StateMachineLayer { id: format!("{name}.layer"), name: Some(name.to_owned()), states, transitions }],
         };
         self.build_command_graph(keys, component, motion.made_arm, &events, targets, timelines, state_machine, &object_ids, &[])
     }
@@ -3748,7 +3723,7 @@ impl<'p> Emit<'p> {
                 });
             }
             self.meter.charge(states.len().saturating_add(transitions.len()));
-            layers.push(StateMachineLayer { id: named("layer"), generated: false, name: Some(layer.name.text.clone()), states, transitions });
+            layers.push(StateMachineLayer { id: named("layer"), name: Some(layer.name.text.clone()), states, transitions });
         }
         if !stated.is_empty() {
             return Err(self.fault("an element a state's block names with no state that plays it"));
@@ -3763,7 +3738,6 @@ impl<'p> Emit<'p> {
             name: Some(machine_name),
             artboard_id: None,
             inputs,
-            listeners: Vec::new(),
             layers,
         };
         self.build_command_graph(keys, component, None, &events, targets, timelines, state_machine, &object_ids, &layer_extra)
@@ -4232,7 +4206,7 @@ impl<'p> Emit<'p> {
                 transitions.push(transition(state("restored"), state("restoring"), state("done"), true));
             }
             self.meter.charge(states.len().saturating_add(transitions.len()));
-            layers.push(StateMachineLayer { id: format!("{name}.layer"), generated: false, name: Some(name), states, transitions });
+            layers.push(StateMachineLayer { id: format!("{name}.layer"), name: Some(name), states, transitions });
         }
         if once {
             timelines.push(timeline(STILL.to_owned(), STILL.to_owned(), MS, 0.0, 0, None, Vec::new()));
@@ -4257,19 +4231,12 @@ impl<'p> Emit<'p> {
                     format!("{component_file}::{component_name}::animator")
                 }
             });
-            vec![StateMachine { id: "machine".to_owned(), name: machine_name, artboard_id: None, inputs, listeners: Vec::new(), layers }]
+            vec![StateMachine { id: "machine".to_owned(), name: machine_name, artboard_id: None, inputs, layers }]
         };
         if !timelines.is_empty() || !state_machines.is_empty() {
             let snapshot = AnimationGraphSnapshot {
-                schema_version: 1,
-                kind: "animationGraphSnapshot".to_owned(),
                 linear_animations: timelines,
-                events: Vec::new(),
                 state_machines,
-                view_models: Vec::new(),
-                view_model_instances: Vec::new(),
-                converters: None,
-                data_binds: Vec::new(),
             };
             let animation_key = keys.get("LinearAnimationBase");
             let prior_animations: u32 = if followed.is_empty() {
@@ -4579,7 +4546,7 @@ impl<'p> Emit<'p> {
                 });
             }
             self.meter.charge(states.len().saturating_add(transitions.len()));
-            graph.layers.push(StateMachineLayer { id: named("layer"), generated: false, name: Some(layer.name.text.clone()), states, transitions });
+            graph.layers.push(StateMachineLayer { id: named("layer"), name: Some(layer.name.text.clone()), states, transitions });
         }
         if !stated.is_empty() {
             return Err(self.fault("an element a state's block names with no state that plays it"));
@@ -5087,9 +5054,9 @@ impl<'p> Emit<'p> {
                 }
                 KeyFrameInterpolation::Elastic { easing, amplitude, period } => {
                     let easing_code = match easing {
-                        rive_compiler_core::KeyFrameElasticEasing::In => 0u32,
-                        rive_compiler_core::KeyFrameElasticEasing::Out => 1u32,
-                        rive_compiler_core::KeyFrameElasticEasing::InOut => 2u32,
+                        KeyFrameElasticEasing::In => 0u32,
+                        KeyFrameElasticEasing::Out => 1u32,
+                        KeyFrameElasticEasing::InOut => 2u32,
                     };
                     Some(ExitInterp::Elastic {
                         easing: easing_code,

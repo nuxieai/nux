@@ -13,10 +13,6 @@ build = false
 path = "lib.rs"
 
 [dependencies]
-"nux-luau-common" = { "path" = "../nux-luau-common" }
-"nux-luau-compiler" = { "path" = "../nux-luau-compiler" }
 "nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false }
 "nux-render-api" = { "path" = "../nux-render-api" }
 "nux-renderer" = { "path" = "../nux-renderer", "default-features" = false }
-"nux-schema" = { "path" = "../nux-schema" }
-"sha2" = { "version" = "0.10" }

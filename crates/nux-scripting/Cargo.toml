@@ -67,7 +67,6 @@ nux-image-codec = { path = "../nux-image-codec", default-features = false, optio
 [dev-dependencies]
 nux-ore-metal = { path = "../nux-ore-metal", default-features = false }
 nux-renderer = { path = "../nux-renderer", default-features = false }
-nux-schema = { path = "../nux-schema", default-features = false }
 nux-sriv = { path = "../nux-sriv" }
 libhydrogen = "=0.4.6"
 nux-luau-common = { path = "../nux-luau-common" }

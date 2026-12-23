@@ -1228,28 +1228,6 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         use crate::*;
-        fn varint(bytes: &mut Vec<u8>, mut value: u64) {
-            while value >= 128 {
-                bytes.push((value as u8 & 127) | 128);
-                value >>= 7;
-            }
-            bytes.push(value as u8);
-        }
-        let mut bytes = b"RIVE".to_vec();
-        for value in [7, 2, 0, 0] {
-            varint(&mut bytes, value);
-        }
-        for name in ["Backboard", "Artboard"] {
-            varint(
-                &mut bytes,
-                nux_schema::definition_by_name(name)
-                    .unwrap()
-                    .type_key
-                    .int
-                    .into(),
-            );
-            bytes.push(0);
-        }
         unsafe {
             let mut renderer = ptr::null_mut();
             let mut result = ptr::null_mut();
