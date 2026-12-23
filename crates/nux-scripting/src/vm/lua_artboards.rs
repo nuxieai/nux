@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{AnyUserData, Error, Lua, Result, with_lent_lua_result, with_lent_vm_result};
-use nux_runtime::{ScriptAnimation, ScriptAnimationTime, ScriptArtboard, ScriptMethod, ScriptNode};
+use crate::{ScriptAnimation, ScriptAnimationTime, ScriptArtboard, ScriptMethod, ScriptNode};
 
-use nux_runtime::source::math::raw_path::RawPath;
+use nux_kernels::math::raw_path::RawPath;
 
 use super::lua_input::ScriptedScrollEvent;
 use super::lua_mat2d::{ScriptedMat2D, ensure_mat2d_tag, push_mat2d};
@@ -959,7 +959,7 @@ mod tests {
     use crate::luau::Table;
     use crate::vm::{LuaScriptInstance, ScriptVm};
     use nux_render_api::{Aabb, Factory, Mat2D, Renderer};
-    use nux_runtime::{ScriptError, ScriptInstance, ScriptListenerInvocation, ScriptViewModel};
+    use crate::{ScriptError, ScriptInstance, ScriptListenerInvocation, ScriptViewModel};
     use std::cell::Cell;
 
     #[test]
@@ -1014,7 +1014,7 @@ mod tests {
                 _: i32,
                 _: f32,
                 _: f32,
-                _: nux_runtime::source::scroll_event::ScrollEvent,
+                _: nux_kernels::scroll_event::ScrollEvent,
                 _: f32,
             ) -> std::result::Result<u32, ScriptError> {
                 Ok(0)
@@ -1139,7 +1139,7 @@ mod tests {
                 _: i32,
                 _: f32,
                 _: f32,
-                _: nux_runtime::source::scroll_event::ScrollEvent,
+                _: nux_kernels::scroll_event::ScrollEvent,
                 _: f32,
             ) -> std::result::Result<u32, ScriptError> {
                 Ok(0)

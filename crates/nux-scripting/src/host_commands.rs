@@ -172,7 +172,7 @@ impl Default for HostCommandLimits {
     }
 }
 
-pub use nux_runtime::page_player::{HostCommand, HostValue};
+pub use crate::{HostCommand, HostValue};
 
 #[derive(Clone)]
 pub struct HostCommandHost {

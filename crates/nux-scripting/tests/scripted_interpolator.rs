@@ -1,5 +1,5 @@
 use nux_render_api::{PersistentFactory, RecordingFactory};
-use nux_runtime::{NoopScriptHost, ScriptInterpolatorMethod, ScriptOptionalNumberResult};
+use nux_scripting::{NoopScriptHost, ScriptInterpolatorMethod, ScriptOptionalNumberResult};
 use nux_scripting::vm::ScriptVm;
 
 fn compile_protocol(source: &str) -> Vec<u8> {

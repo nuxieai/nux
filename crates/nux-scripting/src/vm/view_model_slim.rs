@@ -11,7 +11,7 @@ use std::rc::Rc;
 use crate::gpu_canvas::GpuCanvasContextBindings;
 use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{AnyUserData, Error, Lua, Result, Table, reborrow_loan, with_lent_lua_result};
-use nux_runtime::{
+use crate::{
     MAX_SCRIPT_HAPTIC_AT_MS, MAX_SCRIPT_HAPTIC_DURATION_MS, MAX_SCRIPT_HAPTIC_PULSES_PER_CALL,
     MIN_SCRIPT_HAPTIC_DURATION_MS, ScriptHapticPulse, ScriptHapticRequest, ScriptValue,
     ScriptViewModel, ScriptedContextSource, canonical_script_haptic_preset,

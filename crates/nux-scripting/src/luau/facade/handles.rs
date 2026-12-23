@@ -538,7 +538,6 @@ impl Function {
     #[cfg_attr(debug_assertions, track_caller)]
     fn call_multi_with(&self, loan: super::Loan<'_>, args: MultiValue) -> Result<MultiValue> {
         let raw = self.raw()?;
-        nux_runtime::script_borrow_check::script_entered(std::panic::Location::caller());
         let lua = self.lua.clone();
         self.lua.0.with_vm(|vm| {
             let args = value::many_to_vm(vm, args.iter())?;
@@ -885,7 +884,6 @@ impl Thread {
     #[cfg_attr(debug_assertions, track_caller)]
     fn resume_raw(&self, args: MultiValue) -> Result<MultiValue> {
         let raw = self.raw()?;
-        nux_runtime::script_borrow_check::script_entered(std::panic::Location::caller());
         let lua = self.lua.clone();
         self.lua.0.with_vm(|vm| {
             let args = value::many_to_vm(vm, args.iter())?;

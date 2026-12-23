@@ -7,8 +7,8 @@
 //! retains upstream's deadlines and worker-queue delay.
 
 #[cfg(feature = "threading")]
-use nux_runtime::WorkStatus;
-use nux_runtime::{WorkCallbacks, WorkPool, WorkTask};
+use nux_scripting::WorkStatus;
+use nux_scripting::{WorkCallbacks, WorkPool, WorkTask};
 #[cfg(feature = "threading")]
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -801,7 +801,7 @@ fn joined_task_waits_for_concurrent_completion_callback() {
 fn completion_callback_can_join_its_own_task_without_publishing_early() {
     struct Callback {
         pool: Weak<WorkPool>,
-        status: Arc<Mutex<Option<nux_runtime::WorkStatusHandle>>>,
+        status: Arc<Mutex<Option<nux_scripting::WorkStatusHandle>>>,
         checked: Arc<AtomicBool>,
     }
     impl WorkCallbacks for Callback {

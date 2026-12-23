@@ -13,21 +13,25 @@ build = false
 path = "lib.rs"
 
 [features]
-"default" = ["android-authored-wgsl", "apple-authored-msl", "compiler", "js-host-seed", "luau", "luau-host", "software-decoders"]
+"default" = ["android-authored-wgsl", "apple-authored-msl", "compiler", "engine", "js-host-seed", "luau", "luau-host", "software-decoders"]
 "software-decoders" = ["nux-image-codec?/software-decoders"]
-"strict-fp" = ["nux-runtime/strict-fp"]
+"strict-fp" = ["nux-kernels/strict-fp"]
+"threading" = []
 "compiler" = ["luau", "dep:nux-luau-common", "dep:nux-luau-ast", "dep:nux-luau-bytecode", "dep:nux-luau-compiler"]
-"js-host-seed" = ["nux-runtime/js-host-seed"]
-"apple-authored-msl" = ["luau"]
-"android-authored-wgsl" = ["luau"]
+"js-host-seed" = ["nux-kernels/js-host-seed"]
+"apple-authored-msl" = ["luau", "dep:sha2"]
+"android-authored-wgsl" = ["luau", "dep:sha2"]
+"engine" = ["luau", "dep:nux-engine"]
 "luau" = ["luau-host", "dep:nux-luau-vm"]
-"luau-host" = ["dep:nux-image-codec", "dep:nux-render-api", "dep:nux-ore-metal"]
+"luau-host" = ["dep:nux-image-codec", "dep:nux-ore-metal"]
 
 [dependencies]
+"nux-engine" = { "path" = "../nux-engine", "default-features" = false, "optional" = true }
+"nux-kernels" = { "path" = "../nux-kernels" }
 "nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false, "optional" = true }
-"nux-render-api" = { "path" = "../nux-render-api", "optional" = true }
-"nux-runtime" = { "path" = "../nux-runtime", "default-features" = false }
+"nux-render-api" = { "path" = "../nux-render-api" }
 "nux-script-signature" = { "path" = "../nux-script-signature" }
+"sha2" = { "version" = "0.10", "optional" = true }
 "nux-luau-common" = { "path" = "../nux-luau-common", "optional" = true }
 "nux-luau-vm" = { "path" = "../nux-luau-vm", "optional" = true }
 "nux-luau-ast" = { "path" = "../nux-luau-ast", "optional" = true }

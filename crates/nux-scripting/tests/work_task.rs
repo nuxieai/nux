@@ -1,7 +1,7 @@
 //! All six cases from pinned `tests/unit_tests/runtime/work_task_test.cpp`
 //! against the translated WorkTask owner and its virtual callback boundary.
 
-use nux_runtime::{DynWorkTask, WorkCallbacks, WorkStatus, WorkTask};
+use nux_scripting::{DynWorkTask, WorkCallbacks, WorkStatus, WorkTask};
 
 #[derive(Default)]
 struct TestWorkTask {

@@ -1,4 +1,4 @@
-use nux_kernels::math::vec2d::Vec2D;
+use crate::math::vec2d::Vec2D;
 
 /// Quiet timeout for gestures without their own end event.
 pub const SCROLL_IDLE_SECONDS: f32 = 0.1;

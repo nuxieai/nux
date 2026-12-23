@@ -20,24 +20,17 @@ path = "lib.rs"
 "text-dict-khmer" = ["nux-render-api/text-dict-khmer"]
 "text-dict-burmese" = ["nux-render-api/text-dict-burmese"]
 "text-dict-compressed" = ["nux-render-api/text-dict-compressed"]
-"threading" = []
+"threading" = ["nux-scripting/threading"]
 "test-script-signature" = []
-"js-host-seed" = ["dep:js-sys", "dep:wasm-bindgen"]
+"js-host-seed" = ["nux-kernels/js-host-seed"]
 "default" = ["js-host-seed", "tools"]
 
 [dependencies]
 "serde" = { "version" = "1", "features" = ["derive"] }
 "serde_json" = { "version" = "1" }
-"bytemuck" = { "version" = "1.24", "features" = ["derive"] }
-"harfrust" = { "version" = "0.12" }
 "nux-kernels" = { "path" = "../nux-kernels" }
-"nux-script-signature" = { "path" = "../nux-script-signature" }
 "nux-render-api" = { "path" = "../nux-render-api" }
-"skrifa" = { "version" = "0.45.1", "default-features" = false, "features" = ["std"], "path" = "../skrifa" }
-"taffy" = { "version" = "=0.15.0", "default-features" = false, "features" = ["block_layout", "content_size", "detailed_layout_info", "flexbox", "grid", "std", "taffy_tree"], "path" = "../taffy" }
-"unicode-properties" = { "version" = "0.1.4", "default-features" = false, "features" = ["general-category"] }
-"unicode-bidi" = { "version" = "0.3.18" }
-"unicode-script" = { "version" = "0.5.8" }
+"nux-scripting" = { "path" = "../nux-scripting", "default-features" = false }
 
 [dev-dependencies]
 "nux-engine" = { "path" = "../nux-engine" }
@@ -45,13 +38,3 @@ path = "lib.rs"
 "nux-sriv" = { "path" = "../nux-sriv" }
 "png" = { "version" = "0.18" }
 "sha2" = { "version" = "0.10" }
-
-[target."cfg(not(all(target_arch = \"wasm32\", target_os = \"unknown\")))".dependencies]
-"libc" = { "version" = "0.2" }
-
-[target."cfg(windows)".dependencies]
-"windows-sys" = { "version" = "0.52", "features" = ["Win32_Foundation", "Win32_System_Performance", "Win32_Globalization", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
-
-[target."cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))".dependencies]
-"js-sys" = { "version" = "0.3", "optional" = true }
-"wasm-bindgen" = { "version" = "0.2", "optional" = true }

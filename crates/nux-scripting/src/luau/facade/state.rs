@@ -847,7 +847,7 @@ impl Lua {
     /// ([`compile`], under its own flag profile).
     pub fn new() -> Lua {
         let limits = vm::Limits {
-            hash_seed: nux_runtime::host_entropy_seed(),
+            hash_seed: nux_kernels::host_entropy_seed(),
             ..vm::Limits::default()
         };
         let vm = vm::Vm::lending(limits).ok();

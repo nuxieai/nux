@@ -6,7 +6,7 @@ use crate::luau::vm::{self, HostCtx, HostError};
 #[cfg(test)]
 use crate::luau::{Error, Lua, Result};
 use nux_render_api::ColorInt;
-use nux_runtime::source::shapes::paint::color::color_lerp;
+use nux_kernels::color::color_lerp;
 
 #[cfg(test)]
 pub(super) fn install_color_global(lua: &Lua) -> Result<()> {

@@ -1,7 +1,7 @@
 #![cfg(feature = "luau-host")]
 
 use nux_render_api::{PersistentFactory, RecordingFactory};
-use nux_runtime::{NoopScriptHost, ScriptInstance};
+use nux_scripting::{NoopScriptHost, ScriptInstance};
 use nux_scripting::vm::ScriptVm;
 
 #[test]

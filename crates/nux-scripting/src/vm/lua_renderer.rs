@@ -866,7 +866,7 @@ mod tests {
     use super::*;
     use crate::vm::ScriptVm;
     use nux_render_api::{PersistentFactory, RecordingFactory};
-    use nux_runtime::{NoopScriptHost, ScriptInstance};
+    use crate::{NoopScriptHost, ScriptInstance};
 
     #[derive(Default)]
     struct InstanceRecorder {
