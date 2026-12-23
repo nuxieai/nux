@@ -1,5 +1,5 @@
 {
-  "checksum": "45812a57a5e6d6ffd2ff7947b32522a0759506ef623cd8085b9a771ac873505e",
+  "checksum": "4bcdf839cac5fd24ccedf3c5a1e9857f3cb27b328478b027e0a94e80fad6e94c",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4242,7 +4242,7 @@
       ],
       "version": "0.4.33"
     },
-    "luau-bench 0.16.0": {
+    "luau-bench 0.17.0": {
       "common_attrs": {
         "deps": [
           {
@@ -4263,9 +4263,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "luau-conformance 0.16.0": {
+    "luau-conformance 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -4280,9 +4280,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "luau-vm-diff 0.16.0": {
+    "luau-vm-diff 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -4297,7 +4297,7 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
     "memchr 2.8.2": {
       "common_attrs": {
@@ -4687,7 +4687,7 @@
       ],
       "version": "0.2.19"
     },
-    "nux 0.16.0": {
+    "nux 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "android-authored-wgsl",
@@ -4783,9 +4783,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-apple-product-extension 0.16.0": {
+    "nux-apple-product-extension 0.17.0": {
       "build_script_attrs": {},
       "common_attrs": {
         "crate_features": [
@@ -4814,9 +4814,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-bundle-verify 0.16.0": {
+    "nux-bundle-verify 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -4867,9 +4867,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-capi 0.16.0": {
+    "nux-capi 0.17.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -5027,9 +5027,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-cli 0.16.0": {
+    "nux-cli 0.17.0": {
       "common_attrs": {
         "deps": [
           {
@@ -5050,9 +5050,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-client-host 0.16.0": {
+    "nux-client-host 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -5067,9 +5067,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-conversation 0.16.0": {
+    "nux-conversation 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -5084,9 +5084,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-engine 0.16.0": {
+    "nux-engine 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "builtin-shaders-spirv",
@@ -5107,9 +5107,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-image-codec 0.16.0": {
+    "nux-image-codec 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5143,9 +5143,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-kernels 0.16.0": {
+    "nux-kernels 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5216,9 +5216,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-luau-ast 0.16.0": {
+    "nux-luau-ast 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5237,9 +5237,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-luau-bytecode 0.16.0": {
+    "nux-luau-bytecode 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5258,9 +5258,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-luau-common 0.16.0": {
+    "nux-luau-common 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5301,9 +5301,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-luau-compiler 0.16.0": {
+    "nux-luau-compiler 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5322,9 +5322,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-luau-vm 0.16.0": {
+    "nux-luau-vm 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -5339,9 +5339,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-machine 0.16.0": {
+    "nux-machine 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -5356,9 +5356,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-machine-capi 0.16.0": {
+    "nux-machine-capi 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -5373,9 +5373,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-machine-session 0.16.0": {
+    "nux-machine-session 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -5390,9 +5390,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-model3d 0.16.0": {
+    "nux-model3d 0.17.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -5438,9 +5438,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-ore-metal 0.16.0": {
+    "nux-ore-metal 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5561,9 +5561,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-project-data 0.16.0": {
+    "nux-project-data 0.17.0": {
       "common_attrs": {
         "deps": [
           {
@@ -5588,9 +5588,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-project-data-scripting 0.16.0": {
+    "nux-project-data-scripting 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -5605,9 +5605,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-render-api 0.16.0": {
+    "nux-render-api 0.17.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -5665,9 +5665,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-render-stream 0.16.0": {
+    "nux-render-stream 0.17.0": {
       "common_attrs": {
         "edition": "2021"
       },
@@ -5682,9 +5682,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-renderer 0.16.0": {
+    "nux-renderer 0.17.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -5924,9 +5924,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-renderer-ffi 0.16.0": {
+    "nux-renderer-ffi 0.17.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -5971,9 +5971,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-scene-driver 0.16.0": {
+    "nux-scene-driver 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -5988,9 +5988,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-script-signature 0.16.0": {
+    "nux-script-signature 0.17.0": {
       "common_attrs": {
         "deps_dev": {
           "common": [
@@ -6021,9 +6021,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-scripting 0.16.0": {
+    "nux-scripting 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "android-authored-wgsl",
@@ -6065,9 +6065,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-sriv 0.16.0": {
+    "nux-sriv 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -6082,9 +6082,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-standalone-harness 0.16.0": {
+    "nux-standalone-harness 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -6099,9 +6099,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-video-host 0.16.0": {
+    "nux-video-host 0.17.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -6162,9 +6162,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "nux-wire 0.16.0": {
+    "nux-wire 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -6179,7 +6179,7 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
     "nuxie-scene-compiler 0.1.0": {
       "common_attrs": {
@@ -6612,7 +6612,7 @@
       ],
       "version": "1.70.2"
     },
-    "perf-compare 0.16.0": {
+    "perf-compare 0.17.0": {
       "common_attrs": {
         "deps": [
           {
@@ -6645,7 +6645,7 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
     "pin-project-lite 0.2.17": {
       "common_attrs": {
@@ -6676,7 +6676,7 @@
       ],
       "version": "0.2.17"
     },
-    "pixel-compare 0.16.0": {
+    "pixel-compare 0.17.0": {
       "common_attrs": {
         "deps": [
           {
@@ -6709,7 +6709,7 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
     "pkcs8 0.10.2": {
       "common_attrs": {
@@ -6893,7 +6893,7 @@
       ],
       "version": "0.2.37"
     },
-    "primer-compile 0.16.0": {
+    "primer-compile 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -6908,9 +6908,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "primer-folder 0.16.0": {
+    "primer-folder 0.17.0": {
       "common_attrs": {
         "deps": [
           {
@@ -6931,9 +6931,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "primer-map 0.16.0": {
+    "primer-map 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -6948,9 +6948,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "primer-plan 0.16.0": {
+    "primer-plan 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -6965,9 +6965,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "primer-web-dom 0.16.0": {
+    "primer-web-dom 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -6982,7 +6982,7 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
     "proc-macro2 1.0.106": {
       "build_script_attrs": {},
@@ -7449,7 +7449,7 @@
       ],
       "version": "0.8.11"
     },
-    "renderer-replay 0.16.0": {
+    "renderer-replay 0.17.0": {
       "common_attrs": {
         "crate_features": [
           "default",
@@ -7573,7 +7573,7 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
     "rive-compiler-svg 0.1.0": {
       "common_attrs": {
@@ -7649,7 +7649,7 @@
       ],
       "version": "0.21.3"
     },
-    "runtime-test-support 0.16.0": {
+    "runtime-test-support 0.17.0": {
       "common_attrs": {
         "edition": "2024"
       },
@@ -7664,7 +7664,7 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
     "rustc-hash 1.1.0": {
       "common_attrs": {
@@ -10192,7 +10192,7 @@
       ],
       "version": "1.1.0"
     },
-    "webgl2-renderer-replay 0.16.0": {
+    "webgl2-renderer-replay 0.17.0": {
       "common_attrs": {
         "deps": [
           {
@@ -10221,9 +10221,9 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
-    "webgpu-renderer-replay 0.16.0": {
+    "webgpu-renderer-replay 0.17.0": {
       "common_attrs": {
         "deps": {
           "common": [],
@@ -10249,7 +10249,7 @@
           }
         }
       ],
-      "version": "0.16.0"
+      "version": "0.17.0"
     },
     "winapi-util 0.1.11": {
       "common_attrs": {
@@ -11498,58 +11498,58 @@
   ],
   "workspace_members": {
     "jpeg-decoder 0.3.2": "bazel/native-tools-cargo/jpeg-decoder",
-    "luau-bench 0.16.0": "bazel/native-tools-cargo/luau-bench",
-    "luau-conformance 0.16.0": "bazel/native-tools-cargo/luau-conformance",
-    "luau-vm-diff 0.16.0": "bazel/native-tools-cargo/luau-vm-diff",
-    "nux 0.16.0": "bazel/native-tools-cargo/nux",
-    "nux-apple-product-extension 0.16.0": "bazel/native-tools-cargo/nux-apple-product-extension",
-    "nux-bundle-verify 0.16.0": "bazel/native-tools-cargo/nux-bundle-verify",
-    "nux-capi 0.16.0": "bazel/native-tools-cargo/nux-capi",
-    "nux-cli 0.16.0": "bazel/native-tools-cargo/nux-cli",
-    "nux-client-host 0.16.0": "bazel/native-tools-cargo/nux-client-host",
-    "nux-conversation 0.16.0": "bazel/native-tools-cargo/nux-conversation",
-    "nux-engine 0.16.0": "bazel/native-tools-cargo/nux-engine",
-    "nux-image-codec 0.16.0": "bazel/native-tools-cargo/nux-image-codec",
-    "nux-kernels 0.16.0": "bazel/native-tools-cargo/nux-kernels",
-    "nux-luau-ast 0.16.0": "bazel/native-tools-cargo/nux-luau-ast",
-    "nux-luau-bytecode 0.16.0": "bazel/native-tools-cargo/nux-luau-bytecode",
-    "nux-luau-common 0.16.0": "bazel/native-tools-cargo/nux-luau-common",
-    "nux-luau-compiler 0.16.0": "bazel/native-tools-cargo/nux-luau-compiler",
-    "nux-luau-vm 0.16.0": "bazel/native-tools-cargo/nux-luau-vm",
-    "nux-machine 0.16.0": "bazel/native-tools-cargo/nux-machine",
-    "nux-machine-capi 0.16.0": "bazel/native-tools-cargo/nux-machine-capi",
-    "nux-machine-session 0.16.0": "bazel/native-tools-cargo/nux-machine-session",
-    "nux-model3d 0.16.0": "bazel/native-tools-cargo/nux-model3d",
-    "nux-ore-metal 0.16.0": "bazel/native-tools-cargo/nux-ore-metal",
-    "nux-project-data 0.16.0": "bazel/native-tools-cargo/nux-project-data",
-    "nux-project-data-scripting 0.16.0": "bazel/native-tools-cargo/nux-project-data-scripting",
-    "nux-render-api 0.16.0": "bazel/native-tools-cargo/nux-render-api",
-    "nux-render-stream 0.16.0": "bazel/native-tools-cargo/nux-render-stream",
-    "nux-renderer 0.16.0": "bazel/native-tools-cargo/nux-renderer",
-    "nux-renderer-ffi 0.16.0": "bazel/native-tools-cargo/nux-renderer-ffi",
-    "nux-scene-driver 0.16.0": "bazel/native-tools-cargo/nux-scene-driver",
-    "nux-script-signature 0.16.0": "bazel/native-tools-cargo/nux-script-signature",
-    "nux-scripting 0.16.0": "bazel/native-tools-cargo/nux-scripting",
-    "nux-sriv 0.16.0": "bazel/native-tools-cargo/nux-sriv",
-    "nux-standalone-harness 0.16.0": "bazel/native-tools-cargo/nux-standalone-harness",
-    "nux-video-host 0.16.0": "bazel/native-tools-cargo/nux-video-host",
-    "nux-wire 0.16.0": "bazel/native-tools-cargo/nux-wire",
+    "luau-bench 0.17.0": "bazel/native-tools-cargo/luau-bench",
+    "luau-conformance 0.17.0": "bazel/native-tools-cargo/luau-conformance",
+    "luau-vm-diff 0.17.0": "bazel/native-tools-cargo/luau-vm-diff",
+    "nux 0.17.0": "bazel/native-tools-cargo/nux",
+    "nux-apple-product-extension 0.17.0": "bazel/native-tools-cargo/nux-apple-product-extension",
+    "nux-bundle-verify 0.17.0": "bazel/native-tools-cargo/nux-bundle-verify",
+    "nux-capi 0.17.0": "bazel/native-tools-cargo/nux-capi",
+    "nux-cli 0.17.0": "bazel/native-tools-cargo/nux-cli",
+    "nux-client-host 0.17.0": "bazel/native-tools-cargo/nux-client-host",
+    "nux-conversation 0.17.0": "bazel/native-tools-cargo/nux-conversation",
+    "nux-engine 0.17.0": "bazel/native-tools-cargo/nux-engine",
+    "nux-image-codec 0.17.0": "bazel/native-tools-cargo/nux-image-codec",
+    "nux-kernels 0.17.0": "bazel/native-tools-cargo/nux-kernels",
+    "nux-luau-ast 0.17.0": "bazel/native-tools-cargo/nux-luau-ast",
+    "nux-luau-bytecode 0.17.0": "bazel/native-tools-cargo/nux-luau-bytecode",
+    "nux-luau-common 0.17.0": "bazel/native-tools-cargo/nux-luau-common",
+    "nux-luau-compiler 0.17.0": "bazel/native-tools-cargo/nux-luau-compiler",
+    "nux-luau-vm 0.17.0": "bazel/native-tools-cargo/nux-luau-vm",
+    "nux-machine 0.17.0": "bazel/native-tools-cargo/nux-machine",
+    "nux-machine-capi 0.17.0": "bazel/native-tools-cargo/nux-machine-capi",
+    "nux-machine-session 0.17.0": "bazel/native-tools-cargo/nux-machine-session",
+    "nux-model3d 0.17.0": "bazel/native-tools-cargo/nux-model3d",
+    "nux-ore-metal 0.17.0": "bazel/native-tools-cargo/nux-ore-metal",
+    "nux-project-data 0.17.0": "bazel/native-tools-cargo/nux-project-data",
+    "nux-project-data-scripting 0.17.0": "bazel/native-tools-cargo/nux-project-data-scripting",
+    "nux-render-api 0.17.0": "bazel/native-tools-cargo/nux-render-api",
+    "nux-render-stream 0.17.0": "bazel/native-tools-cargo/nux-render-stream",
+    "nux-renderer 0.17.0": "bazel/native-tools-cargo/nux-renderer",
+    "nux-renderer-ffi 0.17.0": "bazel/native-tools-cargo/nux-renderer-ffi",
+    "nux-scene-driver 0.17.0": "bazel/native-tools-cargo/nux-scene-driver",
+    "nux-script-signature 0.17.0": "bazel/native-tools-cargo/nux-script-signature",
+    "nux-scripting 0.17.0": "bazel/native-tools-cargo/nux-scripting",
+    "nux-sriv 0.17.0": "bazel/native-tools-cargo/nux-sriv",
+    "nux-standalone-harness 0.17.0": "bazel/native-tools-cargo/nux-standalone-harness",
+    "nux-video-host 0.17.0": "bazel/native-tools-cargo/nux-video-host",
+    "nux-wire 0.17.0": "bazel/native-tools-cargo/nux-wire",
     "nuxie-scene-compiler 0.1.0": "bazel/native-tools-cargo/nuxie-scene-compiler",
-    "perf-compare 0.16.0": "bazel/native-tools-cargo/perf-compare",
-    "pixel-compare 0.16.0": "bazel/native-tools-cargo/pixel-compare",
-    "primer-compile 0.16.0": "bazel/native-tools-cargo/primer-compile",
-    "primer-folder 0.16.0": "bazel/native-tools-cargo/primer-folder",
-    "primer-map 0.16.0": "bazel/native-tools-cargo/primer-map",
-    "primer-plan 0.16.0": "bazel/native-tools-cargo/primer-plan",
-    "primer-web-dom 0.16.0": "bazel/native-tools-cargo/primer-web-dom",
-    "renderer-replay 0.16.0": "bazel/native-tools-cargo/renderer-replay",
+    "perf-compare 0.17.0": "bazel/native-tools-cargo/perf-compare",
+    "pixel-compare 0.17.0": "bazel/native-tools-cargo/pixel-compare",
+    "primer-compile 0.17.0": "bazel/native-tools-cargo/primer-compile",
+    "primer-folder 0.17.0": "bazel/native-tools-cargo/primer-folder",
+    "primer-map 0.17.0": "bazel/native-tools-cargo/primer-map",
+    "primer-plan 0.17.0": "bazel/native-tools-cargo/primer-plan",
+    "primer-web-dom 0.17.0": "bazel/native-tools-cargo/primer-web-dom",
+    "renderer-replay 0.17.0": "bazel/native-tools-cargo/renderer-replay",
     "rive-compiler-svg 0.1.0": "bazel/native-tools-cargo/rive-compiler-svg",
-    "runtime-test-support 0.16.0": "bazel/native-tools-cargo/runtime-test-support",
+    "runtime-test-support 0.17.0": "bazel/native-tools-cargo/runtime-test-support",
     "scripted-resource-compiler 0.1.0": "bazel/native-tools-cargo/scripted-resource-compiler",
     "skrifa 0.45.1": "bazel/native-tools-cargo/skrifa",
     "taffy 0.15.0": "bazel/native-tools-cargo/taffy",
     "vk-mem 0.5.0": "bazel/native-tools-cargo/vk-mem",
-    "webgl2-renderer-replay 0.16.0": "bazel/native-tools-cargo/webgl2-renderer-replay",
-    "webgpu-renderer-replay 0.16.0": "bazel/native-tools-cargo/webgpu-renderer-replay"
+    "webgl2-renderer-replay 0.17.0": "bazel/native-tools-cargo/webgl2-renderer-replay",
+    "webgpu-renderer-replay 0.17.0": "bazel/native-tools-cargo/webgpu-renderer-replay"
   }
 }

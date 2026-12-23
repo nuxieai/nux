@@ -491,11 +491,11 @@ class DistributionToolTests(unittest.TestCase):
         script = str(REPO_ROOT / "tools/check-nux-capi-apple.sh")
         clean_tree = "\n".join(
             [
-                "nux-apple-product-extension v0.16.0",
-                "├── nux-capi v0.16.0",
-                "│   ├── nux-luau-vm v0.16.0",
-                "│   └── nux-script-signature v0.16.0",
-                "└── my-libhydrogen v0.16.0",
+                "nux-apple-product-extension v0.17.0",
+                "├── nux-capi v0.17.0",
+                "│   ├── nux-luau-vm v0.17.0",
+                "│   └── nux-script-signature v0.17.0",
+                "└── my-libhydrogen v0.17.0",
                 "",
             ]
         )
@@ -514,28 +514,28 @@ class DistributionToolTests(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, f"clean tree rejected: {ok.stderr}")
         self.assertEqual(ok.stderr, "")
 
-        missing = run_guard("nux-apple-product-extension v0.16.0\n")
+        missing = run_guard("nux-apple-product-extension v0.17.0\n")
         self.assertEqual(missing.returncode, 4)
         self.assertIn("missing nux-capi", missing.stderr)
 
         forbidden_cases = [
-            ("nux-binary v0.16.0", "retired .riv runtime crate leaked"),
-            ("nux-riv-convert v0.16.0", "retired .riv runtime crate leaked"),
-            ("nux-apple-runtime v0.16.0", "retired product/runtime package leaked"),
-            ("nux-container v0.16.0", "retired product/runtime package leaked"),
-            ("nuxie-apple-adapter v0.16.0", "retired product/runtime package leaked"),
-            ("nuxie-product v0.16.0", "retired product/runtime package leaked"),
-            ("nuxie-product-scripting v0.16.0", "retired product/runtime package leaked"),
-            ("nux-audio v0.16.0", "retired audio decoder or charset crate leaked"),
+            ("nux-binary v0.17.0", "retired .riv runtime crate leaked"),
+            ("nux-riv-convert v0.17.0", "retired .riv runtime crate leaked"),
+            ("nux-apple-runtime v0.17.0", "retired product/runtime package leaked"),
+            ("nux-container v0.17.0", "retired product/runtime package leaked"),
+            ("nuxie-apple-adapter v0.17.0", "retired product/runtime package leaked"),
+            ("nuxie-product v0.17.0", "retired product/runtime package leaked"),
+            ("nuxie-product-scripting v0.17.0", "retired product/runtime package leaked"),
+            ("nux-audio v0.17.0", "retired audio decoder or charset crate leaked"),
             ("symphonia-core v0.5.5", "retired audio decoder or charset crate leaked"),
             ("symphonia-metadata v0.5.4", "retired audio decoder or charset crate leaked"),
             ("encoding_rs v0.8.35", "retired audio decoder or charset crate leaked"),
             ("moxcms v0.8.1", "optional software ICC color-management crate leaked"),
             ("pxfm v0.1.0", "optional software ICC color-management crate leaked"),
-            ("nux-luau-ast v0.16.0", "Luau source compiler toolchain leaked"),
-            ("nux-luau-bytecode v0.16.0", "Luau source compiler toolchain leaked"),
-            ("nux-luau-compiler v0.16.0", "Luau source compiler toolchain leaked"),
-            ("nux-luau-common v0.16.0", "nux-luau-common leaked"),
+            ("nux-luau-ast v0.17.0", "Luau source compiler toolchain leaked"),
+            ("nux-luau-bytecode v0.17.0", "Luau source compiler toolchain leaked"),
+            ("nux-luau-compiler v0.17.0", "Luau source compiler toolchain leaked"),
+            ("nux-luau-common v0.17.0", "nux-luau-common leaked"),
             ("libhydrogen v0.4.6", "C libhydrogen leaked"),
             ("libhydrogen-sys v0.9.4", "C libhydrogen leaked"),
         ]
