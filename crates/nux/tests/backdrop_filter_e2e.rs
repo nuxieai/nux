@@ -6,7 +6,10 @@ use nux_engine::id::ObjectRef;
 use nux_engine::nxcb::NxcbBuilder;
 use nux_engine::scene::{PROP_OPACITY, Scene, TYPE_LAYOUT_COMPONENT};
 use nux_engine::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
-use nux_engine::{MAX_BACKDROP_NESTING_DEPTH, MAX_BACKDROP_SPLITS_PER_FRAME};
+use nux_engine::{
+    BackdropRootDrawError, ExternalBackdropRoot, MAX_BACKDROP_NESTING_DEPTH,
+    MAX_BACKDROP_SPLITS_PER_FRAME,
+};
 
 mod css_keys {
     pub const LAYOUT_CSS_STYLE: u16 = 61000;
@@ -496,4 +499,414 @@ fn phase3_backdrop_filter_scene_tex_coalescing_budget_and_reduce_transparency() 
         "nested backdrop-filter boxes must enforce MAX_BACKDROP_NESTING_DEPTH"
     );
     assert!(session_nest.ore_context.borrow().lastError().is_empty());
+}
+
+#[test]
+fn cross_player_external_backdrop_root_blurs_lower_layer_and_handles_reduce_transparency_and_fallbacks()
+{
+    // Lower layer (Experience): opaque colored background, no backdrop-filter of its own.
+    let mut lower = Scene::with_size(400.0, 400.0);
+    let mut b_lower = NxcbBuilder::new();
+    add_box(
+        &mut b_lower,
+        10,
+        ObjectRef::Loaded(0),
+        None,
+        0.0,
+        0.0,
+        400.0,
+        400.0,
+        Some(0xFFCC_2244),
+        None,
+    );
+    lower.apply_command_buffer(&b_lower.finish()).unwrap();
+    lower.advance(0.0);
+    assert!(!lower.has_active_backdrop_filter());
+
+    // Upper layer (System UI sheet): frosted-glass card centered over the lower layer.
+    let mut upper = Scene::with_size(400.0, 400.0);
+    let mut b_upper = NxcbBuilder::new();
+    add_box(
+        &mut b_upper,
+        20,
+        ObjectRef::Loaded(0),
+        None,
+        60.0,
+        100.0,
+        280.0,
+        200.0,
+        Some(0x66FF_FFFF),
+        Some(20.0),
+    );
+    upper.apply_command_buffer(&b_upper.finish()).unwrap();
+    upper.advance(0.0);
+    assert!(upper.has_active_backdrop_filter());
+
+    // 1. Host allocates one shared offscreen canvas, renders `lower` into it, then
+    //    resumes it via `draw_into_backdrop_root` for `upper` (zero extra SceneTex allocs).
+    let (mut session, mut factory, allocs) = make_session_factory(ShaderTarget::msl);
+    let shared_canvas = factory
+        .host
+        .borrow_mut()
+        .make_content_canvas(400, 400)
+        .expect("host shared canvas");
+    assert_eq!(allocs.get(), 1);
+    {
+        let mut lower_renderer = factory
+            .host
+            .borrow_mut()
+            .begin_canvas_content(shared_canvas.clone(), 0x0000_0000)
+            .expect("begin lower canvas");
+        let lower_stats = lower.draw(lower_renderer.as_mut(), &mut factory);
+        assert_eq!(lower_stats.draw.backdrop_splits, 0);
+        drop(lower_renderer);
+        factory.host.borrow_mut().end_canvas_content(&shared_canvas);
+    }
+
+    let ext = ExternalBackdropRoot::for_viewport(
+        Rc::clone(&factory.host),
+        shared_canvas.clone(),
+        400.0,
+        400.0,
+    )
+    .expect("valid viewport backdrop root");
+    let upper_stats = upper
+        .draw_into_backdrop_root(ext, &mut factory)
+        .expect("borrowed backdrop draw succeeds");
+    assert_eq!(
+        allocs.get(),
+        1,
+        "upper layer must reuse host shared canvas instead of allocating a second SceneTex"
+    );
+    assert_eq!(upper_stats.draw.backdrop_splits, 1);
+    assert_eq!(upper_stats.draw.backdrop_filters_applied, 1);
+    assert!(session.ore_context.borrow().lastError().is_empty());
+
+    // Verify exact segment choreography: lower canvas write -> resumed upper canvas ->
+    // ORE backdrop blur sampling shared_canvas -> resumed upper canvas with blurred card.
+    let frame = take_frame(&mut session);
+    let lower_seg = frame
+        .segments
+        .iter()
+        .position(|s| s.target == SegmentTarget::Canvas && !s.preserve_contents)
+        .expect("initial lower-layer canvas segment");
+    let ore_seg = frame
+        .segments
+        .iter()
+        .position(|s| s.target == SegmentTarget::Ore)
+        .expect("ORE backdrop blur segment");
+    let resumed_after_ore = frame
+        .segments
+        .iter()
+        .enumerate()
+        .any(|(idx, s)| idx > ore_seg && s.target == SegmentTarget::Canvas && s.preserve_contents);
+    assert!(
+        lower_seg < ore_seg,
+        "lower layer pixels must be written into shared canvas before ORE blur samples it"
+    );
+    assert!(
+        resumed_after_ore,
+        "shared canvas must resume with preserve_contents after ORE blur to paint upper card"
+    );
+
+    // 2. Reduce Transparency disables blur splits while still compositing `upper` onto
+    //    the borrowed canvas cleanly (zero extra SceneTex allocations).
+    assert!(upper.set_reduce_transparency(true));
+    assert!(!upper.has_active_backdrop_filter());
+    let (mut session_rt, mut factory_rt, allocs_rt) = make_session_factory(ShaderTarget::msl);
+    let shared_rt = factory_rt
+        .host
+        .borrow_mut()
+        .make_content_canvas(400, 400)
+        .expect("rt shared canvas");
+    let ext_rt = ExternalBackdropRoot::for_viewport(
+        Rc::clone(&factory_rt.host),
+        shared_rt,
+        400.0,
+        400.0,
+    )
+    .expect("valid rt backdrop root");
+    let rt_stats = upper
+        .draw_into_backdrop_root(ext_rt, &mut factory_rt)
+        .expect("reduce_transparency still draws into borrowed canvas");
+    assert_eq!(allocs_rt.get(), 1);
+    assert_eq!(rt_stats.draw.backdrop_splits, 0);
+    assert_eq!(rt_stats.draw.backdrop_filters_applied, 0);
+    let rt_frame = take_frame(&mut session_rt);
+    assert!(
+        rt_frame
+            .segments
+            .iter()
+            .any(|s| s.target == SegmentTarget::Canvas && s.preserve_contents),
+        "reduce_transparency must still draw upper layer into resumed shared canvas"
+    );
+    assert!(
+        !rt_frame.segments.iter().any(|s| s.target == SegmentTarget::Ore),
+        "reduce_transparency must not invoke ORE blur passes"
+    );
+
+    // 3. Invalid dimensions fail cleanly without touching the host.
+    assert!(
+        ExternalBackdropRoot::for_viewport(
+            Rc::clone(&factory_rt.host),
+            factory_rt
+                .host
+                .borrow_mut()
+                .make_content_canvas(400, 400)
+                .unwrap(),
+            0.0,
+            400.0,
+        )
+        .is_none()
+    );
+
+    // 4. Host that cannot resume canvas content returns `None` without double-ending.
+    struct NonResumableHost {
+        end_calls: Rc<Cell<usize>>,
+    }
+    impl DeferredCanvasHost for NonResumableHost {
+        fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+            let img: Rc<dyn RenderImage> =
+                Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+            Some(Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img)))))
+        }
+        fn content_canvas_image(&mut self, _: &RenderCanvasHandle) -> Option<Rc<dyn RenderImage>> {
+            None
+        }
+        fn begin_canvas_content(
+            &mut self,
+            _: RenderCanvasHandle,
+            _: ColorInt,
+        ) -> Option<Box<dyn Renderer>> {
+            None
+        }
+        fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {
+            self.end_calls.set(self.end_calls.get() + 1);
+        }
+        fn resume_canvas_content(&mut self, _: RenderCanvasHandle) -> Option<Box<dyn Renderer>> {
+            None
+        }
+    }
+    let end_calls = Rc::new(Cell::new(0usize));
+    let non_resumable: DeferredCanvasHostHandle = Rc::new(RefCell::new(NonResumableHost {
+        end_calls: Rc::clone(&end_calls),
+    }));
+    let stub_canvas = non_resumable
+        .borrow_mut()
+        .make_content_canvas(400, 400)
+        .unwrap();
+    let ext_none = ExternalBackdropRoot::for_viewport(non_resumable, stub_canvas, 400.0, 400.0)
+        .expect("valid dimensions");
+    assert_eq!(
+        upper.draw_into_backdrop_root(ext_none, &mut factory_rt),
+        Err(BackdropRootDrawError::NotStarted),
+        "non-resumable host must return NotStarted so caller can fall back safely"
+    );
+    assert_eq!(
+        end_calls.get(),
+        0,
+        "failed resume must not call end_canvas_content"
+    );
+
+    // 5. Singular (non-invertible) capture_xform is rejected before resuming.
+    let mut upper_blur = Scene::with_size(400.0, 400.0);
+    let mut b_blur = NxcbBuilder::new();
+    add_box(
+        &mut b_blur,
+        20,
+        ObjectRef::Loaded(0),
+        None,
+        60.0,
+        100.0,
+        280.0,
+        200.0,
+        Some(0x66FF_FFFF),
+        Some(20.0),
+    );
+    add_box(
+        &mut b_blur,
+        30,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(20)),
+        80.0,
+        120.0,
+        200.0,
+        160.0,
+        Some(0x44FF_FFFF),
+        Some(16.0),
+    );
+    upper_blur.apply_command_buffer(&b_blur.finish()).unwrap();
+    upper_blur.advance(0.0);
+
+    let (session_sing, mut factory_sing, _) = make_session_factory(ShaderTarget::msl);
+    let sing_canvas = factory_sing
+        .host
+        .borrow_mut()
+        .make_content_canvas(400, 400)
+        .unwrap();
+    let singular_ext = ExternalBackdropRoot {
+        host: Rc::clone(&factory_sing.host),
+        canvas: sing_canvas,
+        width: 400.0,
+        height: 400.0,
+        capture_xform: nux::Mat2D::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        scale_x: 1.0,
+        scale_y: 1.0,
+    };
+    assert_eq!(
+        upper_blur.draw_into_backdrop_root(singular_ext, &mut factory_sing),
+        Err(BackdropRootDrawError::NotStarted),
+        "singular capture_xform must be rejected with NotStarted before resuming canvas"
+    );
+    drop(session_sing);
+
+    // 6. Host that succeeds on initial resume but fails on the mid-frame resume after a
+    //    blur split must propagate `None` and never double-call `end_canvas_content`.
+    struct FailSecondResumeHost {
+        inner: DeferredSession,
+        resumes: Rc<Cell<usize>>,
+        ends: Rc<Cell<usize>>,
+    }
+    impl DeferredCanvasHost for FailSecondResumeHost {
+        fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+            let img: Rc<dyn RenderImage> =
+                Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+            Some(Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img)))))
+        }
+        fn content_canvas_image(&mut self, canvas: &RenderCanvasHandle) -> Option<Rc<dyn RenderImage>> {
+            self.inner.content_canvas_image(canvas)
+        }
+        fn begin_canvas_content(
+            &mut self,
+            canvas: RenderCanvasHandle,
+            clear_color: ColorInt,
+        ) -> Option<Box<dyn Renderer>> {
+            self.inner.begin_canvas_content(canvas, clear_color)
+        }
+        fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
+            self.ends.set(self.ends.get() + 1);
+            self.inner.end_canvas_content(canvas);
+        }
+        fn supports_interleaved_ore(&self) -> bool {
+            self.inner.supports_interleaved_ore()
+        }
+        fn resume_canvas_content(&mut self, canvas: RenderCanvasHandle) -> Option<Box<dyn Renderer>> {
+            let n = self.resumes.get() + 1;
+            self.resumes.set(n);
+            if n == 1 {
+                self.inner.resume_canvas_content(canvas)
+            } else {
+                None
+            }
+        }
+        fn flush_interleaved_ore(&mut self) {
+            self.inner.flush_interleaved_ore();
+        }
+    }
+    let caps = ReplayCaps {
+        features: Features::default(),
+        featuresKnown: true,
+        shaderTarget: ShaderTarget::msl,
+        canvasTargetFormat: TextureFormat::rgba8unorm,
+    };
+    let fail_session = DeferredSession::with_caps(caps);
+    let resumes = Rc::new(Cell::new(0usize));
+    let ends = Rc::new(Cell::new(0usize));
+    let fail_host: DeferredCanvasHostHandle = Rc::new(RefCell::new(FailSecondResumeHost {
+        inner: fail_session.clone(),
+        resumes: Rc::clone(&resumes),
+        ends: Rc::clone(&ends),
+    }));
+    let mut fail_factory = SessionFactory {
+        session: fail_session,
+        host: Rc::clone(&fail_host),
+    };
+    let fail_canvas = fail_host.borrow_mut().make_content_canvas(400, 400).unwrap();
+    let fail_ext = ExternalBackdropRoot::for_viewport(fail_host, fail_canvas, 400.0, 400.0)
+        .expect("valid dimensions");
+    assert_eq!(
+        upper_blur.draw_into_backdrop_root(fail_ext, &mut fail_factory),
+        Err(BackdropRootDrawError::InterruptedMidFrame),
+        "mid-frame failed resume must return InterruptedMidFrame instead of silently discarding content"
+    );
+    assert_eq!(resumes.get(), 2, "must attempt initial resume and post-split resume");
+    assert_eq!(
+        ends.get(),
+        1,
+        "end_canvas_content must be called exactly once even with multiple overlapping glass boxes"
+    );
+
+    // 7. Mid-frame resume failure inside a NESTED backdrop capture (opacity isolation)
+    //    must also propagate `InterruptedMidFrame` to the borrowed root and unwind cleanly.
+    let mut nested_upper = Scene::with_size(400.0, 400.0);
+    let mut b_nested = NxcbBuilder::new();
+    add_box(
+        &mut b_nested,
+        20,
+        ObjectRef::Loaded(0),
+        None,
+        40.0,
+        40.0,
+        300.0,
+        300.0,
+        Some(0xCC22_3344),
+        None,
+    );
+    b_nested.set_number(ObjectRef::Id(20), PROP_OPACITY, 0.8);
+    add_box(
+        &mut b_nested,
+        30,
+        ObjectRef::Id(20),
+        None,
+        20.0,
+        20.0,
+        200.0,
+        160.0,
+        Some(0x55FF_FFFF),
+        Some(14.0),
+    );
+    nested_upper
+        .apply_command_buffer(&b_nested.finish())
+        .unwrap();
+    nested_upper.advance(0.0);
+
+    let caps_n = ReplayCaps {
+        features: Features::default(),
+        featuresKnown: true,
+        shaderTarget: ShaderTarget::msl,
+        canvasTargetFormat: TextureFormat::rgba8unorm,
+    };
+    let fail_session_n = DeferredSession::with_caps(caps_n);
+    let resumes_n = Rc::new(Cell::new(0usize));
+    let ends_n = Rc::new(Cell::new(0usize));
+    let fail_host_n: DeferredCanvasHostHandle = Rc::new(RefCell::new(FailSecondResumeHost {
+        inner: fail_session_n.clone(),
+        resumes: Rc::clone(&resumes_n),
+        ends: Rc::clone(&ends_n),
+    }));
+    let mut fail_factory_n = SessionFactory {
+        session: fail_session_n,
+        host: Rc::clone(&fail_host_n),
+    };
+    let fail_canvas_n = fail_host_n
+        .borrow_mut()
+        .make_content_canvas(400, 400)
+        .unwrap();
+    let fail_ext_n = ExternalBackdropRoot::for_viewport(fail_host_n, fail_canvas_n, 400.0, 400.0)
+        .expect("valid dimensions");
+    assert_eq!(
+        nested_upper.draw_into_backdrop_root(fail_ext_n, &mut fail_factory_n),
+        Err(BackdropRootDrawError::InterruptedMidFrame),
+        "nested capture resume failure must propagate InterruptedMidFrame to borrowed root"
+    );
+    assert_eq!(
+        resumes_n.get(),
+        2,
+        "must fail on nested capture's post-split resume"
+    );
+    assert_eq!(
+        ends_n.get(),
+        2,
+        "both nested capture and borrowed root must each close end_canvas_content exactly once"
+    );
 }
