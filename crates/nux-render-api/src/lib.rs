@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod aabb;
 pub mod authored_ore_shader;
+pub mod binary_reader;
 #[doc(hidden)]
 pub mod compact_hash_map;
 #[doc(hidden)]

@@ -28,7 +28,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary", "//crates/nux-schema:nux-schema"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
+    deps = ["//crates/nux-schema:nux-schema"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-codegen"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-codegen"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -42,7 +42,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary__test", "//crates/nux-schema:nux-schema__test"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
+    deps = ["//crates/nux-schema:nux-schema__test"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-codegen"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-codegen"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -57,21 +57,6 @@ rust_test(
 )
 
 rust_test(
-    name = "nux-codegen__test_codegen_fixtures",
-    crate_name = "codegen_fixtures",
-    crate_root = "tests/codegen_fixtures.rs",
-    srcs = _test_sources,
-    compile_data = _compile_data,
-    data = _compile_data + [":nux-codegen__test"],
-    edition = "2024",
-    version = "0.16.0",
-    crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary__test", "//crates/nux-schema:nux-schema__test"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
-    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-codegen"),
-    rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-codegen"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + [["CARGO_BIN_EXE_nux-codegen", "$(rootpath :nux-codegen__test)"]]),
-)
-
-rust_test(
     name = "nux-codegen__test_generated_schema",
     crate_name = "generated_schema",
     crate_root = "tests/generated_schema.rs",
@@ -81,7 +66,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary__test", "//crates/nux-schema:nux-schema__test"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
+    deps = ["//crates/nux-schema:nux-schema__test"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-codegen"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-codegen"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + [["CARGO_BIN_EXE_nux-codegen", "$(rootpath :nux-codegen__test)"]]),
 )
@@ -95,7 +80,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-binary:nux-binary__host", "//crates/nux-schema:nux-schema__host"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
+    deps = ["//crates/nux-schema:nux-schema__host"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-codegen"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-codegen"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -109,7 +94,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-binary:nux-binary__editor", "//crates/nux-schema:nux-schema__editor"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
+    deps = ["//crates/nux-schema:nux-schema__editor"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-codegen"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-codegen"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -123,7 +108,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-binary:nux-binary__publisher", "//crates/nux-schema:nux-schema__publisher"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
+    deps = ["//crates/nux-schema:nux-schema__publisher"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-codegen"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-codegen"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -137,7 +122,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-binary:nux-binary__webgpu", "//crates/nux-schema:nux-schema__webgpu"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
+    deps = ["//crates/nux-schema:nux-schema__webgpu"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-codegen"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-codegen"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -151,7 +136,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-binary:nux-binary__webgl2", "//crates/nux-schema:nux-schema__webgl2"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
+    deps = ["//crates/nux-schema:nux-schema__webgl2"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-codegen"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-codegen"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -165,7 +150,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-binary:nux-binary__apple", "//crates/nux-schema:nux-schema__apple"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
+    deps = ["//crates/nux-schema:nux-schema__apple"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-codegen"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-codegen"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -179,7 +164,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-binary:nux-binary__android", "//crates/nux-schema:nux-schema__android"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
+    deps = ["//crates/nux-schema:nux-schema__android"] + crate_deps(["anyhow", "serde", "serde_json"], package_name = "bazel/cargo/nux-codegen"),
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-codegen"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-codegen"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )

@@ -28,7 +28,6 @@ pub use live_moves::*;
 #[cfg(feature = "machine")]
 extern crate nux_machine_capi;
 
-mod asset_catalog;
 mod executor;
 pub use executor::*;
 mod video;
@@ -39,19 +38,9 @@ pub use video_resources::*;
 pub use video_sync::*;
 mod layout_size;
 mod player_driver;
-mod player_globals;
-mod rule_groups;
-mod value_policy;
-mod value_rules;
 pub use layout_size::*;
 pub use player_driver::*;
-pub use player_globals::*;
-pub use rule_groups::*;
-pub use value_policy::{NuxValueMarker, nux_file_set_value_markers};
-pub use value_rules::*;
 mod render_callbacks;
-
-pub use asset_catalog::*;
 
 #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
 mod apple_metal;
@@ -72,15 +61,7 @@ mod engine_backend;
     feature = "scripting",
     feature = "android-authored-wgsl"
 ))]
-pub use android_product_import::{
-    nux_file_import_android_vulkan_with_trusted_wgsl, nux_file_register_shader_with_trusted_wgsl,
-};
-
-#[cfg(any(
-    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-    feature = "android-vulkan"
-))]
-mod asset_hooks;
+pub use android_product_import::nux_file_register_shader_with_trusted_wgsl;
 
 #[cfg(any(
     all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
@@ -94,18 +75,12 @@ pub use apple_metal::*;
 #[cfg(feature = "android-vulkan")]
 pub use android_vulkan::*;
 
-#[cfg(any(
-    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-    feature = "android-vulkan"
-))]
-pub use asset_hooks::*;
-
 pub use render_callbacks::{
     NUX_RENDER_CALLBACKS_V3_MIN_SIZE, NuxImageSampler, NuxRawPathView, NuxRenderCallbacks,
 };
 
+use nux::PersistentFactory;
 use nux::runtime::input::focusable::{Key, KeyModifiers};
-use nux::{FileImportLimits, PersistentFactory};
 use render_callbacks::{CallbackFactory, CallbackRenderer};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -122,7 +97,6 @@ thread_local! {
     /// callback. Every exported boundary checks this before touching caller
     /// pointers, so a callback cannot reenter any runtime operation.
     static PLATFORM_CALLBACK_ACTIVE: Cell<bool> = const { Cell::new(false) };
-    static VIEW_MODEL_MUTATION_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
 struct PlatformCallbackGuard;
@@ -146,7 +120,7 @@ fn with_platform_callback<R>(body: impl FnOnce() -> R) -> R {
 }
 
 /// Increment only for a breaking change to the exported C contract.
-pub const NUX_CAPI_ABI_VERSION: u32 = 4;
+pub const NUX_CAPI_ABI_VERSION: u32 = 5;
 
 const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SOURCE_REVISION: &str = env!("NUX_RUNTIME_SOURCE_REVISION");
@@ -244,33 +218,16 @@ pub enum NuxStatus {
     LimitExceeded = 11,
 }
 
-#[allow(dead_code)]
-pub(crate) struct LegacyFileSlot(Option<()>);
-
 pub struct NuxFile {
-    #[allow(dead_code)]
-    file: LegacyFileSlot,
     engine: Option<engine_backend::EngineFileBackend>,
     metadata: FileMetadataCatalog,
-    view_model_catalog: Arc<NuxViewModelCatalog>,
-    #[cfg(feature = "scripting")]
-    #[allow(dead_code)]
-    pending_native_shader_payloads: Vec<(u32, Arc<[u8]>)>,
     owner_thread: ThreadId,
-    data_binding_provenance: Arc<()>,
     renderer_domain: RendererDomainBinding,
-    #[cfg(any(
-        all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-        feature = "android-vulkan"
-    ))]
-    #[allow(dead_code)]
-    asset_hooks: Option<Arc<asset_hooks::AssetCatalog>>,
 }
 
 #[derive(Default)]
 struct FileMetadataCatalog {
     artboards: Vec<ArtboardMetadata>,
-    assets: Vec<FileAssetMetadata>,
 }
 
 struct ArtboardMetadata {
@@ -279,117 +236,11 @@ struct ArtboardMetadata {
     state_machines: Vec<Box<[u8]>>,
 }
 
-struct FileAssetMetadata {
-    ordinal: usize,
-    kind: u32,
-    authored_id: Option<u32>,
-    name: Box<[u8]>,
-    file_extension: Box<[u8]>,
-    is_embedded: bool,
-    has_contents_record: bool,
-    required_provider_flags: u32,
-}
-
-impl FileMetadataCatalog {
-    fn assets_from_bytes(bytes: &[u8]) -> Result<Vec<FileAssetMetadata>, String> {
-        let decoded = nux_binary::read_runtime_file_with_scripting(bytes)
-            .map_err(|error| format!("asset metadata decode failed: {error}"))?;
-        decoded
-            .scripting_file_assets_with_contents()
-            .into_iter()
-            .map(|entry| {
-                let kind = match entry.asset.type_name {
-                    "ImageAsset" => NUX_FILE_ASSET_KIND_IMAGE,
-                    "FontAsset" => NUX_FILE_ASSET_KIND_FONT,
-                    "AudioAsset" => NUX_FILE_ASSET_KIND_AUDIO,
-                    "BlobAsset" => NUX_FILE_ASSET_KIND_BLOB,
-                    "ScriptAsset" => NUX_FILE_ASSET_KIND_SCRIPT,
-                    "ShaderAsset" => NUX_FILE_ASSET_KIND_SHADER,
-                    "VideoAsset" => NUX_FILE_ASSET_KIND_VIDEO,
-                    "Model3dAsset" => NUX_FILE_ASSET_KIND_MODEL3D,
-                    _ => return Err("native catalog contains an unknown FileAsset kind"),
-                };
-                let authored_id = entry
-                    .asset
-                    .property("assetId")
-                    .and_then(|_| entry.asset.uint_property("assetId"))
-                    .and_then(|value| u32::try_from(value).ok());
-                let external = entry.contents.is_none();
-                let required_provider_flags = match kind {
-                    NUX_FILE_ASSET_KIND_VIDEO => NUX_FILE_ASSET_PROVIDER_VIDEO_PLAYBACK,
-                    NUX_FILE_ASSET_KIND_IMAGE => {
-                        NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE
-                            | if external {
-                                NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES
-                            } else {
-                                0
-                            }
-                    }
-                    NUX_FILE_ASSET_KIND_FONT
-                    | NUX_FILE_ASSET_KIND_AUDIO
-                    | NUX_FILE_ASSET_KIND_MODEL3D
-                        if external =>
-                    {
-                        NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES
-                    }
-                    _ => 0,
-                };
-                Ok(FileAssetMetadata {
-                    ordinal: entry.ordinal,
-                    kind,
-                    authored_id,
-                    name: entry
-                        .asset
-                        .string_property("name")
-                        .unwrap_or_default()
-                        .as_bytes()
-                        .into(),
-                    file_extension: entry
-                        .asset
-                        .file_asset_extension()
-                        .unwrap_or_default()
-                        .as_bytes()
-                        .into(),
-                    is_embedded: entry.contents.is_some(),
-                    has_contents_record: entry.has_contents_record,
-                    required_provider_flags,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(str::to_owned)
-    }
-
-    #[allow(dead_code)]
-    fn assets_only_from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        Ok(Self {
-            artboards: Vec::new(),
-            assets: Self::assets_from_bytes(bytes)?,
-        })
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) struct LegacyInstanceSlot(Option<()>);
-
 struct ArtboardOccurrence {
     // Slots, retained video identities and live-move history belong to this
     // shared scene. Every player uses the same occurrence mutation guard.
     scene_step: Cell<u64>,
-    #[allow(dead_code)]
-    instance: LegacyInstanceSlot,
     engine: Option<RefCell<engine_backend::EngineOccurrence>>,
-    /// Explicit host binding operations, not mutations of the bound model.
-    view_model_binding_revision: Cell<u64>,
-    #[allow(dead_code)]
-    observed_bound_view_model_generation: Cell<u64>,
-    #[allow(dead_code)]
-    has_script_assets: bool,
-    #[cfg(any(
-        all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-        feature = "android-vulkan"
-    ))]
-    #[allow(dead_code)]
-    asset_hooks: Option<Arc<asset_hooks::AssetCatalog>>,
     renderer_domain: RendererDomainBinding,
     /// Monotonic occurrence-local revision of the observable runtime snapshot.
     /// Revision zero is reserved so a new occurrence requires presentation.
@@ -601,9 +452,6 @@ fn enter_occurrence(occurrence: &ArtboardOccurrence) -> Result<OccurrenceCallGua
 pub struct NuxArtboardInstance {
     occurrence: Rc<ArtboardOccurrence>,
     owner_thread: ThreadId,
-    file_provenance: Arc<()>,
-    view_model_catalog: Arc<NuxViewModelCatalog>,
-    view_model_index: Option<usize>,
     provenance: Arc<()>,
 }
 
@@ -650,17 +498,9 @@ use nux::page_player::FocusInput;
 /// Product-neutral selected player. This surface establishes selection,
 /// ownership, and metadata; playback operations are exposed separately.
 pub struct NuxPlayer {
-    // Status-only operations use the ordinary mutation boundary. Their script
-    // outputs remain player-owned until an externally returned step result.
-    #[allow(dead_code)]
-    observed_view_model_binding_revision: Cell<u64>,
     artboard: Rc<ArtboardOccurrence>,
     owner_thread: ThreadId,
     provenance: Arc<()>,
-    #[allow(dead_code)]
-    file_provenance: Arc<()>,
-    #[allow(dead_code)]
-    view_model_catalog: Arc<NuxViewModelCatalog>,
     selection_index: usize,
     selection_name: Box<[u8]>,
     engine_kind: Option<NuxPlayerKind>,
@@ -676,28 +516,6 @@ impl Drop for NuxPlayer {
             engine.player.stop_motion(motion_id);
         }
     }
-}
-
-/// Owned view-model context for driving an artboard's data binds.
-///
-/// This handle retains its imported file and one shared runtime graph. Handles
-/// returned by `nux_view_model_instance_share` preserve graph identity and
-/// observe the same mutations. Generic file-level instances may bind to a
-/// compatible artboard occurrence from the same file; legacy instances created
-/// from an artboard retain the exact originating-occurrence restriction.
-pub struct NuxViewModelInstance {
-    #[allow(dead_code)]
-    view_model_catalog: Arc<NuxViewModelCatalog>,
-    schema_index: usize,
-    identity: u64,
-    #[allow(dead_code)]
-    owner_thread: ThreadId,
-    file_provenance: Arc<()>,
-    /// Legacy occurrence lineage. Generic file-level instances leave this
-    /// empty and may bind to any compatible occurrence from the same file.
-    binding_provenance: Option<Arc<()>>,
-    #[allow(dead_code)]
-    provenance: Arc<()>,
 }
 
 fn struct_size_supports(caller_size: u32, minimum_size: usize) -> bool {
@@ -845,7 +663,6 @@ enum HandleKind {
     Artboard,
     StateMachine,
     Player,
-    ViewModel,
     Result,
     PlayerStepResult,
     VideoSyncGroup,
@@ -855,10 +672,7 @@ enum HandleKind {
     AndroidVulkanRenderer,
     #[cfg(feature = "android-vulkan")]
     AndroidVulkanFrame,
-    ViewModelCatalog,
-    ViewModelSnapshot,
     SemanticSnapshot,
-    ViewModelMutationResult,
     SceneWriter,
 }
 
@@ -1052,7 +866,6 @@ macro_rules! enter_status_handle {
 
 mod fonts;
 pub use fonts::*;
-mod data_binding;
 mod text_geometry;
 pub use text_geometry::*;
 mod island_frames;
@@ -1063,7 +876,6 @@ pub use text_fields::*;
 mod semantic_snapshot;
 mod semantic_types;
 
-pub use data_binding::*;
 pub use semantic_snapshot::*;
 pub use semantic_types::*;
 
@@ -1158,59 +970,6 @@ impl Default for NuxRuntimeInfo {
             abi_version: 0,
             runtime_version: NuxStringView::default(),
             source_revision: NuxStringView::default(),
-        }
-    }
-}
-
-/// Explicit trust and resource policy for a generic script-host command
-/// import. `module_name` is copied during the call and is never interpreted by
-/// the runtime. Every numeric limit must be non-zero and no greater than the
-/// corresponding `NUX_HOST_*_HARD_MAX` constant.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct NuxHostCommandImportConfig {
-    pub struct_size: u32,
-    pub module_name: NuxStringView,
-    pub max_script_memory_bytes: usize,
-    pub max_script_interrupts_per_callback: u32,
-    pub max_commands_per_step: usize,
-    pub max_value_depth: usize,
-    pub max_value_nodes: usize,
-    pub max_identifier_bytes: usize,
-    pub max_string_bytes: usize,
-    pub max_value_bytes: usize,
-    pub max_command_bytes_per_step: usize,
-}
-
-pub const NUX_HOST_COMMAND_IMPORT_CONFIG_V3_MIN_SIZE: usize =
-    std::mem::offset_of!(NuxHostCommandImportConfig, max_command_bytes_per_step)
-        + std::mem::size_of::<usize>();
-
-pub const NUX_HOST_MODULE_NAME_HARD_MAX: usize = 4_096;
-pub const NUX_SCRIPT_VM_MEMORY_BYTES_HARD_MAX: usize = 1024 * 1024 * 1024;
-pub const NUX_SCRIPT_INTERRUPTS_PER_CALLBACK_HARD_MAX: u32 = 10_000_000;
-pub const NUX_HOST_COMMANDS_PER_STEP_HARD_MAX: usize = 4_096;
-pub const NUX_HOST_VALUE_DEPTH_HARD_MAX: usize = 64;
-pub const NUX_HOST_VALUE_NODES_HARD_MAX: usize = 65_536;
-pub const NUX_HOST_IDENTIFIER_BYTES_HARD_MAX: usize = 4_096;
-pub const NUX_HOST_STRING_BYTES_HARD_MAX: usize = 4 * 1024 * 1024;
-pub const NUX_HOST_VALUE_BYTES_HARD_MAX: usize = 16 * 1024 * 1024;
-pub const NUX_HOST_COMMAND_BYTES_PER_STEP_HARD_MAX: usize = 32 * 1024 * 1024;
-
-impl Default for NuxHostCommandImportConfig {
-    fn default() -> Self {
-        Self {
-            struct_size: u32::try_from(std::mem::size_of::<Self>()).unwrap_or(u32::MAX),
-            module_name: NuxStringView::default(),
-            max_script_memory_bytes: 64 * 1024 * 1024,
-            max_script_interrupts_per_callback: 50_000,
-            max_commands_per_step: 256,
-            max_value_depth: 32,
-            max_value_nodes: 4_096,
-            max_identifier_bytes: 4_096,
-            max_string_bytes: 1024 * 1024,
-            max_value_bytes: 4 * 1024 * 1024,
-            max_command_bytes_per_step: 4 * 1024 * 1024,
         }
     }
 }
@@ -2054,6 +1813,7 @@ thread_local! {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 fn panic_after_next_result_publication() {
     PANIC_AFTER_RESULT_PUBLICATION.with(|armed| armed.set(true));
 }
@@ -2217,57 +1977,6 @@ pub unsafe extern "C" fn nux_capi_runtime_info(out_info: *mut NuxRuntimeInfo) ->
     })
 }
 
-fn import_callback_file(
-    bytes: &[u8],
-    callbacks: NuxRenderCallbacks,
-    limits: FileImportLimits,
-) -> Result<NuxFile, String> {
-    let table = Arc::new(callbacks);
-    limits.preflight(bytes).map_err(|error| error.to_string())?;
-    let factory_box: Box<dyn nux::Factory> = Box::new(CallbackFactory::new(callbacks));
-    let (engine_file, converted) =
-        engine_backend::EngineFileBackend::from_riv_bytes(bytes, factory_box)?;
-    let artboards = converted
-        .artboards
-        .iter()
-        .map(|ab| ArtboardMetadata {
-            name: ab.name.as_bytes().to_vec().into_boxed_slice(),
-            animations: ab
-                .animations
-                .iter()
-                .map(|m| m.name.as_bytes().to_vec().into_boxed_slice())
-                .collect(),
-            state_machines: ab
-                .state_machines
-                .iter()
-                .map(|m| m.name.as_bytes().to_vec().into_boxed_slice())
-                .collect(),
-        })
-        .collect();
-    let assets = FileMetadataCatalog::assets_from_bytes(bytes)?;
-    let factory = PersistentFactory::new(CallbackFactory::new(callbacks));
-    let view_model_catalog = Arc::new(
-        data_binding::build_catalog_from_bytes(bytes)
-            .unwrap_or_else(|_| NuxViewModelCatalog::empty()),
-    );
-    Ok(NuxFile {
-        file: LegacyFileSlot(None),
-        engine: Some(engine_file),
-        metadata: FileMetadataCatalog { artboards, assets },
-        view_model_catalog,
-        #[cfg(feature = "scripting")]
-        pending_native_shader_payloads: Vec::new(),
-        owner_thread: thread::current().id(),
-        data_binding_provenance: Arc::new(()),
-        renderer_domain: RendererDomainBinding::Callbacks { table, factory },
-        #[cfg(any(
-            all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-            feature = "android-vulkan"
-        ))]
-        asset_hooks: None,
-    })
-}
-
 fn empty_surface_metadata() -> FileMetadataCatalog {
     FileMetadataCatalog {
         artboards: vec![ArtboardMetadata {
@@ -2275,7 +1984,6 @@ fn empty_surface_metadata() -> FileMetadataCatalog {
             animations: Vec::new(),
             state_machines: vec![b"main".to_vec().into_boxed_slice()],
         }],
-        assets: Vec::new(),
     }
 }
 
@@ -2316,20 +2024,10 @@ pub(crate) fn create_empty_file_with_factory(
     }
     let engine = engine_backend::EngineFileBackend::new_empty(width, height, factory)?;
     Ok(NuxFile {
-        file: LegacyFileSlot(None),
         engine: Some(engine),
         metadata: empty_surface_metadata(),
-        view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
-        #[cfg(feature = "scripting")]
-        pending_native_shader_payloads: Vec::new(),
         owner_thread: thread::current().id(),
-        data_binding_provenance: Arc::new(()),
         renderer_domain,
-        #[cfg(any(
-            all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-            feature = "android-vulkan"
-        ))]
-        asset_hooks: None,
     })
 }
 
@@ -2347,20 +2045,10 @@ fn create_empty_callback_file(
     let engine =
         engine_backend::EngineFileBackend::new_empty(width, height, Box::new(engine_factory))?;
     Ok(NuxFile {
-        file: LegacyFileSlot(None),
         engine: Some(engine),
         metadata: empty_surface_metadata(),
-        view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
-        #[cfg(feature = "scripting")]
-        pending_native_shader_payloads: Vec::new(),
         owner_thread: thread::current().id(),
-        data_binding_provenance: Arc::new(()),
         renderer_domain: RendererDomainBinding::Callbacks { table, factory },
-        #[cfg(any(
-            all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-            feature = "android-vulkan"
-        ))]
-        asset_hooks: None,
     })
 }
 
@@ -2421,20 +2109,7 @@ pub unsafe extern "C" fn nux_file_register_font(
         };
         match with_utf8_view(name, |name| {
             if let Some(engine) = file.engine.as_ref() {
-                let (index, is_new) = engine.register_font(name, bytes)?;
-                if is_new {
-                    let ordinal = file.metadata.assets.len();
-                    file.metadata.assets.push(FileAssetMetadata {
-                        ordinal,
-                        kind: NUX_FILE_ASSET_KIND_FONT,
-                        authored_id: Some(index),
-                        name: name.as_bytes().to_vec().into_boxed_slice(),
-                        file_extension: b"ttf".to_vec().into_boxed_slice(),
-                        is_embedded: true,
-                        has_contents_record: true,
-                        required_provider_flags: 0,
-                    });
-                }
+                engine.register_font(name, bytes)?;
                 return Ok(());
             }
             Err(NuxStatus::InvalidArgument)
@@ -2471,35 +2146,7 @@ pub unsafe extern "C" fn nux_file_register_image(
         };
         match with_utf8_view(name, |name| {
             if let Some(engine) = file.engine.as_ref() {
-                let (index, is_new) = engine.register_image(name, bytes, width, height)?;
-                let has_bytes = !bytes.is_empty();
-                let provider_flags = NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE
-                    | if has_bytes {
-                        0
-                    } else {
-                        NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES
-                    };
-                if is_new {
-                    let ordinal = file.metadata.assets.len();
-                    file.metadata.assets.push(FileAssetMetadata {
-                        ordinal,
-                        kind: NUX_FILE_ASSET_KIND_IMAGE,
-                        authored_id: Some(index),
-                        name: name.as_bytes().to_vec().into_boxed_slice(),
-                        file_extension: b"png".to_vec().into_boxed_slice(),
-                        is_embedded: has_bytes,
-                        has_contents_record: has_bytes,
-                        required_provider_flags: provider_flags,
-                    });
-                } else if has_bytes
-                    && let Some(entry) = file.metadata.assets.iter_mut().find(|e| {
-                        e.kind == NUX_FILE_ASSET_KIND_IMAGE && e.name.as_ref() == name.as_bytes()
-                    })
-                {
-                    entry.is_embedded = true;
-                    entry.has_contents_record = true;
-                    entry.required_provider_flags = NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE;
-                }
+                engine.register_image(name, bytes, width, height)?;
                 return Ok(());
             }
             Err(NuxStatus::InvalidArgument)
@@ -2539,7 +2186,7 @@ pub unsafe extern "C" fn nux_file_register_video(
             with_utf8_view(source_key, |source_key| {
                 with_utf8_view(content_type, |content_type| {
                     if let Some(engine) = file.engine.as_ref() {
-                        let (index, is_new) = engine.register_video(
+                        engine.register_video(
                             name,
                             bytes,
                             source_key,
@@ -2547,28 +2194,6 @@ pub unsafe extern "C" fn nux_file_register_video(
                             width,
                             height,
                         )?;
-                        let has_bytes = bytes.is_some();
-                        if is_new {
-                            let ordinal = file.metadata.assets.len();
-                            file.metadata.assets.push(FileAssetMetadata {
-                                ordinal,
-                                kind: NUX_FILE_ASSET_KIND_VIDEO,
-                                authored_id: Some(index),
-                                name: name.as_bytes().to_vec().into_boxed_slice(),
-                                file_extension: b"mp4".to_vec().into_boxed_slice(),
-                                is_embedded: has_bytes,
-                                has_contents_record: has_bytes,
-                                required_provider_flags: NUX_FILE_ASSET_PROVIDER_VIDEO_PLAYBACK,
-                            });
-                        } else if has_bytes
-                            && let Some(entry) = file.metadata.assets.iter_mut().find(|e| {
-                                e.kind == NUX_FILE_ASSET_KIND_VIDEO
-                                    && e.name.as_ref() == name.as_bytes()
-                            })
-                        {
-                            entry.is_embedded = true;
-                            entry.has_contents_record = true;
-                        }
                         return Ok(());
                     }
                     Err(NuxStatus::InvalidArgument)
@@ -2620,20 +2245,7 @@ pub unsafe extern "C" fn nux_file_register_script(
             #[cfg(any(feature = "scripting", feature = "scripting-luau"))]
             {
                 if let Some(engine) = file.engine.as_ref() {
-                    let (index, is_new) = engine.register_script(name, bytes)?;
-                    if is_new {
-                        let ordinal = file.metadata.assets.len();
-                        file.metadata.assets.push(FileAssetMetadata {
-                            ordinal,
-                            kind: NUX_FILE_ASSET_KIND_SCRIPT,
-                            authored_id: Some(index),
-                            name: name.as_bytes().to_vec().into_boxed_slice(),
-                            file_extension: b"lua".to_vec().into_boxed_slice(),
-                            is_embedded: true,
-                            has_contents_record: true,
-                            required_provider_flags: 0,
-                        });
-                    }
+                    engine.register_script(name, bytes)?;
                     return Ok(());
                 }
                 Err(NuxStatus::InvalidArgument)
@@ -2675,21 +2287,7 @@ pub(crate) unsafe fn register_shader_with_authority_unguarded(
         if let Some(engine) = file.engine.as_ref() {
             // SAFETY: caller forwarded explicit native-shader authority from
             // `register_shader_with_authority_unguarded`.
-            let (index, is_new) =
-                unsafe { engine.register_shader(name, bytes, authorize_native_shader) }?;
-            if is_new {
-                let ordinal = file.metadata.assets.len();
-                file.metadata.assets.push(FileAssetMetadata {
-                    ordinal,
-                    kind: NUX_FILE_ASSET_KIND_SHADER,
-                    authored_id: Some(index),
-                    name: name.as_bytes().to_vec().into_boxed_slice(),
-                    file_extension: b"rstb".to_vec().into_boxed_slice(),
-                    is_embedded: true,
-                    has_contents_record: true,
-                    required_provider_flags: 0,
-                });
-            }
+            unsafe { engine.register_shader(name, bytes, authorize_native_shader) }?;
             return Ok(());
         }
         Err(NuxStatus::InvalidArgument)
@@ -2739,20 +2337,7 @@ pub unsafe extern "C" fn nux_file_register_model3d(
         };
         match with_utf8_view(name, |name| {
             if let Some(engine) = file.engine.as_ref() {
-                let (index, is_new) = engine.register_model3d(name, bytes)?;
-                if is_new {
-                    let ordinal = file.metadata.assets.len();
-                    file.metadata.assets.push(FileAssetMetadata {
-                        ordinal,
-                        kind: NUX_FILE_ASSET_KIND_MODEL3D,
-                        authored_id: Some(index),
-                        name: name.as_bytes().to_vec().into_boxed_slice(),
-                        file_extension: b"glb".to_vec().into_boxed_slice(),
-                        is_embedded: true,
-                        has_contents_record: true,
-                        required_provider_flags: 0,
-                    });
-                }
+                engine.register_model3d(name, bytes)?;
                 return Ok(());
             }
             Err(NuxStatus::InvalidArgument)
@@ -2851,388 +2436,6 @@ pub unsafe extern "C" fn nux_file_commit_artboard_instance(
             };
         }
         NuxStatus::InvalidArgument
-    })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_file_import(
-    bytes: *const u8,
-    len: usize,
-    callbacks: *const NuxRenderCallbacks,
-    out_file: *mut *mut NuxFile,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        if out_file.is_null() {
-            return NuxStatus::NullArgument;
-        }
-        unsafe {
-            *out_file = ptr::null_mut();
-        }
-        let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
-            Ok(bytes) => bytes,
-            Err(status) => return status,
-        };
-        let callbacks = match unsafe { read_render_callbacks(callbacks) } {
-            Ok(callbacks) => callbacks,
-            Err(status) => return status,
-        };
-        match import_callback_file(bytes, callbacks, FileImportLimits::default()) {
-            Ok(file) => {
-                let handle = Box::new(file);
-                unsafe {
-                    let handle = Box::into_raw(handle);
-                    register_handle(handle, HandleKind::File, thread::current().id());
-                    *out_file = handle;
-                }
-                NuxStatus::Ok
-            }
-            Err(_) => NuxStatus::ImportError,
-        }
-    })
-}
-
-/// Diagnostic import path for production consumers. `out_file` is published
-/// only on success. `out_result` is always published and owns a bounded status
-/// code/message until released with `nux_capi_result_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_file_import_with_result(
-    bytes: *const u8,
-    len: usize,
-    callbacks: *const NuxRenderCallbacks,
-    out_file: *mut *mut NuxFile,
-    out_result: *mut *mut NuxCapiResult,
-) -> NuxStatus {
-    ffi_guard_with_handle_result(out_file, out_result, HandleKind::File, || unsafe {
-        import_callback_result(bytes, len, callbacks, ptr::null(), out_file, out_result)
-    })
-}
-
-/// Callback-renderer import with explicit video admission. Older import entry
-/// points do not enable video. Capabilities are copied before parsing; missing
-/// playback capability rejects video before loader or script execution.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_file_import_with_video_capabilities(
-    bytes: *const u8,
-    len: usize,
-    callbacks: *const NuxRenderCallbacks,
-    capabilities: *const NuxVideoPlaybackCapabilities,
-    out_file: *mut *mut NuxFile,
-    out_result: *mut *mut NuxCapiResult,
-) -> NuxStatus {
-    ffi_guard_with_handle_result(out_file, out_result, HandleKind::File, || unsafe {
-        import_callback_result(bytes, len, callbacks, capabilities, out_file, out_result)
-    })
-}
-
-unsafe fn import_callback_result(
-    bytes: *const u8,
-    len: usize,
-    callbacks: *const NuxRenderCallbacks,
-    capabilities: *const NuxVideoPlaybackCapabilities,
-    out_file: *mut *mut NuxFile,
-    out_result: *mut *mut NuxCapiResult,
-) -> NuxStatus {
-    if !out_file.is_null() {
-        unsafe { *out_file = ptr::null_mut() };
-    }
-    if !out_result.is_null() {
-        unsafe { *out_result = ptr::null_mut() };
-    }
-    if out_file.is_null() || out_result.is_null() {
-        if !out_result.is_null() {
-            publish_result(
-                out_result,
-                NuxStatus::NullArgument,
-                "an output pointer is null",
-            );
-        }
-        return NuxStatus::NullArgument;
-    }
-    let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
-        Ok(bytes) => bytes,
-        Err(status) => {
-            let msg = if status == NuxStatus::NullArgument {
-                "bytes is null"
-            } else {
-                "bytes length exceeds isize::MAX"
-            };
-            publish_result(out_result, status, msg);
-            return status;
-        }
-    };
-    let callbacks = match unsafe { read_render_callbacks(callbacks) } {
-        Ok(callbacks) => callbacks,
-        Err(status) => {
-            publish_result(out_result, status, "render callback prefix is invalid");
-            return status;
-        }
-    };
-    let limits = match unsafe { video::import_limits(capabilities) } {
-        Ok(limits) => limits,
-        Err(status) => {
-            publish_result(out_result, status, "invalid video capabilities");
-            return status;
-        }
-    };
-    match import_callback_file(bytes, callbacks, limits) {
-        Ok(file) => {
-            let handle = Box::into_raw(Box::new(file));
-            register_handle(handle, HandleKind::File, thread::current().id());
-            unsafe { *out_file = handle };
-            publish_result(out_result, NuxStatus::Ok, "");
-            NuxStatus::Ok
-        }
-        Err(error) => {
-            publish_result(out_result, NuxStatus::ImportError, error.to_string());
-            NuxStatus::ImportError
-        }
-    }
-}
-
-unsafe fn read_host_command_import_config(
-    config: *const NuxHostCommandImportConfig,
-) -> Result<NuxHostCommandImportConfig, NuxStatus> {
-    if config.is_null() {
-        return Err(NuxStatus::NullArgument);
-    }
-    let caller_size = unsafe { config.cast::<u32>().read() };
-    if !struct_size_supports(caller_size, NUX_HOST_COMMAND_IMPORT_CONFIG_V3_MIN_SIZE) {
-        return Err(NuxStatus::InvalidStructSize);
-    }
-    let mut value = NuxHostCommandImportConfig::default();
-    let read_len = usize::try_from(caller_size)
-        .unwrap_or(usize::MAX)
-        .min(std::mem::size_of::<NuxHostCommandImportConfig>());
-    unsafe {
-        ptr::copy_nonoverlapping(
-            config.cast::<u8>(),
-            (&mut value as *mut NuxHostCommandImportConfig).cast::<u8>(),
-            read_len,
-        );
-    }
-    Ok(value)
-}
-
-#[derive(Debug)]
-#[allow(dead_code)]
-pub(crate) struct PreparedHostCommandImport {
-    module_name: String,
-    max_script_memory_bytes: usize,
-    max_script_interrupts_per_callback: u32,
-    max_commands_per_step: usize,
-    max_value_depth: usize,
-    max_value_nodes: usize,
-    max_identifier_bytes: usize,
-    max_string_bytes: usize,
-    max_value_bytes: usize,
-    max_command_bytes_per_step: usize,
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_FILE_IMPORT_CALLS: Cell<usize> = const { Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn test_reset_file_import_calls() {
-    TEST_FILE_IMPORT_CALLS.with(|calls| calls.set(0));
-}
-
-#[cfg(test)]
-pub(crate) fn test_file_import_calls() -> usize {
-    TEST_FILE_IMPORT_CALLS.with(Cell::get)
-}
-
-#[allow(dead_code)]
-fn record_file_import_call() {
-    #[cfg(test)]
-    TEST_FILE_IMPORT_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
-}
-
-pub(crate) unsafe fn prepare_optional_host_command_import(
-    config: *const NuxHostCommandImportConfig,
-) -> Result<Option<PreparedHostCommandImport>, (NuxStatus, &'static str)> {
-    if config.is_null() {
-        return Ok(None);
-    }
-    let config = unsafe { read_host_command_import_config(config) }
-        .map_err(|status| (status, "host command config prefix is invalid"))?;
-    let module_name = with_utf8_view(config.module_name, str::to_owned)
-        .map_err(|status| (status, "host module name is not valid UTF-8"))?;
-    if module_name.is_empty() {
-        return Err((
-            NuxStatus::InvalidArgument,
-            "host module name must not be empty",
-        ));
-    }
-    if module_name.len() > NUX_HOST_MODULE_NAME_HARD_MAX {
-        return Err((
-            NuxStatus::LimitExceeded,
-            "host module name exceeds its hard bound",
-        ));
-    }
-    let limits = [
-        (
-            config.max_commands_per_step,
-            NUX_HOST_COMMANDS_PER_STEP_HARD_MAX,
-        ),
-        (config.max_value_depth, NUX_HOST_VALUE_DEPTH_HARD_MAX),
-        (config.max_value_nodes, NUX_HOST_VALUE_NODES_HARD_MAX),
-        (
-            config.max_identifier_bytes,
-            NUX_HOST_IDENTIFIER_BYTES_HARD_MAX,
-        ),
-        (config.max_string_bytes, NUX_HOST_STRING_BYTES_HARD_MAX),
-        (config.max_value_bytes, NUX_HOST_VALUE_BYTES_HARD_MAX),
-        (
-            config.max_command_bytes_per_step,
-            NUX_HOST_COMMAND_BYTES_PER_STEP_HARD_MAX,
-        ),
-    ];
-    if limits.iter().any(|(value, _)| *value == 0)
-        || config.max_script_memory_bytes == 0
-        || config.max_script_interrupts_per_callback == 0
-    {
-        return Err((
-            NuxStatus::InvalidArgument,
-            "trusted script and host command limits must be non-zero",
-        ));
-    }
-    if limits.iter().any(|(value, maximum)| value > maximum)
-        || config.max_script_memory_bytes > NUX_SCRIPT_VM_MEMORY_BYTES_HARD_MAX
-        || config.max_script_interrupts_per_callback > NUX_SCRIPT_INTERRUPTS_PER_CALLBACK_HARD_MAX
-    {
-        return Err((
-            NuxStatus::LimitExceeded,
-            "trusted script or host command limit exceeds the runtime hard bound",
-        ));
-    }
-    Ok(Some(PreparedHostCommandImport {
-        module_name,
-        max_script_memory_bytes: config.max_script_memory_bytes,
-        max_script_interrupts_per_callback: config.max_script_interrupts_per_callback,
-        max_commands_per_step: config.max_commands_per_step,
-        max_value_depth: config.max_value_depth,
-        max_value_nodes: config.max_value_nodes,
-        max_identifier_bytes: config.max_identifier_bytes,
-        max_string_bytes: config.max_string_bytes,
-        max_value_bytes: config.max_value_bytes,
-        max_command_bytes_per_step: config.max_command_bytes_per_step,
-    }))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum NativeShaderImportAuthority {
-    Denied,
-    #[cfg(any(feature = "apple-authored-msl", feature = "android-authored-wgsl"))]
-    TrustedExporter,
-}
-
-/// Import exact caller-authenticated bytes and install the configured command
-/// module with `command(name, payload)` and `set(root, path, value)` for
-/// synchronous checked native writes. No additional module name is reserved;
-/// imports without a command module install no checked-write module.
-/// Empty root selects the bound model; other roots name host-installed globals.
-/// A root may instead be a view model the script holds, such as
-/// `context:viewModel()` for its own Screen: the bound model, a global, or one
-/// reached from them through view-model properties and list items, asleep or
-/// awake. Any other view model, or any other value, raises.
-/// An accepted `set` returns true and no code, including a marking breach.
-/// A refused `set` returns false and the refusing rule's code.
-/// The module also has `setAll(writes)`: a list (keys 1..n, at most 4096) of
-/// `{root, path, value}` writes addressed as for `set`, where an absent value
-/// clears. The step checks the list against the installed rules as one
-/// replacement and applies every write or none, returning true and no code, or
-/// false and the first refusing rule's code. `setAll` requires installed value
-/// rules or groups and raises without them. The roots, paths and text values
-/// of one list may total at most 8 MiB; `setAll` raises as soon as it reads
-/// past that. Each write must name a different property, counting the paired
-/// marker that a value write also sets; a property named twice, even through
-/// another root or path, raises. `listValues(root, path, property)` returns
-/// `property` from every item of the list at `path`, in list order; it returns
-/// nil when `path` names a property that is not a list and raises on a null
-/// item.
-/// This function performs no package/signature authentication; choosing this
-/// explicit import path is the caller's trust assertion. Ordinary
-/// `nux_file_import` remains script-inert.
-///
-/// No foreign callback is installed. Commands are returned only through a
-/// successful `NuxPlayerStepResult` after its runtime transaction commits.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_file_import_trusted_with_host_commands(
-    bytes: *const u8,
-    len: usize,
-    callbacks: *const NuxRenderCallbacks,
-    config: *const NuxHostCommandImportConfig,
-    out_file: *mut *mut NuxFile,
-    out_result: *mut *mut NuxCapiResult,
-) -> NuxStatus {
-    ffi_guard_with_handle_result(out_file, out_result, HandleKind::File, || {
-        if out_file.is_null() || out_result.is_null() {
-            if !out_result.is_null() {
-                publish_result(
-                    out_result,
-                    NuxStatus::NullArgument,
-                    "an output pointer is null",
-                );
-            }
-            return NuxStatus::NullArgument;
-        }
-        unsafe {
-            *out_file = ptr::null_mut();
-            *out_result = ptr::null_mut();
-        }
-        let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
-            Ok(bytes) => bytes,
-            Err(status) => {
-                let msg = if status == NuxStatus::NullArgument {
-                    "bytes is null"
-                } else {
-                    "bytes length exceeds isize::MAX"
-                };
-                publish_result(out_result, status, msg);
-                return status;
-            }
-        };
-        let prepared = match unsafe { prepare_optional_host_command_import(config) } {
-            Ok(Some(prepared)) => prepared,
-            Ok(None) => {
-                publish_result(
-                    out_result,
-                    NuxStatus::InvalidArgument,
-                    "import config is required",
-                );
-                return NuxStatus::InvalidArgument;
-            }
-            Err((status, message)) => {
-                publish_result(out_result, status, message);
-                return status;
-            }
-        };
-        let callbacks = match unsafe { read_render_callbacks(callbacks) } {
-            Ok(callbacks) => callbacks,
-            Err(status) => {
-                publish_result(out_result, status, "render callback prefix is invalid");
-                return status;
-            }
-        };
-        {
-            let _ = prepared;
-            match import_callback_file(bytes, callbacks, FileImportLimits::default()) {
-                Ok(file) => {
-                    let handle = Box::into_raw(Box::new(file));
-                    register_handle(handle, HandleKind::File, thread::current().id());
-                    unsafe { *out_file = handle };
-                    publish_result(out_result, NuxStatus::Ok, "");
-                    NuxStatus::Ok
-                }
-                Err(error) => {
-                    publish_result(out_result, NuxStatus::ImportError, error);
-                    NuxStatus::ImportError
-                }
-            }
-        }
     })
 }
 
@@ -3528,16 +2731,7 @@ pub unsafe extern "C" fn nux_artboard_instance_new(
             let handle = NuxArtboardInstance {
                 occurrence: Rc::new(ArtboardOccurrence {
                     scene_step: Cell::new(0),
-                    instance: LegacyInstanceSlot(None),
                     engine: Some(RefCell::new(engine_occ)),
-                    view_model_binding_revision: Cell::new(0),
-                    observed_bound_view_model_generation: Cell::new(0),
-                    has_script_assets: false,
-                    #[cfg(any(
-                        all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-                        feature = "android-vulkan"
-                    ))]
-                    asset_hooks: None,
                     renderer_domain: file.renderer_domain.clone(),
                     render_revision: Cell::new(1),
                     presented_render_revision: Cell::new(0),
@@ -3554,9 +2748,6 @@ pub unsafe extern "C" fn nux_artboard_instance_new(
                     poisoned: Cell::new(false),
                 }),
                 owner_thread: file.owner_thread,
-                file_provenance: Arc::clone(&file.data_binding_provenance),
-                view_model_catalog: Arc::clone(&file.view_model_catalog),
-                view_model_index: None,
                 provenance: Arc::new(()),
             };
             unsafe {
@@ -3850,14 +3041,9 @@ fn publish_engine_player(
 ) -> NuxStatus {
     unsafe {
         let handle = Box::into_raw(Box::new(NuxPlayer {
-            observed_view_model_binding_revision: Cell::new(
-                artboard.occurrence.view_model_binding_revision.get(),
-            ),
             artboard: Rc::clone(&artboard.occurrence),
             owner_thread: artboard.owner_thread,
             provenance: Arc::clone(&artboard.provenance),
-            file_provenance: Arc::clone(&artboard.file_provenance),
-            view_model_catalog: Arc::clone(&artboard.view_model_catalog),
             selection_index,
             selection_name: selection_name.as_bytes().to_vec().into_boxed_slice(),
             engine_kind: Some(engine_kind),
@@ -5131,47 +4317,6 @@ pub unsafe extern "C" fn nux_player_acknowledge_presented(
     })
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_player_step_result_view_model_change(
-    result: *const NuxPlayerStepResult,
-    index: usize,
-    out_change: *mut NuxViewModelChangeView,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        let _result_call = enter_status_handle!(result, HandleKind::PlayerStepResult);
-        let Some(result) = (unsafe { result.as_ref() }) else {
-            return NuxStatus::NullArgument;
-        };
-        {
-            let _ = (result, index, out_change);
-            NuxStatus::NotFound
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_player_step_result_view_model_change_list_item(
-    result: *const NuxPlayerStepResult,
-    change_index: usize,
-    item_index: usize,
-    out_instance_id: *mut u64,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        if out_instance_id.is_null() {
-            return NuxStatus::NullArgument;
-        }
-        unsafe { *out_instance_id = 0 };
-        let _result_call = enter_status_handle!(result, HandleKind::PlayerStepResult);
-        let Some(result) = (unsafe { result.as_ref() }) else {
-            return NuxStatus::NullArgument;
-        };
-        {
-            let _ = (result, change_index, item_index);
-            NuxStatus::NotFound
-        }
-    })
-}
-
 /// Read one runtime boolean in focus-input order. Clear focus returns 0;
 /// traversal reports movement, and key/text report consumption by the runtime.
 #[unsafe(no_mangle)]
@@ -6329,161 +5474,6 @@ fn state_machine_pointer_event(
     NuxStatus::RuntimeError
 }
 
-/// Instantiate the artboard's authored default view-model occurrence (mirrors
-/// `File::createDefaultViewModelInstance`). When the source view model has no
-/// authored default, the translated runtime generates property defaults.
-/// Returns `NUX_STATUS_NOT_FOUND` when the artboard declares no view model.
-/// Free with `nux_view_model_instance_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_view_model_instance_new_default(
-    instance: *const NuxArtboardInstance,
-    out_view_model: *mut *mut NuxViewModelInstance,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        if out_view_model.is_null() {
-            return NuxStatus::NullArgument;
-        }
-        unsafe { *out_view_model = ptr::null_mut() };
-        let _artboard_call = enter_status_handle!(instance, HandleKind::Artboard);
-        NuxStatus::NotFound
-    })
-}
-
-/// Instantiate the artboard's view model from the source instance at
-/// `instance_index` (the order the instances appear in the file). Returns
-/// `NUX_STATUS_NOT_FOUND` when the artboard declares no view model or the
-/// index is out of range. Free with `nux_view_model_instance_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_view_model_instance_new_instance(
-    instance: *const NuxArtboardInstance,
-    instance_index: usize,
-    out_view_model: *mut *mut NuxViewModelInstance,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        let _ = instance_index;
-        if out_view_model.is_null() {
-            return NuxStatus::NullArgument;
-        }
-        unsafe { *out_view_model = ptr::null_mut() };
-        let _artboard_call = enter_status_handle!(instance, HandleKind::Artboard);
-        NuxStatus::NotFound
-    })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_view_model_instance_free(
-    view_model: *mut NuxViewModelInstance,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        if view_model.is_null() {
-            return NuxStatus::Ok;
-        }
-        if let Err(status) = remove_handle(view_model, HandleKind::ViewModel) {
-            return status;
-        }
-        unsafe {
-            drop(Box::from_raw(view_model));
-        }
-        NuxStatus::Ok
-    })
-}
-
-/// Set a number property by NUL-terminated UTF-8 name path (`/`-separated for
-/// nested view models). Returns `NUX_STATUS_NOT_FOUND` when no settable number
-/// property matches the path.
-///
-/// Note: for the mutation to reach the artboard, call
-/// `nux_artboard_instance_bind_view_model` after setting and before advancing.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_view_model_instance_set_number(
-    view_model: *mut NuxViewModelInstance,
-    name_path: *const c_char,
-    value: f32,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        let _ = (name_path, value);
-        let _view_model_call = enter_status_handle!(view_model, HandleKind::ViewModel);
-        NuxStatus::NotFound
-    })
-}
-
-/// Set a boolean property by NUL-terminated UTF-8 name path (`/`-separated for
-/// nested view models). Returns `NUX_STATUS_NOT_FOUND` when no settable
-/// boolean property matches the path.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_view_model_instance_set_bool(
-    view_model: *mut NuxViewModelInstance,
-    name_path: *const c_char,
-    value: bool,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        let _ = (name_path, value);
-        let _view_model_call = enter_status_handle!(view_model, HandleKind::ViewModel);
-        NuxStatus::NotFound
-    })
-}
-
-/// Set a string property by NUL-terminated UTF-8 name path (`/`-separated for
-/// nested view models). `value` is a NUL-terminated UTF-8 string. Returns
-/// `NUX_STATUS_NOT_FOUND` when no settable string property matches the path.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_view_model_instance_set_string(
-    view_model: *mut NuxViewModelInstance,
-    name_path: *const c_char,
-    value: *const c_char,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        if value.is_null() {
-            return NuxStatus::NullArgument;
-        }
-        let Ok(value) = (unsafe { CStr::from_ptr(value) }).to_str() else {
-            return NuxStatus::InvalidArgument;
-        };
-        {
-            let _ = (name_path, value);
-            let _view_model_call = enter_status_handle!(view_model, HandleKind::ViewModel);
-            NuxStatus::NotFound
-        }
-    })
-}
-
-/// Bind `view_model` to `instance`'s own data binds and nested-artboard
-/// contexts (mirrors `artboard->bindViewModelInstance(...)`). The context is
-/// retained by the artboard, so later mutations remain shared. Generic file-level
-/// instances must have a compatible schema and source file; legacy instances
-/// created from an artboard must come from this exact occurrence.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_artboard_instance_bind_view_model(
-    instance: *mut NuxArtboardInstance,
-    view_model: *const NuxViewModelInstance,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        let _instance_call = enter_status_handle!(instance, HandleKind::Artboard);
-        let _view_model_call = enter_status_handle!(view_model, HandleKind::ViewModel);
-        let Some(instance) = (unsafe { instance.as_ref() }) else {
-            return NuxStatus::NullArgument;
-        };
-        let Some(view_model) = (unsafe { view_model.as_ref() }) else {
-            return NuxStatus::NullArgument;
-        };
-        if !Arc::ptr_eq(&instance.file_provenance, &view_model.file_provenance)
-            || instance.view_model_index != Some(view_model.schema_index)
-        {
-            return NuxStatus::HandleMismatch;
-        }
-        if let Some(binding_provenance) = view_model.binding_provenance.as_ref()
-            && let Err(status) = require_same_artboard(&instance.provenance, binding_provenance)
-        {
-            return status;
-        }
-        let _occurrence_call = match enter_occurrence(&instance.occurrence) {
-            Ok(guard) => guard,
-            Err(status) => return status,
-        };
-        NuxStatus::NotFound
-    })
-}
-
 #[cfg(test)]
 mod firewall_tests {
     use super::*;
@@ -6529,10 +5519,10 @@ mod firewall_tests {
                 let mut nested_result = ptr::dangling_mut();
                 assert_eq!(
                     unsafe {
-                        nux_file_import_with_assets(
-                            ptr::dangling(),
-                            1,
-                            ptr::dangling(),
+                        nux_file_new_empty_metal(
+                            ptr::dangling_mut(),
+                            32.0,
+                            32.0,
                             &mut nested_file,
                             &mut nested_result,
                         )
@@ -6546,10 +5536,10 @@ mod firewall_tests {
                 let shared_slot = ptr::from_mut(&mut shared);
                 assert_eq!(
                     unsafe {
-                        nux_file_import_with_assets(
-                            ptr::dangling(),
-                            1,
-                            ptr::dangling(),
+                        nux_file_new_empty_metal(
+                            ptr::dangling_mut(),
+                            32.0,
+                            32.0,
                             shared_slot.cast::<*mut NuxFile>(),
                             shared_slot.cast::<*mut NuxCapiResult>(),
                         )
@@ -6559,10 +5549,10 @@ mod firewall_tests {
                 assert!(shared.is_null());
                 assert_eq!(
                     unsafe {
-                        nux_file_import_with_assets(
-                            ptr::dangling(),
-                            1,
-                            ptr::dangling(),
+                        nux_file_new_empty_metal(
+                            ptr::dangling_mut(),
+                            32.0,
+                            32.0,
                             ptr::null_mut(),
                             ptr::null_mut(),
                         )
@@ -6582,83 +5572,6 @@ mod firewall_tests {
             NuxStatus::Ok,
             "callback guard clears during unwind"
         );
-    }
-
-    #[cfg(feature = "scripting")]
-    fn trusted_script_file(name: &str) -> *mut NuxFile {
-        let root = std::path::PathBuf::from(
-            std::env::var_os("RIVE_RUNTIME_DIR")
-                .unwrap_or_else(|| "/Users/levi/dev/oss/rive-runtime".into()),
-        );
-        let bytes = std::fs::read(root.join("tests/unit_tests/assets").join(name))
-            .unwrap_or_else(|error| panic!("read {name}: {error}"));
-        let module = b"bridge";
-        let config = NuxHostCommandImportConfig {
-            module_name: NuxStringView {
-                data: module.as_ptr().cast(),
-                len: module.len(),
-            },
-            ..NuxHostCommandImportConfig::default()
-        };
-        let callbacks = NuxRenderCallbacks::default();
-        let mut file = ptr::null_mut();
-        let mut result = ptr::null_mut();
-        let status = unsafe {
-            nux_file_import_trusted_with_host_commands(
-                bytes.as_ptr(),
-                bytes.len(),
-                &callbacks,
-                &config,
-                &mut file,
-                &mut result,
-            )
-        };
-        if status != NuxStatus::Ok {
-            let diagnostic = unsafe { result.as_ref() }
-                .map(|result| result.message.as_ref())
-                .unwrap_or(b"no diagnostic");
-            panic!(
-                "trusted import {name} failed: {status:?}: {}",
-                String::from_utf8_lossy(diagnostic)
-            );
-        }
-        assert_eq!(unsafe { nux_capi_result_free(result) }, NuxStatus::Ok);
-        file
-    }
-
-    #[cfg(feature = "scripting")]
-    fn default_script_player(
-        file: *mut NuxFile,
-    ) -> (
-        *mut NuxArtboardInstance,
-        *mut NuxViewModelInstance,
-        *mut NuxPlayer,
-    ) {
-        let mut artboard = ptr::null_mut();
-        assert_eq!(
-            unsafe { nux_artboard_instance_new(file, 0, &mut artboard) },
-            NuxStatus::Ok
-        );
-        let mut view_model = ptr::null_mut();
-        assert_eq!(
-            unsafe { nux_view_model_instance_new_default(artboard, &mut view_model) },
-            NuxStatus::Ok
-        );
-        assert_eq!(
-            unsafe { nux_artboard_instance_bind_view_model(artboard, view_model) },
-            NuxStatus::Ok
-        );
-        let mut machine_name = NuxStringView::default();
-        assert_eq!(
-            unsafe { nux_file_artboard_state_machine_name(file, 0, 0, &mut machine_name) },
-            NuxStatus::Ok
-        );
-        let mut player = ptr::null_mut();
-        assert_eq!(
-            unsafe { nux_player_new_state_machine_named(artboard, machine_name, &mut player) },
-            NuxStatus::Ok
-        );
-        (artboard, view_model, player)
     }
 
     // A deliberately-panicking internal path must surface as the function's
@@ -6811,36 +5724,24 @@ mod firewall_tests {
             Err(NuxStatus::InvalidArgument)
         );
 
-        let mut out_file = ptr::null_mut();
+        let mut file = ptr::null_mut();
         assert_eq!(
-            unsafe {
-                nux_file_import(
-                    ptr_u8,
-                    huge_bytes,
-                    &NuxRenderCallbacks::default(),
-                    &mut out_file,
-                )
-            },
+            unsafe { nux_file_new_empty(32.0, 32.0, &NuxRenderCallbacks::default(), &mut file) },
+            NuxStatus::Ok
+        );
+        let name = NuxStringView {
+            data: b"font".as_ptr().cast(),
+            len: 4,
+        };
+        assert_eq!(
+            unsafe { nux_file_register_font(file, name, ptr_u8, huge_bytes) },
             NuxStatus::InvalidArgument
         );
-        assert!(out_file.is_null());
-
-        let mut out_result = ptr::null_mut();
         assert_eq!(
-            unsafe {
-                nux_file_import_with_result(
-                    ptr_u8,
-                    huge_bytes,
-                    &NuxRenderCallbacks::default(),
-                    &mut out_file,
-                    &mut out_result,
-                )
-            },
+            unsafe { nux_file_register_image(file, name, ptr_u8, huge_bytes, 0.0, 0.0) },
             NuxStatus::InvalidArgument
         );
-        assert!(out_file.is_null());
-        assert!(!out_result.is_null());
-        assert_eq!(unsafe { nux_capi_result_free(out_result) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
     }
 
     #[test]

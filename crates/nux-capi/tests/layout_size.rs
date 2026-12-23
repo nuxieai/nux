@@ -1,9 +1,6 @@
 use nux_capi::*;
 use std::ptr;
 
-#[path = "support/layout.rs"]
-mod layout;
-
 struct LayoutHandles {
     file: *mut NuxFile,
     artboard: *mut NuxArtboardInstance,
@@ -12,18 +9,12 @@ struct LayoutHandles {
 
 impl LayoutHandles {
     fn new() -> Self {
-        let bytes = layout::layout_artboard();
         let mut file = ptr::null_mut();
         let mut artboard = ptr::null_mut();
         let mut player = ptr::null_mut();
         unsafe {
             assert_eq!(
-                nux_file_import(
-                    bytes.as_ptr(),
-                    bytes.len(),
-                    &NuxRenderCallbacks::default(),
-                    &mut file
-                ),
+                nux_file_new_empty(400.0, 400.0, &NuxRenderCallbacks::default(), &mut file),
                 NuxStatus::Ok
             );
             assert_eq!(
@@ -72,45 +63,6 @@ impl LayoutHandles {
             NuxStatus::Ok
         );
         (size.width, size.height)
-    }
-
-    fn child_width(&self) -> f32 {
-        let mut snapshot = ptr::null_mut();
-        let mut info = NuxSemanticSnapshotInfo {
-            struct_size: std::mem::size_of::<NuxSemanticSnapshotInfo>() as u32,
-            ..Default::default()
-        };
-        let mut width = None;
-        unsafe {
-            assert_eq!(
-                nux_player_semantic_snapshot(self.player, &mut snapshot),
-                NuxStatus::Ok
-            );
-            assert_eq!(
-                nux_semantic_snapshot_info(snapshot, &mut info),
-                NuxStatus::Ok
-            );
-            for index in 0..info.node_count {
-                let mut node = NuxSemanticNodeView {
-                    struct_size: std::mem::size_of::<NuxSemanticNodeView>() as u32,
-                    ..Default::default()
-                };
-                assert_eq!(
-                    nux_semantic_snapshot_node(snapshot, index, &mut node),
-                    NuxStatus::Ok
-                );
-                let label = if node.label.len == 0 {
-                    &[]
-                } else {
-                    std::slice::from_raw_parts(node.label.data.cast::<u8>(), node.label.len)
-                };
-                if label == b"Full width child" {
-                    width = Some(node.max_x - node.min_x);
-                }
-            }
-            assert_eq!(nux_semantic_snapshot_free(snapshot), NuxStatus::Ok);
-        }
-        width.expect("fixture's semantic child")
     }
 }
 

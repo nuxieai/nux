@@ -38,7 +38,6 @@ builtin-shaders-spirv = []
 bytemuck = { version = "1.24", features = ["derive"] }
 harfrust = "0.12"
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
-nux-binary = { path = "../nux-binary" }
 nux-ore-metal = { path = "../nux-ore-metal", default-features = false }
 sha2 = "0.10"
 

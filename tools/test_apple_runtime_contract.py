@@ -260,10 +260,10 @@ class DistributionContractTests(unittest.TestCase):
             {
                 "portable": "nux_file_free\nnux_player_step\n",
                 "appleExtension": "nux_renderer_free\n",
-                "productExtension": "nux_product_file_import_configured\n",
+                "productExtension": "nux_product_file_register_shader\n",
             },
             "_nux_file_free\n_nux_player_step\n_nux_renderer_free\n"
-            "_nux_product_file_import_configured\n_rust_eh_personality\n",
+            "_nux_product_file_register_shader\n_rust_eh_personality\n",
         )
         with self.assertRaisesRegex(ContractError, "overlap"):
             validate_symbol_partitions(
@@ -274,22 +274,22 @@ class DistributionContractTests(unittest.TestCase):
     def test_headers_equal_all_platform_manifests(self) -> None:
         header = (
             "NuxStatus nux_file_free(NuxFile *file);\n"
-            "NuxStatus nux_file_import_configured(const uint8_t *bytes);\n"
+            "NuxStatus nux_file_new_empty_metal(NuxRenderer *renderer);\n"
             "NuxStatus nux_renderer_free(NuxRenderer *renderer);\n"
             "NuxStatus nux_renderer_new_android_vulkan(void);\n"
-            "NuxStatus nux_file_import_configured_with_trusted_wgsl(const uint8_t *bytes);\n"
-            "NuxStatus nux_product_file_import_configured(const uint8_t *bytes);\n"
+            "NuxStatus nux_file_register_shader_with_trusted_wgsl(NuxFile *file);\n"
+            "NuxStatus nux_product_file_register_shader(NuxFile *file);\n"
         )
         manifests = {
             "portable": "nux_file_free\n",
-            "appleExtension": "nux_file_import_configured\nnux_renderer_free\n",
+            "appleExtension": "nux_file_new_empty_metal\nnux_renderer_free\n",
             "androidExtension": (
-                "nux_file_import_configured\nnux_renderer_new_android_vulkan\n"
+                "nux_renderer_new_android_vulkan\n"
             ),
             "androidAuthoredWgslExtension": (
-                "nux_file_import_configured_with_trusted_wgsl\n"
+                "nux_file_register_shader_with_trusted_wgsl\n"
             ),
-            "productExtension": "nux_product_file_import_configured\n",
+            "productExtension": "nux_product_file_register_shader\n",
         }
         validate_header_symbol_partitions(header, manifests)
         with self.assertRaisesRegex(ContractError, "missing=.*nux_player_step"):

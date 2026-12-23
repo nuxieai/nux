@@ -1,8 +1,8 @@
 /* C smoke test for the nux-capi embed loop:
- * import -> artboard instance -> default state machine -> inputs ->
- * advance -> draw through a render-callback vtable.
+ * empty surface -> artboard instance -> default player -> driver/commands ->
+ * step -> draw through a render-callback vtable.
  *
- * Usage: capi_smoke <path-to-smi_test.riv>
+ * Usage: capi_smoke
  * Exits 0 and prints "capi-smoke ok" on success.
  */
 
@@ -12,10 +12,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* Artboard index of "artboard to nest" in fixtures/animation/smi_test.riv,
- * whose default state machine has inputs "bool", "num", and "trig". */
-#define SMOKE_ARTBOARD_INDEX 1
 
 #define CHECK(condition)                                                      \
     do                                                                        \
@@ -86,26 +82,6 @@ static void smoke_restore(void* user_data)
     ((SmokeCounters*)user_data)->restores += 1;
 }
 
-static uint8_t* read_file(const char* path, size_t* out_len)
-{
-    FILE* file = fopen(path, "rb");
-    if (file == NULL)
-    {
-        fprintf(stderr, "capi-smoke FAILED: cannot open %s\n", path);
-        exit(1);
-    }
-    CHECK(fseek(file, 0, SEEK_END) == 0);
-    long size = ftell(file);
-    CHECK(size > 0);
-    CHECK(fseek(file, 0, SEEK_SET) == 0);
-    uint8_t* bytes = (uint8_t*)malloc((size_t)size);
-    CHECK(bytes != NULL);
-    CHECK(fread(bytes, 1, (size_t)size, file) == (size_t)size);
-    fclose(file);
-    *out_len = (size_t)size;
-    return bytes;
-}
-
 /* A host driver that writes the artboard's width once, then nothing, and
  * checks what a turn may and may not do. */
 typedef struct SmokeDriver
@@ -170,8 +146,8 @@ static size_t smoke_width_batch(uint8_t* out)
 }
 
 /* A batch of commands in a round: a valid one applies and its receipt reads
- * back, rebuilding only for a set of a `Tree` property; a malformed one is
- * refused whole, naming its byte; a call with no outcome applies nothing. */
+ * back; a malformed one is refused whole, naming its byte; a call with no
+ * outcome applies nothing. */
 static void smoke_apply_commands(NuxSceneWriter* writer,
                                  const NuxSceneObject* artboard)
 {
@@ -184,14 +160,10 @@ static void smoke_apply_commands(NuxSceneWriter* writer,
     CHECK(nux_scene_writer_apply_commands(writer, artboard, batch, length,
                                           &outcome) == NUX_STATUS_OK);
     CHECK(outcome.refusal == NUX_SCENE_COMMAND_REFUSAL_NONE);
-    /* A width is a `Value` property: its setter brings the instance up to
-     * date, and the batch rebuilds nothing. */
-    CHECK(!outcome.rebuilt);
     CHECK(outcome.created_count == 0);
     CHECK(outcome.dropped_count == 0);
     CHECK(outcome.moved_count == 0);
 
-    /* A box's clip is a `Tree` property: the batch rebuilds. */
     uint8_t clip_batch[64];
     size_t clip_length = smoke_set_batch(clip_batch, SMOKE_CLIP_PROPERTY_KEY,
                                          NUX_SCENE_COMMAND_VALUE_BOOL, 0);
@@ -201,7 +173,6 @@ static void smoke_apply_commands(NuxSceneWriter* writer,
                                           clip_length, &outcome) ==
           NUX_STATUS_OK);
     CHECK(outcome.refusal == NUX_SCENE_COMMAND_REFUSAL_NONE);
-    CHECK(outcome.rebuilt);
     CHECK(outcome.created_count == 0);
 
     batch[0] = 'X';
@@ -283,9 +254,10 @@ static void smoke_release_driver(void* context)
 
 static int run_smoke(int argc, char** argv)
 {
-    if (argc != 2)
+    (void)argv;
+    if (argc != 1)
     {
-        fprintf(stderr, "usage: capi_smoke <path-to-smi_test.riv>\n");
+        fprintf(stderr, "usage: capi_smoke\n");
         return 1;
     }
 
@@ -300,37 +272,10 @@ static int run_smoke(int argc, char** argv)
     CHECK(runtime_info.runtime_version.len > 0);
     CHECK(runtime_info.source_revision.data != NULL);
     CHECK(runtime_info.source_revision.len > 0);
-    CHECK(NUX_HOST_COMMAND_IMPORT_CONFIG_V3_MIN_SIZE <=
-          sizeof(NuxHostCommandImportConfig));
     CHECK(NUX_HOST_COMMAND_VIEW_V3_MIN_SIZE <= sizeof(NuxHostCommandView));
     CHECK(NUX_HOST_VALUE_VIEW_V3_MIN_SIZE <= sizeof(NuxHostValueView));
     CHECK(NUX_HOST_VALUE_CHILD_VIEW_V3_MIN_SIZE <=
           sizeof(NuxHostValueChildView));
-
-    NuxViewModelMutationBatch empty_batch = {
-        .struct_size = sizeof(NuxViewModelMutationBatch),
-        .mutations = NULL,
-        .mutation_count = 0,
-    };
-    NuxViewModelMutationResult* empty_result = NULL;
-    CHECK(nux_view_model_mutate(&empty_batch, &empty_result) == NUX_STATUS_OK);
-    CHECK(empty_result != NULL);
-    NuxViewModelMutationResultInfo empty_result_info = {
-        .struct_size = sizeof(NuxViewModelMutationResultInfo)};
-    CHECK(nux_view_model_mutation_result_info(empty_result, &empty_result_info) ==
-          NUX_STATUS_OK);
-    CHECK(empty_result_info.status == NUX_STATUS_OK);
-    CHECK(empty_result_info.applied_count == 0);
-    CHECK(empty_result_info.correlation_id == 0);
-    CHECK(empty_result_info.change_count == 0);
-    NuxViewModelChangeView empty_change = {
-        .struct_size = sizeof(NuxViewModelChangeView)};
-    CHECK(nux_view_model_mutation_result_change(
-              empty_result, 0, &empty_change) == NUX_STATUS_NOT_FOUND);
-    CHECK(nux_view_model_mutation_result_free(empty_result) == NUX_STATUS_OK);
-
-    size_t len = 0;
-    uint8_t* bytes = read_file(argv[1], &len);
 
     SmokeCounters counters;
     memset(&counters, 0, sizeof(counters));
@@ -350,101 +295,45 @@ static int run_smoke(int argc, char** argv)
     callbacks.restore = smoke_restore;
 
     NuxFile* file = NULL;
-    NuxCapiResult* import_result = NULL;
-    CHECK(nux_file_import_with_result(
-              bytes, len, &callbacks, &file, &import_result) ==
+    CHECK(nux_file_new_empty(320.0f, 240.0f, &callbacks, &file) ==
           NUX_STATUS_OK);
     CHECK(file != NULL);
-    CHECK(import_result != NULL);
-    NuxStatus import_result_status = NUX_STATUS_RUNTIME_ERROR;
-    CHECK(nux_capi_result_status(import_result, &import_result_status) ==
-          NUX_STATUS_OK);
-    CHECK(import_result_status == NUX_STATUS_OK);
-    NuxCapiDiagnosticView import_diagnostic = {
-        .struct_size = sizeof(NuxCapiDiagnosticView)};
-    CHECK(nux_capi_result_diagnostic(import_result, &import_diagnostic) ==
-          NUX_STATUS_OK);
-    CHECK(import_diagnostic.status == NUX_STATUS_OK);
-    CHECK(nux_capi_result_free(import_result) == NUX_STATUS_OK);
-    free(bytes);
-
-    size_t asset_count = 0;
-    CHECK(nux_file_asset_count(file, &asset_count) == NUX_STATUS_OK);
-    NuxFileAssetDescriptorView asset = {
-        .struct_size = sizeof(NuxFileAssetDescriptorView)};
-    if (asset_count == 0)
-    {
-        CHECK(nux_file_asset_descriptor(file, 0, &asset) ==
-              NUX_STATUS_NOT_FOUND);
-    }
-    else
-    {
-        CHECK(nux_file_asset_descriptor(file, 0, &asset) == NUX_STATUS_OK);
-    }
-
-    NuxViewModelCatalog* catalog = NULL;
-    CHECK(nux_file_view_model_catalog(file, &catalog) == NUX_STATUS_OK);
-    CHECK(catalog != NULL);
-    NuxViewModelCatalogInfo catalog_info = {
-        .struct_size = sizeof(NuxViewModelCatalogInfo)};
-    CHECK(nux_view_model_catalog_info(catalog, &catalog_info) == NUX_STATUS_OK);
-    CHECK(nux_view_model_catalog_schema(catalog,
-                                        catalog_info.schema_count,
-                                        &(NuxViewModelSchemaView){
-                                            .struct_size = sizeof(NuxViewModelSchemaView)}) ==
-          NUX_STATUS_NOT_FOUND);
 
     size_t artboard_count = 0;
     CHECK(nux_file_artboard_count(file, &artboard_count) == NUX_STATUS_OK);
-    CHECK(artboard_count > SMOKE_ARTBOARD_INDEX);
+    CHECK(artboard_count == 1);
+
+    NuxStringView artboard_name = {NULL, 0};
+    CHECK(nux_file_artboard_name(file, 0, &artboard_name) == NUX_STATUS_OK);
+    CHECK(artboard_name.len == strlen("main"));
+    CHECK(memcmp(artboard_name.data, "main", artboard_name.len) == 0);
 
     size_t state_machine_count = 0;
-    CHECK(nux_file_artboard_state_machine_count(
-              file, SMOKE_ARTBOARD_INDEX, &state_machine_count) == NUX_STATUS_OK);
-    CHECK(state_machine_count >= 1);
+    CHECK(nux_file_artboard_state_machine_count(file, 0, &state_machine_count) ==
+          NUX_STATUS_OK);
+    CHECK(state_machine_count == 1);
 
     NuxStringView state_machine_name = {NULL, 0};
-    CHECK(nux_file_artboard_state_machine_name(
-              file, SMOKE_ARTBOARD_INDEX, 0, &state_machine_name) == NUX_STATUS_OK);
-    CHECK(state_machine_name.len == strlen("State Machine 1"));
-    CHECK(memcmp(state_machine_name.data,
-                 "State Machine 1",
-                 state_machine_name.len) == 0);
+    CHECK(nux_file_artboard_state_machine_name(file, 0, 0, &state_machine_name) ==
+          NUX_STATUS_OK);
+    CHECK(state_machine_name.len == strlen("main"));
+    CHECK(memcmp(state_machine_name.data, "main", state_machine_name.len) == 0);
 
-    size_t animation_count = 0;
-    CHECK(nux_file_artboard_animation_count(
-              file, SMOKE_ARTBOARD_INDEX, &animation_count) == NUX_STATUS_OK);
-    CHECK(animation_count >= 1);
-    NuxStringView animation_name = {NULL, 0};
-    CHECK(nux_file_artboard_animation_name(
-              file, SMOKE_ARTBOARD_INDEX, 0, &animation_name) == NUX_STATUS_OK);
-    CHECK(animation_name.len == strlen("Timeline 1"));
+    size_t animation_count = 1;
+    CHECK(nux_file_artboard_animation_count(file, 0, &animation_count) ==
+          NUX_STATUS_OK);
+    CHECK(animation_count == 0);
 
     NuxArtboardInstance* instance = NULL;
-    CHECK(nux_artboard_instance_new(file, SMOKE_ARTBOARD_INDEX, &instance) ==
-          NUX_STATUS_OK);
+    CHECK(nux_artboard_instance_new(file, 0, &instance) == NUX_STATUS_OK);
     CHECK(instance != NULL);
 
     NuxStateMachineInstance* state_machine = NULL;
     CHECK(nux_state_machine_instance_new_default(instance, &state_machine) ==
-          NUX_STATUS_OK);
-    CHECK(state_machine != NULL);
-
-    NuxPlayer* animation_player = NULL;
-    NuxCapiResult* animation_result = NULL;
-    CHECK(nux_player_new_linear_animation_named_with_result(
-              instance, animation_name, &animation_player, &animation_result) ==
-          NUX_STATUS_OK);
-    CHECK(animation_player != NULL);
-    CHECK(animation_result != NULL);
-    CHECK(nux_capi_result_free(animation_result) == NUX_STATUS_OK);
-    NuxPlayerInfo animation_info = {.struct_size = sizeof(NuxPlayerInfo)};
-    CHECK(nux_player_info(animation_player, &animation_info) == NUX_STATUS_OK);
-    CHECK(animation_info.kind == NUX_PLAYER_KIND_LINEAR_ANIMATION);
-    CHECK(nux_player_trust_pointer_times(animation_player) == NUX_STATUS_NOT_FOUND);
-    CHECK(nux_player_set_reduce_motion(animation_player, 1) == NUX_STATUS_OK);
-    CHECK(nux_player_set_drag_start_distance(animation_player, 10.0f) == NUX_STATUS_OK);
-    CHECK(nux_player_free(animation_player) == NUX_STATUS_OK);
+          NUX_STATUS_NOT_FOUND);
+    CHECK(state_machine == NULL);
+    CHECK(nux_state_machine_instance_pointer_down(
+              NULL, NULL, 0.0f, 0.0f, NULL) == NUX_STATUS_NULL_ARGUMENT);
 
     NuxPlayer* player = NULL;
     NuxCapiResult* player_result = NULL;
@@ -456,8 +345,8 @@ static int run_smoke(int argc, char** argv)
     NuxPlayerInfo player_info = {.struct_size = sizeof(NuxPlayerInfo)};
     CHECK(nux_player_info(player, &player_info) == NUX_STATUS_OK);
     CHECK(player_info.kind == NUX_PLAYER_KIND_STATE_MACHINE);
-    CHECK(player_info.name.len == strlen("State Machine 1"));
-    CHECK(nux_player_trust_pointer_times(player) == NUX_STATUS_OK);
+    CHECK(player_info.name.len == strlen("main"));
+    CHECK(memcmp(player_info.name.data, "main", player_info.name.len) == 0);
     CHECK(nux_player_trust_pointer_times(NULL) == NUX_STATUS_NULL_ARGUMENT);
     CHECK(nux_player_set_reduce_motion(player, 1) == NUX_STATUS_OK);
     CHECK(nux_player_set_reduce_motion(player, 0) == NUX_STATUS_OK);
@@ -472,20 +361,8 @@ static int run_smoke(int argc, char** argv)
     CHECK(nux_player_set_drag_start_distance(player, -INFINITY) == NUX_STATUS_INVALID_ARGUMENT);
     CHECK(nux_player_set_drag_start_distance(NULL, 10.0f) == NUX_STATUS_NULL_ARGUMENT);
 
-    NuxPlayerInputChange step_inputs[] = {
-        {.kind = NUX_PLAYER_INPUT_KIND_BOOL,
-         .name = {.data = "bool", .len = 4},
-         .bool_value = 1},
-        {.kind = NUX_PLAYER_INPUT_KIND_NUMBER,
-         .name = {.data = "num", .len = 3},
-         .number_value = 42.0f},
-        {.kind = NUX_PLAYER_INPUT_KIND_TRIGGER,
-         .name = {.data = "trig", .len = 4}},
-    };
     NuxPlayerStep player_step = {
         .struct_size = sizeof(NuxPlayerStep),
-        .inputs = step_inputs,
-        .input_count = sizeof(step_inputs) / sizeof(step_inputs[0]),
         .elapsed_seconds = 0.016f,
     };
     CHECK(nux_player_enable_semantics(player) == NUX_STATUS_OK);
@@ -495,14 +372,10 @@ static int run_smoke(int argc, char** argv)
     NuxPlayerStepInfo step_info = {.struct_size = sizeof(NuxPlayerStepInfo)};
     CHECK(nux_player_step_result_info(step_result, &step_info) == NUX_STATUS_OK);
     CHECK(step_info.pointer_result_count == 0);
-    CHECK(step_info.view_model_change_count == 0);
     NuxPlayerSchedulingInfo scheduling = {
         .struct_size = sizeof(NuxPlayerSchedulingInfo)};
     CHECK(nux_player_step_result_scheduling(step_result, &scheduling) ==
           NUX_STATUS_OK);
-    CHECK(scheduling.dirty);
-    CHECK(!scheduling.settled);
-    CHECK(scheduling.render_required);
     CHECK(scheduling.render_revision != 0);
     CHECK(!scheduling.has_wake_deadline);
     CHECK(scheduling.wake_deadline_clock ==
@@ -542,18 +415,6 @@ static int run_smoke(int argc, char** argv)
           NUX_STATUS_NULL_ARGUMENT);
     CHECK(semantic_node_id == 0);
     CHECK(nux_semantic_snapshot_free(semantic_snapshot) == NUX_STATUS_OK);
-    NuxViewModelChangeView step_change = {
-        .struct_size = sizeof(NuxViewModelChangeView)};
-    CHECK(nux_player_step_result_view_model_change(
-              step_result, 0, &step_change) == NUX_STATUS_NOT_FOUND);
-    if (step_info.state_change_count != 0)
-    {
-        NuxPlayerStateChangeView state = {
-            .struct_size = sizeof(NuxPlayerStateChangeView)};
-        CHECK(nux_player_step_result_state_change(step_result, 0, &state) ==
-              NUX_STATUS_OK);
-        CHECK(state.state_core_type != 0);
-    }
     NuxIslandFrame island = {.struct_size = sizeof(NuxIslandFrame)};
     size_t island_clips = 7;
     CHECK(nux_player_island_frames(player, step_result, NULL, 0, &island, NULL,
@@ -631,74 +492,17 @@ static int run_smoke(int argc, char** argv)
     CHECK(nux_player_step_result_free(step_result) == NUX_STATUS_OK);
     CHECK(nux_player_driver_set(player, &driver_table) == NUX_STATUS_OK);
 
-    CHECK(nux_state_machine_instance_set_bool(state_machine, "bool", true) ==
-          NUX_STATUS_OK);
-    CHECK(nux_state_machine_instance_set_number(state_machine, "num", 42.0f) ==
-          NUX_STATUS_OK);
-    CHECK(nux_state_machine_instance_fire_trigger(state_machine, "trig") ==
-          NUX_STATUS_OK);
-    CHECK(nux_state_machine_instance_set_bool(state_machine, "missing", true) ==
-          NUX_STATUS_NOT_FOUND);
-    CHECK(nux_state_machine_instance_set_number(state_machine, "bool", 1.0f) ==
-          NUX_STATUS_INVALID_ARGUMENT);
-
-    bool changed = false;
-    CHECK(nux_state_machine_instance_advance(
-              instance, state_machine, 0.016f, &changed) == NUX_STATUS_OK);
-    CHECK(nux_state_machine_instance_advance(
-              instance, state_machine, 0.016f, NULL) == NUX_STATUS_OK);
-
-    /* Pointer events: down/move/up must succeed (with and without out_hit)
-     * and the state machine must still advance cleanly afterwards. */
-    bool hit = true;
-    CHECK(nux_state_machine_instance_pointer_down(
-              instance, state_machine, 10.0f, 10.0f, &hit) == NUX_STATUS_OK);
-    CHECK(nux_state_machine_instance_pointer_move(
-              instance, state_machine, 12.0f, 12.0f, NULL) == NUX_STATUS_OK);
-    CHECK(nux_state_machine_instance_pointer_up(
-              instance, state_machine, 12.0f, 12.0f, &hit) == NUX_STATUS_OK);
-    CHECK(nux_state_machine_instance_pointer_down(
-              NULL, state_machine, 0.0f, 0.0f, NULL) ==
-          NUX_STATUS_NULL_ARGUMENT);
-    CHECK(nux_state_machine_instance_advance(
-              instance, state_machine, 0.016f, NULL) == NUX_STATUS_OK);
-
-    /* View-model surface. This repo-local fixture's artboard declares no view
-     * model, so the default constructor must report NOT_FOUND; this still
-     * exercises the C linkage of the view-model ABI and its NULL handling.
-     * (A functional set/bind is covered by the Rust tests against a databind
-     * fixture, since no repo-local fixture ships a settable view model.) */
-    NuxViewModelInstance* view_model = NULL;
-    CHECK(nux_view_model_instance_new_default(instance, &view_model) ==
-          NUX_STATUS_NOT_FOUND);
-    CHECK(view_model == NULL);
-    CHECK(nux_view_model_instance_set_number(NULL, "num", 1.0f) ==
-          NUX_STATUS_NULL_ARGUMENT);
-    CHECK(nux_artboard_instance_bind_view_model(instance, NULL) ==
-          NUX_STATUS_NULL_ARGUMENT);
-    nux_view_model_instance_free(view_model); /* NULL-safe */
-
     CHECK(nux_artboard_instance_draw(instance) == NUX_STATUS_OK);
-    size_t made_after_first_draw = counters.made;
-    size_t released_after_first_draw = counters.released;
     CHECK(nux_artboard_instance_draw(instance) == NUX_STATUS_OK);
-    CHECK(counters.made == made_after_first_draw);
-    CHECK(counters.released == released_after_first_draw);
-    CHECK(counters.draw_paths > 0);
     CHECK(counters.saves == counters.restores);
-    CHECK(counters.made > 0);
     /* Deliberately release public parents first. The player retains the native
      * artboard occurrence and renderer binding through its own last release. */
     CHECK(nux_file_free(file) == NUX_STATUS_OK);
-    CHECK(nux_state_machine_instance_free(state_machine) == NUX_STATUS_OK);
     CHECK(nux_artboard_instance_free(instance) == NUX_STATUS_OK);
     CHECK(nux_player_info(player, &player_info) == NUX_STATUS_OK);
-    CHECK(counters.made != counters.released);
     CHECK(smoke_driver.releases == 2);
     CHECK(nux_player_free(player) == NUX_STATUS_OK);
     CHECK(smoke_driver.releases == 3);
-    CHECK(nux_view_model_catalog_info(catalog, &catalog_info) == NUX_STATUS_OK);
-    CHECK(nux_view_model_catalog_free(catalog) == NUX_STATUS_OK);
     CHECK(counters.made == counters.released);
 
     printf("capi-smoke ok (draw_paths=%zu objects=%zu)\n",

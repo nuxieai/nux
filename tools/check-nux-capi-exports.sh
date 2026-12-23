@@ -9,32 +9,32 @@ trap 'rm -rf "$work_dir"' EXIT
 expected="$work_dir/expected.txt"
 case "$features" in
     "")
-        cp "$repo_dir/crates/nux-capi/exports-v4-portable.txt" "$expected"
+        cp "$repo_dir/crates/nux-capi/exports-v5-portable.txt" "$expected"
         feature_args=""
         ;;
     scripting)
-        cp "$repo_dir/crates/nux-capi/exports-v4-portable.txt" "$expected"
+        cp "$repo_dir/crates/nux-capi/exports-v5-portable.txt" "$expected"
         feature_args="--features scripting"
         ;;
     apple-metal|apple-metal,scripting)
         cat \
-            "$repo_dir/crates/nux-capi/exports-v4-portable.txt" \
-            "$repo_dir/crates/nux-capi/exports-v4-apple-metal-extension.txt" | \
+            "$repo_dir/crates/nux-capi/exports-v5-portable.txt" \
+            "$repo_dir/crates/nux-capi/exports-v5-apple-metal-extension.txt" | \
             LC_ALL=C sort -u > "$expected"
         feature_args="--features $features"
         ;;
     android-vulkan|android-vulkan,scripting)
         cat \
-            "$repo_dir/crates/nux-capi/exports-v4-portable.txt" \
-            "$repo_dir/crates/nux-capi/exports-v4-android-vulkan-extension.txt" | \
+            "$repo_dir/crates/nux-capi/exports-v5-portable.txt" \
+            "$repo_dir/crates/nux-capi/exports-v5-android-vulkan-extension.txt" | \
             LC_ALL=C sort -u > "$expected"
         feature_args="--features $features"
         ;;
     android-vulkan,scripting,android-authored-wgsl)
         cat \
-            "$repo_dir/crates/nux-capi/exports-v4-portable.txt" \
-            "$repo_dir/crates/nux-capi/exports-v4-android-vulkan-extension.txt" \
-            "$repo_dir/crates/nux-capi/exports-v4-android-authored-wgsl-extension.txt" | \
+            "$repo_dir/crates/nux-capi/exports-v5-portable.txt" \
+            "$repo_dir/crates/nux-capi/exports-v5-android-vulkan-extension.txt" \
+            "$repo_dir/crates/nux-capi/exports-v5-android-authored-wgsl-extension.txt" | \
             LC_ALL=C sort -u > "$expected"
         feature_args="--features $features"
         ;;
@@ -79,9 +79,9 @@ grep -Eo 'nux_[A-Za-z0-9_]+[[:space:]]*\(' \
 # cbindgen retains every feature-gated declaration in the generated header.
 # Compare only the selected extension while keeping each family exact enough
 # that a new symbol fails its own feature inventory closed.
-apple_extension='^(nux_player_video_present_metal(_pixel_buffer)?|nux_file_(import|new_empty)_metal|nux_renderer_(copy_metal_device|detach|free|info|new_metal|reattach|render_player|resize))$'
-android_extension='^(nux_player_video_present_android_(vulkan|hardware_buffer)$|nux_file_(import|new_empty)_android_vulkan|nux_android_vulkan_frame_|nux_renderer_(android_vulkan_|new_android_vulkan(_with_cache)?$))'
-android_authored_wgsl_extension='^nux_file_(import_android_vulkan|register_shader)_with_trusted_wgsl$'
+apple_extension='^(nux_player_video_present_metal(_pixel_buffer)?|nux_file_new_empty_metal|nux_renderer_(copy_metal_device|detach|free|info|new_metal|reattach|render_player|resize))$'
+android_extension='^(nux_player_video_present_android_(vulkan|hardware_buffer)$|nux_file_new_empty_android_vulkan|nux_android_vulkan_frame_|nux_renderer_(android_vulkan_|new_android_vulkan(_with_cache)?$))'
+android_authored_wgsl_extension='^nux_file_register_shader_with_trusted_wgsl$'
 case "$features" in
     apple-metal|apple-metal,scripting)
         grep -Ev "$android_extension|$android_authored_wgsl_extension" "$header_actual" > "$work_dir/header-selected.txt"
@@ -101,4 +101,4 @@ grep -Ev "$android_surface_extension" "$work_dir/header-selected.txt" > "$work_d
 header_actual="$work_dir/header-host.txt"
 diff -u "$expected" "$header_actual"
 
-echo "nux-capi ABI-v4 ${features:-portable} export inventory ok"
+echo "nux-capi ABI-v5 ${features:-portable} export inventory ok"

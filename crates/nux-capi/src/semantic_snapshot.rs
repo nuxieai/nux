@@ -45,34 +45,6 @@ const SEMANTIC_STATE_OBSCURED: u32 = 1 << 7;
 const MAX_NODES: usize = 16_384;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Acquire the presented field's existing ViewModel, without cloning its state.
-/// Missing ownership fails rather than using root. This read does not invalidate
-/// the capture. The caller must free the handle with nux_view_model_instance_free.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_player_field_view_model_instance(
-    player: *const NuxPlayer,
-    snapshot: *const NuxSemanticSnapshot,
-    node_id: u32,
-    name: NuxStringView,
-    out_instance: *mut *mut NuxViewModelInstance,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        if out_instance.is_null() {
-            return NuxStatus::NullArgument;
-        }
-        unsafe { *out_instance = ptr::null_mut() };
-        {
-            let _ = (node_id, name);
-            let validity = unsafe { nux_player_validate_semantic_snapshot(player, snapshot) };
-            if validity != NuxStatus::Ok {
-                validity
-            } else {
-                NuxStatus::NotFound
-            }
-        }
-    })
-}
-
 /// Copy the native draft UTF-8 text without a terminator. `name` is the exact
 /// native TextInput component name supplied by the release table; `node_id`
 /// identifies its TextField in the validated presented snapshot. Resolve only

@@ -1,4 +1,3 @@
-nux_file_import_metal
 nux_file_new_empty_metal
 nux_player_video_present_metal
 nux_player_video_present_metal_pixel_buffer

@@ -109,7 +109,7 @@ if [[ "${plan_only}" -eq 1 ]]; then
         'features: android-vulkan,scripting,android-authored-wgsl,machine' \
         "luau-bytecode-versions: ${luau_bounds_range}" \
         'archive-tree: THIRD_PARTY_NOTICES.md, include/nux_capi.generated.h, include/nux_machine.h, plus libnux_capi.so for each ABI' \
-        'qualification: ABI4 layout/header/exports, machine header/exports, ELF architecture/DT_NEEDED/API 23 loader checks, 16-KiB LOAD alignment, compiler-free, provenance, checksums, size budget'
+        'qualification: ABI5 layout/header/exports, machine header/exports, ELF architecture/DT_NEEDED/API 23 loader checks, 16-KiB LOAD alignment, compiler-free, provenance, checksums, size budget'
     exit 0
 fi
 
@@ -249,16 +249,16 @@ do
 done
 
 for relative in \
-    crates/nux-capi/abi-layout-v4.json \
-    crates/nux-capi/exports-v4-portable.txt \
-    crates/nux-capi/exports-v4-apple-metal-extension.txt \
-    crates/nux-capi/exports-v4-android-vulkan-extension.txt \
-    crates/nux-capi/exports-v4-android-authored-wgsl-extension.txt \
+    crates/nux-capi/abi-layout-v5.json \
+    crates/nux-capi/exports-v5-portable.txt \
+    crates/nux-capi/exports-v5-apple-metal-extension.txt \
+    crates/nux-capi/exports-v5-android-vulkan-extension.txt \
+    crates/nux-capi/exports-v5-android-authored-wgsl-extension.txt \
     crates/nux-machine-capi/exports-v1-machine.txt \
     crates/nux-machine-capi/include/nux_machine.h
 do
     if [[ ! -f "${repo_root}/${relative}" ]]; then
-        echo "ABI-v4 release contract is missing: ${relative}" >&2
+        echo "ABI-v5 release contract is missing: ${relative}" >&2
         exit 3
     fi
 done

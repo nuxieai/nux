@@ -1,0 +1,1 @@
+nux_file_register_shader_with_trusted_wgsl

@@ -282,36 +282,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "nux-binary"
-version = "0.16.0"
-dependencies = [
- "nux-schema",
- "nux-script-signature",
- "serde",
-]
-
-[[package]]
-name = "nux-engine"
-version = "0.16.0"
-dependencies = [
- "nux-kernels",
- "nux-luau-vm",
- "nux-model3d",
- "nux-render-api",
- "nux-schema",
- "taffy",
-]
-
-[[package]]
 name = "nux-fuzz"
 version = "0.16.0"
 dependencies = [
  "libfuzzer-sys",
- "nux-binary",
- "nux-engine",
  "nux-luau-vm",
  "nux-render-api",
- "nux-riv-convert",
  "nux-script-signature",
  "nux-scripting",
 ]
@@ -377,17 +353,6 @@ name = "nux-luau-vm"
 version = "0.16.0"
 
 [[package]]
-name = "nux-model3d"
-version = "0.16.0"
-dependencies = [
- "flate2",
- "miniz_oxide",
- "nux-image-codec",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "nux-ore-metal"
 version = "0.16.0"
 
@@ -399,19 +364,8 @@ dependencies = [
  "flate2",
  "harfrust",
  "miniz_oxide",
- "nux-binary",
  "nux-ore-metal",
  "sha2",
-]
-
-[[package]]
-name = "nux-riv-convert"
-version = "0.16.0"
-dependencies = [
- "nux-binary",
- "nux-engine",
- "nux-kernels",
- "nux-schema",
 ]
 
 [[package]]
@@ -422,11 +376,8 @@ dependencies = [
  "harfrust",
  "js-sys",
  "libc",
- "nux-binary",
- "nux-image-codec",
  "nux-kernels",
  "nux-render-api",
- "nux-schema",
  "nux-script-signature",
  "serde",
  "serde_json",
@@ -438,10 +389,6 @@ dependencies = [
  "wasm-bindgen",
  "windows-sys",
 ]
-
-[[package]]
-name = "nux-schema"
-version = "0.16.0"
 
 [[package]]
 name = "nux-script-signature"
@@ -461,7 +408,6 @@ dependencies = [
  "nux-render-api",
  "nux-runtime",
  "nux-script-signature",
- "serde_json",
 ]
 
 [[package]]

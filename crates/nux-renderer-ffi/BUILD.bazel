@@ -83,7 +83,7 @@ rust_test(
     name = "nux-renderer-ffi__unit_test",
     crate = ":nux-renderer-ffi__test",
     crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary__test", "//crates/nux-image-codec:nux-image-codec__test", "//crates/nux-render-stream:nux-render-stream__test", "//crates/nux-renderer:nux-renderer__test", "//crates/nux-runtime:nux-runtime__test"] + crate_deps(["anyhow", "sha2"], package_name = "bazel/cargo/nux-renderer-ffi"),
+    deps = ["//crates/nux-image-codec:nux-image-codec__test", "//crates/nux-render-stream:nux-render-stream__test", "//crates/nux-renderer:nux-renderer__test", "//crates/nux-runtime:nux-runtime__test"] + crate_deps(["anyhow", "sha2"], package_name = "bazel/cargo/nux-renderer-ffi"),
     data = _compile_data + [":nux-renderer-ffi__test__build_script"],
     env = {"OUT_DIR": "$(rootpath :nux-renderer-ffi__test__build_script)"},
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nux-renderer-ffi"),

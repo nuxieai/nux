@@ -9,54 +9,13 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-#define NUX_ASSET_ID_NONE UINT32_MAX
-#endif
-
 /**
  * Increment only for a breaking change to the exported C contract.
  */
-#define NUX_CAPI_ABI_VERSION 4
-
-#define NUX_FILE_ASSET_CATALOG_HARD_MAX 4096
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-#define NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES (1 << 0)
-
-#define NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE (1 << 1)
-
-#define NUX_FILE_ASSET_PROVIDER_VIDEO_PLAYBACK (1 << 2)
+#define NUX_CAPI_ABI_VERSION 5
 
 #define NUX_FONT_MAX_BYTES ((256 * 1024) * 1024)
 
-#define NUX_HOST_COMMANDS_PER_STEP_HARD_MAX 4096
-
-#define NUX_HOST_COMMAND_BYTES_PER_STEP_HARD_MAX ((32 * 1024) * 1024)
-
-#define NUX_HOST_IDENTIFIER_BYTES_HARD_MAX 4096
-
-#define NUX_HOST_MODULE_NAME_HARD_MAX 4096
-
-#define NUX_HOST_STRING_BYTES_HARD_MAX ((4 * 1024) * 1024)
-
-#define NUX_HOST_VALUE_BYTES_HARD_MAX ((16 * 1024) * 1024)
-
-#define NUX_HOST_VALUE_DEPTH_HARD_MAX 64
 
 
 
@@ -68,9 +27,6 @@
 
 
 
-
-
-#define NUX_HOST_VALUE_NODES_HARD_MAX 65536
 
 /**
  * The most rounds a driver is asked in one step. A driver still writing in
@@ -304,10 +260,6 @@
 
 #define NUX_SCENE_COMMAND_VALUE_UNSIGNED 2
 
-#define NUX_SCRIPT_INTERRUPTS_PER_CALLBACK_HARD_MAX 10000000
-
-#define NUX_SCRIPT_VM_MEMORY_BYTES_HARD_MAX ((1024 * 1024) * 1024)
-
 #define NUX_SEMANTIC_CHECK_STATE_BIT_OFFSET 2
 
 #define NUX_SEMANTIC_CHECK_STATE_CHECKED 1
@@ -395,100 +347,6 @@
 #define NUX_SEMANTIC_TRAIT_SELECTABLE (1 << 1)
 
 #define NUX_SEMANTIC_TRAIT_TOGGLEABLE (1 << 3)
-
-#define NUX_VALUE_RULE_ALLOWED_VALUES 5
-
-#define NUX_VALUE_RULE_DATE 12
-
-#define NUX_VALUE_RULE_HAS_MAXIMUM 2
-
-#define NUX_VALUE_RULE_HAS_MINIMUM 1
-
-#define NUX_VALUE_RULE_ITEM_COUNT 6
-
-#define NUX_VALUE_RULE_LENGTH 8
-
-#define NUX_VALUE_RULE_MARK 0
-
-#define NUX_VALUE_RULE_NUMBER_MAXIMUM 2
-
-#define NUX_VALUE_RULE_NUMBER_MINIMUM 1
-
-#define NUX_VALUE_RULE_PATTERN 9
-
-#define NUX_VALUE_RULE_PICKED_COUNT 7
-
-#define NUX_VALUE_RULE_REFUSE 1
-
-#define NUX_VALUE_RULE_REQUIRED 10
-
-#define NUX_VALUE_RULE_TEXT_MAXIMUM 4
-
-#define NUX_VALUE_RULE_TEXT_MINIMUM 3
-
-#define NUX_VALUE_RULE_URL 11
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 enum NuxStatus
 #ifdef __cplusplus
@@ -649,85 +507,6 @@ enum NuxPlayerEventPropertyKind
 typedef uint32_t NuxPlayerEventPropertyKind;
 #endif // __cplusplus
 
-enum NuxFileAssetKind
-#ifdef __cplusplus
-  : uint32_t
-#endif // __cplusplus
- {
-  NUX_FILE_ASSET_KIND_IMAGE = 0,
-  NUX_FILE_ASSET_KIND_FONT = 1,
-  NUX_FILE_ASSET_KIND_AUDIO = 2,
-  NUX_FILE_ASSET_KIND_BLOB = 3,
-  NUX_FILE_ASSET_KIND_SCRIPT = 4,
-  NUX_FILE_ASSET_KIND_SHADER = 5,
-  NUX_FILE_ASSET_KIND_VIDEO = 6,
-  NUX_FILE_ASSET_KIND_MODEL3D = 7,
-};
-#ifndef __cplusplus
-typedef uint32_t NuxFileAssetKind;
-#endif // __cplusplus
-
-enum NuxViewModelValueKind
-#ifdef __cplusplus
-  : uint32_t
-#endif // __cplusplus
- {
-  NUX_VIEW_MODEL_VALUE_KIND_UNSUPPORTED = 0,
-  NUX_VIEW_MODEL_VALUE_KIND_STRING = 1,
-  NUX_VIEW_MODEL_VALUE_KIND_NUMBER = 2,
-  NUX_VIEW_MODEL_VALUE_KIND_BOOL = 3,
-  NUX_VIEW_MODEL_VALUE_KIND_COLOR = 4,
-  NUX_VIEW_MODEL_VALUE_KIND_ENUM = 5,
-  NUX_VIEW_MODEL_VALUE_KIND_TRIGGER = 6,
-  NUX_VIEW_MODEL_VALUE_KIND_LIST_INDEX = 7,
-  NUX_VIEW_MODEL_VALUE_KIND_LIST = 8,
-  NUX_VIEW_MODEL_VALUE_KIND_VIEW_MODEL = 9,
-  NUX_VIEW_MODEL_VALUE_KIND_IMAGE = 10,
-  NUX_VIEW_MODEL_VALUE_KIND_FONT = 11,
-  NUX_VIEW_MODEL_VALUE_KIND_BLOB = 12,
-  NUX_VIEW_MODEL_VALUE_KIND_ARTBOARD = 13,
-};
-#ifndef __cplusplus
-typedef uint32_t NuxViewModelValueKind;
-#endif // __cplusplus
-
-enum NuxViewModelMutationKind
-#ifdef __cplusplus
-  : uint32_t
-#endif // __cplusplus
- {
-  NUX_VIEW_MODEL_MUTATION_KIND_SET_STRING = 0,
-  NUX_VIEW_MODEL_MUTATION_KIND_SET_NUMBER = 1,
-  NUX_VIEW_MODEL_MUTATION_KIND_SET_BOOL = 2,
-  NUX_VIEW_MODEL_MUTATION_KIND_SET_COLOR = 3,
-  NUX_VIEW_MODEL_MUTATION_KIND_SET_ENUM = 4,
-  NUX_VIEW_MODEL_MUTATION_KIND_FIRE_TRIGGER = 5,
-  NUX_VIEW_MODEL_MUTATION_KIND_SET_LIST_INDEX = 6,
-  NUX_VIEW_MODEL_MUTATION_KIND_SET_IMAGE = 7,
-  NUX_VIEW_MODEL_MUTATION_KIND_SET_VIEW_MODEL = 8,
-  NUX_VIEW_MODEL_MUTATION_KIND_LIST_INSERT = 9,
-  NUX_VIEW_MODEL_MUTATION_KIND_LIST_REMOVE = 10,
-  NUX_VIEW_MODEL_MUTATION_KIND_LIST_SWAP = 11,
-  NUX_VIEW_MODEL_MUTATION_KIND_LIST_MOVE = 12,
-  NUX_VIEW_MODEL_MUTATION_KIND_LIST_SET = 13,
-  NUX_VIEW_MODEL_MUTATION_KIND_LIST_CLEAR = 14,
-};
-#ifndef __cplusplus
-typedef uint32_t NuxViewModelMutationKind;
-#endif // __cplusplus
-
-enum NuxViewModelChangeOrigin
-#ifdef __cplusplus
-  : uint32_t
-#endif // __cplusplus
- {
-  NUX_VIEW_MODEL_CHANGE_ORIGIN_CALLER = 0,
-  NUX_VIEW_MODEL_CHANGE_ORIGIN_RUNTIME = 1,
-};
-#ifndef __cplusplus
-typedef uint32_t NuxViewModelChangeOrigin;
-#endif // __cplusplus
-
 #if defined(NUX_CAPI_ANDROID_VULKAN)
 /**
  * Owned frame pixels returned by the Android Vulkan renderer.
@@ -821,26 +600,6 @@ typedef struct NuxStateMachineInstance NuxStateMachineInstance;
  */
 typedef struct NuxVideoSyncGroup NuxVideoSyncGroup;
 
-/**
- * Owned schemas and the shared host policy retained by one imported file.
- */
-typedef struct NuxViewModelCatalog NuxViewModelCatalog;
-
-/**
- * Owned view-model context for driving an artboard's data binds.
- *
- * This handle retains its imported file and one shared runtime graph. Handles
- * returned by `nux_view_model_instance_share` preserve graph identity and
- * observe the same mutations. Generic file-level instances may bind to a
- * compatible artboard occurrence from the same file; legacy instances created
- * from an artboard retain the exact originating-occurrence restriction.
- */
-typedef struct NuxViewModelInstance NuxViewModelInstance;
-
-typedef struct NuxViewModelMutationResult NuxViewModelMutationResult;
-
-typedef struct NuxViewModelSnapshot NuxViewModelSnapshot;
-
 #if defined(NUX_CAPI_ANDROID_VULKAN)
 typedef uint32_t NuxAndroidVulkanPixelFormat;
 #endif
@@ -849,32 +608,6 @@ typedef struct NuxStringView {
   const char *data;
   size_t len;
 } NuxStringView;
-
-/**
- * Borrowed arbitrary bytes. Unlike `NuxStringView`, this view makes no UTF-8
- * promise. Its owner and lifetime are documented by the containing API.
- */
-typedef struct NuxByteView {
-  const uint8_t *data;
-  size_t len;
-} NuxByteView;
-
-typedef struct NuxTextRunMutation {
-  /**
-   * Exact, case-sensitive authored root `TextValueRun` name.
-   */
-  struct NuxStringView name;
-  /**
-   * Replacement text bytes, borrowed only for the synchronous call.
-   */
-  struct NuxByteView text;
-} NuxTextRunMutation;
-
-typedef struct NuxTextRunMutationBatch {
-  uint32_t struct_size;
-  const struct NuxTextRunMutation *mutations;
-  size_t mutation_count;
-} NuxTextRunMutationBatch;
 
 /**
  * Caller-sized view into one owned C-ABI result. `code` and `message` remain
@@ -907,19 +640,6 @@ typedef struct NuxRuntimeInfo {
  * Invoked without executor locks. Must not unwind or throw across C.
  */
 typedef void (*NuxExecutorCallback)(void*);
-
-typedef struct NuxFileAssetDescriptorView {
-  uint32_t struct_size;
-  size_t ordinal;
-  uint32_t kind;
-  uint32_t has_authored_id;
-  uint32_t authored_id;
-  struct NuxStringView name;
-  struct NuxStringView file_extension;
-  uint32_t is_embedded;
-  uint32_t has_contents_record;
-  uint32_t required_provider_flags;
-} NuxFileAssetDescriptorView;
 
 /**
  * Borrowed view of a [`RawPath`]: `verbs` holds `NuxPathVerb` values and
@@ -1026,229 +746,13 @@ typedef struct NuxRenderCallbacks {
 } NuxRenderCallbacks;
 
 /**
- * Explicit trust and resource policy for a generic script-host command
- * import. `module_name` is copied during the call and is never interpreted by
- * the runtime. Every numeric limit must be non-zero and no greater than the
- * corresponding `NUX_HOST_*_HARD_MAX` constant.
+ * Borrowed arbitrary bytes. Unlike `NuxStringView`, this view makes no UTF-8
+ * promise. Its owner and lifetime are documented by the containing API.
  */
-typedef struct NuxHostCommandImportConfig {
-  uint32_t struct_size;
-  struct NuxStringView module_name;
-  size_t max_script_memory_bytes;
-  uint32_t max_script_interrupts_per_callback;
-  size_t max_commands_per_step;
-  size_t max_value_depth;
-  size_t max_value_nodes;
-  size_t max_identifier_bytes;
-  size_t max_string_bytes;
-  size_t max_value_bytes;
-  size_t max_command_bytes_per_step;
-} NuxHostCommandImportConfig;
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-typedef uint32_t NuxAssetCallbackStatus;
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-typedef uint32_t NuxAssetKind;
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-typedef struct NuxExternalAssetRequest {
-  uint32_t struct_size;
-  NuxAssetKind kind;
-  size_t asset_index;
-  uint32_t asset_id;
-  struct NuxStringView name;
-  struct NuxStringView file_extension;
-} NuxExternalAssetRequest;
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-/**
- * Callback-produced bytes with an explicit borrowed-owner retain cycle.
- *
- * When `struct_size` covers the callback fields and both callbacks are
- * present, Rust invokes `retain(owner)` exactly once before inspecting `data`,
- * and `release(owner)` exactly once after copying or rejecting it. A short
- * prefix or a missing half of the pair transfers no ownership and is rejected
- * without invoking either callback.
- */
-typedef struct NuxRetainedBytes {
-  uint32_t struct_size;
+typedef struct NuxByteView {
   const uint8_t *data;
   size_t len;
-  void *owner;
-  void (*retain)(void *owner);
-  void (*release)(void *owner);
-} NuxRetainedBytes;
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-typedef struct NuxImageDecodeRequest {
-  uint32_t struct_size;
-  /**
-   * Encoded bytes borrowed only for the synchronous callback invocation.
-   */
-  struct NuxByteView encoded;
-  uint32_t maximum_dimension;
-  size_t maximum_decoded_bytes;
-} NuxImageDecodeRequest;
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-typedef uint32_t NuxPixelFormat;
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-/**
- * Host-decoded image pixels. The only accepted format is RGBA8,
- * premultiplied-alpha, sRGB; Rust validates and tightly repacks each row before
- * any renderer upload.
- */
-typedef struct NuxDecodedImage {
-  uint32_t struct_size;
-  uint32_t width;
-  uint32_t height;
-  uint32_t row_bytes;
-  NuxPixelFormat pixel_format;
-  struct NuxRetainedBytes pixels;
-} NuxDecodedImage;
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-/**
- * One synchronous, versioned asset import surface. The table and all
- * request views are borrowed only until `nux_file_import_with_assets`
- * returns; callback-owned outputs use `NuxRetainedBytes` instead.
- */
-typedef struct NuxAssetHooks {
-  uint32_t struct_size;
-  void *context;
-  NuxAssetCallbackStatus (*lookup_external_asset)(void *context,
-                                                  const struct NuxExternalAssetRequest *request,
-                                                  struct NuxRetainedBytes *out_bytes);
-  NuxAssetCallbackStatus (*decode_image)(void *context,
-                                         const struct NuxImageDecodeRequest *request,
-                                         struct NuxDecodedImage *out_image);
-  size_t maximum_external_asset_bytes;
-  size_t maximum_total_external_asset_bytes;
-  uint32_t maximum_image_dimension;
-  size_t maximum_decoded_image_bytes;
-  size_t maximum_total_decoded_image_bytes;
-} NuxAssetHooks;
-#endif
-
-/**
- * Exact descriptor expected by a configured import. This is a fixed-stride
- * array element: `struct_size` must equal `sizeof(NuxExpectedFileAssetDescriptor)`.
- */
-typedef struct NuxExpectedFileAssetDescriptor {
-  uint32_t struct_size;
-  size_t ordinal;
-  uint32_t kind;
-  uint32_t has_authored_id;
-  uint32_t authored_id;
-  struct NuxStringView name;
-  struct NuxStringView file_extension;
-  uint32_t is_embedded;
-  uint32_t has_contents_record;
-  uint32_t required_provider_flags;
-} NuxExpectedFileAssetDescriptor;
-
-/**
- * Explicit assertion that the host has initialized a compatible decoder and
- * renderer. A null capabilities pointer means video is unavailable. This does
- * not perform asset authentication or select/initialize a platform decoder.
- */
-typedef struct NuxVideoPlaybackCapabilities {
-  uint32_t struct_size;
-  uint32_t playback_available;
-  /**
-   * Per embedded video asset; zero permits only external/empty video assets.
-   */
-  size_t max_embedded_bytes;
-} NuxVideoPlaybackCapabilities;
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-/**
- * One deep import surface. Each optional child is copied and validated in
- * full before file parsing or any platform callback. A null child pointer
- * leaves that capability inert.
- */
-typedef struct NuxFileImportConfig {
-  uint32_t struct_size;
-  const struct NuxHostCommandImportConfig *host_commands;
-  const struct NuxAssetHooks *asset_hooks;
-  const struct NuxExpectedFileAssetDescriptor *expected_assets;
-  size_t expected_asset_count;
-  const struct NuxVideoPlaybackCapabilities *video_playback;
-} NuxFileImportConfig;
-#endif
-
-/**
- * A checked member and its computed list. errors_path is slash-separated,
- * relative to the group's model. Each list item has the named string fields.
- */
-typedef struct NuxRuleGroupMember {
-  struct NuxStringView property;
-  struct NuxStringView errors_path;
-  struct NuxStringView item_model;
-  struct NuxStringView code_property;
-  struct NuxStringView message_property;
-} NuxRuleGroupMember;
-
-/**
- * A model's computed boolean and ordered error lists. All strings are copied.
- * These descriptors have no struct_size; pass their complete current layouts.
- * Entries, members and strings are borrowed only until the installer returns.
- */
-typedef struct NuxRuleGroup {
-  struct NuxStringView model;
-  struct NuxStringView valid;
-  const struct NuxRuleGroupMember *members;
-  size_t member_count;
-} NuxRuleGroup;
-
-/**
- * One number, boolean, color or enum value and its boolean marker, named in
- * the file's catalog. Both properties belong to the named model.
- */
-typedef struct NuxValueMarker {
-  struct NuxStringView model;
-  struct NuxStringView value;
-  struct NuxStringView marker;
-} NuxValueMarker;
-
-/**
- * One ordered rule on a named model property. All strings are copied UTF-8.
- * number_bound is used by numeric minimum/maximum; text by text bounds and
- * pattern; values by allowed-values; picked_property by picked-count.
- * Count and length bounds use bound_flags to select minimum/maximum.
- * Unused operands must be zero or empty. code and message are caller-authored.
- * Numeric bounds require numbers; text bounds, length, pattern, URL and DATE
- * require strings; allowed-values accepts strings or enums; item/picked counts
- * require lists (picked_property names a boolean); required accepts number,
- * boolean, color, enum, string or list. This descriptor has no struct_size;
- * pass the current complete layout. Arrays and strings are borrowed only until
- * the installer returns and may then be released.
- */
-typedef struct NuxValueRule {
-  struct NuxStringView model;
-  struct NuxStringView property;
-  uint32_t kind;
-  uint32_t mode;
-  double number_bound;
-  struct NuxStringView text;
-  const struct NuxStringView *values;
-  size_t value_count;
-  struct NuxStringView picked_property;
-  uint32_t bound_flags;
-  size_t minimum;
-  size_t maximum;
-  struct NuxStringView code;
-  struct NuxStringView message;
-} NuxValueRule;
+} NuxByteView;
 
 typedef struct NuxFontAxisCoord {
   /**
@@ -1938,41 +1442,6 @@ typedef struct NuxPlayerPress {
   size_t row_key_count;
   float value;
 } NuxPlayerPress;
-
-/**
- * One ordered after-value from an owned mutation or player-step result.
- * Every borrowed field expires when that containing result is freed.
- */
-typedef struct NuxViewModelChangeView {
-  uint32_t struct_size;
-  uint32_t origin;
-  uint64_t correlation_id;
-  uint64_t owner_instance_id;
-  size_t property_index;
-  uint32_t kind;
-  /**
-   * String after-value bytes borrowed from the containing result.
-   * Absent for other value kinds.
-   */
-  struct NuxByteView bytes_value;
-  float number_value;
-  uint64_t integer_value;
-  uint32_t bool_value;
-  uint64_t referenced_instance_id;
-  size_t list_item_count;
-} NuxViewModelChangeView;
-
-/**
- * One rule failure in write order, then installer order. attempted names the
- * written property and carries its attempted value. Refused writes never land
- * in the operation's change rows. Bytes remain borrowed until result free.
- */
-typedef struct NuxValueRuleReportView {
-  uint32_t struct_size;
-  size_t rule_index;
-  uint32_t refused;
-  struct NuxViewModelChangeView attempted;
-} NuxValueRuleReportView;
 
 /**
  * Product-neutral scheduling facts captured by one successful atomic player
@@ -2830,127 +2299,6 @@ typedef struct NuxVideoSyncMeasurement {
 
 typedef void (*NuxVideoSyncCallback)(void*, const struct NuxVideoSyncMeasurement*);
 
-typedef struct NuxViewModelAuthoredInstanceView {
-  uint32_t struct_size;
-  size_t schema_index;
-  size_t instance_index;
-  /**
-   * NULL+0 means the authored instance has no name.
-   */
-  struct NuxStringView name;
-} NuxViewModelAuthoredInstanceView;
-
-typedef struct NuxViewModelCatalogInfo {
-  uint32_t struct_size;
-  size_t schema_count;
-  size_t property_count;
-  size_t authored_instance_count;
-  size_t enum_label_count;
-} NuxViewModelCatalogInfo;
-
-typedef struct NuxViewModelPropertyView {
-  uint32_t struct_size;
-  size_t schema_index;
-  size_t property_index;
-  struct NuxStringView name;
-  uint32_t kind;
-  /**
-   * `SIZE_MAX` when this is not a nested view-model property.
-   */
-  size_t referenced_schema_index;
-  size_t first_enum_label;
-  size_t enum_label_count;
-} NuxViewModelPropertyView;
-
-typedef struct NuxViewModelSchemaView {
-  uint32_t struct_size;
-  size_t schema_index;
-  struct NuxStringView name;
-  size_t first_property;
-  size_t property_count;
-  size_t first_authored_instance;
-  size_t authored_instance_count;
-  /**
-   * Catalog-authored-instance index, or `SIZE_MAX` when generated defaults apply.
-   */
-  size_t default_authored_instance;
-  uint32_t is_global;
-} NuxViewModelSchemaView;
-
-typedef struct NuxViewModelMutation {
-  uint32_t kind;
-  struct NuxViewModelInstance *instance;
-  struct NuxStringView path;
-  struct NuxViewModelInstance *related_instance;
-  struct NuxByteView bytes_value;
-  float number_value;
-  uint64_t integer_value;
-  /**
-   * Canonical C boolean: exactly 0 or 1.
-   */
-  uint32_t bool_value;
-  size_t index;
-  size_t second_index;
-} NuxViewModelMutation;
-
-typedef struct NuxViewModelMutationBatch {
-  uint32_t struct_size;
-  const struct NuxViewModelMutation *mutations;
-  size_t mutation_count;
-  /**
-   * Opaque caller identity copied into every successful change entry.
-   */
-  uint64_t correlation_id;
-} NuxViewModelMutationBatch;
-
-typedef struct NuxViewModelMutationResultInfo {
-  uint32_t struct_size;
-  NuxStatus status;
-  size_t applied_count;
-  /**
-   * Bounded diagnostic code bytes borrowed from the result until it is freed.
-   */
-  struct NuxStringView code;
-  /**
-   * Bounded diagnostic message bytes borrowed from the result until it is freed.
-   */
-  struct NuxStringView message;
-  uint64_t correlation_id;
-  size_t change_count;
-  size_t rule_report_count;
-} NuxViewModelMutationResultInfo;
-
-typedef struct NuxViewModelSnapshotInfo {
-  uint32_t struct_size;
-  uint64_t root_instance_id;
-  size_t instance_count;
-  size_t value_count;
-  size_t list_item_count;
-} NuxViewModelSnapshotInfo;
-
-typedef struct NuxViewModelSnapshotInstanceView {
-  uint32_t struct_size;
-  uint64_t instance_id;
-  size_t schema_index;
-  size_t first_value;
-  size_t value_count;
-} NuxViewModelSnapshotInstanceView;
-
-typedef struct NuxViewModelSnapshotValueView {
-  uint32_t struct_size;
-  uint64_t owner_instance_id;
-  size_t property_index;
-  struct NuxStringView name;
-  uint32_t kind;
-  float number_value;
-  uint64_t integer_value;
-  uint32_t bool_value;
-  struct NuxByteView bytes_value;
-  uint64_t referenced_instance_id;
-  size_t first_list_item;
-  size_t list_item_count;
-} NuxViewModelSnapshotValueView;
-
 #if defined(NUX_CAPI_ANDROID_VULKAN)
 /**
  * Tightly packed, top-row-first RGBA8 UNORM with premultiplied alpha.
@@ -3004,34 +2352,6 @@ typedef struct NuxViewModelSnapshotValueView {
 #define NUX_ANDROID_VULKAN_RENDERER_FIT_NONE 0
 #endif
 
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-#define NUX_ASSET_CALLBACK_STATUS_FAILED 2
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-#define NUX_ASSET_CALLBACK_STATUS_NOT_FOUND 1
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-#define NUX_ASSET_CALLBACK_STATUS_OK 0
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-#define NUX_ASSET_KIND_AUDIO 3
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-#define NUX_ASSET_KIND_FONT 2
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-#define NUX_ASSET_KIND_IMAGE 1
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-#define NUX_ASSET_KIND_MODEL3D 4
-#endif
-
 #if (defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__)))
 #define NUX_METAL_DRAWABLE_STATE_AVAILABLE 0
 #endif
@@ -3042,10 +2362,6 @@ typedef struct NuxViewModelSnapshotValueView {
 
 #if (defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__)))
 #define NUX_METAL_DRAWABLE_STATE_TIMEOUT 1
-#endif
-
-#if ((defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__))) || defined(NUX_CAPI_ANDROID_VULKAN))
-#define NUX_PIXEL_FORMAT_RGBA8_PREMULTIPLIED_SRGB 1
 #endif
 
 #if (defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__)))
@@ -3167,16 +2483,6 @@ NuxStatus nux_artboard_instance_advance(struct NuxArtboardInstance *instance,
                                         bool *out_changed);
 
 /**
- * Bind `view_model` to `instance`'s own data binds and nested-artboard
- * contexts (mirrors `artboard->bindViewModelInstance(...)`). The context is
- * retained by the artboard, so later mutations remain shared. Generic file-level
- * instances must have a compatible schema and source file; legacy instances
- * created from an artboard must come from this exact occurrence.
- */
-NuxStatus nux_artboard_instance_bind_view_model(struct NuxArtboardInstance *instance,
-                                                const struct NuxViewModelInstance *view_model);
-
-/**
  * Draw the artboard through the render domain supplied at file import.
  * Callback functions and `user_data` must remain valid until the last
  * artboard/player retaining the imported file is freed.
@@ -3210,18 +2516,6 @@ NuxStatus nux_artboard_instance_new_named_with_result(const struct NuxFile *file
                                                       struct NuxStringView name,
                                                       struct NuxArtboardInstance **out_instance,
                                                       struct NuxCapiResult **out_result);
-
-/**
- * Atomically replace a bounded batch of exact-name root text runs.
- *
- * Every name and buffer is validated before the first write. `out_changed` is
- * optional and receives canonical 0/1. An unexpected commit divergence or
- * panic drops the runtime-owned transaction, restoring every staged write
- * and discarding every deferred invalidation before this call returns.
- */
-NuxStatus nux_artboard_instance_set_text_runs(struct NuxArtboardInstance *instance,
-                                              const struct NuxTextRunMutationBatch *batch,
-                                              uint32_t *out_changed);
 
 uint32_t nux_capi_abi_version(void);
 
@@ -3332,16 +2626,6 @@ NuxStatus nux_file_artboard_state_machine_name(const struct NuxFile *file,
                                                size_t state_machine_index,
                                                struct NuxStringView *out_name);
 
-NuxStatus nux_file_asset_count(const struct NuxFile *file, size_t *out_count);
-
-/**
- * Returns metadata borrowed from `file`; string views remain valid until the
- * file handle is freed. Callers must copy them before another runtime call.
- */
-NuxStatus nux_file_asset_descriptor(const struct NuxFile *file,
-                                    size_t index,
-                                    struct NuxFileAssetDescriptorView *out_descriptor);
-
 /**
  * Commit a command-built `ArtboardInstance` back into `file`'s source artboard
  * slot at `artboard_index` in canonical tree order so future instances (and
@@ -3352,124 +2636,6 @@ NuxStatus nux_file_commit_artboard_instance(struct NuxFile *file,
                                             const struct NuxArtboardInstance *instance);
 
 NuxStatus nux_file_free(struct NuxFile *file);
-
-NuxStatus nux_file_import(const uint8_t *bytes,
-                          size_t len,
-                          const struct NuxRenderCallbacks *callbacks,
-                          struct NuxFile **out_file);
-
-#if defined(NUX_CAPI_ANDROID_VULKAN)
-/**
- * Imports a file into this renderer's retained factory domain. The returned
- * file and every occurrence created from it remain bound to this exact Vulkan
- * renderer generation.
- */
-NuxStatus nux_file_import_android_vulkan(struct NuxAndroidVulkanRenderer *renderer,
-                                         const uint8_t *bytes,
-                                         size_t len,
-                                         const struct NuxFileImportConfig *config,
-                                         struct NuxFile **out_file,
-                                         struct NuxCapiResult **out_result);
-#endif
-
-#if ((defined(NUX_CAPI_ANDROID_VULKAN) && defined(NUX_CAPI_ANDROID_AUTHORED_WGSL)) && defined(NUX_CAPI_ANDROID_AUTHORED_WGSL))
-/**
- * Import caller-authenticated product bytes after enabling the authored-data
- * converter format and trusted WGSL-exporter authority.
- *
- * This function performs no package or signature verification. The Android
- * product caller must verify the signed release envelope before selecting
- * this entrypoint, and must establish that every shader payload came from the
- * trusted exporter. A signature over arbitrary WGSL is insufficient.
- *
- * # Safety
- *
- * The pointers and lengths must satisfy the same contract as
- * [`super::nux_file_import_android_vulkan`].
- */
-NuxStatus nux_file_import_android_vulkan_with_trusted_wgsl(struct NuxAndroidVulkanRenderer *renderer,
-                                                           const uint8_t *bytes,
-                                                           size_t len,
-                                                           const struct NuxFileImportConfig *config,
-                                                           struct NuxFile **out_file,
-                                                           struct NuxCapiResult **out_result);
-#endif
-
-#if (defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__)))
-/**
- * Imports a file into this renderer's retained factory domain. The returned
- * file and every occurrence created from it remain bound to this exact Metal
- * renderer generation.
- */
-NuxStatus nux_file_import_metal(struct NuxRenderer *renderer,
-                                const uint8_t *bytes,
-                                size_t len,
-                                const struct NuxFileImportConfig *config,
-                                struct NuxFile **out_file,
-                                struct NuxCapiResult **out_result);
-#endif
-
-/**
- * Import exact caller-authenticated bytes and install the configured command
- * module with `command(name, payload)` and `set(root, path, value)` for
- * synchronous checked native writes. No additional module name is reserved;
- * imports without a command module install no checked-write module.
- * Empty root selects the bound model; other roots name host-installed globals.
- * A root may instead be a view model the script holds, such as
- * `context:viewModel()` for its own Screen: the bound model, a global, or one
- * reached from them through view-model properties and list items, asleep or
- * awake. Any other view model, or any other value, raises.
- * An accepted `set` returns true and no code, including a marking breach.
- * A refused `set` returns false and the refusing rule's code.
- * The module also has `setAll(writes)`: a list (keys 1..n, at most 4096) of
- * `{root, path, value}` writes addressed as for `set`, where an absent value
- * clears. The step checks the list against the installed rules as one
- * replacement and applies every write or none, returning true and no code, or
- * false and the first refusing rule's code. `setAll` requires installed value
- * rules or groups and raises without them. The roots, paths and text values
- * of one list may total at most 8 MiB; `setAll` raises as soon as it reads
- * past that. Each write must name a different property, counting the paired
- * marker that a value write also sets; a property named twice, even through
- * another root or path, raises. `listValues(root, path, property)` returns
- * `property` from every item of the list at `path`, in list order; it returns
- * nil when `path` names a property that is not a list and raises on a null
- * item.
- * This function performs no package/signature authentication; choosing this
- * explicit import path is the caller's trust assertion. Ordinary
- * `nux_file_import` remains script-inert.
- *
- * No foreign callback is installed. Commands are returned only through a
- * successful `NuxPlayerStepResult` after its runtime transaction commits.
- */
-NuxStatus nux_file_import_trusted_with_host_commands(const uint8_t *bytes,
-                                                     size_t len,
-                                                     const struct NuxRenderCallbacks *callbacks,
-                                                     const struct NuxHostCommandImportConfig *config,
-                                                     struct NuxFile **out_file,
-                                                     struct NuxCapiResult **out_result);
-
-/**
- * Diagnostic import path for production consumers. `out_file` is published
- * only on success. `out_result` is always published and owns a bounded status
- * code/message until released with `nux_capi_result_free`.
- */
-NuxStatus nux_file_import_with_result(const uint8_t *bytes,
-                                      size_t len,
-                                      const struct NuxRenderCallbacks *callbacks,
-                                      struct NuxFile **out_file,
-                                      struct NuxCapiResult **out_result);
-
-/**
- * Callback-renderer import with explicit video admission. Older import entry
- * points do not enable video. Capabilities are copied before parsing; missing
- * playback capability rejects video before loader or script execution.
- */
-NuxStatus nux_file_import_with_video_capabilities(const uint8_t *bytes,
-                                                  size_t len,
-                                                  const struct NuxRenderCallbacks *callbacks,
-                                                  const struct NuxVideoPlaybackCapabilities *capabilities,
-                                                  struct NuxFile **out_file,
-                                                  struct NuxCapiResult **out_result);
 
 /**
  * Construct an empty CSS-mode file with one default artboard ("main") and one
@@ -3613,75 +2779,6 @@ NuxStatus nux_file_register_video(struct NuxFile *file,
                                   float width,
                                   float height);
 
-/**
- * Atomically replace computed groups; NULL+0 removes them. Install rules and
- * markers first, before the first step or mutation. Invalid names, kinds,
- * duplicate outputs or output/input conflicts reject the entire table.
- * At most 4096 groups plus members and 8 MiB of copied input are accepted.
- * Each list puts the latest refusal's rules first, then kept-value failures,
- * with installed order within each partition and no duplicates. An accepted
- * write clears that refusal. The computed boolean depends only on kept values.
- * Writes to outputs are corrected in the same operation; quiet outputs emit
- * no rows. Replacing groups or rules clears retained refusal history.
- * NULL file/nonempty NULL array returns NULL_ARGUMENT; wrong handle kind returns
- * HANDLE_MISMATCH; wrong thread returns WRONG_THREAD; active call/policy borrow
- * returns REENTRANT_CALL. Missing names return NOT_FOUND; invalid UTF-8, kinds
- * or conflicting outputs return INVALID_ARGUMENT; count/byte overflow returns
- * LIMIT_EXCEEDED. Unexpected failures return RUNTIME_ERROR. Failure preserves
- * the installed table. The valid output must be boolean; errors_path must name
- * a list whose item_model has the named string code/message properties.
- */
-NuxStatus nux_file_set_rule_groups(struct NuxFile *file,
-                                   const struct NuxRuleGroup *entries,
-                                   size_t count);
-
-/**
- * Replace this file's whole marker table. NULL+0 removes all markers.
- * The next step or mutation applies the table to every matching instance,
- * including native nested/list instances. Value-first, marker-last writes
- * preserve explicit clears. Unchanged host/script writes count; unchanged
- * native listener/binding writes are not observable by the host journal.
- * NOT_FOUND names an absent model/property; INVALID_ARGUMENT rejects kinds,
- * duplicates and marker/value overlap. A refused install changes nothing.
- */
-NuxStatus nux_file_set_value_markers(struct NuxFile *file,
-                                     const struct NuxValueMarker *entries,
-                                     size_t count);
-
-/**
- * Atomically replace this file's ordered rule table; NULL+0 removes it.
- * Bad names/kinds/bounds or invalid patterns refuse the whole table.
- * Use nux_file_set_value_rules_with_result to read an invalid pattern's code.
- * Existing values never cause install failure or emit operation reports.
- * Marker tables remain installed. Only explicitly named properties have rules.
- * Returns NULL_ARGUMENT for a NULL file or nonempty NULL input, HANDLE_MISMATCH
- * for a wrong handle kind, WRONG_THREAD off the owning thread, REENTRANT_CALL
- * during an active call or policy borrow, NOT_FOUND for absent model/property,
- * INVALID_ARGUMENT for invalid UTF-8, types, operands or patterns, and
- * LIMIT_EXCEEDED above 4096 rules/allowed values or 8 MiB of copied input.
- * Unexpected failures return RUNTIME_ERROR. Failed replacement keeps the table.
- */
-NuxStatus nux_file_set_value_rules(struct NuxFile *file,
-                                   const struct NuxValueRule *entries,
-                                   size_t count);
-
-/**
- * Atomically replace rules with the same contract as nux_file_set_value_rules.
- * An invalid pattern returns INVALID_ARGUMENT and an owned diagnostic whose
- * code is the caller's rule code (bounded to 4096 UTF-8 bytes, as diagnostics
- * normally are). The previous table remains installed. Read the diagnostic
- * with nux_capi_result_diagnostic and release it with nux_capi_result_free.
- * out_result is optional and cleared before validation; successful installs
- * and non-pattern validation failures leave it NULL.
- */
-NuxStatus nux_file_set_value_rules_with_result(struct NuxFile *file,
-                                               const struct NuxValueRule *entries,
-                                               size_t count,
-                                               struct NuxCapiResult **out_result);
-
-NuxStatus nux_file_view_model_catalog(const struct NuxFile *file,
-                                      struct NuxViewModelCatalog **out_catalog);
-
 NuxStatus nux_font_free(struct NuxFont *font);
 
 NuxStatus nux_font_has_glyph(const struct NuxFont *font, uint32_t character, bool *out_has_glyph);
@@ -3803,17 +2900,6 @@ NuxStatus nux_player_field_string_set(struct NuxPlayer *player,
                                       uint32_t node_id,
                                       struct NuxStringView name,
                                       struct NuxStringView value);
-
-/**
- * Acquire the presented field's existing ViewModel, without cloning its state.
- * Missing ownership fails rather than using root. This read does not invalidate
- * the capture. The caller must free the handle with nux_view_model_instance_free.
- */
-NuxStatus nux_player_field_view_model_instance(const struct NuxPlayer *player,
-                                               const struct NuxSemanticSnapshot *snapshot,
-                                               uint32_t node_id,
-                                               struct NuxStringView name,
-                                               struct NuxViewModelInstance **out_instance);
 
 /**
  * Read focus and keyboard-input expectations without mutating the player,
@@ -4108,19 +3194,6 @@ NuxStatus nux_player_semantic_snapshot(const struct NuxPlayer *player,
 NuxStatus nux_player_set_drag_start_distance(struct NuxPlayer *player, float distance_points);
 
 /**
- * Set a named global on a state-machine player. The player retains the shared
- * instance; NULL clears the override and binds a fresh file-authored default.
- * Bindings observe the instance from the next step, including nested copies
- * and list rows. This call invalidates the occurrence's render revision.
- * Returns NOT_FOUND for an unknown or non-global name or a non-state-machine
- * player; HANDLE_MISMATCH for a different file, model, or legacy occurrence.
- * Thread and reentrancy restrictions are the same as a view-model bind.
- */
-NuxStatus nux_player_set_global_view_model(struct NuxPlayer *player,
-                                           struct NuxStringView name,
-                                           const struct NuxViewModelInstance *instance);
-
-/**
  * Update the live soft keyboard inset height (in artboard points) for automatic
  * `<scroll>` bottom inset & focused-input scroll-into-view. Pass
  * `focused_created_id = 0` when using engine focus, or a non-zero command-created
@@ -4333,33 +3406,6 @@ NuxStatus nux_player_step_result_press(const struct NuxPlayerStepResult *result,
                                        struct NuxPlayerPress *out_press);
 
 /**
- * Read a rule report from a successful step, in attempted-write order.
- * NULL result/output returns NULL_ARGUMENT; wrong handle kind returns
- * HANDLE_MISMATCH; wrong thread returns WRONG_THREAD; active access returns
- * REENTRANT_CALL. A failed result returns its operation status. An absent index
- * returns NOT_FOUND. Initialize out.struct_size to sizeof(NuxValueRuleReportView);
- * a smaller buffer returns INVALID_STRUCT_SIZE. A larger buffer's tail is left
- * untouched. The nested attempted view is output, not a second input size.
- * Borrowed text bytes and retained list identities live until result free.
- */
-NuxStatus nux_player_step_result_rule_report(const struct NuxPlayerStepResult *result,
-                                             size_t index,
-                                             struct NuxValueRuleReportView *out);
-
-/**
- * Read one attempted list member's identity from a rule report.
- * NULL output returns NULL_ARGUMENT; otherwise it is cleared before validation.
- * Handle/thread/reentry and failed-result statuses match the report getter.
- * Missing report/item returns NOT_FOUND; a non-list report returns
- * INVALID_ARGUMENT. The returned identity belongs to the result's retained
- * attempted list and is available until result free.
- */
-NuxStatus nux_player_step_result_rule_report_list_item(const struct NuxPlayerStepResult *result,
-                                                       size_t report_index,
-                                                       size_t item_index,
-                                                       uint64_t *out_identity);
-
-/**
  * Copy the product-neutral scheduling snapshot owned by one successful step.
  */
 NuxStatus nux_player_step_result_scheduling(const struct NuxPlayerStepResult *result,
@@ -4389,15 +3435,6 @@ NuxStatus nux_player_step_result_swipe(const struct NuxPlayerStepResult *result,
 NuxStatus nux_player_step_result_taken_pointer(const struct NuxPlayerStepResult *result,
                                                size_t index,
                                                int32_t *out_pointer_id);
-
-NuxStatus nux_player_step_result_view_model_change(const struct NuxPlayerStepResult *result,
-                                                   size_t index,
-                                                   struct NuxViewModelChangeView *out_change);
-
-NuxStatus nux_player_step_result_view_model_change_list_item(const struct NuxPlayerStepResult *result,
-                                                             size_t change_index,
-                                                             size_t item_index,
-                                                             uint64_t *out_instance_id);
 
 /**
  * Read `count` fields' looks from the state named by `step`, in order,
@@ -5333,186 +4370,6 @@ NuxStatus nux_video_sync_group_update(const struct NuxVideoSyncGroup *group,
                                       size_t count,
                                       NuxVideoSyncCallback callback,
                                       void *user_data);
-
-NuxStatus nux_view_model_catalog_authored_instance(const struct NuxViewModelCatalog *catalog,
-                                                   size_t index,
-                                                   struct NuxViewModelAuthoredInstanceView *out_instance);
-
-NuxStatus nux_view_model_catalog_enum_label(const struct NuxViewModelCatalog *catalog,
-                                            size_t index,
-                                            struct NuxStringView *out_label);
-
-NuxStatus nux_view_model_catalog_free(struct NuxViewModelCatalog *catalog);
-
-NuxStatus nux_view_model_catalog_info(const struct NuxViewModelCatalog *catalog,
-                                      struct NuxViewModelCatalogInfo *out_info);
-
-NuxStatus nux_view_model_catalog_property(const struct NuxViewModelCatalog *catalog,
-                                          size_t index,
-                                          struct NuxViewModelPropertyView *out_property);
-
-NuxStatus nux_view_model_catalog_schema(const struct NuxViewModelCatalog *catalog,
-                                        size_t index,
-                                        struct NuxViewModelSchemaView *out_schema);
-
-NuxStatus nux_view_model_instance_free(struct NuxViewModelInstance *view_model);
-
-NuxStatus nux_view_model_instance_identity(const struct NuxViewModelInstance *instance,
-                                           uint64_t *out_identity);
-
-/**
- * Acquire a retained handle to the existing ViewModel instance at `index` of
- * owner's list property. list_path uses reference-property path syntax, without
- * list indices. The result preserves native identity, values and aliases and
- * remains valid after move, removal or freeing owner. Release with
- * nux_view_model_instance_free. Acquisition never creates an instance or artboard,
- * mounts, changes membership/order, emits notifications, or advances/presents.
- * Call on owner's runtime thread. On failure a valid out_instance is set to NULL.
- * Compare the acquired identity with any earlier snapshot: indices are positions.
- * Returns NULL_ARGUMENT for required null pointers; INVALID_ARGUMENT for invalid
- * UTF-8 or empty/malformed paths; NOT_FOUND for absent/non-list properties,
- * out-of-range indices or null children; HANDLE_MISMATCH for invalid/stale handles;
- * WRONG_THREAD or REENTRANT_CALL for lane/borrow violations; LIMIT_EXCEEDED for
- * paths over 4096 bytes; RUNTIME_ERROR for unexpected guarded failures.
- */
-NuxStatus nux_view_model_instance_list_item_acquire(const struct NuxViewModelInstance *owner,
-                                                    struct NuxStringView list_path,
-                                                    size_t index,
-                                                    struct NuxViewModelInstance **out_instance);
-
-NuxStatus nux_view_model_instance_new(const struct NuxFile *file,
-                                      size_t schema_index,
-                                      struct NuxViewModelInstance **out_instance);
-
-NuxStatus nux_view_model_instance_new_authored(const struct NuxFile *file,
-                                               size_t schema_index,
-                                               size_t authored_instance_index,
-                                               struct NuxViewModelInstance **out_instance);
-
-/**
- * Instantiate the artboard's authored default view-model occurrence (mirrors
- * `File::createDefaultViewModelInstance`). When the source view model has no
- * authored default, the translated runtime generates property defaults.
- * Returns `NUX_STATUS_NOT_FOUND` when the artboard declares no view model.
- * Free with `nux_view_model_instance_free`.
- */
-NuxStatus nux_view_model_instance_new_default(const struct NuxArtboardInstance *instance,
-                                              struct NuxViewModelInstance **out_view_model);
-
-/**
- * Instantiate the artboard's view model from the source instance at
- * `instance_index` (the order the instances appear in the file). Returns
- * `NUX_STATUS_NOT_FOUND` when the artboard declares no view model or the
- * index is out of range. Free with `nux_view_model_instance_free`.
- */
-NuxStatus nux_view_model_instance_new_instance(const struct NuxArtboardInstance *instance,
-                                               size_t instance_index,
-                                               struct NuxViewModelInstance **out_view_model);
-
-/**
- * Instantiate the schema's first authored instance, falling back to generated
- * property defaults when the schema has no authored instances.
- */
-NuxStatus nux_view_model_instance_new_schema_default(const struct NuxFile *file,
-                                                     size_t schema_index,
-                                                     struct NuxViewModelInstance **out_instance);
-
-/**
- * Set a boolean property by NUL-terminated UTF-8 name path (`/`-separated for
- * nested view models). Returns `NUX_STATUS_NOT_FOUND` when no settable
- * boolean property matches the path.
- */
-NuxStatus nux_view_model_instance_set_bool(struct NuxViewModelInstance *view_model,
-                                           const char *name_path,
-                                           bool value);
-
-/**
- * Set a number property by NUL-terminated UTF-8 name path (`/`-separated for
- * nested view models). Returns `NUX_STATUS_NOT_FOUND` when no settable number
- * property matches the path.
- *
- * Note: for the mutation to reach the artboard, call
- * `nux_artboard_instance_bind_view_model` after setting and before advancing.
- */
-NuxStatus nux_view_model_instance_set_number(struct NuxViewModelInstance *view_model,
-                                             const char *name_path,
-                                             float value);
-
-/**
- * Set a string property by NUL-terminated UTF-8 name path (`/`-separated for
- * nested view models). `value` is a NUL-terminated UTF-8 string. Returns
- * `NUX_STATUS_NOT_FOUND` when no settable string property matches the path.
- */
-NuxStatus nux_view_model_instance_set_string(struct NuxViewModelInstance *view_model,
-                                             const char *name_path,
-                                             const char *value);
-
-NuxStatus nux_view_model_instance_share(const struct NuxViewModelInstance *instance,
-                                        struct NuxViewModelInstance **out_instance);
-
-NuxStatus nux_view_model_instance_snapshot(const struct NuxViewModelInstance *instance,
-                                           struct NuxViewModelSnapshot **out_snapshot);
-
-NuxStatus nux_view_model_mutate(const struct NuxViewModelMutationBatch *batch,
-                                struct NuxViewModelMutationResult **out_result);
-
-NuxStatus nux_view_model_mutation_result_change(const struct NuxViewModelMutationResult *result,
-                                                size_t index,
-                                                struct NuxViewModelChangeView *out_change);
-
-NuxStatus nux_view_model_mutation_result_change_list_item(const struct NuxViewModelMutationResult *result,
-                                                          size_t change_index,
-                                                          size_t item_index,
-                                                          uint64_t *out_instance_id);
-
-NuxStatus nux_view_model_mutation_result_free(struct NuxViewModelMutationResult *result);
-
-NuxStatus nux_view_model_mutation_result_info(const struct NuxViewModelMutationResult *result,
-                                              struct NuxViewModelMutationResultInfo *out_info);
-
-/**
- * Read a rule report; refusing writes are excluded from applied_count.
- * NULL result/output returns NULL_ARGUMENT; wrong handle kind returns
- * HANDLE_MISMATCH; wrong thread returns WRONG_THREAD; active access returns
- * REENTRANT_CALL. A failed result returns its operation status. An absent index
- * returns NOT_FOUND. Initialize out.struct_size to sizeof(NuxValueRuleReportView);
- * a smaller buffer returns INVALID_STRUCT_SIZE. A larger buffer's tail is left
- * untouched. The nested attempted view is output, not a second input size.
- * Borrowed text bytes and retained list identities live until result free.
- */
-NuxStatus nux_view_model_mutation_result_rule_report(const struct NuxViewModelMutationResult *result,
-                                                     size_t index,
-                                                     struct NuxValueRuleReportView *out);
-
-/**
- * Read one attempted list member's identity from a rule report.
- * NULL output returns NULL_ARGUMENT; otherwise it is cleared before validation.
- * Handle/thread/reentry and failed-result statuses match the report getter.
- * Missing report/item returns NOT_FOUND; a non-list report returns
- * INVALID_ARGUMENT. The returned identity belongs to the result's retained
- * attempted list and is available until result free.
- */
-NuxStatus nux_view_model_mutation_result_rule_report_list_item(const struct NuxViewModelMutationResult *result,
-                                                               size_t report_index,
-                                                               size_t item_index,
-                                                               uint64_t *out_identity);
-
-NuxStatus nux_view_model_snapshot_free(struct NuxViewModelSnapshot *snapshot);
-
-NuxStatus nux_view_model_snapshot_info(const struct NuxViewModelSnapshot *snapshot,
-                                       struct NuxViewModelSnapshotInfo *out_info);
-
-NuxStatus nux_view_model_snapshot_instance(const struct NuxViewModelSnapshot *snapshot,
-                                           size_t index,
-                                           struct NuxViewModelSnapshotInstanceView *out_instance);
-
-NuxStatus nux_view_model_snapshot_list_item(const struct NuxViewModelSnapshot *snapshot,
-                                            size_t index,
-                                            uint64_t *out_instance_id);
-
-NuxStatus nux_view_model_snapshot_value(const struct NuxViewModelSnapshot *snapshot,
-                                        size_t index,
-                                        struct NuxViewModelSnapshotValueView *out_value);
 
 #ifdef __cplusplus
 }  // extern "C"

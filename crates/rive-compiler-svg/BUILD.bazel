@@ -51,7 +51,7 @@ rust_test(
     name = "rive-compiler-svg__unit_test",
     crate = ":rive-compiler-svg__test",
     crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary__test"],
+    deps = [],
     data = _compile_data,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/rive-compiler-svg"),
 )
@@ -66,7 +66,7 @@ rust_test(
     edition = "2021",
     version = "0.1.0",
     crate_features = ["default"],
-    deps = [":rive-compiler-svg__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/rive-compiler-core:rive-compiler-core__test"] + crate_deps(["roxmltree", "serde", "sha2", "svgtypes", "thiserror"], package_name = "bazel/cargo/rive-compiler-svg"),
+    deps = [":rive-compiler-svg__test"] + ["//crates/rive-compiler-core:rive-compiler-core__test"] + crate_deps(["roxmltree", "serde", "sha2", "svgtypes", "thiserror"], package_name = "bazel/cargo/rive-compiler-svg"),
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/rive-compiler-svg"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "rive-compiler-svg"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )

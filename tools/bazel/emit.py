@@ -30,7 +30,7 @@ PROC_MACROS = {"serde_derive", "thiserror-impl", "bytemuck_derive", "enum_dispat
 # never compile. Tests that spawn the pinned C++ probe hash its build inputs to
 # reject stale binaries, so editing the probe reruns these tests without
 # recompiling; a new package spawning the probe must be listed here.
-TEST_DATA = {name: ["//:cpp_probe_sources"] for name in ("nux", "nux-binary", "nux-runtime")}
+TEST_DATA = {name: ["//:cpp_probe_sources"] for name in ("nux", "nux-runtime")}
 # The runtime's tree-by-command oracle (UNIV-7604) replays the C API crate's
 # compiler-made fixtures.
 TEST_DATA["nux-runtime"] += [

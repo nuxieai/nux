@@ -19,22 +19,11 @@ name = "decode_oracle"
 path = "tests/decode_oracle.rs"
 required-features = ["decode-oracle"]
 
-[[example]]
-name = "ffi_null_draw"
-path = "examples/ffi_null_draw.rs"
-required-features = ["native"]
-
-[[example]]
-name = "ffi_metal_draw"
-path = "examples/ffi_metal_draw.rs"
-required-features = ["native"]
-
 [dependencies]
 nux-render-api = { path = "../nux-render-api" }
 
 [dev-dependencies]
 anyhow = "1"
-nux-binary = { path = "../nux-binary" }
 nux-image-codec = { path = "../nux-image-codec" }
 nux-renderer = { path = "../nux-renderer" }
 nux-runtime = { path = "../nux-runtime" }

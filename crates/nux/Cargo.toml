@@ -16,7 +16,6 @@ software-decoders = [
     "nux-engine/software-decoders",
     "nux-image-codec/software-decoders",
     "nux-renderer?/software-decoders",
-    "nux-riv-convert/software-decoders",
     "nux-scripting?/software-decoders",
 ]
 js-host-seed = ["nux-runtime/js-host-seed", "nux-scripting?/js-host-seed"]
@@ -54,8 +53,6 @@ scripting = [
 
 [dependencies]
 nux-engine = { path = "../nux-engine", default-features = false }
-nux-riv-convert = { path = "../nux-riv-convert", default-features = false }
-nux-binary = { path = "../nux-binary" }
 nux-image-codec = { path = "../nux-image-codec", default-features = false }
 nux-render-api = { path = "../nux-render-api" }
 nux-renderer = { path = "../nux-renderer", optional = true, default-features = false }
@@ -77,7 +74,6 @@ nux-luau-compiler = { path = "../nux-luau-compiler" }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 nux = { path = ".", default-features = false, features = ["scripting"] }
 nux-runtime = { path = "../nux-runtime", default-features = false }
-nux-binary = { path = "../nux-binary", features = ["test-support"] }
 nux-render-stream = { path = "../nux-render-stream" }
 nux-schema = { path = "../nux-schema", default-features = false }
 serde_json = "1"

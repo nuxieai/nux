@@ -9,7 +9,7 @@ if [[ "${1:-}" == "--plan" ]]; then
     printf '%s\n' \
         '1. require clean source commit landed on origin/main' \
         "2. require local and remote ${expected_tag} tags at that source commit" \
-        '3. verify ABI4, ELF, provenance, checksums, and size evidence' \
+        '3. verify ABI5, ELF, provenance, checksums, and size evidence' \
         '4. create a GitHub draft with the immutable archive and three evidence assets' \
         '5. download every draft asset and compare it byte-for-byte with the qualified local asset' \
         '6. verify the downloaded artifact independently' \

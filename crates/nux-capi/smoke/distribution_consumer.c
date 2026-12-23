@@ -6,7 +6,7 @@ int main(void) {
   NuxFile *file = NULL;
   NuxCapiResult *result = NULL;
   NuxStatus status =
-      nux_file_import_with_result(NULL, 0, NULL, &file, &result);
+      nux_file_new_empty_metal(NULL, 0.0f, 0.0f, &file, &result);
   if (status == NUX_STATUS_OK || file != NULL) {
     return 1;
   }

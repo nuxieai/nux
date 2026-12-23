@@ -150,11 +150,11 @@ fi
 contract_fingerprint="$({
     shasum -a 256 \
         "${repo_root}/crates/nux-capi/include/nux_capi.generated.h" \
-        "${repo_root}/crates/nux-capi/abi-layout-v4.json" \
-        "${repo_root}/crates/nux-capi/exports-v4-portable.txt" \
-        "${repo_root}/crates/nux-capi/exports-v4-apple-metal-extension.txt" \
-        "${repo_root}/crates/nux-capi/exports-v4-android-vulkan-extension.txt" \
-        "${repo_root}/crates/nux-capi/exports-v4-android-authored-wgsl-extension.txt" \
+        "${repo_root}/crates/nux-capi/abi-layout-v5.json" \
+        "${repo_root}/crates/nux-capi/exports-v5-portable.txt" \
+        "${repo_root}/crates/nux-capi/exports-v5-apple-metal-extension.txt" \
+        "${repo_root}/crates/nux-capi/exports-v5-android-vulkan-extension.txt" \
+        "${repo_root}/crates/nux-capi/exports-v5-android-authored-wgsl-extension.txt" \
         "${repo_root}/crates/nux-apple-product-extension/include/nux_product_extension.h" \
         "${repo_root}/crates/nux-apple-product-extension/include/module.modulemap" \
         "${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt" \
@@ -325,8 +325,8 @@ PY
     "${rust_bin}/llvm-nm" -gjU "${packaged_library}" > "${verification_root}/symbols"
     python3 "${script_dir}/apple_runtime_contract.py" symbol-partitions \
         "${verification_root}/symbols" \
-        "portable=${repo_root}/crates/nux-capi/exports-v4-portable.txt" \
-        "appleExtension=${repo_root}/crates/nux-capi/exports-v4-apple-metal-extension.txt" \
+        "portable=${repo_root}/crates/nux-capi/exports-v5-portable.txt" \
+        "appleExtension=${repo_root}/crates/nux-capi/exports-v5-apple-metal-extension.txt" \
         "productExtension=${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt" \
         "machine=${repo_root}/crates/nux-machine-capi/exports-v1-machine.txt"
     "${rust_bin}/llvm-nm" -j "${packaged_library}" > "${verification_root}/all-symbols"

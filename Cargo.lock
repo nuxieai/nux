@@ -924,7 +924,6 @@ version = "0.16.0"
 dependencies = [
  "ed25519-dalek",
  "nux",
- "nux-binary",
  "nux-engine",
  "nux-image-codec",
  "nux-luau-common",
@@ -933,7 +932,6 @@ dependencies = [
  "nux-render-api",
  "nux-render-stream",
  "nux-renderer",
- "nux-riv-convert",
  "nux-runtime",
  "nux-schema",
  "nux-scripting",
@@ -950,21 +948,6 @@ version = "0.16.0"
 dependencies = [
  "nux-capi",
  "nux-machine-capi",
- "nux-project-data",
- "nux-project-data-scripting",
- "nux-runtime",
- "nux-schema",
-]
-
-[[package]]
-name = "nux-binary"
-version = "0.16.0"
-dependencies = [
- "nux-schema",
- "nux-script-signature",
- "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -987,15 +970,11 @@ dependencies = [
  "cbindgen",
  "dispatch2",
  "nux",
- "nux-binary",
  "nux-capi",
- "nux-image-codec",
  "nux-luau-common",
  "nux-luau-compiler",
  "nux-machine-capi",
  "nux-ore-metal",
- "nux-project-data",
- "nux-project-data-scripting",
  "nux-render-api",
  "nux-renderer",
  "nux-runtime",
@@ -1044,7 +1023,6 @@ name = "nux-codegen"
 version = "0.16.0"
 dependencies = [
  "anyhow",
- "nux-binary",
  "nux-schema",
  "serde",
  "serde_json",
@@ -1223,7 +1201,6 @@ dependencies = [
  "flate2",
  "harfrust",
  "miniz_oxide",
- "nux-binary",
  "nux-model3d",
  "nux-ore-metal",
  "sha2",
@@ -1276,24 +1253,12 @@ version = "0.16.0"
 dependencies = [
  "anyhow",
  "cc",
- "nux-binary",
  "nux-image-codec",
  "nux-render-api",
  "nux-render-stream",
  "nux-renderer",
  "nux-runtime",
  "sha2",
-]
-
-[[package]]
-name = "nux-riv-convert"
-version = "0.16.0"
-dependencies = [
- "nux-binary",
- "nux-engine",
- "nux-kernels",
- "nux-render-api",
- "nux-schema",
 ]
 
 [[package]]
@@ -1347,7 +1312,6 @@ version = "0.16.0"
 dependencies = [
  "image-webp",
  "libhydrogen",
- "nux-binary",
  "nux-engine",
  "nux-image-codec",
  "nux-kernels",
@@ -1736,7 +1700,6 @@ dependencies = [
 name = "rive-compiler-svg"
 version = "0.1.0"
 dependencies = [
- "nux-binary",
  "rive-compiler-core",
  "roxmltree",
  "serde",

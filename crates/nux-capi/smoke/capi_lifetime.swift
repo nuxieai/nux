@@ -8,50 +8,26 @@ func check(_ condition: @autoclosure () -> Bool, _ message: String) {
     }
 }
 
-guard CommandLine.arguments.count == 2 else {
-    FileHandle.standardError.write(Data("usage: capi_lifetime <smi_test.riv>\n".utf8))
+guard CommandLine.arguments.count == 1 else {
+    FileHandle.standardError.write(Data("usage: capi_lifetime\n".utf8))
     exit(2)
 }
 
-var bytes: Data? = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
 var callbacks = NuxRenderCallbacks()
 callbacks.struct_size = UInt32(MemoryLayout<NuxRenderCallbacks>.size)
 var file: OpaquePointer?
-var importResult: OpaquePointer?
-let importStatus = bytes!.withUnsafeBytes { raw in
-    nux_file_import_with_result(
-        raw.bindMemory(to: UInt8.self).baseAddress,
-        raw.count,
-        &callbacks,
-        &file,
-        &importResult
-    )
-}
-check(importStatus == NUX_STATUS_OK.rawValue, "import")
-check(file != nil && importResult != nil, "import outputs")
-check(nux_capi_result_free(importResult) == NUX_STATUS_OK.rawValue, "free import result")
-bytes = nil // The runtime must own everything it needs after import returns.
+check(
+    nux_file_new_empty(320, 240, &callbacks, &file) == NUX_STATUS_OK.rawValue,
+    "new empty file"
+)
+check(file != nil, "empty file handle")
 
-var assetCount = 0
-check(nux_file_asset_count(file, &assetCount) == NUX_STATUS_OK.rawValue, "asset catalog count")
-var asset = NuxFileAssetDescriptorView()
-asset.struct_size = UInt32(MemoryLayout<NuxFileAssetDescriptorView>.size)
-if assetCount == 0 {
-    check(nux_file_asset_descriptor(file, 0, &asset) == NUX_STATUS_NOT_FOUND.rawValue,
-          "empty asset catalog")
-} else {
-    check(nux_file_asset_descriptor(file, 0, &asset) == NUX_STATUS_OK.rawValue,
-          "first asset descriptor")
-}
-
-var catalog: OpaquePointer?
-check(nux_file_view_model_catalog(file, &catalog) == NUX_STATUS_OK.rawValue, "catalog")
-var catalogInfo = NuxViewModelCatalogInfo()
-catalogInfo.struct_size = UInt32(MemoryLayout<NuxViewModelCatalogInfo>.size)
-check(nux_view_model_catalog_info(catalog, &catalogInfo) == NUX_STATUS_OK.rawValue, "catalog info")
+var artboardCount = 0
+check(nux_file_artboard_count(file, &artboardCount) == NUX_STATUS_OK.rawValue, "artboard count")
+check(artboardCount == 1, "empty file has one artboard")
 
 var artboard: OpaquePointer?
-check(nux_artboard_instance_new(file, 1, &artboard) == NUX_STATUS_OK.rawValue, "artboard")
+check(nux_artboard_instance_new(file, 0, &artboard) == NUX_STATUS_OK.rawValue, "artboard")
 var player: OpaquePointer?
 var playerResult: OpaquePointer?
 check(
@@ -65,9 +41,6 @@ check(nux_capi_result_free(playerResult) == NUX_STATUS_OK.rawValue, "free player
 // artboard occurrence and copied metadata, so this order must remain valid.
 check(nux_file_free(file) == NUX_STATUS_OK.rawValue, "file-first release")
 check(nux_artboard_instance_free(artboard) == NUX_STATUS_OK.rawValue, "artboard-second release")
-check(nux_view_model_catalog_info(catalog, &catalogInfo) == NUX_STATUS_OK.rawValue,
-      "owned catalog after file release")
-check(nux_view_model_catalog_free(catalog) == NUX_STATUS_OK.rawValue, "catalog release")
 
 var info = NuxPlayerInfo()
 info.struct_size = UInt32(MemoryLayout<NuxPlayerInfo>.size)
@@ -77,7 +50,7 @@ let name = UnsafeRawBufferPointer(
     start: info.name.data,
     count: info.name.len
 )
-check(String(decoding: name, as: UTF8.self) == "State Machine 1", "owned player name")
+check(String(decoding: name, as: UTF8.self) == "main", "owned player name")
 
 var step = NuxPlayerStep()
 step.struct_size = UInt32(MemoryLayout<NuxPlayerStep>.size)
@@ -89,9 +62,6 @@ var scheduling = NuxPlayerSchedulingInfo()
 scheduling.struct_size = UInt32(MemoryLayout<NuxPlayerSchedulingInfo>.size)
 check(nux_player_step_result_scheduling(stepResult, &scheduling) == NUX_STATUS_OK.rawValue,
       "scheduling snapshot")
-check(scheduling.dirty, "initial settlement changed observable runtime state")
-check(!scheduling.settled, "active state-machine work remains unsettled")
-check(scheduling.render_required, "initial occurrence requires presentation")
 check(scheduling.render_revision != 0, "nonzero render revision")
 check(!scheduling.has_wake_deadline && scheduling.wake_deadline_monotonic_ns == 0,
       "runtime does not manufacture a wake deadline")

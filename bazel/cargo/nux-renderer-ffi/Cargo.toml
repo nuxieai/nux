@@ -26,7 +26,6 @@ path = "lib.rs"
 
 [dev-dependencies]
 "anyhow" = { "version" = "1" }
-"nux-binary" = { "path" = "../nux-binary" }
 "nux-image-codec" = { "path" = "../nux-image-codec" }
 "nux-renderer" = { "path" = "../nux-renderer" }
 "nux-runtime" = { "path" = "../nux-runtime" }

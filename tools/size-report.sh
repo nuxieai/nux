@@ -193,7 +193,6 @@ write_symbol_breakdown() { # unstripped dylib, output
         if (symbol ~ /nux_renderer/) group = "nux-renderer"
         else if (symbol ~ /wgpu_core|wgpu_hal|wgpu_types|naga/) group = "wgpu+naga"
         else if (symbol ~ /nux_runtime/) group = "nux-runtime"
-        else if (symbol ~ /nux_binary/) group = "nux-binary"
         else if (symbol ~ /nux_schema/) group = "nux-schema"
         else if (symbol ~ /nux_scripting|nux_luau/) group = "scripting+Luau"
         else if (symbol ~ /skrifa|harfrust|read_fonts/) group = "text-shaping"
