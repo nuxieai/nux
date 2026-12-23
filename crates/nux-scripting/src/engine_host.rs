@@ -487,7 +487,7 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
         _asset_id: u32,
         name: &str,
         _bytecode: &[u8],
-        _protocol: nux_engine::ScriptProtocol,
+        protocol: nux_engine::ScriptProtocol,
         width: f32,
         height: f32,
         pixel_ratio: f32,
@@ -541,7 +541,7 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
                     width,
                     height,
                 )
-                .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))?,
+                .map_err(map_engine_script_error)?,
             ActiveFactoryContext::UnborrowedNonPersistent => {
                 let mut factory = self.factory.borrow_mut();
                 vm.instantiate_registered_script_with_factory_and_size(
@@ -551,11 +551,12 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
                     width,
                     height,
                 )
-                .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))?
+                .map_err(map_engine_script_error)?
             }
         };
         Ok(Box::new(EngineScriptInstanceAdapter {
             inner,
+            protocol,
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
             pixel_ratio,
@@ -793,6 +794,7 @@ impl NestedArtboardHaptics {
 
 struct EngineScriptInstanceAdapter {
     inner: Box<dyn ScriptInstance>,
+    protocol: nux_engine::ScriptProtocol,
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
     pixel_ratio: f32,
@@ -823,11 +825,10 @@ fn convert_script_haptic_request(
 }
 
 fn map_engine_script_error(error: ScriptError) -> nux_engine::ScriptError {
-    let msg = error.to_string();
-    if msg.contains("interrupt safepoints") || msg.contains("timeout") {
+    if error.resource_code() == Some(crate::vm::ScriptResourceLimit::Safepoints.code()) {
         nux_engine::ScriptError::BudgetExceeded
     } else {
-        nux_engine::ScriptError::Runtime(msg)
+        nux_engine::ScriptError::Runtime(error.to_string())
     }
 }
 
@@ -991,33 +992,32 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         max_h: f32,
     ) -> std::result::Result<(f32, f32), nux_engine::ScriptError> {
         let mut host = crate::NoopScriptHost;
-        let args = [
-            crate::ScriptValue::Number(f64::from(max_w)),
-            crate::ScriptValue::Number(f64::from(max_h)),
-        ];
-        match self
-            .inner
-            .call_optional_method(crate::ScriptMethod::Measure, &args, &mut host)
-        {
-            Ok(crate::ScriptOptionalMethodResult::Returned(
-                crate::ScriptValue::Vec2 { x: w, y: h }
-                | crate::ScriptValue::Vec3 { x: w, y: h, .. },
-            )) => Ok((w.max(0.0), h.max(0.0))),
-            Ok(_) => Ok((0.0, 0.0)),
-            Err(e) => Err(map_engine_script_error(e)),
-        }
+        self.inner
+            .call_layout_measure(max_w, max_h, &mut host)
+            .map(|dims| dims.unwrap_or((0.0, 0.0)))
+            .map_err(map_engine_script_error)
     }
 
     fn resize(&mut self, width: f32, height: f32) {
         self.inner.set_context_size(width, height);
         let mut host = crate::NoopScriptHost;
-        let args = [crate::ScriptValue::Vec2 {
-            x: width,
-            y: height,
-        }];
-        let _ =
-            self.inner
+        if self.protocol == nux_engine::ScriptProtocol::Layout {
+            let args = [
+                crate::ScriptValue::Number(f64::from(width)),
+                crate::ScriptValue::Number(f64::from(height)),
+            ];
+            let _ = self
+                .inner
                 .call_optional_method(crate::ScriptMethod::Resize, &args, &mut host);
+        } else {
+            let args = [crate::ScriptValue::Vec2 {
+                x: width,
+                y: height,
+            }];
+            let _ = self
+                .inner
+                .call_optional_method(crate::ScriptMethod::Resize, &args, &mut host);
+        }
     }
 
     fn set_context_size(&mut self, width: f32, height: f32) {

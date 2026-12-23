@@ -747,6 +747,28 @@ pub trait ScriptInstance {
         self.call_method(method, args, host)
             .map(ScriptOptionalMethodResult::Returned)
     }
+    /// Invoke optional `measure(self, maxW, maxH)` and accept either a `Vector`
+    /// return value or a numeric `(width, height)` return pair.
+    fn call_layout_measure(
+        &mut self,
+        max_w: f32,
+        max_h: f32,
+        host: &mut dyn ScriptHost,
+    ) -> Result<Option<(f32, f32)>, ScriptError> {
+        let args = [
+            ScriptValue::Number(f64::from(max_w)),
+            ScriptValue::Number(f64::from(max_h)),
+        ];
+        match self.call_optional_method(ScriptMethod::Measure, &args, host)? {
+            ScriptOptionalMethodResult::Returned(
+                ScriptValue::Vec2 { x, y } | ScriptValue::Vec3 { x, y, .. },
+            ) => Ok(Some((
+                if x.is_finite() { x.max(0.0) } else { 0.0 },
+                if y.is_finite() { y.max(0.0) } else { 0.0 },
+            ))),
+            _ => Ok(None),
+        }
+    }
     fn call_interpolator(
         &mut self,
         method: ScriptInterpolatorMethod,
