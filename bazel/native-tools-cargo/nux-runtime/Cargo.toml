@@ -38,3 +38,4 @@ path = "lib.rs"
 "nux-sriv" = { "path" = "../nux-sriv" }
 "png" = { "version" = "0.18" }
 "sha2" = { "version" = "0.10" }
+"taffy" = { "version" = "=0.15.0", "default-features" = false, "features" = ["block_layout", "content_size", "detailed_layout_info", "flexbox", "grid", "std", "taffy_tree"], "path" = "../taffy" }
