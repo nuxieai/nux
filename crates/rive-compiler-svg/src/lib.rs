@@ -2579,7 +2579,6 @@ fn default_verify_roundtrip() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nux_binary::{SUPPORTED_MAJOR_VERSION, SUPPORTED_MINOR_VERSION};
     use rive_compiler_core::{decode_riv_file, DecodeFieldType, DecodedRuntimePropertyValue};
     use std::collections::BTreeMap;
 
@@ -2595,10 +2594,8 @@ mod tests {
 
         assert!(!output.riv_bytes.is_empty());
         assert_eq!(&output.riv_bytes[..6], b"RIVE\x07\x03");
-        // An icon declares the published scene format, which phones read and
-        // the runtime reads too; the runtime may read newer ones.
-        assert_eq!(PUBLISHED_SCENE_FORMAT_MAJOR as u64, SUPPORTED_MAJOR_VERSION);
-        assert!(PUBLISHED_SCENE_FORMAT_MINOR as u64 <= SUPPORTED_MINOR_VERSION);
+        assert_eq!(PUBLISHED_SCENE_FORMAT_MAJOR, 7);
+        assert_eq!(PUBLISHED_SCENE_FORMAT_MINOR, 3);
         assert_eq!(output.report.major_version, PUBLISHED_SCENE_FORMAT_MAJOR);
         assert_eq!(output.report.minor_version, PUBLISHED_SCENE_FORMAT_MINOR);
         assert_eq!(output.metadata.lowerer_version, "svg-to-rive.v11");

@@ -117,10 +117,10 @@ cat \
     "${repo_root}/crates/nux-machine-capi/include/nux_machine.h" > "${header_contract}"
 python3 "${script_dir}/apple_runtime_contract.py" header-symbols \
     "${header_contract}" \
-    "portable=${repo_root}/crates/nux-capi/exports-v4-portable.txt" \
-    "appleExtension=${repo_root}/crates/nux-capi/exports-v4-apple-metal-extension.txt" \
-    "androidExtension=${repo_root}/crates/nux-capi/exports-v4-android-vulkan-extension.txt" \
-    "androidAuthoredWgslExtension=${repo_root}/crates/nux-capi/exports-v4-android-authored-wgsl-extension.txt" \
+    "portable=${repo_root}/crates/nux-capi/exports-v5-portable.txt" \
+    "appleExtension=${repo_root}/crates/nux-capi/exports-v5-apple-metal-extension.txt" \
+    "androidExtension=${repo_root}/crates/nux-capi/exports-v5-android-vulkan-extension.txt" \
+    "androidAuthoredWgslExtension=${repo_root}/crates/nux-capi/exports-v5-android-authored-wgsl-extension.txt" \
     "productExtension=${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt" \
     "machine=${repo_root}/crates/nux-machine-capi/exports-v1-machine.txt"
 
@@ -134,8 +134,8 @@ for library in "${thin_libraries[@]}"; do
     "${rust_llvm_nm}" -gjU "${library}" > "${symbols_path}"
     python3 "${script_dir}/apple_runtime_contract.py" symbol-partitions \
         "${symbols_path}" \
-        "portable=${repo_root}/crates/nux-capi/exports-v4-portable.txt" \
-        "appleExtension=${repo_root}/crates/nux-capi/exports-v4-apple-metal-extension.txt" \
+        "portable=${repo_root}/crates/nux-capi/exports-v5-portable.txt" \
+        "appleExtension=${repo_root}/crates/nux-capi/exports-v5-apple-metal-extension.txt" \
         "productExtension=${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt" \
         "machine=${repo_root}/crates/nux-machine-capi/exports-v1-machine.txt"
     all_symbols_path="${verification_root}/$(basename "${library}").all-symbols"
@@ -179,16 +179,6 @@ done < <(find "${full_framework}" "${ios_framework}" -type d -name Headers -prin
 
 consumer_root="${verification_root}/consumers"
 mkdir -p "${consumer_root}"
-composed_fixture="${verification_root}/composed_script_asset.riv"
-python3 - "${repo_root}/crates/nux-capi/smoke/composed_script_asset.riv.base64" \
-    "${composed_fixture}" <<'PY'
-import base64
-import pathlib
-import sys
-
-source, output = map(pathlib.Path, sys.argv[1:])
-output.write_bytes(base64.b64decode(source.read_text().strip(), validate=True))
-PY
 macos_sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
 xcrun --sdk macosx clang \
     -std=c11 -Wall -Wextra -Werror \
@@ -265,7 +255,7 @@ xcrun --sdk macosx clang \
     -framework CoreFoundation -framework CoreGraphics -framework ImageIO -framework CoreVideo \
     -framework Security -liconv \
     -o "${consumer_root}/c-behavior-consumer"
-"${consumer_root}/c-behavior-consumer" "${composed_fixture}" --composed
+"${consumer_root}/c-behavior-consumer"
 
 xcrun --sdk macosx swiftc \
     -warnings-as-errors \
@@ -278,7 +268,7 @@ xcrun --sdk macosx swiftc \
     -framework QuartzCore -framework Metal -framework Foundation -framework Security \
     -Xlinker -liconv \
     -o "${consumer_root}/swift-behavior-consumer"
-"${consumer_root}/swift-behavior-consumer" "${composed_fixture}" --composed
+"${consumer_root}/swift-behavior-consumer"
 
 device_headers="$(dirname "${full_device}")/Headers"
 iphoneos_sdk_path="$(xcrun --sdk iphoneos --show-sdk-path)"

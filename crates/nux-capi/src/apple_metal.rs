@@ -10,7 +10,7 @@ use super::{
     ffi_guard_with_handle_result, ffi_guard_with_result, publish_result, register_handle,
     remove_handle, struct_size_supports, write_caller_struct,
 };
-use super::{NuxFile, NuxFileImportConfig};
+use super::NuxFile;
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nux::render_api::{
     BlendMode, ImageSampler, Mat2D, OreContextHandle, PersistentFactoryContext, RawPath,
@@ -43,82 +43,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-
-/// Rust-only trust seam for the upper-leaf product adapter. This is kept out
-/// of the product-neutral C ABI so a generic embedding cannot toggle native
-/// shader authority with a forgeable field.
-///
-/// # Safety
-///
-/// In addition to the configured-import pointer contract, the caller must
-/// establish that every native shader payload in the exact artifact was
-/// emitted by the trusted native-shader exporter.
-unsafe fn import_metal_file_with_authority(
-    renderer: *mut NuxRenderer,
-    bytes: *const u8,
-    len: usize,
-    config: *const NuxFileImportConfig,
-    out_file: *mut *mut NuxFile,
-    out_result: *mut *mut NuxCapiResult,
-    authority: super::NativeShaderImportAuthority,
-    program_adapter: Option<Arc<dyn nux::ScriptProgramAdapter>>,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        let _renderer_call = match enter_handle(renderer, HandleKind::Renderer) {
-            Ok(guard) => guard,
-            Err(status) => {
-                if !out_result.is_null() {
-                    publish_result(out_result, status, "renderer handle is unavailable");
-                }
-                return status;
-            }
-        };
-        let Some(renderer) = (unsafe { renderer.as_ref() }) else {
-            if !out_result.is_null() {
-                publish_result(out_result, NuxStatus::NullArgument, "renderer is null");
-            }
-            return NuxStatus::NullArgument;
-        };
-        let state = match renderer.state.try_borrow() {
-            Ok(state) => state,
-            Err(_) => {
-                if !out_result.is_null() {
-                    publish_result(out_result, NuxStatus::ReentrantCall, "renderer is active");
-                }
-                return NuxStatus::ReentrantCall;
-            }
-        };
-        if !state.attached {
-            if !out_result.is_null() {
-                publish_result(
-                    out_result,
-                    NuxStatus::InvalidArgument,
-                    "renderer is detached",
-                );
-            }
-            return NuxStatus::InvalidArgument;
-        }
-        let factory = state.factory.clone();
-        let generation = renderer.domain.generation.load(Ordering::Relaxed);
-        drop(state);
-        unsafe {
-            super::asset_hooks::nux_file_import_configured_with_factory(
-                bytes,
-                len,
-                config,
-                out_file,
-                out_result,
-                factory,
-                RendererDomainBinding::Metal {
-                    domain: Arc::clone(&renderer.domain),
-                    generation,
-                },
-                authority,
-                program_adapter,
-            )
-        }
-    })
-}
 
 /// Construct an empty CSS-mode file in this renderer's retained Metal factory
 /// domain, with one default artboard ("main") and one default state machine
@@ -199,83 +123,6 @@ pub unsafe extern "C" fn nux_file_new_empty_metal(
             }
         }
     })
-}
-
-/// Imports a file into this renderer's retained factory domain. The returned
-/// file and every occurrence created from it remain bound to this exact Metal
-/// renderer generation.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_file_import_metal(
-    renderer: *mut NuxRenderer,
-    bytes: *const u8,
-    len: usize,
-    config: *const NuxFileImportConfig,
-    out_file: *mut *mut NuxFile,
-    out_result: *mut *mut NuxCapiResult,
-) -> NuxStatus {
-    unsafe {
-        import_metal_file_with_authority(
-            renderer,
-            bytes,
-            len,
-            config,
-            out_file,
-            out_result,
-            super::NativeShaderImportAuthority::Denied,
-            None,
-        )
-    }
-}
-
-#[cfg(feature = "apple-authored-msl")]
-#[doc(hidden)]
-pub unsafe fn nux_file_import_metal_with_trusted_native_shaders(
-    renderer: *mut NuxRenderer,
-    bytes: *const u8,
-    len: usize,
-    config: *const NuxFileImportConfig,
-    out_file: *mut *mut NuxFile,
-    out_result: *mut *mut NuxCapiResult,
-) -> NuxStatus {
-    unsafe {
-        import_metal_file_with_authority(
-            renderer,
-            bytes,
-            len,
-            config,
-            out_file,
-            out_result,
-            super::NativeShaderImportAuthority::TrustedExporter,
-            None,
-        )
-    }
-}
-
-/// Rust-only product seam combining trusted native shaders with one explicit
-/// program adapter. It is intentionally absent from the product-neutral C ABI.
-#[cfg(feature = "apple-authored-msl")]
-#[doc(hidden)]
-pub unsafe fn nux_file_import_metal_with_trusted_native_shaders_and_program_adapter(
-    renderer: *mut NuxRenderer,
-    bytes: *const u8,
-    len: usize,
-    config: *const NuxFileImportConfig,
-    out_file: *mut *mut NuxFile,
-    out_result: *mut *mut NuxCapiResult,
-    program_adapter: Arc<dyn nux::ScriptProgramAdapter>,
-) -> NuxStatus {
-    unsafe {
-        import_metal_file_with_authority(
-            renderer,
-            bytes,
-            len,
-            config,
-            out_file,
-            out_result,
-            super::NativeShaderImportAuthority::TrustedExporter,
-            Some(program_adapter),
-        )
-    }
 }
 
 /// Rust-only product seam registering caller-authenticated enveloped RSTB
@@ -453,7 +300,7 @@ impl Default for NuxRendererInfo {
 }
 
 pub(crate) struct RendererState {
-    factory: PersistentFactory<crate::asset_hooks::AssetFactory<AppleMetalFactory>>,
+    factory: PersistentFactory<AppleMetalFactory>,
     pixel_width: u32,
     pixel_height: u32,
     attached: bool,
@@ -555,19 +402,6 @@ impl AppleMetalFactory {
         pixel_buffer: std::ptr::NonNull<c_void>,
     ) -> Result<Box<dyn RenderImage>, RendererError> {
         unsafe { self.native.borrow_mut().import_pixel_buffer(pixel_buffer) }
-    }
-}
-
-impl crate::asset_hooks::AssetUploadFactory for AppleMetalFactory {
-    fn upload_rgba8_premul_srgb(
-        &mut self,
-        width: u32,
-        height: u32,
-        row_bytes: u32,
-        pixels: &[u8],
-    ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
-        self.upload_rgba8_premul_srgb(width, height, row_bytes, pixels)
-            .map_err(|_| ImageDecodeError)
     }
 }
 
@@ -1610,7 +1444,7 @@ pub unsafe extern "C" fn nux_renderer_new_metal(
         factory.declare_target(pixel_width, pixel_height);
         let renderer = Box::into_raw(Box::new(NuxRenderer {
             state: RefCell::new(RendererState {
-                factory: PersistentFactory::new(crate::asset_hooks::AssetFactory::new(factory)),
+                factory: PersistentFactory::new(factory),
                 pixel_width,
                 pixel_height,
                 attached: true,
@@ -1826,7 +1660,7 @@ pub unsafe extern "C" fn nux_renderer_reattach(
             })?
             .saturating_add(1);
         debug_assert_ne!(next_generation, 0);
-        state.factory.borrow_mut().replace_inner(factory);
+        *state.factory.borrow_mut() = factory;
         state.pixel_width = pixel_width;
         state.pixel_height = pixel_height;
         state.attached = true;
@@ -2013,8 +1847,7 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                     state.pixel_height,
                     true,
                 ));
-            let mut needs_pixel_ratio_step = false;
-            if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            let needs_pixel_ratio_step = if let Some(engine_cell) = player.artboard.engine.as_ref() {
                 let mut engine = engine_cell.try_borrow_mut().map_err(|_| {
                     ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
                 })?;
@@ -2042,7 +1875,7 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                     .filter(|s| s.is_finite() && *s > 0.0)
                     .unwrap_or(1.0);
                 let _ = engine.player.set_pixel_ratio(pixel_ratio);
-                needs_pixel_ratio_step = engine.player.has_pending_pixel_ratio_resize();
+                let needs_pixel_ratio_step = engine.player.has_pending_pixel_ratio_resize();
                 session.record_ore_replay_marker();
                 let mut recording = session.make_screen_renderer(0);
                 recording.save();
@@ -2053,14 +1886,13 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                 recording.restore();
                 drop(recording);
                 drop(engine);
+                needs_pixel_ratio_step
             } else {
-                {
-                    return Err(ApiFailure::new(
-                        NuxStatus::RuntimeError,
-                        "player occurrence has no nux-engine artboard",
-                    ));
-                }
-            }
+                return Err(ApiFailure::new(
+                    NuxStatus::RuntimeError,
+                    "player occurrence has no nux-engine artboard",
+                ));
+            };
             // Source takeFrame snapshots every retained resource before
             // resetting the producer. The consumer's resident tables persist
             // across presentations in this exact renderer generation.
@@ -2173,7 +2005,7 @@ mod tests {
             AppleMetalFactory::new(NativeMetalFactory::new(8, 8).expect("native Metal factory"))
                 .expect("authored-MSL renderer factory");
         let state = RendererState {
-            factory: PersistentFactory::new(crate::asset_hooks::AssetFactory::new(factory)),
+            factory: PersistentFactory::new(factory),
             pixel_width: 8,
             pixel_height: 8,
             attached: true,

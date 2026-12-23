@@ -814,10 +814,7 @@ INTERNAL_DEBT_FILES = {
     "editor-gpu-tooling": set(),
     "apple-image-admission": set(),
     "apple-presentation": set(),
-    # A single compatibility shim keeps pinned nuxie-dev authoring builds
-    # source-compatible. It is compiled only with nux-binary's non-default
-    # test-support feature and must not spread into protected consumers.
-    "binary-authoring": {"crates/nux-binary/src/legacy_test_support.rs"},
+    "binary-authoring": set(),
     "browser-presentation": set(),
     "project-data": set(),
     "product-host-commands": set(),
@@ -1014,7 +1011,7 @@ def dependency_tables(
 
 # Packages whose non-default `test-support` feature carries test-only
 # fixtures. It must stay out of their default feature set.
-TEST_SUPPORT_FEATURE_PACKAGES = {"nux-binary", "nux-runtime"}
+TEST_SUPPORT_FEATURE_PACKAGES = {"nux-runtime"}
 # Runtime test support may reach no shipping build at all: only a
 # dev-dependency may enable it, never a normal, build or target dependency,
 # nor a feature forwarding.

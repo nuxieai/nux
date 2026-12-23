@@ -232,18 +232,9 @@ class AbiAndElfContractTests(unittest.TestCase):
         partitions = export_partitions(REPO_ROOT)
         self.assertIn("nux_player_layout_size", partitions["portable"])
         self.assertIn("nux_player_layout_size_set", partitions["portable"])
-        self.assertIn("nux_player_set_global_view_model", partitions["portable"])
         self.assertIn("nux_player_trust_pointer_times", partitions["portable"])
         self.assertIn("nux_player_set_reduce_motion", partitions["portable"])
         self.assertIn("nux_player_set_drag_start_distance", partitions["portable"])
-        self.assertIn("nux_file_set_value_markers", partitions["portable"])
-        self.assertIn("nux_file_set_value_rules", partitions["portable"])
-        self.assertIn("nux_file_set_rule_groups", partitions["portable"])
-        self.assertIn("nux_file_set_value_rules_with_result", partitions["portable"])
-        self.assertIn("nux_player_step_result_rule_report", partitions["portable"])
-        self.assertIn("nux_player_step_result_rule_report_list_item", partitions["portable"])
-        self.assertIn("nux_view_model_mutation_result_rule_report", partitions["portable"])
-        self.assertIn("nux_view_model_mutation_result_rule_report_list_item", partitions["portable"])
         self.assertIn("nux_scene_writer_apply_commands", partitions["portable"])
 
     def test_contract_fingerprint_covers_header_layout_and_all_four_partitions(self) -> None:
@@ -265,10 +256,10 @@ class AbiAndElfContractTests(unittest.TestCase):
             machine_root = pathlib.Path(directory) / "crates/nux-machine-capi"
             machine_root.mkdir(parents=True)
             files = {
-                "exports-v4-portable.txt": "nux_a\n",
-                "exports-v4-apple-metal-extension.txt": "nux_shared\n",
-                "exports-v4-android-vulkan-extension.txt": "nux_shared\n",
-                "exports-v4-android-authored-wgsl-extension.txt": "nux_wgsl\n",
+                "exports-v5-portable.txt": "nux_a\n",
+                "exports-v5-apple-metal-extension.txt": "nux_shared\n",
+                "exports-v5-android-vulkan-extension.txt": "nux_shared\n",
+                "exports-v5-android-authored-wgsl-extension.txt": "nux_wgsl\n",
             }
             for name, contents in files.items():
                 (root / name).write_text(contents)
@@ -276,10 +267,10 @@ class AbiAndElfContractTests(unittest.TestCase):
             partitions = export_partitions(root.parents[1])
             self.assertEqual(partitions["portable"], ["nux_a"])
             self.assertEqual(partitions["machine"], ["nux_machine_a"])
-            (root / "exports-v4-portable.txt").write_text("nux_z\nnux_a\n")
+            (root / "exports-v5-portable.txt").write_text("nux_z\nnux_a\n")
             with self.assertRaisesRegex(ContractError, "unique and sorted"):
                 export_partitions(root.parents[1])
-            (root / "exports-v4-portable.txt").write_text("nux_shared\n")
+            (root / "exports-v5-portable.txt").write_text("nux_shared\n")
             with self.assertRaisesRegex(ContractError, "overlap"):
                 export_partitions(root.parents[1])
 
@@ -721,9 +712,9 @@ class AbiAndElfContractTests(unittest.TestCase):
         )
         self.assertEqual(needed, {"libc++_shared.so", "libc.so"})
         symbols = parse_nm_symbols(
-            "0000 T nux_file_import\n0001 T unrelated\n0002 T nux_player_step\n"
+            "0000 T nux_file_new_empty\n0001 T unrelated\n0002 T nux_player_step\n"
         )
-        self.assertEqual(symbols, {"nux_file_import", "nux_player_step"})
+        self.assertEqual(symbols, {"nux_file_new_empty", "nux_player_step"})
 
     def test_committed_android_header_exports_focus_step_accessors(self) -> None:
         header = REPO_ROOT / "crates/nux-capi/include/nux_capi.generated.h"
@@ -747,7 +738,7 @@ class AbiAndElfContractTests(unittest.TestCase):
             "appleMetal": ["nux_apple"],
         }
         raw = (
-            "#define NUX_CAPI_ABI_VERSION 4\n"
+            "#define NUX_CAPI_ABI_VERSION 5\n"
             "void nux_portable(void); void nux_android(void);\n"
             "void nux_wgsl(void); void nux_apple(void);\n"
         )
@@ -756,8 +747,8 @@ class AbiAndElfContractTests(unittest.TestCase):
             validate_headers(raw, selected, partitions),
             {"nux_portable", "nux_android", "nux_wgsl"},
         )
-        with self.assertRaisesRegex(ContractError, "ABI version 4"):
-            validate_headers(raw.replace("VERSION 4", "VERSION 3"), selected, partitions)
+        with self.assertRaisesRegex(ContractError, "ABI version 5"):
+            validate_headers(raw.replace("VERSION 5", "VERSION 4"), selected, partitions)
 
     def test_layout_oracle_covers_full_header_but_emits_android_selected_types(self) -> None:
         raw = (
@@ -1146,7 +1137,7 @@ class PipelineContractTests(unittest.TestCase):
             "android-vulkan,scripting,android-authored-wgsl,machine",
             "THIRD_PARTY_NOTICES.md",
             f"luau-bytecode-versions: {luau_min}..={luau_max}",
-            "ABI4",
+            "ABI5",
             "DT_NEEDED",
         ):
             self.assertIn(expected, plan.lower() if expected == "rust" else plan)

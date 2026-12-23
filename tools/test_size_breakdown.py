@@ -462,7 +462,7 @@ class SizeBreakdownTests(unittest.TestCase):
             sb.classify_symbol_crate("core::ptr::drop_in_place$LT$nux_engine..scene..Scene$GT$::h0123456789abcdef"),
             "nux_engine",
         )
-        self.assertEqual(sb.classify_symbol_crate("_nux_product_file_import_configured"), "nux_apple_product_extension")
+        self.assertEqual(sb.classify_symbol_crate("_nux_product_file_register_shader"), "nux_apple_product_extension")
         self.assertEqual(sb.classify_symbol_crate("__cxxabiv1::__class_type_info::~__class_type_info()"), "libc++abi")
         self.assertEqual(sb.classify_symbol_crate("__rustc::__rust_alloc"), "rustc_runtime")
         self.assertIsNone(sb.classify_symbol_crate("l042"))

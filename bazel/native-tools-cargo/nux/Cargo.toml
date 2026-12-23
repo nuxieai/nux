@@ -14,7 +14,7 @@ path = "lib.rs"
 
 [features]
 "default" = ["android-authored-wgsl", "js-host-seed", "ore-metal-authored-msl", "renderer-metal", "renderer-vulkan", "scripting", "scripting-luau", "software-decoders"]
-"software-decoders" = ["nux-engine/software-decoders", "nux-image-codec/software-decoders", "nux-renderer?/software-decoders", "nux-riv-convert/software-decoders", "nux-scripting?/software-decoders"]
+"software-decoders" = ["nux-engine/software-decoders", "nux-image-codec/software-decoders", "nux-renderer?/software-decoders", "nux-scripting?/software-decoders"]
 "js-host-seed" = ["nux-runtime/js-host-seed", "nux-scripting?/js-host-seed"]
 "renderer-metal" = ["dep:nux-renderer", "nux-renderer/renderer-metal"]
 "renderer-vulkan" = ["dep:nux-renderer", "nux-renderer/renderer-vulkan", "nux-engine/builtin-shaders-spirv", "nux-render-api/builtin-shaders-spirv", "software-decoders"]
@@ -28,8 +28,6 @@ path = "lib.rs"
 
 [dependencies]
 "nux-engine" = { "path" = "../nux-engine", "default-features" = false }
-"nux-riv-convert" = { "path" = "../nux-riv-convert", "default-features" = false }
-"nux-binary" = { "path" = "../nux-binary" }
 "nux-image-codec" = { "path" = "../nux-image-codec", "default-features" = false }
 "nux-render-api" = { "path" = "../nux-render-api" }
 "nux-renderer" = { "path" = "../nux-renderer", "optional" = true, "default-features" = false }
@@ -46,7 +44,6 @@ path = "lib.rs"
 "ed25519-dalek" = { "version" = "2", "default-features" = false, "features" = ["std"] }
 "nux" = { "path" = "../nux", "default-features" = false, "features" = ["scripting"] }
 "nux-runtime" = { "path" = "../nux-runtime", "default-features" = false }
-"nux-binary" = { "path" = "../nux-binary", "features" = ["test-support"] }
 "nux-render-stream" = { "path" = "../nux-render-stream" }
 "nux-schema" = { "path" = "../nux-schema", "default-features" = false }
 "serde_json" = { "version" = "1" }

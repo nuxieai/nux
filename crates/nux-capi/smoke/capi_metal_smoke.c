@@ -1,19 +1,19 @@
 /* Product-neutral Apple renderer C ABI smoke. The C program uses only the C
  * ABI (including the Objective-C C runtime) to configure a CAMetalLayer,
- * render a retained drawable, and exercise the complete handle lifecycle.
+ * render a retained drawable from an empty-surface file, and exercise the
+ * complete handle lifecycle.
  *
- * Usage: capi_metal_smoke <path-to-riv> [--composed]
+ * Usage: capi_metal_smoke
  */
 
 #include "nux_capi_apple.h"
 
 #include <CoreGraphics/CoreGraphics.h>
-#include <ImageIO/ImageIO.h>
 #include <dispatch/dispatch.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
-#include <stdio.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,27 +26,11 @@
     {                                                                         \
         if (!(condition))                                                     \
         {                                                                     \
-            fprintf(stderr, "capi-metal-smoke FAILED at %s:%d: %s\n",        \
+            fprintf(stderr, "capi-metal-smoke FAILED at %s:%d: %s\n",         \
                     __FILE__, __LINE__, #condition);                          \
             exit(1);                                                          \
         }                                                                     \
     } while (0)
-
-static uint8_t* read_file(const char* path, size_t* out_len)
-{
-    FILE* file = fopen(path, "rb");
-    CHECK(file != NULL);
-    CHECK(fseek(file, 0, SEEK_END) == 0);
-    long size = ftell(file);
-    CHECK(size > 0);
-    CHECK(fseek(file, 0, SEEK_SET) == 0);
-    uint8_t* bytes = malloc((size_t)size);
-    CHECK(bytes != NULL);
-    CHECK(fread(bytes, 1, (size_t)size, file) == (size_t)size);
-    CHECK(fclose(file) == 0);
-    *out_len = (size_t)size;
-    return bytes;
-}
 
 static void free_result(NuxCapiResult* result, NuxStatus expected)
 {
@@ -57,98 +41,7 @@ static void free_result(NuxCapiResult* result, NuxStatus expected)
     CHECK(nux_capi_result_free(result) == NUX_STATUS_OK);
 }
 
-static NuxStringView string_view(const char* value)
-{
-    return (NuxStringView){
-        .data = value,
-        .len = strlen(value),
-    };
-}
-
 typedef void* ObjcObject;
-
-typedef struct DecodeProbe
-{
-    uint8_t* pixels;
-    size_t pixel_len;
-    unsigned calls;
-    unsigned retains;
-    unsigned releases;
-    uint32_t nested_abi;
-} DecodeProbe;
-
-static void retain_pixels(void* owner)
-{
-    DecodeProbe* probe = owner;
-    probe->retains += 1;
-    probe->nested_abi = nux_capi_abi_version();
-}
-
-static void release_pixels(void* owner)
-{
-    DecodeProbe* probe = owner;
-    probe->releases += 1;
-}
-
-static NuxAssetCallbackStatus decode_image(void* context,
-                                           const NuxImageDecodeRequest* request,
-                                           NuxDecodedImage* out_image)
-{
-    DecodeProbe* probe = context;
-    CHECK(request != NULL);
-    CHECK(request->struct_size >= NUX_IMAGE_DECODE_REQUEST_V3_MIN_SIZE);
-    CFDataRef encoded = CFDataCreateWithBytesNoCopy(
-        kCFAllocatorDefault, request->encoded.data, (CFIndex)request->encoded.len,
-        kCFAllocatorNull);
-    CHECK(encoded != NULL);
-    CGImageSourceRef source = CGImageSourceCreateWithData(encoded, NULL);
-    CHECK(source != NULL);
-    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
-    CHECK(image != NULL);
-    size_t width = CGImageGetWidth(image);
-    size_t height = CGImageGetHeight(image);
-    CHECK(width > 0 && height > 0);
-    CHECK(width <= request->maximum_dimension &&
-          height <= request->maximum_dimension);
-    CHECK(width <= UINT32_MAX / 4);
-    size_t row_bytes = width * 4;
-    CHECK(height <= SIZE_MAX / row_bytes);
-    size_t pixel_len = row_bytes * height;
-    CHECK(pixel_len <= request->maximum_decoded_bytes);
-    free(probe->pixels);
-    probe->pixels = calloc(1, pixel_len);
-    CHECK(probe->pixels != NULL);
-    probe->pixel_len = pixel_len;
-    CGColorSpaceRef colors = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CHECK(colors != NULL);
-    CGContextRef bitmap = CGBitmapContextCreate(
-        probe->pixels, width, height, 8, row_bytes, colors,
-        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CHECK(bitmap != NULL);
-    CGContextDrawImage(bitmap, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height), image);
-    CGContextRelease(bitmap);
-    CGColorSpaceRelease(colors);
-    CGImageRelease(image);
-    CFRelease(source);
-    CFRelease(encoded);
-    probe->calls += 1;
-    *out_image = (NuxDecodedImage){
-        .struct_size = sizeof(NuxDecodedImage),
-        .width = (uint32_t)width,
-        .height = (uint32_t)height,
-        .row_bytes = (uint32_t)row_bytes,
-        .pixel_format = NUX_PIXEL_FORMAT_RGBA8_PREMULTIPLIED_SRGB,
-        .pixels = {
-            .struct_size = sizeof(NuxRetainedBytes),
-            .data = probe->pixels,
-            .len = probe->pixel_len,
-            .owner = probe,
-            .retain = retain_pixels,
-            .release = release_pixels,
-        },
-    };
-    return NUX_ASSET_CALLBACK_STATUS_OK;
-}
 
 static ObjcObject send_object(ObjcObject receiver, const char* selector)
 {
@@ -246,124 +139,33 @@ static void check_completion_probe(void)
 
 int main(int argc, char** argv)
 {
-    CHECK(argc == 2 || (argc == 3 && strcmp(argv[2], "--composed") == 0));
+    (void)argv;
+    CHECK(argc == 1);
     check_completion_probe();
-    const bool composed = argc == 3;
-    size_t len = 0;
-    uint8_t* bytes = read_file(argv[1], &len);
-    DecodeProbe decoder = {0};
-    NuxAssetHooks hooks = {
-        .struct_size = sizeof(NuxAssetHooks),
-        .context = &decoder,
-        .decode_image = decode_image,
-        .maximum_external_asset_bytes = 64 * 1024 * 1024,
-        .maximum_total_external_asset_bytes = 256 * 1024 * 1024,
-        .maximum_image_dimension = 8192,
-        .maximum_decoded_image_bytes = 256 * 1024 * 1024,
-        .maximum_total_decoded_image_bytes = 512 * 1024 * 1024,
-    };
-    NuxHostCommandImportConfig host = {
-        .struct_size = sizeof(NuxHostCommandImportConfig),
-        .module_name = {"bridge", 6},
-        .max_script_memory_bytes = 64 * 1024 * 1024,
-        .max_script_interrupts_per_callback = 50000,
-        .max_commands_per_step = 256,
-        .max_value_depth = 32,
-        .max_value_nodes = 4096,
-        .max_identifier_bytes = 4096,
-        .max_string_bytes = 1024 * 1024,
-        .max_value_bytes = 4 * 1024 * 1024,
-        .max_command_bytes_per_step = 4 * 1024 * 1024,
-    };
-    NuxExpectedFileAssetDescriptor expected[] = {
-        {
-            .struct_size = sizeof(NuxExpectedFileAssetDescriptor),
-            .ordinal = 0,
-            .kind = NUX_FILE_ASSET_KIND_SCRIPT,
-            .has_authored_id = 1,
-            .authored_id = 0,
-            .name = {"GenericHostChanges", 18},
-            .file_extension = {"lua", 3},
-            .is_embedded = 1,
-            .has_contents_record = 1,
-        },
-        {
-            .struct_size = sizeof(NuxExpectedFileAssetDescriptor),
-            .ordinal = 1,
-            .kind = NUX_FILE_ASSET_KIND_IMAGE,
-            .has_authored_id = 1,
-            .authored_id = 7,
-            .name = {"pixel.png", 9},
-            .file_extension = {"png", 3},
-            .is_embedded = 1,
-            .has_contents_record = 1,
-            .required_provider_flags = NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE,
-        },
-    };
-    NuxFileImportConfig import_config = {
-        .struct_size = sizeof(NuxFileImportConfig),
-        .host_commands = composed ? &host : NULL,
-        .asset_hooks = &hooks,
-        .expected_assets = composed ? expected : NULL,
-        .expected_asset_count = composed ? 2 : 0,
-    };
+
     NuxRenderer* renderer = NULL;
     NuxCapiResult* result = NULL;
     CHECK(nux_renderer_new_metal(4, 3, &renderer, &result) == NUX_STATUS_OK);
     free_result(result, NUX_STATUS_OK);
+
     NuxFile* file = NULL;
     result = NULL;
-    CHECK(nux_file_import_metal(
-              renderer, bytes, len, &import_config, &file, &result) == NUX_STATUS_OK);
+    CHECK(nux_file_new_empty_metal(renderer, 4.0f, 3.0f, &file, &result) ==
+          NUX_STATUS_OK);
     free_result(result, NUX_STATUS_OK);
-    CHECK(decoder.calls == 1);
-    CHECK(decoder.retains == 1);
-    CHECK(decoder.releases == 1);
-    CHECK(decoder.nested_abi == 0);
-    size_t asset_count = 0;
-    CHECK(nux_file_asset_count(file, &asset_count) == NUX_STATUS_OK);
-    CHECK(asset_count == (composed ? 2 : 1));
-    NuxFileAssetDescriptorView asset = {
-        .struct_size = sizeof(NuxFileAssetDescriptorView)};
-    CHECK(nux_file_asset_descriptor(file, 0, &asset) == NUX_STATUS_OK);
-    CHECK(asset.kind == (composed ? NUX_FILE_ASSET_KIND_SCRIPT :
-                                   NUX_FILE_ASSET_KIND_IMAGE));
-    if (composed)
-    {
-        CHECK(asset.required_provider_flags == 0);
-        asset.struct_size = sizeof(NuxFileAssetDescriptorView);
-        CHECK(nux_file_asset_descriptor(file, 1, &asset) == NUX_STATUS_OK);
-        CHECK(asset.kind == NUX_FILE_ASSET_KIND_IMAGE);
-    }
-    CHECK(asset.required_provider_flags == NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE);
-    free(bytes);
+
     NuxArtboardInstance* artboard = NULL;
     CHECK(nux_artboard_instance_new(file, 0, &artboard) == NUX_STATUS_OK);
-    NuxViewModelInstance* view_model = NULL;
-    if (composed)
-    {
-        // Legacy .riv authored view-model instancing was retired with mechanical_port;
-        // verify the ABI entrypoint fails closed with NUX_STATUS_NOT_FOUND.
-        CHECK(nux_view_model_instance_new_authored(file, 0, 0, &view_model) ==
-              NUX_STATUS_NOT_FOUND);
-        CHECK(view_model == NULL);
-    }
     NuxPlayer* player = NULL;
-    if (composed)
-    {
-        CHECK(nux_player_new_state_machine_named(
-                  artboard, string_view("HostCommands"), &player) == NUX_STATUS_OK);
-    }
-    else
-    {
-        CHECK(nux_player_new_static(artboard, &player) == NUX_STATUS_OK);
-    }
+    CHECK(nux_player_new_static(artboard, &player) == NUX_STATUS_OK);
+
     NuxPlayerStep initial_step = {
         .struct_size = sizeof(NuxPlayerStep),
         .elapsed_seconds = 0.0f,
     };
     NuxPlayerStepResult* initial_result = NULL;
-    CHECK(nux_player_step(player, &initial_step, &initial_result) == NUX_STATUS_OK);
+    CHECK(nux_player_step(player, &initial_step, &initial_result) ==
+          NUX_STATUS_OK);
     CHECK(nux_player_step_result_free(initial_result) == NUX_STATUS_OK);
     CHECK(nux_file_free(file) == NUX_STATUS_OK);
     CHECK(nux_artboard_instance_free(artboard) == NUX_STATUS_OK);
@@ -421,35 +223,7 @@ int main(int argc, char** argv)
     CHECK(atomic_load_explicit(&completion.calls, memory_order_acquire) == 1);
     CHECK(!atomic_load_explicit(
         &completion.called_inline, memory_order_acquire));
-
-    if (composed)
-    {
-        NuxPlayerStepResult* step_result = NULL;
-        NuxPlayerPointerEvent pointers[] = {
-            {
-                .kind = NUX_PLAYER_POINTER_KIND_DOWN,
-                .x = 50.0f,
-                .y = 50.0f,
-            },
-            {
-                .kind = NUX_PLAYER_POINTER_KIND_UP,
-                .x = 50.0f,
-                .y = 50.0f,
-            },
-        };
-        NuxPlayerStep step = {
-            .struct_size = sizeof(NuxPlayerStep),
-            .pointers = pointers,
-            .pointer_count = 2,
-            .elapsed_seconds = 0.016f,
-            .correlation_id = 44,
-        };
-        CHECK(nux_player_step(player, &step, &step_result) == NUX_STATUS_OK);
-        NuxPlayerStepInfo step_info = {
-            .struct_size = sizeof(NuxPlayerStepInfo)};
-        CHECK(nux_player_step_result_info(step_result, &step_info) == NUX_STATUS_OK);
-        CHECK(nux_player_step_result_free(step_result) == NUX_STATUS_OK);
-    }
+    dispatch_release(completion.semaphore);
 
     result = NULL;
     CHECK(nux_renderer_resize(renderer, 0, 0, &outcome, &result) == NUX_STATUS_OK);
@@ -465,9 +239,6 @@ int main(int argc, char** argv)
 
     CHECK(nux_renderer_free(renderer) == NUX_STATUS_OK);
     CHECK(nux_player_free(player) == NUX_STATUS_OK);
-    CHECK(nux_view_model_instance_free(view_model) == NUX_STATUS_OK);
-    CHECK(decoder.calls == 1);
-    free(decoder.pixels);
     puts("capi-metal-smoke ok");
     return 0;
 }

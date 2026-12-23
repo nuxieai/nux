@@ -1,5 +1,5 @@
 {
-  "checksum": "55e9a27810b0589ed01a1e5638cb05e9e6857d68ccdafc9090b8873174508c4e",
+  "checksum": "18fca9975e33b8126df61db11db8db18d80010dd94e28967ec551ef427142fe3",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4816,43 +4816,6 @@
       ],
       "version": "0.16.0"
     },
-    "nux-binary 0.16.0": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "test-support"
-        ],
-        "deps": [
-          {
-            "id": "serde 1.0.228",
-            "target": "serde"
-          }
-        ],
-        "deps_dev": [
-          {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
-          },
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "nux_binary",
-      "name": "nux-binary",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nux_binary",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.16.0"
-    },
     "nux-bundle-verify 0.16.0": {
       "common_attrs": {
         "crate_features": [
@@ -6027,27 +5990,6 @@
           "BuildScript": {
             "crate_name": "build_script_build",
             "crate_root": "build.rs"
-          }
-        }
-      ],
-      "version": "0.16.0"
-    },
-    "nux-riv-convert 0.16.0": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "software-decoders"
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "nux_riv_convert",
-      "name": "nux-riv-convert",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nux_riv_convert",
-            "crate_root": "lib.rs"
           }
         }
       ],
@@ -11706,7 +11648,6 @@
     "luau-vm-diff 0.16.0": "bazel/native-tools-cargo/luau-vm-diff",
     "nux 0.16.0": "bazel/native-tools-cargo/nux",
     "nux-apple-product-extension 0.16.0": "bazel/native-tools-cargo/nux-apple-product-extension",
-    "nux-binary 0.16.0": "bazel/native-tools-cargo/nux-binary",
     "nux-bundle-verify 0.16.0": "bazel/native-tools-cargo/nux-bundle-verify",
     "nux-capi 0.16.0": "bazel/native-tools-cargo/nux-capi",
     "nux-cli 0.16.0": "bazel/native-tools-cargo/nux-cli",
@@ -11732,7 +11673,6 @@
     "nux-render-stream 0.16.0": "bazel/native-tools-cargo/nux-render-stream",
     "nux-renderer 0.16.0": "bazel/native-tools-cargo/nux-renderer",
     "nux-renderer-ffi 0.16.0": "bazel/native-tools-cargo/nux-renderer-ffi",
-    "nux-riv-convert 0.16.0": "bazel/native-tools-cargo/nux-riv-convert",
     "nux-runtime 0.16.0": "bazel/native-tools-cargo/nux-runtime",
     "nux-scene-driver 0.16.0": "bazel/native-tools-cargo/nux-scene-driver",
     "nux-schema 0.16.0": "bazel/native-tools-cargo/nux-schema",

@@ -331,7 +331,6 @@ luau-abort-gate:
 # pre-existing stale UNIV-8447 integration tests in nux-runtime/nux-video-host,
 # and the pre-existing stale UNIV-8696 Android view-model integration tests).
 NUX_CAPI_ABORT_SKIP_TESTS = \
-	--skip asset_hooks::tests::retained_bytes_balance_success_zero_limit_and_panic_paths \
 	--skip executor::tests::worker_failure_releases_abandoned_jobs_once_before_termination \
 	--skip executor::tests::worker_failure_drains_nested_observers_and_notifies_waiters \
 	--skip firewall_tests::platform_callback_reentry_fails_before_outputs_and_recovers_after_panic \
@@ -345,7 +344,7 @@ NUX_CAPI_ABORT_SKIP_TESTS = \
 runtime-abort-gate:
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
 		-p nux-image-codec -p nux-model3d -p nux-project-data \
-		-p nux-sriv -p nux-riv-convert -p nux-engine
+		-p nux-sriv -p nux-engine
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
 		-p nux-video-host --lib
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
@@ -378,8 +377,8 @@ runtime-abort-gate:
 # Library targets only (src/); deliberately NOT tests and NOT tools/.
 # NOTE: `$(RUST_BUILD) clippy -- -D lint` is not used because trailing flags
 # leak to dependency crates; the per-crate lints tables scope correctly.
-LINT_GATE_DENY_CRATES = nux nux-schema nux-image-codec nux-apple-product-extension nux-project-data nux-riv-convert nux-sriv nux-video-host nux-runtime nux-capi nux-luau-common nux-luau-bytecode nux-luau-ast nux-luau-compiler nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
-LINT_GATE_WARN_CRATES = nux-engine nux-model3d nux-binary nux-render-api nux-kernels nux-ore-metal nux-renderer
+LINT_GATE_DENY_CRATES = nux nux-schema nux-image-codec nux-apple-product-extension nux-project-data nux-sriv nux-video-host nux-runtime nux-capi nux-luau-common nux-luau-bytecode nux-luau-ast nux-luau-compiler nux-luau-vm nux-scripting nux-script-signature nux-project-data-scripting
+LINT_GATE_WARN_CRATES = nux-engine nux-model3d nux-render-api nux-kernels nux-ore-metal nux-renderer
 
 .PHONY: lint-gate lint-gate-android
 lint-gate:
@@ -458,8 +457,7 @@ feature-compile-gate-portable:
 		"nux-scripting --no-default-features" "$(RUST_BUILD) check -p nux-scripting --no-default-features --lib" \
 		"nux-engine --no-default-features" "$(RUST_BUILD) test -p nux-engine --no-default-features --lib tier1_declarative_shader_and_model3d_scene_runs_without_luau" \
 		"nux --no-default-features" "$(RUST_BUILD) check -p nux --no-default-features --lib" \
-		"nux-capi --no-default-features" "$(RUST_BUILD) check -p nux-capi --no-default-features --lib" \
-		"riv-inspect --features inspect" "$(RUST_BUILD) check -p nux-binary --features inspect --bin riv-inspect"
+		"nux-capi --no-default-features" "$(RUST_BUILD) check -p nux-capi --no-default-features --lib"
 
 
 feature-compile-gate-apple:
@@ -477,9 +475,6 @@ feature-compile-gate:
 	@tools/report-all.sh "feature-compile-gate" \
 		"portable tier" "$(MAKE) --no-print-directory feature-compile-gate-portable" \
 		"apple tier" "$(MAKE) --no-print-directory feature-compile-gate-apple"
-
-inspect:
-	@$(RUST_BUILD) run --quiet -p nux-binary --features inspect --bin riv-inspect -- fixtures/graph/dependency_test.riv
 
 cpp-probe:
 	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" tools/cpp-probe/build.sh "$(CPP_CONFIG)"
@@ -736,25 +731,25 @@ nux-engine-perf-gate:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tools/test_nux_engine_perf_gate.py
 	python3 tools/check-nux-engine-perf-gate.py
 
-capi-smoke: fixtures
+capi-smoke:
 	$(RUST_BUILD) build --quiet -p nux-capi
 	mkdir -p target/capi-smoke
 	$(CC) -std=c11 -Wall -Wextra -Werror -Icrates/nux-capi/include -o target/capi-smoke/capi_smoke crates/nux-capi/smoke/capi_smoke.c -Ltarget/debug -lnux_capi
-	DYLD_LIBRARY_PATH=target/debug LD_LIBRARY_PATH=target/debug target/capi-smoke/capi_smoke "$(CAPI_SMOKE_FIXTURE)"
+	DYLD_LIBRARY_PATH=target/debug LD_LIBRARY_PATH=target/debug target/capi-smoke/capi_smoke
 	@if [ "$$(uname -s)" = Darwin ]; then \
 		$(CC) -std=c11 -Wall -Wextra -Werror -Icrates/nux-capi/include \
 			-o target/capi-smoke/capi_smoke_static crates/nux-capi/smoke/capi_smoke.c \
 			target/debug/libnux_capi.a -framework CoreFoundation -framework CoreGraphics -framework ImageIO -framework CoreVideo; \
-		target/capi-smoke/capi_smoke_static "$(CAPI_SMOKE_FIXTURE)"; \
+		target/capi-smoke/capi_smoke_static; \
 		xcrun swiftc -I crates/nux-capi/include crates/nux-capi/smoke/capi_lifetime.swift \
 			target/debug/libnux_capi.a -framework CoreGraphics -framework ImageIO -framework CoreVideo \
 			-o target/capi-smoke/capi_lifetime; \
-		target/capi-smoke/capi_lifetime "$(CAPI_SMOKE_FIXTURE)"; \
+		target/capi-smoke/capi_lifetime; \
 	else \
 		$(CC) -std=c11 -Wall -Wextra -Werror -Icrates/nux-capi/include \
 			-o target/capi-smoke/capi_smoke_static crates/nux-capi/smoke/capi_smoke.c \
 			target/debug/libnux_capi.a -ldl -lpthread -lm; \
-		target/capi-smoke/capi_smoke_static "$(CAPI_SMOKE_FIXTURE)"; \
+		target/capi-smoke/capi_smoke_static; \
 	fi
 	tools/check-nux-capi-exports.sh
 
@@ -801,7 +796,6 @@ nux-capi-android:
 	tools/build-nux-capi-android.sh
 
 cpp-binary-compare: cpp-probe
-	RIVE_CPP_PROBE="$(CPP_PROBE)" RIVE_CPP_CORPUS=1 $(RUST_BUILD) test -p nux-binary --test cpp_import -- --nocapture
 	RIVE_CPP_PROBE="$(CPP_PROBE)" $(RUST_BUILD) test -p nux-runtime --test profiler_cpp_probe -- --nocapture
 
 cpp-runtime-compare: cpp-probe
@@ -818,9 +812,9 @@ cpp-compare: cpp-binary-compare cpp-runtime-compare
 # In CI, where nightly is the default toolchain, override with FUZZ_CARGO=cargo.
 FUZZ_DIR ?= fuzz
 FUZZ_CARGO ?= rustup run nightly cargo
-FUZZ_TARGETS ?= fuzz_import fuzz_runtime fuzz_pointer fuzz_luau_bytecode_run fuzz_luau_envelope_and_verify fuzz_luau_scriptvm_hostile fuzz_luau_compile
+FUZZ_TARGETS ?= fuzz_luau_bytecode_run fuzz_luau_envelope_and_verify fuzz_luau_scriptvm_hostile fuzz_luau_compile
 FUZZ_SMOKE_SECONDS ?= 30
-FUZZ_TARGET ?= fuzz_runtime
+FUZZ_TARGET ?= fuzz_luau_bytecode_run
 FUZZ_SECONDS ?= 300
 FUZZ_RSS_LIMIT_MB ?= 4096
 # Per-input wall clock. A libFuzzer -timeout is what turns a hang into a

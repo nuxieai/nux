@@ -4,9 +4,8 @@ use std::rc::Rc;
 use nux_engine::filter::{PROP_BACKDROP_BLUR, PROP_BACKDROP_SATURATE, TYPE_BOX_FILTER};
 use nux_engine::id::ObjectRef;
 use nux_engine::nxcb::NxcbBuilder;
-use nux_engine::scene::{Scene, TYPE_LAYOUT_COMPONENT};
+use nux_engine::scene::{PROP_OPACITY, Scene, TYPE_LAYOUT_COMPONENT};
 use nux_engine::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
-use nux_engine::transform::PROP_OPACITY;
 use nux_engine::{MAX_BACKDROP_NESTING_DEPTH, MAX_BACKDROP_SPLITS_PER_FRAME};
 
 mod css_keys {

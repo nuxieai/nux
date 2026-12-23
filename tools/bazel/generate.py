@@ -32,7 +32,7 @@ def main():
     defaults = {name: ["default"] for name in workspace_names}
     authoring = {
         "nux": ["scripting", "software-decoders"], "nux-scripting": ["luau", "software-decoders"],
-        "nux-binary": ["test-support"], "nux-ore-metal": ["with-rive-tools"],
+        "nux-ore-metal": ["with-rive-tools"],
         "nux-renderer": ["software-decoders"], "nux-render-stream": [], "nux-sriv": [],
         "nux-project-data": [], "nux-project-data-scripting": [],
         "nux-luau-compiler": ["default"], "nux-luau-ast": ["default"],
@@ -40,7 +40,7 @@ def main():
     }
     browser = {
         "nux": ["scripting"], "nux-scripting": ["luau", "js-host-seed"],
-        "nux-binary": ["test-support"], "nux-render-stream": [],
+        "nux-render-stream": [],
         "nux-project-data": [], "nux-project-data-scripting": [],
         "nux-video-host": [],
     }

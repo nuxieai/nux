@@ -95,7 +95,7 @@ class SlimRuntimeSourceTests(unittest.TestCase):
         self.assertIn('header "nux_machine.h"', module_map)
         header = (extension_root / "include/nux_product_extension.h").read_text()
         self.assertIn('#include "nux_capi_apple.h"', header)
-        self.assertIn("nux_product_file_import_configured", header)
+        self.assertNotIn("nux_product_file_import_configured", header)
         self.assertIn("nux_product_file_register_shader", header)
         for smoke in ("capi_lifetime.swift", "capi_metal_smoke.swift"):
             source = (REPO_ROOT / "crates/nux-capi/smoke" / smoke).read_text()
@@ -108,19 +108,18 @@ class SlimRuntimeSourceTests(unittest.TestCase):
         )
         self.assertEqual(
             (extension_root / manifests[0]).read_text(),
-            "nux_product_file_import_configured\n"
             "nux_product_file_register_shader\n",
         )
 
         verifier = (REPO_ROOT / "tools/verify-nux-capi-xcframeworks.sh").read_text()
         self.assertIn(
             '"androidExtension=${repo_root}/crates/nux-capi/'
-            'exports-v4-android-vulkan-extension.txt"',
+            'exports-v5-android-vulkan-extension.txt"',
             verifier,
         )
         self.assertIn(
             '"androidAuthoredWgslExtension=${repo_root}/crates/nux-capi/'
-            'exports-v4-android-authored-wgsl-extension.txt"',
+            'exports-v5-android-authored-wgsl-extension.txt"',
             verifier,
         )
 
@@ -145,7 +144,7 @@ class SlimRuntimeSourceTests(unittest.TestCase):
 
 
 class ShippedSurfaceGuardTests(unittest.TestCase):
-    def run_guard(self, header: str, exports: str = "nux_file_import\n"):
+    def run_guard(self, header: str, exports: str = "nux_file_new_empty\n"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "include").mkdir()
@@ -155,10 +154,10 @@ class ShippedSurfaceGuardTests(unittest.TestCase):
             (root / "include/module.modulemap").write_text(
                 'module NuxC { header "nux_capi_apple.h" export * }\n'
             )
-            (root / "exports-v4-portable.txt").write_text(exports)
-            (root / "exports-v4-apple-metal-extension.txt").write_text("")
-            (root / "exports-v4-android-vulkan-extension.txt").write_text("")
-            (root / "exports-v4-android-authored-wgsl-extension.txt").write_text("")
+            (root / "exports-v5-portable.txt").write_text(exports)
+            (root / "exports-v5-apple-metal-extension.txt").write_text("")
+            (root / "exports-v5-android-vulkan-extension.txt").write_text("")
+            (root / "exports-v5-android-authored-wgsl-extension.txt").write_text("")
             return subprocess.run(
                 [
                     "python3",
@@ -174,7 +173,7 @@ class ShippedSurfaceGuardTests(unittest.TestCase):
     def test_guard_accepts_generic_runtime_and_blend_mode_screen(self) -> None:
         result = self.run_guard(
             "typedef enum { NUX_BLEND_MODE_SCREEN = 14 } NuxBlendMode;\n"
-            "void nux_file_import(void);\n"
+            "void nux_file_new_empty(void);\n"
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -198,7 +197,7 @@ class ShippedSurfaceGuardTests(unittest.TestCase):
             with self.subTest(identifier=identifier):
                 result = self.run_guard(
                     f"typedef struct {identifier} {identifier};\n"
-                    "void nux_file_import(void);\n"
+                    "void nux_file_new_empty(void);\n"
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(identifier, result.stderr)

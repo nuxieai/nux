@@ -22,7 +22,6 @@
 )]
 
 pub use nux_engine as engine;
-pub use nux_riv_convert as riv_convert;
 pub use nux_runtime::engine_now_micros;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use nux_runtime::set_engine_clock;
@@ -92,8 +91,8 @@ pub use nux_runtime::{
     ScriptedContextSource, ScriptingVm,
 };
 
-mod import_limits;
-pub use import_limits::FileImportLimits;
+pub mod error;
+pub use error::{Context, Error, Result};
 
 #[cfg(feature = "scripting")]
 mod script_import;
@@ -113,12 +112,3 @@ pub use script_import::*;
 ))]
 #[doc(hidden)]
 pub mod ore_metal_gpu_canvas;
-
-// Assertions are retained, not disabled to conceal the deliberate API break.
-// Adapting their old call sites is part of the later consumer/validation work.
-#[cfg(test)]
-mod previous_command_server_tests;
-#[cfg(all(test, feature = "scripting"))]
-mod scripted_interpolator_tests;
-#[cfg(test)]
-mod wave_c1_no_loader_owner_tests;

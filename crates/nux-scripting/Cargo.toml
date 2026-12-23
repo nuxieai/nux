@@ -67,10 +67,6 @@ nux-image-codec = { path = "../nux-image-codec", default-features = false, optio
 [dev-dependencies]
 nux-ore-metal = { path = "../nux-ore-metal", default-features = false }
 nux-renderer = { path = "../nux-renderer", default-features = false }
-# Read-only use of the corpus reader to pull ScriptAsset payloads out of
-# real .riv files in tests. dev-dependency only: nux-binary never becomes
-# part of nux-scripting's public dependency surface.
-nux-binary = { path = "../nux-binary", features = ["test-support"] }
 nux-schema = { path = "../nux-schema", default-features = false }
 nux-sriv = { path = "../nux-sriv" }
 libhydrogen = "=0.4.6"

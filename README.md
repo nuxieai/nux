@@ -13,7 +13,6 @@ commands, a public Rust API, and a C ABI for embedded SDK integrations.
 - `nux`: public Rust API
 - `nux-renderer`: default pure-Rust renderer with native and browser backends
 - `nux-runtime`: artboard, animation, state-machine, and draw runtime
-- `nux-binary`: `.riv` importer
 - `nux-render-api`: renderer-neutral traits
 - `nux-scripting`: optional pure-Rust Luau integration
 - `nux-capi`: the sole static-library distribution root, exposing the portable

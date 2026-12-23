@@ -43,13 +43,13 @@ class DistributionToolTests(unittest.TestCase):
             (REPO_ROOT / "crates/nux-capi/size-budgets-v3.json").read_text()
         )
         self.portable_exports = (
-            REPO_ROOT / "crates/nux-capi/exports-v4-portable.txt"
+            REPO_ROOT / "crates/nux-capi/exports-v5-portable.txt"
         ).read_text().splitlines()
         self.apple_exports = (
-            REPO_ROOT / "crates/nux-capi/exports-v4-apple-metal-extension.txt"
+            REPO_ROOT / "crates/nux-capi/exports-v5-apple-metal-extension.txt"
         ).read_text().splitlines()
         self.abi_layout = json.loads(
-            (REPO_ROOT / "crates/nux-capi/abi-layout-v4.json").read_text()
+            (REPO_ROOT / "crates/nux-capi/abi-layout-v5.json").read_text()
         )
         self.size_baseline = json.loads(
             (
@@ -157,8 +157,8 @@ class DistributionToolTests(unittest.TestCase):
         self.assertIn('--remove-section=__LLVM,__bitcode', self.builder)
         self.assertIn('--remove-section=__LLVM,__cmdline', self.builder)
         for manifest in (
-            'exports-v4-portable.txt',
-            'exports-v4-apple-metal-extension.txt',
+            'exports-v5-portable.txt',
+            'exports-v5-apple-metal-extension.txt',
             'exports-v1-product-extension.txt',
             'exports-v1-machine.txt',
         ):
@@ -167,13 +167,13 @@ class DistributionToolTests(unittest.TestCase):
 
     def test_contract_fingerprint_covers_android_header_partitions(self) -> None:
         for manifest in (
-            'exports-v4-android-vulkan-extension.txt',
-            'exports-v4-android-authored-wgsl-extension.txt',
+            'exports-v5-android-vulkan-extension.txt',
+            'exports-v5-android-authored-wgsl-extension.txt',
         ):
             self.assertIn(manifest, self.builder)
         self.assertIn(
             'androidAuthoredWgslExtension=${repo_root}/crates/nux-capi/'
-            'exports-v4-android-authored-wgsl-extension.txt',
+            'exports-v5-android-authored-wgsl-extension.txt',
             self.verifier,
         )
 
@@ -213,11 +213,12 @@ class DistributionToolTests(unittest.TestCase):
         self.assertIn('--release', self.publisher)
         self.assertIn('expected_tag="nux-apple-v${runtime_version}"', self.publisher)
 
-    def test_packaged_consumers_cover_composed_behavior(self) -> None:
-        self.assertIn("composed_script_asset.riv.base64", self.verifier)
+    def test_packaged_consumers_cover_empty_surface_metal_behavior(self) -> None:
+        self.assertNotIn("composed_script_asset.riv.base64", self.verifier)
         self.assertGreaterEqual(self.verifier.count("capi_metal_smoke.c"), 2)
         self.assertGreaterEqual(self.verifier.count("capi_metal_smoke.swift"), 2)
-        self.assertIn('"${composed_fixture}" --composed', self.verifier)
+        self.assertIn('"${consumer_root}/c-behavior-consumer"', self.verifier)
+        self.assertIn('"${consumer_root}/swift-behavior-consumer"', self.verifier)
         self.assertNotIn("distribution_legacy_consumer.c", self.verifier)
         self.assertIn(
             'single_library "${full_framework}/macos-arm64_x86_64"', self.verifier
@@ -413,7 +414,7 @@ class DistributionToolTests(unittest.TestCase):
         self.assertIn("-p nux-apple-product-extension", self.apple_checker)
         self.assertIn("--features apple-runtime", self.apple_checker)
         self.assertIn("libnux_apple_product_extension.a", self.apple_checker)
-        self.assertIn("nux-project-data", self.apple_checker)
+        self.assertIn("nux-capi", self.apple_checker)
         self.assertNotIn(
             "nuxie-product-scripting|nuxie-project-data", self.apple_checker
         )
@@ -432,16 +433,8 @@ class DistributionToolTests(unittest.TestCase):
             self.apple_checker,
         )
 
-    def test_apple_checker_uses_the_ci_runtime_fixture_checkout(self) -> None:
-        self.assertIn(
-            'runtime_dir="${NUX_RUNTIME_DIR:-${RIVE_RUNTIME_DIR:-',
-            self.apple_checker,
-        )
-        self.assertIn(
-            'fixture="$runtime_dir/tests/unit_tests/assets/in_band_asset.riv"',
-            self.apple_checker,
-        )
-        self.assertIn('if [[ ! -f "$fixture" ]]', self.apple_checker)
+    def test_apple_checker_does_not_require_riv_fixtures(self) -> None:
+        self.assertNotIn("in_band_asset.riv", self.apple_checker)
         self.assertNotIn(
             'fixture="${NUX_RUNTIME_DIR:-/Users/', self.apple_checker
         )
@@ -456,45 +449,6 @@ class DistributionToolTests(unittest.TestCase):
             ['git', 'clone', '--filter=blob:none', 'https://github.com/rive-app/rive-runtime.git', '@checkout/rive-runtime'],
             ['git', '-C', '@checkout/rive-runtime', 'checkout', self.pipeline['env']['RIVE_RUNTIME_REF']],
         ])
-
-        with tempfile.TemporaryDirectory() as temporary_dir:
-            temporary_path = Path(temporary_dir)
-            runtime_dir = temporary_path / "missing-runtime"
-            runtime_dir.mkdir()
-            stub_dir = temporary_path / "bin"
-            stub_dir.mkdir()
-            rustup_marker = temporary_path / "rustup-was-run"
-            rustup_stub = stub_dir / "rustup"
-            rustup_stub.write_text(
-                '#!/bin/sh\nprintf reached > "$RUSTUP_MARKER"\nexit 97\n'
-            )
-            rustup_stub.chmod(0o755)
-            environment = os.environ.copy()
-            environment.pop("NUX_RUNTIME_DIR", None)
-            environment.pop("CARGO_BIN", None)
-            environment.pop("RUSTC_BIN", None)
-            environment.update(
-                {
-                    "PATH": f"{stub_dir}:/usr/bin:/bin",
-                    "RIVE_RUNTIME_DIR": str(runtime_dir),
-                    "RUSTUP_MARKER": str(rustup_marker),
-                }
-            )
-            result = subprocess.run(
-                [str(REPO_ROOT / "tools/check-nux-capi-apple.sh")],
-                cwd=REPO_ROOT,
-                env=environment,
-                text=True,
-                capture_output=True,
-            )
-            rustup_was_run = rustup_marker.exists()
-
-        self.assertEqual(result.returncode, 2)
-        self.assertIn(
-            f"missing Apple smoke fixture: {runtime_dir}/tests/unit_tests/assets/in_band_asset.riv",
-            result.stderr,
-        )
-        self.assertFalse(rustup_was_run)
 
     def test_distribution_gates_report_every_independent_verdict(self) -> None:
         contract_gate = self.makefile.split(
@@ -540,7 +494,6 @@ class DistributionToolTests(unittest.TestCase):
                 "nux-apple-product-extension v0.16.0",
                 "├── nux-capi v0.16.0",
                 "│   ├── nux-luau-vm v0.16.0",
-                "│   ├── nux-project-data v0.16.0",
                 "│   └── nux-script-signature v0.16.0",
                 "└── my-libhydrogen v0.16.0",
                 "",
@@ -561,11 +514,13 @@ class DistributionToolTests(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, f"clean tree rejected: {ok.stderr}")
         self.assertEqual(ok.stderr, "")
 
-        missing = run_guard("nux-apple-product-extension v0.16.0\n└── nux-capi v0.16.0\n")
+        missing = run_guard("nux-apple-product-extension v0.16.0\n")
         self.assertEqual(missing.returncode, 4)
-        self.assertIn("missing nux-capi or nux-project-data", missing.stderr)
+        self.assertIn("missing nux-capi", missing.stderr)
 
         forbidden_cases = [
+            ("nux-binary v0.16.0", "retired .riv runtime crate leaked"),
+            ("nux-riv-convert v0.16.0", "retired .riv runtime crate leaked"),
             ("nux-apple-runtime v0.16.0", "retired product/runtime package leaked"),
             ("nux-container v0.16.0", "retired product/runtime package leaked"),
             ("nuxie-apple-adapter v0.16.0", "retired product/runtime package leaked"),

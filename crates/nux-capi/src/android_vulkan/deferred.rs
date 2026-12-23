@@ -56,7 +56,7 @@ impl AndroidVulkanFactory {
         Ok(())
     }
 
-    fn upload_rgba8_premul_srgb(
+    pub(super) fn upload_rgba8_premul_srgb(
         &mut self,
         width: u32,
         height: u32,
@@ -87,19 +87,6 @@ impl AndroidVulkanFactory {
                 .borrow_mut()
                 .import_hardware_buffer(textures, buffer, geometry, color)
         }
-    }
-}
-
-impl crate::asset_hooks::AssetUploadFactory for AndroidVulkanFactory {
-    fn upload_rgba8_premul_srgb(
-        &mut self,
-        width: u32,
-        height: u32,
-        row_bytes: u32,
-        pixels: &[u8],
-    ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
-        self.upload_rgba8_premul_srgb(width, height, row_bytes, pixels)
-            .map_err(|_| ImageDecodeError)
     }
 }
 

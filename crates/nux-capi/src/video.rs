@@ -3,45 +3,6 @@
 use super::*;
 use nux::video::playback::{Command, SuspensionReason};
 
-/// Explicit assertion that the host has initialized a compatible decoder and
-/// renderer. A null capabilities pointer means video is unavailable. This does
-/// not perform asset authentication or select/initialize a platform decoder.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct NuxVideoPlaybackCapabilities {
-    pub struct_size: u32,
-    pub playback_available: u32,
-    /// Per embedded video asset; zero permits only external/empty video assets.
-    pub max_embedded_bytes: usize,
-}
-impl Default for NuxVideoPlaybackCapabilities {
-    fn default() -> Self {
-        Self {
-            struct_size: size_of::<Self>() as u32,
-            playback_available: 0,
-            max_embedded_bytes: 64 * 1024 * 1024,
-        }
-    }
-}
-pub(crate) unsafe fn import_limits(
-    capabilities: *const NuxVideoPlaybackCapabilities,
-) -> Result<FileImportLimits, NuxStatus> {
-    if capabilities.is_null() {
-        return Ok(FileImportLimits::default());
-    }
-    let size = unsafe { capabilities.cast::<u32>().read() };
-    if !struct_size_supports(size, size_of::<NuxVideoPlaybackCapabilities>()) {
-        return Err(NuxStatus::InvalidStructSize);
-    }
-    let capabilities = unsafe { capabilities.read() };
-    if capabilities.playback_available > 1 {
-        return Err(NuxStatus::InvalidArgument);
-    }
-    Ok(FileImportLimits::default()
-        .with_video_playback(capabilities.playback_available == 1)
-        .with_max_embedded_video_bytes(capabilities.max_embedded_bytes))
-}
-
 /// All views passed to this callback are valid only during the callback.
 /// Copy source strings/embedded bytes before returning if retaining them.
 #[repr(C)]

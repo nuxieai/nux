@@ -5,45 +5,7 @@
 //! remain product-neutral and cannot assert trusted-exporter provenance.
 
 #[cfg(feature = "android-authored-wgsl")]
-use super::{
-    NuxAndroidVulkanRenderer, NuxCapiResult, NuxFile, NuxFileImportConfig, NuxStatus, NuxStringView,
-};
-
-/// Import caller-authenticated product bytes after enabling the authored-data
-/// converter format and trusted WGSL-exporter authority.
-///
-/// This function performs no package or signature verification. The Android
-/// product caller must verify the signed release envelope before selecting
-/// this entrypoint, and must establish that every shader payload came from the
-/// trusted exporter. A signature over arbitrary WGSL is insufficient.
-///
-/// # Safety
-///
-/// The pointers and lengths must satisfy the same contract as
-/// [`super::nux_file_import_android_vulkan`].
-#[unsafe(no_mangle)]
-#[cfg(feature = "android-authored-wgsl")]
-pub unsafe extern "C" fn nux_file_import_android_vulkan_with_trusted_wgsl(
-    renderer: *mut NuxAndroidVulkanRenderer,
-    bytes: *const u8,
-    len: usize,
-    config: *const NuxFileImportConfig,
-    out_file: *mut *mut NuxFile,
-    out_result: *mut *mut NuxCapiResult,
-) -> NuxStatus {
-    unsafe {
-        super::android_vulkan::import_android_vulkan_file_with_authority(
-            renderer,
-            bytes,
-            len,
-            config,
-            out_file,
-            out_result,
-            super::NativeShaderImportAuthority::TrustedExporter,
-            Some(nux_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),
-        )
-    }
-}
+use super::{NuxFile, NuxStatus, NuxStringView};
 
 /// Register or update caller-authenticated enveloped RSTB shader bytes by name
 /// directly on `file` with trusted WGSL-exporter provenance for native Android
@@ -82,18 +44,16 @@ mod tests {
 
     use nux::render_api::RawPath;
     use nux::{
-        ArtboardInstance, ColorInt, Factory, FillRule, GpuCanvasError, GpuCanvasShader,
-        ImageDecodeError, PersistentFactory, RenderBuffer, RenderBufferFlags, RenderBufferType,
+        ColorInt, Factory, FillRule, GpuCanvasError, GpuCanvasShader, ImageDecodeError,
+        PersistentFactory, RenderBuffer, RenderBufferFlags, RenderBufferType,
         RenderGpuCanvasShader, RenderImage, RenderPaint, RenderPath, RenderShader,
-        ScriptedDrawable,
     };
     use nux_luau_compiler::functions::luau_compile::luau_compile;
     use nux_render_api::RecordingFactory;
     use nux_schema::definition_by_name;
-    use sha2::{Digest, Sha256};
 
     use super::*;
-    use crate::{NativeShaderImportAuthority, NuxHostCommandImportConfig, NuxStringView};
+    use crate::NuxStringView;
 
     const SCRIPT: &[u8] = br#"
 return function(context)
@@ -131,20 +91,6 @@ end
         unsafe { std::slice::from_raw_parts(output.cast(), output_size) }.to_vec()
     }
 
-    fn push_var_uint(bytes: &mut Vec<u8>, mut value: u64) {
-        loop {
-            let mut byte = (value & 0x7f) as u8;
-            value >>= 7;
-            if value != 0 {
-                byte |= 0x80;
-            }
-            bytes.push(byte);
-            if value == 0 {
-                break;
-            }
-        }
-    }
-
     fn property_key(type_name: &str, property_name: &str) -> u16 {
         let definition = definition_by_name(type_name).expect("fixture type exists");
         definition
@@ -160,40 +106,6 @@ end
             .expect("fixture property exists")
             .key
             .int
-    }
-
-    fn push_object(bytes: &mut Vec<u8>, type_name: &str, body: impl FnOnce(&mut Vec<u8>)) {
-        push_var_uint(
-            bytes,
-            u64::from(
-                definition_by_name(type_name)
-                    .expect("fixture type exists")
-                    .type_key
-                    .int,
-            ),
-        );
-        body(bytes);
-        push_var_uint(bytes, 0);
-    }
-
-    fn push_uint(bytes: &mut Vec<u8>, type_name: &str, name: &str, value: u64) {
-        push_var_uint(bytes, u64::from(property_key(type_name, name)));
-        push_var_uint(bytes, value);
-    }
-
-    fn push_f32(bytes: &mut Vec<u8>, type_name: &str, name: &str, value: f32) {
-        push_var_uint(bytes, u64::from(property_key(type_name, name)));
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn push_blob(bytes: &mut Vec<u8>, type_name: &str, name: &str, value: &[u8]) {
-        push_var_uint(bytes, u64::from(property_key(type_name, name)));
-        push_var_uint(bytes, value.len() as u64);
-        bytes.extend_from_slice(value);
-    }
-
-    fn push_string(bytes: &mut Vec<u8>, type_name: &str, name: &str, value: &str) {
-        push_blob(bytes, type_name, name, value.as_bytes());
     }
 
     fn put_string(bytes: &mut Vec<u8>, value: &str) {
@@ -223,40 +135,6 @@ end
         payload.extend(source);
         payload.extend_from_slice(PINNED_GPU_CANVAS_BINDING_MAP);
         payload
-    }
-
-    fn imported_file() -> Vec<u8> {
-        let mut script_payload = vec![0];
-        script_payload.extend(compile_luau(SCRIPT));
-        let mut bytes = b"RIVE".to_vec();
-        push_var_uint(&mut bytes, 7);
-        push_var_uint(&mut bytes, 0);
-        push_var_uint(&mut bytes, 991);
-        push_var_uint(&mut bytes, 0);
-        push_object(&mut bytes, "Backboard", |_| {});
-        push_object(&mut bytes, "ShaderAsset", |bytes| {
-            push_uint(bytes, "ShaderAsset", "assetId", 0);
-            push_string(bytes, "ShaderAsset", "name", "scene");
-        });
-        push_object(&mut bytes, "FileAssetContents", |bytes| {
-            push_blob(bytes, "FileAssetContents", "bytes", &shader_payload());
-        });
-        push_object(&mut bytes, "ScriptAsset", |bytes| {
-            push_uint(bytes, "ScriptAsset", "assetId", 1);
-            push_string(bytes, "ScriptAsset", "name", "ShaderProbe");
-        });
-        push_object(&mut bytes, "FileAssetContents", |bytes| {
-            push_blob(bytes, "FileAssetContents", "bytes", &script_payload);
-        });
-        push_object(&mut bytes, "Artboard", |bytes| {
-            push_f32(bytes, "Artboard", "width", 32.0);
-            push_f32(bytes, "Artboard", "height", 24.0);
-        });
-        push_object(&mut bytes, "ScriptedDrawable", |bytes| {
-            push_uint(bytes, "ScriptedDrawable", "parentId", 0);
-            push_uint(bytes, "ScriptedDrawable", "scriptAssetId", 1);
-        });
-        bytes
     }
 
     struct ShaderOccurrence(nux_ore_metal::gpu_resource::AnyResourceHandle);
@@ -363,100 +241,6 @@ end
         }
     }
 
-    fn import_and_draw(
-        bytes: &[u8],
-        authority: NativeShaderImportAuthority,
-    ) -> (Result<bool, String>, usize) {
-        let host = NuxHostCommandImportConfig {
-            module_name: string_view("bridge"),
-            ..NuxHostCommandImportConfig::default()
-        };
-        let prepared = unsafe { crate::prepare_optional_host_command_import(&host) }
-            .expect("valid host import config");
-        let shader_count = Rc::new(Cell::new(0));
-        let mut factory = PersistentFactory::new(ShaderProbeFactory {
-            inner: RecordingFactory::new(),
-            shader_count: Rc::clone(&shader_count),
-            gpu: runtime_test_support::recording_gpu::RecordingGpu::new(),
-        });
-        let imported = match crate::import_file_with_prepared_host_commands(
-            bytes,
-            &mut factory,
-            None,
-            prepared,
-            authority,
-            None,
-            nux::FileImportLimits::default(),
-        ) {
-            Ok(imported) => imported,
-            Err(error) => return (Err(error), shader_count.get()),
-        };
-        let _scripted = imported.scripted;
-        let mut instance = match ArtboardInstance::from_native(imported.file, 0) {
-            Ok(instance) => instance,
-            Err(error) => return (Err(format!("{error:#}")), shader_count.get()),
-        };
-        let initialized = (0..instance.object_count())
-            .filter_map(|index| instance.object_handle(index))
-            .filter_map(|object| {
-                object.with_downcast::<ScriptedDrawable, _>(|drawable| {
-                    drawable.scripted.self_ref() != 0
-                })
-            })
-            .any(|initialized| initialized);
-        if let Err(error) = instance.advance(0.0) {
-            return (Err(format!("{error:#}")), shader_count.get());
-        }
-        let mut renderer = factory.borrow().inner.make_renderer();
-        instance.draw(&mut renderer);
-        (Ok(initialized), shader_count.get())
-    }
-
-    #[test]
-    fn only_android_product_import_builds_the_pinned_gpu_canvas_pipeline() {
-        let source_digest: [u8; 32] = Sha256::digest(PINNED_GPU_CANVAS_WGSL.as_bytes()).into();
-        assert_eq!(
-            source_digest,
-            [
-                0xae, 0x1a, 0xa9, 0x70, 0xef, 0x1f, 0xf3, 0x92, 0x6f, 0x18, 0xed, 0xbb, 0xa5, 0xae,
-                0x51, 0x9c, 0x62, 0xff, 0xb3, 0x20, 0x36, 0x0e, 0xe3, 0x71, 0x55, 0x33, 0x02, 0xb1,
-                0x6b, 0x2b, 0xdb, 0x8b,
-            ],
-            "the local shader must stay byte-identical to the pinned exact-source fixture"
-        );
-        let payload = shader_payload();
-        let payload_digest: [u8; 32] = Sha256::digest(&payload).into();
-        assert_eq!(payload.len(), 743);
-        assert_eq!(
-            payload_digest,
-            [
-                0xc8, 0xb5, 0xc0, 0x0c, 0x48, 0xb1, 0x85, 0xec, 0xf3, 0xfb, 0xf2, 0x24, 0x69, 0xf0,
-                0xea, 0xa4, 0x0b, 0x08, 0x1b, 0xf7, 0xac, 0x5d, 0x66, 0xc5, 0xe7, 0xd7, 0x06, 0x02,
-                0x4c, 0x90, 0x87, 0x71,
-            ],
-            "the synthetic target-0/target-16 v3/allocator-v2 payload must match its construction"
-        );
-        let bytes = imported_file();
-
-        let (generic_initialization, generic_shader_count) =
-            import_and_draw(&bytes, NativeShaderImportAuthority::Denied);
-        assert_eq!(
-            generic_initialization.expect("generic exact import must remain script-safe"),
-            false,
-            "the exact runtime must leave a scripted drawable inert when its shader lacks native provenance"
-        );
-        assert_eq!(generic_shader_count, 0);
-
-        let (product_initialization, product_shader_count) =
-            import_and_draw(&bytes, NativeShaderImportAuthority::TrustedExporter);
-        assert!(
-            product_initialization
-                .expect("trusted product import must expose a working Shader object"),
-            "the exact artboard constructor must initialize the trusted scripted drawable"
-        );
-        assert_eq!(product_shader_count, 1);
-    }
-
     #[derive(Clone, Copy)]
     enum EmptySurfaceShaderMode {
         TrustedBeforeScript,
@@ -544,8 +328,7 @@ end
     }
 
     fn run_empty_surface_shader_probe(mode: EmptySurfaceShaderMode) -> (bool, usize) {
-        use nux_runtime::page_player::command_buffer::encode_commands;
-        use nux_runtime::page_player::{Command, CommandValue, ObjectRef};
+        use nux::engine::{NxcbBuilder, ObjectRef};
 
         let shader = shader_payload();
         let mut script = vec![0];
@@ -687,38 +470,33 @@ end
         );
 
         let kind = |name: &str| definition_by_name(name).expect("schema type").type_key.int;
-        let commands = [
-            Command::Create {
-                id: 1,
-                kind: kind("LayoutComponent"),
-                parent: Some(ObjectRef::Loaded(0)),
-                after: None,
-            },
-            Command::Create {
-                id: 2,
-                kind: kind("LayoutComponentStyle"),
-                parent: Some(ObjectRef::Id(1)),
-                after: None,
-            },
-            Command::Set {
-                object: ObjectRef::Id(1),
-                property: property_key("LayoutComponent", "styleId"),
-                value: CommandValue::Id(ObjectRef::Id(2)),
-            },
-            Command::Create {
-                id: 10,
-                kind: kind("ScriptedDrawable"),
-                parent: Some(ObjectRef::Id(1)),
-                after: Some(ObjectRef::Id(2)),
-            },
-            Command::Set {
-                object: ObjectRef::Id(10),
-                property: property_key("ScriptedDrawable", "scriptAssetId"),
-                value: CommandValue::Asset("ShaderProbe".to_owned()),
-            },
-        ];
+        let mut builder = NxcbBuilder::new();
+        builder
+            .create(1, kind("LayoutComponent"), Some(ObjectRef::Loaded(0)), None)
+            .create(
+                2,
+                kind("LayoutComponentStyle"),
+                Some(ObjectRef::Id(1)),
+                None,
+            )
+            .set_id(
+                ObjectRef::Id(1),
+                property_key("LayoutComponent", "styleId"),
+                ObjectRef::Id(2),
+            )
+            .create(
+                10,
+                kind("ScriptedDrawable"),
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(2)),
+            )
+            .set_asset(
+                ObjectRef::Id(10),
+                property_key("ScriptedDrawable", "scriptAssetId"),
+                "ShaderProbe",
+            );
         let mut driver = MountOnceDriver {
-            commands: Some(encode_commands(&commands).expect("encode ScriptedDrawable mount")),
+            commands: Some(builder.finish()),
             applied_status: None,
             applied_refusal: None,
             applied_reason: String::new(),
@@ -767,24 +545,15 @@ end
 
         let initialized = {
             let ab = unsafe { &*artboard };
-            if let Some(engine) = ab.occurrence.engine.as_ref() {
-                engine
-                    .borrow()
-                    .player
-                    .scene
-                    .scripts
-                    .has_initialized_script()
-            } else {
-                let instance = ab.occurrence.instance.borrow();
-                (0..instance.object_count())
-                    .filter_map(|index| instance.object_handle(index))
-                    .filter_map(|object| {
-                        object.with_downcast::<ScriptedDrawable, _>(|drawable| {
-                            drawable.scripted.self_ref() != 0
-                        })
-                    })
-                    .any(|initialized| initialized)
-            }
+            ab.occurrence
+                .engine
+                .as_ref()
+                .expect("engine occurrence")
+                .borrow()
+                .player
+                .scene
+                .scripts
+                .has_initialized_script()
         };
         assert_eq!(unsafe { crate::nux_player_free(player) }, NuxStatus::Ok);
         assert_eq!(

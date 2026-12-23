@@ -2,12 +2,11 @@
 //! the same retained factory, handle admission and deferred scene recording.
 
 use super::{
-    HandleKind, NuxCapiResult, NuxFile, NuxFileImportConfig, NuxPlayer, NuxStatus,
-    PendingHandlePublication, RendererDomain, RendererDomainBinding, enter_handle,
-    enter_occurrence, ffi_guard, ffi_guard_with_handle_result, ffi_guard_with_result,
-    publish_result, register_handle, remove_handle,
+    HandleKind, NuxCapiResult, NuxFile, NuxPlayer, NuxStatus, PendingHandlePublication,
+    RendererDomain, RendererDomainBinding, enter_handle, enter_occurrence, ffi_guard,
+    ffi_guard_with_handle_result, ffi_guard_with_result, publish_result, register_handle,
+    remove_handle,
 };
-use crate::asset_hooks::AssetUploadFactory;
 use nux::PersistentFactory;
 use nux::render_api::Mat2D;
 #[cfg(test)]
@@ -53,7 +52,7 @@ enum RenderDelivery {
 
 struct AndroidVulkanRendererState {
     pending: RefCell<Option<PendingPresentation>>,
-    factory: PersistentFactory<crate::asset_hooks::AssetFactory<AndroidVulkanFactory>>,
+    factory: PersistentFactory<AndroidVulkanFactory>,
     pixel_width: u32,
     pixel_height: u32,
 }
@@ -136,63 +135,6 @@ pub struct NuxAndroidVulkanRenderer {
     domain: Arc<RendererDomain>,
 }
 
-pub(crate) unsafe fn import_android_vulkan_file_with_authority(
-    renderer: *mut NuxAndroidVulkanRenderer,
-    bytes: *const u8,
-    len: usize,
-    config: *const NuxFileImportConfig,
-    out_file: *mut *mut NuxFile,
-    out_result: *mut *mut NuxCapiResult,
-    authority: super::NativeShaderImportAuthority,
-    program_adapter: Option<Arc<dyn nux::ScriptProgramAdapter>>,
-) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        let _renderer_call = match enter_handle(renderer, HandleKind::AndroidVulkanRenderer) {
-            Ok(guard) => guard,
-            Err(status) => {
-                if !out_result.is_null() {
-                    publish_result(out_result, status, "renderer handle is unavailable");
-                }
-                return status;
-            }
-        };
-        let Some(renderer) = (unsafe { renderer.as_ref() }) else {
-            if !out_result.is_null() {
-                publish_result(out_result, NuxStatus::NullArgument, "renderer is null");
-            }
-            return NuxStatus::NullArgument;
-        };
-        let state = match renderer.state.try_borrow() {
-            Ok(state) => state,
-            Err(_) => {
-                if !out_result.is_null() {
-                    publish_result(out_result, NuxStatus::ReentrantCall, "renderer is active");
-                }
-                return NuxStatus::ReentrantCall;
-            }
-        };
-        let factory = state.factory.clone();
-        let generation = renderer.domain.generation.load(Ordering::Relaxed);
-        drop(state);
-        unsafe {
-            super::asset_hooks::nux_file_import_configured_with_factory(
-                bytes,
-                len,
-                config,
-                out_file,
-                out_result,
-                factory,
-                RendererDomainBinding::AndroidVulkan {
-                    domain: Arc::clone(&renderer.domain),
-                    generation,
-                },
-                authority,
-                program_adapter,
-            )
-        }
-    })
-}
-
 /// Construct an empty CSS-mode file in this renderer's retained Vulkan factory
 /// domain, with one default artboard ("main") and one default state machine
 /// ("main") and without importing `.riv` scene bytes.
@@ -264,32 +206,6 @@ pub unsafe extern "C" fn nux_file_new_empty_android_vulkan(
             }
         }
     })
-}
-
-/// Imports a file into this renderer's retained factory domain. The returned
-/// file and every occurrence created from it remain bound to this exact Vulkan
-/// renderer generation.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_file_import_android_vulkan(
-    renderer: *mut NuxAndroidVulkanRenderer,
-    bytes: *const u8,
-    len: usize,
-    config: *const NuxFileImportConfig,
-    out_file: *mut *mut NuxFile,
-    out_result: *mut *mut NuxCapiResult,
-) -> NuxStatus {
-    unsafe {
-        import_android_vulkan_file_with_authority(
-            renderer,
-            bytes,
-            len,
-            config,
-            out_file,
-            out_result,
-            super::NativeShaderImportAuthority::Denied,
-            None,
-        )
-    }
 }
 
 /// Owned frame pixels returned by the Android Vulkan renderer.
@@ -512,9 +428,7 @@ fn create_android_vulkan_renderer(
                 NuxAndroidVulkanRenderer {
                     state: RefCell::new(AndroidVulkanRendererState {
                         pending: RefCell::new(None),
-                        factory: PersistentFactory::new(crate::asset_hooks::AssetFactory::new(
-                            AndroidVulkanFactory::new(factory),
-                        )),
+                        factory: PersistentFactory::new(AndroidVulkanFactory::new(factory)),
                         pixel_width,
                         pixel_height,
                     }),
@@ -1366,14 +1280,7 @@ mod tests {
             let mut file = ptr::null_mut();
             result = ptr::null_mut();
             assert_eq!(
-                nux_file_import_android_vulkan(
-                    renderer,
-                    bytes.as_ptr(),
-                    bytes.len(),
-                    &NuxFileImportConfig::default(),
-                    &mut file,
-                    &mut result
-                ),
+                nux_file_new_empty_android_vulkan(renderer, 4.0, 4.0, &mut file, &mut result),
                 NuxStatus::Ok
             );
             nux_capi_result_free(result);

@@ -51,61 +51,7 @@ pub(crate) fn scene_object_to_engine_ref(obj: &SceneObject) -> Option<EngineObje
     })
 }
 
-/// Check whether `.riv` bytes contain only constructs supported by `nux-riv-convert`
-/// and `nux-engine` (no retired ViewModels/DataBind/Listeners/KeyedRowHost/etc.).
-#[allow(dead_code)]
-pub(crate) fn can_import_riv_via_engine(bytes: &[u8]) -> bool {
-    let Ok(decoded) = nux_binary::read_runtime_file_with_scripting(bytes) else {
-        return false;
-    };
-    if decoded.artboards().is_empty() {
-        return false;
-    }
-    if !decoded.scripting_file_assets_with_contents().is_empty() {
-        // Keep embedded/external asset-hooked `.riv` tests on the legacy path until Stage 5e.
-        return false;
-    }
-    for obj_id in 0..decoded.object_count() {
-        let Some(obj) = decoded.object(obj_id) else {
-            continue;
-        };
-        let name = obj.type_name;
-        if name.starts_with("ViewModel")
-            || name.starts_with("DataBind")
-            || name.starts_with("DataConverter")
-            || name.starts_with("StateMachineListener")
-            || name.starts_with("Listener")
-            || name.starts_with("CustomProperty")
-            || name.starts_with("Text")
-            || matches!(
-                name,
-                "ArtboardComponentList"
-                    | "KeyedRowHost"
-                    | "KeyedRowArtboard"
-                    | "SemanticData"
-                    | "ScrollConstraint"
-                    | "LayoutCssStyle"
-                    | "LiveStep"
-                    | "LiveStepUnit"
-                    | "LiveFlight"
-                    | "Video"
-                    | "VideoAsset"
-                    | "ScriptAsset"
-                    | "ShaderAsset"
-                    | "ScriptedDrawable"
-                    | "ScriptedLayout"
-                    | "ScriptedPathEffect"
-                    | "ScriptedTransition"
-                    | "ScriptedInterpolator"
-            )
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// nux-engine file state backing `nux_file_new_empty*` and converted `.riv` files with zero
+/// nux-engine file state backing `nux_file_new_empty*` with zero
 /// `mechanical_port` objects.
 pub(crate) struct EngineFileBackend {
     pub(crate) engine: RefCell<EngineFile>,
@@ -128,34 +74,6 @@ impl EngineFileBackend {
             #[cfg(feature = "scripting")]
             script_host: Rc::new(RefCell::new(nux::EngineScriptHost::new())),
         })
-    }
-
-    pub(crate) fn from_riv_bytes(
-        bytes: &[u8],
-        mut factory: Box<dyn Factory>,
-    ) -> Result<(Self, nux::riv_convert::ConvertedRiv), String> {
-        let (mut engine, converted) = nux::riv_convert::convert_riv_to_engine_file(
-            bytes,
-            &nux::riv_convert::ConvertOptions::default(),
-        )
-        .map_err(|err| err.to_string())?;
-        for asset in &converted.assets {
-            if asset.type_name == "ImageAsset"
-                && let Some(img_bytes) = asset.bytes.as_deref()
-                && let Ok(img) = factory.decode_image(img_bytes)
-            {
-                engine.register_image_with_id(asset.asset_id, &asset.name, Rc::from(img));
-            }
-        }
-        Ok((
-            Self {
-                engine: RefCell::new(engine),
-                factory: Rc::new(RefCell::new(factory)),
-                #[cfg(feature = "scripting")]
-                script_host: Rc::new(RefCell::new(nux::EngineScriptHost::new())),
-            },
-            converted,
-        ))
     }
 
     pub(crate) fn register_font(&self, name: &str, bytes: &[u8]) -> Result<(u32, bool), NuxStatus> {

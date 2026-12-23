@@ -99,11 +99,11 @@ EXPECTED_FILES = (
     "jniLibs/x86_64/libnux_capi.so",
 )
 CONTRACT_INPUTS = (
-    "crates/nux-capi/abi-layout-v4.json",
-    "crates/nux-capi/exports-v4-android-authored-wgsl-extension.txt",
-    "crates/nux-capi/exports-v4-android-vulkan-extension.txt",
-    "crates/nux-capi/exports-v4-apple-metal-extension.txt",
-    "crates/nux-capi/exports-v4-portable.txt",
+    "crates/nux-capi/abi-layout-v5.json",
+    "crates/nux-capi/exports-v5-android-authored-wgsl-extension.txt",
+    "crates/nux-capi/exports-v5-android-vulkan-extension.txt",
+    "crates/nux-capi/exports-v5-apple-metal-extension.txt",
+    "crates/nux-capi/exports-v5-portable.txt",
     "crates/nux-capi/include/nux_capi.generated.h",
     "crates/nux-machine-capi/exports-v1-machine.txt",
     "crates/nux-machine-capi/include/nux_machine.h",
@@ -826,7 +826,7 @@ def validate_metadata(
     if value["buildInputsHash"] != build_inputs_hash:
         raise ContractError("Android metadata has the wrong build-input hash")
     if value["contractFingerprint"] != fingerprint:
-        raise ContractError("Android metadata has the wrong ABI-v4 contract fingerprint")
+        raise ContractError("Android metadata has the wrong ABI-v5 contract fingerprint")
 
     android = require_exact_keys(
         value["android"], {"abis", "apiLevel", "features", "rustTargets"}, "Android target metadata"
@@ -858,25 +858,25 @@ def validate_metadata(
 
 def export_partitions(repo_root: pathlib.Path) -> dict[str, list[str]]:
     paths = {
-        "androidAuthoredWgsl": "crates/nux-capi/exports-v4-android-authored-wgsl-extension.txt",
-        "androidVulkan": "crates/nux-capi/exports-v4-android-vulkan-extension.txt",
-        "appleMetal": "crates/nux-capi/exports-v4-apple-metal-extension.txt",
+        "androidAuthoredWgsl": "crates/nux-capi/exports-v5-android-authored-wgsl-extension.txt",
+        "androidVulkan": "crates/nux-capi/exports-v5-android-vulkan-extension.txt",
+        "appleMetal": "crates/nux-capi/exports-v5-apple-metal-extension.txt",
         "machine": "crates/nux-machine-capi/exports-v1-machine.txt",
-        "portable": "crates/nux-capi/exports-v4-portable.txt",
+        "portable": "crates/nux-capi/exports-v5-portable.txt",
     }
     partitions: dict[str, list[str]] = {}
     owners: dict[str, str] = {}
     for name, relative in paths.items():
         lines = (repo_root / relative).read_text(encoding="utf-8").splitlines()
         if not lines or lines != sorted(set(lines)):
-            raise ContractError(f"ABI-v4 export partition {name} is not unique and sorted")
+            raise ContractError(f"ABI-v5 export partition {name} is not unique and sorted")
         if any(re.fullmatch(r"nux_[a-z0-9_]+", symbol) is None for symbol in lines):
-            raise ContractError(f"ABI-v4 export partition {name} has a malformed symbol")
+            raise ContractError(f"ABI-v5 export partition {name} has a malformed symbol")
         for symbol in lines:
             previous = owners.get(symbol)
             if previous is not None and {previous, name} != {"appleMetal", "androidVulkan"}:
                 raise ContractError(
-                    f"ABI-v4 export partition overlap: {symbol} belongs to {previous} and {name}"
+                    f"ABI-v5 export partition overlap: {symbol} belongs to {previous} and {name}"
                 )
             owners.setdefault(symbol, name)
         partitions[name] = lines
@@ -908,7 +908,7 @@ def public_structs(header: str) -> dict[str, list[str]]:
             fields.append(match.group(1))
         structs[name] = fields
     if not structs:
-        raise ContractError("ABI-v4 header declares no public value structs")
+        raise ContractError("ABI-v5 header declares no public value structs")
     return structs
 
 
@@ -922,26 +922,26 @@ def layout_assertions(
     if not set(selected_structs).issubset(structs):
         raise ContractError("selected Android header contains an unknown value struct")
     document = require_exact_keys(
-        oracle, {"schemaVersion", "dataModel", "types"}, "ABI-v4 layout oracle"
+        oracle, {"schemaVersion", "dataModel", "types"}, "ABI-v5 layout oracle"
     )
     if document["schemaVersion"] != 1 or document["dataModel"] not in {
         "apple-lp64",
         "android-lp64",
         "lp64",
     }:
-        raise ContractError("ABI-v4 layout oracle must describe schema-1 LP64")
+        raise ContractError("ABI-v5 layout oracle must describe schema-1 LP64")
     records = document["types"]
     if not isinstance(records, list) or not records:
-        raise ContractError("ABI-v4 layout oracle contains no type records")
+        raise ContractError("ABI-v5 layout oracle contains no type records")
     names = [record.get("name") for record in records if isinstance(record, dict)]
     if names != sorted(set(names)) or set(names) != set(structs):
         raise ContractError(
-            "ABI-v4 layout oracle type set differs from the generated header"
+            "ABI-v5 layout oracle type set differs from the generated header"
         )
     lines = ["#include <stddef.h>", '#include "nux_capi.generated.h"']
     for record in records:
         item = require_exact_keys(
-            record, {"alignment", "fields", "name", "size"}, "ABI-v4 layout type"
+            record, {"alignment", "fields", "name", "size"}, "ABI-v5 layout type"
         )
         name = item["name"]
         if (
@@ -950,22 +950,22 @@ def layout_assertions(
             or not isinstance(item["alignment"], int)
             or item["alignment"] <= 0
         ):
-            raise ContractError(f"ABI-v4 layout type {name} has invalid size/alignment")
+            raise ContractError(f"ABI-v5 layout type {name} has invalid size/alignment")
         fields = item["fields"]
         if not isinstance(fields, list):
-            raise ContractError(f"ABI-v4 layout type {name} fields must be a list")
+            raise ContractError(f"ABI-v5 layout type {name} fields must be a list")
         field_names: list[str] = []
         for field in fields:
-            value = require_exact_keys(field, {"name", "offset"}, "ABI-v4 layout field")
+            value = require_exact_keys(field, {"name", "offset"}, "ABI-v5 layout field")
             if (
                 not isinstance(value["name"], str)
                 or not isinstance(value["offset"], int)
                 or value["offset"] < 0
             ):
-                raise ContractError(f"ABI-v4 layout field for {name} is malformed")
+                raise ContractError(f"ABI-v5 layout field for {name} is malformed")
             field_names.append(value["name"])
         if field_names != structs[name] or len(field_names) != len(set(field_names)):
-            raise ContractError(f"ABI-v4 layout fields differ for {name}")
+            raise ContractError(f"ABI-v5 layout fields differ for {name}")
         if name not in selected_structs:
             continue
         if selected_structs[name] != field_names:
@@ -985,14 +985,14 @@ def layout_assertions(
 def validate_headers(
     raw_header: str, selected_header: str, partitions: dict[str, list[str]]
 ) -> set[str]:
-    if re.search(r"^#define\s+NUX_CAPI_ABI_VERSION\s+4(?:[uU])?\s*$", raw_header, re.MULTILINE) is None:
-        raise ContractError("packaged header is not ABI version 4")
+    if re.search(r"^#define\s+NUX_CAPI_ABI_VERSION\s+5(?:[uU])?\s*$", raw_header, re.MULTILINE) is None:
+        raise ContractError("packaged header is not ABI version 5")
     capi_partition_names = ("portable", "appleMetal", "androidVulkan", "androidAuthoredWgsl")
     full_expected = set().union(*(set(partitions[name]) for name in capi_partition_names if name in partitions))
     full_actual = symbols_from_header(raw_header)
     if full_actual != full_expected:
         raise ContractError(
-            "packaged ABI-v4 header differs from the full export inventory: "
+            "packaged ABI-v5 header differs from the full export inventory: "
             f"missing={sorted(full_expected - full_actual)}, extra={sorted(full_actual - full_expected)}"
         )
     android_expected = set(partitions["portable"]) | set(partitions["androidVulkan"]) | set(
@@ -1001,7 +1001,7 @@ def validate_headers(
     selected_actual = symbols_from_header(selected_header)
     if selected_actual != android_expected:
         raise ContractError(
-            "Android-selected ABI-v4 header differs from the artifact export union: "
+            "Android-selected ABI-v5 header differs from the artifact export union: "
             f"missing={sorted(android_expected - selected_actual)}, "
             f"extra={sorted(selected_actual - android_expected)}"
         )
@@ -1548,7 +1548,7 @@ def verify_artifact(
     contents = validate_zip(archive)
     committed_header = (repo_root / "crates/nux-capi/include/nux_capi.generated.h").read_bytes()
     if contents["include/nux_capi.generated.h"] != committed_header:
-        raise ContractError("packaged ABI-v4 header differs byte-for-byte from its source")
+        raise ContractError("packaged ABI-v5 header differs byte-for-byte from its source")
     committed_machine_header = (repo_root / "crates/nux-machine-capi/include/nux_machine.h").read_bytes()
     if contents["include/nux_machine.h"] != committed_machine_header:
         raise ContractError("packaged nux_machine.h differs byte-for-byte from its source")
@@ -1637,7 +1637,7 @@ def verify_artifact(
             layout_assertions(
                 packaged_header.read_text(encoding="utf-8"),
                 json.loads(
-                    (repo_root / "crates/nux-capi/abi-layout-v4.json").read_text(
+                    (repo_root / "crates/nux-capi/abi-layout-v5.json").read_text(
                         encoding="utf-8"
                     )
                 ),
@@ -1658,7 +1658,7 @@ def verify_artifact(
                 "-fsyntax-only",
                 str(layout_source),
             ],
-            "ABI-v4 Android LP64 layout verification",
+            "ABI-v5 Android LP64 layout verification",
         )
 
         load_segment_outputs: dict[str, str] = {}
@@ -1729,7 +1729,7 @@ def verify_artifact(
             )
             if exported != expected_exports:
                 raise ContractError(
-                    f"{abi} nux-capi exports differ from ABI-v4 Android union: "
+                    f"{abi} nux-capi exports differ from ABI-v5 Android union: "
                     f"missing={sorted(expected_exports - exported)}, "
                     f"extra={sorted(exported - expected_exports)}"
                 )
@@ -1931,7 +1931,7 @@ def main(arguments: Sequence[str]) -> int:
                 else None
             ),
         )
-        print("NuxAndroid.zip satisfies the immutable ABI-v4 Android contract")
+        print("NuxAndroid.zip satisfies the immutable ABI-v5 Android contract")
     elif parsed.command == "compiler-free":
         validate_compiler_free(parsed.nm_output.read_text(encoding="utf-8"))
     return 0

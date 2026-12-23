@@ -2,36 +2,20 @@
     clippy::arithmetic_side_effects,
     clippy::field_reassign_with_default,
     clippy::unwrap_used,
-    reason = "lifecycle tests deliberately mutate caller-owned ABI prefixes and use bounded fixture counters"
+    reason = "lifecycle tests deliberately mutate caller-owned ABI prefixes and use bounded counters"
 )]
 
 use nux_capi::*;
-use std::ffi::{CString, c_void};
-use std::path::PathBuf;
+use std::ffi::c_void;
 
-const SMI_FIXTURE: &str = "smi_test.riv";
-const SMI_ARTBOARD: usize = 1;
-
-fn fixture_bytes(name: &str) -> Vec<u8> {
-    let fixture = PathBuf::from(
-        std::env::var_os("NUX_RUNTIME_DIR")
-            .or_else(|| std::env::var_os("RIVE_RUNTIME_DIR"))
-            .unwrap_or_else(|| "/Users/levi/dev/oss/rive-runtime".into()),
-    )
-    .join("tests/unit_tests/assets")
-    .join(name);
-    std::fs::read(fixture).expect("read fixture")
+fn new_empty() -> *mut NuxFile {
+    new_empty_with_callbacks(&NuxRenderCallbacks::default())
 }
 
-fn import(name: &str) -> *mut NuxFile {
-    import_with_callbacks(name, &NuxRenderCallbacks::default())
-}
-
-fn import_with_callbacks(name: &str, callbacks: &NuxRenderCallbacks) -> *mut NuxFile {
-    let bytes = fixture_bytes(name);
+fn new_empty_with_callbacks(callbacks: &NuxRenderCallbacks) -> *mut NuxFile {
     let mut file = std::ptr::null_mut();
     assert_eq!(
-        unsafe { nux_file_import(bytes.as_ptr(), bytes.len(), callbacks, &mut file) },
+        unsafe { nux_file_new_empty(320.0, 240.0, callbacks, &mut file) },
         NuxStatus::Ok
     );
     file
@@ -69,42 +53,34 @@ fn player_info(player: *mut NuxPlayer) -> NuxPlayerInfo {
 
 #[test]
 fn exact_selectors_have_no_case_or_kind_fallback_and_copy_player_metadata() {
-    let file = import(SMI_FIXTURE);
+    let file = new_empty();
 
     let mut named_artboard = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            nux_artboard_instance_new_named(file, view("artboard to nest"), &mut named_artboard)
-        },
+        unsafe { nux_artboard_instance_new_named(file, view("main"), &mut named_artboard) },
         NuxStatus::Ok
     );
     unsafe { nux_artboard_instance_free(named_artboard) };
     assert_eq!(
-        unsafe {
-            nux_artboard_instance_new_named(file, view("Artboard To Nest"), &mut named_artboard)
-        },
+        unsafe { nux_artboard_instance_new_named(file, view("Main"), &mut named_artboard) },
         NuxStatus::NotFound
     );
     assert!(named_artboard.is_null());
 
-    let instance = artboard(file, SMI_ARTBOARD);
+    let instance = artboard(file, 0);
     let mut state_player = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            nux_player_new_state_machine_named(instance, view("State Machine 1"), &mut state_player)
-        },
+        unsafe { nux_player_new_state_machine_named(instance, view("main"), &mut state_player) },
         NuxStatus::Ok
     );
     let info = player_info(state_player);
     assert_eq!(info.kind, NuxPlayerKind::StateMachine);
     assert_eq!(info.index, 0);
-    assert_eq!(owned(info.name), "State Machine 1");
+    assert_eq!(owned(info.name), "main");
 
     let mut missing = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            nux_player_new_state_machine_named(instance, view("state machine 1"), &mut missing)
-        },
+        unsafe { nux_player_new_state_machine_named(instance, view("Main"), &mut missing) },
         NuxStatus::NotFound
     );
     assert!(missing.is_null());
@@ -112,23 +88,10 @@ fn exact_selectors_have_no_case_or_kind_fallback_and_copy_player_metadata() {
         unsafe { nux_player_new_state_machine_named(instance, view(""), &mut missing) },
         NuxStatus::NotFound
     );
-
-    let mut animation_player = std::ptr::null_mut();
-    let mut animation_name = NuxStringView::default();
     assert_eq!(
-        unsafe { nux_file_artboard_animation_name(file, SMI_ARTBOARD, 0, &mut animation_name) },
-        NuxStatus::Ok
+        unsafe { nux_player_new_linear_animation_named(instance, view("Timeline 1"), &mut missing) },
+        NuxStatus::NotFound
     );
-    assert_eq!(
-        unsafe {
-            nux_player_new_linear_animation_named(instance, animation_name, &mut animation_player)
-        },
-        NuxStatus::Ok
-    );
-    let info = player_info(animation_player);
-    assert_eq!(info.kind, NuxPlayerKind::LinearAnimation);
-    assert_eq!(info.index, 0);
-    assert_eq!(owned(info.name), "Timeline 1");
 
     let mut static_player = std::ptr::null_mut();
     assert_eq!(
@@ -153,36 +116,9 @@ fn exact_selectors_have_no_case_or_kind_fallback_and_copy_player_metadata() {
     unsafe {
         nux_player_free(default_player);
         nux_player_free(static_player);
-        nux_player_free(animation_player);
         nux_player_free(state_player);
         nux_artboard_instance_free(instance);
         nux_file_free(file);
-    }
-}
-
-#[test]
-fn default_selection_matches_authored_then_valid_fallback_order() {
-    for (fixture, index, expected_kind) in [
-        // Authored valid default state machine.
-        (SMI_FIXTURE, SMI_ARTBOARD, NuxPlayerKind::StateMachine),
-        // Exact runtime import can instantiate its index-zero state machine.
-        ("shapetest.riv", 0, NuxPlayerKind::StateMachine),
-        // No state machines; linear-animation zero is selected.
-        ("circle_clips.riv", 0, NuxPlayerKind::LinearAnimation),
-    ] {
-        let file = import(fixture);
-        let instance = artboard(file, index);
-        let mut player = std::ptr::null_mut();
-        assert_eq!(
-            unsafe { nux_player_new_default(instance, &mut player) },
-            NuxStatus::Ok
-        );
-        assert_eq!(player_info(player).kind, expected_kind, "fixture {fixture}");
-        unsafe {
-            nux_player_free(player);
-            nux_artboard_instance_free(instance);
-            nux_file_free(file);
-        }
     }
 }
 
@@ -229,14 +165,12 @@ fn player_retains_artboard_file_and_renderer_binding_until_last_owner() {
         release_render_shader: Some(release_object),
         ..NuxRenderCallbacks::default()
     };
-    let file = import_with_callbacks(SMI_FIXTURE, &callbacks);
-    let instance = artboard(file, SMI_ARTBOARD);
+    let file = new_empty_with_callbacks(&callbacks);
+    let instance = artboard(file, 0);
     assert_eq!(
         unsafe { nux_artboard_instance_draw(instance) },
         NuxStatus::Ok
     );
-    assert!(state.made > 0);
-    let released_after_draw = state.released;
 
     let mut player = std::ptr::null_mut();
     assert_eq!(
@@ -248,29 +182,15 @@ fn player_retains_artboard_file_and_renderer_binding_until_last_owner() {
         unsafe { nux_artboard_instance_free(instance) },
         NuxStatus::Ok
     );
-    assert_eq!(
-        state.released, released_after_draw,
-        "player retains renderer-created objects"
-    );
     assert_eq!(player_info(player).kind, NuxPlayerKind::StateMachine);
     assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
     assert_eq!(state.made, state.released);
 }
 
 #[test]
-fn wrong_thread_wrong_kind_and_wrong_origin_are_stable_errors() {
-    let file = import(SMI_FIXTURE);
-    let first = artboard(file, SMI_ARTBOARD);
-    let second = artboard(file, SMI_ARTBOARD);
-    let mut machine = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { nux_state_machine_instance_new(first, 0, &mut machine) },
-        NuxStatus::Ok
-    );
-    assert_eq!(
-        unsafe { nux_state_machine_instance_advance(second, machine, 0.0, std::ptr::null_mut()) },
-        NuxStatus::HandleMismatch
-    );
+fn wrong_thread_and_wrong_kind_are_stable_errors() {
+    let file = new_empty();
+    let first = artboard(file, 0);
     assert_eq!(
         unsafe { nux_artboard_instance_advance(file.cast(), 0.0, std::ptr::null_mut()) },
         NuxStatus::HandleMismatch
@@ -294,10 +214,9 @@ fn wrong_thread_wrong_kind_and_wrong_origin_are_stable_errors() {
         unsafe { nux_file_artboard_count(file, &mut count) },
         NuxStatus::Ok
     );
+    assert_eq!(count, 1);
 
     unsafe {
-        nux_state_machine_instance_free(machine);
-        nux_artboard_instance_free(second);
         nux_artboard_instance_free(first);
         nux_file_free(file);
     }
@@ -305,14 +224,9 @@ fn wrong_thread_wrong_kind_and_wrong_origin_are_stable_errors() {
 
 #[test]
 fn scene_operations_reject_foreign_threads_without_consuming_handles() {
-    let file = import(SMI_FIXTURE);
-    let instance = artboard(file, SMI_ARTBOARD);
-    let mut machine = std::ptr::null_mut();
+    let file = new_empty();
+    let instance = artboard(file, 0);
     let mut player = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { nux_state_machine_instance_new(instance, 0, &mut machine) },
-        NuxStatus::Ok
-    );
     assert_eq!(
         unsafe { nux_player_new_default(instance, &mut player) },
         NuxStatus::Ok
@@ -320,17 +234,11 @@ fn scene_operations_reject_foreign_threads_without_consuming_handles() {
 
     // Keep all owners alive until the foreign caller finishes. Only the opaque
     // addresses cross threads; the ABI must reject them before dereferencing.
-    let addresses = [
-        file as usize,
-        instance as usize,
-        machine as usize,
-        player as usize,
-    ];
+    let addresses = [file as usize, instance as usize, player as usize];
     std::thread::spawn(move || unsafe {
-        let [file, instance, machine, player] = addresses;
+        let [file, instance, player] = addresses;
         let file = file as *mut NuxFile;
         let instance = instance as *mut NuxArtboardInstance;
-        let machine = machine as *mut NuxStateMachineInstance;
         let player = player as *mut NuxPlayer;
         let mut name = NuxStringView::default();
         let mut count = 99;
@@ -340,30 +248,25 @@ fn scene_operations_reject_foreign_threads_without_consuming_handles() {
         let mut info = NuxPlayerInfo::default();
         let mut focus = NuxPlayerFocusState::default();
         let mut changed = true;
-        let input = CString::new("bool").unwrap();
         let statuses = [
-            nux_file_artboard_name(file, SMI_ARTBOARD, &mut name),
-            nux_file_artboard_state_machine_count(file, SMI_ARTBOARD, &mut count),
-            nux_file_artboard_state_machine_name(file, SMI_ARTBOARD, 0, &mut name),
-            nux_artboard_instance_new(file, SMI_ARTBOARD, &mut new_artboard),
+            nux_file_artboard_name(file, 0, &mut name),
+            nux_file_artboard_state_machine_count(file, 0, &mut count),
+            nux_file_artboard_state_machine_name(file, 0, 0, &mut name),
+            nux_artboard_instance_new(file, 0, &mut new_artboard),
             nux_artboard_instance_advance(instance, 0.0, &mut changed),
             nux_artboard_instance_draw(instance),
             nux_state_machine_instance_new(instance, 0, &mut new_machine),
             nux_state_machine_instance_new_default(instance, &mut new_machine),
             nux_player_new_default(instance, &mut new_player),
-            nux_player_new_state_machine_named(instance, view("State Machine 1"), &mut new_player),
+            nux_player_new_state_machine_named(instance, view("unused"), &mut new_player),
             nux_player_new_linear_animation_named(instance, view("unused"), &mut new_player),
             nux_player_info(player, &mut info),
             nux_player_focus_state(player, &mut focus),
-            nux_state_machine_instance_set_bool(machine, input.as_ptr(), true),
-            nux_state_machine_instance_advance(instance, machine, 0.0, &mut changed),
-            nux_state_machine_instance_pointer_move(instance, machine, 0.0, 0.0, &mut changed),
             nux_player_free(player),
-            nux_state_machine_instance_free(machine),
             nux_artboard_instance_free(instance),
             nux_file_free(file),
         ];
-        assert_eq!(statuses, [NuxStatus::WrongThread; 20]);
+        assert_eq!(statuses, [NuxStatus::WrongThread; 16]);
         assert!(name.data.is_null());
         assert_eq!(count, 0);
         assert!(!changed);
@@ -394,39 +297,10 @@ fn scene_operations_reject_foreign_threads_without_consuming_handles() {
     );
     assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
     assert_eq!(
-        unsafe { nux_state_machine_instance_free(machine) },
-        NuxStatus::Ok
-    );
-    assert_eq!(
         unsafe { nux_artboard_instance_free(instance) },
         NuxStatus::Ok
     );
     assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
-}
-
-#[test]
-fn standalone_state_machine_survives_file_and_artboard_handle_release() {
-    let file = import(SMI_FIXTURE);
-    let instance = artboard(file, SMI_ARTBOARD);
-    let mut machine = std::ptr::null_mut();
-    assert_eq!(
-        unsafe { nux_state_machine_instance_new(instance, 0, &mut machine) },
-        NuxStatus::Ok
-    );
-    assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
-    assert_eq!(
-        unsafe { nux_artboard_instance_free(instance) },
-        NuxStatus::Ok
-    );
-    let bool_name = CString::new("bool").unwrap();
-    assert_eq!(
-        unsafe { nux_state_machine_instance_set_bool(machine, bool_name.as_ptr(), true) },
-        NuxStatus::Ok
-    );
-    assert_eq!(
-        unsafe { nux_state_machine_instance_free(machine) },
-        NuxStatus::Ok
-    );
 }
 
 #[repr(C)]
@@ -454,8 +328,8 @@ fn versioned_structs_reject_short_prefixes_and_preserve_larger_tails() {
     );
     assert_eq!(large_runtime.canary, 0xA11C_E5AA_D15C_A11C);
 
-    let file = import(SMI_FIXTURE);
-    let instance = artboard(file, SMI_ARTBOARD);
+    let file = new_empty();
+    let instance = artboard(file, 0);
     let mut player = std::ptr::null_mut();
     assert_eq!(
         unsafe { nux_player_new_static(instance, &mut player) },
@@ -478,19 +352,11 @@ fn versioned_structs_reject_short_prefixes_and_preserve_larger_tails() {
     );
     assert_eq!(large_player.canary, 0xBADC_0FFE_E0DD_F00D);
 
-    let bytes = fixture_bytes(SMI_FIXTURE);
     let mut short_callbacks = NuxRenderCallbacks::default();
     short_callbacks.struct_size = 0;
     let mut short_file = std::ptr::dangling_mut();
     assert_eq!(
-        unsafe {
-            nux_file_import(
-                bytes.as_ptr(),
-                bytes.len(),
-                &short_callbacks,
-                &mut short_file,
-            )
-        },
+        unsafe { nux_file_new_empty(320.0, 240.0, &short_callbacks, &mut short_file) },
         NuxStatus::InvalidStructSize
     );
     assert!(short_file.is_null());
@@ -501,14 +367,7 @@ fn versioned_structs_reject_short_prefixes_and_preserve_larger_tails() {
     large_callbacks.value.struct_size = std::mem::size_of_val(&large_callbacks) as u32;
     let mut large_file = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            nux_file_import(
-                bytes.as_ptr(),
-                bytes.len(),
-                &large_callbacks.value,
-                &mut large_file,
-            )
-        },
+        unsafe { nux_file_new_empty(320.0, 240.0, &large_callbacks.value, &mut large_file) },
         NuxStatus::Ok
     );
     assert_eq!(large_callbacks.canary, 0x1234_5678_9ABC_DEF0);
@@ -521,42 +380,38 @@ fn versioned_structs_reject_short_prefixes_and_preserve_larger_tails() {
 }
 
 #[test]
-fn owned_results_cover_import_and_selection_errors() {
-    let mut file = std::ptr::dangling_mut();
+fn owned_results_cover_selection_errors() {
+    let file = new_empty();
+    let mut missing_artboard = std::ptr::dangling_mut();
     let mut result = std::ptr::null_mut();
-    let invalid = b"not a rive file";
-    let callbacks = NuxRenderCallbacks::default();
     assert_eq!(
         unsafe {
-            nux_file_import_with_result(
-                invalid.as_ptr(),
-                invalid.len(),
-                &callbacks,
-                &mut file,
+            nux_artboard_instance_new_named_with_result(
+                file,
+                view("missing"),
+                &mut missing_artboard,
                 &mut result,
             )
         },
-        NuxStatus::ImportError
+        NuxStatus::NotFound
     );
-    assert!(file.is_null());
+    assert!(missing_artboard.is_null());
     let mut result_status = NuxStatus::Ok;
     assert_eq!(
         unsafe { nux_capi_result_status(result, &mut result_status) },
         NuxStatus::Ok
     );
-    assert_eq!(result_status, NuxStatus::ImportError);
+    assert_eq!(result_status, NuxStatus::NotFound);
     let mut diagnostic = NuxCapiDiagnosticView::default();
     assert_eq!(
         unsafe { nux_capi_result_diagnostic(result, &mut diagnostic) },
         NuxStatus::Ok
     );
-    assert_eq!(diagnostic.status, NuxStatus::ImportError);
-    assert_eq!(owned(diagnostic.code), "nux_capi.import_error");
+    assert_eq!(diagnostic.status, NuxStatus::NotFound);
     assert!(!owned(diagnostic.message).is_empty());
     unsafe { nux_capi_result_free(result) };
 
-    let file = import(SMI_FIXTURE);
-    let instance = artboard(file, SMI_ARTBOARD);
+    let instance = artboard(file, 0);
     let mut player = std::ptr::dangling_mut();
     let mut result = std::ptr::null_mut();
     assert_eq!(
@@ -585,16 +440,14 @@ fn owned_results_cover_import_and_selection_errors() {
 
 #[test]
 fn result_bearing_apis_reject_aliased_output_slots_before_publication() {
-    let bytes = fixture_bytes(SMI_FIXTURE);
-    let callbacks = NuxRenderCallbacks::default();
+    let file = new_empty();
     let mut shared_slot: *mut c_void = std::ptr::dangling_mut();
     let shared_slot_pointer = &mut shared_slot as *mut *mut c_void;
     assert_eq!(
         unsafe {
-            nux_file_import_with_result(
-                bytes.as_ptr(),
-                bytes.len(),
-                &callbacks,
+            nux_artboard_instance_new_named_with_result(
+                file,
+                view("main"),
                 shared_slot_pointer.cast(),
                 shared_slot_pointer.cast(),
             )
@@ -603,8 +456,7 @@ fn result_bearing_apis_reject_aliased_output_slots_before_publication() {
     );
     assert!(shared_slot.is_null());
 
-    let file = import(SMI_FIXTURE);
-    let instance = artboard(file, SMI_ARTBOARD);
+    let instance = artboard(file, 0);
     shared_slot = std::ptr::dangling_mut();
     assert_eq!(
         unsafe {
@@ -652,6 +504,75 @@ unsafe extern "C" fn count_save(user_data: *mut c_void) {
     unsafe { *user_data.cast::<usize>() += 1 };
 }
 
+fn populate_solid_rect(instance: *mut NuxArtboardInstance) {
+    use nux::engine::ObjectRef;
+    use nux::engine::nxcb::NxcbBuilder;
+    use nux::engine::shape::{
+        PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_RECTANGLE,
+        TYPE_SHAPE, TYPE_SOLID_COLOR,
+    };
+
+    unsafe extern "C" fn drive(
+        context: *mut c_void,
+        round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let applied = unsafe { &mut *context.cast::<bool>() };
+        if unsafe { (*round).index } != 0 || *applied {
+            return NuxStatus::Ok;
+        }
+        *applied = true;
+        let mut b = NxcbBuilder::new();
+        b.create(1, 409, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_RECTANGLE, Some(ObjectRef::Id(2)), None)
+            .set_number(ObjectRef::Id(3), PROP_PATH_WIDTH, 80.0)
+            .set_number(ObjectRef::Id(3), PROP_PATH_HEIGHT, 40.0)
+            .create(4, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(5, TYPE_SOLID_COLOR, Some(ObjectRef::Id(4)), None)
+            .set_color(ObjectRef::Id(5), PROP_SOLID_COLOR_VALUE, 0xff11_2233);
+        let bytes = b.finish();
+        let mut root: NuxSceneObject = unsafe { std::mem::zeroed() };
+        root.struct_size = std::mem::size_of::<NuxSceneObject>() as u32;
+        root.object_kind = NUX_SCENE_COMMAND_OBJECT_LOADED;
+        root.local_id = 0;
+        let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+        outcome.struct_size = std::mem::size_of::<NuxSceneCommandOutcome>() as u32;
+        unsafe {
+            nux_scene_writer_apply_commands(writer, &root, bytes.as_ptr(), bytes.len(), &mut outcome)
+        }
+    }
+
+    let mut player: *mut NuxPlayer = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_new_static(instance, &mut player) },
+        NuxStatus::Ok
+    );
+    let mut applied = false;
+    let driver = NuxPlayerDriver {
+        struct_size: std::mem::size_of::<NuxPlayerDriver>() as u32,
+        context: std::ptr::from_mut(&mut applied).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    assert_eq!(
+        unsafe { nux_player_driver_set(player, &driver) },
+        NuxStatus::Ok
+    );
+    let mut step_result: *mut NuxPlayerStepResult = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_step(player, &NuxPlayerStep::default(), &mut step_result) },
+        NuxStatus::Ok
+    );
+    assert_eq!(
+        unsafe { nux_player_step_result_free(step_result) },
+        NuxStatus::Ok
+    );
+    assert_eq!(unsafe { nux_player_driver_clear(player) }, NuxStatus::Ok);
+    assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+    assert!(applied);
+}
+
 #[test]
 fn sibling_visual_occurrences_bind_distinct_callback_contexts_independently() {
     let mut first_saves = 0usize;
@@ -666,10 +587,12 @@ fn sibling_visual_occurrences_bind_distinct_callback_contexts_independently() {
         save: Some(count_save),
         ..NuxRenderCallbacks::default()
     };
-    let first_file = import_with_callbacks(SMI_FIXTURE, &first_callbacks);
-    let second_file = import_with_callbacks(SMI_FIXTURE, &second_callbacks);
-    let first = artboard(first_file, SMI_ARTBOARD);
-    let second = artboard(second_file, SMI_ARTBOARD);
+    let first_file = new_empty_with_callbacks(&first_callbacks);
+    let second_file = new_empty_with_callbacks(&second_callbacks);
+    let first = artboard(first_file, 0);
+    let second = artboard(second_file, 0);
+    populate_solid_rect(first);
+    populate_solid_rect(second);
 
     assert_eq!(
         unsafe { nux_artboard_instance_advance(first, 0.0, std::ptr::null_mut()) },
@@ -694,7 +617,7 @@ fn sibling_visual_occurrences_bind_distinct_callback_contexts_independently() {
 }
 
 #[test]
-fn callback_time_free_is_rejected_under_the_immutable_import_binding() {
+fn callback_time_free_is_rejected_under_the_immutable_creation_binding() {
     let mut state = ReentrantFree {
         instance: std::ptr::null_mut(),
         status: NuxStatus::Ok,
@@ -707,8 +630,9 @@ fn callback_time_free_is_rejected_under_the_immutable_import_binding() {
         save: Some(reentrant_save),
         ..NuxRenderCallbacks::default()
     };
-    let file = import_with_callbacks(SMI_FIXTURE, &callbacks);
-    let instance = artboard(file, SMI_ARTBOARD);
+    let file = new_empty_with_callbacks(&callbacks);
+    let instance = artboard(file, 0);
+    populate_solid_rect(instance);
     state.instance = instance;
     assert_eq!(
         unsafe { nux_artboard_instance_advance(instance, 0.0, std::ptr::null_mut()) },
@@ -753,15 +677,11 @@ fn free_null_is_ok_and_immediate_double_free_is_best_effort_rejected() {
         NuxStatus::Ok
     );
     assert_eq!(
-        unsafe { nux_view_model_instance_free(std::ptr::null_mut()) },
-        NuxStatus::Ok
-    );
-    assert_eq!(
         unsafe { nux_capi_result_free(std::ptr::null_mut()) },
         NuxStatus::Ok
     );
 
-    let file = import(SMI_FIXTURE);
+    let file = new_empty();
     assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
     // This diagnostic is intentionally only best effort. The public contract
     // declares all post-free pointer use invalid because allocator ABA can

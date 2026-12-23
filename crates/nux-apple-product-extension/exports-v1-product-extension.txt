@@ -1,2 +1,1 @@
-nux_product_file_import_configured
 nux_product_file_register_shader

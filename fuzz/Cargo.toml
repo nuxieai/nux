@@ -13,9 +13,6 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-nux-engine = { path = "../crates/nux-engine" }
-nux-riv-convert = { path = "../crates/nux-riv-convert" }
-nux-binary = { path = "../crates/nux-binary" }
 nux-luau-vm = { path = "../crates/nux-luau-vm" }
 nux-render-api = { path = "../crates/nux-render-api" }
 nux-script-signature = { path = "../crates/nux-script-signature" }
@@ -23,27 +20,6 @@ nux-scripting = { path = "../crates/nux-scripting" }
 
 [lib]
 path = "src/lib.rs"
-
-[[bin]]
-name = "fuzz_import"
-path = "fuzz_targets/fuzz_import.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "fuzz_runtime"
-path = "fuzz_targets/fuzz_runtime.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "fuzz_pointer"
-path = "fuzz_targets/fuzz_pointer.rs"
-test = false
-doc = false
-bench = false
 
 [[bin]]
 name = "fuzz_luau_bytecode_run"

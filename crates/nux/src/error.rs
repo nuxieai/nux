@@ -1,9 +1,9 @@
 use std::fmt;
 
-/// Lightweight owned error type used across `nux-binary` and `nux` in place of
-/// `anyhow::Error`, avoiding `std::backtrace::Backtrace` / `rustc_demangle`
-/// overhead in `panic=immediate-abort` mobile builds while preserving causal
-/// context chains (`"outer: inner"`).
+/// Lightweight owned error type used across `nux` in place of `anyhow::Error`,
+/// avoiding `std::backtrace::Backtrace` / `rustc_demangle` overhead in
+/// `panic=immediate-abort` mobile builds while preserving causal context chains
+/// (`"outer: inner"`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Error {
     message: String,
@@ -71,12 +71,6 @@ impl From<std::str::Utf8Error> for Error {
 
 impl From<std::num::TryFromIntError> for Error {
     fn from(error: std::num::TryFromIntError) -> Self {
-        Self::msg(error)
-    }
-}
-
-impl From<crate::RuntimeReadError> for Error {
-    fn from(error: crate::RuntimeReadError) -> Self {
         Self::msg(error)
     }
 }

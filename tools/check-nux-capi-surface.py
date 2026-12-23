@@ -14,10 +14,10 @@ CONTRACT_FILES = (
     "include/nux_capi.h",
     "include/nux_capi_apple.h",
     "include/module.modulemap",
-    "exports-v4-portable.txt",
-    "exports-v4-apple-metal-extension.txt",
-    "exports-v4-android-vulkan-extension.txt",
-    "exports-v4-android-authored-wgsl-extension.txt",
+    "exports-v5-portable.txt",
+    "exports-v5-apple-metal-extension.txt",
+    "exports-v5-android-vulkan-extension.txt",
+    "exports-v5-android-authored-wgsl-extension.txt",
 )
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 COMMENTS = re.compile(r"/\*.*?\*/|//[^\r\n]*", re.DOTALL)

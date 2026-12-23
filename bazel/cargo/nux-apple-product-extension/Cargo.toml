@@ -19,9 +19,3 @@ path = "lib.rs"
 [dependencies]
 "nux-capi" = { "path" = "../nux-capi", "default-features" = false }
 "nux-machine-capi" = { "path" = "../nux-machine-capi", "optional" = true }
-"nux-project-data-scripting" = { "path" = "../nux-project-data-scripting" }
-
-[dev-dependencies]
-"nux-project-data" = { "path" = "../nux-project-data" }
-"nux-runtime" = { "path" = "../nux-runtime", "default-features" = false }
-"nux-schema" = { "path" = "../nux-schema", "default-features" = false }

@@ -4,9 +4,12 @@ set -euo pipefail
 check_apple_dependency_tree() {
     local target="$1"
     local tree_output="$2"
-    if ! grep -Eq '(^| )nux-capi v' <<< "$tree_output" \
-        || ! grep -Eq '(^| )nux-project-data v' <<< "$tree_output"; then
-        echo "authored-data distribution is missing nux-capi or nux-project-data for $target" >&2
+    if ! grep -Eq '(^| )nux-capi v' <<< "$tree_output"; then
+        echo "Apple runtime distribution is missing nux-capi for $target" >&2
+        return 4
+    fi
+    if grep -Eq '(^| )(nux-binary|nux-riv-convert) v' <<< "$tree_output"; then
+        echo "retired .riv runtime crate leaked into Apple runtime for $target" >&2
         return 4
     fi
     if grep -Eq '(^| )(nux-apple-runtime|nux-container|nuxie-apple-adapter|nuxie-product|nuxie-product-scripting) v' <<< "$tree_output"; then
@@ -47,17 +50,10 @@ if [[ "${1:-}" == "--check-tree" ]]; then
 fi
 
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-runtime_dir="${NUX_RUNTIME_DIR:-${RIVE_RUNTIME_DIR:-/Users/levi/dev/oss/rive-runtime}}"
-fixture="$runtime_dir/tests/unit_tests/assets/in_band_asset.riv"
 profile="${NUX_CAPI_APPLE_PROFILE:-dev}"
 target_root="${CARGO_TARGET_DIR:-${repo_dir}/target}"
 work_dir=$(mktemp -d)
 trap 'rm -rf "$work_dir"' EXIT
-
-if [[ ! -f "$fixture" ]]; then
-    echo "missing Apple smoke fixture: $fixture" >&2
-    exit 2
-fi
 
 # This is a compile/link matrix, not a packaging path. Its default dev archives
 # stay in the ignored target directory and are only intermediates for the
@@ -188,15 +184,15 @@ for target in "${targets[@]}"; do
         "$archive" -o "$product_swift_output"
 
     if [[ "$target" == "$host_target" ]]; then
-        "$c_output" "$fixture"
-        "$swift_output" "$fixture"
+        "$c_output"
+        "$swift_output"
         "$product_c_output"
         "$product_swift_output"
         echo "$target: C, Swift, and authored-data extension hosts executed natively"
     elif [[ "$target" == aarch64-apple-ios-sim ]] \
         && xcrun simctl list devices booted | grep -q '(Booted)'; then
-        xcrun simctl spawn booted "$c_output" "$fixture"
-        xcrun simctl spawn booted "$swift_output" "$fixture"
+        xcrun simctl spawn booted "$c_output"
+        xcrun simctl spawn booted "$swift_output"
         xcrun simctl spawn booted "$product_c_output"
         xcrun simctl spawn booted "$product_swift_output"
         echo "$target: C, Swift, and authored-data extension hosts executed in the booted iOS simulator"
