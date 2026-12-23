@@ -150,8 +150,11 @@ impl Records {
                 EngineValue::Bytes(b) => D::Bytes(b.clone()),
                 EngineValue::Object(local) => D::Uint((base + *local as usize) as u32),
                 EngineValue::Asset(s) => {
-                    let name = t.string(*s).unwrap_or_default();
-                    asset_ids.get(name).copied().map(D::Uint).unwrap_or_else(|| D::String(name.to_owned()))
+                    let name = t.string(*s).expect("asset string in pool");
+                    let id = *asset_ids
+                        .get(name)
+                        .unwrap_or_else(|| panic!("missing scene asset {name:?} in {:?}", scene.assets));
+                    D::Uint(id)
                 }
             }
         };
@@ -177,9 +180,21 @@ impl Records {
             let base = objects.len();
             element_bases.insert(el_id, base);
             let root_parent = match el.at {
-                ElementAt::Under { element, position } => element_bases.get(&element).map(|b| b + position as usize).unwrap_or(0),
-                ElementAt::Instance { holder, .. } => object_ids.get(&holder).copied().unwrap_or(0),
-                ElementAt::Arm(arm) => object_ids.get(&arm_holder(arm)).copied().unwrap_or(0),
+                ElementAt::Under { element, position } => {
+                    *element_bases
+                        .get(&element)
+                        .unwrap_or_else(|| panic!("missing parent element {element:?}"))
+                        + position as usize
+                }
+                ElementAt::Instance { holder, .. } => *object_ids
+                    .get(&holder)
+                    .unwrap_or_else(|| panic!("missing instance holder {holder:?}")),
+                ElementAt::Arm(arm) => {
+                    let holder = arm_holder(arm);
+                    *object_ids
+                        .get(&holder)
+                        .unwrap_or_else(|| panic!("missing arm holder {holder:?}"))
+                }
             };
             let objs = t.element_objects_of(el_id).expect("element objects");
             for (pos, obj) in objs.iter().enumerate() {
@@ -222,10 +237,13 @@ impl Records {
                         match c.value {
                             EngineValue::Unsigned(slot) => match targets.get(slot as usize).map(|r| r.target) {
                                 Some(MotionTarget::Made { element, position }) => {
-                                    D::Uint((element_bases.get(&element).copied().unwrap_or(0) + position as usize) as u32)
+                                    let base = *element_bases
+                                        .get(&element)
+                                        .unwrap_or_else(|| panic!("missing element {element:?} for motion target slot {slot}"));
+                                    D::Uint((base + position as usize) as u32)
                                 }
                                 Some(MotionTarget::Part(p)) => D::Uint((mbase + p as usize) as u32),
-                                _ => D::Uint(slot),
+                                other => panic!("unexpected motion target slot {slot}: {other:?}"),
                             },
                             ref other => convert_val(other, mbase),
                         }
@@ -255,9 +273,12 @@ impl Records {
                         match c.value {
                             EngineValue::Unsigned(slot) => match targets.get(slot as usize).map(|r| r.target) {
                                 Some(FollowRef::Made { element, position }) => {
-                                    D::Uint((element_bases.get(&element).copied().unwrap_or(0) + position as usize) as u32)
+                                    let base = *element_bases
+                                        .get(&element)
+                                        .unwrap_or_else(|| panic!("missing element {element:?} for follow target slot {slot}"));
+                                    D::Uint((base + position as usize) as u32)
                                 }
-                                _ => D::Uint(slot),
+                                other => panic!("unexpected follow target slot {slot}: {other:?}"),
                             },
                             ref other => convert_val(other, fbase),
                         }

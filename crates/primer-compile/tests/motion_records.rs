@@ -63,7 +63,9 @@ fn scene(page: &str) -> Plan {
 /// One artboard's records as read back, its timelines and machine among
 /// them: each record's type and its properties by the engine's names.
 struct Board {
+    component: ComponentId,
     objects: Vec<(String, Vec<(String, D)>)>,
+    object_ids_by_flat: HashMap<usize, ObjectId>,
 }
 
 /// A keyed property of a timeline: the engine's name for it, and each
@@ -109,7 +111,9 @@ impl Board {
         let mut objects: Vec<(String, Vec<(String, D)>)> = vec![("ArtboardBase".to_owned(), Vec::new())];
         let mut element_bases: HashMap<ElementId, usize> = HashMap::new();
         let mut object_ids: HashMap<ObjectId, usize> = HashMap::new();
+        let mut object_ids_by_flat: HashMap<usize, ObjectId> = HashMap::new();
         object_ids.insert(ObjectId(0), 0);
+        object_ids_by_flat.insert(0, ObjectId(0));
         for (ei, el) in t.elements.iter().enumerate() {
             if el.component != comp_id {
                 continue;
@@ -118,14 +122,27 @@ impl Board {
             let base = objects.len();
             element_bases.insert(el_id, base);
             let root_parent = match el.at {
-                ElementAt::Under { element, position } => element_bases.get(&element).map(|b| b + position as usize).unwrap_or(0),
-                ElementAt::Instance { holder, .. } => object_ids.get(&holder).copied().unwrap_or(0),
-                ElementAt::Arm(arm) => object_ids.get(&arm_holder(arm)).copied().unwrap_or(0),
+                ElementAt::Under { element, position } => {
+                    *element_bases
+                        .get(&element)
+                        .unwrap_or_else(|| panic!("missing parent element {element:?}"))
+                        + position as usize
+                }
+                ElementAt::Instance { holder, .. } => *object_ids
+                    .get(&holder)
+                    .unwrap_or_else(|| panic!("missing instance holder {holder:?}")),
+                ElementAt::Arm(arm) => {
+                    let holder = arm_holder(arm);
+                    *object_ids
+                        .get(&holder)
+                        .unwrap_or_else(|| panic!("missing arm holder {holder:?}"))
+                }
             };
             let objs = t.element_objects_of(el_id).expect("element objects");
             for (pos, obj) in objs.iter().enumerate() {
                 if let Some(oid) = obj.object {
                     object_ids.insert(oid, base + pos);
+                    object_ids_by_flat.insert(base + pos, oid);
                 }
                 let row = el.objects.start + pos as u32;
                 let mut props: Vec<(String, D)> = t
@@ -267,7 +284,7 @@ impl Board {
                 objects.push((ty, props));
             }
         }
-        Board { objects }
+        Board { component: comp_id, objects, object_ids_by_flat }
     }
 
     fn get(&self, at: usize, name: &str) -> Option<&D> {
@@ -4454,7 +4471,8 @@ fn swipe_and_drag_timeline_write_drag_source_and_animation_follow_records() {
         "swiperight=accept swipeleft=skip -primer-drag-timeline=\"--swipe x\" transition=\"translate 300ms -primer-spring(0.3)\"",
         "      box id=\"backdrop\" animation=\"fade linear\" animation-timeline=\"--swipe\" animation-range=\"0 160\"",
     );
-    let built = scene(&src);
+    let files = [("main.pr", MAIN), ("page.pr", src.as_str())];
+    let (built, names, _) = compile_with_scene(&files, "main", &HEADER).unwrap_or_else(|refused| panic!("{}\n{:?}\n{src}", refused.text(&files), refused.faults));
     let r = Board::of(&built);
     let drags = r.of_type("DragSourceBase");
     assert_eq!(drags.len(), 1, "one DragSource record");
@@ -4487,8 +4505,16 @@ fn swipe_and_drag_timeline_write_drag_source_and_animation_follow_records() {
 
     // Handlers registered on card's box for both directions, with no StateMachineListener for swipe.
     let t = built.tables();
-    assert!(t.handlers.iter().any(|h| t.string(h.event) == Some("swiperight")), "swiperight handler on card box");
-    assert!(t.handlers.iter().any(|h| t.string(h.event) == Some("swipeleft")), "swipeleft handler on card box");
+    let card_obj = names.object(r.component, "card").expect("card object id");
+    assert_eq!(r.object_ids_by_flat.get(&card), Some(&card_obj), "card box record maps to card's plan ObjectId");
+    assert!(
+        t.handlers.iter().any(|h| h.component == r.component && h.object == card_obj && t.string(h.event) == Some("swiperight")),
+        "swiperight handler on card box"
+    );
+    assert!(
+        t.handlers.iter().any(|h| h.component == r.component && h.object == card_obj && t.string(h.event) == Some("swipeleft")),
+        "swipeleft handler on card box"
+    );
     // Neither the Close button (pressable = 1) nor the card (DragSource) emits a listener.
     assert_eq!(r.of_type("StateMachineListenerBase").len(), 0, "no StateMachineListenerBase emitted for press or swipe");
 
@@ -4554,8 +4580,9 @@ component Page
         text \"Close\"
 ";
     let files = [("main.pr", MAIN), ("page.pr", placements)];
-    let (plan, _, _built) = compile_with_scene(&files, "main", &HEADER).expect("placements compile and emit");
+    let (plan, names, _built) = compile_with_scene(&files, "main", &HEADER).expect("placements compile and emit");
     let t = plan.tables();
+    let r = Board::of(&plan);
     let made_drags = t
         .element_objects
         .iter()
@@ -4563,14 +4590,17 @@ component Page
         .count();
     assert_eq!(made_drags, 2, "top-level and if-arm boxes both emit command-made DragSource");
     assert_eq!(t.follows.len(), 3, "sibling, child, and across-arm followers emit command-route follows");
-    assert_eq!(
-        t.handlers.iter().filter(|h| t.string(h.event) == Some("swiperight")).count(),
-        1,
-        "anonymous box still gets swiperight handler"
-    );
+    let arm_card_obj = names.object(r.component, "arm_card").expect("arm_card object id");
+    let right_handlers: Vec<_> = t
+        .handlers
+        .iter()
+        .filter(|h| h.component == r.component && t.string(h.event) == Some("swiperight"))
+        .collect();
+    assert_eq!(right_handlers.len(), 1, "anonymous box on Page gets one swiperight handler");
+    assert_ne!(right_handlers[0].object, arm_card_obj, "swiperight belongs to the top-level anonymous box, not arm_card");
     assert!(
-        t.handlers.iter().any(|h| t.string(h.event) == Some("swipeleft")),
-        "if-arm swipeleft handler stays in plan handlers"
+        t.handlers.iter().any(|h| h.component == r.component && h.object == arm_card_obj && t.string(h.event) == Some("swipeleft")),
+        "if-arm swipeleft handler belongs to Page's arm_card object"
     );
 
     // 2. Inside a used component and inside a `for` row's component (with NO press/scroll/animation so DragSource alone drives state machine emission).
@@ -4630,13 +4660,17 @@ component RowCard
     let files = [("main.pr", nested_and_for)];
     let (plan, _, _) = compile_with_scene(&files, "main", &HEADER).expect("nested use and for row compile and emit");
     let t = plan.tables();
-    let swipe_components: std::collections::BTreeSet<_> = t
+    let swipe_components: std::collections::BTreeSet<&str> = t
         .handlers
         .iter()
         .filter(|h| t.string(h.event) == Some("swiperight"))
-        .map(|h| h.component)
+        .filter_map(|h| t.string(t.components[h.component.index()].name))
         .collect();
-    assert_eq!(swipe_components.len(), 2, "both UsedCard and RowCard emit swiperight handlers");
+    assert_eq!(
+        swipe_components,
+        std::collections::BTreeSet::from(["RowCard", "UsedCard"]),
+        "both UsedCard and RowCard emit swiperight handlers"
+    );
 
     // 3. Swipe directly on a component use is refused with `view.use_attribute` and a fix.
     let on_use = "\
