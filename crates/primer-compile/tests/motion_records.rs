@@ -173,10 +173,13 @@ impl Board {
                         match c.value {
                             EngineValue::Unsigned(slot) => match targets.get(slot as usize).map(|r| r.target) {
                                 Some(MotionTarget::Made { element, position }) => {
-                                    D::Uint((element_bases.get(&element).copied().unwrap_or(0) + position as usize) as u32)
+                                    let base = *element_bases
+                                        .get(&element)
+                                        .unwrap_or_else(|| panic!("missing element {element:?} for motion target slot {slot}"));
+                                    D::Uint((base + position as usize) as u32)
                                 }
                                 Some(MotionTarget::Part(p)) => D::Uint((mbase + p as usize) as u32),
-                                _ => D::Uint(slot),
+                                other => panic!("unexpected motion target slot {slot}: {other:?}"),
                             },
                             ref other => convert_val(other, mbase),
                         }
@@ -184,7 +187,10 @@ impl Board {
                         && let EngineValue::Object(p) = c.value
                     {
                         let flat = mbase + p as usize;
-                        D::Uint(anim_index_by_flat.get(&flat).copied().unwrap_or(flat as u32))
+                        let idx = *anim_index_by_flat
+                            .get(&flat)
+                            .unwrap_or_else(|| panic!("{sym} part {p} is not a LinearAnimationBase"));
+                        D::Uint(idx)
                     } else {
                         convert_val(&c.value, mbase)
                     };
@@ -211,7 +217,9 @@ impl Board {
                 FollowRef::Made { element, position } => element_bases.get(&element).map(|b| (b + position as usize) as u32),
                 _ => None,
             };
-            let follow_anim_idx = anim_index_by_flat.get(&(fbase + f.animation as usize)).copied().unwrap_or(0);
+            let follow_anim_idx = *anim_index_by_flat
+                .get(&(fbase + f.animation as usize))
+                .unwrap_or_else(|| panic!("follow {fi} animation part {} is not a LinearAnimationBase", f.animation));
             for (pos, part) in parts.iter().enumerate() {
                 let ty = type_symbol_for_key(part.kind).unwrap_or_default().to_owned();
                 let pid = primer_plan::FollowPartId(f.parts.start + pos as u32);
@@ -222,16 +230,23 @@ impl Board {
                         match c.value {
                             EngineValue::Unsigned(slot) => match targets.get(slot as usize).map(|r| r.target) {
                                 Some(FollowRef::Made { element, position }) => {
-                                    D::Uint((element_bases.get(&element).copied().unwrap_or(0) + position as usize) as u32)
+                                    let base = *element_bases
+                                        .get(&element)
+                                        .unwrap_or_else(|| panic!("missing element {element:?} for follow target slot {slot}"));
+                                    D::Uint((base + position as usize) as u32)
                                 }
-                                _ => D::Uint(slot),
+                                other => panic!("unexpected follow target slot {slot}: {other:?}"),
                             },
                             ref other => convert_val(other, fbase),
                         }
                     } else if sym == "AnimationFollowBase::animationIdPropertyKey" {
-                        match c.value {
-                            EngineValue::Object(p) => D::Uint(anim_index_by_flat.get(&(fbase + p as usize)).copied().unwrap_or(follow_anim_idx)),
-                            _ => D::Uint(follow_anim_idx),
+                        match &c.value {
+                            EngineValue::Object(p) => D::Uint(
+                                *anim_index_by_flat
+                                    .get(&(fbase + *p as usize))
+                                    .unwrap_or_else(|| panic!("AnimationFollowBase::animationId part {p} is not a LinearAnimationBase")),
+                            ),
+                            other => panic!("unexpected AnimationFollowBase::animationId value: {other:?}"),
                         }
                     } else {
                         convert_val(&c.value, fbase)
