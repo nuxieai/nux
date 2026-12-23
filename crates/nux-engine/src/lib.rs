@@ -36,6 +36,7 @@ pub mod player;
 pub mod rig;
 pub mod scene;
 pub mod scene3d;
+pub(crate) mod schema_table;
 pub mod script;
 pub mod scroll;
 pub mod semantics;

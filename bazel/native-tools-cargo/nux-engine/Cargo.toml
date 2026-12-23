@@ -26,7 +26,6 @@ path = "lib.rs"
 "nux-luau-vm" = { "path" = "../nux-luau-vm", "optional" = true }
 "nux-model3d" = { "path" = "../nux-model3d", "default-features" = false }
 "nux-render-api" = { "path" = "../nux-render-api" }
-"nux-schema" = { "path" = "../nux-schema", "default-features" = false }
 "taffy" = { "version" = "=0.15.0", "default-features" = false, "features" = ["block_layout", "content_size", "detailed_layout_info", "flexbox", "grid", "std", "taffy_tree"], "path" = "../taffy" }
 
 [dev-dependencies]
@@ -35,3 +34,4 @@ path = "lib.rs"
 "nux-luau-common" = { "path" = "../nux-luau-common" }
 "nux-luau-compiler" = { "path" = "../nux-luau-compiler" }
 "nux-ore-metal" = { "path" = "../nux-ore-metal" }
+"nux-schema" = { "path" = "../nux-schema", "default-features" = false }

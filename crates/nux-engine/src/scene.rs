@@ -367,6 +367,7 @@ impl BatchProblem {
     }
 }
 
+#[cfg(test)]
 const REFUSED_KINDS: &[(&str, &str)] = &[
     (
         "NestedArtboard",
@@ -384,9 +385,11 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
     ),
 ];
 
+#[cfg(test)]
 const REFUSED_FAMILIES: &[(&str, &str)] =
     &[("ViewModel", "data binding belongs to legacy view models")];
 
+#[cfg(test)]
 fn refused_kind_for_def(def: &nux_schema::Definition) -> Option<&'static str> {
     REFUSED_KINDS
         .iter()
@@ -402,93 +405,76 @@ fn refused_kind_for_def(def: &nux_schema::Definition) -> Option<&'static str> {
 /// Fast-path classification + validation for `CommandRecord::Create`.
 ///
 /// Known non-refused `Component` (plus `ScriptedTransition` / `ScriptedInterpolator`)
-/// type keys resolve in O(1) without walking `nux_schema` ancestor lists; every
-/// other key falls back to a single `definition_by_type_key` lookup.
-fn classify_create_kind(kind: u16) -> Result<NodeKind, BatchProblem> {
+/// type keys resolve in O(1); every other key falls back to the compact numeric
+/// lookup table in `crate::schema_table`.
+pub(crate) fn classify_create_kind(kind: u16) -> Result<NodeKind, BatchProblem> {
     match kind {
-        2 => return Ok(NodeKind::Node),
-        3 => return Ok(NodeKind::Shape),
-        4 | 7 | 8 | 16 | 51 | 52 => return Ok(NodeKind::Path),
-        5 | 6 | 34 | 35 => return Ok(NodeKind::PathVertex),
-        17 | 22 => return Ok(NodeKind::Gradient),
-        18 => return Ok(NodeKind::PaintColor),
-        19 => return Ok(NodeKind::GradientStop),
-        20 | 24 => return Ok(NodeKind::Paint),
-        40 | 41 => return Ok(NodeKind::Bone),
-        42 => return Ok(NodeKind::Clip),
-        43 => return Ok(NodeKind::Skin),
-        44 => return Ok(NodeKind::Tendon),
-        45 | 46 => return Ok(NodeKind::Weight),
-        47 => return Ok(NodeKind::TrimPath),
-        81 | 83 => return Ok(NodeKind::Constraint),
-        100 => return Ok(NodeKind::Image),
-        134 => return Ok(NodeKind::Text),
-        135 => return Ok(NodeKind::TextRun),
-        144 => return Ok(NodeKind::TextStyleAxis),
-        158 => return Ok(NodeKind::TextModifierRange),
-        159 => return Ok(NodeKind::TextModifierGroup),
-        164 => return Ok(NodeKind::TextStyleFeature),
-        409 => return Ok(NodeKind::Box),
-        420 => return Ok(NodeKind::LayoutStyle),
-        506 => return Ok(NodeKind::DashPath),
-        507 => return Ok(NodeKind::Dash),
-        520 | 60007 => return Ok(NodeKind::DraggableConstraint),
-        521 => return Ok(NodeKind::ScrollConstraint),
-        524 | 525 => return Ok(NodeKind::ScrollPhysics),
-        533 => return Ok(NodeKind::Feather),
-        569 => return Ok(NodeKind::TextInput),
-        571 => return Ok(NodeKind::TextInputCursor),
-        572 => return Ok(NodeKind::TextInputText),
-        573 => return Ok(NodeKind::TextStyle),
-        574 => return Ok(NodeKind::TextInputSelection),
-        603 => return Ok(NodeKind::ScriptedDrawable),
+        2 => Ok(NodeKind::Node),
+        3 => Ok(NodeKind::Shape),
+        4 | 7 | 8 | 16 | 51 | 52 => Ok(NodeKind::Path),
+        5 | 6 | 34 | 35 => Ok(NodeKind::PathVertex),
+        17 | 22 => Ok(NodeKind::Gradient),
+        18 => Ok(NodeKind::PaintColor),
+        19 => Ok(NodeKind::GradientStop),
+        20 | 24 => Ok(NodeKind::Paint),
+        40 | 41 => Ok(NodeKind::Bone),
+        42 => Ok(NodeKind::Clip),
+        43 => Ok(NodeKind::Skin),
+        44 => Ok(NodeKind::Tendon),
+        45 | 46 => Ok(NodeKind::Weight),
+        47 => Ok(NodeKind::TrimPath),
+        81 | 83 => Ok(NodeKind::Constraint),
+        100 => Ok(NodeKind::Image),
+        134 => Ok(NodeKind::Text),
+        135 => Ok(NodeKind::TextRun),
+        144 => Ok(NodeKind::TextStyleAxis),
+        158 => Ok(NodeKind::TextModifierRange),
+        159 => Ok(NodeKind::TextModifierGroup),
+        164 => Ok(NodeKind::TextStyleFeature),
+        409 => Ok(NodeKind::Box),
+        420 => Ok(NodeKind::LayoutStyle),
+        506 => Ok(NodeKind::DashPath),
+        507 => Ok(NodeKind::Dash),
+        520 | 60007 => Ok(NodeKind::DraggableConstraint),
+        521 => Ok(NodeKind::ScrollConstraint),
+        524 | 525 => Ok(NodeKind::ScrollPhysics),
+        533 => Ok(NodeKind::Feather),
+        569 => Ok(NodeKind::TextInput),
+        571 => Ok(NodeKind::TextInputCursor),
+        572 => Ok(NodeKind::TextInputText),
+        573 => Ok(NodeKind::TextStyle),
+        574 => Ok(NodeKind::TextInputSelection),
+        603 => Ok(NodeKind::ScriptedDrawable),
         611 | 618 | 621 | 626 | 627 | 631 | 60008 | 60009 | 63102 | 63103 => {
-            return Ok(NodeKind::ScriptInput);
+            Ok(NodeKind::ScriptInput)
         }
-        63100 => return Ok(NodeKind::Scene3d),
-        63101 => return Ok(NodeKind::Scene3dEventSlot),
-        637 => return Ok(NodeKind::ScriptedLayout),
-        640 => return Ok(NodeKind::ScriptedPathEffect),
-        647 => return Ok(NodeKind::ScriptedTransition),
-        653 => return Ok(NodeKind::FocusData),
-        668 => return Ok(NodeKind::SemanticData),
-        972 => return Ok(NodeKind::ScriptedInterpolator),
-        1039 => return Ok(NodeKind::ComponentOrigin),
-        1066 => return Ok(NodeKind::LayoutParticipant),
-        60001 => return Ok(NodeKind::Video),
-        60002 => return Ok(NodeKind::TextDecoration),
-        60005 => return Ok(NodeKind::PropertyTransition),
-        css_keys::LAYOUT_CSS_STYLE => return Ok(NodeKind::CssStyle),
-        css_keys::BOX_BORDER => return Ok(NodeKind::BoxBorder),
-        css_keys::BOX_GRADIENT => return Ok(NodeKind::BoxGradient),
-        css_keys::BOX_SHADOW => return Ok(NodeKind::BoxShadow),
-        61005 => return Ok(NodeKind::TextCssText),
-        TYPE_BOX_FILTER => return Ok(NodeKind::BoxFilter),
-        62001 => return Ok(NodeKind::LiveStep),
-        62002 => return Ok(NodeKind::LiveStepUnit),
-        62003 => return Ok(NodeKind::LiveFlight),
-        _ => {}
+        63100 => Ok(NodeKind::Scene3d),
+        63101 => Ok(NodeKind::Scene3dEventSlot),
+        637 => Ok(NodeKind::ScriptedLayout),
+        640 => Ok(NodeKind::ScriptedPathEffect),
+        647 => Ok(NodeKind::ScriptedTransition),
+        653 => Ok(NodeKind::FocusData),
+        668 => Ok(NodeKind::SemanticData),
+        972 => Ok(NodeKind::ScriptedInterpolator),
+        1039 => Ok(NodeKind::ComponentOrigin),
+        1066 => Ok(NodeKind::LayoutParticipant),
+        60001 => Ok(NodeKind::Video),
+        60002 => Ok(NodeKind::TextDecoration),
+        60005 => Ok(NodeKind::PropertyTransition),
+        css_keys::LAYOUT_CSS_STYLE => Ok(NodeKind::CssStyle),
+        css_keys::BOX_BORDER => Ok(NodeKind::BoxBorder),
+        css_keys::BOX_GRADIENT => Ok(NodeKind::BoxGradient),
+        css_keys::BOX_SHADOW => Ok(NodeKind::BoxShadow),
+        61005 => Ok(NodeKind::TextCssText),
+        TYPE_BOX_FILTER => Ok(NodeKind::BoxFilter),
+        62001 => Ok(NodeKind::LiveStep),
+        62002 => Ok(NodeKind::LiveStepUnit),
+        62003 => Ok(NodeKind::LiveFlight),
+        _ => crate::schema_table::classify_create_kind(kind),
     }
-    let Some(node_kind) = NodeKind::from_schema_type_key(kind) else {
-        return Err(BatchProblem::UnknownKind(kind));
-    };
-    let Some(def) = nux_schema::definition_by_type_key(kind) else {
-        return Err(BatchProblem::UnknownKind(kind));
-    };
-    if let Some(reason) = refused_kind_for_def(def) {
-        return Err(BatchProblem::RefusedKind { kind, reason });
-    }
-    if !def.is_a("Component")
-        && !matches!(
-            node_kind,
-            NodeKind::ScriptedTransition | NodeKind::ScriptedInterpolator
-        )
-    {
-        return Err(BatchProblem::NotAComponent(kind));
-    }
-    Ok(node_kind)
 }
 
+#[cfg(test)]
 #[inline]
 fn value_fits_prop(prop: &nux_schema::Property, property: u16, value: &BorrowedValue<'_>) -> bool {
     match value {
@@ -512,7 +498,7 @@ fn value_fits_prop(prop: &nux_schema::Property, property: u16, value: &BorrowedV
 /// Validate `(tk, property)` exists and `value` matches its schema field kind,
 /// with an O(1) fast path for `LayoutCssStyle` properties (`61000..=61114`).
 #[inline]
-fn validate_property_value(
+pub(crate) fn validate_property_value(
     tk: u16,
     property: u16,
     value: &BorrowedValue<'_>,
@@ -630,10 +616,10 @@ fn validate_property_value(
             };
         }
     }
-    let Some((_, prop)) = nux_schema::property_by_key_in_hierarchy(tk, property) else {
+    let Some(meta) = crate::schema_table::property_meta_in_hierarchy(tk, property) else {
         return Err(BatchProblem::PropertyNotOnKind { kind: tk, property });
     };
-    if !value_fits_prop(prop, property, value) {
+    if !crate::schema_table::value_fits_meta(meta, value) {
         return Err(BatchProblem::ValueDoesNotFit { property });
     }
     Ok(())
@@ -839,30 +825,10 @@ pub fn default_property_value(
     property: u16,
     kind: DriverPropertyKind,
 ) -> Option<OwnedPropertyValue> {
-    if let Some((_, prop)) = nux_schema::property_by_key_in_hierarchy(type_key, property)
-        && let Some(init) = prop.stored_field_initializer()
-    {
-        return match (kind, init) {
-            (DriverPropertyKind::Number, nux_schema::StoredFieldInitializer::Double(v)) => {
-                Some(OwnedPropertyValue::Number(v as f32))
-            }
-            (DriverPropertyKind::Unsigned, nux_schema::StoredFieldInitializer::Uint(v)) => {
-                Some(OwnedPropertyValue::Unsigned(v as u32))
-            }
-            (DriverPropertyKind::Unsigned, nux_schema::StoredFieldInitializer::Int(v)) => {
-                Some(OwnedPropertyValue::Unsigned(v as u32))
-            }
-            (DriverPropertyKind::Bool, nux_schema::StoredFieldInitializer::Bool(v)) => {
-                Some(OwnedPropertyValue::Bool(v))
-            }
-            (DriverPropertyKind::Color, nux_schema::StoredFieldInitializer::Color(v)) => {
-                Some(OwnedPropertyValue::Color(v as u32))
-            }
-            (DriverPropertyKind::Text, nux_schema::StoredFieldInitializer::String(s)) => {
-                Some(OwnedPropertyValue::Text(s.to_owned()))
-            }
-            _ => None,
-        };
+    match crate::schema_table::stored_default_property_value(type_key, property, kind) {
+        crate::schema_table::StoredDefault::Value(value) => return Some(value),
+        crate::schema_table::StoredDefault::KindMismatch => return None,
+        crate::schema_table::StoredDefault::Missing => {}
     }
     if css_keys::owner(property).is_some_and(|(owner, _)| owner == css_keys::LAYOUT_CSS_STYLE) {
         let def = css_keys::default_value(property);

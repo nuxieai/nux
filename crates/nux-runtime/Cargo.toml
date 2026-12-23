@@ -31,9 +31,7 @@ bytemuck = { version = "1.24", features = ["derive"] }
 harfrust = "0.12"
 nux-kernels = { path = "../nux-kernels" }
 nux-script-signature = { path = "../nux-script-signature" }
-nux-binary = { path = "../nux-binary" }
 nux-render-api = { path = "../nux-render-api" }
-nux-schema = { path = "../nux-schema", default-features = false }
 skrifa = { version = "0.45.1", default-features = false, features = ["std"] }
 # Stock Taffy with CSS layout semantics.
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }
@@ -43,7 +41,6 @@ unicode-script = "0.5.8"
 
 [dev-dependencies]
 nux-engine = { path = "../nux-engine" }
-nux-binary = { path = "../nux-binary", features = ["test-support"] }
 nux-render-stream = { path = "../nux-render-stream" }
 nux-sriv = { path = "../nux-sriv" }
 png = "0.18"

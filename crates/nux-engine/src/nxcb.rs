@@ -57,48 +57,10 @@ pub const VALUE_ID: u8 = 7;
 pub const VALUE_ASSET: u8 = 8;
 
 /// FNV-1a 64-bit digest of `nux_schema::generated::DEFINITIONS`.
-/// Identical to `nux_runtime::page_player::command_buffer::SCHEMA_DIGEST`.
-pub const SCHEMA_DIGEST: u64 = schema_digest(nux_schema::generated::DEFINITIONS);
-
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-const fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
-    let mut at = 0;
-    while at < bytes.len() {
-        hash ^= bytes[at] as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-        at += 1;
-    }
-    hash
-}
-
-const fn fnv_text(hash: u64, text: &str) -> u64 {
-    fnv(fnv(hash, text.as_bytes()), &[0])
-}
-
-#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
-const fn schema_digest(definitions: &[nux_schema::Definition]) -> u64 {
-    let mut hash = FNV_OFFSET;
-    let mut index = 0;
-    while index < definitions.len() {
-        let definition = &definitions[index];
-        hash = fnv(hash, &definition.type_key.int.to_le_bytes());
-        hash = fnv_text(hash, definition.name);
-        let properties = definition.properties;
-        let mut property = 0;
-        while property < properties.len() {
-            let entry = &properties[property];
-            hash = fnv(hash, &entry.key.int.to_le_bytes());
-            hash = fnv_text(hash, entry.name);
-            hash = fnv_text(hash, entry.declared_type);
-            hash = fnv(hash, &[entry.runtime_type as u8]);
-            property += 1;
-        }
-        index += 1;
-    }
-    hash
-}
+///
+/// Precomputed so `nux-engine` does not depend on `nux-schema` at runtime;
+/// verified against `nux_schema::generated::DEFINITIONS` in unit tests.
+pub const SCHEMA_DIGEST: u64 = 0x618c_1985_2809_8166;
 
 /// Borrowed property or input value read directly from an `NXCB` buffer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1568,9 +1530,53 @@ impl Default for NxcbBuilder {
 mod tests {
     use super::*;
 
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    const fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
+        let mut at = 0;
+        while at < bytes.len() {
+            hash ^= bytes[at] as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+            at += 1;
+        }
+        hash
+    }
+
+    const fn fnv_text(hash: u64, text: &str) -> u64 {
+        fnv(fnv(hash, text.as_bytes()), &[0])
+    }
+
+    #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+    const fn compute_schema_digest(definitions: &[nux_schema::Definition]) -> u64 {
+        let mut hash = FNV_OFFSET;
+        let mut index = 0;
+        while index < definitions.len() {
+            let definition = &definitions[index];
+            hash = fnv(hash, &definition.type_key.int.to_le_bytes());
+            hash = fnv_text(hash, definition.name);
+            let properties = definition.properties;
+            let mut property = 0;
+            while property < properties.len() {
+                let entry = &properties[property];
+                hash = fnv(hash, &entry.key.int.to_le_bytes());
+                hash = fnv_text(hash, entry.name);
+                hash = fnv_text(hash, entry.declared_type);
+                hash = fnv(hash, &[entry.runtime_type as u8]);
+                property += 1;
+            }
+            index += 1;
+        }
+        hash
+    }
+
     #[test]
-    fn schema_digest_is_nonzero() {
+    fn schema_digest_matches_nux_schema_definitions() {
         assert_ne!(SCHEMA_DIGEST, 0);
-        println!("SCHEMA_DIGEST={SCHEMA_DIGEST:#018x}");
+        assert_eq!(
+            SCHEMA_DIGEST,
+            compute_schema_digest(nux_schema::generated::DEFINITIONS),
+            "SCHEMA_DIGEST constant drifted from nux_schema::generated::DEFINITIONS"
+        );
     }
 }
