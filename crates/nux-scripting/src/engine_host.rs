@@ -118,6 +118,7 @@ impl<V> StringSlotMap<V> {
 /// trusted native Metal MSL / Android Vulkan WGSL shaders, and `Input<Artboard>`).
 pub struct EngineScriptHost {
     vm: Option<Rc<ScriptVm>>,
+    execution_limits: ScriptExecutionLimits,
     bound_render_context: Option<nux_render_api::PersistentFactoryContext>,
     /// Stack of `factory.persistent_context()` snapshots captured from the active
     /// `&mut dyn Factory` passed into `draw(...)` so nested draw-time component
@@ -143,8 +144,13 @@ impl Drop for ActiveDrawContextGuard {
 
 impl EngineScriptHost {
     pub fn new() -> Self {
+        Self::new_with_execution_limits(ScriptExecutionLimits::new())
+    }
+
+    pub fn new_with_execution_limits(execution_limits: ScriptExecutionLimits) -> Self {
         Self {
             vm: None,
+            execution_limits,
             bound_render_context: None,
             active_draw_contexts: Rc::new(RefCell::new(Vec::new())),
             pixel_ratio: std::cell::Cell::new(1.0),
@@ -226,6 +232,18 @@ impl EngineScriptHost {
         crate::ScriptingVm::poll_async_work(vm.as_ref())
     }
 
+    /// Validate and register or replace a portable (non-native) WGSL shader asset
+    /// by exact `name`, revoking any prior native provenance on `name`.
+    #[allow(unsafe_code)]
+    pub fn register_portable_shader(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<(), ScriptError> {
+        // SAFETY: `authorize_native_shader` is `false`, so only portable WGSL is permitted.
+        unsafe { self.register_shader(name, bytes, false) }
+    }
+
     /// Validate and register or replace a shader asset by exact `name`.
     /// When `authorize_native_shader` is `true`, the caller asserts exporter
     /// provenance for these exact enveloped RSTB bytes; when `false`, any
@@ -259,7 +277,7 @@ impl EngineScriptHost {
             vm.install_render_factory(factory)?;
             return Ok(());
         }
-        let vm = ScriptVm::new_with_execution_limits(ScriptExecutionLimits::new())
+        let vm = ScriptVm::new_with_execution_limits(self.execution_limits)
             .map_err(|e| ScriptError::new(e.to_string()))?;
         vm.set_pixel_ratio(self.pixel_ratio.get());
         if let Ok(slot) = self.image_decoder.try_borrow()
@@ -804,7 +822,23 @@ fn convert_script_haptic_request(
     }
 }
 
+fn map_engine_script_error(error: ScriptError) -> nux_engine::ScriptError {
+    let msg = error.to_string();
+    if msg.contains("interrupt safepoints") || msg.contains("timeout") {
+        nux_engine::ScriptError::BudgetExceeded
+    } else {
+        nux_engine::ScriptError::Runtime(msg)
+    }
+}
+
 impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
+    fn read_number_field(&self, name: &str) -> Option<f64> {
+        match self.inner.get_input(name).ok()? {
+            crate::ScriptValue::Number(v) => Some(v),
+            _ => None,
+        }
+    }
+
     fn set_number(&mut self, name: &str, value: f64) {
         let _ = self
             .inner
@@ -888,12 +922,12 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
             ActiveFactoryContext::Persistent(mut ctx) => self
                 .inner
                 .call_init_with_factory(&mut host, &mut ctx)
-                .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string())),
+                .map_err(map_engine_script_error),
             ActiveFactoryContext::UnborrowedNonPersistent => {
                 let mut factory = self.factory.borrow_mut();
                 self.inner
                     .call_init_with_factory(&mut host, factory.as_mut())
-                    .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))
+                    .map_err(map_engine_script_error)
             }
         }
     }
@@ -909,7 +943,46 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         let mut host = crate::NoopScriptHost;
         self.inner
             .call_advance_truthy(dt, &mut host)
-            .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))
+            .map_err(map_engine_script_error)
+    }
+
+    fn evaluate_condition(&mut self) -> std::result::Result<bool, nux_engine::ScriptError> {
+        let mut host = crate::NoopScriptHost;
+        match self
+            .inner
+            .call_optional_method(crate::ScriptMethod::Evaluate, &[], &mut host)
+        {
+            Ok(crate::ScriptOptionalMethodResult::Returned(
+                crate::ScriptValue::Bool(false) | crate::ScriptValue::Nil,
+            ))
+            | Ok(crate::ScriptOptionalMethodResult::Missing) => Ok(false),
+            Ok(crate::ScriptOptionalMethodResult::Returned(_)) => Ok(true),
+            Err(e) => Err(map_engine_script_error(e)),
+        }
+    }
+
+    fn evaluate_interpolator(
+        &mut self,
+        factor: f32,
+    ) -> std::result::Result<f32, nux_engine::ScriptError> {
+        let mut host = crate::NoopScriptHost;
+        match self.inner.call_interpolator(
+            crate::ScriptInterpolatorMethod::Interpolate,
+            &[factor],
+            &mut host,
+        ) {
+            Ok(crate::ScriptOptionalNumberResult::Returned(v)) => Ok(v),
+            Ok(crate::ScriptOptionalNumberResult::Missing) => match self.inner.call_interpolator(
+                crate::ScriptInterpolatorMethod::Transform,
+                &[factor],
+                &mut host,
+            ) {
+                Ok(crate::ScriptOptionalNumberResult::Returned(v)) => Ok(v),
+                Ok(crate::ScriptOptionalNumberResult::Missing) => Ok(factor),
+                Err(e) => Err(map_engine_script_error(e)),
+            },
+            Err(e) => Err(map_engine_script_error(e)),
+        }
     }
 
     fn measure(
@@ -927,10 +1000,11 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
             .call_optional_method(crate::ScriptMethod::Measure, &args, &mut host)
         {
             Ok(crate::ScriptOptionalMethodResult::Returned(
-                crate::ScriptValue::Vec2 { x: w, y: h },
+                crate::ScriptValue::Vec2 { x: w, y: h }
+                | crate::ScriptValue::Vec3 { x: w, y: h, .. },
             )) => Ok((w.max(0.0), h.max(0.0))),
             Ok(_) => Ok((0.0, 0.0)),
-            Err(e) => Err(nux_engine::ScriptError::Runtime(e.to_string())),
+            Err(e) => Err(map_engine_script_error(e)),
         }
     }
 
@@ -962,6 +1036,12 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
     fn has_advance_handler(&self) -> bool {
         self.inner
             .has_method(crate::ScriptMethod::Advance)
+            .unwrap_or(false)
+    }
+
+    fn has_draw_handler(&self) -> bool {
+        self.inner
+            .has_method(crate::ScriptMethod::Draw)
             .unwrap_or(false)
     }
 

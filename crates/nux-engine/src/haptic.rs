@@ -374,8 +374,7 @@ fn haptic_max_pulses_err() -> nux_luau_vm::HostError {
     ))
 }
 
-/// Shared Luau argument parser for built-in `<canvas>` `context:haptic(...)`
-/// and `<scene3d>` `scene:haptic(...)`.
+/// Luau argument parser for `<scene3d>` `scene:haptic(...)`.
 ///
 /// Supports all three overloads:
 /// - `haptic(preset: string, intensity?: number)`

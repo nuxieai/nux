@@ -24,8 +24,10 @@ use nux::engine::{
     ObjectRef as EngineObjectRef, Scene, Scene3dAudioCommand, Scene3dId, ScriptEventPayload,
     ScriptEventReport, ShaderId, ShapeId, TextId, VideoAssetEntry,
 };
+use nux::{EngineScriptBackend, EngineScriptHost};
 use nux_render_api::{
-    Factory, RecordingFactory, ShaderUniformValue, UniformField, UniformFieldKind,
+    Factory, PersistentFactory, RecordingFactory, ShaderUniformValue, UniformField,
+    UniformFieldKind,
 };
 use primer_compile::Asset;
 use primer_folder::{
@@ -1091,6 +1093,7 @@ fn open_headless_file(
     loaded: &Loaded,
     viewport: (f32, f32),
     factory: &mut dyn Factory,
+    script_host: &mut EngineScriptHost,
 ) -> Result<EngineFile, String> {
     let mut file = EngineFile::new_empty(viewport.0, viewport.1)
         .map_err(|e| format!("invalid viewport size: {e:?}"))?;
@@ -1157,6 +1160,9 @@ fn open_headless_file(
                 let spec = built.shader_specs.get(path).copied();
                 let rstb = compile_shader_asset_for_spec(&wgsl, spec)
                     .map_err(|e| format!("failed to compile shader `{path}`: {e}"))?;
+                script_host
+                    .register_portable_shader(path.as_str(), &rstb)
+                    .map_err(|e| format!("failed to register shader `{path}`: {e}"))?;
                 file.register_shader(path.as_str(), rstb);
             }
             SceneAsset::Model3d { path } => {
@@ -1174,6 +1180,9 @@ fn open_headless_file(
                     .ok_or_else(|| format!("missing script source `{path}`"))?;
                 let bytecode = compile_script_asset(&luau)
                     .map_err(|e| format!("failed to compile script `{path}`: {e}"))?;
+                script_host
+                    .register_script(path.as_str(), &bytecode, factory)
+                    .map_err(|e| format!("failed to register script `{path}`: {e}"))?;
                 file.register_script(path.as_str(), bytecode);
             }
         }
@@ -1294,7 +1303,7 @@ fn step_to(
     pending: &Rc<RefCell<Vec<Operation>>>,
     pending_haptics: &Rc<RefCell<Vec<(f64, ActionHaptic)>>>,
     player: &mut EnginePlayer,
-    factory: &mut RecordingFactory,
+    factory: &mut PersistentFactory<RecordingFactory>,
     current_t: &mut f64,
     target_t: f64,
     mut sink: Option<&mut StepEventsSink>,
@@ -1394,7 +1403,7 @@ fn step_to(
     current_t_ms.set(target_t * 1000.0);
     now_ms.set(target_ms);
     // Run one recording draw pass so text shaping, shape composition, and bounds are fully realized.
-    let mut renderer = factory.make_renderer();
+    let mut renderer = factory.borrow().make_renderer();
     let _ = player.scene.draw(&mut renderer, factory);
     Ok(())
 }
@@ -1651,7 +1660,7 @@ fn execute_eval_step(
     pending: &Rc<RefCell<Vec<Operation>>>,
     pending_haptics: &Rc<RefCell<Vec<(f64, ActionHaptic)>>>,
     player: &mut EnginePlayer,
-    factory: &mut RecordingFactory,
+    factory: &mut PersistentFactory<RecordingFactory>,
     current_t: &mut f64,
     read_texts: &[String],
     all_haptics: &mut Vec<HapticEventReport>,
@@ -1697,7 +1706,7 @@ fn execute_eval_step(
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, up);
 
-            let mut renderer = factory.make_renderer();
+            let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
             result.insert("action".to_owned(), JsonValue::String("tap".to_owned()));
@@ -1748,7 +1757,7 @@ fn execute_eval_step(
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, up);
 
-            let mut renderer = factory.make_renderer();
+            let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
             result.insert("action".to_owned(), JsonValue::String("tap".to_owned()));
@@ -1783,7 +1792,7 @@ fn execute_eval_step(
             let consumed = out.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, out);
-            let mut renderer = factory.make_renderer();
+            let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
             result.insert("action".to_owned(), JsonValue::String("pointerDown".to_owned()));
@@ -1836,7 +1845,7 @@ fn execute_eval_step(
             let consumed = out.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(substep_start_ms, out);
-            let mut renderer = factory.make_renderer();
+            let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
             result.insert("action".to_owned(), JsonValue::String("pointerMove".to_owned()));
@@ -1880,7 +1889,7 @@ fn execute_eval_step(
             let consumed = out.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, out);
-            let mut renderer = factory.make_renderer();
+            let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
             result.insert("action".to_owned(), JsonValue::String("pointerUp".to_owned()));
@@ -1913,7 +1922,7 @@ fn execute_eval_step(
             let consumed = out.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, out);
-            let mut renderer = factory.make_renderer();
+            let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
             result.insert("action".to_owned(), JsonValue::String("pointerCancel".to_owned()));
@@ -2022,7 +2031,7 @@ fn execute_eval_step(
                 .map_err(|e| format!("engine step failed: {e:?}"))?;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, out);
-            let mut renderer = factory.make_renderer();
+            let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
             result.insert("action".to_owned(), JsonValue::String("environment".to_owned()));
@@ -2628,12 +2637,35 @@ pub(crate) fn run_eval(
         }
     };
 
-    let mut factory = RecordingFactory::new();
-    let file = match open_headless_file(folder, &built, &loaded, viewport, &mut factory) {
-        Ok(file) => file,
-        Err(msg) => return emit_eval_error(out, emit_json, &msg),
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let Some(persistent_ctx) = factory.persistent_context() else {
+        return emit_eval_error(
+            out,
+            emit_json,
+            "PersistentFactory failed to yield a persistent context",
+        );
     };
-    let mut player = match file.instantiate_with_script_backend(0, None) {
+    let script_factory: Rc<RefCell<Box<dyn Factory>>> =
+        Rc::new(RefCell::new(Box::new(persistent_ctx)));
+    let script_host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    let file = {
+        let mut host_ref = script_host.borrow_mut();
+        match open_headless_file(
+            folder,
+            &built,
+            &loaded,
+            viewport,
+            &mut factory,
+            &mut host_ref,
+        ) {
+            Ok(file) => file,
+            Err(msg) => return emit_eval_error(out, emit_json, &msg),
+        }
+    };
+    let script_backend: Box<dyn nux::engine::ExternalScriptBackend> = Box::new(
+        EngineScriptBackend::new(Rc::clone(&script_host), script_factory),
+    );
+    let mut player = match file.instantiate_with_script_backend(0, Some(script_backend)) {
         Ok(player) => player,
         Err(err) => {
             return emit_eval_error(out, emit_json, &format!("failed to instantiate scene: {err:?}"));
@@ -2676,7 +2708,7 @@ pub(crate) fn run_eval(
     let mut step_results: Vec<JsonValue> = Vec::with_capacity(query.steps.len());
     if !query.steps.is_empty() {
         // Realize initial layout bounds before step 0 so tap targets have exact world AABBs.
-        let mut renderer = factory.make_renderer();
+        let mut renderer = factory.borrow().make_renderer();
         let _ = player.scene.draw(&mut renderer, &mut factory);
 
         for (step_idx, eval_step) in query.steps.iter().enumerate() {
