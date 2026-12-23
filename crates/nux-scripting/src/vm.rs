@@ -4444,6 +4444,62 @@ impl ScriptInstance for LuaScriptInstance {
             .map_err(|error| self.script_error(error))
     }
 
+    fn call_layout_measure(
+        &mut self,
+        max_w: f32,
+        max_h: f32,
+        _host: &mut dyn ScriptHost,
+    ) -> std::result::Result<Option<(f32, f32)>, ScriptError> {
+        self.reset_execution_budget();
+        let Some(table) = self.table.clone() else {
+            return Ok(None);
+        };
+        let Some(function) = self.lookup_script_method_field(&table, ScriptMethod::Measure)? else {
+            return Ok(None);
+        };
+        let lua = table.lua();
+        let mut call_args = MultiValue::with_capacity(3);
+        call_args.push_back(Value::Table(table));
+        call_args.push_back(Value::Number(f64::from(max_w)));
+        call_args.push_back(Value::Number(f64::from(max_h)));
+        let _property_owner = self.enter_property_owner(&lua);
+        let returned: MultiValue = match function
+            .protected_call(call_args)
+            .map_err(|error| self.script_error(error))
+        {
+            Ok(v) => v,
+            Err(error) => {
+                self.abort_pending_haptics_with_stop();
+                return Err(error);
+            }
+        };
+        let mut iter = returned.into_iter();
+        let Some(first) = iter.next() else {
+            return Ok(None);
+        };
+        let sanitize = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        match first {
+            Value::Vector(v) => Ok(Some((sanitize(v.x()), sanitize(v.y())))),
+            Value::Number(w) => {
+                let h = match iter.next() {
+                    Some(Value::Number(n)) => n as f32,
+                    Some(Value::Integer(i)) => i as f32,
+                    _ => 0.0,
+                };
+                Ok(Some((sanitize(w as f32), sanitize(h))))
+            }
+            Value::Integer(w) => {
+                let h = match iter.next() {
+                    Some(Value::Number(n)) => n as f32,
+                    Some(Value::Integer(i)) => i as f32,
+                    _ => 0.0,
+                };
+                Ok(Some((sanitize(w as f32), sanitize(h))))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn call_interpolator(
         &mut self,
         method: ScriptInterpolatorMethod,

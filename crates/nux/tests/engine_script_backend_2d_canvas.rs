@@ -2614,11 +2614,28 @@ fn engine_script_backend_drawable_layout_interpolator_and_condition() {
                 lastW = 0,
                 lastH = 0,
                 measure = function(self, maxW, maxH)
-                    return Vector.xy(120, 48)
+                    return 120, 48
                 end,
-                resize = function(self, size)
-                    self.lastW = size.x
-                    self.lastH = size.y
+                resize = function(self, w, h)
+                    self.lastW = w
+                    self.lastH = h
+                end,
+            }
+        end
+        "#,
+    );
+    let vec_layout_bc = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                lastW = 0,
+                lastH = 0,
+                measure = function(self, maxW, maxH)
+                    return Vector.xy(80, 32)
+                end,
+                resize = function(self, w, h)
+                    self.lastW = w
+                    self.lastH = h
                 end,
             }
         end
@@ -2659,6 +2676,9 @@ fn engine_script_backend_drawable_layout_interpolator_and_condition() {
         .register_script("layout.luau", &layout_bc, &mut recording)
         .expect("register layout");
     host.borrow_mut()
+        .register_script("vec_layout.luau", &vec_layout_bc, &mut recording)
+        .expect("register vec_layout");
+    host.borrow_mut()
         .register_script("interp.luau", &interp_bc, &mut recording)
         .expect("register interp");
     host.borrow_mut()
@@ -2674,6 +2694,7 @@ fn engine_script_backend_drawable_layout_interpolator_and_condition() {
     scene.register_script_bytecode(2, "layout.luau", layout_bc);
     scene.register_script_bytecode(3, "interp.luau", interp_bc);
     scene.register_script_bytecode(4, "cond.luau", cond_bc);
+    scene.register_script_bytecode(5, "vec_layout.luau", vec_layout_bc);
 
     use nux::kernels::css_layout::keys as css_keys;
 
@@ -2703,6 +2724,8 @@ fn engine_script_backend_drawable_layout_interpolator_and_condition() {
         .create(7, TYPE_SCRIPT_INPUT_BOOLEAN, Some(ObjectRef::Id(6)), None)
         .set_text(ObjectRef::Id(7), PROP_COMPONENT_NAME, "ready")
         .set_bool(ObjectRef::Id(7), PROP_CUSTOM_BOOL_VALUE, true)
+        .create(8, TYPE_SCRIPTED_LAYOUT, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(8), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 5)
         .create(10, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
         .set_unsigned(ObjectRef::Id(10), css_keys::DISPLAY, 1)
         .set_unsigned(ObjectRef::Id(10), css_keys::ALIGN_ITEMS, 4);
@@ -2740,6 +2763,44 @@ fn engine_script_backend_drawable_layout_interpolator_and_condition() {
             .read_self_number(layout_sid, "lastW")
             .expect("lastW")
             - 120.0)
+            .abs()
+            < 1e-3
+    );
+    assert!(
+        (scene
+            .scripts
+            .read_self_number(layout_sid, "lastH")
+            .expect("lastH")
+            - 48.0)
+            .abs()
+            < 1e-3
+    );
+
+    let vec_layout_rect = scene
+        .layout_rect(ObjectRef::Id(8))
+        .expect("vector scripted layout rect");
+    assert!((vec_layout_rect.width - 80.0).abs() < 1e-3);
+    assert!((vec_layout_rect.height - 32.0).abs() < 1e-3);
+    let vec_layout_sid = ScriptId(
+        scene
+            .tree
+            .payload(scene.resolve_ref(ObjectRef::Id(8)).expect("vec layout")),
+    );
+    assert!(
+        (scene
+            .scripts
+            .read_self_number(vec_layout_sid, "lastW")
+            .expect("vec lastW")
+            - 80.0)
+            .abs()
+            < 1e-3
+    );
+    assert!(
+        (scene
+            .scripts
+            .read_self_number(vec_layout_sid, "lastH")
+            .expect("vec lastH")
+            - 32.0)
             .abs()
             < 1e-3
     );
@@ -2782,6 +2843,17 @@ fn engine_script_backend_interrupt_budget_halts_infinite_loop() {
         end
         "#,
     );
+    let timeout_err_bc = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                init = function(self)
+                    error("request timeout")
+                end,
+            }
+        end
+        "#,
+    );
     let mut recording = PersistentFactory::new(RecordingFactory::new());
     let ctx = recording.persistent_context().expect("persistent context");
     let factory_cell: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(ctx)));
@@ -2791,6 +2863,9 @@ fn engine_script_backend_interrupt_budget_halts_infinite_loop() {
     host.borrow_mut()
         .register_script("hang.luau", &loop_bc, &mut recording)
         .expect("register hang");
+    host.borrow_mut()
+        .register_script("timeout_err.luau", &timeout_err_bc, &mut recording)
+        .expect("register timeout_err");
 
     let mut scene = Scene::with_size(100.0, 100.0);
     scene.scripts.set_external_backend(Box::new(EngineScriptBackend::new(
@@ -2798,11 +2873,14 @@ fn engine_script_backend_interrupt_budget_halts_infinite_loop() {
         Rc::clone(&factory_cell),
     )));
     scene.register_script_bytecode(10, "hang.luau", loop_bc);
+    scene.register_script_bytecode(11, "timeout_err.luau", timeout_err_bc);
 
     let mut b = NxcbBuilder::new();
     b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
         .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
-        .set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 10);
+        .set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 10)
+        .create(3, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(3), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 11);
     scene.apply_command_buffer(&b.finish()).expect("hang");
 
     scene.advance(0.016);
@@ -2814,6 +2892,19 @@ fn engine_script_backend_interrupt_budget_halts_infinite_loop() {
     assert_eq!(
         scene.scripts.script(sid).and_then(|s| s.last_error.clone()),
         Some(ScriptError::BudgetExceeded)
+    );
+    let timeout_sid = ScriptId(
+        scene
+            .tree
+            .payload(scene.resolve_ref(ObjectRef::Id(3)).expect("timeout_s")),
+    );
+    assert!(
+        matches!(
+            scene.scripts.script(timeout_sid).and_then(|s| s.last_error.as_ref()),
+            Some(ScriptError::Runtime(msg)) if msg.contains("request timeout")
+        ),
+        "ordinary runtime error containing 'timeout' must not be misclassified as BudgetExceeded: {:?}",
+        scene.scripts.script(timeout_sid).and_then(|s| s.last_error.as_ref())
     );
 }
 
