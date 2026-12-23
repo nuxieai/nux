@@ -78,7 +78,10 @@ pub unsafe extern "C" fn nux_video_allocate_decoders(
             });
         }
         nux::render_api::compact_sort::sort_unstable_by_key(&mut id_indices, |&(id, _)| id);
-        if id_indices.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
+        if id_indices
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
+        {
             return NuxStatus::InvalidArgument;
         }
         // Compute every result before touching caller memory (input may alias output).

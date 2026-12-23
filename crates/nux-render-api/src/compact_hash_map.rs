@@ -627,11 +627,7 @@ impl<K: CompactU64Key, V> CompactU64HashMap<K, V> {
     }
 
     #[inline]
-    pub fn get_or_insert_with<F: FnOnce() -> V>(
-        &mut self,
-        key: K,
-        make: F,
-    ) -> Option<&mut V> {
+    pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: K, make: F) -> Option<&mut V> {
         self.raw.get_or_insert_with(key.to_u64(), make)
     }
 

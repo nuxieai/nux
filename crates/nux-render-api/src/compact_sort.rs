@@ -221,9 +221,7 @@ mod tests {
             seed
         };
         for len in [0usize, 1, 2, 3, 5, 16, 17, 33, 64, 129] {
-            let orig: Vec<(u32, usize)> = (0..len)
-                .map(|idx| ((next() % 11) as u32, idx))
-                .collect();
+            let orig: Vec<(u32, usize)> = (0..len).map(|idx| ((next() % 11) as u32, idx)).collect();
             let mut a = orig.clone();
             let mut b = orig.clone();
             sort_by_key(&mut a, |&(k, _)| k);

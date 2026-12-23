@@ -115,7 +115,13 @@ pub(crate) fn collect<'a, N: SvgElement<'a>>(
                 }
             }
             let failure = || {
-                refuse(node,None,SvgUnsupported::Paint("unsupported SVG stylesheet; use type, class or id selectors with presentation declarations"))
+                refuse(
+                    node,
+                    None,
+                    SvgUnsupported::Paint(
+                        "unsupported SVG stylesheet; use type, class or id selectors with presentation declarations",
+                    ),
+                )
             };
             let mut css = node.text().unwrap_or("").to_owned();
             while let Some(start) = css.find("/*") {

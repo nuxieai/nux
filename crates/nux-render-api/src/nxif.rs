@@ -1930,7 +1930,10 @@ mod tests {
         let mut add_alpha = v3_bytes.clone();
         *add_alpha.last_mut().unwrap() = 3 << 5;
         let decoded_add = decode_shader_interface(&add_alpha).expect("alpha=add decodes");
-        assert_eq!(decoded_add.material_flags.alpha_mode, Material3dFlags::ALPHA_ADD);
+        assert_eq!(
+            decoded_add.material_flags.alpha_mode,
+            Material3dFlags::ALPHA_ADD
+        );
         let mut trailing = v3_bytes.clone();
         trailing.push(0);
         assert!(decode_shader_interface(&trailing).is_err());

@@ -314,10 +314,16 @@ impl RstbTargetProfile {
         match self {
             Self::All => true,
             Self::AppleMetal => {
-                matches!(target, APPLE_METAL_SOURCE_TARGET | APPLE_METAL_BINDING_MAP_TARGET)
+                matches!(
+                    target,
+                    APPLE_METAL_SOURCE_TARGET | APPLE_METAL_BINDING_MAP_TARGET
+                )
             }
             Self::AndroidVulkan => {
-                matches!(target, VULKAN_SPIRV_SOURCE_TARGET | VULKAN_SPIRV_BINDING_MAP_TARGET)
+                matches!(
+                    target,
+                    VULKAN_SPIRV_SOURCE_TARGET | VULKAN_SPIRV_BINDING_MAP_TARGET
+                )
             }
             Self::Web => matches!(
                 target,
@@ -428,7 +434,11 @@ pub fn slice_rstb(rstb_bytes: &[u8], profile: RstbTargetProfile) -> Result<Vec<u
 fn parse_slice_rstb_header<'a>(
     cursor: &mut Cursor<'a>,
     profile: RstbTargetProfile,
-) -> CursorResult<(Vec<(u8, &'a [u8])>, Vec<(u8, &'a [u8])>, (bool, bool, bool, bool))> {
+) -> CursorResult<(
+    Vec<(u8, &'a [u8])>,
+    Vec<(u8, &'a [u8])>,
+    (bool, bool, bool, bool),
+)> {
     if cursor.read_u32("header")? != RSTB_MAGIC || cursor.read_u16("header")? != RSTB_VERSION {
         return cursor.fail_malformed();
     }
@@ -521,8 +531,7 @@ fn parse_slice_rstb_header<'a>(
 
     let has_any_webgpu =
         has_raw_variant(WGSL_SOURCE_TARGET) || has_raw_variant(WGSL_BINDING_MAP_TARGET);
-    let webgpu_complete =
-        has_variant(WGSL_SOURCE_TARGET) && has_variant(WGSL_BINDING_MAP_TARGET);
+    let webgpu_complete = has_variant(WGSL_SOURCE_TARGET) && has_variant(WGSL_BINDING_MAP_TARGET);
     if has_any_webgpu && !webgpu_complete {
         return cursor
             .fail_str("ShaderAsset RSTB contains an incomplete WebGPU backend target set");
@@ -627,9 +636,8 @@ fn validate_retained_payloads(
             .ok_or_else(|| ShaderAssetError::new("ShaderAsset RSTB missing WebGL2 GLSL source"))?;
         let glsl_map = variant_blob(WEBGL2_BINDING_MAP_TARGET)
             .ok_or_else(|| ShaderAssetError::new("ShaderAsset RSTB missing WebGL2 binding map"))?;
-        let glsl_vs_fixup = variant_blob(WEBGL2_VERTEX_FIXUP_TARGET).ok_or_else(|| {
-            ShaderAssetError::new("ShaderAsset RSTB missing WebGL2 vertex fixup")
-        })?;
+        let glsl_vs_fixup = variant_blob(WEBGL2_VERTEX_FIXUP_TARGET)
+            .ok_or_else(|| ShaderAssetError::new("ShaderAsset RSTB missing WebGL2 vertex fixup"))?;
         let glsl_fs_fixup = variant_blob(WEBGL2_FRAGMENT_FIXUP_TARGET).ok_or_else(|| {
             ShaderAssetError::new("ShaderAsset RSTB missing WebGL2 fragment fixup")
         })?;
@@ -652,12 +660,7 @@ fn validate_retained_payloads(
         let entries = validate_whole_module_container(APPLE_METAL_SOURCE_TARGET, metal_src, true)?;
         let bindings = validate_binding_map_payload(APPLE_METAL_BINDING_MAP_TARGET, metal_map)?;
         let _ = decode_supplemental_reflection(
-            "<slice>",
-            reflection,
-            metal_src,
-            metal_map,
-            &entries,
-            &bindings,
+            "<slice>", reflection, metal_src, metal_map, &entries, &bindings,
         )?;
     }
 
@@ -860,10 +863,7 @@ fn validate_entry_bindings_section_inner(cursor: &mut Cursor<'_>) -> CursorResul
 ///
 /// Fails closed on empty, oversized, signed (`flags & 0x80 != 0`), unsupported-flag,
 /// truncated, malformed, or incomplete envelopes.
-pub fn slice_enveloped_rstb(
-    enveloped_bytes: &[u8],
-    profile: RstbTargetProfile,
-) -> Result<Vec<u8>> {
+pub fn slice_enveloped_rstb(enveloped_bytes: &[u8], profile: RstbTargetProfile) -> Result<Vec<u8>> {
     if enveloped_bytes.len() > MAX_RSTB_BYTES {
         return Err(ShaderAssetError::new(format!(
             "ShaderAsset envelope exceeds {MAX_RSTB_BYTES} bytes"
@@ -905,9 +905,12 @@ fn encode_canonical_rstb(variants: &[(u8, &[u8])], sections: &[(u8, &[u8])]) -> 
         .map_err(|_| ShaderAssetError::new("RSTB section count exceeds u8"))?;
 
     let mut total_size = 8usize
-        .checked_add(variants.len().checked_mul(9).ok_or_else(|| {
-            ShaderAssetError::new("RSTB variant table size overflow")
-        })?)
+        .checked_add(
+            variants
+                .len()
+                .checked_mul(9)
+                .ok_or_else(|| ShaderAssetError::new("RSTB variant table size overflow"))?,
+        )
         .ok_or_else(|| ShaderAssetError::new("RSTB container size overflow"))?;
     for (_, payload) in sections {
         let _ = u16::try_from(payload.len())
@@ -1269,7 +1272,9 @@ fn decode_per_entry_glsl_inner(
 ) -> CursorResult<(Vec<GpuCanvasShaderEntry>, Vec<String>)> {
     let entry_count = usize::from(cursor.read_u8("GLSL entry count")?);
     if entry_count == 0 {
-        return cursor.fail_fmt(format_args!("ShaderAsset '{name}' GLSL entry table is empty"));
+        return cursor.fail_fmt(format_args!(
+            "ShaderAsset '{name}' GLSL entry table is empty"
+        ));
     }
     let mut entries = Vec::with_capacity(entry_count);
     let mut sources = Vec::with_capacity(entry_count);
@@ -1297,7 +1302,9 @@ fn decode_per_entry_glsl_inner(
             ));
         }
         let Ok(source_str) = std::str::from_utf8(source_bytes) else {
-            return cursor.fail_fmt(format_args!("ShaderAsset '{name}' GLSL source is not UTF-8"));
+            return cursor.fail_fmt(format_args!(
+                "ShaderAsset '{name}' GLSL source is not UTF-8"
+            ));
         };
         let source = source_str.to_owned();
         if !source.starts_with("#version 300 es") {
@@ -2012,7 +2019,11 @@ mod tests {
     #[test]
     fn profile_name_round_trip_and_manifest_targets() {
         for (name, profile, expected_targets) in [
-            ("all", RstbTargetProfile::All, &["wgsl", "glsl", "metal", "spirv"][..]),
+            (
+                "all",
+                RstbTargetProfile::All,
+                &["wgsl", "glsl", "metal", "spirv"][..],
+            ),
             ("apple", RstbTargetProfile::AppleMetal, &["metal"][..]),
             ("android", RstbTargetProfile::AndroidVulkan, &["spirv"][..]),
             ("web", RstbTargetProfile::Web, &["wgsl", "glsl"][..]),
@@ -2054,7 +2065,10 @@ mod tests {
         assert!(apple_idx.variant(VULKAN_SPIRV_SOURCE_TARGET).is_none());
         assert_eq!(apple_idx.texture_sampler_pairs().len(), 1);
         assert!(!apple_idx.entry_bindings().is_empty());
-        assert_eq!(apple_idx.decode_nux_interface().unwrap(), Some(sample_interface()));
+        assert_eq!(
+            apple_idx.decode_nux_interface().unwrap(),
+            Some(sample_interface())
+        );
 
         // Provenance must authorize the EXACT sliced bytes, never the unsliced bytes or None.
         let apple_prov =
@@ -2087,13 +2101,20 @@ mod tests {
         assert!(android.len() < full.len());
         let android_idx = RstbIndex::parse(&android).unwrap();
         assert!(android_idx.variant(VULKAN_SPIRV_SOURCE_TARGET).is_some());
-        assert!(android_idx.variant(VULKAN_SPIRV_BINDING_MAP_TARGET).is_some());
+        assert!(
+            android_idx
+                .variant(VULKAN_SPIRV_BINDING_MAP_TARGET)
+                .is_some()
+        );
         assert!(android_idx.supplemental_reflection().is_none());
         assert!(android_idx.variant(WGSL_SOURCE_TARGET).is_none());
         assert!(android_idx.variant(APPLE_METAL_SOURCE_TARGET).is_none());
         assert_eq!(android_idx.texture_sampler_pairs().len(), 1);
         assert!(!android_idx.entry_bindings().is_empty());
-        assert_eq!(android_idx.decode_nux_interface().unwrap(), Some(sample_interface()));
+        assert_eq!(
+            android_idx.decode_nux_interface().unwrap(),
+            Some(sample_interface())
+        );
 
         let android_prov =
             unsafe { GpuCanvasShaderProvenance::for_verified_artifact_bytes_unchecked(&android) }
@@ -2103,8 +2124,13 @@ mod tests {
             "unsliced provenance must not authorize sliced Vulkan bytes"
         );
         assert!(
-            decode_hook_artifact(2, &android, None, GpuCanvasShaderProfile::TrustedVulkanSpirV)
-                .is_err(),
+            decode_hook_artifact(
+                2,
+                &android,
+                None,
+                GpuCanvasShaderProfile::TrustedVulkanSpirV
+            )
+            .is_err(),
             "missing provenance must fail closed on sliced Vulkan bytes"
         );
         let decoded_vk = decode_hook_artifact(
@@ -2132,7 +2158,10 @@ mod tests {
         assert!(web_idx.variant(APPLE_METAL_SOURCE_TARGET).is_none());
         assert!(web_idx.variant(VULKAN_SPIRV_SOURCE_TARGET).is_none());
         assert!(web_idx.supplemental_reflection().is_none());
-        assert_eq!(web_idx.decode_nux_interface().unwrap(), Some(sample_interface()));
+        assert_eq!(
+            web_idx.decode_nux_interface().unwrap(),
+            Some(sample_interface())
+        );
 
         assert!(matches!(
             decode_hook_artifact(3, &web, None, GpuCanvasShaderProfile::WebGpu).unwrap(),
@@ -2202,7 +2231,10 @@ mod tests {
 
         // Duplicate variant target fails closed.
         let dup_target = encode_canonical_rstb(
-            &[(APPLE_METAL_SOURCE_TARGET, b"a"), (APPLE_METAL_SOURCE_TARGET, b"b")],
+            &[
+                (APPLE_METAL_SOURCE_TARGET, b"a"),
+                (APPLE_METAL_SOURCE_TARGET, b"b"),
+            ],
             &[],
         )
         .unwrap();
@@ -2240,7 +2272,10 @@ mod tests {
                 (VULKAN_SPIRV_SOURCE_TARGET, b"spv"),
                 (VULKAN_SPIRV_BINDING_MAP_TARGET, b"map"),
             ],
-            &[(NUX_INTERFACE_SECTION, b"n1"), (NUX_INTERFACE_SECTION, b"n2")],
+            &[
+                (NUX_INTERFACE_SECTION, b"n1"),
+                (NUX_INTERFACE_SECTION, b"n2"),
+            ],
         )
         .unwrap();
         assert!(slice_rstb(&dup_nxif, RstbTargetProfile::AndroidVulkan).is_err());
@@ -2268,9 +2303,11 @@ mod tests {
         assert!(slice_enveloped_rstb(&header_only_env, RstbTargetProfile::All).is_err());
         let empty_only = encode_canonical_rstb(&[(WGSL_SOURCE_TARGET, b"")], &[]).unwrap();
         assert!(slice_rstb(&empty_only, RstbTargetProfile::All).is_err());
-        let sidecar_only = encode_canonical_rstb(&[(WGSL_BINDING_MAP_TARGET, b"map")], &[]).unwrap();
+        let sidecar_only =
+            encode_canonical_rstb(&[(WGSL_BINDING_MAP_TARGET, b"map")], &[]).unwrap();
         assert!(slice_rstb(&sidecar_only, RstbTargetProfile::All).is_err());
-        let source_without_map = encode_canonical_rstb(&[(WGSL_SOURCE_TARGET, b"wgsl")], &[]).unwrap();
+        let source_without_map =
+            encode_canonical_rstb(&[(WGSL_SOURCE_TARGET, b"wgsl")], &[]).unwrap();
         assert!(slice_rstb(&source_without_map, RstbTargetProfile::All).is_err());
         let metal_without_refl_all = encode_canonical_rstb(
             &[
@@ -2302,7 +2339,8 @@ mod tests {
         assert!(slice_rstb(&multi_without_sec128, RstbTargetProfile::AppleMetal).is_err());
 
         // Oversized (> MAX_SHADER_MODULE_BYTES) retained WGSL or GLSL module fails closed.
-        let oversized_wgsl = whole_module_container(&entries, &vec![b' '; MAX_SHADER_MODULE_BYTES + 1]);
+        let oversized_wgsl =
+            whole_module_container(&entries, &vec![b' '; MAX_SHADER_MODULE_BYTES + 1]);
         let oversized_wgsl_rstb = encode_canonical_rstb(
             &[
                 (WGSL_SOURCE_TARGET, &oversized_wgsl),
@@ -2398,12 +2436,8 @@ mod tests {
         .unwrap();
         assert!(slice_rstb(&empty_name_rstb, RstbTargetProfile::All).is_err());
 
-        let valid_glsl = per_entry_glsl_container(&[(
-            1,
-            "fs_main",
-            "main",
-            b"#version 300 es\nvoid main(){}",
-        )]);
+        let valid_glsl =
+            per_entry_glsl_container(&[(1, "fs_main", "main", b"#version 300 es\nvoid main(){}")]);
         let bad_fixup_rstb = encode_canonical_rstb(
             &[
                 (WGSL_SOURCE_TARGET, &wgsl_blob),
@@ -2467,6 +2501,12 @@ mod tests {
         .unwrap();
         assert!(slice_rstb(&oversized_wgsl_with_native, RstbTargetProfile::All).is_err());
         assert!(slice_rstb(&oversized_wgsl_with_native, RstbTargetProfile::AppleMetal).is_ok());
-        assert!(slice_rstb(&oversized_wgsl_with_native, RstbTargetProfile::AndroidVulkan).is_ok());
+        assert!(
+            slice_rstb(
+                &oversized_wgsl_with_native,
+                RstbTargetProfile::AndroidVulkan
+            )
+            .is_ok()
+        );
     }
 }

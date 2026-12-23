@@ -89,7 +89,9 @@ fn exact_selectors_have_no_case_or_kind_fallback_and_copy_player_metadata() {
         NuxStatus::NotFound
     );
     assert_eq!(
-        unsafe { nux_player_new_linear_animation_named(instance, view("Timeline 1"), &mut missing) },
+        unsafe {
+            nux_player_new_linear_animation_named(instance, view("Timeline 1"), &mut missing)
+        },
         NuxStatus::NotFound
     );
 
@@ -528,7 +530,13 @@ fn populate_solid_rect(instance: *mut NuxArtboardInstance) {
         let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
         outcome.struct_size = std::mem::size_of::<NuxSceneCommandOutcome>() as u32;
         unsafe {
-            nux_scene_writer_apply_commands(writer, &root, bytes.as_ptr(), bytes.len(), &mut outcome)
+            nux_scene_writer_apply_commands(
+                writer,
+                &root,
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut outcome,
+            )
         }
     }
 

@@ -197,7 +197,13 @@ fn populate_solid_rect(instance: *mut NuxArtboardInstance) {
         let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
         outcome.struct_size = std::mem::size_of::<NuxSceneCommandOutcome>() as u32;
         unsafe {
-            nux_scene_writer_apply_commands(writer, &root, bytes.as_ptr(), bytes.len(), &mut outcome)
+            nux_scene_writer_apply_commands(
+                writer,
+                &root,
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut outcome,
+            )
         }
     }
 
@@ -1753,11 +1759,7 @@ fn player_step_marshals_nux_haptic_host_commands_from_canvas_and_scene3d_luau() 
         )
         .create(3, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
         .create(4, TYPE_SCENE3D, Some(ObjectRef::Id(3)), None)
-        .set_asset(
-            ObjectRef::Id(4),
-            PROP_SCENE3D_SCRIPT_ASSET_ID,
-            scene3d_name,
-        );
+        .set_asset(ObjectRef::Id(4), PROP_SCENE3D_SCRIPT_ASSET_ID, scene3d_name);
     let mount_nxcb = mount_b.finish();
 
     struct DriverState {
@@ -1911,8 +1913,11 @@ fn player_step_marshals_nux_haptic_host_commands_from_canvas_and_scene3d_luau() 
             NuxStatus::Ok
         );
         let cmd_name = unsafe {
-            std::str::from_utf8(std::slice::from_raw_parts(cmd.name.data.cast(), cmd.name.len))
-                .unwrap()
+            std::str::from_utf8(std::slice::from_raw_parts(
+                cmd.name.data.cast(),
+                cmd.name.len,
+            ))
+            .unwrap()
         };
         assert_eq!(cmd_name, "nux.haptic");
         let (k_action, _, v_action) = read_child(res1, cmd.root_value_index, 0);

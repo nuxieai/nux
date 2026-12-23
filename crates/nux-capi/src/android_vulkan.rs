@@ -1758,8 +1758,7 @@ mod tests {
             // themselves as an unavailable Vulkan environment.
             let mut probe = ptr::null_mut();
             let mut probe_result = ptr::null_mut();
-            let probe_status =
-                nux_renderer_new_android_vulkan(2, 2, &mut probe, &mut probe_result);
+            let probe_status = nux_renderer_new_android_vulkan(2, 2, &mut probe, &mut probe_result);
             nux_capi_result_free(probe_result);
             if probe_status != NuxStatus::Ok {
                 assert_ne!(

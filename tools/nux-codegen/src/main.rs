@@ -541,7 +541,9 @@ impl Schema {
         out.push_str("}\n\n");
 
         out.push_str("pub fn definition_by_type_key(key: u16) -> Option<&'static Definition> {\n");
-        out.push_str("    definition_index_by_type_key(key).and_then(|index| DEFINITIONS.get(index))\n");
+        out.push_str(
+            "    definition_index_by_type_key(key).and_then(|index| DEFINITIONS.get(index))\n",
+        );
         out.push_str("}\n\n");
 
         let mut name_order: Vec<(usize, &str)> = defs
@@ -565,9 +567,13 @@ impl Schema {
 
         out.push_str("pub fn definition_by_name(name: &str) -> Option<&'static Definition> {\n");
         out.push_str("    DEF_INDICES_BY_NAME\n");
-        out.push_str("        .binary_search_by_key(&name, |&index| DEFINITIONS[usize::from(index)].name)\n");
+        out.push_str(
+            "        .binary_search_by_key(&name, |&index| DEFINITIONS[usize::from(index)].name)\n",
+        );
         out.push_str("        .ok()\n");
-        out.push_str("        .and_then(|pos| DEFINITIONS.get(usize::from(DEF_INDICES_BY_NAME[pos])))\n");
+        out.push_str(
+            "        .and_then(|pos| DEFINITIONS.get(usize::from(DEF_INDICES_BY_NAME[pos])))\n",
+        );
         out.push_str("}\n\n");
 
         out
@@ -791,7 +797,9 @@ impl Schema {
 
         out.push_str("pub fn is_signed_int_property_key(key: u16) -> bool {\n");
         out.push_str("    let flags = property_key_flags(key);\n");
-        out.push_str("    (flags & PROP_FLAG_ENCODED) == 0 && (flags & PROP_FLAG_KIND_MASK) == 6\n");
+        out.push_str(
+            "    (flags & PROP_FLAG_ENCODED) == 0 && (flags & PROP_FLAG_KIND_MASK) == 6\n",
+        );
         out.push_str("}\n\n");
 
         out.push_str(
@@ -835,8 +843,8 @@ impl Schema {
         let mut prop_key_ranges: Vec<(u16, u16)> = Vec::with_capacity(defs.len());
 
         for def in defs {
-            let anc_start = u16::try_from(ancestor_pool.len())
-                .context("ancestor index pool overflowed u16")?;
+            let anc_start =
+                u16::try_from(ancestor_pool.len()).context("ancestor index pool overflowed u16")?;
             let ancestors = self.ancestor_names(&def.file)?;
             for ancestor in &ancestors {
                 let ancestor_index = *index_by_name
@@ -846,11 +854,12 @@ impl Schema {
                     u16::try_from(ancestor_index).context("definition index overflowed u16")?,
                 );
             }
-            let anc_len = u16::try_from(ancestors.len()).context("ancestor count overflowed u16")?;
+            let anc_len =
+                u16::try_from(ancestors.len()).context("ancestor count overflowed u16")?;
             ancestor_ranges.push((anc_start, anc_len));
 
-            let prop_start = u16::try_from(prop_key_pool.len())
-                .context("property key pool overflowed u16")?;
+            let prop_start =
+                u16::try_from(prop_key_pool.len()).context("property key pool overflowed u16")?;
             let mut pairs_by_key = BTreeMap::<u16, u16>::new();
             for (prop_idx, property) in sorted_runtime_properties(def).into_iter().enumerate() {
                 let pidx = u16::try_from(prop_idx).context("property index overflowed u16")?;
@@ -858,8 +867,8 @@ impl Schema {
                     pairs_by_key.entry(key).or_insert(pidx);
                 }
             }
-            let prop_len = u16::try_from(pairs_by_key.len())
-                .context("property key count overflowed u16")?;
+            let prop_len =
+                u16::try_from(pairs_by_key.len()).context("property key count overflowed u16")?;
             prop_key_pool.extend(pairs_by_key);
             prop_key_ranges.push((prop_start, prop_len));
         }
@@ -922,7 +931,9 @@ impl Schema {
         out.push_str("    let start = usize::from(start);\n");
         out.push_str("    let end = start.checked_add(usize::from(len))?;\n");
         out.push_str("    let keys = DEF_PROP_KEY_POOL.get(start..end)?;\n");
-        out.push_str("    let pos = keys.binary_search_by_key(&property_key, |&(k, _)| k).ok()?;\n");
+        out.push_str(
+            "    let pos = keys.binary_search_by_key(&property_key, |&(k, _)| k).ok()?;\n",
+        );
         out.push_str("    let &(_, prop_index) = keys.get(pos)?;\n");
         out.push_str("    let definition = DEFINITIONS.get(def_index)?;\n");
         out.push_str("    let property = definition.properties.get(usize::from(prop_index))?;\n");
@@ -934,13 +945,19 @@ impl Schema {
         out.push_str("    property_key: u16,\n");
         out.push_str(") -> Option<(&'static str, &'static Property)> {\n");
         out.push_str("    let def_index = definition_index_by_type_key(type_key)?;\n");
-        out.push_str("    if let Some(found) = definition_own_property_by_key(def_index, property_key) {\n");
+        out.push_str(
+            "    if let Some(found) = definition_own_property_by_key(def_index, property_key) {\n",
+        );
         out.push_str("        return Some(found);\n");
         out.push_str("    }\n");
-        out.push_str("    if let Some(&(anc_start, anc_len)) = DEF_ANCESTOR_RANGES.get(def_index) {\n");
+        out.push_str(
+            "    if let Some(&(anc_start, anc_len)) = DEF_ANCESTOR_RANGES.get(def_index) {\n",
+        );
         out.push_str("        let start = usize::from(anc_start);\n");
         out.push_str("        if let Some(end) = start.checked_add(usize::from(anc_len)) {\n");
-        out.push_str("            if let Some(ancestors) = DEF_ANCESTOR_INDEX_POOL.get(start..end) {\n");
+        out.push_str(
+            "            if let Some(ancestors) = DEF_ANCESTOR_INDEX_POOL.get(start..end) {\n",
+        );
         out.push_str("                for &ancestor_index in ancestors {\n");
         out.push_str("                    if let Some(found) = definition_own_property_by_key(usize::from(ancestor_index), property_key) {\n");
         out.push_str("                        return Some(found);\n");
@@ -952,7 +969,9 @@ impl Schema {
         out.push_str("    for mixin in runtime_mixins_for_type_key(type_key) {\n");
         out.push_str("        if let Some(property) = mixin.properties.iter().find(|property| {\n");
         out.push_str("            property.key.int == property_key\n");
-        out.push_str("                || property.alternates.iter().any(|alt| alt.int == property_key)\n");
+        out.push_str(
+            "                || property.alternates.iter().any(|alt| alt.int == property_key)\n",
+        );
         out.push_str("        }) {\n");
         out.push_str("            return Some((mixin.name, property));\n");
         out.push_str("        }\n");

@@ -104,9 +104,17 @@ pub fn read_number(text: &str) -> Option<f64> {
         return None;
     }
     match read {
-        Lexed::Large { negative } => Some(if negative { -f64::from(f32::MAX) } else { f64::from(f32::MAX) }),
+        Lexed::Large { negative } => Some(if negative {
+            -f64::from(f32::MAX)
+        } else {
+            f64::from(f32::MAX)
+        }),
         Lexed::Small => Some(0.0),
-        Lexed::Within => text.parse::<f64>().ok().and_then(super::held_f32).map(f64::from),
+        Lexed::Within => text
+            .parse::<f64>()
+            .ok()
+            .and_then(super::held_f32)
+            .map(f64::from),
     }
 }
 
@@ -152,7 +160,12 @@ impl HeldText {
     /// The place in the value as written of `at`, a place in [`Self::text`]
     /// at or after the end of any rewritten number.
     pub fn written_at(&self, at: usize) -> usize {
-        let shift: isize = self.moved.iter().filter(|(end, _)| *end <= at).map(|(_, by)| by).sum();
+        let shift: isize = self
+            .moved
+            .iter()
+            .filter(|(end, _)| *end <= at)
+            .map(|(_, by)| by)
+            .sum();
         at.saturating_add_signed(shift)
     }
 }
@@ -264,14 +277,26 @@ mod tests {
 
     #[test]
     fn numbers_past_an_f32_are_rewritten_and_nothing_else() {
-        assert_eq!(held_numbers("M0 0 L1e400 0").text, "M0 0 L3.4028234663852886e38 0");
-        assert_eq!(held_numbers("M0-1e400 0").text, "M0-3.4028234663852886e38 0");
+        assert_eq!(
+            held_numbers("M0 0 L1e400 0").text,
+            "M0 0 L3.4028234663852886e38 0"
+        );
+        assert_eq!(
+            held_numbers("M0-1e400 0").text,
+            "M0-3.4028234663852886e38 0"
+        );
         assert_eq!(held_numbers("M1e-400.5 2").text, "M0 .5 2");
-        assert_eq!(held_numbers("translate(1e400,1e-400)").text, "translate(3.4028234663852886e38,0)");
+        assert_eq!(
+            held_numbers("translate(1e400,1e-400)").text,
+            "translate(3.4028234663852886e38,0)"
+        );
         assert_eq!(held_numbers("L5-1e-400").text, "L5 0");
         assert_eq!(held_numbers(".5.1e-400").text, ".5 0");
         let held = held_numbers("M1e400 0 X");
-        assert_eq!(held.written_at(held.text.find('X').unwrap()), "M1e400 0 X".find('X').unwrap());
+        assert_eq!(
+            held.written_at(held.text.find('X').unwrap()),
+            "M1e400 0 X".find('X').unwrap()
+        );
     }
 
     /// Each arc of `d` as `svgtypes` reads it: its radii, rotation, flags
@@ -279,7 +304,16 @@ mod tests {
     fn arcs(d: &str) -> Vec<(f64, f64, f64, bool, bool, f64, f64)> {
         svgtypes::PathParser::from(d)
             .filter_map(|segment| match segment.expect("the path reads") {
-                svgtypes::PathSegment::EllipticalArc { rx, ry, x_axis_rotation, large_arc, sweep, x, y, .. } => Some((rx, ry, x_axis_rotation, large_arc, sweep, x, y)),
+                svgtypes::PathSegment::EllipticalArc {
+                    rx,
+                    ry,
+                    x_axis_rotation,
+                    large_arc,
+                    sweep,
+                    x,
+                    y,
+                    ..
+                } => Some((rx, ry, x_axis_rotation, large_arc, sweep, x, y)),
                 _ => None,
             })
             .collect()
@@ -310,9 +344,21 @@ mod tests {
             assert_eq!(held.text, d, "{d} comes back as written");
             assert_eq!(arcs(&held.text), arcs(d), "{d}");
         }
-        assert_eq!(arcs("M3 3a5 5 0 0110 10"), [(5.0, 5.0, 0.0, false, true, 10.0, 10.0)]);
-        assert_eq!(arcs("M0 0A8 8 0 111 2"), [(8.0, 8.0, 0.0, true, true, 1.0, 2.0)]);
-        assert_eq!(arcs("M12 2a10 10 0 100 20 10 10 0 100-20z"), [(10.0, 10.0, 0.0, true, false, 0.0, 20.0), (10.0, 10.0, 0.0, true, false, 0.0, -20.0)]);
+        assert_eq!(
+            arcs("M3 3a5 5 0 0110 10"),
+            [(5.0, 5.0, 0.0, false, true, 10.0, 10.0)]
+        );
+        assert_eq!(
+            arcs("M0 0A8 8 0 111 2"),
+            [(8.0, 8.0, 0.0, true, true, 1.0, 2.0)]
+        );
+        assert_eq!(
+            arcs("M12 2a10 10 0 100 20 10 10 0 100-20z"),
+            [
+                (10.0, 10.0, 0.0, true, false, 0.0, 20.0),
+                (10.0, 10.0, 0.0, true, false, 0.0, -20.0)
+            ]
+        );
         // `11` then `9e37`: read as one token, `119e37`, it would be past
         // an `f32`; read as flags, the number is 9e37, in range.
         let edge = "M0 0A8 8 0 119e37 2";
@@ -320,9 +366,18 @@ mod tests {
         assert_eq!(arcs(edge), [(8.0, 8.0, 0.0, true, true, 9e37, 2.0)]);
         // Flags before a number that is out of range alone: the flags
         // kept, the number held.
-        assert_eq!(held_path_numbers("M0 0A8 8 0 111e-50 2").text, "M0 0A8 8 0 11 0 2");
-        assert_eq!(arcs("M0 0A8 8 0 11 0 2"), [(8.0, 8.0, 0.0, true, true, 0.0, 2.0)]);
-        assert_eq!(held_path_numbers("M0 0A8 8 0 011e400 2").text, "M0 0A8 8 0 01 3.4028234663852886e38 2");
+        assert_eq!(
+            held_path_numbers("M0 0A8 8 0 111e-50 2").text,
+            "M0 0A8 8 0 11 0 2"
+        );
+        assert_eq!(
+            arcs("M0 0A8 8 0 11 0 2"),
+            [(8.0, 8.0, 0.0, true, true, 0.0, 2.0)]
+        );
+        assert_eq!(
+            held_path_numbers("M0 0A8 8 0 011e400 2").text,
+            "M0 0A8 8 0 01 3.4028234663852886e38 2"
+        );
     }
 
     /// A small generator, the same every run.
@@ -330,7 +385,10 @@ mod tests {
 
     impl Lcg {
         fn next(&mut self, below: usize) -> usize {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((self.0 >> 33) as usize) % below
         }
     }
@@ -345,9 +403,30 @@ mod tests {
     /// and `-1e39` past the largest, and `1e-400` below the least.
     #[test]
     fn values_with_no_number_past_an_f32_come_back_as_written() {
-        let within = ["0", "12", "-4.5", ".5", "+3", "1e38", "-2.5E-3", "1e-40", "0.0", "007", "3.", "1E+5"];
-        let past = ["1e400", "-1e39", "1e-400", "-5e-999", "9e999999999999999999999"];
-        let between = ["", " ", ",", " , ", "M", "L", "c", "Z ", "translate(", ")", "\n", "rotate("];
+        let within = [
+            "0", "12", "-4.5", ".5", "+3", "1e38", "-2.5E-3", "1e-40", "0.0", "007", "3.", "1E+5",
+        ];
+        let past = [
+            "1e400",
+            "-1e39",
+            "1e-400",
+            "-5e-999",
+            "9e999999999999999999999",
+        ];
+        let between = [
+            "",
+            " ",
+            ",",
+            " , ",
+            "M",
+            "L",
+            "c",
+            "Z ",
+            "translate(",
+            ")",
+            "\n",
+            "rotate(",
+        ];
         let mut random = Lcg(7);
         for round in 0..2000 {
             let with_past = round % 2 == 1;
@@ -356,7 +435,11 @@ mod tests {
             let mut previous = "";
             for _ in 0..random.next(12) {
                 value.push_str(between[random.next(between.len())]);
-                let number = if with_past && random.next(3) == 0 { past[random.next(past.len())] } else { within[random.next(within.len())] };
+                let number = if with_past && random.next(3) == 0 {
+                    past[random.next(past.len())]
+                } else {
+                    within[random.next(within.len())]
+                };
                 // Run together only where the grammar keeps them apart: a
                 // sign starts the next number, and so does a point after a
                 // number that already has its point or its exponent.
@@ -364,7 +447,9 @@ mod tests {
                 let ended = previous.contains(['.', 'e', 'E']) && !previous.ends_with('.');
                 let runs_on = match value.as_bytes().last() {
                     Some(b'.') => !sign,
-                    Some(digit) if digit.is_ascii_digit() => !sign && !(number.starts_with('.') && ended),
+                    Some(digit) if digit.is_ascii_digit() => {
+                        !sign && !(number.starts_with('.') && ended)
+                    }
                     _ => false,
                 };
                 if runs_on {
@@ -383,7 +468,12 @@ mod tests {
             while at < bytes.len() {
                 match lex(bytes, at) {
                     Some((end, read)) => {
-                        assert_eq!(read, Lexed::Within, "{value:?} came back as {:?}", held.text);
+                        assert_eq!(
+                            read,
+                            Lexed::Within,
+                            "{value:?} came back as {:?}",
+                            held.text
+                        );
                         count += 1;
                         at = end;
                     }

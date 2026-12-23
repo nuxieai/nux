@@ -1,6 +1,6 @@
 //! `include/utils/serialize_ops.hpp` — shared SRIV wire operations.
-use crate::{PathVerb, RawPath, RawPathRef, Vec2D};
 pub use crate::binary_reader::BinaryDataReader as Reader;
+use crate::{PathVerb, RawPath, RawPathRef, Vec2D};
 
 macro_rules! operations {
     ($($constant:ident = $variant:ident = $value:literal),* $(,)?) => {

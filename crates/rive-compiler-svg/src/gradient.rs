@@ -45,7 +45,10 @@ pub(crate) struct Library(HashMap<String, Definition>);
 
 /// Every gradient the drawing defines, held to the import's caps when
 /// `capped` ([`super::editable::WalkOptions::capped`]).
-pub(crate) fn collect<'a, N: SvgElement<'a>>(root: N, capped: bool) -> Result<Arc<Library>, SvgRefusal<'a, N>> {
+pub(crate) fn collect<'a, N: SvgElement<'a>>(
+    root: N,
+    capped: bool,
+) -> Result<Arc<Library>, SvgRefusal<'a, N>> {
     let mut library = Library::default();
     let mut stack = vec![(root, 0)];
     let mut count = 0;
@@ -220,7 +223,7 @@ impl Library {
             _ => {
                 return Err(failure(
                     "invalid gradientUnits; use objectBoundingBox or userSpaceOnUse",
-                ))
+                ));
             }
         };
         let mut matrix = total;
@@ -267,10 +270,14 @@ impl Library {
                 || (fy - cy).abs() > 1e-10
                 || coordinate("fr", "0", 2)? != 0.0
             {
-                return Err(failure("off-center radial focal point has no Rive paint equivalent; center fx and fy on cx and cy and set fr to zero, or use an image element outside the SVG"));
+                return Err(failure(
+                    "off-center radial focal point has no Rive paint equivalent; center fx and fy on cx and cy and set fr to zero, or use an image element outside the SVG",
+                ));
             }
             if matrix.stroke_scale().is_none() {
-                return Err(failure("elliptical radial gradient needs native shape transforms; use a circular userSpaceOnUse gradient or an image element outside the SVG"));
+                return Err(failure(
+                    "elliptical radial gradient needs native shape transforms; use a circular userSpaceOnUse gradient or an image element outside the SVG",
+                ));
             }
             let r = coordinate("r", "50%", 2)?;
             if r < 0.0 {

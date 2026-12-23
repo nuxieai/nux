@@ -44,7 +44,7 @@ pub(crate) fn apply<'a, N: SvgElement<'a>>(
                     SvgUnsupported::Paint(
                         "invalid clip or mask units; use userSpaceOnUse or objectBoundingBox",
                     ),
-                ))
+                ));
             }
         };
         let mut source = resource_style(target, style)?;
@@ -81,11 +81,23 @@ pub(crate) fn apply<'a, N: SvgElement<'a>>(
         // compound path avoids turning SVG's union of independent fill rules
         // into an even-odd or oppositely-wound overlap hole.
         if shapes.len() != 1 {
-            return Err(refuse(target,None,SvgUnsupported::Paint("clip or binary mask needs one compound shape; combine its source shapes into one path before export")));
+            return Err(refuse(
+                target,
+                None,
+                SvgUnsupported::Paint(
+                    "clip or binary mask needs one compound shape; combine its source shapes into one path before export",
+                ),
+            ));
         }
         let shape = shapes.pop().unwrap();
         if !shape.clips.is_empty() {
-            return Err(refuse(target,None,SvgUnsupported::Paint("nested clip sources need path intersections; combine the source into one path before export")));
+            return Err(refuse(
+                target,
+                None,
+                SvgUnsupported::Paint(
+                    "nested clip sources need path intersections; combine the source into one path before export",
+                ),
+            ));
         }
         if mask {
             let inline = parse_inline_style(target.attr("style"));
@@ -109,7 +121,13 @@ pub(crate) fn apply<'a, N: SvgElement<'a>>(
                 shape.fill.is_some_and(|paint| paint.color == 0xffffffff)
             };
             if !solid || (kind == "luminance" && !white) {
-                return Err(refuse(target,None,SvgUnsupported::Paint("Rive has no soft-alpha or luminance mask compositor; use one opaque shape with mask-type alpha or solid white fill, or use an img outside the SVG")));
+                return Err(refuse(
+                    target,
+                    None,
+                    SvgUnsupported::Paint(
+                        "Rive has no soft-alpha or luminance mask compositor; use one opaque shape with mask-type alpha or solid white fill, or use an img outside the SVG",
+                    ),
+                ));
             }
         }
         attach(
@@ -132,7 +150,7 @@ pub(crate) fn apply<'a, N: SvgElement<'a>>(
                         SvgUnsupported::Paint(
                             "invalid maskUnits; use objectBoundingBox or userSpaceOnUse",
                         ),
-                    ))
+                    ));
                 }
             };
             let reference = |axis: usize| {
