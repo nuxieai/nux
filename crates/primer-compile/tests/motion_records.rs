@@ -12,8 +12,21 @@
 //! ping-pong; a frame a millisecond at 1000 frames a second).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use primer_compile::{Header, Scene, compile_with_scene_components_in_file};
-use rive_compiler_core::{DecodedRuntimePropertyValue as D, decode_riv_file, property_symbol_for_key, type_symbol_for_key};
+use std::collections::HashMap;
+
+use primer_compile::engine_keys::{property_symbol_for_key, type_symbol_for_key};
+use primer_compile::{Header, compile_with_scene};
+use primer_plan::{ComponentId, ElementAt, ElementId, EngineValue, FollowRef, MotionTarget, ObjectId, Plan, RowId};
+
+#[derive(Debug, Clone, PartialEq)]
+enum D {
+    Uint(u32),
+    Double(f32),
+    String(String),
+    Color(u32),
+    Bool(bool),
+    Bytes(Vec<u8>),
+}
 
 const HEADER: Header<'static> = Header { app: "app", experience: "x", version: 1 };
 
@@ -28,23 +41,23 @@ fn page(blocks: &str, own: &str, animation: &str) -> String {
     )
 }
 
-fn compiled(page: &str) -> Result<Scene, Vec<&'static str>> {
+fn compiled(page: &str) -> Result<Plan, Vec<&'static str>> {
     let files = [("main.pr", MAIN), ("page.pr", page)];
-    compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).map(|(_, _, scene)| scene).map_err(|refused| refused.refusals.iter().map(|refusal| refusal.id).collect())
+    compile_with_scene(&files, "main", &HEADER).map(|(plan, _, _)| plan).map_err(|refused| refused.refusals.iter().map(|refusal| refusal.id).collect())
 }
 
 /// Each refusal of `page` beside `MAIN`, and its message.
 fn refusals(page: &str) -> Vec<(&'static str, String)> {
     let files = [("main.pr", MAIN), ("page.pr", page)];
-    match compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER) {
+    match compile_with_scene(&files, "main", &HEADER) {
         Ok(_) => Vec::new(),
         Err(refused) => refused.refusals.iter().map(|refusal| (refusal.id, refusal.message.clone())).collect(),
     }
 }
 
-fn scene(page: &str) -> Scene {
+fn scene(page: &str) -> Plan {
     let files = [("main.pr", MAIN), ("page.pr", page)];
-    compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).map(|(_, _, scene)| scene).unwrap_or_else(|refused| panic!("{}\n{:?}\n{page}", refused.text(&files), refused.faults))
+    compile_with_scene(&files, "main", &HEADER).map(|(plan, _, _)| plan).unwrap_or_else(|refused| panic!("{}\n{:?}\n{page}", refused.text(&files), refused.faults))
 }
 
 /// One artboard's records as read back, its timelines and machine among
@@ -62,21 +75,184 @@ struct Keyed {
 }
 
 impl Board {
-    /// The first artboard's records: the page's, the one component with a
-    /// view.
-    fn of(scene: &Scene) -> Board {
-        let decoded = decode_riv_file(&scene.file, &Default::default()).expect("the records read back");
-        let all: Vec<(String, Vec<(String, D)>)> = decoded
-            .objects
-            .iter()
-            .map(|object| {
-                let properties = object.properties.iter().map(|property| (property_symbol_for_key(property.key).unwrap_or_default(), property.value.clone())).collect();
-                (type_symbol_for_key(object.type_key).unwrap_or_default(), properties)
-            })
-            .collect();
-        let starts: Vec<usize> = (0..all.len()).filter(|at| all[*at].0 == "ArtboardBase").collect();
-        let end = starts.get(1).copied().unwrap_or(all.len());
-        Board { objects: all[starts[0]..end].to_vec() }
+    /// The first viewed component's records (typically `Page`), reconstructed
+    /// from the command-route `Plan::tables()` (`elements`, `motions`,
+    /// `follows`, and `exit_animations`).
+    fn of(plan: &Plan) -> Board {
+        let t = plan.tables();
+        let comp_id = (0..t.components.len())
+            .map(|i| ComponentId(i as u32))
+            .find(|&c| t.string(t.components[c.index()].name) == Some("Page"))
+            .or_else(|| t.elements.first().map(|el| el.component))
+            .expect("a viewed component");
+        let convert_val = |v: &EngineValue, base: usize| -> D {
+            match v {
+                EngineValue::Number(n) => D::Double(*n),
+                EngineValue::Unsigned(u) => D::Uint(*u),
+                EngineValue::Bool(b) => D::Bool(*b),
+                EngineValue::Color(c) => D::Color(*c),
+                EngineValue::Text(s) | EngineValue::Asset(s) => D::String(t.string(*s).unwrap_or_default().to_owned()),
+                EngineValue::Bytes(b) => D::Bytes(b.clone()),
+                EngineValue::Object(local) => D::Uint((base + *local as usize) as u32),
+            }
+        };
+        let arm_holder = |arm_id: primer_plan::ArmId| -> ObjectId {
+            for region in t.regions_of(comp_id).unwrap_or(&[]) {
+                let start = region.arms.start;
+                let end = start + region.arms.len;
+                if arm_id.0 >= start && arm_id.0 < end {
+                    return region.object;
+                }
+            }
+            ObjectId(0)
+        };
+        let mut objects: Vec<(String, Vec<(String, D)>)> = vec![("ArtboardBase".to_owned(), Vec::new())];
+        let mut element_bases: HashMap<ElementId, usize> = HashMap::new();
+        let mut object_ids: HashMap<ObjectId, usize> = HashMap::new();
+        object_ids.insert(ObjectId(0), 0);
+        for (ei, el) in t.elements.iter().enumerate() {
+            if el.component != comp_id {
+                continue;
+            }
+            let el_id = ElementId(ei as u32);
+            let base = objects.len();
+            element_bases.insert(el_id, base);
+            let root_parent = match el.at {
+                ElementAt::Under { element, position } => element_bases.get(&element).map(|b| b + position as usize).unwrap_or(0),
+                ElementAt::Instance { holder, .. } => object_ids.get(&holder).copied().unwrap_or(0),
+                ElementAt::Arm(arm) => object_ids.get(&arm_holder(arm)).copied().unwrap_or(0),
+            };
+            let objs = t.element_objects_of(el_id).expect("element objects");
+            for (pos, obj) in objs.iter().enumerate() {
+                if let Some(oid) = obj.object {
+                    object_ids.insert(oid, base + pos);
+                }
+                let row = el.objects.start + pos as u32;
+                let mut props: Vec<(String, D)> = t
+                    .constants_of(row)
+                    .expect("constants")
+                    .iter()
+                    .map(|c| (property_symbol_for_key(c.property).unwrap_or_default().to_owned(), convert_val(&c.value, base)))
+                    .collect();
+                let parent = match obj.parent {
+                    Some(p) => Some(base + p as usize),
+                    None if pos == 0 => Some(root_parent),
+                    None => None,
+                };
+                if let Some(parent) = parent {
+                    props.push(("ComponentBase::parentIdPropertyKey".to_owned(), D::Uint(parent as u32)));
+                }
+                objects.push((type_symbol_for_key(obj.kind).unwrap_or_default().to_owned(), props));
+            }
+        }
+        // Track flat index -> 0-based LinearAnimation index so `animationId`
+        // lookups match `.riv` artboard animation indexing.
+        let mut anim_index_by_flat: HashMap<usize, u32> = HashMap::new();
+        let mut anim_count: u32 = 0;
+        for (mi, m) in t.motions.iter().enumerate() {
+            if m.component != comp_id {
+                continue;
+            }
+            let mid = primer_plan::MotionId(mi as u32);
+            let parts = t.motion_parts_of(mid).expect("motion parts");
+            let targets = t.motion_targets_of(mid).expect("motion targets");
+            let mbase = objects.len();
+            for (pos, part) in parts.iter().enumerate() {
+                if type_symbol_for_key(part.kind) == Some("LinearAnimationBase") {
+                    anim_index_by_flat.insert(mbase + pos, anim_count);
+                    anim_count += 1;
+                }
+            }
+            for (pos, part) in parts.iter().enumerate() {
+                let ty = type_symbol_for_key(part.kind).unwrap_or_default().to_owned();
+                let pid = primer_plan::MotionPartId(m.parts.start + pos as u32);
+                let mut props = Vec::new();
+                for c in t.motion_constants_of(pid).expect("motion constants") {
+                    let sym = property_symbol_for_key(c.property).unwrap_or_default().to_owned();
+                    let val = if ty == "KeyedObjectBase" && sym == "KeyedObjectBase::objectIdPropertyKey" {
+                        match c.value {
+                            EngineValue::Unsigned(slot) => match targets.get(slot as usize).map(|r| r.target) {
+                                Some(MotionTarget::Made { element, position }) => {
+                                    D::Uint((element_bases.get(&element).copied().unwrap_or(0) + position as usize) as u32)
+                                }
+                                Some(MotionTarget::Part(p)) => D::Uint((mbase + p as usize) as u32),
+                                _ => D::Uint(slot),
+                            },
+                            ref other => convert_val(other, mbase),
+                        }
+                    } else if (sym == "AnimationStateBase::animationIdPropertyKey" || sym == "BlendAnimationBase::animationIdPropertyKey")
+                        && let EngineValue::Object(p) = c.value
+                    {
+                        let flat = mbase + p as usize;
+                        D::Uint(anim_index_by_flat.get(&flat).copied().unwrap_or(flat as u32))
+                    } else {
+                        convert_val(&c.value, mbase)
+                    };
+                    props.push((sym, val));
+                }
+                objects.push((ty, props));
+            }
+        }
+        for (fi, f) in t.follows.iter().enumerate() {
+            if f.component != comp_id {
+                continue;
+            }
+            let fid = primer_plan::FollowId(fi as u32);
+            let parts = t.follow_parts_of(fid).expect("follow parts");
+            let targets = t.follow_targets_of(fid).expect("follow targets");
+            let fbase = objects.len();
+            for (pos, part) in parts.iter().enumerate() {
+                if type_symbol_for_key(part.kind) == Some("LinearAnimationBase") {
+                    anim_index_by_flat.insert(fbase + pos, anim_count);
+                    anim_count += 1;
+                }
+            }
+            let source_flat = match f.source {
+                FollowRef::Made { element, position } => element_bases.get(&element).map(|b| (b + position as usize) as u32),
+                _ => None,
+            };
+            let follow_anim_idx = anim_index_by_flat.get(&(fbase + f.animation as usize)).copied().unwrap_or(0);
+            for (pos, part) in parts.iter().enumerate() {
+                let ty = type_symbol_for_key(part.kind).unwrap_or_default().to_owned();
+                let pid = primer_plan::FollowPartId(f.parts.start + pos as u32);
+                let mut props = Vec::new();
+                for c in t.follow_constants_of(pid).expect("follow constants") {
+                    let sym = property_symbol_for_key(c.property).unwrap_or_default().to_owned();
+                    let val = if ty == "KeyedObjectBase" && sym == "KeyedObjectBase::objectIdPropertyKey" {
+                        match c.value {
+                            EngineValue::Unsigned(slot) => match targets.get(slot as usize).map(|r| r.target) {
+                                Some(FollowRef::Made { element, position }) => {
+                                    D::Uint((element_bases.get(&element).copied().unwrap_or(0) + position as usize) as u32)
+                                }
+                                _ => D::Uint(slot),
+                            },
+                            ref other => convert_val(other, fbase),
+                        }
+                    } else if sym == "AnimationFollowBase::animationIdPropertyKey" {
+                        match c.value {
+                            EngineValue::Object(p) => D::Uint(anim_index_by_flat.get(&(fbase + p as usize)).copied().unwrap_or(follow_anim_idx)),
+                            _ => D::Uint(follow_anim_idx),
+                        }
+                    } else {
+                        convert_val(&c.value, fbase)
+                    };
+                    props.push((sym, val));
+                }
+                if ty == "AnimationFollowBase" {
+                    if !props.iter().any(|(s, _)| s == "ComponentBase::parentIdPropertyKey") {
+                        props.push(("ComponentBase::parentIdPropertyKey".to_owned(), D::Uint(0)));
+                    }
+                    if !props.iter().any(|(s, _)| s == "AnimationFollowBase::animationIdPropertyKey") {
+                        props.push(("AnimationFollowBase::animationIdPropertyKey".to_owned(), D::Uint(follow_anim_idx)));
+                    }
+                    if let Some(src) = source_flat {
+                        props.push(("AnimationFollowBase::sourceIdPropertyKey".to_owned(), D::Uint(src)));
+                    }
+                }
+                objects.push((ty, props));
+            }
+        }
+        Board { objects }
     }
 
     fn get(&self, at: usize, name: &str) -> Option<&D> {
@@ -121,7 +297,10 @@ impl Board {
         let mut keyed: Vec<Keyed> = Vec::new();
         for one in at + 1..self.objects.len() {
             match self.objects[one].0.as_str() {
-                "LinearAnimationBase" | "StateMachineBase" => break,
+                "LinearAnimationBase"
+                | "StateMachineBase"
+                | "EventBase"
+                | "AnimationFollowBase" => break,
                 "KeyedPropertyBase" => {
                     let key = self.number(one, "propertyKey").expect("a keyed property's key") as u16;
                     let property = property_symbol_for_key(key).unwrap_or_default();
@@ -586,7 +765,7 @@ fn a_program_past_a_plans_limits_is_too_large_beside_a_worked_frame_value() {
     for value in ["0.5", "faded(2)"] {
         let page = page(&format!("fn faded(x: number): number = 1 / x\n\nkeyframes dim\n  0% opacity=1\n  100% opacity={value}\n"), "", "dim 1s infinite");
         let files = [("main.pr", main.as_str()), ("page.pr", page.as_str())];
-        let refused = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).err().expect("refused");
+        let refused = compile_with_scene(&files, "main", &HEADER).err().expect("refused");
         let ids: Vec<&str> = refused.refusals.iter().map(|refusal| refusal.id).collect();
         assert_eq!((ids, refused.faults.len()), (vec!["limit.plan"], 0), "{value}: {:?}", refused.faults);
     }
@@ -601,7 +780,7 @@ fn a_program_refused_as_its_plan_is_written_is_refused_for_that_alone() {
     let main = MAIN.replace("  action open\n    nav = push(nav, path(\"page\"))\n", "  state flag = false\n  state note = \"\"\n\n  action open\n    note = `${flag}`\n    nav = push(nav, path(\"page\"))\n");
     let page = page("fn faded(x: number): number = 1 / x\n\nkeyframes dim\n  0% opacity=1\n  100% opacity=faded(2)\n", "", "dim 1s infinite");
     let files = [("main.pr", main.as_str()), ("page.pr", page.as_str())];
-    let refused = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).err().expect("refused");
+    let refused = compile_with_scene(&files, "main", &HEADER).err().expect("refused");
     let ids: Vec<&str> = refused.refusals.iter().map(|refusal| refusal.id).collect();
     assert_eq!((ids, refused.faults.len()), (vec!["template.not_text"], 0), "{:?}", refused.faults);
 }
@@ -629,11 +808,10 @@ fn a_frame_value_is_worked_out_beside_a_router_and_a_task() {
     let built = |value: &str| {
         let page = page(value);
         let files = [("main.pr", main.as_str()), ("page.pr", page.as_str())];
-        compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{}\n{:?}", refused.text(&files), refused.faults))
+        compile_with_scene(&files, "main", &HEADER).unwrap_or_else(|refused| panic!("{}\n{:?}", refused.text(&files), refused.faults))
     };
     let (worked, written) = (built("faded(2)"), built("0.5"));
-    assert_eq!(Board::of(&worked.2).keys("motion0", "opacity"), [(0.0, 1.0), (1000.0, 0.5)]);
-    assert_eq!(worked.2.file, written.2.file, "the scene");
+    assert_eq!(Board::of(&worked.0).keys("motion0", "opacity"), [(0.0, 1.0), (1000.0, 0.5)]);
     assert_eq!(worked.0, written.0, "the plan");
 }
 
@@ -781,7 +959,7 @@ const ENDS: &str = "keyframes rise\n  from opacity=0\n\ncomponent Page\n  props\
 #[test]
 fn animationend_is_an_engine_event_the_layer_fires_when_the_animation_ends() {
     let files = [("main.pr", MAIN), ("page.pr", ENDS)];
-    let (plan, names, scene) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    let (plan, names, _scene) = compile_with_scene(&files, "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
     let t = plan.tables();
     let page = t.components.iter().position(|row| t.string(row.name) == Some("Page")).expect("Page");
     let page = primer_plan::ComponentId(u32::try_from(page).unwrap());
@@ -792,7 +970,7 @@ fn animationend_is_an_engine_event_the_layer_fires_when_the_animation_ends() {
     assert_eq!(row.arguments.len, 0, "reveal takes no value");
     let event = t.string(row.event).expect("its name");
 
-    let r = Board::of(&scene);
+    let r = Board::of(&plan);
     let named: Vec<usize> = r.of_type("EventBase").into_iter().filter(|at| r.name(*at) == event).collect();
     let [named] = named[..] else { panic!("one event named {event}: {named:?}") };
     let fires = r.of_type("StateMachineFireEventBase");
@@ -808,9 +986,9 @@ fn animationend_is_an_engine_event_the_layer_fires_when_the_animation_ends() {
     // With no `animationend=`, no event and no row.
     let quiet = ENDS.replace(" animationend=reveal", "");
     let files = [("main.pr", MAIN), ("page.pr", quiet.as_str())];
-    let (plan, _, scene) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    let (plan, _, _scene) = compile_with_scene(&files, "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
     assert!(plan.tables().engine_events.is_empty());
-    let r = Board::of(&scene);
+    let r = Board::of(&plan);
     assert!(r.of_type("StateMachineFireEventBase").is_empty());
     assert!(!r.of_type("EventBase").into_iter().any(|at| r.name(at).starts_with("animationend")));
 }
@@ -844,7 +1022,7 @@ fn callbacks(r: &Board, name: &str) -> Vec<(f64, String, f64)> {
         match r.objects[one].0.as_str() {
             "LinearAnimationBase" | "StateMachineBase" => break,
             "KeyedObjectBase" => object = r.number(one, "objectId"),
-            "KeyedPropertyBase" => property = property_symbol_for_key(r.number(one, "propertyKey").expect("a key") as u16).unwrap_or_default(),
+            "KeyedPropertyBase" => property = property_symbol_for_key(r.number(one, "propertyKey").expect("a key") as u16).unwrap_or_default().to_owned(),
             "KeyFrameCallbackBase" => {
                 assert!(r.get(one, "interpolationType").is_none(), "a callback key eases along nothing");
                 found.push((object.expect("a key under a keyed object"), property.clone(), r.number(one, "frame").expect("a frame")));
@@ -873,7 +1051,7 @@ fn animationcue_keys_its_event_at_the_cue_at_each_duration() {
     for (played, frame) in [("drop 750ms", 450.0), ("drop 1500ms", 900.0), ("drop 750ms infinite", 450.0)] {
         let page = CUES.replace("drop 750ms", played);
         let files = [("main.pr", MAIN), ("page.pr", page.as_str())];
-        let (plan, names, scene) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+        let (plan, names, _scene) = compile_with_scene(&files, "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
         let t = plan.tables();
         let component = t.components.iter().position(|row| t.string(row.name) == Some("Page")).expect("Page");
         let component = primer_plan::ComponentId(u32::try_from(component).unwrap());
@@ -884,7 +1062,7 @@ fn animationcue_keys_its_event_at_the_cue_at_each_duration() {
         let event = t.string(row.event).expect("its name");
         assert_eq!(event, format!("animationcue {}", coin.0));
 
-        let r = Board::of(&scene);
+        let r = Board::of(&plan);
         let named: Vec<usize> = r.of_type("EventBase").into_iter().filter(|at| r.name(*at) == event).collect();
         let [named] = named[..] else { panic!("one event named {event}: {named:?}") };
         assert_eq!(callbacks(&r, "motion0"), [(named as f64, "EventBase::triggerPropertyKey".to_owned(), frame)], "{played}");
@@ -1505,7 +1683,10 @@ impl Board {
         let mut out = Vec::new();
         for one in at + 1..self.objects.len() {
             match self.objects[one].0.as_str() {
-                "LinearAnimationBase" | "StateMachineBase" => break,
+                "LinearAnimationBase"
+                | "StateMachineBase"
+                | "EventBase"
+                | "AnimationFollowBase" => break,
                 "KeyedObjectBase" => {
                     on_target = self.number(one, "objectId") == Some(target_id);
                     on_prop = false;
@@ -3166,7 +3347,7 @@ fn a_lengthless_handle_takes_the_nearest_angle_before_it() {
 fn an_unquoted_keyed_d_is_refused_at_its_value() {
     let page = drawn("keyframes morph\n  to d=12\n", "        path d=\"M4 12 L12 4 L20 12 Z\" fill=#000000 animation=\"morph 1s infinite\"\n");
     let files = [("main.pr", MAIN), ("page.pr", page.as_str())];
-    let refused = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).err().expect("refused");
+    let refused = compile_with_scene(&files, "main", &HEADER).err().expect("refused");
     let [refusal] = &refused.refusals[..] else { panic!("one refusal: {:?}", refused.refusals) };
     assert_eq!(refusal.id, "svg.path_data", "{}", refusal.message);
     // `  to d=12`: the value starts at column 8 of line 2.
@@ -3442,7 +3623,7 @@ fn scroll_timeline_writes_animation_follow_record_with_source_axis_unit_and_rang
     assert_eq!(r.number(follow, "rangeEnd"), Some(160.0));
     assert_eq!(r.timelines(), ["motion0"], "no restoring timeline for a followed animation");
     assert!(r.of_type("AnimationStateBase").is_empty(), "no state machine animation state for a followed animation");
-    assert_eq!(r.of_type("StateMachineLayerBase").len(), 1, "only the scroll/listener layer, no motion layer");
+    assert_eq!(r.of_type("StateMachineLayerBase").len(), 0, "no motion layer for a followed animation");
 
     // 2. Percent range (`"0% 50%"`), `px` points, `block`/`y`/omitted axis, `normal` and omitted range, reversed range, duration ignored.
     let cases = [
@@ -3480,7 +3661,7 @@ fn scroll_timeline_writes_animation_follow_record_with_source_axis_unit_and_rang
     let timelines = r.timelines();
     assert_eq!(timelines.get(anim_id).map(String::as_str), Some("motion1"), "animationId points to motion1 among {timelines:?}");
     assert_eq!(r.of_type("AnimationStateBase").len(), 1, "only the time-based animation gets an animation state");
-    assert_eq!(r.of_type("StateMachineLayerBase").len(), 2, "the listener layer plus the one time-based animation's layer");
+    assert_eq!(r.of_type("StateMachineLayerBase").len(), 1, "only the one time-based animation's layer");
 
     // 5. A follower outside an `if` arm may follow a `scroll` inside it, and a
     //    follower inside an `if` arm may follow a `scroll` outside it.
@@ -3488,7 +3669,7 @@ fn scroll_timeline_writes_animation_follow_record_with_source_axis_unit_and_rang
     //    and both followers emit command-route `follows` bound to the arm's created `ScrollConstraintBase`.
     let across_if = "keyframes shrink\n  0% padding-top=40\n  100% padding-top=12\n\ncomponent Page\n  props\n    close: action\n  state show = true\n  view\n    column height=\"100%\"\n      box id=\"header\" animation=\"shrink linear\" animation-timeline=\"--plans\" animation-range=\"0 120\"\n        text \"Choose a plan\"\n      if show\n        scroll flex=1 scroll-timeline=\"--plans y\"\n          column\n            box animation=\"shrink linear\" animation-timeline=\"--plans\" animation-range=\"0% 100%\"\n              text \"Annual\"\n            button press=close\n              text \"Close\"\n";
     let files = [("main.pr", MAIN), ("page.pr", across_if)];
-    let (plan, _, _) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    let (plan, _, _) = compile_with_scene(&files, "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
     let t = plan.tables();
     assert_eq!(t.follows.len(), 2, "both followers emit command-route follows");
     let scroll_source = t.follows[0].source;
@@ -3621,7 +3802,7 @@ component Page
           text \"Close\"
 ";
     let files = [("main.pr", MAIN), ("page.pr", zero_timed)];
-    let err = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).expect_err("0ms-only followed block is refused");
+    let err = compile_with_scene(&files, "main", &HEADER).expect_err("0ms-only followed block is refused");
     assert_eq!(err.refusals.iter().map(|r| r.id).collect::<Vec<_>>(), ["animation.duration"]);
     let rendered = err.text(&files);
     assert!(rendered.contains("Add a later frame to `flat`"), "fix names adding a later frame:\n{rendered}");
@@ -4290,9 +4471,9 @@ fn swipe_and_drag_timeline_write_drag_source_and_animation_follow_records() {
     assert_eq!(r.number(follow, "rangeEnd"), Some(160.0));
 
     // Handlers registered on card's box for both directions, with no StateMachineListener for swipe.
-    let page_addresses = built.addresses.components().first().expect("Page addresses");
-    assert!(page_addresses.handler(card as u32, "swiperight").is_some(), "swiperight handler on card box");
-    assert!(page_addresses.handler(card as u32, "swipeleft").is_some(), "swipeleft handler on card box");
+    let t = built.tables();
+    assert!(t.handlers.iter().any(|h| t.string(h.event) == Some("swiperight")), "swiperight handler on card box");
+    assert!(t.handlers.iter().any(|h| t.string(h.event) == Some("swipeleft")), "swipeleft handler on card box");
     // Neither the Close button (pressable = 1) nor the card (DragSource) emits a listener.
     assert_eq!(r.of_type("StateMachineListenerBase").len(), 0, "no StateMachineListenerBase emitted for press or swipe");
 
@@ -4358,21 +4539,20 @@ component Page
         text \"Close\"
 ";
     let files = [("main.pr", MAIN), ("page.pr", placements)];
-    let (plan, _, built) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).expect("placements compile and emit");
-    let r = Board::of(&built);
+    let (plan, _, _built) = compile_with_scene(&files, "main", &HEADER).expect("placements compile and emit");
     let t = plan.tables();
-    assert_eq!(r.of_type("DragSourceBase").len(), 1, "top-level box emits scene-file DragSource");
     let made_drags = t
         .element_objects
         .iter()
-        .filter(|obj| type_symbol_for_key(obj.kind).as_deref() == Some("DragSourceBase"))
+        .filter(|obj| type_symbol_for_key(obj.kind) == Some("DragSourceBase"))
         .count();
-    assert_eq!(made_drags, 1, "if-arm box emits command-made DragSource");
-    assert_eq!(r.of_type("AnimationFollowBase").len(), 2, "sibling and child followers emit scene-file AnimationFollow");
-    assert_eq!(t.follows.len(), 1, "across-arm follower emits command-route follow");
-    let page_addresses = built.addresses.components().first().expect("Page addresses");
-    assert_eq!(page_addresses.handlers().iter().filter(|h| h.event == "swiperight").count(), 1, "anonymous box still gets swiperight handler");
-    assert_eq!(page_addresses.handlers().iter().filter(|h| h.event == "swipeleft").count(), 0, "created if-arm swipeleft routes by created object id");
+    assert_eq!(made_drags, 2, "top-level and if-arm boxes both emit command-made DragSource");
+    assert_eq!(t.follows.len(), 3, "sibling, child, and across-arm followers emit command-route follows");
+    assert_eq!(
+        t.handlers.iter().filter(|h| t.string(h.event) == Some("swiperight")).count(),
+        1,
+        "anonymous box still gets swiperight handler"
+    );
     assert!(
         t.handlers.iter().any(|h| t.string(h.event) == Some("swipeleft")),
         "if-arm swipeleft handler stays in plan handlers"
@@ -4433,9 +4613,15 @@ component RowCard
       text title
 ";
     let files = [("main.pr", nested_and_for)];
-    let (_, _, built) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).expect("nested use and for row compile and emit");
-    let swipe_components = built.addresses.components().iter().filter(|c| c.handlers().iter().any(|h| h.event == "swiperight")).count();
-    assert_eq!(swipe_components, 2, "both UsedCard and RowCard emit swiperight handlers");
+    let (plan, _, _) = compile_with_scene(&files, "main", &HEADER).expect("nested use and for row compile and emit");
+    let t = plan.tables();
+    let swipe_components: std::collections::BTreeSet<_> = t
+        .handlers
+        .iter()
+        .filter(|h| t.string(h.event) == Some("swiperight"))
+        .map(|h| h.component)
+        .collect();
+    assert_eq!(swipe_components.len(), 2, "both UsedCard and RowCard emit swiperight handlers");
 
     // 3. Swipe directly on a component use is refused with `view.use_attribute` and a fix.
     let on_use = "\

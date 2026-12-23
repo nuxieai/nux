@@ -35,8 +35,5 @@ libc = "0.2"
 js-sys = { version = "0.3", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 
-[dev-dependencies]
-nux-schema = { path = "../nux-schema", default-features = false }
-
 [lints]
 workspace = true

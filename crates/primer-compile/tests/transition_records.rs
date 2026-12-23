@@ -13,8 +13,9 @@
 //! (`words::EASED`: what moves or resizes lands, opacity and color ease).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use primer_compile::{Header, Scene, compile_with_scene, compile_with_scene_components_in_file};
-use rive_compiler_core::{DecodedRuntimePropertyValue as D, decode_riv_file, property_symbol_for_key, type_symbol_for_key};
+use primer_compile::engine_keys::{property_symbol_for_key, type_symbol_for_key};
+use primer_compile::{Header, compile_with_scene};
+use primer_plan::{EngineValue, Plan};
 
 const HEADER: Header<'static> = Header { app: "app", experience: "x", version: 1 };
 
@@ -29,17 +30,17 @@ fn page(above: &str, own: &str) -> String {
     )
 }
 
-fn scene(page: &str) -> Scene {
+fn plan(page: &str) -> Plan {
     let files = [("main.pr", MAIN), ("page.pr", page)];
-    compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER)
-        .map(|(_, _, scene)| scene)
+    compile_with_scene(&files, "main", &HEADER)
+        .map(|(plan, _, _)| plan)
         .unwrap_or_else(|refused| panic!("{}\n{:?}\n{page}", refused.text(&files), refused.faults))
 }
 
-/// One artboard's records as read back: each record's type and its
-/// properties by the engine's names.
+/// One component's command-route element records: each record's type, optional
+/// element-local parent shifted to flat index, and properties by engine name.
 struct Board {
-    objects: Vec<(String, Vec<(String, D)>)>,
+    objects: Vec<(String, Option<usize>, Vec<(String, EngineValue)>)>,
 }
 
 /// A transition record as read back.
@@ -58,53 +59,72 @@ struct Transition {
 }
 
 impl Board {
-    /// The records of the artboard named `name`.
-    fn of(scene: &Scene, name: &str) -> Board {
-        let decoded = decode_riv_file(&scene.file, &Default::default()).expect("the records read back");
-        let all: Vec<(String, Vec<(String, D)>)> = decoded
-            .objects
-            .iter()
-            .map(|object| {
-                let properties = object.properties.iter().map(|property| (property_symbol_for_key(property.key).unwrap_or_default(), property.value.clone())).collect();
-                (type_symbol_for_key(object.type_key).unwrap_or_default(), properties)
-            })
-            .collect();
-        let starts: Vec<usize> = (0..all.len()).filter(|at| all[*at].0 == "ArtboardBase").collect();
-        let named = |at: usize| all[at].1.iter().any(|(symbol, value)| symbol == "ComponentBase::namePropertyKey" && *value == D::String(name.to_owned()));
-        let start = starts.iter().position(|at| named(*at)).unwrap_or_else(|| panic!("no artboard {name}"));
-        let end = starts.get(start + 1).copied().unwrap_or(all.len());
-        Board { objects: all[starts[start]..end].to_vec() }
+    /// The element records of the component named `name` (or all components
+    /// when `name` is `None`).
+    fn of(plan: &Plan, name: &str) -> Board {
+        let t = plan.tables();
+        let comp_id = (0..t.components.len())
+            .find(|&i| t.string(t.components[i].name) == Some(name))
+            .map(|i| primer_plan::ComponentId(i as u32))
+            .unwrap_or_else(|| panic!("no component {name}"));
+        let mut objects = Vec::new();
+        for (ei, el) in t.elements.iter().enumerate() {
+            if el.component != comp_id {
+                continue;
+            }
+            let base = objects.len();
+            let objs = t.element_objects_of(primer_plan::ElementId(ei as u32)).expect("objects");
+            for (pos, obj) in objs.iter().enumerate() {
+                let row = el.objects.start + pos as u32;
+                let props = t
+                    .constants_of(row)
+                    .expect("constants")
+                    .iter()
+                    .map(|c| {
+                        let val = match c.value {
+                            EngineValue::Object(local) => EngineValue::Object((base + local as usize) as u32),
+                            ref other => other.clone(),
+                        };
+                        (property_symbol_for_key(c.property).unwrap_or_default().to_owned(), val)
+                    })
+                    .collect();
+                let parent = obj.parent.map(|p| base + p as usize);
+                objects.push((type_symbol_for_key(obj.kind).unwrap_or_default().to_owned(), parent, props));
+            }
+        }
+        Board { objects }
     }
 
-    fn get(&self, at: usize, name: &str) -> Option<&D> {
+    fn get(&self, at: usize, name: &str) -> Option<&EngineValue> {
         let short = |symbol: &str| symbol.split("::").nth(1).and_then(|key| key.strip_suffix("PropertyKey")).map(str::to_owned);
-        self.objects[at].1.iter().find(|(symbol, _)| short(symbol).as_deref() == Some(name)).map(|(_, value)| value)
+        self.objects[at].2.iter().find(|(symbol, _)| short(symbol).as_deref() == Some(name)).map(|(_, value)| value)
     }
 
     fn number(&self, at: usize, name: &str) -> Option<f64> {
         match self.get(at, name)? {
-            D::Uint(value) => Some(f64::from(*value)),
-            D::Double(value) => Some(f64::from(*value)),
-            D::Bool(value) => Some(f64::from(u8::from(*value))),
+            EngineValue::Unsigned(value) => Some(f64::from(*value)),
+            EngineValue::Number(value) => Some(f64::from(*value)),
+            EngineValue::Bool(value) => Some(f64::from(u8::from(*value))),
+            EngineValue::Object(value) => Some(f64::from(*value)),
             other => panic!("{name} is {other:?}"),
         }
     }
 
-    /// Each transition record, in the order the file holds them.
+    /// Each transition record, in the order the component's elements hold them.
     fn transitions(&self) -> Vec<Transition> {
         let rounded = |number: f64| (number * 10_000.0).round() / 10_000.0;
         (0..self.objects.len())
             .filter(|at| self.objects[*at].0 == "PropertyTransitionBase")
             .map(|at| {
-                let parent = self.number(at, "parentId").expect("a parent") as usize;
+                let parent = self.objects[at].1.expect("a parent");
                 let key = self.number(at, "propertyKey").expect("a property") as u16;
                 let property = property_symbol_for_key(key).unwrap_or_default();
                 let curve = self.number(at, "interpolatorId").map(|id| {
                     let id = id as usize;
-                    let numbers = self.objects[id].1.iter().map(|(symbol, value)| {
+                    let numbers = self.objects[id].2.iter().map(|(symbol, value)| {
                         let name = symbol.split("::").nth(1).and_then(|key| key.strip_suffix("PropertyKey")).unwrap_or_default().to_owned();
                         let number = match value {
-                            D::Double(value) => f64::from(*value),
+                            EngineValue::Number(value) => f64::from(*value),
                             other => panic!("a curve's {name} is {other:?}"),
                         };
                         (name, rounded(number))
@@ -125,7 +145,7 @@ impl Board {
 }
 
 fn transitions(above: &str, own: &str) -> Vec<Transition> {
-    Board::of(&scene(&page(above, own)), "Page").transitions()
+    Board::of(&plan(&page(above, own)), "Page").transitions()
 }
 
 fn cubic(x1: f64, y1: f64, x2: f64, y2: f64) -> Option<(String, Vec<(String, f64)>)> {
@@ -200,11 +220,34 @@ fn a_transition_covers_what_it_names_and_the_last_wins() {
 }
 
 /// A use's `transition` eases where it is placed: the keys it gives, which
-/// land in its host's item record.
+/// land in its placed root's `PropertyTransitionBase` via `site_constants`.
 #[test]
 fn a_use_eases_where_it_is_placed() {
     let page = "component Card\n  view\n    column padding=12\n      text \"Pro\"\n\ncomponent Page\n  props\n    close: action\n  state chosen = false\n\n  action choose\n    chosen = not chosen\n\n  view\n    column padding=24 gap=12\n      Card  width=(chosen ? 240 : 200) transition=\"width 300ms ease-in-out\"\n      button press=choose\n        text \"Choose\"\n      button press=close\n        text \"Close\"\n";
-    let found = Board::of(&scene(page), "Page").transitions();
+    let compiled = plan(page);
+    let mut board = Board::of(&compiled, "Card");
+    let t = compiled.tables();
+    let card_id = (0..t.components.len())
+        .find(|&i| t.string(t.components[i].name) == Some("Card"))
+        .map(|i| primer_plan::ComponentId(i as u32))
+        .expect("Card");
+    // Overlay per-placement site_constants onto Card's root element objects.
+    for arm in &t.arms {
+        if matches!(arm.shows, primer_plan::Shows::Component { component, .. } if component == card_id) {
+            let start = arm.site.start as usize;
+            let len = arm.site.len as usize;
+            for sc in &t.site_constants[start..start + len] {
+                let sym = property_symbol_for_key(sc.property).unwrap_or_default().to_owned();
+                let props = &mut board.objects[sc.position as usize].2;
+                if let Some(existing) = props.iter_mut().find(|(s, _)| s == &sym) {
+                    existing.1 = sc.value.clone();
+                } else {
+                    props.push((sym, sc.value.clone()));
+                }
+            }
+        }
+    }
+    let found = board.transitions();
     assert!(!found.is_empty(), "a width the machine writes has a record");
     for one in &found {
         assert_eq!(one.parent, "LayoutCssStyleBase", "{one:?}");
@@ -229,7 +272,7 @@ fn a_style_transition_eases_its_chosen_look() {
 /// the view's first level.
 fn viewed(view: &str) -> Vec<Transition> {
     let page = format!("component Page\n  props\n    close: action\n  state chosen = false\n\n  action choose\n    chosen = not chosen\n\n  view\n{view}");
-    Board::of(&scene(&page), "Page").transitions()
+    Board::of(&plan(&page), "Page").transitions()
 }
 
 /// The durations of the transitions of `property`, in order.
@@ -342,7 +385,7 @@ fn a_time_or_a_spring_past_what_a_number_holds_is_held() {
 
     let small = format!("0.{}1", "0".repeat(45));
     let page = page("", &format!("opacity=(chosen ? 1 : 0.6) transition=\"opacity -primer-spring({small}, 26, 1)\""));
-    let board = Board::of(&scene(&page), "Page");
+    let board = Board::of(&plan(&page), "Page");
     let at = (0..board.objects.len()).find(|at| board.objects[*at].0 == "SpringInterpolatorBase").expect("a spring record");
     assert_eq!(board.number(at, "stiffness"), Some(f64::from(f32::MIN_POSITIVE)));
 }
@@ -382,13 +425,13 @@ fn a_length_that_changes_unit_or_auto_lands_at_once() {
 #[test]
 fn line_height_between_normal_and_a_number_lands_at_once() {
     let mixed = "style Plain\n  transition=\"line-height 300ms\"\n\nstyle Tall from Plain\n  line-height=24\n\ncomponent Page\n  props\n    close: action\n  state chosen = false\n\n  action choose\n    chosen = not chosen\n\n  view\n    column padding=24 gap=12\n      text \"Yearly\" class=(chosen ? Tall : Plain)\n      button press=choose\n        text \"Toggle\"\n      button press=close\n        text \"Close\"\n";
-    assert!(durations(&Board::of(&scene(mixed), "Page").transitions(), "lineHeight").is_empty(), "normal to number lands at once");
+    assert!(durations(&Board::of(&plan(mixed), "Page").transitions(), "lineHeight").is_empty(), "normal to number lands at once");
 
     let mixed_all = mixed.replace("transition=\"line-height 300ms\"", "transition=\"all 300ms\"");
-    assert!(durations(&Board::of(&scene(&mixed_all), "Page").transitions(), "lineHeight").is_empty(), "all skips normal to number line-height");
+    assert!(durations(&Board::of(&plan(&mixed_all), "Page").transitions(), "lineHeight").is_empty(), "all skips normal to number line-height");
 
     let both_numbers = "style Tight\n  line-height=20 transition=\"line-height 300ms\"\n\nstyle Tall from Tight\n  line-height=28\n\ncomponent Page\n  props\n    close: action\n  state chosen = false\n\n  action choose\n    chosen = not chosen\n\n  view\n    column padding=24 gap=12\n      text \"Yearly\" class=(chosen ? Tall : Tight)\n      button press=choose\n        text \"Toggle\"\n      button press=close\n        text \"Close\"\n";
-    assert_eq!(durations(&Board::of(&scene(both_numbers), "Page").transitions(), "lineHeight"), [0.3], "number to number eases");
+    assert_eq!(durations(&Board::of(&plan(both_numbers), "Page").transitions(), "lineHeight"), [0.3], "number to number eases");
 }
 
 /// A `color` transition on an element between a `color` source and a text
@@ -430,7 +473,7 @@ fn a_physics_spring_refusal_names_duration_and_delay() {
     assert!(text.contains("no duration or delay"), "refusal message and fix name delay too:\n{text}");
 
     let clamped = page("", "scale=(chosen ? 1.04 : 1) transition=\"scale 400ms -primer-spring(5)\"");
-    let board = Board::of(&scene(&clamped), "Page");
+    let board = Board::of(&plan(&clamped), "Page");
     let at = (0..board.objects.len()).find(|at| board.objects[*at].0 == "SpringInterpolatorBase").expect("a spring record");
     assert_eq!(board.number(at, "bounce"), Some(1.0), "bounce past 1 is held at 1");
 }
@@ -500,7 +543,6 @@ component Page
 ";
     let files = [("main.pr", MAIN), ("page.pr", source)];
     for (label, (plan, _, _)) in [
-        ("file-held Page with created arm", compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).expect("compile file-held")),
         ("wholly-made Page", compile_with_scene_in(&files, &[], &[], "main", &HEADER).expect("compile made")),
     ] {
         let t = plan.tables();
@@ -534,30 +576,30 @@ component Page
             for (pos, obj) in objects.iter().enumerate() {
                 let sym = type_symbol_for_key(obj.kind);
                 if pos > 0 && obj.parent.is_none() {
-                    if sym.as_deref() == Some("CubicEaseInterpolatorBase") {
+                    if sym == Some("CubicEaseInterpolatorBase") {
                         parentless_cubics += 1;
-                    } else if sym.as_deref() == Some("SpringInterpolatorBase") {
+                    } else if sym == Some("SpringInterpolatorBase") {
                         parentless_springs += 1;
                     }
                 }
-                if sym.as_deref() == Some("PropertyTransitionBase") {
+                if sym == Some("PropertyTransitionBase") {
                     transition_count += 1;
                     assert!(obj.parent.is_some(), "{label}: PropertyTransition must sit under its target object");
                     let row = el.objects.start + pos as u32;
                     for c in t.constants_of(row).expect("constants") {
                         let pname = property_symbol_for_key(c.property);
-                        if pname.as_deref() == Some("PropertyTransitionBase::interpolatorIdPropertyKey") {
+                        if pname == Some("PropertyTransitionBase::interpolatorIdPropertyKey") {
                             if let EngineValue::Object(interp_pos) = c.value {
                                 assert!((interp_pos as usize) < pos, "{label}: interpolator must precede PropertyTransition");
                                 assert_eq!(objects[interp_pos as usize].parent, None, "{label}: interpolator must be parentless");
-                                if type_symbol_for_key(objects[interp_pos as usize].kind).as_deref() == Some("SpringInterpolatorBase") {
+                                if type_symbol_for_key(objects[interp_pos as usize].kind) == Some("SpringInterpolatorBase") {
                                     spring_linked_transitions += 1;
                                 }
                                 linked_transitions += 1;
                             } else {
                                 panic!("{label}: interpolatorId must be EngineValue::Object, got {:?}", c.value);
                             }
-                        } else if pname.as_deref() == Some("PropertyTransitionBase::delayPropertyKey") {
+                        } else if pname == Some("PropertyTransitionBase::delayPropertyKey") {
                             delayed_transitions += 1;
                         }
                     }

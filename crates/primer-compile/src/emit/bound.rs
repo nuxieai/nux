@@ -19,7 +19,7 @@
 //! curve that passes a bound and comes back to end on it gives, still
 //! draws. A part's time controls can fall outside 0 to 1 while its time
 //! still only moves forward, which is the shape the scene takes
-//! ([`rive_compiler_core::cubic_time_moves_forward`]). A stretch past the
+//! ([`super::animation_graph::cubic_time_moves_forward`]). A stretch past the
 //! bound is a held key at the bound, followed by a key at the bound too,
 //! so it holds whichever way the timeline plays.
 //!
@@ -27,7 +27,7 @@
 //! times, so a segment becomes at most seven pieces, and finding the
 //! crossings is a fixed number of steps.
 
-use rive_compiler_core::{KeyFrameInterpolation, cubic_time_moves_forward};
+use super::animation_graph::{KeyFrameInterpolation, cubic_time_moves_forward};
 
 /// How many times a crossing's bracket is halved: past 64 its two ends are
 /// neighbors among the doubles between 0 and 1 that matter here.

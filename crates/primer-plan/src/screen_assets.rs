@@ -237,10 +237,8 @@ impl Plan {
             let Some(comp) = t.components.get(comp_id.index()) else {
                 continue;
             };
-            // Mixed scene-file + command-built views (e.g. `compile_with_scene_components_in_file`)
-            // hold static scene objects in the `.riv` file without command-built `instance_content`.
-            // Fall back conservatively to all assets whenever a reachable component is not wholly
-            // command-built.
+            // Conservative fallback: if any reachable component has objects without
+            // command-built `instance_content`, return all assets.
             if comp.objects > 0 && self.instance_content(comp_id).is_empty() {
                 return (0..assets.len()).collect();
             }

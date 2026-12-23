@@ -1081,7 +1081,6 @@ dependencies = [
  "nux-render-api",
  "nux-render-stream",
  "nux-renderer",
- "nux-schema",
  "nux-scripting",
  "objc2",
  "objc2-metal",
@@ -1125,7 +1124,6 @@ dependencies = [
  "nux-ore-metal",
  "nux-render-api",
  "nux-renderer",
- "nux-schema",
  "nux-video-host",
  "objc2",
  "objc2-core-foundation",
@@ -1166,16 +1164,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nux-codegen"
-version = "0.16.0"
-dependencies = [
- "anyhow",
- "nux-schema",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "nux-conversation"
 version = "0.16.0"
 dependencies = [
@@ -1197,7 +1185,6 @@ dependencies = [
  "nux-model3d",
  "nux-ore-metal",
  "nux-render-api",
- "nux-schema",
  "taffy",
 ]
 
@@ -1221,7 +1208,6 @@ dependencies = [
  "js-sys",
  "libc",
  "nux-render-api",
- "nux-schema",
  "serde",
  "serde_json",
  "skrifa",
@@ -1423,13 +1409,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nux-schema"
-version = "0.16.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
 name = "nux-script-signature"
 version = "0.16.0"
 dependencies = [
@@ -1454,7 +1433,6 @@ dependencies = [
  "nux-ore-metal",
  "nux-render-api",
  "nux-renderer",
- "nux-schema",
  "nux-script-signature",
  "nux-sriv",
  "runtime-test-support",
@@ -1666,9 +1644,9 @@ version = "0.16.0"
 dependencies = [
  "nux-machine",
  "nux-machine-session",
+ "nuxie-scene-compiler",
  "primer-map",
  "primer-plan",
- "rive-compiler-core",
  "rive-compiler-svg",
 ]
 
@@ -1835,27 +1813,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "rive-compiler-core"
-version = "0.1.0"
-dependencies = [
- "nux-schema",
- "nuxie-scene-compiler",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.20",
- "walkdir",
-]
-
-[[package]]
 name = "rive-compiler-svg"
 version = "0.1.0"
 dependencies = [
- "rive-compiler-core",
+ "nuxie-scene-compiler",
  "roxmltree",
  "serde",
- "sha2",
  "svgtypes",
  "thiserror 2.0.20",
 ]
@@ -1873,13 +1836,9 @@ dependencies = [
 name = "runtime-test-support"
 version = "0.16.0"
 dependencies = [
- "nux-luau-common",
- "nux-luau-compiler",
  "nux-ore-metal",
  "nux-render-api",
  "nux-renderer",
- "nux-schema",
- "sha2",
 ]
 
 [[package]]

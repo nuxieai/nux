@@ -58,7 +58,7 @@ rust_test(
     name = "nux-engine__unit_test",
     crate = ":nux-engine__test",
     crate_features = ["default", "scripting-luau", "software-decoders"],
-    deps = ["//crates/nux-luau-ast:nux-luau-ast__test", "//crates/nux-luau-bytecode:nux-luau-bytecode__test", "//crates/nux-luau-common:nux-luau-common__test", "//crates/nux-luau-compiler:nux-luau-compiler__test", "//crates/nux-ore-metal:nux-ore-metal__test", "//crates/nux-schema:nux-schema__test"],
+    deps = ["//crates/nux-luau-ast:nux-luau-ast__test", "//crates/nux-luau-bytecode:nux-luau-bytecode__test", "//crates/nux-luau-common:nux-luau-common__test", "//crates/nux-luau-compiler:nux-luau-compiler__test", "//crates/nux-ore-metal:nux-ore-metal__test"],
     data = _compile_data,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nux-engine"),
     lint_config = ":cargo_lints",

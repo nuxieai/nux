@@ -61,8 +61,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rive_compiler_core::flight_rules::{self, BoxPaint, CopyKind, OutlineCopy, PairCopy, SizeKind, SizeMode};
-use rive_compiler_core::page_composition::FlightOwnership;
+use nuxie_scene_compiler::flight_rules::{self, BoxPaint, CopyKind, OutlineCopy, PairCopy, SizeKind, SizeMode};
+use nuxie_scene_compiler::page_composition::FlightOwnership;
 
 use crate::check::meter::Meter;
 use crate::checked::{AttributeDecl, AttributeFrom, Checked, ComponentId, Content, ElementDecl, ExprKind, Part, Presentation, Shown, UseDecl, ViewNode};
@@ -70,7 +70,7 @@ use crate::words;
 
 /// Compiled per-element/per-use metadata emitted into [`primer_plan::SharedElementRow`]
 /// so `nux-scene-driver` can pair dynamic `shared-element=` keys at runtime
-/// using the exact same `rive_compiler_core::flight_rules`.
+/// using the exact same `nuxie_scene_compiler::flight_rules`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SharedMeta {
     pub(crate) size_mode: primer_plan::FlightSizeMode,

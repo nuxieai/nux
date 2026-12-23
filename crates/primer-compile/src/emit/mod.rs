@@ -184,8 +184,10 @@
 //! walk is in the order of the checked program, and the maps it keeps are
 //! only looked up or are ordered.
 
+pub(super) mod animation_graph;
 pub(crate) mod bound;
 mod code;
+pub mod engine_keys;
 mod expr;
 mod identity;
 mod known;
@@ -975,57 +977,6 @@ pub fn emit_with_scene(program: &Checked, header: &Header<'_>) -> Result<(Plan, 
     Ok((plan, names, scene))
 }
 
-/// [`compile_with_scene_in`], with every component kept on the scene-file
-/// route instead of whole-component making by command ([`Emit::component_made`]):
-/// kept solely as a `#[doc(hidden)]` switch for legacy scene-file tests; every
-/// product Experience compile and standalone recording artboard takes the
-/// command route.
-#[doc(hidden)]
-pub fn compile_with_scene_components_in_file(
-    files: &[(&str, &str)],
-    assets: &[crate::Asset<'_>],
-    drawings: &[crate::Drawing<'_>],
-    root: &str,
-    header: &Header<'_>,
-) -> Result<(Plan, SceneNames, scene::Scene), Refused> {
-    let program = crate::check_in(files, assets, drawings, root)?;
-    let meter = Meter::new(meter::budget(program.bytes));
-    let lowered = slots::lower(&program, &meter);
-    let mut emit = Emit::new(lowered.as_ref(), header, &meter);
-    emit.unlowered = &program;
-    emit.components_in_file = true;
-    emit.program_rows();
-    let names = emit.b.scene_names();
-    let scene = emit.scene();
-    let plan = emit.finish()?;
-    Ok((plan, names, scene))
-}
-
-/// [`compile_with_scene_in`], keeping every component command-made and every
-/// use placed (`components_in_file = false`), while retaining the `.riv` `Page`
-/// shell so driver tests can run `PagePlayer::step_begin_between` on placed
-/// command-made screens.
-#[doc(hidden)]
-pub fn compile_with_scene_in_page_file(
-    files: &[(&str, &str)],
-    assets: &[crate::Asset<'_>],
-    drawings: &[crate::Drawing<'_>],
-    root: &str,
-    header: &Header<'_>,
-) -> Result<(Plan, SceneNames, scene::Scene), Refused> {
-    let program = crate::check_in(files, assets, drawings, root)?;
-    let meter = Meter::new(meter::budget(program.bytes));
-    let lowered = slots::lower(&program, &meter);
-    let mut emit = Emit::new(lowered.as_ref(), header, &meter);
-    emit.unlowered = &program;
-    emit.keep_page_file = true;
-    emit.program_rows();
-    let names = emit.b.scene_names();
-    let scene = emit.scene();
-    let plan = emit.finish()?;
-    Ok((plan, names, scene))
-}
-
 /// [`emit`], and the work it spent against its budget, so a test can
 /// require that no program takes more.
 pub fn emit_with_work(program: &Checked, header: &Header<'_>) -> (Result<Plan, Refused>, Work) {
@@ -1325,18 +1276,10 @@ pub(super) struct Emit<'p> {
     /// ([`Emit::arm_can_create`]), by the component's row and where the
     /// element is written.
     view_made: HashMap<(ComponentId, Span), scene::ViewMade>,
-    /// Whether every component stays on the scene-file route instead of
-    /// whole-component making by command ([`compile_with_scene_components_in_file`]):
-    /// false in every product Experience compile and standalone recording artboard.
-    components_in_file: bool,
     /// True while emitting a standalone recording component's command-view plan
     /// (`emit_recording_artboard`): allows the recording component itself to be
     /// command-made and interleaves its `nux/recording` host tags into its view.
     for_recording: bool,
-    /// Test-only switch ([`compile_with_scene_in_page_file`]): keep emitting
-    /// the `.riv` `Page` shell even when every component is command-made so
-    /// driver tests can run `PagePlayer::step_begin_between` on placed uses.
-    keep_page_file: bool,
     /// Whether each checked component is wholly made by command
     /// ([`Self::decide_made_and_placed`]).
     components_made_flags: Vec<bool>,
@@ -2065,9 +2008,7 @@ impl<'p> Emit<'p> {
             ops: 0,
             view_objects: HashMap::new(),
             view_made: HashMap::new(),
-            components_in_file: false,
             for_recording: false,
-            keep_page_file: false,
             components_made_flags: Vec::new(),
             placed_uses: std::collections::HashSet::default(),
             placed_site_hidden: Vec::new(),

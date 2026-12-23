@@ -103,7 +103,7 @@ def main():
         'load("//bazel:source-path.bzl", "package_label")',
         'package(default_visibility = ["//visibility:public"])',
         'exports_files(["Cargo.toml", "Cargo.lock", "tools/generate-renderer-shaders.sh", "tools/renderer-shaders/clockwise_atomic_path_webgpu.main", "tools/rive-runtime-patches/apply_patch.py", "tools/rive-runtime-patches/atomic-draw-image-rect-insets.patch"])',
-        'filegroup(name = "fixtures", srcs = glob(["fixtures/**", "defs/**", "silver-corpus.toml", "tools/renderer-timing-gate.sh"], allow_empty = True) + [package_label("crates/nux-schema:src/generated/schema.rs")])',
+        'filegroup(name = "fixtures", srcs = glob(["fixtures/**", "defs/**", "silver-corpus.toml", "tools/renderer-timing-gate.sh"], allow_empty = True))',
         # The fingerprint inputs tools/cpp-probe/build.sh embeds in the probe.
         'filegroup(name = "cpp_probe_sources", srcs = ' + json.dumps(["tools/cpp-probe/" + path for path in (
             "main.cpp", "testing_random_provider.cpp", "build/premake5.lua", "build.sh")]) + ')',

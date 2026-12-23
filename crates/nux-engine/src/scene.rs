@@ -367,41 +367,6 @@ impl BatchProblem {
     }
 }
 
-#[cfg(test)]
-const REFUSED_KINDS: &[(&str, &str)] = &[
-    (
-        "NestedArtboard",
-        "nested artboards are not created by command",
-    ),
-    (
-        "ArtboardComponentList",
-        "component lists are not created by command",
-    ),
-    ("KeyedRowHost", "keyed row hosts are not created by command"),
-    ("DataBind", "data binding belongs to legacy view models"),
-    (
-        "DataConverter",
-        "data binding belongs to legacy view models",
-    ),
-];
-
-#[cfg(test)]
-const REFUSED_FAMILIES: &[(&str, &str)] =
-    &[("ViewModel", "data binding belongs to legacy view models")];
-
-#[cfg(test)]
-fn refused_kind_for_def(def: &nux_schema::Definition) -> Option<&'static str> {
-    REFUSED_KINDS
-        .iter()
-        .find(|(name, _)| def.is_a(name))
-        .or_else(|| {
-            REFUSED_FAMILIES
-                .iter()
-                .find(|(prefix, _)| def.name.starts_with(prefix))
-        })
-        .map(|(_, reason)| *reason)
-}
-
 /// Fast-path classification + validation for `CommandRecord::Create`.
 ///
 /// Known non-refused `Component` (plus `ScriptedTransition` / `ScriptedInterpolator`)
@@ -471,27 +436,6 @@ pub(crate) fn classify_create_kind(kind: u16) -> Result<NodeKind, BatchProblem> 
         62002 => Ok(NodeKind::LiveStepUnit),
         62003 => Ok(NodeKind::LiveFlight),
         _ => crate::schema_table::classify_create_kind(kind),
-    }
-}
-
-#[cfg(test)]
-#[inline]
-fn value_fits_prop(prop: &nux_schema::Property, property: u16, value: &BorrowedValue<'_>) -> bool {
-    match value {
-        BorrowedValue::Number(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Double),
-        BorrowedValue::Unsigned(_) => matches!(
-            prop.runtime_type,
-            nux_schema::FieldKind::Uint | nux_schema::FieldKind::Int
-        ),
-        BorrowedValue::Bool(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Bool),
-        BorrowedValue::Color(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Color),
-        BorrowedValue::Text(_) => matches!(prop.runtime_type, nux_schema::FieldKind::String),
-        BorrowedValue::Bytes(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Bytes),
-        BorrowedValue::Id(_) => {
-            (prop.declared_type == "Id" && nux_schema::is_id_property_key(property))
-                || matches!(prop.runtime_type, nux_schema::FieldKind::Uint)
-        }
-        BorrowedValue::Asset(_) => matches!(prop.runtime_type, nux_schema::FieldKind::Uint),
     }
 }
 
@@ -17585,33 +17529,16 @@ mod tests {
 
     #[test]
     fn fast_schema_classification_and_css_validation_match_schema_table() {
-        // Verify classify_create_kind agrees with full schema ancestor walk on EVERY schema definition.
-        for def in nux_schema::generated::DEFINITIONS {
-            let tk = def.type_key.int;
-            let expected_kind = NodeKind::from_schema_type_key(tk).expect("defined");
-            let expected = if let Some(reason) = refused_kind_for_def(def) {
-                Err(BatchProblem::RefusedKind { kind: tk, reason })
-            } else if !def.is_a("Component")
-                && !matches!(
-                    expected_kind,
-                    NodeKind::ScriptedTransition | NodeKind::ScriptedInterpolator
-                )
-            {
-                Err(BatchProblem::NotAComponent(tk))
-            } else {
-                Ok(expected_kind)
-            };
+        // Verify classify_create_kind fast path agrees with compact schema_table on all u16 values.
+        for tk in 0u16..=u16::MAX {
             assert_eq!(
                 classify_create_kind(tk),
-                expected,
-                "mismatch for schema type {} ({})",
-                def.name,
-                tk
+                crate::schema_table::classify_create_kind(tk),
+                "classify_create_kind fast-path mismatch for type key {tk}"
             );
         }
 
-        // Verify validate_property_value agrees with nux_schema::property_by_key_in_hierarchy
-        // across the entire CSS property band on LayoutCssStyle.
+        // Verify validate_property_value CSS fast path agrees with schema_table across the entire CSS band.
         let samples = [
             BorrowedValue::Number(1.0),
             BorrowedValue::Unsigned(1),
@@ -17625,7 +17552,7 @@ mod tests {
         for prop_key in 60990u16..=61130u16 {
             for sample in &samples {
                 let fast = validate_property_value(css_keys::LAYOUT_CSS_STYLE, prop_key, sample);
-                let slow = match nux_schema::property_by_key_in_hierarchy(
+                let slow = match crate::schema_table::property_meta_in_hierarchy(
                     css_keys::LAYOUT_CSS_STYLE,
                     prop_key,
                 ) {
@@ -17633,8 +17560,8 @@ mod tests {
                         kind: css_keys::LAYOUT_CSS_STYLE,
                         property: prop_key,
                     }),
-                    Some((_, prop)) => {
-                        if value_fits_prop(prop, prop_key, sample) {
+                    Some(meta) => {
+                        if crate::schema_table::value_fits_meta(meta, sample) {
                             Ok(())
                         } else {
                             Err(BatchProblem::ValueDoesNotFit { property: prop_key })

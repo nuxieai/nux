@@ -1,7 +1,7 @@
 //! Rewrites SVG geometry in its authored coordinate space. Parsing and arc
 //! conversion use the same SVG grammar as import; paint and transforms stay put.
 use super::*;
-use rive_compiler_core::portable_math::PortableMath;
+use nuxie_scene_compiler::portable_math::PortableMath;
 use std::ops::Range;
 
 /// The matrix from the `viewBox` into the drawing's box. `size` is the box

@@ -50,7 +50,6 @@ mod tests {
     };
     use nux_luau_compiler::functions::luau_compile::luau_compile;
     use nux_render_api::RecordingFactory;
-    use nux_schema::definition_by_name;
 
     use super::*;
     use crate::NuxStringView;
@@ -91,22 +90,11 @@ end
         unsafe { std::slice::from_raw_parts(output.cast(), output_size) }.to_vec()
     }
 
-    fn property_key(type_name: &str, property_name: &str) -> u16 {
-        let definition = definition_by_name(type_name).expect("fixture type exists");
-        definition
-            .properties
-            .iter()
-            .chain(definition.ancestors.iter().flat_map(|ancestor| {
-                definition_by_name(ancestor)
-                    .expect("fixture ancestor exists")
-                    .properties
-                    .iter()
-            }))
-            .find(|property| property.name == property_name)
-            .expect("fixture property exists")
-            .key
-            .int
-    }
+    const LAYOUT_COMPONENT_TYPE_KEY: u16 = 409;
+    const LAYOUT_COMPONENT_STYLE_TYPE_KEY: u16 = 420;
+    const LAYOUT_COMPONENT_STYLE_ID_PROP: u16 = 494;
+    const SCRIPTED_DRAWABLE_TYPE_KEY: u16 = 603;
+    const SCRIPTED_DRAWABLE_SCRIPT_ASSET_ID_PROP: u16 = 848;
 
     fn put_string(bytes: &mut Vec<u8>, value: &str) {
         bytes.extend_from_slice(&(value.len() as u16).to_le_bytes());
@@ -469,35 +457,34 @@ end
             NuxStatus::Ok
         );
 
-        let kind = |name: &str| definition_by_name(name).expect("schema type").type_key.int;
         let mut builder = WireCommandBuffer::new(crate::NUX_SCENE_COMMAND_SCHEMA_DIGEST);
         builder
             .create(
                 1,
-                kind("LayoutComponent"),
+                LAYOUT_COMPONENT_TYPE_KEY,
                 Some(WireObjectRef::Loaded(0)),
                 None,
             )
             .create(
                 2,
-                kind("LayoutComponentStyle"),
+                LAYOUT_COMPONENT_STYLE_TYPE_KEY,
                 Some(WireObjectRef::Id(1)),
                 None,
             )
             .set_id(
                 WireObjectRef::Id(1),
-                property_key("LayoutComponent", "styleId"),
+                LAYOUT_COMPONENT_STYLE_ID_PROP,
                 WireObjectRef::Id(2),
             )
             .create(
                 10,
-                kind("ScriptedDrawable"),
+                SCRIPTED_DRAWABLE_TYPE_KEY,
                 Some(WireObjectRef::Id(1)),
                 Some(WireObjectRef::Id(2)),
             )
             .set_asset(
                 WireObjectRef::Id(10),
-                property_key("ScriptedDrawable", "scriptAssetId"),
+                SCRIPTED_DRAWABLE_SCRIPT_ASSET_ID_PROP,
                 "ShaderProbe",
             );
         let mut driver = MountOnceDriver {

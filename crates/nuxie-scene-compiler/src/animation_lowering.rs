@@ -1853,7 +1853,7 @@ fn scene_animation_property(property_key: u16) -> SceneAnimationProperty {
 }
 
 /// Convert the typed document-shaped animation lowering to the canonical
-/// animation-graph values consumed by `rive-compiler-core`.
+/// animation-graph values consumed by the animation graph builder.
 ///
 /// Raw ProjectDO `objectKey`/`propertyKey` compatibility stays private to
 /// this module: callers either use the typed target/property or consume the
@@ -2536,7 +2536,7 @@ fn animation_graph_listener_value(listener: &SceneStateMachineListener) -> Value
 }
 
 /// Convert the supported typed machine slice to the canonical graph values
-/// consumed by `rive-compiler-core`.
+/// consumed by the animation graph builder.
 pub fn animation_graph_state_machine_values(trees: &[SceneAnimationTree]) -> Vec<Value> {
     trees
         .iter()
@@ -2635,7 +2635,7 @@ pub fn animation_graph_generated_converter_values(
 }
 
 /// Convert durable root ViewModels to the graph vocabulary consumed
-/// by `rive-compiler-core`. Durable node ids remain the model identities;
+/// by the animation graph builder. Durable node ids remain the model identities;
 /// ProjectDO's redundant payload ids never enter this seam.
 pub fn animation_graph_view_model_values(view_models: &[SceneViewModel]) -> Vec<Value> {
     view_models

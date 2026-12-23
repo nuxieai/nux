@@ -146,41 +146,32 @@ impl WireCommandBuffer {
 
 /// Encode a solid-filled rectangle under a root `LayoutComponent` on loaded artboard 0.
 pub fn solid_rect_batch(schema_digest: u64, width: f32, height: f32, argb: u32) -> Vec<u8> {
-    let kind = |name: &str| {
-        nux_schema::definition_by_name(name)
-            .expect("schema definition")
-            .type_key
-            .int
-    };
-    let prop = |owner: &str, name: &str| {
-        nux_schema::definition_by_name(owner)
-            .expect("schema owner")
-            .properties
-            .iter()
-            .find(|p| p.name == name)
-            .expect("schema property")
-            .key
-            .int
-    };
+    const LAYOUT_COMPONENT: u16 = 409;
+    const SHAPE: u16 = 3;
+    const NODE_X: u16 = 13;
+    const NODE_Y: u16 = 14;
+    const RECTANGLE: u16 = 7;
+    const PARAMETRIC_PATH_WIDTH: u16 = 20;
+    const PARAMETRIC_PATH_HEIGHT: u16 = 21;
+    const FILL: u16 = 20;
+    const SOLID_COLOR: u16 = 18;
+    const SOLID_COLOR_VALUE: u16 = 37;
+
     let mut b = WireCommandBuffer::new(schema_digest);
     b.create(
         1,
-        kind("LayoutComponent"),
+        LAYOUT_COMPONENT,
         Some(WireObjectRef::Loaded(0)),
         None,
     )
-    .create(2, kind("Shape"), Some(WireObjectRef::Id(1)), None)
-    .set_number(WireObjectRef::Id(2), prop("Node", "x"), width * 0.5)
-    .set_number(WireObjectRef::Id(2), prop("Node", "y"), height * 0.5)
-    .create(3, kind("Rectangle"), Some(WireObjectRef::Id(2)), None)
-    .set_number(WireObjectRef::Id(3), prop("ParametricPath", "width"), width)
-    .set_number(
-        WireObjectRef::Id(3),
-        prop("ParametricPath", "height"),
-        height,
-    )
-    .create(4, kind("Fill"), Some(WireObjectRef::Id(2)), None)
-    .create(5, kind("SolidColor"), Some(WireObjectRef::Id(4)), None)
-    .set_color(WireObjectRef::Id(5), prop("SolidColor", "colorValue"), argb);
+    .create(2, SHAPE, Some(WireObjectRef::Id(1)), None)
+    .set_number(WireObjectRef::Id(2), NODE_X, width * 0.5)
+    .set_number(WireObjectRef::Id(2), NODE_Y, height * 0.5)
+    .create(3, RECTANGLE, Some(WireObjectRef::Id(2)), None)
+    .set_number(WireObjectRef::Id(3), PARAMETRIC_PATH_WIDTH, width)
+    .set_number(WireObjectRef::Id(3), PARAMETRIC_PATH_HEIGHT, height)
+    .create(4, FILL, Some(WireObjectRef::Id(2)), None)
+    .create(5, SOLID_COLOR, Some(WireObjectRef::Id(4)), None)
+    .set_color(WireObjectRef::Id(5), SOLID_COLOR_VALUE, argb);
     b.finish()
 }

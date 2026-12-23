@@ -28,7 +28,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-machine:nux-machine", "//crates/primer-map:primer-map", "//crates/primer-plan:primer-plan", "//crates/rive-compiler-core:rive-compiler-core", "//crates/rive-compiler-svg:rive-compiler-svg"],
+    deps = ["//crates/nux-machine:nux-machine", "//crates/nuxie-scene-compiler:nuxie-scene-compiler", "//crates/primer-map:primer-map", "//crates/primer-plan:primer-plan", "//crates/rive-compiler-svg:rive-compiler-svg"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -42,7 +42,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-machine:nux-machine", "//crates/primer-map:primer-map", "//crates/primer-plan:primer-plan", "//crates/rive-compiler-core:rive-compiler-core", "//crates/rive-compiler-svg:rive-compiler-svg"] + [":primer-compile"],
+    deps = ["//crates/nux-machine:nux-machine", "//crates/nuxie-scene-compiler:nuxie-scene-compiler", "//crates/primer-map:primer-map", "//crates/primer-plan:primer-plan", "//crates/rive-compiler-svg:rive-compiler-svg"] + [":primer-compile"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -56,7 +56,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = ["//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -70,7 +70,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"] + [":primer-compile__test"],
+    deps = ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"] + [":primer-compile__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -94,7 +94,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -109,7 +109,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -124,7 +124,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -139,7 +139,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -154,7 +154,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -169,7 +169,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -184,7 +184,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -199,7 +199,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -214,7 +214,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -229,7 +229,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -244,7 +244,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -259,7 +259,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -274,7 +274,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -289,7 +289,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -304,7 +304,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -319,7 +319,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -334,7 +334,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -349,7 +349,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -364,7 +364,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -379,7 +379,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -394,7 +394,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -409,7 +409,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -424,7 +424,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -439,7 +439,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -454,7 +454,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -469,7 +469,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -484,7 +484,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -499,7 +499,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -514,7 +514,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -529,7 +529,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -544,7 +544,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -559,7 +559,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -574,7 +574,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -589,7 +589,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -604,7 +604,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -619,7 +619,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -634,7 +634,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -649,7 +649,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -664,7 +664,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -679,7 +679,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -694,7 +694,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -709,7 +709,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -724,7 +724,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -739,7 +739,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -754,7 +754,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -769,7 +769,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -784,7 +784,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -799,7 +799,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -814,7 +814,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -829,7 +829,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -844,7 +844,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -859,7 +859,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -874,7 +874,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -889,7 +889,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -904,7 +904,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -919,7 +919,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -934,7 +934,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -949,7 +949,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -964,7 +964,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -979,7 +979,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -994,7 +994,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -1009,7 +1009,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -1024,7 +1024,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -1039,7 +1039,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -1054,7 +1054,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -1069,7 +1069,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -1084,7 +1084,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -1099,7 +1099,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -1114,7 +1114,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -1129,7 +1129,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -1144,7 +1144,7 @@ rust_test(
     edition = "2024",
     version = "0.16.0",
     crate_features = ["default"],
-    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-core:rive-compiler-core__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
+    deps = [":primer-compile__test"] + ["//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__test", "//crates/primer-map:primer-map__test", "//crates/primer-plan:primer-plan__test", "//crates/rive-compiler-svg:rive-compiler-svg__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
 )
@@ -1158,7 +1158,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__host", "//crates/primer-map:primer-map__host", "//crates/primer-plan:primer-plan__host", "//crates/rive-compiler-core:rive-compiler-core__host", "//crates/rive-compiler-svg:rive-compiler-svg__host"],
+    deps = ["//crates/nux-machine:nux-machine__host", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__host", "//crates/primer-map:primer-map__host", "//crates/primer-plan:primer-plan__host", "//crates/rive-compiler-svg:rive-compiler-svg__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1172,7 +1172,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__host", "//crates/primer-map:primer-map__host", "//crates/primer-plan:primer-plan__host", "//crates/rive-compiler-core:rive-compiler-core__host", "//crates/rive-compiler-svg:rive-compiler-svg__host"] + [":primer-compile__host"],
+    deps = ["//crates/nux-machine:nux-machine__host", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__host", "//crates/primer-map:primer-map__host", "//crates/primer-plan:primer-plan__host", "//crates/rive-compiler-svg:rive-compiler-svg__host"] + [":primer-compile__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1186,7 +1186,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__editor", "//crates/primer-map:primer-map__editor", "//crates/primer-plan:primer-plan__editor", "//crates/rive-compiler-core:rive-compiler-core__editor", "//crates/rive-compiler-svg:rive-compiler-svg__editor"],
+    deps = ["//crates/nux-machine:nux-machine__editor", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__editor", "//crates/primer-map:primer-map__editor", "//crates/primer-plan:primer-plan__editor", "//crates/rive-compiler-svg:rive-compiler-svg__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1200,7 +1200,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__editor", "//crates/primer-map:primer-map__editor", "//crates/primer-plan:primer-plan__editor", "//crates/rive-compiler-core:rive-compiler-core__editor", "//crates/rive-compiler-svg:rive-compiler-svg__editor"] + [":primer-compile__editor"],
+    deps = ["//crates/nux-machine:nux-machine__editor", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__editor", "//crates/primer-map:primer-map__editor", "//crates/primer-plan:primer-plan__editor", "//crates/rive-compiler-svg:rive-compiler-svg__editor"] + [":primer-compile__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1214,7 +1214,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__publisher", "//crates/primer-map:primer-map__publisher", "//crates/primer-plan:primer-plan__publisher", "//crates/rive-compiler-core:rive-compiler-core__publisher", "//crates/rive-compiler-svg:rive-compiler-svg__publisher"],
+    deps = ["//crates/nux-machine:nux-machine__publisher", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__publisher", "//crates/primer-map:primer-map__publisher", "//crates/primer-plan:primer-plan__publisher", "//crates/rive-compiler-svg:rive-compiler-svg__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1228,7 +1228,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__publisher", "//crates/primer-map:primer-map__publisher", "//crates/primer-plan:primer-plan__publisher", "//crates/rive-compiler-core:rive-compiler-core__publisher", "//crates/rive-compiler-svg:rive-compiler-svg__publisher"] + [":primer-compile__publisher"],
+    deps = ["//crates/nux-machine:nux-machine__publisher", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__publisher", "//crates/primer-map:primer-map__publisher", "//crates/primer-plan:primer-plan__publisher", "//crates/rive-compiler-svg:rive-compiler-svg__publisher"] + [":primer-compile__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1242,7 +1242,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__webgpu", "//crates/primer-map:primer-map__webgpu", "//crates/primer-plan:primer-plan__webgpu", "//crates/rive-compiler-core:rive-compiler-core__webgpu", "//crates/rive-compiler-svg:rive-compiler-svg__webgpu"],
+    deps = ["//crates/nux-machine:nux-machine__webgpu", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__webgpu", "//crates/primer-map:primer-map__webgpu", "//crates/primer-plan:primer-plan__webgpu", "//crates/rive-compiler-svg:rive-compiler-svg__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1256,7 +1256,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__webgpu", "//crates/primer-map:primer-map__webgpu", "//crates/primer-plan:primer-plan__webgpu", "//crates/rive-compiler-core:rive-compiler-core__webgpu", "//crates/rive-compiler-svg:rive-compiler-svg__webgpu"] + [":primer-compile__webgpu"],
+    deps = ["//crates/nux-machine:nux-machine__webgpu", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__webgpu", "//crates/primer-map:primer-map__webgpu", "//crates/primer-plan:primer-plan__webgpu", "//crates/rive-compiler-svg:rive-compiler-svg__webgpu"] + [":primer-compile__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1270,7 +1270,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__webgl2", "//crates/primer-map:primer-map__webgl2", "//crates/primer-plan:primer-plan__webgl2", "//crates/rive-compiler-core:rive-compiler-core__webgl2", "//crates/rive-compiler-svg:rive-compiler-svg__webgl2"],
+    deps = ["//crates/nux-machine:nux-machine__webgl2", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__webgl2", "//crates/primer-map:primer-map__webgl2", "//crates/primer-plan:primer-plan__webgl2", "//crates/rive-compiler-svg:rive-compiler-svg__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1284,7 +1284,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__webgl2", "//crates/primer-map:primer-map__webgl2", "//crates/primer-plan:primer-plan__webgl2", "//crates/rive-compiler-core:rive-compiler-core__webgl2", "//crates/rive-compiler-svg:rive-compiler-svg__webgl2"] + [":primer-compile__webgl2"],
+    deps = ["//crates/nux-machine:nux-machine__webgl2", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__webgl2", "//crates/primer-map:primer-map__webgl2", "//crates/primer-plan:primer-plan__webgl2", "//crates/rive-compiler-svg:rive-compiler-svg__webgl2"] + [":primer-compile__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1298,7 +1298,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__apple", "//crates/primer-map:primer-map__apple", "//crates/primer-plan:primer-plan__apple", "//crates/rive-compiler-core:rive-compiler-core__apple", "//crates/rive-compiler-svg:rive-compiler-svg__apple"],
+    deps = ["//crates/nux-machine:nux-machine__apple", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__apple", "//crates/primer-map:primer-map__apple", "//crates/primer-plan:primer-plan__apple", "//crates/rive-compiler-svg:rive-compiler-svg__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1312,7 +1312,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__apple", "//crates/primer-map:primer-map__apple", "//crates/primer-plan:primer-plan__apple", "//crates/rive-compiler-core:rive-compiler-core__apple", "//crates/rive-compiler-svg:rive-compiler-svg__apple"] + [":primer-compile__apple"],
+    deps = ["//crates/nux-machine:nux-machine__apple", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__apple", "//crates/primer-map:primer-map__apple", "//crates/primer-plan:primer-plan__apple", "//crates/rive-compiler-svg:rive-compiler-svg__apple"] + [":primer-compile__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1326,7 +1326,7 @@ rust_library(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__android", "//crates/primer-map:primer-map__android", "//crates/primer-plan:primer-plan__android", "//crates/rive-compiler-core:rive-compiler-core__android", "//crates/rive-compiler-svg:rive-compiler-svg__android"],
+    deps = ["//crates/nux-machine:nux-machine__android", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__android", "//crates/primer-map:primer-map__android", "//crates/primer-plan:primer-plan__android", "//crates/rive-compiler-svg:rive-compiler-svg__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -1340,7 +1340,7 @@ rust_binary(
     edition = "2024",
     version = "0.16.0",
     crate_features = [],
-    deps = ["//crates/nux-machine:nux-machine__android", "//crates/primer-map:primer-map__android", "//crates/primer-plan:primer-plan__android", "//crates/rive-compiler-core:rive-compiler-core__android", "//crates/rive-compiler-svg:rive-compiler-svg__android"] + [":primer-compile__android"],
+    deps = ["//crates/nux-machine:nux-machine__android", "//crates/nuxie-scene-compiler:nuxie-scene-compiler__android", "//crates/primer-map:primer-map__android", "//crates/primer-plan:primer-plan__android", "//crates/rive-compiler-svg:rive-compiler-svg__android"] + [":primer-compile__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-compile"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-compile"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )

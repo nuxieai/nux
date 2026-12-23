@@ -154,7 +154,7 @@ pub(super) const DRAG_AXIS_X: u32 = 1;
 /// `third_party/nux/crates/nux-runtime/src/drag_source.rs`), so an
 /// omitted `animation-range` (`0%` to `100%` of travel) spans rest to commit.
 /// Kept here rather than imported because `primer-compile` does not depend on
-/// `nux-runtime` (only on `rive-compiler-core` / `nux-schema`).
+/// `nux-runtime`.
 pub(super) const SWIPE_TRAVEL: f32 = 64.0;
 /// A scroll's content box is as wide and as tall as its viewport's content
 /// box, in percent: the containing block of what the `scroll` holds, so a
@@ -2280,11 +2280,11 @@ impl Keys {
                     keys.insert(name, key);
                 }
                 // unmetered: static engine registry, built once per process
-                let types = rive_compiler_core::all_type_registry_entries().into_iter().map(|entry| (entry.symbol, entry.key));
+                let types = super::engine_keys::TYPES.iter().map(|&(key, symbol)| (symbol, key));
                 // unmetered: static engine registry, built once per process
-                let properties = rive_compiler_core::all_property_registry_entries().into_iter().map(|entry| (entry.symbol, entry.key));
+                let properties = super::engine_keys::PROPERTIES.iter().map(|&(key, symbol, _)| (symbol, key));
                 for (symbol, key) in types.chain(properties) { // unmetered: static engine registry, built once per process
-                    if let Some(&name) = wanted_set.get(symbol.as_str()) {
+                    if let Some(&name) = wanted_set.get(symbol) {
                         keys.insert(name, key);
                     }
                 }
@@ -2312,20 +2312,7 @@ impl Keys {
     /// objects a library's tags make, which the library's own text names
     /// ([`crate::checked::TagDecl`]).
     pub(super) fn engine(symbol: &str) -> Option<u16> {
-        static REGISTRY: OnceLock<HashMap<String, u16>> = OnceLock::new();
-        let table = REGISTRY.get_or_init(|| {
-            let types = rive_compiler_core::all_type_registry_entries();
-            let properties = rive_compiler_core::all_property_registry_entries();
-            let mut map = HashMap::new();
-            for entry in types { // unmetered: static engine registry, built once per process
-                map.entry(entry.symbol).or_insert(entry.key);
-            }
-            for entry in properties { // unmetered: static engine registry, built once per process
-                map.entry(entry.symbol).or_insert(entry.key);
-            }
-            map
-        });
-        table.get(symbol).copied()
+        super::engine_keys::key_for_symbol(symbol)
     }
 }
 

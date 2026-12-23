@@ -1,5 +1,5 @@
 {
-  "checksum": "59741a68d3c01a4f8f4908618cfaba2d78d0ced0cacee762df4d634b1d419fd7",
+  "checksum": "ff79be8af104cca0529eb26249ad984e085087c1507fb9f295414bdee79e6321",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5069,37 +5069,6 @@
       ],
       "version": "0.16.0"
     },
-    "nux-codegen 0.16.0": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "anyhow 1.0.103",
-            "target": "anyhow"
-          },
-          {
-            "id": "serde 1.0.228",
-            "target": "serde"
-          },
-          {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "nux_codegen",
-      "name": "nux-codegen",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nux_codegen",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.16.0"
-    },
     "nux-conversation 0.16.0": {
       "common_attrs": {
         "edition": "2024"
@@ -6015,33 +5984,6 @@
         {
           "Library": {
             "crate_name": "nux_scene_driver",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.16.0"
-    },
-    "nux-schema 0.16.0": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "schema-metadata"
-        ],
-        "deps_dev": [
-          {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
-          }
-        ],
-        "edition": "2024"
-      },
-      "library_target_name": "nux_schema",
-      "name": "nux-schema",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "nux_schema",
             "crate_root": "lib.rs"
           }
         }
@@ -7537,49 +7479,6 @@
       ],
       "version": "0.16.0"
     },
-    "rive-compiler-core 0.1.0": {
-      "common_attrs": {
-        "deps": [
-          {
-            "id": "regex 1.13.1",
-            "target": "regex"
-          },
-          {
-            "id": "serde 1.0.228",
-            "target": "serde"
-          },
-          {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
-          },
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
-          },
-          {
-            "id": "thiserror 2.0.20",
-            "target": "thiserror"
-          },
-          {
-            "id": "walkdir 2.5.0",
-            "target": "walkdir"
-          }
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "rive_compiler_core",
-      "name": "rive-compiler-core",
-      "repository": null,
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "rive_compiler_core",
-            "crate_root": "lib.rs"
-          }
-        }
-      ],
-      "version": "0.1.0"
-    },
     "rive-compiler-svg 0.1.0": {
       "common_attrs": {
         "deps": [
@@ -7590,10 +7489,6 @@
           {
             "id": "serde 1.0.228",
             "target": "serde"
-          },
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
           },
           {
             "id": "svgtypes 0.16.2",
@@ -7660,12 +7555,6 @@
     },
     "runtime-test-support 0.16.0": {
       "common_attrs": {
-        "deps": [
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
-          }
-        ],
         "edition": "2024"
       },
       "library_target_name": "runtime_test_support",
@@ -11458,7 +11347,6 @@
     }
   },
   "direct_deps": [
-    "anyhow 1.0.103",
     "ash 0.38.0+1.3.281",
     "base64 0.22.1",
     "bitflags 2.13.0",
@@ -11487,7 +11375,6 @@
     "png 0.18.1",
     "raw-window-handle 0.6.2",
     "read-fonts 0.41.0",
-    "regex 1.13.1",
     "roxmltree 0.21.3",
     "ryu-js 1.0.4",
     "serde 1.0.228",
@@ -11501,7 +11388,6 @@
     "unicode-bidi 0.3.18",
     "unicode-properties 0.1.4",
     "unicode-script 0.5.8",
-    "walkdir 2.5.0",
     "wasm-bindgen 0.2.126",
     "wasm-bindgen-futures 0.4.76",
     "web-sys 0.3.103",
@@ -11509,8 +11395,10 @@
     "windows-sys 0.52.0"
   ],
   "direct_dev_deps": [
+    "anyhow 1.0.103",
     "libhydrogen 0.4.6",
-    "objc2-core-foundation 0.3.2"
+    "objc2-core-foundation 0.3.2",
+    "regex 1.13.1"
   ],
   "workspace_members": {
     "jpeg-decoder 0.3.2": "bazel/cargo/jpeg-decoder",
@@ -11523,7 +11411,6 @@
     "nux-capi 0.16.0": "bazel/cargo/nux-capi",
     "nux-cli 0.16.0": "bazel/cargo/nux-cli",
     "nux-client-host 0.16.0": "bazel/cargo/nux-client-host",
-    "nux-codegen 0.16.0": "bazel/cargo/nux-codegen",
     "nux-conversation 0.16.0": "bazel/cargo/nux-conversation",
     "nux-engine 0.16.0": "bazel/cargo/nux-engine",
     "nux-image-codec 0.16.0": "bazel/cargo/nux-image-codec",
@@ -11545,7 +11432,6 @@
     "nux-renderer 0.16.0": "bazel/cargo/nux-renderer",
     "nux-renderer-ffi 0.16.0": "bazel/cargo/nux-renderer-ffi",
     "nux-scene-driver 0.16.0": "bazel/cargo/nux-scene-driver",
-    "nux-schema 0.16.0": "bazel/cargo/nux-schema",
     "nux-script-signature 0.16.0": "bazel/cargo/nux-script-signature",
     "nux-scripting 0.16.0": "bazel/cargo/nux-scripting",
     "nux-sriv 0.16.0": "bazel/cargo/nux-sriv",
@@ -11561,7 +11447,6 @@
     "primer-plan 0.16.0": "bazel/cargo/primer-plan",
     "primer-web-dom 0.16.0": "bazel/cargo/primer-web-dom",
     "renderer-replay 0.16.0": "bazel/cargo/renderer-replay",
-    "rive-compiler-core 0.1.0": "bazel/cargo/rive-compiler-core",
     "rive-compiler-svg 0.1.0": "bazel/cargo/rive-compiler-svg",
     "runtime-test-support 0.16.0": "bazel/cargo/runtime-test-support",
     "scripted-resource-compiler 0.1.0": "bazel/cargo/scripted-resource-compiler",

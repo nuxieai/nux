@@ -2554,31 +2554,6 @@ component App
     for e in stack(nav) key=e.id
       Page presentation=\"fade\"
 ";
-    let check_all_file = |label: &str, files: &[(&str, &str)], assets: &[Asset<'_>], component_name: &str, expected_arms: usize| {
-        let (plan, _, scene) = compile_with_scene_in(files, assets, &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{label}: {}", refused.text(files)));
-        let t = plan.tables();
-        let comp = (0..t.components.len())
-            .map(|at| ComponentId(u32::try_from(at).unwrap()))
-            .find(|one| t.string(t.components[one.index()].name) == Some(component_name))
-            .unwrap_or_else(|| panic!("{label}: missing component {component_name}"));
-        let start = t.components[comp.index()].regions.start;
-        let len = t.components[comp.index()].regions.len;
-        let mut count = 0usize;
-        for offset in 0..len {
-            let region = RegionId(start + offset);
-            if !matches!(t.regions[region.index()].kind, RegionKind::If | RegionKind::Match) {
-                continue;
-            }
-            assert_eq!(t.regions[region.index()].seat, None, "{label}: region {offset} should have no seat");
-            for arm in t.arms_of(region).expect("arms") {
-                assert_eq!(arm.route, ArmRoute::File, "{label}: arm should stay ArmRoute::File");
-                count += 1;
-            }
-        }
-        assert_eq!(count, expected_arms, "{label}: arm count");
-        assert_eq!(scene.addresses.component(comp).expect("addr").arms().len(), expected_arms, "{label}: ArmAddress count");
-    };
-
     let check_all_created = |label: &str, files: &[(&str, &str)], assets: &[Asset<'_>], component_name: &str, expected_arms: usize| {
         let (plan, _, scene) = compile_with_scene_in(files, assets, &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{label}: {}", refused.text(files)));
         let t = plan.tables();
@@ -3060,7 +3035,7 @@ component Tile
     let terms = names.object(tile_id, "terms").expect("the pressed run's object");
     assert!(plan.made_object(tile_id, price).is_some(), "price run is a made object");
     let (terms_el, terms_pos) = plan.made_object(tile_id, terms).expect("terms pressed run is a made object");
-    let is_run_pressable = |key: u16| rive_compiler_core::property_symbol_for_key(key).as_deref() == Some("TextValueRunBase::pressablePropertyKey");
+    let is_run_pressable = |key: u16| primer_compile::engine_keys::property_symbol_for_key(key) == Some("TextValueRunBase::pressablePropertyKey");
     let terms_obj_idx = t.elements[terms_el.index()].objects.start + terms_pos;
     let terms_consts = t.constants_of(terms_obj_idx).expect("terms constants");
     assert!(
@@ -3137,33 +3112,12 @@ component Home
     assert!(t.arms.iter().all(|arm| arm.route == ArmRoute::Created), "every arm takes ArmRoute::Created");
 }
 
-/// Decodes the type symbols of the records belonging to artboard `artboard_index`
-/// in `scene.file` (from its `ArtboardBase` up to the next `ArtboardBase`).
-fn artboard_record_types(file: &[u8], artboard_index: u32) -> Vec<String> {
-    let decoded = rive_compiler_core::decode_riv_file(file, &Default::default()).expect("scene file decodes");
-    let mut current: Option<u32> = None;
-    let mut out = Vec::new();
-    for record in &decoded.objects {
-        let symbol = rive_compiler_core::type_symbol_for_key(record.type_key).unwrap_or_else(|| "unknown".to_owned());
-        if symbol == "ArtboardBase" {
-            current = Some(current.map_or(0, |n| n + 1));
-        }
-        if current == Some(artboard_index) {
-            out.push(symbol);
-        }
-    }
-    out
-}
-
 /// A made component's plan rows (roots at `ObjectId(0)` in seat order,
-/// `ElementAt::Under` descendants, binding targets), its minimal artboard
-/// records (no view elements in the file; fade wrapper kept when presented
-/// with `fade`), its `ObjectAddress` for `ObjectId(0)`, and a made `for` row
-/// component. The test-only oracle `compile_with_scene_components_in_file`
-/// keeps components in the scene file.
+/// `ElementAt::Under` descendants, binding targets), its empty `.riv` scene
+/// output, and a made `for` row component.
 #[test]
 fn made_component_emits_instance_roots_under_rows_bindings_and_minimal_artboard_records() {
-    use primer_compile::{compile_with_scene_components_in_file, compile_with_scene_in};
+    use primer_compile::compile_with_scene_in;
     use primer_plan::{ElementAt, Seat};
 
     let main = "\
@@ -3240,12 +3194,7 @@ component Row
         ("row.pr", row),
     ];
 
-    // Test-only oracle switch keeps components in the scene file.
-    let (oracle_plan, _, _) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
-    assert!(oracle_plan.tables().elements.is_empty(), "components_in_file oracle keeps components in the scene file");
-
-    // Default compile routes Page, Faded (plain presentation here), and Row to made;
-    // ListPage holds a `for` so it stays in the file.
+    // Default compile routes Page, Faded, Row, and ListPage to made.
     let (plan, names, scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
     let t = plan.tables();
     let comp_id = |name: &str| {
@@ -3350,7 +3299,7 @@ component App
 /// `move`-flown `id`, and `animator`.
 #[test]
 fn component_made_stays_in_file_for_each_gate() {
-    use primer_compile::{Asset, AssetKind, compile_with_scene_components_in_file, compile_with_scene_in};
+    use primer_compile::{Asset, AssetKind, compile_with_scene_in};
 
     let main_plain = "\
 use Page from \"page\"
@@ -3382,11 +3331,11 @@ component App
         assert_eq!(addr.object(ObjectId(0)), None, "{label}: file-held component has no ObjectId(0) address");
     };
 
-    // 1. Oracle switch (`compile_with_scene_components_in_file`).
+    // 1. Clean component takes the command-made route with zero `.riv` bytes.
     let clean_page = "component Page\n  view\n    column\n      text \"Hi\" font-size=16\n";
     let clean_files = [("main.pr", main_plain), ("page.pr", clean_page)];
-    let (off_plan, _, _) = compile_with_scene_components_in_file(&clean_files, &[], &[], "main", &HEADER).unwrap();
-    assert!(off_plan.tables().elements.is_empty(), "components_in_file oracle keeps Page in file");
+    let (on_plan, _, on_scene) = compile_with_scene_in(&clean_files, &[], &[], "main", &HEADER).unwrap();
+    assert!(!on_plan.tables().elements.is_empty() && on_scene.file.is_empty());
 
     // 2. Used by another component while also carrying screen-level flight keys from a `move` route:
     //    `has_flight_keys` is lifted (Stage 5 Cut 7, 0 gates), so BOTH `Page` and `Child` are command-made
@@ -4134,11 +4083,8 @@ component App
     let fl_first = find_fl("First");
     let fl_second = find_fl("Second");
     let fl_child = find_fl("Child");
-    let flight_key_prop = rive_compiler_core::all_property_registry_entries()
-        .into_iter()
-        .find(|e| e.symbol == "LayoutCssStyleBase::flightKeyPropertyKey")
-        .expect("flightKeyPropertyKey")
-        .key;
+    let flight_key_prop = primer_compile::engine_keys::key_for_symbol("LayoutCssStyleBase::flightKeyPropertyKey")
+        .expect("flightKeyPropertyKey");
     let hero_hash = primer_plan::property::flight_key_hash("hero");
     assert!(fl_scene.file.is_empty(), "Stage 8b-1 emits zero .riv bytes for presentation=\"custom\"");
     assert!(fl_scene.addresses.component(fl_first).is_none(), "flown Child is placed with no host");
@@ -4201,12 +4147,11 @@ component Child transferable
 }
 
 /// Every key in `USE_PLACEMENT`, `id=`, and both static and dynamic
-/// screen-reader hiding compile with zero faults on both the placed route
-/// (`compile_with_scene_in`) and the host route oracle
-/// (`compile_with_scene_components_in_file`), and round-trip through `primer-views`.
+/// screen-reader hiding compile with zero faults on the placed route
+/// (`compile_with_scene_in`) and round-trip through `primer-plan`.
 #[test]
 fn placed_use_accepts_every_use_placement_key_id_and_hiding_without_fault() {
-    use primer_compile::{compile_with_scene_components_in_file, compile_with_scene_in};
+    use primer_compile::compile_with_scene_in;
 
     let main = "\
 use Page from \"page\"
@@ -4258,7 +4203,6 @@ component Page
 ";
     let files = [("main.pr", main), ("page.pr", page), ("card.pr", card)];
     for (label, compiled) in [
-        ("host", compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER)),
         ("placed", compile_with_scene_in(&files, &[], &[], "main", &HEADER)),
     ] {
         let (plan, _, _scene) = compiled.unwrap_or_else(|refused| panic!("{label}: {}", refused.text(&files)));
@@ -4605,7 +4549,7 @@ component Faded
 
     // `Plain`, `Chip`, and `ItemRow` are wholly made, so all their pressable elements
     // land in `constants` (with `pressable = 1`); `Faded` stays in the file.
-    let is_pressable_key = |key: u16| rive_compiler_core::property_symbol_for_key(key).as_deref() == Some("LayoutCssStyleBase::pressablePropertyKey");
+    let is_pressable_key = |key: u16| primer_compile::engine_keys::property_symbol_for_key(key) == Some("LayoutCssStyleBase::pressablePropertyKey");
     let created_pressable = t
         .constants
         .iter()
@@ -4636,7 +4580,7 @@ component Faded
     assert!(rt.elements.iter().any(|row| matches!(row.at, primer_plan::ElementAt::Instance { holder: ObjectId(0), .. })), "Para component takes command route");
     assert!(run_scene.file.is_empty(), "styled run press emits zero .riv scene bytes");
     assert!(run_scene.addresses.components().is_empty(), "styled run press emits no artboard addresses");
-    let is_run_pressable = |key: u16| rive_compiler_core::property_symbol_for_key(key).as_deref() == Some("TextValueRunBase::pressablePropertyKey");
+    let is_run_pressable = |key: u16| primer_compile::engine_keys::property_symbol_for_key(key) == Some("TextValueRunBase::pressablePropertyKey");
     let pressable_runs = rt
         .constants
         .iter()
@@ -4655,7 +4599,7 @@ component Faded
 ///    and emit `site_constants` / `site_targets` for their arm roots.
 #[test]
 fn top_level_choice_lifted_in_file_held_components_and_placed_sites() {
-    use primer_compile::{compile_with_scene_components_in_file, compile_with_scene_in};
+    use primer_compile::compile_with_scene_in;
     use primer_plan::ArmRoute;
 
     let find_comp = |t: &primer_plan::Tables, name: &str| {
@@ -4737,18 +4681,11 @@ component Plain
       text "FadeTopIf" font-size=16
 "##;
     let files1 = [("main.pr", main_part1), ("plain.pr", plain), ("row.pr", row), ("faded.pr", faded)];
-    let (plan1, _, scene1) = compile_with_scene_components_in_file(&files1, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files1)));
+    let (plan1, _, scene1) = compile_with_scene_in(&files1, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files1)));
     let t1 = plan1.tables();
+    assert!(scene1.file.is_empty());
     for name in ["Plain", "RowItem", "Faded"] {
         let comp = find_comp(t1, name);
-        let addr = scene1.addresses.component(comp).unwrap_or_else(|| panic!("{name} addr"));
-        let top_local = addr.object(ObjectId(0)).unwrap_or_else(|| panic!("{name} must address ObjectId(0)"));
-        if name == "Faded" {
-            assert_ne!(top_local, 0, "Faded ObjectId(0) maps to its fade wrapper, not raw artboard 0");
-        } else {
-            assert_eq!(top_local, 0, "{name} ObjectId(0) maps to artboard 0");
-        }
-        assert!(addr.arms().is_empty(), "{name} emits no file-route ArmAddress");
         let regions = t1.regions_of(comp).expect("regions");
         let start = t1.components[comp.index()].regions.start;
         for (idx, region) in regions.iter().enumerate() {
@@ -4761,13 +4698,13 @@ component Plain
             }
         }
     }
-    // Check Plain's seats: order 0 has after=None, order 2 & order 3 both have after=Some(LoadedBefore).
+    // Check Plain's seats: command-built siblings have `after: None` and preserve source order 0, 2, 3.
     let plain_id = find_comp(t1, "Plain");
     let plain_regions = t1.regions_of(plain_id).expect("Plain regions");
     assert_eq!(plain_regions[0].seat, Some(primer_plan::Seat { after: None, order: 0 }));
-    assert!(plain_regions[1].seat.is_some_and(|s| s.after.is_some() && s.order == 2));
-    assert_eq!(plain_regions[2].seat.map(|s| (s.after, s.order)), plain_regions[1].seat.map(|s| (s.after, 3)));
-    round_trip("file-held top-level choices", &plan1, &scene1);
+    assert_eq!(plain_regions[1].seat, Some(primer_plan::Seat { after: None, order: 2 }));
+    assert_eq!(plain_regions[2].seat, Some(primer_plan::Seat { after: None, order: 3 }));
+    round_trip("top-level choices", &plan1, &scene1);
 
     // Part 2: Placed uses of components with top-level choices in stacks and hiding ancestors.
     let main_part2 = r##"use Page from "page"
@@ -4857,9 +4794,9 @@ component Page
     assert_eq!(plan2.instance_roots(note_id).len(), 2, "Note has 2 top-level arm roots");
     assert_eq!(plan2.instance_roots(mixed_id).len(), 3, "Mixed has 1 static root + 2 match arm roots");
 
-    let pos_key = |k: u16| rive_compiler_core::property_symbol_for_key(k).as_deref() == Some("LayoutCssStyleBase::positionPropertyKey");
-    let state_flags_key = |k: u16| rive_compiler_core::property_symbol_for_key(k).as_deref() == Some("SemanticDataBase::stateFlagsPropertyKey");
-    let is_hidden_key = |k: u16| rive_compiler_core::property_symbol_for_key(k).as_deref() == Some("SemanticDataBase::isHiddenPropertyKey");
+    let pos_key = |k: u16| primer_compile::engine_keys::property_symbol_for_key(k) == Some("LayoutCssStyleBase::positionPropertyKey");
+    let state_flags_key = |k: u16| primer_compile::engine_keys::property_symbol_for_key(k) == Some("SemanticDataBase::stateFlagsPropertyKey");
+    let is_hidden_key = |k: u16| primer_compile::engine_keys::property_symbol_for_key(k) == Some("SemanticDataBase::isHiddenPropertyKey");
 
     let page2_regions = t2.regions_of(page2_id).expect("Page regions");
     assert_eq!(page2_regions.len(), 6, "six placed uses in Page");
@@ -4964,11 +4901,11 @@ component App
         assert_eq!(decoded.assets, plan.assets(), "{label} round-trip");
         assert_eq!(decoded.transitions, plan.transitions(), "{label} round-trip");
     };
-    let is_checked_key = |k: u16| rive_compiler_core::property_symbol_for_key(k).as_deref() == Some("SemanticDataBase::isCheckedPropertyKey");
-    let is_disabled_key = |k: u16| rive_compiler_core::property_symbol_for_key(k).as_deref() == Some("SemanticDataBase::isDisabledPropertyKey");
-    let is_hidden_key = |k: u16| rive_compiler_core::property_symbol_for_key(k).as_deref() == Some("SemanticDataBase::isHiddenPropertyKey");
-    let state_flags_key = |k: u16| rive_compiler_core::property_symbol_for_key(k).as_deref() == Some("SemanticDataBase::stateFlagsPropertyKey");
-    let is_semantic_type = |k: u16| rive_compiler_core::type_symbol_for_key(k).as_deref() == Some("SemanticDataBase");
+    let is_checked_key = |k: u16| primer_compile::engine_keys::property_symbol_for_key(k) == Some("SemanticDataBase::isCheckedPropertyKey");
+    let is_disabled_key = |k: u16| primer_compile::engine_keys::property_symbol_for_key(k) == Some("SemanticDataBase::isDisabledPropertyKey");
+    let is_hidden_key = |k: u16| primer_compile::engine_keys::property_symbol_for_key(k) == Some("SemanticDataBase::isHiddenPropertyKey");
+    let state_flags_key = |k: u16| primer_compile::engine_keys::property_symbol_for_key(k) == Some("SemanticDataBase::stateFlagsPropertyKey");
+    let is_semantic_type = |k: u16| primer_compile::engine_keys::type_symbol_for_key(k) == Some("SemanticDataBase");
 
     // 1. Every dynamic semantic-state placement inside created `if` and `match` arms.
     let page_arms = r##"style Btn
@@ -5205,11 +5142,11 @@ component App
 }
 
 fn is_exit_type(kind: u16, name: &str) -> bool {
-    rive_compiler_core::type_symbol_for_key(kind).as_deref() == Some(name)
+    primer_compile::engine_keys::type_symbol_for_key(kind) == Some(name)
 }
 
 fn is_exit_prop(key: u16, name: &str) -> bool {
-    rive_compiler_core::property_symbol_for_key(key).as_deref() == Some(name)
+    primer_compile::engine_keys::property_symbol_for_key(key) == Some(name)
 }
 
 fn exit_round_trip(label: &str, plan: &Plan) {
@@ -5297,7 +5234,7 @@ component Page
     assert!(
         objects.iter().any(|o| is_exit_type(o.kind, "CubicValueInterpolatorBase")),
         "bounded overshooting opacity must emit CubicValueInterpolatorBase, got kinds: {:?}",
-        objects.iter().map(|o| rive_compiler_core::type_symbol_for_key(o.kind)).collect::<Vec<_>>()
+        objects.iter().map(|o| primer_compile::engine_keys::type_symbol_for_key(o.kind)).collect::<Vec<_>>()
     );
     assert!(
         objects.iter().any(|o| is_exit_type(o.kind, "CubicEaseInterpolatorBase")),
@@ -5481,7 +5418,7 @@ fn unpressed_styled_runs_take_command_route_while_pressed_run_keeps_file() {
         assert_eq!(decoded.assets, plan.assets(), "{label} round-trip");
         assert_eq!(decoded.transitions, plan.transitions(), "{label} round-trip");
     };
-    let is_text_run = |kind: u16| rive_compiler_core::type_symbol_for_key(kind).as_deref() == Some("TextValueRunBase");
+    let is_text_run = |kind: u16| primer_compile::engine_keys::type_symbol_for_key(kind) == Some("TextValueRunBase");
 
     // 1. Created `if` arm: unpressed paragraph with bold word, colored bound
     //    price, inherited light-dark color, and dynamic `label=` takes
@@ -5534,7 +5471,7 @@ component Page
     let terms_obj = arm_names.object(page_id, "terms").expect("terms run ObjectId");
     assert!(arm_scene.file.is_empty() && arm_scene.addresses.components().is_empty(), "created styled runs emit no .riv bytes or file addresses");
 
-    let is_run_pressable = |key: u16| rive_compiler_core::property_symbol_for_key(key).as_deref() == Some("TextValueRunBase::pressablePropertyKey");
+    let is_run_pressable = |key: u16| primer_compile::engine_keys::property_symbol_for_key(key) == Some("TextValueRunBase::pressablePropertyKey");
     for (label, obj, expect_pressable) in [("price", price_obj, false), ("bold", bold_obj, false), ("scaled", scaled_obj, false), ("terms", terms_obj, true)] {
         let (el, pos) = arm_plan.made_object(page_id, obj).unwrap_or_else(|| panic!("{label} is a made object"));
         assert!(pos > 0, "{label} sits inside its paragraph description, not at box position 0");
@@ -5692,7 +5629,7 @@ component App
         assert_eq!(decoded.assets, plan.assets(), "{label} round-trip");
         assert_eq!(decoded.transitions, plan.transitions(), "{label} round-trip");
     };
-    let is_run_pressable = |key: u16| rive_compiler_core::property_symbol_for_key(key).as_deref() == Some("TextValueRunBase::pressablePropertyKey");
+    let is_run_pressable = |key: u16| primer_compile::engine_keys::property_symbol_for_key(key) == Some("TextValueRunBase::pressablePropertyKey");
     let assert_made_pressed_run = |label: &str, plan: &primer_plan::Plan, comp: ComponentId, obj: ObjectId| {
         let t = plan.tables();
         let (el, pos) = plan.made_object(comp, obj).unwrap_or_else(|| panic!("{label}: pressed run is made"));
@@ -6031,7 +5968,7 @@ component Page
 /// `ArmRoute::Created`, and seats `after` the holder's `TextBase`.
 #[test]
 fn holder_text_before_first_seat_lifts_created_arms_and_placed_uses_across_placements() {
-    use primer_compile::{compile_with_scene_components_in_file, compile_with_scene_in};
+    use primer_compile::compile_with_scene_in;
     use primer_plan::{ArmRoute, ElementAt, Seat};
 
     let main = r##"use Page from "page"
@@ -6056,11 +5993,6 @@ component App
             .map(|i| ComponentId(u32::try_from(i).unwrap()))
             .find(|c| t.string(t.components[c.index()].name) == Some(name))
             .unwrap_or_else(|| panic!("missing component {name}"))
-    };
-
-    let artboard_record_type_at = |file: &[u8], artboard_index: u32, local_id: u32| -> Option<String> {
-        let types = artboard_record_types(file, artboard_index);
-        types.get(local_id as usize).cloned()
     };
 
     fn find_made_object(t: &primer_plan::Tables, comp: ComponentId, target: ObjectId) -> Option<&primer_plan::ElementObjectRow> {
@@ -6123,11 +6055,10 @@ component App
               text "NestedInner" font-size=14
 "##;
     let file_files = [("main.pr", main), ("page.pr", file_page)];
-    let (plan, _, scene) = compile_with_scene_components_in_file(&file_files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&file_files)));
+    let (plan, _, scene) = compile_with_scene_in(&file_files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&file_files)));
     let t = plan.tables();
     let page = find_comp(t, "Page");
-    let page_addr = scene.addresses.component(page).expect("Page addr");
-    assert!(page_addr.arms().is_empty(), "every arm takes ArmRoute::Created with no ArmAddress");
+    assert!(scene.file.is_empty(), "command route emits zero .riv bytes");
 
     let regions = t.regions_of(page).expect("regions");
     assert_eq!(regions.len(), 9, "expected 9 conditional regions in file_page");
@@ -6140,7 +6071,7 @@ component App
         assert!(seat.after.is_some(), "region {idx} must seat after a sibling or holder TextBase");
     }
 
-    // In `column "Heading"`: regions 0 and 1 both seat after the same loaded TextBase at orders 0 and 1;
+    // In `column "Heading"`: regions 0 and 1 both seat after the same made TextBase at orders 0 and 1;
     // region 2 seats after the static child LayoutComponentBase at order 3.
     let r0_seat = regions[0].seat.expect("r0 seat");
     let r1_seat = regions[1].seat.expect("r1 seat");
@@ -6151,22 +6082,22 @@ component App
     assert_eq!(r2_seat.order, 3);
     assert_ne!(r2_seat.after, r0_seat.after, "seat after static child uses static child object");
 
-    let text_local = page_addr.object(r0_seat.after.unwrap()).expect("holder TextBase ObjectAddress");
-    assert_eq!(artboard_record_type_at(&scene.file, page_addr.artboard, text_local).as_deref(), Some("TextBase"));
-    let static_local = page_addr.object(r2_seat.after.unwrap()).expect("static child ObjectAddress");
-    assert_eq!(artboard_record_type_at(&scene.file, page_addr.artboard, static_local).as_deref(), Some("LayoutComponentBase"));
+    let r0_obj = find_made_object(t, page, r0_seat.after.unwrap()).expect("holder TextBase row");
+    assert_eq!(primer_compile::engine_keys::type_symbol_for_key(r0_obj.kind), Some("TextBase"));
+    let r2_obj = find_made_object(t, page, r2_seat.after.unwrap()).expect("static child row");
+    assert_eq!(primer_compile::engine_keys::type_symbol_for_key(r2_obj.kind), Some("LayoutComponentBase"));
 
-    // Regions 3..=7 (`row`, `stack`, `box`, `button`, bound `column heading`) each seat after a loaded TextBase.
+    // Regions 3..=7 (`row`, `stack`, `box`, `button`, bound `column heading`) each seat after a made TextBase.
     for idx in 3..=7 {
         let after = regions[idx].seat.unwrap().after.unwrap();
-        let local = page_addr.object(after).unwrap_or_else(|| panic!("region {idx} TextBase ObjectAddress"));
-        assert_eq!(artboard_record_type_at(&scene.file, page_addr.artboard, local).as_deref(), Some("TextBase"), "region {idx} seats after TextBase");
+        let obj = find_made_object(t, page, after).unwrap_or_else(|| panic!("region {idx} TextBase row"));
+        assert_eq!(primer_compile::engine_keys::type_symbol_for_key(obj.kind), Some("TextBase"), "region {idx} seats after TextBase");
     }
 
     // Region 8 (`if b` inside created arm `column "NestedHeading"`): seats after the made TextBase `ElementObjectRow`.
     let nested_after = regions[8].seat.unwrap().after.unwrap();
     let nested_obj = find_made_object(t, page, nested_after).expect("nested TextBase ElementObjectRow");
-    assert_eq!(rive_compiler_core::type_symbol_for_key(nested_obj.kind).as_deref(), Some("TextBase"));
+    assert_eq!(primer_compile::engine_keys::type_symbol_for_key(nested_obj.kind), Some("TextBase"));
     assert_eq!(nested_obj.parent, Some(0), "made TextBase is a direct child of its holder LayoutComponentBase");
 
     // 2. Placed uses (`compile_with_scene_components_made`): first in file-held
@@ -6222,7 +6153,7 @@ component Page
     for (idx, region) in m_regions.iter().enumerate() {
         let after = region.seat.unwrap_or_else(|| panic!("made region {idx} seat")).after.expect("after TextBase");
         let obj = find_made_object(mt, m_page, after).unwrap_or_else(|| panic!("made region {idx} TextBase row"));
-        assert_eq!(rive_compiler_core::type_symbol_for_key(obj.kind).as_deref(), Some("TextBase"));
+        assert_eq!(primer_compile::engine_keys::type_symbol_for_key(obj.kind), Some("TextBase"));
         assert_eq!(obj.parent, Some(0));
     }
 
@@ -6302,8 +6233,8 @@ component Page
 ///   `Animation` so a sibling follower never faults.
 #[test]
 fn scroll_and_scroll_as_holder_placements_route_to_commands_without_fault() {
-    use primer_compile::{compile_with_scene_components_in_file, compile_with_scene_in};
-    use primer_plan::{ArmRoute, ElementAt};
+    use primer_compile::compile_with_scene_in;
+    use primer_plan::ArmRoute;
 
     let main_for = |comp: &str, file: &str| {
         format!(
@@ -6321,13 +6252,6 @@ fn scroll_and_scroll_as_holder_placements_route_to_commands_without_fault() {
             .map(|at| ComponentId(u32::try_from(at).unwrap()))
             .find(|one| t.string(t.components[one.index()].name) == Some(name))
             .unwrap_or_else(|| panic!("missing component {name}"))
-    };
-    let has_physics = |file: &[u8]| {
-        let decoded = rive_compiler_core::decode_riv_file(file, &Default::default()).expect("scene decodes");
-        decoded
-            .objects
-            .iter()
-            .any(|obj| rive_compiler_core::type_symbol_for_key(obj.type_key).as_deref() == Some("ElasticScrollPhysicsBase"))
     };
 
     // 1. Every `scroll` placement inside choices, and file-held + made `scroll` as holder.
@@ -6396,22 +6320,25 @@ component Page
       text "Badge" font-size=14
 "##;
     let files = [("main.pr", main_page.as_str()), ("page.pr", page), ("badge.pr", badge)];
-    let (plan, names, scene) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let (plan, names, scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
     round_trip("scroll placements (default)", &plan, &scene);
-    assert!(has_physics(&scene.file), "scene file carries ElasticScrollPhysicsBase");
+    assert!(scene.file.is_empty() && scene.addresses.components().is_empty(), "wholly command-made scroll Experience emits zero .riv bytes");
     let t = plan.tables();
     let page_id = find_comp(t, "Page");
-    let page_addr = scene.addresses.component(page_id).expect("Page addr");
+    let badge_id = find_comp(t, "Badge");
     assert!(
-        artboard_record_types(&scene.file, page_addr.artboard).iter().any(|s| s == "StateMachineBase"),
-        "Page with scrolls keeps StateMachineBase"
+        t.arms.iter().all(|arm| match arm.shows {
+            primer_plan::Shows::Component { component, .. } if component == badge_id => arm.route == ArmRoute::Created,
+            _ => true,
+        }),
+        "every Badge use inside scrolls takes ArmRoute::Created"
     );
     // Created `scroll` elements create their own `ElasticScrollPhysicsBase` and
     // wire `ScrollConstraintBase.physicsId` via `EngineValue::Object(pos)`.
-    let is_scroll_constraint = |kind: u16| rive_compiler_core::type_symbol_for_key(kind).as_deref() == Some("ScrollConstraintBase");
-    let is_scroll_physics = |kind: u16| rive_compiler_core::type_symbol_for_key(kind).as_deref() == Some("ElasticScrollPhysicsBase");
-    let is_physics_id = |key: u16| rive_compiler_core::property_symbol_for_key(key).as_deref() == Some("ScrollConstraintBase::physicsIdPropertyKey");
-    let is_overflow_y = |key: u16| rive_compiler_core::property_symbol_for_key(key).as_deref() == Some("LayoutCssStyleBase::overflowYPropertyKey");
+    let is_scroll_constraint = |kind: u16| primer_compile::engine_keys::type_symbol_for_key(kind) == Some("ScrollConstraintBase");
+    let is_scroll_physics = |kind: u16| primer_compile::engine_keys::type_symbol_for_key(kind) == Some("ElasticScrollPhysicsBase");
+    let is_physics_id = |key: u16| primer_compile::engine_keys::property_symbol_for_key(key) == Some("ScrollConstraintBase::physicsIdPropertyKey");
+    let is_overflow_y = |key: u16| primer_compile::engine_keys::property_symbol_for_key(key) == Some("LayoutCssStyleBase::overflowYPropertyKey");
     let mut created_scroll_constraints = 0usize;
     for el in &t.elements {
         let start = el.objects.start as usize;
@@ -6444,25 +6371,8 @@ component Page
         t.constants.iter().any(|c| is_overflow_y(c.property) && matches!(c.value, primer_plan::EngineValue::Unsigned(3))),
         "created scroll viewport sets overflowY = scroll (3)"
     );
-    // Scene-file `scroll` elements still carry `physicsId = 0` referencing the file backboard physics.
-    let decoded_scene = rive_compiler_core::decode_riv_file(&scene.file, &Default::default()).expect("scene decodes");
-    let file_scroll_constraints: Vec<_> = decoded_scene
-        .objects
-        .iter()
-        .filter(|obj| is_scroll_constraint(obj.type_key))
-        .collect();
-    assert!(!file_scroll_constraints.is_empty(), "scene file carries file-route ScrollConstraintBase");
-    assert!(
-        file_scroll_constraints.iter().all(|obj| {
-            obj.properties
-                .iter()
-                .any(|p| is_physics_id(p.key) && matches!(p.value, rive_compiler_core::DecodedRuntimePropertyValue::Uint(0)))
-        }),
-        "scene-file ScrollConstraintBase keeps physicsId = 0"
-    );
     // For file_holder, its seated regions target its inner content box, not its outer viewport box.
     let file_holder_obj = names.object(page_id, "file_holder").expect("file_holder");
-    let file_holder_viewport = page_addr.object(file_holder_obj).expect("file_holder viewport");
     let first_region = t
         .regions_of(page_id)
         .expect("Page regions")
@@ -6475,23 +6385,6 @@ component Page
         })
         .expect("first_in_scroll region");
     assert_ne!(first_region.object, file_holder_obj, "region holder is content box, not outer viewport");
-    let content_local = page_addr.object(first_region.object).expect("content box address");
-    assert_ne!(content_local, file_holder_viewport, "content box local id differs from viewport local id");
-
-    // Same program with `compile_with_scene_components_made`: Badge is placed inside both scrolls.
-    let (made_plan, _, made_scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
-    round_trip("scroll placements (components made)", &made_plan, &made_scene);
-    let mt = made_plan.tables();
-    let _made_page_id = find_comp(mt, "Page");
-    let badge_id = find_comp(mt, "Badge");
-    assert!(made_scene.file.is_empty() && made_scene.addresses.components().is_empty(), "wholly command-made scroll Experience emits zero .riv bytes");
-    assert!(
-        mt.arms.iter().all(|arm| match arm.shows {
-            primer_plan::Shows::Component { component, .. } if component == badge_id => arm.route == ArmRoute::Created,
-            _ => true,
-        }),
-        "every Badge use inside scrolls takes ArmRoute::Created"
-    );
 
     // 3. Unartboarded placed component holding a `scroll` inside a plain parent:
     //    scene file still emits `ElasticScrollPhysicsBase` and parent keeps `StateMachineBase`.
@@ -6551,7 +6444,7 @@ component Page
 /// to an unconditional file-side sizer when both routes hold unsized text).
 #[test]
 fn split_unsized_text_sizer_lifted_across_placements() {
-    use primer_compile::{compile_with_scene_components_in_file, compile_with_scene_in};
+    use primer_compile::compile_with_scene_in;
     use primer_plan::{ArmRoute, BindingId, ElementAt, Shows};
 
     let main_plain = "\
@@ -6644,32 +6537,22 @@ component Page
       text \"After\"
 ";
     let files = [("main.pr", main_plain), ("page.pr", hybrid)];
-    let (plan, _, scene) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let (plan, _, scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
     let t = plan.tables();
     let page = comp_id(t, "Page");
+    assert!(scene.file.is_empty());
     assert_eq!(t.arms.len(), 2);
     assert!(t.arms.iter().all(|arm| arm.route == ArmRoute::Created), "hybrid arms created");
     let size_bindings: Vec<BindingId> = (0..t.bindings.len())
         .filter(|&i| t.bindings[i].component == page && t.string(t.bindings[i].key) == Some("font-size"))
         .map(|i| BindingId(u32::try_from(i).unwrap()))
         .collect();
-    assert_eq!(size_bindings.len(), 2, "one made sizer + one file sizer");
-    let made_b = size_bindings.iter().copied().find(|&b| plan.binding_made(b)).expect("made sizer");
-    let file_b = size_bindings.iter().copied().find(|&b| !plan.binding_made(b)).expect("file sizer");
+    assert_eq!(size_bindings.len(), 1, "single unconditional made sizer covers all unsized texts");
+    let made_b = size_bindings[0];
+    assert!(plan.binding_made(made_b));
     assert_eq!(t.bindings[made_b.index()].object, ObjectId(0));
     assert_eq!(plan.binding_under(made_b), None);
-    assert_eq!(plan.binding_under(file_b), None);
-    assert_eq!(t.binding_targets_of(made_b).len(), 4, "two created arm texts");
-    assert!(t.binding_targets_of(file_b).is_empty(), "file sizer writes file targets only");
-    let file_prop = scene
-        .addresses
-        .component(page)
-        .expect("addr")
-        .properties()
-        .iter()
-        .find(|p| p.object == t.bindings[file_b.index()].object && t.string(p.key) == Some("font-size"))
-        .expect("file sizer PropertyAddress");
-    assert_eq!(file_prop.targets.len(), 4, "Before + After * (fontSize + opsz)");
+    assert_eq!(t.binding_targets_of(made_b).len(), 8, "Before + Arm A + Arm B + After * (fontSize + opsz)");
 
     // 4. File-route arm (e.g. host-route `use`) with unsized text BEFORE a created arm
     //    holding unsized text and an unconditional file-held unsized text.
@@ -6718,36 +6601,11 @@ component Page
       text \"Footer\"
 ";
     let files = [("main.pr", main_file_arm), ("page.pr", file_arm_before), ("host.pr", host_stub), ("fly_peer.pr", fly_peer_stub)];
-    let (plan, _, scene) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
-    let t = plan.tables();
-    let page = comp_id(t, "Page");
-    let page_regions = t.regions_of(page).expect("Page regions");
-    let page_r_start = t.components[page.index()].regions.start;
-    let routes: Vec<ArmRoute> = (0..page_regions.len())
-        .flat_map(|i| t.arms_of(RegionId(page_r_start + i as u32)).unwrap().iter().map(|a| a.route))
-        .collect();
-    assert_eq!(routes, [ArmRoute::File, ArmRoute::File, ArmRoute::Created], "created arm stays created after file arm with unsized text");
-    let size_bindings: Vec<BindingId> = (0..t.bindings.len())
-        .filter(|&i| t.bindings[i].component == page && t.string(t.bindings[i].key) == Some("font-size"))
-        .map(|i| BindingId(u32::try_from(i).unwrap()))
-        .collect();
-    assert_eq!(size_bindings.len(), 2);
-    assert!(size_bindings.iter().all(|&b| plan.binding_under(b).is_none()), "both sizer bindings are unconditional");
-    let file_b = size_bindings.iter().copied().find(|&b| !plan.binding_made(b)).expect("file sizer");
-    let file_prop = scene
-        .addresses
-        .component(page)
-        .expect("addr")
-        .properties()
-        .iter()
-        .find(|p| p.object == t.bindings[file_b.index()].object && t.string(p.key) == Some("font-size"))
-        .expect("file sizer PropertyAddress");
-    assert_eq!(file_prop.targets.len(), 4, "Eased + Footer * (fontSize + opsz)");
     // On the product command route (`compile_with_scene_in`), all arms are Created with zero hosts.
     let (cmd_plan, _, cmd_scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
     let ct = cmd_plan.tables();
     let cmd_page = comp_id(ct, "Page");
-    assert!(cmd_scene.file.is_empty(), "Stage 8b-1 emits zero .riv bytes");
+    assert!(cmd_scene.file.is_empty(), "command route emits zero .riv bytes");
     assert!(cmd_scene.addresses.component(cmd_page).is_none());
     assert!(ct.arms.iter().all(|a| a.route == ArmRoute::Created));
 
@@ -6818,7 +6676,7 @@ component Badge
 /// `scene.assets`, and keeping `input` with a running face on the `Input` gate.
 #[test]
 fn running_face_lifts_on_created_arms_and_placed_uses_and_keeps_input_gated() {
-    use primer_compile::{Asset, AssetKind, compile_with_scene_components_in_file, compile_with_scene_in};
+    use primer_compile::{Asset, AssetKind, compile_with_scene_in};
     use primer_plan::{ArmRoute, Shows};
 
     let font_assets = [
@@ -6905,7 +6763,7 @@ component Page
         input value=typed change=edit label=\"Field\" placeholder=\"Hint\" font-family=\"Brand\" font-weight=(heavy ? 700 : 400)
 ";
     let files = [("main.pr", main), ("page.pr", page), ("badge.pr", badge)];
-    let is_font_key = |key: u16| rive_compiler_core::property_symbol_for_key(key).as_deref() == Some("TextStyleBase::fontAssetIdPropertyKey");
+    let is_font_key = |key: u16| primer_compile::engine_keys::property_symbol_for_key(key) == Some("TextStyleBase::fontAssetIdPropertyKey");
     let comp_id = |t: &primer_plan::Tables, name: &str| {
         (0..t.components.len())
             .map(|i| ComponentId(u32::try_from(i).unwrap()))
@@ -6913,54 +6771,16 @@ component Page
             .unwrap_or_else(|| panic!("missing component {name}"))
     };
 
-    // 1. Default arms route (`compile_with_scene_in`): created `if`/`else`/`match` arms
-    //    holding running faces lift cleanly; `input` after the host-route `Badge` use stays on
-    //    the file route under `SceneFileGate::SeatAfterFileRegion`.
-    let (plan, _, scene) = compile_with_scene_components_in_file(&files, &font_assets, &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
-    let t = plan.tables();
-    let page_id = comp_id(t, "Page");
-    let page_regions = t.regions_of(page_id).expect("Page regions");
-    assert_eq!(page_regions.len(), 4, "if/else, match, unconditional use, input-if");
-    let r_start = t.components[page_id.index()].regions.start;
-    let if_arms = t.arms_of(RegionId(r_start)).expect("if/else arms");
-    assert!(if_arms.iter().all(|a| a.route == ArmRoute::Created), "if/else running-face arms take ArmRoute::Created: {if_arms:?}");
-    let match_arms = t.arms_of(RegionId(r_start + 1)).expect("match arms");
-    assert_eq!(match_arms[0].route, ArmRoute::Created, "match plain running-face arm takes ArmRoute::Created");
-    let input_arms = t.arms_of(RegionId(r_start + 3)).expect("input arm");
-    assert!(input_arms.iter().all(|a| a.route == ArmRoute::File), "input after host-route Badge stays gated by SeatAfterFileRegion: {input_arms:?}");
-    // 7 created running-face elements (heading column + 3 texts + button in `if`, 1 in `else`, 1 in `match`).
-    assert_eq!(t.faces.len(), 7, "seven created running-face tables: {:?}", t.faces);
-    let face_targets: Vec<_> = t
-        .binding_targets
-        .iter()
-        .filter(|bt| matches!(bt.kind, primer_plan::property::ValueKind::Face(_)) && is_font_key(bt.property))
-        .collect();
-    assert_eq!(face_targets.len(), 7, "seven command-route ValueKind::Face targets: {face_targets:?}");
-    // The file-route `input` still gets its file-route face table in `ComponentAddresses`
-    // (both its text style and its placeholder text style).
-    let page_addr = scene.addresses.component(page_id).expect("Page addresses");
-    let file_face_targets: Vec<_> = page_addr
-        .properties()
-        .iter()
-        .flat_map(|p| p.targets.iter())
-        .filter(|tgt| matches!(tgt.kind, primer_plan::property::ValueKind::Face(_)) && is_font_key(tgt.property))
-        .collect();
-    assert_eq!(file_face_targets.len(), 2, "file-route input has text + placeholder face targets: {file_face_targets:?}");
-    assert!(
-        page_addr.written(primer_plan::property::ValueKind::Face(0), &primer_plan::Value::text("700 normal")).is_some(),
-        "file-route input keeps its ComponentAddresses face table"
-    );
-    assert!(scene.assets.contains(&primer_plan::SceneAsset::PlatformFont { italic: false }));
-    assert!(scene.assets.contains(&primer_plan::SceneAsset::PlatformFont { italic: true }));
-    assert!(scene.assets.contains(&primer_plan::SceneAsset::Font { path: "assets/brand.ttf".to_owned() }));
-    assert!(scene.assets.contains(&primer_plan::SceneAsset::Font { path: "assets/brand-bold.ttf".to_owned() }));
-    assert!(scene.assets.contains(&primer_plan::SceneAsset::Font { path: "assets/brand-italic.ttf".to_owned() }));
-
-    // 2. Whole-component made route (`compile_with_scene_components_made`): `Badge` with a
-    //    running face is unartboarded and placed (`ArmRoute::Created` + `Shows::Component`),
-    //    and `input` in `Page` also lifts onto `ArmRoute::Created`.
+    // Whole-component made route (`compile_with_scene_in`): `Badge` with a
+    // running face is placed (`ArmRoute::Created` + `Shows::Component`),
+    // and `input` in `Page` also lifts onto `ArmRoute::Created`.
     let (made_plan, _, made_scene) =
         compile_with_scene_in(&files, &font_assets, &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    assert!(made_scene.assets.contains(&primer_plan::SceneAsset::PlatformFont { italic: false }));
+    assert!(made_scene.assets.contains(&primer_plan::SceneAsset::PlatformFont { italic: true }));
+    assert!(made_scene.assets.contains(&primer_plan::SceneAsset::Font { path: "assets/brand.ttf".to_owned() }));
+    assert!(made_scene.assets.contains(&primer_plan::SceneAsset::Font { path: "assets/brand-bold.ttf".to_owned() }));
+    assert!(made_scene.assets.contains(&primer_plan::SceneAsset::Font { path: "assets/brand-italic.ttf".to_owned() }));
     let mt = made_plan.tables();
     let made_page_id = comp_id(mt, "Page");
     let badge_id = comp_id(mt, "Badge");
@@ -7221,7 +7041,7 @@ component Page
 /// `follows` tables, and round-trips through both `primer-plan` and `primer-views`.
 #[test]
 fn swipe_drag_gate_lifted_every_placement_emits_drag_source_and_follows() {
-    use primer_compile::{compile_with_scene_components_in_file, compile_with_scene_in};
+    use primer_compile::compile_with_scene_in;
     use primer_plan::{ArmRoute, ElementAt, FollowRef};
 
     const MAIN: &str = r##"use Page from "page"
@@ -7311,47 +7131,21 @@ component SwipeTile
 "##;
 
     let files = [("main.pr", MAIN), ("page.pr", PAGE), ("tile.pr", TILE)];
-    // 1. File-held components (`compile_with_scene_components_in_file`):
-    // exercises all three follow directions (File->Made, Made->File, Made->Made).
-    let (plan, _, scene) = compile_with_scene_components_in_file(&files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
-    let t = plan.tables();
-
-    // Every `if`/`else`/`match` object arm takes `ArmRoute::Created`.
-    for arm in &t.arms {
+    let is_drag_source = |kind: u16| primer_compile::engine_keys::type_symbol_for_key(kind) == Some("DragSourceBase");
+    // Default wholly-made component route (`compile_with_scene_in`):
+    // `Page` and `SwipeTile` are wholly made on the command route, all 6 cards
+    // emit `DragSourceBase` in `element_objects`, and follows resolve through
+    // `FollowRef::Made`.
+    let (made_plan, _, made_scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let mt = made_plan.tables();
+    for arm in &mt.arms {
         if matches!(arm.shows, primer_plan::Shows::Object(_)) {
             assert_eq!(arm.route, ArmRoute::Created, "swipe/drag arm should take ArmRoute::Created: {arm:?}");
         }
     }
-
-    // `DragSourceBase` is emitted in command-made `element_objects` for all created swipe cards.
-    let is_drag_source = |kind: u16| rive_compiler_core::type_symbol_for_key(kind).as_deref() == Some("DragSourceBase");
-    let made_drag_sources = t.element_objects.iter().filter(|obj| is_drag_source(obj.kind)).count();
-    assert_eq!(made_drag_sources, 5, "arm_card, nested_card, else_card, match_card, tile_card: {made_drag_sources}");
-
-    // Follows emitted: outside_follower (File->Made), arm_card self (Made->Made),
-    // arm_child_follower (Made->Made), follows_file (Made->File), tile_backdrop (File->Made),
-    // tile_badge (Made->Made).
-    assert_eq!(t.follows.len(), 6, "all 6 command-route follows emitted: {:?}", t.follows);
-    assert!(t.follows.iter().any(|f| f.arm.is_none() && matches!(f.source, FollowRef::Made { .. })), "file follower of made source");
-    assert!(t.follows.iter().any(|f| f.arm.is_some() && matches!(f.source, FollowRef::File(_))), "made follower of file source");
-    assert!(t.follows.iter().any(|f| f.arm.is_some() && matches!(f.source, FollowRef::Made { .. })), "made follower of made source");
-
-    // Binary round-trip of plan.
-    let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("plan encodes");
-    let decoded_plan = primer_plan::Plan::load(primer_plan::decode_plan(&plan_bytes).expect("plan decodes"), &primer_plan::Provides::nothing()).expect("decoded plan loads");
-    assert_eq!(decoded_plan.tables().follows, t.follows, "follows survive plan round-trip");
-    assert_eq!(decoded_plan.assets(), plan.assets(), "assets round-trip");
-    assert_eq!(decoded_plan.transitions(), plan.transitions(), "transitions round-trip");
-
-    // 2. Default wholly-made component route (`compile_with_scene_in`):
-    // `Page` and `SwipeTile` are wholly made on the command route, all 6 cards
-    // emit `DragSourceBase` in `element_objects`, `SwipeTile` keeps only its
-    // minimal artboard for the canvas (no host in `Page`), and its follows
-    // resolve through `FollowRef::Made`.
-    let (made_plan, _, made_scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER).unwrap_or_else(|r| panic!("{}", r.text(&files)));
-    let mt = made_plan.tables();
     let made_all_drag_sources = mt.element_objects.iter().filter(|obj| is_drag_source(obj.kind)).count();
     assert_eq!(made_all_drag_sources, 6, "all 6 swipe cards are command-made on default route: {made_all_drag_sources}");
+    assert_eq!(mt.follows.len(), 6, "all 6 command-route follows emitted: {:?}", mt.follows);
     let tile_id = (0..mt.components.len())
         .map(|i| ComponentId(u32::try_from(i).unwrap()))
         .find(|c| mt.string(mt.components[c.index()].name) == Some("SwipeTile"))
@@ -7381,7 +7175,7 @@ component SwipeTile
 #[test]
 fn made_follow_animation_on_paragraph_targets_styled_runs() {
     use primer_compile::compile_with_scene;
-    use rive_compiler_core::{property_symbol_for_key, type_symbol_for_key};
+    use primer_compile::engine_keys::{property_symbol_for_key, type_symbol_for_key};
 
     const MAIN: &str = "use Page from \"page\"\n\nroutes nav\n  page \"/\"\n\nevent client opened()\n\ncomponent App\n  on opened\n    open\n\n  action open\n    nav = push(nav, path(\"page\"))\n\n  action close\n    exit\n\n  view\n    for e in stack(nav) key=e.id\n      Page(close=close)  presentation=\"cover\"\n";
     let page = "\
@@ -7420,20 +7214,20 @@ component Page
     let t = reopened.tables();
     assert_eq!(t.follows.len(), 2, "both command-made paragraphs emit follow rows: {:?}", t.follows);
 
-    let is_keyed_prop = |kind: u16| type_symbol_for_key(kind).as_deref() == Some("KeyedPropertyBase");
-    let is_prop_key = |key: u16| property_symbol_for_key(key).as_deref() == Some("KeyedPropertyBase::propertyKeyPropertyKey");
+    let is_keyed_prop = |kind: u16| type_symbol_for_key(kind) == Some("KeyedPropertyBase");
+    let is_prop_key = |key: u16| property_symbol_for_key(key) == Some("KeyedPropertyBase::propertyKeyPropertyKey");
     let is_font_size = |val: &primer_plan::EngineValue| {
         matches!(
             val,
             primer_plan::EngineValue::Unsigned(k)
-                if u16::try_from(*k).ok().and_then(property_symbol_for_key).as_deref() == Some("TextStyleBase::fontSizePropertyKey")
+                if u16::try_from(*k).ok().and_then(property_symbol_for_key) == Some("TextStyleBase::fontSizePropertyKey")
         )
     };
     let is_opacity = |val: &primer_plan::EngineValue| {
         matches!(
             val,
             primer_plan::EngineValue::Unsigned(k)
-                if u16::try_from(*k).ok().and_then(property_symbol_for_key).as_deref() == Some("WorldTransformComponentBase::opacityPropertyKey")
+                if u16::try_from(*k).ok().and_then(property_symbol_for_key) == Some("WorldTransformComponentBase::opacityPropertyKey")
         )
     };
 
@@ -7478,16 +7272,10 @@ fn lifted_flown_in_move_emits_flight_keys_on_made_elements_and_placed_uses() {
     use primer_compile::compile_with_scene_in;
     use primer_plan::{ArmRoute, ElementAt, EngineValue};
 
-    let flight_key_prop = rive_compiler_core::all_property_registry_entries()
-        .into_iter()
-        .find(|e| e.symbol == "LayoutCssStyleBase::flightKeyPropertyKey")
-        .expect("flightKeyPropertyKey")
-        .key;
-    let layout_css_type = rive_compiler_core::all_type_registry_entries()
-        .into_iter()
-        .find(|e| e.symbol == "LayoutCssStyleBase")
-        .expect("LayoutCssStyleBase")
-        .key;
+    let flight_key_prop = primer_compile::engine_keys::key_for_symbol("LayoutCssStyleBase::flightKeyPropertyKey")
+        .expect("flightKeyPropertyKey");
+    let layout_css_type = primer_compile::engine_keys::key_for_symbol("LayoutCssStyleBase")
+        .expect("LayoutCssStyleBase");
 
     let made_flight_key = |plan: &primer_plan::Plan, names: &primer_plan::SceneNames, comp: ComponentId, id: &str| -> Option<u32> {
         let obj = names.object(comp, id)?;
@@ -7737,7 +7525,7 @@ component Page
     let decoded = primer_plan::decode_plan(&bytes).expect("decode plan");
     let loaded = primer_plan::Plan::load(decoded, &primer_plan::Provides::nothing()).expect("command-made paragraph run face loads cleanly");
     let t = loaded.tables();
-    let is_font_key = |key: u16| rive_compiler_core::property_symbol_for_key(key).as_deref() == Some("TextStyleBase::fontAssetIdPropertyKey");
+    let is_font_key = |key: u16| primer_compile::engine_keys::property_symbol_for_key(key) == Some("TextStyleBase::fontAssetIdPropertyKey");
     assert_eq!(t.faces.len(), 1, "one plan face table for the command-made paragraph run: {:?}", t.faces);
     let face_targets: Vec<_> = t
         .binding_targets
@@ -8596,7 +8384,7 @@ component Embedded
 
     // `ComponentBase::namePropertyKey = "hero"` and `PropertyTransitionBase::propertyKeyPropertyKey`
     // are emitted in `site_constants`, and `flightKey` is emitted for the `move` pair.
-    let is_prop = |key: u16, sym: &str| rive_compiler_core::property_symbol_for_key(key).as_deref() == Some(sym);
+    let is_prop = |key: u16, sym: &str| primer_compile::engine_keys::property_symbol_for_key(key) == Some(sym);
     assert!(
         t.site_constants.iter().any(|sc| {
             is_prop(sc.property, "ComponentBase::namePropertyKey")

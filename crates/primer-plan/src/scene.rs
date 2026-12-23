@@ -168,9 +168,9 @@ pub struct SharedElementRow {
     pub target: SharedElementTarget,
     pub key: SharedElementKey,
     pub size_mode: FlightSizeMode,
-    /// Output of `rive_compiler_core::flight_rules::solid(&copy)`.
+    /// Output of `nuxie_scene_compiler::flight_rules::solid(&copy)`.
     pub solid: bool,
-    /// Output of `rive_compiler_core::flight_rules::outline(&copy)`:
+    /// Output of `nuxie_scene_compiler::flight_rules::outline(&copy)`:
     /// finite non-negative `[tl, tr, br, bl]` corner radii in points when
     /// `size_mode == FlightSizeMode::Layout` and every corner is plain.
     pub plain_corners: Option<[f32; 4]>,
