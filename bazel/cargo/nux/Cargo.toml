@@ -34,7 +34,6 @@ path = "lib.rs"
 "nux-render-api" = { "path" = "../nux-render-api" }
 "nux-renderer" = { "path" = "../nux-renderer", "optional" = true, "default-features" = false }
 "nux-runtime" = { "path" = "../nux-runtime", "default-features" = false }
-"nux-schema" = { "path" = "../nux-schema", "default-features" = false }
 "nux-scripting" = { "path" = "../nux-scripting", "optional" = true, "default-features" = false }
 "sha2" = { "version" = "0.10" }
 

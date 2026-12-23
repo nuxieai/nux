@@ -29,7 +29,6 @@ nux-kernels = { path = "../nux-kernels" }
 nux-luau-vm = { path = "../nux-luau-vm", optional = true }
 nux-model3d = { path = "../nux-model3d", default-features = false }
 nux-render-api = { path = "../nux-render-api" }
-nux-schema = { path = "../nux-schema", default-features = false }
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }
 
 [dev-dependencies]
@@ -38,6 +37,7 @@ nux-luau-bytecode = { path = "../nux-luau-bytecode" }
 nux-luau-common = { path = "../nux-luau-common" }
 nux-luau-compiler = { path = "../nux-luau-compiler" }
 nux-ore-metal = { path = "../nux-ore-metal" }
+nux-schema = { path = "../nux-schema", default-features = false }
 
 [lints]
 workspace = true

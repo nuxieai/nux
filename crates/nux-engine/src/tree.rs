@@ -6,7 +6,7 @@
 
 use crate::id::{CommandId, NodeId, NodeIdx, StackingCtxId};
 
-/// Compact node kind classification derived from `nux_schema`.
+/// Compact node kind classification derived from schema type keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum NodeKind {
@@ -83,174 +83,76 @@ impl NodeKind {
     /// Classify a schema type key into a compact [`NodeKind`].
     pub fn from_schema_type_key(type_key: u16) -> Option<Self> {
         match type_key {
-            1 => return Some(Self::Root),
-            2 => return Some(Self::Node),
-            3 => return Some(Self::Shape),
-            4 | 7 | 8 | 12 | 15 | 16 | 51 | 52 | 619 | 620 => return Some(Self::Path),
-            5 | 6 | 14 | 34 | 35 | 36 => return Some(Self::PathVertex),
-            17 | 22 => return Some(Self::Gradient),
-            18 => return Some(Self::PaintColor),
-            19 => return Some(Self::GradientStop),
-            20 | 21 | 24 => return Some(Self::Paint),
-            40 | 41 => return Some(Self::Bone),
-            42 => return Some(Self::Clip),
-            43 => return Some(Self::Skin),
-            44 => return Some(Self::Tendon),
-            45 | 46 => return Some(Self::Weight),
-            47 => return Some(Self::TrimPath),
-            81 | 83 => return Some(Self::Constraint),
-            100 => return Some(Self::Image),
-            134 => return Some(Self::Text),
-            135 => return Some(Self::TextRun),
-            144 => return Some(Self::TextStyleAxis),
-            158 => return Some(Self::TextModifierRange),
-            159 => return Some(Self::TextModifierGroup),
-            164 => return Some(Self::TextStyleFeature),
-            409 => return Some(Self::Box),
-            420 => return Some(Self::LayoutStyle),
-            506 => return Some(Self::DashPath),
-            507 => return Some(Self::Dash),
-            520 | 60007 => return Some(Self::DraggableConstraint),
-            521 => return Some(Self::ScrollConstraint),
-            524 | 525 => return Some(Self::ScrollPhysics),
-            533 => return Some(Self::Feather),
-            569 => return Some(Self::TextInput),
-            571 => return Some(Self::TextInputCursor),
-            572 => return Some(Self::TextInputText),
-            573 => return Some(Self::TextStyle),
-            574 => return Some(Self::TextInputSelection),
-            603 => return Some(Self::ScriptedDrawable),
+            1 => Some(Self::Root),
+            2 => Some(Self::Node),
+            3 => Some(Self::Shape),
+            4 | 7 | 8 | 12 | 15 | 16 | 51 | 52 | 619 | 620 => Some(Self::Path),
+            5 | 6 | 14 | 34 | 35 | 36 => Some(Self::PathVertex),
+            17 | 22 => Some(Self::Gradient),
+            18 => Some(Self::PaintColor),
+            19 => Some(Self::GradientStop),
+            20 | 21 | 24 => Some(Self::Paint),
+            40 | 41 => Some(Self::Bone),
+            42 => Some(Self::Clip),
+            43 => Some(Self::Skin),
+            44 => Some(Self::Tendon),
+            45 | 46 => Some(Self::Weight),
+            47 => Some(Self::TrimPath),
+            81 | 83 => Some(Self::Constraint),
+            100 => Some(Self::Image),
+            134 => Some(Self::Text),
+            135 => Some(Self::TextRun),
+            144 => Some(Self::TextStyleAxis),
+            158 => Some(Self::TextModifierRange),
+            159 => Some(Self::TextModifierGroup),
+            164 => Some(Self::TextStyleFeature),
+            409 => Some(Self::Box),
+            420 => Some(Self::LayoutStyle),
+            506 => Some(Self::DashPath),
+            507 => Some(Self::Dash),
+            520 | 60007 => Some(Self::DraggableConstraint),
+            521 => Some(Self::ScrollConstraint),
+            524 | 525 => Some(Self::ScrollPhysics),
+            533 => Some(Self::Feather),
+            569 => Some(Self::TextInput),
+            571 => Some(Self::TextInputCursor),
+            572 => Some(Self::TextInputText),
+            573 => Some(Self::TextStyle),
+            574 => Some(Self::TextInputSelection),
+            603 => Some(Self::ScriptedDrawable),
             611 | 618 | 621 | 626 | 627 | 631 | 60008 | 60009 | 63102 | 63103 => {
-                return Some(Self::ScriptInput);
+                Some(Self::ScriptInput)
             }
-            637 => return Some(Self::ScriptedLayout),
-            640 => return Some(Self::ScriptedPathEffect),
-            647 => return Some(Self::ScriptedTransition),
-            653 => return Some(Self::FocusData),
-            668 => return Some(Self::SemanticData),
-            972 => return Some(Self::ScriptedInterpolator),
-            1039 => return Some(Self::ComponentOrigin),
-            1066 => return Some(Self::LayoutParticipant),
-            60001 => return Some(Self::Video),
-            60002 => return Some(Self::TextDecoration),
-            60005 => return Some(Self::PropertyTransition),
-            nux_kernels::css_layout::keys::LAYOUT_CSS_STYLE => return Some(Self::CssStyle),
-            nux_kernels::css_layout::keys::BOX_BORDER => return Some(Self::BoxBorder),
-            nux_kernels::css_layout::keys::BOX_GRADIENT => return Some(Self::BoxGradient),
-            nux_kernels::css_layout::keys::BOX_SHADOW => return Some(Self::BoxShadow),
-            61005 => return Some(Self::TextCssText),
-            61006 => return Some(Self::BoxFilter),
-            62001 => return Some(Self::LiveStep),
-            62002 => return Some(Self::LiveStepUnit),
-            62003 => return Some(Self::LiveFlight),
-            63000 => return Some(Self::ShaderDrawable),
-            63001 => return Some(Self::ShaderEffect),
-            63002 => return Some(Self::ShaderPaint),
-            63003..=63011 => return Some(Self::ShaderInput),
-            63012 => return Some(Self::ShaderPass),
-            63014 => return Some(Self::Model3d),
-            63100 => return Some(Self::Scene3d),
-            63101 => return Some(Self::Scene3dEventSlot),
-            _ => {}
+            637 => Some(Self::ScriptedLayout),
+            640 => Some(Self::ScriptedPathEffect),
+            647 => Some(Self::ScriptedTransition),
+            653 => Some(Self::FocusData),
+            668 => Some(Self::SemanticData),
+            972 => Some(Self::ScriptedInterpolator),
+            1039 => Some(Self::ComponentOrigin),
+            1066 => Some(Self::LayoutParticipant),
+            60001 => Some(Self::Video),
+            60002 => Some(Self::TextDecoration),
+            60005 => Some(Self::PropertyTransition),
+            nux_kernels::css_layout::keys::LAYOUT_CSS_STYLE => Some(Self::CssStyle),
+            nux_kernels::css_layout::keys::BOX_BORDER => Some(Self::BoxBorder),
+            nux_kernels::css_layout::keys::BOX_GRADIENT => Some(Self::BoxGradient),
+            nux_kernels::css_layout::keys::BOX_SHADOW => Some(Self::BoxShadow),
+            61005 => Some(Self::TextCssText),
+            61006 => Some(Self::BoxFilter),
+            62001 => Some(Self::LiveStep),
+            62002 => Some(Self::LiveStepUnit),
+            62003 => Some(Self::LiveFlight),
+            63000 => Some(Self::ShaderDrawable),
+            63001 => Some(Self::ShaderEffect),
+            63002 => Some(Self::ShaderPaint),
+            63003..=63011 => Some(Self::ShaderInput),
+            63012 => Some(Self::ShaderPass),
+            63014 => Some(Self::Model3d),
+            63100 => Some(Self::Scene3d),
+            63101 => Some(Self::Scene3dEventSlot),
+            _ => crate::schema_table::node_kind(type_key),
         }
-        let def = nux_schema::definition_by_type_key(type_key)?;
-        if def.is_a("Artboard") {
-            return Some(Self::Root);
-        }
-        if def.is_a("LayoutComponent") {
-            return Some(Self::Box);
-        }
-        if def.is_a("LayoutComponentStyle") {
-            return Some(Self::LayoutStyle);
-        }
-        if def.is_a("ScrollConstraint") {
-            return Some(Self::ScrollConstraint);
-        }
-        if def.is_a("DraggableConstraint") || def.is_a("DragSource") {
-            return Some(Self::DraggableConstraint);
-        }
-        if def.is_a("SemanticData") {
-            return Some(Self::SemanticData);
-        }
-        if def.is_a("TextInput") {
-            return Some(Self::TextInput);
-        }
-        if def.is_a("LayoutParticipant") {
-            return Some(Self::LayoutParticipant);
-        }
-        if def.is_a("ClippingShape") {
-            return Some(Self::Clip);
-        }
-        if def.is_a("Bone") {
-            return Some(Self::Bone);
-        }
-        if def.is_a("Skin") {
-            return Some(Self::Skin);
-        }
-        if def.is_a("Tendon") {
-            return Some(Self::Tendon);
-        }
-        if def.is_a("Weight") {
-            return Some(Self::Weight);
-        }
-        if def.is_a("IKConstraint") || def.is_a("TransformConstraint") {
-            return Some(Self::Constraint);
-        }
-        if def.is_a("PathVertex") {
-            return Some(Self::PathVertex);
-        }
-        if def.is_a("Shape") {
-            return Some(Self::Shape);
-        }
-        if def.is_a("Path") {
-            return Some(Self::Path);
-        }
-        if def.is_a("SolidColor") {
-            return Some(Self::PaintColor);
-        }
-        if def.is_a("LinearGradient") || def.is_a("RadialGradient") {
-            return Some(Self::Gradient);
-        }
-        if def.is_a("GradientStop") {
-            return Some(Self::GradientStop);
-        }
-        if def.is_a("Feather") {
-            return Some(Self::Feather);
-        }
-        if def.is_a("TrimPath") {
-            return Some(Self::TrimPath);
-        }
-        if def.is_a("DashPath") {
-            return Some(Self::DashPath);
-        }
-        if def.is_a("Dash") {
-            return Some(Self::Dash);
-        }
-        if def.is_a("ShapePaint") {
-            return Some(Self::Paint);
-        }
-        if def.is_a("TextValueRun") {
-            return Some(Self::TextRun);
-        }
-        if def.is_a("TextStyleAxis") {
-            return Some(Self::TextStyleAxis);
-        }
-        if def.is_a("TextStyleFeature") {
-            return Some(Self::TextStyleFeature);
-        }
-        if def.is_a("TextStyle") {
-            return Some(Self::TextStyle);
-        }
-        if def.is_a("Text") {
-            return Some(Self::Text);
-        }
-        if def.is_a("Image") {
-            return Some(Self::Image);
-        }
-        if def.is_a("Node") {
-            return Some(Self::Node);
-        }
-        Some(Self::Other)
     }
 
     #[inline]
