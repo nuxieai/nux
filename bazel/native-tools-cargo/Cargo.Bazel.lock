@@ -1,5 +1,5 @@
 {
-  "checksum": "c87086bd8a8300f74c5b53f3ea51930794ec54613f61c909af6233a3f66b0c42",
+  "checksum": "55e9a27810b0589ed01a1e5638cb05e9e6857d68ccdafc9090b8873174508c4e",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4881,12 +4881,14 @@
             "target": "getrandom"
           },
           {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
-          },
-          {
             "id": "sha2 0.10.9",
             "target": "sha2"
+          }
+        ],
+        "deps_dev": [
+          {
+            "id": "serde_json 1.0.150",
+            "target": "serde_json"
           }
         ],
         "edition": "2024"
@@ -5215,6 +5217,7 @@
       "common_attrs": {
         "crate_features": [
           "default",
+          "js-host-seed",
           "tools"
         ],
         "deps": {
@@ -5245,6 +5248,16 @@
               {
                 "id": "libc 0.2.186",
                 "target": "libc"
+              }
+            ],
+            "wasm32-unknown-unknown": [
+              {
+                "id": "js-sys 0.3.103",
+                "target": "js_sys"
+              },
+              {
+                "id": "wasm-bindgen 0.2.126",
+                "target": "wasm_bindgen"
               }
             ]
           }
@@ -5460,14 +5473,6 @@
           {
             "id": "miniz_oxide 0.8.9",
             "target": "miniz_oxide"
-          },
-          {
-            "id": "serde 1.0.228",
-            "target": "serde"
-          },
-          {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
           }
         ],
         "edition": "2024",
@@ -6055,62 +6060,16 @@
           "js-host-seed",
           "tools"
         ],
-        "deps": {
-          "common": [
-            {
-              "id": "bytemuck 1.25.0",
-              "target": "bytemuck"
-            },
-            {
-              "id": "harfrust 0.12.0",
-              "target": "harfrust"
-            },
-            {
-              "id": "serde 1.0.228",
-              "target": "serde"
-            },
-            {
-              "id": "serde_json 1.0.150",
-              "target": "serde_json"
-            },
-            {
-              "id": "unicode-bidi 0.3.18",
-              "target": "unicode_bidi"
-            },
-            {
-              "id": "unicode-properties 0.1.4",
-              "target": "unicode_properties"
-            },
-            {
-              "id": "unicode-script 0.5.8",
-              "target": "unicode_script"
-            }
-          ],
-          "selects": {
-            "cfg(not(all(target_arch = \"wasm32\", target_os = \"unknown\")))": [
-              {
-                "id": "libc 0.2.186",
-                "target": "libc"
-              }
-            ],
-            "cfg(windows)": [
-              {
-                "id": "windows-sys 0.52.0",
-                "target": "windows_sys"
-              }
-            ],
-            "wasm32-unknown-unknown": [
-              {
-                "id": "js-sys 0.3.103",
-                "target": "js_sys"
-              },
-              {
-                "id": "wasm-bindgen 0.2.126",
-                "target": "wasm_bindgen"
-              }
-            ]
+        "deps": [
+          {
+            "id": "serde 1.0.228",
+            "target": "serde"
+          },
+          {
+            "id": "serde_json 1.0.150",
+            "target": "serde_json"
           }
-        },
+        ],
         "deps_dev": [
           {
             "id": "png 0.18.1",
@@ -6220,10 +6179,17 @@
           "apple-authored-msl",
           "compiler",
           "default",
+          "engine",
           "js-host-seed",
           "luau",
           "luau-host",
           "software-decoders"
+        ],
+        "deps": [
+          {
+            "id": "sha2 0.10.9",
+            "target": "sha2"
+          }
         ],
         "deps_dev": [
           {
@@ -6233,10 +6199,6 @@
           {
             "id": "libhydrogen 0.4.6",
             "target": "libhydrogen"
-          },
-          {
-            "id": "sha2 0.10.9",
-            "target": "sha2"
           }
         ],
         "edition": "2024"
@@ -8457,7 +8419,6 @@
       "common_attrs": {
         "crate_features": [
           "default",
-          "raw_value",
           "std"
         ],
         "deps": {
@@ -10606,11 +10567,7 @@
         "crate_features": [
           "Win32",
           "Win32_Foundation",
-          "Win32_Globalization",
           "Win32_System",
-          "Win32_System_Diagnostics",
-          "Win32_System_Diagnostics_Debug",
-          "Win32_System_LibraryLoader",
           "Win32_System_Performance",
           "default"
         ],
