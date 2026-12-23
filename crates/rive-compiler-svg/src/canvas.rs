@@ -190,7 +190,14 @@ pub(crate) fn placement_style(source: &str, sizes: bool) -> bool {
             ) || sizes
                 && matches!(
                     property.as_deref(),
-                    Some("width" | "height" | "min-width" | "max-width" | "min-height" | "max-height")
+                    Some(
+                        "width"
+                            | "height"
+                            | "min-width"
+                            | "max-width"
+                            | "min-height"
+                            | "max-height"
+                    )
                 )
         })
 }

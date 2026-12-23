@@ -270,7 +270,12 @@ fn presented_frame_readback_survives_drawable_and_renderer_retirement() {
             unsafe { nux_player_new_static(artboard, &raw mut player) },
             NuxStatus::Ok
         );
-        mount_solid_rect(player, ARTBOARD_SIZE as f32, ARTBOARD_SIZE as f32, FILL_ARGB);
+        mount_solid_rect(
+            player,
+            ARTBOARD_SIZE as f32,
+            ARTBOARD_SIZE as f32,
+            FILL_ARGB,
+        );
         let surface = readable_layer(renderer, ARTBOARD_SIZE, ARTBOARD_SIZE);
         let drawable = surface
             .nextDrawable()
@@ -422,7 +427,12 @@ fn consecutive_present_frames_pipeline_and_deliver_every_completion_callback() {
             unsafe { nux_player_new_static(artboard, &raw mut player) },
             NuxStatus::Ok
         );
-        mount_solid_rect(player, ARTBOARD_SIZE as f32, ARTBOARD_SIZE as f32, FILL_ARGB);
+        mount_solid_rect(
+            player,
+            ARTBOARD_SIZE as f32,
+            ARTBOARD_SIZE as f32,
+            FILL_ARGB,
+        );
 
         let surface = layer(renderer, ARTBOARD_SIZE, ARTBOARD_SIZE);
         surface.setMaximumDrawableCount(3);

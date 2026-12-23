@@ -5,8 +5,8 @@
 //! written to the caller, which keys a DashPath where it draws as SVG does
 //! (one contour, drawn on from its start) and drops the baked contours.
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use rive_compiler_core::portable_math::PortableMath;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy)]
 struct Segment {
@@ -209,7 +209,13 @@ pub(crate) fn contour_length(contour: &VectorContour) -> f64 {
 /// walk's `f64`, and is not held to what the scene stores: a caller that
 /// keys one judges it against that range first, so two lengths that differ
 /// still differ here.
-pub(crate) fn resolved(source: &[VectorContour], pattern: &str, offset: &str, scale: f64, viewport: f64) -> Option<VectorDash> {
+pub(crate) fn resolved(
+    source: &[VectorContour],
+    pattern: &str,
+    offset: &str,
+    scale: f64,
+    viewport: f64,
+) -> Option<VectorDash> {
     let mut lengths: Vec<f64> = pattern
         .split(|c: char| c.is_ascii_whitespace() || c == ',')
         .filter(|s| !s.is_empty())
@@ -219,13 +225,21 @@ pub(crate) fn resolved(source: &[VectorContour], pattern: &str, offset: &str, sc
         lengths.extend(lengths.clone());
     }
     let offset = parse_svg_length(offset, viewport)? * scale;
-    Some(VectorDash { lengths, offset, contour_lengths: source.iter().map(contour_length).collect() })
+    Some(VectorDash {
+        lengths,
+        offset,
+        contour_lengths: source.iter().map(contour_length).collect(),
+    })
 }
 
 /// Takes `units` from what is `left`: none, taking nothing, when fewer
 /// are left.
 fn spend(left: &AtomicUsize, units: usize) -> Option<()> {
-    left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |now| now.checked_sub(units)).ok().map(|_| ())
+    left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
+        now.checked_sub(units)
+    })
+    .ok()
+    .map(|_| ())
 }
 
 /// The contours `source` is stroked along with dashes of `pattern`. A
@@ -249,7 +263,8 @@ pub(crate) fn contours<'a, N: SvgElement<'a>>(
     if let Some(left) = uncapped {
         // The pattern and offset are read again for each shape they
         // stroke, inherited from above or not.
-        spend(left, pattern.len() + offset.len()).ok_or_else(|| refuse(node, None, SvgUnsupported::PathComplexity))?;
+        spend(left, pattern.len() + offset.len())
+            .ok_or_else(|| refuse(node, None, SvgUnsupported::PathComplexity))?;
     }
     if pattern.trim() == "none" {
         return Ok(None);
@@ -325,7 +340,10 @@ pub(crate) fn contours<'a, N: SvgElement<'a>>(
                     point_cursor.pass(&segments, position, false);
                     let point = segments
                         .get(point_cursor.index)
-                        .map(|s| s.slice(position - point_cursor.base, position - point_cursor.base).from)
+                        .map(|s| {
+                            s.slice(position - point_cursor.base, position - point_cursor.base)
+                                .from
+                        })
                         .unwrap_or_else(|| {
                             contour
                                 .vertices

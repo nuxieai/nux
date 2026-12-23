@@ -132,10 +132,7 @@ fn command_built_content_renders_through_android_vulkan() {
             .chunks_exact(4)
             .filter(|p| p[0] >= 240 && p[1] <= 15 && p[2] <= 15 && p[3] >= 250)
             .count();
-        let clear_pixels = pixels
-            .chunks_exact(4)
-            .filter(|p| *p == clear_px)
-            .count();
+        let clear_pixels = pixels.chunks_exact(4).filter(|p| *p == clear_px).count();
         assert!(
             red_pixels >= 200,
             "expected drawn red rectangle pixels, got {red_pixels}"

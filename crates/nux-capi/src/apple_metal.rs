@@ -4,13 +4,13 @@
 //! `CAMetalLayer` configuration, drawable acquisition, frame scheduling, and
 //! every product concept layered above a runtime-native player.
 
+use super::NuxFile;
 use super::{
     HandleKind, NuxCapiResult, NuxPlayer, NuxStatus, RendererDomain, RendererDomainBinding,
     RendererDomainCacheKey, enter_handle, enter_occurrence, ffi_guard,
     ffi_guard_with_handle_result, ffi_guard_with_result, publish_result, register_handle,
     remove_handle, struct_size_supports, write_caller_struct,
 };
-use super::NuxFile;
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nux::render_api::{
     BlendMode, ImageSampler, Mat2D, OreContextHandle, PersistentFactoryContext, RawPath,
@@ -1847,7 +1847,8 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                     state.pixel_height,
                     true,
                 ));
-            let needs_pixel_ratio_step = if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            let needs_pixel_ratio_step = if let Some(engine_cell) = player.artboard.engine.as_ref()
+            {
                 let mut engine = engine_cell.try_borrow_mut().map_err(|_| {
                     ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
                 })?;
@@ -2626,14 +2627,7 @@ mod tests {
         let mut submitted = 0_usize;
         for frame_index in 0..6_usize {
             let offset = frame_index as f32;
-            let verts: [f32; 6] = [
-                offset,
-                offset,
-                offset + 8.0,
-                offset,
-                offset,
-                offset + 8.0,
-            ];
+            let verts: [f32; 6] = [offset, offset, offset + 8.0, offset, offset, offset + 8.0];
             // On frame 3 (first wrap back to slot 0), map inside
             // `with_ore_context` while `MechanicalRenderContext` is mutably
             // borrowed to verify slot synchronization is never bypassed.

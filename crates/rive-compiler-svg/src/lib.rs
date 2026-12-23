@@ -1,33 +1,34 @@
 mod canvas;
 pub use canvas::{
-    validate_canvas_fragment, validate_canvas_svg, CANVAS_SVG_ATTRIBUTES, CANVAS_SVG_ELEMENTS,
-    CANVAS_SVG_VIEWPORT_ATTRIBUTES, SVG_ROOT_WRAPPER_ATTRIBUTES,
+    CANVAS_SVG_ATTRIBUTES, CANVAS_SVG_ELEMENTS, CANVAS_SVG_VIEWPORT_ATTRIBUTES,
+    SVG_ROOT_WRAPPER_ATTRIBUTES, validate_canvas_fragment, validate_canvas_svg,
 };
 mod clipping;
 mod dashing;
 mod editable;
 mod gradient;
 mod number;
-pub use number::{held_numbers, held_path_numbers, listed_numbers, read_number, HeldText};
+pub use number::{HeldText, held_numbers, held_path_numbers, listed_numbers, read_number};
 mod opacity;
 mod stylesheet;
 use editable::{paint, refuse};
 use rive_compiler_core::portable_math::PortableMath;
 mod geometry_edit;
 pub use editable::{
-    parse_color, written_value_reads, walk_editable_svg, walk_editable_svg_sized, walk_editable_svg_with, SvgArtwork,
-    SvgCssSize, SvgElement, SvgLayer, SvgRefusal, SvgUnsupported, WalkOptions,
+    SvgArtwork, SvgCssSize, SvgElement, SvgLayer, SvgRefusal, SvgUnsupported, WalkOptions,
+    parse_color, walk_editable_svg, walk_editable_svg_sized, walk_editable_svg_with,
+    written_value_reads,
 };
-pub use geometry_edit::{edit_geometry, svg_number, viewport_transform, SvgGeometryEdit};
+pub use geometry_edit::{SvgGeometryEdit, edit_geometry, svg_number, viewport_transform};
 pub use gradient::{VectorGradient, VectorGradientStop};
 use std::{f64::consts::FRAC_PI_2, str::FromStr};
 
 use rive_compiler_core::{
-    compile_runtime_graph_bundle, compile_runtime_graph_bundle_verified, DependencyReason,
+    COMPILER_VERSION, DependencyReason, PUBLISHED_SCENE_FORMAT_MAJOR, PUBLISHED_SCENE_FORMAT_MINOR,
     RuntimeGraphCompileError, RuntimeGraphCompileReport, RuntimeGraphCompileSpec,
     RuntimeGraphDependencySpec, RuntimeGraphObjectSpec, RuntimeGraphPropertySpec,
-    RuntimeGraphPropertyValueSpec, COMPILER_VERSION, PUBLISHED_SCENE_FORMAT_MAJOR,
-    PUBLISHED_SCENE_FORMAT_MINOR,
+    RuntimeGraphPropertyValueSpec, compile_runtime_graph_bundle,
+    compile_runtime_graph_bundle_verified,
 };
 use roxmltree::Node;
 use serde::{Deserialize, Serialize};
@@ -1164,13 +1165,13 @@ fn push_painted_shape_with_policy<'a, N: SvgElement<'a>>(
     let stroke = computed_stroke
         .paint
         .filter(|_| stroke_width > 0.0)
-    .map(|paint| VectorStroke {
-        color: paint.color,
-        width: stroke_width,
-        cap: style.stroke_cap,
-        join: style.stroke_join,
-        current_color: paint.current_color,
-    });
+        .map(|paint| VectorStroke {
+            color: paint.color,
+            width: stroke_width,
+            cap: style.stroke_cap,
+            join: style.stroke_join,
+            current_color: paint.current_color,
+        });
     if fill.is_none() && stroke.is_none() && !node.retains_unpainted() {
         return Ok(());
     }
@@ -1221,7 +1222,8 @@ fn push_painted_shape_with_policy<'a, N: SvgElement<'a>>(
         })
         .transpose()?;
     let dash_scale = style.transform.stroke_scale().unwrap_or(1.0) * style.normalize.a;
-    let dash_viewport = (style.viewport_width.powi(2) + style.viewport_height.powi(2)).sqrt() / 2.0_f64.sqrt();
+    let dash_viewport =
+        (style.viewport_width.powi(2) + style.viewport_height.powi(2)).sqrt() / 2.0_f64.sqrt();
     let stroke_contours = if let (Some(pattern), Some(_)) = (&style.dash_array, stroke) {
         dashing::contours(
             &contours,
@@ -1238,7 +1240,13 @@ fn push_painted_shape_with_policy<'a, N: SvgElement<'a>>(
         None
     };
     let dash = match (&stroke_contours, &style.dash_array) {
-        (Some(_), Some(pattern)) => dashing::resolved(&contours, pattern, &style.dash_offset, dash_scale, dash_viewport),
+        (Some(_), Some(pattern)) => dashing::resolved(
+            &contours,
+            pattern,
+            &style.dash_offset,
+            dash_scale,
+            dash_viewport,
+        ),
         _ => None,
     };
     shapes.push(VectorShape {
@@ -1391,9 +1399,7 @@ fn derive_style<'a, N: SvgElement<'a>>(
         let transform = Matrix::from_svg(transform);
         style.transform = parent.transform.multiply(transform);
     }
-    if let Some(value) = presentation_value(node, &inline_style, "color")
-        .filter(|_| !css_color)
-    {
+    if let Some(value) = presentation_value(node, &inline_style, "color").filter(|_| !css_color) {
         if !is_inherit(value) {
             style.color =
                 parse_color_value(value, style.color).map_err(|_| paint(node, "color"))?;
@@ -1422,8 +1428,7 @@ fn derive_style<'a, N: SvgElement<'a>>(
     }
     if let Some(value) = presentation_value(node, &inline_style, "fill") {
         if !is_inherit(value) {
-            (style.fill_server, style.fill) =
-                read_paint(value).map_err(|_| paint(node, "fill"))?;
+            (style.fill_server, style.fill) = read_paint(value).map_err(|_| paint(node, "fill"))?;
         }
     }
     if let Some(value) = presentation_value(node, &inline_style, "stroke") {
@@ -1490,7 +1495,13 @@ fn derive_style<'a, N: SvgElement<'a>>(
         presentation_value(node, &inline_style, "stroke-miterlimit").filter(|v| !is_inherit(v))
     {
         if !miter_limit_reads(value) {
-            return Err(refuse(node,Some("stroke-miterlimit"),SvgUnsupported::Paint("Rive uses a miter limit of 4; set stroke-miterlimit to 4 or outline the stroke before export")));
+            return Err(refuse(
+                node,
+                Some("stroke-miterlimit"),
+                SvgUnsupported::Paint(
+                    "Rive uses a miter limit of 4; set stroke-miterlimit to 4 or outline the stroke before export",
+                ),
+            ));
         }
     }
     Ok(style)
@@ -2248,7 +2259,8 @@ fn reflect_point(origin: Point, control: Point) -> Point {
 
 fn parse_svg_view_box<'a, N: SvgElement<'a>>(root: N) -> Result<SvgViewBox, SvgToRiveError> {
     if let Some(view_box) = root.attr("viewBox") {
-        let parsed = ViewBox::from_str(&held_numbers(view_box).text).map_err(|_| SvgToRiveError::InvalidViewBox)?;
+        let parsed = ViewBox::from_str(&held_numbers(view_box).text)
+            .map_err(|_| SvgToRiveError::InvalidViewBox)?;
         return valid_view_box(SvgViewBox {
             x: parsed.x,
             y: parsed.y,
@@ -2355,7 +2367,10 @@ pub(crate) fn color_reads(value: &str) -> bool {
 /// [`dash_reads`] share.
 fn dash_lengths(value: &str) -> Option<usize> {
     let mut count = 0;
-    for length in value.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|v| !v.is_empty()) {
+    for length in value
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|v| !v.is_empty())
+    {
         if !parse_svg_length(length, 1.0).is_some_and(|v| v >= 0.0) {
             return None;
         }
@@ -2579,7 +2594,7 @@ fn default_verify_roundtrip() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rive_compiler_core::{decode_riv_file, DecodeFieldType, DecodedRuntimePropertyValue};
+    use rive_compiler_core::{DecodeFieldType, DecodedRuntimePropertyValue, decode_riv_file};
     use std::collections::BTreeMap;
 
     #[test]
@@ -2614,11 +2629,13 @@ mod tests {
         .expect("icon should lower");
 
         assert_eq!(graph.metadata.vertex_count, 5);
-        assert!(graph
-            .spec
-            .objects
-            .iter()
-            .any(|object| object.type_key == TYPE_CUBIC_DETACHED_VERTEX));
+        assert!(
+            graph
+                .spec
+                .objects
+                .iter()
+                .any(|object| object.type_key == TYPE_CUBIC_DETACHED_VERTEX)
+        );
     }
 
     #[test]
@@ -2633,11 +2650,13 @@ mod tests {
 
         assert_eq!(graph.metadata.shape_count, 1);
         assert_eq!(graph.metadata.vertex_count, 3);
-        assert!(graph
-            .spec
-            .objects
-            .iter()
-            .any(|object| object.type_key == TYPE_CUBIC_DETACHED_VERTEX));
+        assert!(
+            graph
+                .spec
+                .objects
+                .iter()
+                .any(|object| object.type_key == TYPE_CUBIC_DETACHED_VERTEX)
+        );
     }
 
     /// Each drawn point's place among the points `d` writes: a half circle
@@ -2646,7 +2665,8 @@ mod tests {
     /// nothing.
     #[test]
     fn path_points_keep_the_order_d_writes_them() {
-        let order = path_point_order("M12 2 A10 10 0 1 0 12 22 L 20 22 Z M 0 0 M 1 1 L 2 2").unwrap();
+        let order =
+            path_point_order("M12 2 A10 10 0 1 0 12 22 L 20 22 Z M 0 0 M 1 1 L 2 2").unwrap();
         assert_eq!(order.written, 6);
         assert_eq!(order.contours, vec![vec![0, 1, 1, 2], vec![4, 5]]);
         assert_eq!(path_point_order("M 0 0 L nope"), None);
@@ -2704,16 +2724,20 @@ mod tests {
         )
         .expect("inherited none fill should lower");
 
-        assert!(!graph
-            .spec
-            .objects
-            .iter()
-            .any(|object| object.type_key == TYPE_FILL));
-        assert!(graph
-            .spec
-            .objects
-            .iter()
-            .any(|object| object.type_key == TYPE_STROKE));
+        assert!(
+            !graph
+                .spec
+                .objects
+                .iter()
+                .any(|object| object.type_key == TYPE_FILL)
+        );
+        assert!(
+            graph
+                .spec
+                .objects
+                .iter()
+                .any(|object| object.type_key == TYPE_STROKE)
+        );
     }
 
     #[test]
@@ -2781,16 +2805,20 @@ mod tests {
         );
 
         let graph = result.unwrap();
-        assert!(graph
-            .spec
-            .objects
-            .iter()
-            .any(|object| object.type_key == 22));
-        assert!(!graph
-            .spec
-            .objects
-            .iter()
-            .any(|object| object.type_key == 18));
+        assert!(
+            graph
+                .spec
+                .objects
+                .iter()
+                .any(|object| object.type_key == 22)
+        );
+        assert!(
+            !graph
+                .spec
+                .objects
+                .iter()
+                .any(|object| object.type_key == 18)
+        );
     }
 
     #[test]
@@ -2980,7 +3008,13 @@ fn validate_style_values<'a, N: SvgElement<'a>>(
             && value != "inherit"
             && value.parse::<f64>().ok() != Some(4.0)
         {
-            return Err(refuse(node,Some("style"),SvgUnsupported::Paint("Rive uses a miter limit of 4; set stroke-miterlimit to 4 or outline the stroke before export")));
+            return Err(refuse(
+                node,
+                Some("style"),
+                SvgUnsupported::Paint(
+                    "Rive uses a miter limit of 4; set stroke-miterlimit to 4 or outline the stroke before export",
+                ),
+            ));
         }
     }
     Ok(())
@@ -2988,10 +3022,18 @@ fn validate_style_values<'a, N: SvgElement<'a>>(
 
 fn unsupported_advice(feature: &str) -> &'static str {
     match feature {
-            "group opacity (requires compositing)" => "; Rive has no isolated SVG group compositor; use disjoint single paints or an img outside the SVG",
-            "object opacity with fill and stroke" => "; Rive paints fill and stroke separately; use fill-opacity and stroke-opacity or an img outside the SVG",
-            "filter" => "; SVG filter graphs are not lowered to native paint; remove the filter or use an img outside the SVG",
-            "stroke-dasharray" => "; use finite nonnegative dash lengths within the path complexity limit",
-            _ => "",
+        "group opacity (requires compositing)" => {
+            "; Rive has no isolated SVG group compositor; use disjoint single paints or an img outside the SVG"
         }
+        "object opacity with fill and stroke" => {
+            "; Rive paints fill and stroke separately; use fill-opacity and stroke-opacity or an img outside the SVG"
+        }
+        "filter" => {
+            "; SVG filter graphs are not lowered to native paint; remove the filter or use an img outside the SVG"
+        }
+        "stroke-dasharray" => {
+            "; use finite nonnegative dash lengths within the path complexity limit"
+        }
+        _ => "",
+    }
 }

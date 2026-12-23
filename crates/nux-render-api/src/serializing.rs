@@ -4,6 +4,7 @@ use super::{
     RenderPaint, RenderPaintStyle, RenderPath, RenderShader, Renderer, StrokeCap, StrokeJoin,
     StrokePosition, encoded_image_dimensions,
 };
+use crate::compact_hash_map::CompactU64HashMap;
 use crate::{
     DeferredCanvasHost, DeferredCanvasHostHandle, ImageMeshInstanceData, ImageMeshInstances,
     ImageMeshInstancesHandle, ImageMeshInstancesStorage, PersistentFactoryContext,
@@ -11,7 +12,6 @@ use crate::{
 };
 use std::any::Any;
 use std::cell::RefCell;
-use crate::compact_hash_map::CompactU64HashMap;
 use std::rc::Rc;
 
 use crate::serialize_ops::*;

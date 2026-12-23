@@ -104,7 +104,9 @@ impl SvgUnsupported {
             Self::MissingViewport => "missing viewport (supply viewBox or width and height)",
             Self::ViewBox => "invalid viewBox, width or height",
             Self::TooLarge => "viewport larger than 16384 pixels",
-            Self::EmptyBox => "CSS gives this SVG an empty box, which draws nothing; give it a width and height above 0, or leave the SVG out",
+            Self::EmptyBox => {
+                "CSS gives this SVG an empty box, which draws nothing; give it a width and height above 0, or leave the SVG out"
+            }
             Self::AspectRatio => "preserveAspectRatio policy",
             Self::Hidden => "hidden imported artwork",
             Self::EmptyArtwork => "empty artwork",
@@ -213,11 +215,7 @@ impl SvgCssSize {
     /// the other through that ratio; with both unsized the drawing takes
     /// its intrinsic size. The limits then apply as CSS 2.2 10.4 applies
     /// them to a replaced element with an intrinsic ratio.
-    fn resolve(
-        self,
-        attributes: (Option<f64>, Option<f64>),
-        viewport: SvgViewBox,
-    ) -> (f64, f64) {
+    fn resolve(self, attributes: (Option<f64>, Option<f64>), viewport: SvgViewBox) -> (f64, f64) {
         let min_w = self.min_width.unwrap_or(0.0);
         let min_h = self.min_height.unwrap_or(0.0);
         // A maximum below its minimum is the minimum.
@@ -225,8 +223,16 @@ impl SvgCssSize {
         let max_h = self.max_height.unwrap_or(f64::INFINITY).max(min_h);
         let clamp_w = |w: f64| w.clamp(min_w, max_w);
         let clamp_h = |h: f64| h.clamp(min_h, max_h);
-        let width = if self.width_auto { None } else { self.width.or(attributes.0) };
-        let height = if self.height_auto { None } else { self.height.or(attributes.1) };
+        let width = if self.width_auto {
+            None
+        } else {
+            self.width.or(attributes.0)
+        };
+        let height = if self.height_auto {
+            None
+        } else {
+            self.height.or(attributes.1)
+        };
         // A zero attribute is still an intrinsic size, but gives no ratio.
         let intrinsic = attributes;
         let ratio = match intrinsic {
@@ -325,7 +331,12 @@ pub struct WalkOptions {
 
 impl Default for WalkOptions {
     fn default() -> Self {
-        Self { capped: true, keeps_empty: false, work: 0, dashes_uncut: false }
+        Self {
+            capped: true,
+            keeps_empty: false,
+            work: 0,
+            dashes_uncut: false,
+        }
     }
 }
 
@@ -349,7 +360,13 @@ pub fn walk_editable_svg_sized<'a, N: SvgElement<'a>>(
     css_color: bool,
     size: SvgCssSize,
 ) -> Result<SvgArtwork<N>, SvgRefusal<'a, N>> {
-    walk(root, current_color, css_color, Some(size), WalkOptions::default())
+    walk(
+        root,
+        current_color,
+        css_color,
+        Some(size),
+        WalkOptions::default(),
+    )
 }
 
 /// [`walk_editable_svg_sized`] read as `options` says, the size read from
@@ -533,7 +550,13 @@ pub(crate) fn import_layer<'a, N: SvgElement<'a>>(
     let mut style = derive_style(node, parent, false, false, false)?;
     if clip_mode {
         if style.clip_path.is_some() || style.mask.is_some() {
-            return Err(refuse(node,None,SvgUnsupported::Paint("nested clip sources need path intersections; combine the source into one path before export")));
+            return Err(refuse(
+                node,
+                None,
+                SvgUnsupported::Paint(
+                    "nested clip sources need path intersections; combine the source into one path before export",
+                ),
+            ));
         }
         style.fill = PaintValue::Color(0xff000000);
         style.stroke = PaintValue::None;
@@ -693,11 +716,11 @@ pub(crate) fn import_layer<'a, N: SvgElement<'a>>(
     if style.capped
         && (shape.contours.len() > 1024
             || shape
-            .contours
-            .iter()
-            .map(|c| c.vertices.len())
-            .sum::<usize>()
-            > 4096)
+                .contours
+                .iter()
+                .map(|c| c.vertices.len())
+                .sum::<usize>()
+                > 4096)
     {
         return Err(refuse(node, None, SvgUnsupported::PathComplexity));
     }
@@ -820,8 +843,10 @@ fn written_value_refused(name: &str, value: &str, root: bool) -> Option<SvgUnsup
             parse_svg_length(value, 1.0)
         };
         if number.is_none()
-            || (matches!(name, "width" | "height" | "rx" | "ry" | "r" | "stroke-width")
-                && number.unwrap() < 0.0)
+            || (matches!(
+                name,
+                "width" | "height" | "rx" | "ry" | "r" | "stroke-width"
+            ) && number.unwrap() < 0.0)
         {
             return Some(SvgUnsupported::Length);
         }
@@ -1054,7 +1079,13 @@ fn symbol<'a, N: SvgElement<'a>>(
                     || bounds[2] + pad > width + 1e-7
                     || bounds[3] + pad > height + 1e-7
                 {
-                    return Err(refuse(instance,Some("href"),SvgUnsupported::Paint("symbol artwork extends its viewport; expand its viewBox or use an explicit clipped group")));
+                    return Err(refuse(
+                        instance,
+                        Some("href"),
+                        SvgUnsupported::Paint(
+                            "symbol artwork extends its viewport; expand its viewBox or use an explicit clipped group",
+                        ),
+                    ));
                 }
             }
             stack.extend(layer.children.iter());

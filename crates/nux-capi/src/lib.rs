@@ -313,10 +313,7 @@ impl ArtboardOccurrence {
     }
 
     #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
-    pub(crate) fn record_async_present_failure(
-        slot: &std::sync::atomic::AtomicU64,
-        revision: u64,
-    ) {
+    pub(crate) fn record_async_present_failure(slot: &std::sync::atomic::AtomicU64, revision: u64) {
         let mut observed = slot.load(std::sync::atomic::Ordering::Acquire);
         while revision > observed {
             match slot.compare_exchange_weak(
@@ -2740,7 +2737,10 @@ pub unsafe extern "C" fn nux_artboard_instance_new(
                         feature = "android-vulkan"
                     ))]
                     observed_renderer_generation: Cell::new(0),
-                    #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
+                    #[cfg(all(
+                        feature = "apple-metal",
+                        any(target_os = "ios", target_os = "macos")
+                    ))]
                     failed_async_present_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     #[cfg(all(feature = "android-vulkan", target_os = "android"))]
                     video_frame_textures: RefCell::default(),

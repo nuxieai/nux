@@ -255,9 +255,8 @@ impl CompiledPbrPipelines {
         double_sided: bool,
         mirrored: bool,
     ) -> &AnyResourceHandle {
-        let idx = usize::from(alpha_blend) * 4
-            + usize::from(double_sided) * 2
-            + usize::from(mirrored);
+        let idx =
+            usize::from(alpha_blend) * 4 + usize::from(double_sided) * 2 + usize::from(mirrored);
         &self.variants[idx]
     }
 }
@@ -269,9 +268,7 @@ pub(crate) fn ore_confirmed_max_samples(ctx: &dyn ContextApi) -> u32 {
     // Only Apple Metal (`msl`) and WebGPU (`wgsl`) guarantee 4x MSAA support on both
     // `canvasTargetFormat()` and `depth32float` whenever `featuresKnown()` reports
     // `maxSamples >= 4`. Keep Vulkan/WebGL2 at 1x until format-specific queries exist.
-    if ctx.featuresKnown()
-        && matches!(ctx.shaderTarget(), ShaderTarget::msl | ShaderTarget::wgsl)
-    {
+    if ctx.featuresKnown() && matches!(ctx.shaderTarget(), ShaderTarget::msl | ShaderTarget::wgsl) {
         ctx.features().maxSamples.max(1)
     } else {
         1
@@ -1873,11 +1870,8 @@ mod tests {
             }
             fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
                 Some(
-                    ResourceHandle::new_texture(
-                        None,
-                        DeferredTexture::new(0, 0, None, None, desc),
-                    )
-                    .erase(),
+                    ResourceHandle::new_texture(None, DeferredTexture::new(0, 0, None, None, desc))
+                        .erase(),
                 )
             }
             fn makeTextureViewImpl(
@@ -1940,7 +1934,14 @@ mod tests {
                 Some(
                     ResourceHandle::new(
                         None,
-                        DeferredTextureView::new(0, 0, None, None, None, &TextureViewDesc::default()),
+                        DeferredTextureView::new(
+                            0,
+                            0,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
                     )
                     .erase(),
                 )

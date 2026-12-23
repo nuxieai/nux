@@ -36,9 +36,8 @@ use crate::model3d_runner::{
     UploadedModelAsset, build_color_depth_pass_desc, decode_builtin_verified_artifact,
     ensure_default_pbr_fallbacks, ensure_depth_target, ensure_depth_target_msaa,
     ensure_msaa_color_target, estimate_model_asset_gpu_bytes, make_model3d_sampler,
-    ore_confirmed_max_samples, pbr_vertex_attributes, resolve_pbr_texture,
-    resolve_pbr_texture_set, shared_model3d_cache_limit, upload_model_asset_slices,
-    upload_rgba_texture_with_mipmaps,
+    ore_confirmed_max_samples, pbr_vertex_attributes, resolve_pbr_texture, resolve_pbr_texture_set,
+    shared_model3d_cache_limit, upload_model_asset_slices, upload_rgba_texture_with_mipmaps,
 };
 use crate::nxif::ShaderInterface;
 use crate::shader_hook_runner::{
@@ -632,7 +631,8 @@ impl Scene3dGpuCache {
 
     pub fn invalidate_shader_asset(&mut self, asset_id: u32) {
         self.custom_materials.retain(|(id, _), _| id != asset_id);
-        self.failed_custom_materials.retain(|(id, _)| id != asset_id);
+        self.failed_custom_materials
+            .retain(|(id, _)| id != asset_id);
     }
 
     /// Returns the active ORE device's confirmed maximum MSAA sample count (`1` when
@@ -658,7 +658,13 @@ impl Scene3dGpuCache {
         let max_samples = self.confirmed_max_samples(factory);
         let w = width.min(MAX_SCENE3D_TARGET_DIMENSION);
         let h = height.min(MAX_SCENE3D_TARGET_DIMENSION);
-        select_scene3d_sample_count(max_samples, w, h, directional_shadow, reserved_non_target_bytes)
+        select_scene3d_sample_count(
+            max_samples,
+            w,
+            h,
+            directional_shadow,
+            reserved_non_target_bytes,
+        )
     }
 
     /// Returns `true` if custom material `asset_id` permanently failed GPU
@@ -704,7 +710,8 @@ impl Scene3dGpuCache {
                 ore_confirmed_max_samples(&*ctx),
             )
         };
-        let samples = if sample_count >= SCENE3D_MSAA_SAMPLES && max_samples >= SCENE3D_MSAA_SAMPLES {
+        let samples = if sample_count >= SCENE3D_MSAA_SAMPLES && max_samples >= SCENE3D_MSAA_SAMPLES
+        {
             SCENE3D_MSAA_SAMPLES
         } else {
             1
@@ -734,8 +741,7 @@ impl Scene3dGpuCache {
         sample_count: u32,
     ) {
         let key = (asset_id, sample_count);
-        if !self.custom_materials.contains_key(&key)
-            && !self.failed_custom_materials.contains(&key)
+        if !self.custom_materials.contains_key(&key) && !self.failed_custom_materials.contains(&key)
         {
             match compile_custom_material_pipelines(
                 ore,
@@ -1225,15 +1231,15 @@ impl Scene3dGpuCache {
                     continue;
                 }
                 let wants_inst = effective_draw_instance_count(draw) > 0;
-                let custom_mat_id = draw
-                    .custom_material
-                    .as_ref()
-                    .map(|m| m.asset_id)
-                    .filter(|&aid| {
-                        self.custom_materials
-                            .get(&(aid, sample_count))
-                            .is_some_and(|p| !wants_inst || p.instanced.is_some())
-                    });
+                let custom_mat_id =
+                    draw.custom_material
+                        .as_ref()
+                        .map(|m| m.asset_id)
+                        .filter(|&aid| {
+                            self.custom_materials
+                                .get(&(aid, sample_count))
+                                .is_some_and(|p| !wants_inst || p.instanced.is_some())
+                        });
                 if let Some(aid) = custom_mat_id {
                     if draw.blend_mode == Scene3dBlendMode::Additive
                         && let Some(pipes) = self.custom_materials.get_mut(&(aid, sample_count))
@@ -1280,7 +1286,8 @@ impl Scene3dGpuCache {
         // BEFORE uploading new geometry so switching 4x -> 1x releases old MSAA
         // targets before geometry upload (staying within the 64 MiB cap), and
         // clean up any replaced color canvas if a later target allocation fails.
-        let color_replaced = ensure_retained_target(factory, &ore, &mut state.color, width, height)?;
+        let color_replaced =
+            ensure_retained_target(factory, &ore, &mut state.color, width, height)?;
 
         // Upload any not-yet-uploaded glTF assets and update changed procedural meshes.
         {
@@ -1611,8 +1618,7 @@ impl Scene3dGpuCache {
                     let use_inst =
                         inst_vb.is_some() && eff_inst > 0 && shadow_pipes.instanced.is_some();
                     let variant_set = shadow_pipes.variants(use_inst);
-                    let Some(pipeline) =
-                        variant_set.pipeline_for(draw.double_sided, draw.mirrored)
+                    let Some(pipeline) = variant_set.pipeline_for(draw.double_sided, draw.mirrored)
                     else {
                         continue;
                     };
@@ -2089,10 +2095,7 @@ fn build_scene3d_group0_bind_group(
     )
 }
 
-fn slice_pool_retained_bytes(
-    slots: &[Option<(AnyResourceHandle, u32)>],
-    streams: &[&[u8]],
-) -> u64 {
+fn slice_pool_retained_bytes(slots: &[Option<(AnyResourceHandle, u32)>], streams: &[&[u8]]) -> u64 {
     let mut total = 0u64;
     for (i, s) in streams.iter().enumerate() {
         let needed = s.len() as u64;
@@ -2523,11 +2526,27 @@ fn compile_scene3d_color_shader(
 
     let mut ctx = ore.borrow_mut();
     let non_instanced = build_color_variant_set(
-        &mut *ctx, &vs_mod, &vs_entry, &fs_mod, &fs_entry, format, sample_count, false, label,
+        &mut *ctx,
+        &vs_mod,
+        &vs_entry,
+        &fs_mod,
+        &fs_entry,
+        format,
+        sample_count,
+        false,
+        label,
     )?;
     let instanced = if let Some((vs_im, vs_ie)) = vs_inst {
         Some(build_color_variant_set(
-            &mut *ctx, &vs_im, &vs_ie, &fs_mod, &fs_entry, format, sample_count, true, label,
+            &mut *ctx,
+            &vs_im,
+            &vs_ie,
+            &fs_mod,
+            &fs_entry,
+            format,
+            sample_count,
+            true,
+            label,
         )?)
     } else {
         None
@@ -2580,9 +2599,12 @@ fn compile_custom_material_pipelines(
     for blend_mode in [Scene3dBlendMode::Opaque, Scene3dBlendMode::AlphaBlend] {
         for double_sided in [false, true] {
             for mirrored in [false, true] {
-                compiled
-                    .non_instanced
-                    .ensure_variant(&mut *ctx, blend_mode, double_sided, mirrored)?;
+                compiled.non_instanced.ensure_variant(
+                    &mut *ctx,
+                    blend_mode,
+                    double_sided,
+                    mirrored,
+                )?;
             }
         }
     }
@@ -3097,22 +3119,34 @@ mod tests {
     fn target_sliced_scene3d_builtins_preserve_provenance_and_decode() {
         let pbr = nux_model3d::RAW_SCENE3D_PBR_RSTB;
         let pbr_web = make_enveloped_slice(pbr, crate::shader_asset::RstbTargetProfile::Web);
-        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_web, GpuCanvasShaderProfile::WebGpu).is_ok());
-        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_web, GpuCanvasShaderProfile::WebGl2).is_ok());
+        assert!(
+            decode_builtin_scene3d_pbr_artifact(&pbr_web, GpuCanvasShaderProfile::WebGpu).is_ok()
+        );
+        assert!(
+            decode_builtin_scene3d_pbr_artifact(&pbr_web, GpuCanvasShaderProfile::WebGl2).is_ok()
+        );
         let pbr_wgsl = crate::rstb_slice::slice_enveloped_rstb(
             pbr,
             crate::rstb_slice::TargetProfile::WebWgsl,
             "scene3d_pbr.rstb",
         );
-        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_wgsl, GpuCanvasShaderProfile::WebGpu).is_ok());
-        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_wgsl, GpuCanvasShaderProfile::WebGl2).is_err());
+        assert!(
+            decode_builtin_scene3d_pbr_artifact(&pbr_wgsl, GpuCanvasShaderProfile::WebGpu).is_ok()
+        );
+        assert!(
+            decode_builtin_scene3d_pbr_artifact(&pbr_wgsl, GpuCanvasShaderProfile::WebGl2).is_err()
+        );
         let pbr_glsl = crate::rstb_slice::slice_enveloped_rstb(
             pbr,
             crate::rstb_slice::TargetProfile::WebGlsl,
             "scene3d_pbr.rstb",
         );
-        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_glsl, GpuCanvasShaderProfile::WebGl2).is_ok());
-        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_glsl, GpuCanvasShaderProfile::WebGpu).is_err());
+        assert!(
+            decode_builtin_scene3d_pbr_artifact(&pbr_glsl, GpuCanvasShaderProfile::WebGl2).is_ok()
+        );
+        assert!(
+            decode_builtin_scene3d_pbr_artifact(&pbr_glsl, GpuCanvasShaderProfile::WebGpu).is_err()
+        );
         let pbr_apple =
             make_enveloped_slice(pbr, crate::shader_asset::RstbTargetProfile::AppleMetal);
         assert_eq!(
@@ -3189,8 +3223,10 @@ mod tests {
             )
             .is_ok()
         );
-        let shadow_android =
-            make_enveloped_slice(shadow, crate::shader_asset::RstbTargetProfile::AndroidVulkan);
+        let shadow_android = make_enveloped_slice(
+            shadow,
+            crate::shader_asset::RstbTargetProfile::AndroidVulkan,
+        );
         assert_eq!(
             <[u8; 32]>::from(Sha256::digest(&shadow_android)),
             BUILTIN_SCENE3D_SHADOW_ANDROID_VULKAN_SHA256
@@ -3255,7 +3291,11 @@ mod tests {
             },
             ubo_bytes: &ubo,
             shadow_ubo_bytes: &shadow_ubo,
-            blend_mode: if alpha_blend { Scene3dBlendMode::AlphaBlend } else { Scene3dBlendMode::Opaque },
+            blend_mode: if alpha_blend {
+                Scene3dBlendMode::AlphaBlend
+            } else {
+                Scene3dBlendMode::Opaque
+            },
             double_sided: false,
             mirrored: false,
             cast_shadow: true,
@@ -3526,17 +3566,16 @@ mod tests {
 
     #[test]
     fn retina_msaa_budget_and_sample_selection_contract() {
-        let retina_msaa = estimate_scene3d_target_bytes_with_samples(
-            786,
-            1704,
-            true,
-            SCENE3D_MSAA_SAMPLES,
-        );
+        let retina_msaa =
+            estimate_scene3d_target_bytes_with_samples(786, 1704, true, SCENE3D_MSAA_SAMPLES);
         assert!(retina_msaa <= MAX_SCENE3D_AGGREGATE_GPU_BYTES);
         // Device maxSamples < 4 must fall back cleanly to 1x; 4x allowed when supported and in budget.
         assert_eq!(select_scene3d_sample_count(1, 786, 1704, true, 0), 1);
         assert_eq!(select_scene3d_sample_count(2, 786, 1704, true, 0), 1);
-        assert_eq!(select_scene3d_sample_count(4, 786, 1704, true, 2 * 1024 * 1024), 4);
+        assert_eq!(
+            select_scene3d_sample_count(4, 786, 1704, true, 2 * 1024 * 1024),
+            4
+        );
         // Large procedural/instance footprint pushes 4x over 64 MiB -> cleanly selects 1x pre-assembly.
         assert_eq!(
             select_scene3d_sample_count(4, 786, 1704, true, 16 * 1024 * 1024),
@@ -3555,13 +3594,14 @@ mod tests {
     }
 
     #[test]
-    fn lazy_color_and_shadow_variant_sets_compile_zero_pipelines_eagerly_and_cache_per_permutation() {
+    fn lazy_color_and_shadow_variant_sets_compile_zero_pipelines_eagerly_and_cache_per_permutation()
+    {
         use nux_ore_metal::context::{Context, ContextApi, FrameDescriptor, ShaderTarget};
         use nux_ore_metal::gpu_resource::ResourceHandle;
         use nux_ore_metal::render_pass::RenderPassApi;
         use nux_ore_metal::types::{
-            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc,
-            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc, RenderPassDesc,
+            SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
         };
         use std::cell::RefCell;
         use std::ffi::c_void;
@@ -3602,13 +3642,19 @@ mod tests {
             fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
                 None
             }
-            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+            fn makeTextureViewImpl(
+                &mut self,
+                _: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
                 None
             }
             fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
                 None
             }
-            fn makeShaderModule(&mut self, desc: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+            fn makeShaderModule(
+                &mut self,
+                desc: &ShaderModuleDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
                 let mut module = nux_ore_metal::new_shader_module_backend_base();
                 module.applyBindingMapFromDesc(desc);
                 Some(ResourceHandle::new(None, module).erase())
@@ -3617,7 +3663,10 @@ mod tests {
                 &mut self,
                 _: &BindGroupLayoutDesc<'_>,
             ) -> Option<AnyResourceHandle> {
-                Some(ResourceHandle::new(None, nux_ore_metal::new_bind_group_layout_backend_base()).erase())
+                Some(
+                    ResourceHandle::new(None, nux_ore_metal::new_bind_group_layout_backend_base())
+                        .erase(),
+                )
             }
             fn makePipeline(
                 &mut self,
@@ -3696,9 +3745,21 @@ mod tests {
                 .expect("cached opaque ccw");
         }
         assert_eq!(ctx_concrete.borrow().pipeline_compiles, 1);
-        assert!(pbr.variants(false).pipeline_for(Scene3dBlendMode::Opaque, false, false).is_some());
-        assert!(pbr.variants(false).pipeline_for(Scene3dBlendMode::AlphaBlend, false, false).is_none());
-        assert!(pbr.variants(true).pipeline_for(Scene3dBlendMode::Opaque, false, false).is_none());
+        assert!(
+            pbr.variants(false)
+                .pipeline_for(Scene3dBlendMode::Opaque, false, false)
+                .is_some()
+        );
+        assert!(
+            pbr.variants(false)
+                .pipeline_for(Scene3dBlendMode::AlphaBlend, false, false)
+                .is_none()
+        );
+        assert!(
+            pbr.variants(true)
+                .pipeline_for(Scene3dBlendMode::Opaque, false, false)
+                .is_none()
+        );
 
         // Distinct blend/cull/winding/instancing combinations compile once each.
         {
@@ -3734,8 +3795,8 @@ mod tests {
         use nux_ore_metal::gpu_resource::ResourceHandle;
         use nux_ore_metal::render_pass::RenderPassApi;
         use nux_ore_metal::types::{
-            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc,
-            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc, RenderPassDesc,
+            SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
         };
         use std::cell::RefCell;
         use std::ffi::c_void;
@@ -3780,13 +3841,19 @@ mod tests {
             fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
                 None
             }
-            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+            fn makeTextureViewImpl(
+                &mut self,
+                _: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
                 None
             }
             fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
                 None
             }
-            fn makeShaderModule(&mut self, desc: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+            fn makeShaderModule(
+                &mut self,
+                desc: &ShaderModuleDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
                 let mut module = nux_ore_metal::new_shader_module_backend_base();
                 module.applyBindingMapFromDesc(desc);
                 Some(ResourceHandle::new(None, module).erase())
@@ -3908,7 +3975,12 @@ mod tests {
         );
         compiled_no_inst
             .non_instanced
-            .ensure_variant(&mut *ore_fail_inst.borrow_mut(), Scene3dBlendMode::Additive, false, false)
+            .ensure_variant(
+                &mut *ore_fail_inst.borrow_mut(),
+                Scene3dBlendMode::Additive,
+                false,
+                false,
+            )
             .expect("custom additive variant should compile lazily on demand");
         assert!(
             compiled_no_inst

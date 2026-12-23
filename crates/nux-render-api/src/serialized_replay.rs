@@ -1,7 +1,7 @@
 //! `include/utils/serialized_replay.hpp` + `utils/serialized_replay.cpp`.
+use crate::compact_hash_map::CompactU64HashMap;
 use crate::serialize_ops::*;
 use crate::*;
-use crate::compact_hash_map::CompactU64HashMap;
 use std::rc::Rc;
 
 /// Owned renderer proxies preserve the upstream callback's renderer identity

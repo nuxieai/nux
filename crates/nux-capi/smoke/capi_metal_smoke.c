@@ -137,6 +137,122 @@ static void check_completion_probe(void)
     dispatch_release(probe.semaphore);
 }
 
+static void put_le(uint8_t* at, uint64_t value, size_t size)
+{
+    for (size_t i = 0; i < size; i++)
+    {
+        at[i] = (uint8_t)(value >> (8 * i));
+    }
+}
+
+static size_t append_create(uint8_t* out,
+                            size_t offset,
+                            uint64_t id,
+                            uint16_t kind,
+                            uint32_t parent_kind,
+                            uint64_t parent_val)
+{
+    const size_t record_length = 44;
+    uint8_t* r = out + offset;
+    memset(r, 0, record_length);
+    put_le(r, NUX_SCENE_COMMAND_TAG_CREATE, 2);
+    put_le(r + 4, record_length, 4);
+    put_le(r + 8, id, 8);
+    put_le(r + 16, kind, 2);
+    put_le(r + 20, parent_kind, 4);
+    put_le(r + 24, parent_val, 8);
+    put_le(r + 32, NUX_SCENE_COMMAND_OBJECT_NONE, 4);
+    return offset + record_length;
+}
+
+static size_t append_set4(uint8_t* out,
+                          size_t offset,
+                          uint32_t target_kind,
+                          uint64_t target_val,
+                          uint16_t key,
+                          uint8_t value_kind,
+                          uint32_t bits)
+{
+    const size_t record_length = 28;
+    uint8_t* r = out + offset;
+    memset(r, 0, record_length);
+    put_le(r, NUX_SCENE_COMMAND_TAG_SET, 2);
+    put_le(r + 4, record_length, 4);
+    put_le(r + 8, target_kind, 4);
+    put_le(r + 12, target_val, 8);
+    put_le(r + 20, key, 2);
+    r[22] = value_kind;
+    put_le(r + 24, bits, 4);
+    return offset + record_length;
+}
+
+static uint32_t f32_bits(float value)
+{
+    uint32_t bits = 0;
+    memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
+
+static size_t build_solid_rect_batch(uint8_t* out, size_t cap)
+{
+    size_t len = NUX_SCENE_COMMAND_BUFFER_HEADER_SIZE;
+    memset(out, 0, len);
+    put_le(out, NUX_SCENE_COMMAND_BUFFER_MAGIC, 4);
+    put_le(out + 4, NUX_SCENE_COMMAND_BUFFER_REVISION, 2);
+    put_le(out + 16, NUX_SCENE_COMMAND_SCHEMA_DIGEST, 8);
+
+    len = append_create(out, len, 1, 409, NUX_SCENE_COMMAND_OBJECT_LOADED, 0);
+    len = append_create(out, len, 2, 3, NUX_SCENE_COMMAND_OBJECT_ID, 1);
+    len = append_set4(out, len, NUX_SCENE_COMMAND_OBJECT_ID, 2, 13,
+                      NUX_SCENE_COMMAND_VALUE_NUMBER, f32_bits(2.0f));
+    len = append_set4(out, len, NUX_SCENE_COMMAND_OBJECT_ID, 2, 14,
+                      NUX_SCENE_COMMAND_VALUE_NUMBER, f32_bits(1.5f));
+    len = append_create(out, len, 3, 7, NUX_SCENE_COMMAND_OBJECT_ID, 2);
+    len = append_set4(out, len, NUX_SCENE_COMMAND_OBJECT_ID, 3, 20,
+                      NUX_SCENE_COMMAND_VALUE_NUMBER, f32_bits(4.0f));
+    len = append_set4(out, len, NUX_SCENE_COMMAND_OBJECT_ID, 3, 21,
+                      NUX_SCENE_COMMAND_VALUE_NUMBER, f32_bits(3.0f));
+    len = append_create(out, len, 4, 20, NUX_SCENE_COMMAND_OBJECT_ID, 2);
+    len = append_create(out, len, 5, 18, NUX_SCENE_COMMAND_OBJECT_ID, 4);
+    len = append_set4(out, len, NUX_SCENE_COMMAND_OBJECT_ID, 5, 37,
+                      NUX_SCENE_COMMAND_VALUE_COLOR, 0xff20c040u);
+    CHECK(len <= cap);
+    put_le(out + 8, len, 8);
+    return len;
+}
+
+typedef struct MountState
+{
+    bool applied;
+} MountState;
+
+static NuxStatus mount_rect_drive(void* context,
+                                  const NuxPlayerDriverRound* round,
+                                  NuxSceneWriter* writer)
+{
+    MountState* state = context;
+    if (round->index != 0 || state->applied)
+    {
+        return NUX_STATUS_OK;
+    }
+    state->applied = true;
+    uint8_t batch[512];
+    size_t len = build_solid_rect_batch(batch, sizeof batch);
+    NuxSceneObject root = {
+        .struct_size = sizeof(NuxSceneObject),
+        .object_kind = NUX_SCENE_COMMAND_OBJECT_LOADED,
+        .local_id = 0,
+    };
+    NuxSceneCommandOutcome outcome = {
+        .struct_size = sizeof(NuxSceneCommandOutcome),
+    };
+    CHECK(nux_scene_writer_apply_commands(writer, &root, batch, len, &outcome) ==
+          NUX_STATUS_OK);
+    CHECK(outcome.refusal == NUX_SCENE_COMMAND_REFUSAL_NONE);
+    CHECK(outcome.created_count == 5);
+    return NUX_STATUS_OK;
+}
+
 int main(int argc, char** argv)
 {
     (void)argv;
@@ -159,6 +275,15 @@ int main(int argc, char** argv)
     NuxPlayer* player = NULL;
     CHECK(nux_player_new_static(artboard, &player) == NUX_STATUS_OK);
 
+    MountState mount = {.applied = false};
+    NuxPlayerDriver driver = {
+        .struct_size = sizeof(NuxPlayerDriver),
+        .context = &mount,
+        .drive = mount_rect_drive,
+        .release = NULL,
+    };
+    CHECK(nux_player_driver_set(player, &driver) == NUX_STATUS_OK);
+
     NuxPlayerStep initial_step = {
         .struct_size = sizeof(NuxPlayerStep),
         .elapsed_seconds = 0.0f,
@@ -167,6 +292,8 @@ int main(int argc, char** argv)
     CHECK(nux_player_step(player, &initial_step, &initial_result) ==
           NUX_STATUS_OK);
     CHECK(nux_player_step_result_free(initial_result) == NUX_STATUS_OK);
+    CHECK(nux_player_driver_clear(player) == NUX_STATUS_OK);
+    CHECK(mount.applied);
     CHECK(nux_file_free(file) == NUX_STATUS_OK);
     CHECK(nux_artboard_instance_free(artboard) == NUX_STATUS_OK);
 
@@ -217,6 +344,7 @@ int main(int argc, char** argv)
     send_void(drawable, "release");
     CHECK(result == NULL);
     CHECK(outcome.disposition == NUX_RENDERER_DISPOSITION_PRESENTED);
+    CHECK(outcome.draw_calls > 0);
     CHECK(dispatch_semaphore_wait(
               completion.semaphore,
               dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);

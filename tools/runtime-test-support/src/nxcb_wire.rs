@@ -163,19 +163,24 @@ pub fn solid_rect_batch(schema_digest: u64, width: f32, height: f32, argb: u32) 
             .int
     };
     let mut b = WireCommandBuffer::new(schema_digest);
-    b.create(1, kind("LayoutComponent"), Some(WireObjectRef::Loaded(0)), None)
-        .create(2, kind("Shape"), Some(WireObjectRef::Id(1)), None)
-        .set_number(WireObjectRef::Id(2), prop("Node", "x"), width * 0.5)
-        .set_number(WireObjectRef::Id(2), prop("Node", "y"), height * 0.5)
-        .create(3, kind("Rectangle"), Some(WireObjectRef::Id(2)), None)
-        .set_number(WireObjectRef::Id(3), prop("ParametricPath", "width"), width)
-        .set_number(
-            WireObjectRef::Id(3),
-            prop("ParametricPath", "height"),
-            height,
-        )
-        .create(4, kind("Fill"), Some(WireObjectRef::Id(2)), None)
-        .create(5, kind("SolidColor"), Some(WireObjectRef::Id(4)), None)
-        .set_color(WireObjectRef::Id(5), prop("SolidColor", "colorValue"), argb);
+    b.create(
+        1,
+        kind("LayoutComponent"),
+        Some(WireObjectRef::Loaded(0)),
+        None,
+    )
+    .create(2, kind("Shape"), Some(WireObjectRef::Id(1)), None)
+    .set_number(WireObjectRef::Id(2), prop("Node", "x"), width * 0.5)
+    .set_number(WireObjectRef::Id(2), prop("Node", "y"), height * 0.5)
+    .create(3, kind("Rectangle"), Some(WireObjectRef::Id(2)), None)
+    .set_number(WireObjectRef::Id(3), prop("ParametricPath", "width"), width)
+    .set_number(
+        WireObjectRef::Id(3),
+        prop("ParametricPath", "height"),
+        height,
+    )
+    .create(4, kind("Fill"), Some(WireObjectRef::Id(2)), None)
+    .create(5, kind("SolidColor"), Some(WireObjectRef::Id(4)), None)
+    .set_color(WireObjectRef::Id(5), prop("SolidColor", "colorValue"), argb);
     b.finish()
 }
