@@ -141,6 +141,22 @@ fn command_built_content_renders_through_android_vulkan() {
             clear_pixels >= 200,
             "expected surrounding clear-color pixels, got {clear_pixels}"
         );
+        let pixel = |x: usize, y: usize| &pixels[(y * 64 + x) * 4..][..4];
+        let top_left = pixel(16, 8);
+        assert!(
+            top_left[0] >= 240 && top_left[1] <= 15 && top_left[2] <= 15 && top_left[3] >= 250,
+            "expected top-row-first red fill at (16, 8), got {top_left:?}"
+        );
+        assert_eq!(
+            pixel(16, 24),
+            &clear_px,
+            "vertically mirrored pixel (16, 24) must remain clear color (frame vertically inverted?)"
+        );
+        assert_eq!(
+            pixel(48, 8),
+            &clear_px,
+            "horizontally mirrored pixel (48, 8) must remain clear color"
+        );
         assert_eq!(nux_android_vulkan_frame_free(frame), NuxStatus::Ok);
 
         assert_eq!(nux_player_free(player), NuxStatus::Ok);
