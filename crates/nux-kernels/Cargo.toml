@@ -10,6 +10,8 @@ repository.workspace = true
 strict-fp = []
 # Deterministic map iteration for tooling and test harnesses.
 tools = []
+# Supplies the monotonic browser clock and VM hash entropy on wasm32.
+js-host-seed = ["dep:js-sys", "dep:wasm-bindgen"]
 
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
@@ -23,6 +25,10 @@ unicode-script = "0.5.8"
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 libc = "0.2"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
 
 [dev-dependencies]
 nux-schema = { path = "../nux-schema", default-features = false }

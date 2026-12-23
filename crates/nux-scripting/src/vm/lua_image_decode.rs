@@ -10,7 +10,7 @@ use crate::luau::{AnyUserData, Buffer, Lua, RegistryKey, Result, Value};
 use nux_image_codec::{
     DecodedImageRgba, decode_image_rgba, decoded_rgba_len, preflight_encoded_image,
 };
-use nux_runtime::{
+use crate::{
     WorkCallbacks, WorkCancellationHandle, WorkPool, WorkTask, get_global_work_pool,
 };
 
@@ -273,13 +273,13 @@ struct CompletionQueue(VecDeque<DecodeCompletion>);
 impl CompletionQueue {
     fn push_back(&mut self, completion: DecodeCompletion) {
         self.0.push_back(completion);
-        nux_runtime::vm_completions_queued(1);
+        crate::vm_completions_queued(1);
     }
 
     fn take_front(&mut self, limit: usize) -> Vec<DecodeCompletion> {
         let count = self.0.len().min(limit);
         let taken = self.0.drain(..count).collect();
-        nux_runtime::vm_completions_taken(count);
+        crate::vm_completions_taken(count);
         taken
     }
 
@@ -294,7 +294,7 @@ impl CompletionQueue {
 
 impl Drop for CompletionQueue {
     fn drop(&mut self) {
-        nux_runtime::vm_completions_taken(self.0.len());
+        crate::vm_completions_taken(self.0.len());
     }
 }
 
@@ -662,7 +662,7 @@ pub(super) fn registry_has_pending_work(registry: &ImageDecodeRegistry) -> bool 
     {
         return true;
     }
-    nux_runtime::get_global_work_pool_if_exists()
+    crate::get_global_work_pool_if_exists()
         .is_some_and(|pool| pool.has_pending_work_for_owner(registry.owner_id))
 }
 
@@ -739,7 +739,7 @@ mod tests {
     #[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
     use crate::luau::Table;
     #[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
-    use nux_runtime::{ScriptInstance, ScriptingVm as RuntimeScriptingVm};
+    use crate::{ScriptInstance, ScriptingVm as RuntimeScriptingVm};
 
     use crate::vm::view_model::{ScriptedContext, create_scripted_context};
     #[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
@@ -1010,7 +1010,7 @@ mod tests {
 
         assert!(
             !instance
-                .call_advance_truthy(1.0 / 60.0, &mut nux_runtime::NoopScriptHost)
+                .call_advance_truthy(1.0 / 60.0, &mut crate::NoopScriptHost)
                 .unwrap()
         );
         assert_eq!(
@@ -1108,7 +1108,7 @@ mod custom_decoder_tests {
     use crate::luau::Table;
     use crate::vm::ScriptVm;
     use crate::vm::view_model::{ScriptedContext, create_scripted_context};
-    use nux_runtime::ScriptingVm as RuntimeScriptingVm;
+    use crate::ScriptingVm as RuntimeScriptingVm;
 
     fn exec_source_via_bytecode(vm: &ScriptVm, name: &str, source: &str) {
         let bytecode = nux_luau_compiler::compile_source_bytes(

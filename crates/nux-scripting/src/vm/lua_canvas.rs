@@ -1254,7 +1254,7 @@ mod tests {
             let result = super::super::lua_path::call_path_effect_update(
                 &effect,
                 RawPath::new(),
-                nux_runtime::ScriptNode::default(),
+                crate::ScriptNode::default(),
                 None,
             );
             if fail {

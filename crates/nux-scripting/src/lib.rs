@@ -29,7 +29,17 @@
     )
 )]
 
+pub mod async_work;
+pub mod contract;
 pub mod envelope;
+pub mod host_assets;
+pub mod logging_scripting_context;
+
+pub use async_work::work_pool::*;
+pub use async_work::work_task::*;
+pub use contract::*;
+pub use host_assets::*;
+pub use logging_scripting_context::{ScriptingLogLevel, ScriptingLogSink};
 
 #[cfg(feature = "luau-host")]
 pub mod gpu_canvas;
@@ -48,6 +58,12 @@ pub mod luau;
 
 #[cfg(feature = "luau-host")]
 pub mod vm;
+
+#[cfg(feature = "engine")]
+pub mod engine_host;
+
+#[cfg(feature = "engine")]
+pub use engine_host::{EngineScriptBackend, EngineScriptHost};
 
 #[cfg(feature = "luau-host")]
 pub use vm::{

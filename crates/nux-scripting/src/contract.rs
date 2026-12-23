@@ -10,6 +10,22 @@ use nux_render_api::{
     BlendMode, Factory as RenderFactory, RawPath, RenderPaintStyle, Renderer, StrokeCap, StrokeJoin,
 };
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    List(Vec<HostValue>),
+    Object(BTreeMap<String, HostValue>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostCommand {
+    pub name: String,
+    pub payload: HostValue,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptError {
     message: String,
@@ -505,7 +521,7 @@ impl ScriptImageAssets {
 pub struct ScriptFont {
     asset_global_id: Option<u32>,
     live_font_bytes: Option<Arc<[u8]>>,
-    native_font: Option<crate::source::text_engine::FontRef>,
+    native_font: Option<nux_kernels::text::text_engine::FontRef>,
 }
 
 impl fmt::Debug for ScriptFont {
@@ -520,7 +536,7 @@ impl fmt::Debug for ScriptFont {
 
 impl ScriptFont {
     #[doc(hidden)]
-    pub fn from_native_font(font: crate::source::text_engine::FontRef) -> Self {
+    pub fn from_native_font(font: nux_kernels::text::text_engine::FontRef) -> Self {
         Self {
             asset_global_id: None,
             live_font_bytes: None,
@@ -528,11 +544,11 @@ impl ScriptFont {
         }
     }
     #[doc(hidden)]
-    pub fn native_font(&self) -> Option<crate::source::text_engine::FontRef> {
+    pub fn native_font(&self) -> Option<nux_kernels::text::text_engine::FontRef> {
         self.native_font.clone()
     }
     #[doc(hidden)]
-    pub fn with_native_font(mut self, font: crate::source::text_engine::FontRef) -> Self {
+    pub fn with_native_font(mut self, font: nux_kernels::text::text_engine::FontRef) -> Self {
         self.native_font = Some(font);
         self
     }
@@ -603,7 +619,7 @@ pub trait ScriptArtboard {
         pointer_id: i32,
         x: f32,
         y: f32,
-        event: crate::source::scroll_event::ScrollEvent,
+        event: nux_kernels::scroll_event::ScrollEvent,
         timestamp_seconds: f32,
     ) -> Result<u32, ScriptError>;
     fn data(&self) -> Option<ScriptViewModel> {
@@ -807,7 +823,7 @@ pub trait ScriptInstance {
         _pointer_id: i32,
         _local_x: f32,
         _local_y: f32,
-        _event: crate::source::scroll_event::ScrollEvent,
+        _event: nux_kernels::scroll_event::ScrollEvent,
         _timestamp: f32,
         _host: &mut dyn ScriptHost,
     ) -> Result<ScriptedDrawablePointerResult, ScriptError> {

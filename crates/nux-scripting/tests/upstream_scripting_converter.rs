@@ -2,7 +2,7 @@
 //! `tests/unit_tests/runtime/scripting/scripting_converter_test.cpp`.
 #![cfg(feature = "luau-host")]
 
-use nux_runtime::{ScriptDataConverterMethod, ScriptInstance, ScriptValue};
+use nux_scripting::{ScriptDataConverterMethod, ScriptInstance, ScriptValue};
 use nux_scripting::luau::{Function, Table};
 use nux_scripting::vm::{LuaScriptInstance, ScriptVm};
 

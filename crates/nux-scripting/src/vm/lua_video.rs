@@ -54,14 +54,14 @@ pub(super) fn create_video_controller_userdata(
 }
 
 pub(super) struct ScriptVideoControllerUserData {
-    controller: Rc<dyn nux_runtime::ScriptVideoController>,
+    controller: Rc<dyn crate::ScriptVideoController>,
     alive: Rc<Cell<bool>>,
     needs_update: Rc<Cell<bool>>,
 }
 
 impl ScriptVideoControllerUserData {
     pub(super) fn new(
-        controller: Rc<dyn nux_runtime::ScriptVideoController>,
+        controller: Rc<dyn crate::ScriptVideoController>,
         alive: Rc<Cell<bool>>,
         needs_update: Rc<Cell<bool>>,
     ) -> Self {
@@ -84,7 +84,7 @@ fn check_video(
     )
 }
 
-type LiveVideoController = (Rc<dyn nux_runtime::ScriptVideoController>, Rc<Cell<bool>>);
+type LiveVideoController = (Rc<dyn crate::ScriptVideoController>, Rc<Cell<bool>>);
 
 #[inline(never)]
 fn extract_live_controller(

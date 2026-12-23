@@ -35,7 +35,7 @@ android-authored-wgsl = [
     "scripting",
     "nux-scripting/android-authored-wgsl",
 ]
-threading = ["nux-runtime/threading"]
+threading = ["nux-runtime/threading", "nux-scripting?/threading"]
 # Optional Luau VM backend (`nux-luau-vm`) for Tier 2 scripted nodes and
 # `nux-scripting`. Enabled automatically by `scripting` so existing callers
 # retain identical behavior; omit both for slim Tier 1 builds.
@@ -49,6 +49,7 @@ scripting-luau = [
 scripting = [
     "scripting-luau",
     "dep:nux-scripting",
+    "nux-scripting/engine",
 ]
 
 [dependencies]

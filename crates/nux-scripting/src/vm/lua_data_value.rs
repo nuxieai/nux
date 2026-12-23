@@ -8,7 +8,7 @@ use crate::luau::vm::{self, HostCtx, HostError};
 #[cfg(test)]
 use crate::luau::{AnyUserData, Lua, Value};
 use crate::luau::{Error, Result};
-use nux_runtime::{ScriptCoreString, ScriptValue};
+use crate::{ScriptCoreString, ScriptValue};
 
 use super::host_memory_budget::HostMemoryCharge;
 use super::userdata_tags::{
@@ -619,7 +619,7 @@ mod tests {
     fn data_converter_reading_nil_input_value_raises_invalid_index_error() {
         use crate::luau::Table;
         use crate::vm::LuaScriptInstance;
-        use nux_runtime::{ScriptDataConverterMethod, ScriptInstance, ScriptValue};
+        use crate::{ScriptDataConverterMethod, ScriptInstance, ScriptValue};
 
         let vm = ScriptVm::new();
         vm.install_rive_globals().unwrap();

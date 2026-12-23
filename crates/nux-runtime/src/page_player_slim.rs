@@ -1,27 +1,11 @@
 //! Minimal non-legacy page-player DTOs (replaces `page_player` when
 //! `legacy-runtime` is disabled in shipping `nux-capi` builds).
 
-use std::collections::BTreeMap;
-
 use crate::source::input::focusable::{Key, KeyModifiers};
 
+pub use nux_scripting::{HostCommand, HostValue};
+
 pub const MAX_DRIVER_ROUNDS: usize = 8;
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum HostValue {
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    List(Vec<HostValue>),
-    Object(BTreeMap<String, HostValue>),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct HostCommand {
-    pub name: String,
-    pub payload: HostValue,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectRef {

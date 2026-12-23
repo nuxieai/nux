@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{Error, Lua, with_lent_vm_result};
-use nux_runtime::source::{
+use nux_kernels::{
     renderer::to_render_raw_path,
     text::font_hb::HbFont,
-    text_engine::{Coord, Feature, FontRef},
+    text::text_engine::{Coord, Feature, FontRef},
 };
-use nux_runtime::{HostOwnerToken, RuntimeFontAssetOwners, ScriptFont};
+use crate::{RuntimeFontAssetOwners, ScriptFont};
+use nux_kernels::owner_token::HostOwnerToken;
 
 use super::host_memory_budget::HostMemoryCharge;
 use super::userdata_tags::{
@@ -125,7 +126,7 @@ fn font_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     enum FontProp {
         Num(f64),
         Bool(bool),
-        Axes(Vec<nux_runtime::source::text_engine::Axis>),
+        Axes(Vec<nux_kernels::text::text_engine::Axis>),
         Features(Vec<u32>),
         Invalid,
     }

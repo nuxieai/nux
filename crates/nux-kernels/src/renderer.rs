@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use crate::layout::{Alignment, Fit};
-use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, path_types::PathVerb, raw_path::RawPath};
+use crate::math::{aabb::Aabb, mat2d::Mat2D, path_types::PathVerb, raw_path::RawPath};
 
 pub use nux_render_api::{
     BlendMode, ColorInt, FillRule, ImageFilter, ImageSampler, ImageWrap, RenderBufferFlags,
@@ -142,4 +142,4 @@ pub fn compute_alignment(
     )
 }
 
-pub use nux_kernels::text::text_engine::is_white_space;
+pub use crate::text::text_engine::is_white_space;

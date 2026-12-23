@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use nux_runtime::{
+use nux_scripting::{
     NoopScriptHost, ScriptDataConverterMethod, ScriptInstance, ScriptMethod, ScriptValue,
 };
 use nux_scripting::host_commands::{HostCommand, HostCommandHost, HostCommandLimits, HostValue};

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{AnyUserData, Error, Lua, Result, with_lent_lua_result, with_lent_vm_result};
 use nux_render_api::{ImageFilter, ImageSampler, ImageWrap, RenderCanvasHandle, RenderImage};
-use nux_runtime::{RuntimeImageAssetOwners, ScriptImage, ScriptImageAssets};
+use crate::{RuntimeImageAssetOwners, ScriptImage, ScriptImageAssets};
 
 use super::logging_scripting_context::LoggingScriptingContext;
 use super::userdata_tags::{
@@ -110,7 +110,7 @@ pub(crate) struct ScriptedImage {
 enum ImageSource {
     Fixed(Rc<dyn RenderImage>),
     /// Always the frame an engine-agnostic video controller shows now, or its poster.
-    VideoController(Rc<dyn nux_runtime::ScriptVideoController>),
+    VideoController(Rc<dyn crate::ScriptVideoController>),
 }
 
 impl ScriptedImage {
@@ -148,7 +148,7 @@ impl ScriptedImage {
     }
 
     /// A picture that always shows the video controller's current frame.
-    pub(crate) fn from_video_controller(video: Rc<dyn nux_runtime::ScriptVideoController>) -> Self {
+    pub(crate) fn from_video_controller(video: Rc<dyn crate::ScriptVideoController>) -> Self {
         Self {
             source: ImageSource::VideoController(video),
             source_canvas: None,

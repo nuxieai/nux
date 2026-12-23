@@ -15,7 +15,8 @@ path = "lib.rs"
 [features]
 "strict-fp" = []
 "tools" = []
-"default" = ["tools"]
+"js-host-seed" = ["dep:js-sys", "dep:wasm-bindgen"]
+"default" = ["js-host-seed", "tools"]
 
 [dependencies]
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
@@ -32,3 +33,7 @@ path = "lib.rs"
 
 [target."cfg(not(all(target_arch = \"wasm32\", target_os = \"unknown\")))".dependencies]
 "libc" = { "version" = "0.2" }
+
+[target."cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))".dependencies]
+"js-sys" = { "version" = "0.3", "optional" = true }
+"wasm-bindgen" = { "version" = "0.2", "optional" = true }

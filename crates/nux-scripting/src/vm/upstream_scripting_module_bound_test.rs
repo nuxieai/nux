@@ -127,7 +127,7 @@ fn expired_module_deadline_sets_the_upstream_error_and_budget_flag() {
         // replace that interrupt or raise/remove the existing safepoint ceiling.
         vm.module_execution_timing
             .deadline
-            .set(Some(nux_runtime::engine_now_micros().saturating_sub(2000)));
+            .set(Some(nux_kernels::engine_now_micros().saturating_sub(2000)));
         let error = vm
             .lua
             .load("while true do end")
@@ -168,7 +168,7 @@ fn module_deadline_survives_host_interrupt_replacement_or_removal() {
             let execution = vm.start_module_execution().unwrap();
             vm.module_execution_timing
                 .deadline
-                .set(Some(nux_runtime::engine_now_micros().saturating_sub(2000)));
+                .set(Some(nux_kernels::engine_now_micros().saturating_sub(2000)));
             let error = vm
                 .lua()
                 .load("while true do end")
@@ -233,7 +233,7 @@ fn module_error_hook_observes_restored_timeout_and_can_run_lua() {
                     .create_function(move |_, (): ()| {
                         timing
                             .deadline
-                            .set(Some(nux_runtime::engine_now_micros().saturating_sub(2000)));
+                            .set(Some(nux_kernels::engine_now_micros().saturating_sub(2000)));
                         Ok(())
                     })
                     .unwrap(),

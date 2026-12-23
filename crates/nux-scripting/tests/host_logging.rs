@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use nux_runtime::{NoopScriptHost, ScriptInstance, ScriptMethod};
+use nux_scripting::{NoopScriptHost, ScriptInstance, ScriptMethod};
 use nux_scripting::luau::{Error, Table};
 use nux_scripting::vm::{ScriptVm, ScriptingLogLevel};
 

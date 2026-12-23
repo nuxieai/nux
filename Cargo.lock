@@ -1093,6 +1093,7 @@ version = "0.16.0"
 dependencies = [
  "bytemuck",
  "harfrust",
+ "js-sys",
  "libc",
  "nux-render-api",
  "nux-schema",
@@ -1101,6 +1102,7 @@ dependencies = [
  "unicode-bidi",
  "unicode-properties",
  "unicode-script",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1298,27 +1300,16 @@ dependencies = [
 name = "nux-runtime"
 version = "0.16.0"
 dependencies = [
- "bytemuck",
- "harfrust",
- "js-sys",
- "libc",
  "nux-engine",
  "nux-kernels",
  "nux-render-api",
  "nux-render-stream",
- "nux-script-signature",
+ "nux-scripting",
  "nux-sriv",
  "png",
  "serde",
  "serde_json",
  "sha2",
- "skrifa",
- "taffy",
- "unicode-bidi",
- "unicode-properties",
- "unicode-script",
- "wasm-bindgen",
- "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1356,7 +1347,9 @@ dependencies = [
  "image-webp",
  "libhydrogen",
  "nux-binary",
+ "nux-engine",
  "nux-image-codec",
+ "nux-kernels",
  "nux-luau-ast",
  "nux-luau-bytecode",
  "nux-luau-common",
@@ -1365,7 +1358,6 @@ dependencies = [
  "nux-ore-metal",
  "nux-render-api",
  "nux-renderer",
- "nux-runtime",
  "nux-schema",
  "nux-script-signature",
  "nux-sriv",

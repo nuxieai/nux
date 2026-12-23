@@ -12,7 +12,7 @@ use nux_render_api::{
     BlendMode, ColorInt, Mat2D, RenderPaint as RenderPaintTrait, RenderPaintStyle, StrokeCap,
     StrokeJoin,
 };
-use nux_runtime::ScriptPaint as RuntimeScriptPaint;
+use crate::ScriptPaint as RuntimeScriptPaint;
 
 use super::lua_mat2d::{ScriptedMat2D, ensure_mat2d_tag, push_mat2d};
 use super::lua_renderer_library::RendererBindings;
@@ -200,7 +200,7 @@ fn apply_backend_paint_update(paint: &mut dyn RenderPaintTrait, update: PaintUpd
         PaintUpdate::BlendMode(blend_mode) => {
             paint.blend_mode(blend_mode);
             paint.additiveness(
-                nux_runtime::source::shapes::paint::blend_mode::additiveness_for(blend_mode, 255),
+                nux_kernels::blend_mode::additiveness_for(blend_mode, 255),
             );
         }
         PaintUpdate::Feather(feather) => paint.feather(feather),
@@ -431,7 +431,7 @@ impl ScriptedPaint {
         render_paint.feather(snapshot.feather);
         render_paint.blend_mode(snapshot.blend_mode);
         render_paint.additiveness(
-            nux_runtime::source::shapes::paint::blend_mode::additiveness_for(
+            nux_kernels::blend_mode::additiveness_for(
                 snapshot.blend_mode,
                 255,
             ),
@@ -508,7 +508,7 @@ impl ScriptedPaint {
         if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
             paint.blend_mode(blend_mode);
             paint.additiveness(
-                nux_runtime::source::shapes::paint::blend_mode::additiveness_for(blend_mode, 255),
+                nux_kernels::blend_mode::additiveness_for(blend_mode, 255),
             );
         }
     }

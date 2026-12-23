@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{Error, Lua, Result, Value};
-use nux_runtime::{ScriptListenerActionMethod, ScriptListenerInvocation, ScriptMethod};
+use crate::{ScriptListenerActionMethod, ScriptListenerInvocation, ScriptMethod};
 
 use super::userdata_tags::{
     self, HostFn, borrow_tagged, check_tagged_userdata, dispatch_namecall, get_arg,

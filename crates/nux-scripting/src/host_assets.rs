@@ -3,7 +3,7 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use crate::source::text_engine::FontRef;
+use nux_kernels::text::text_engine::FontRef;
 use nux_render_api::{Factory, ImageDecodeError, RenderImage};
 
 #[derive(Clone, Default)]

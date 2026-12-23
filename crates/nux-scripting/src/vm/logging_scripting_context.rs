@@ -2,7 +2,7 @@
 
 use crate::luau::Error;
 
-pub use nux_runtime::source::logging_scripting_context::{ScriptingLogLevel, ScriptingLogSink};
+pub use crate::logging_scripting_context::{ScriptingLogLevel, ScriptingLogSink};
 
 type LocalLogSink = std::rc::Rc<dyn Fn(ScriptingLogLevel, &[u8])>;
 

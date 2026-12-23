@@ -349,9 +349,11 @@ runtime-abort-gate:
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
 		-p nux-video-host --lib
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
-		-p nux-runtime --lib --test work_pool --test work_task
+		-p nux-runtime --lib
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
-		-p nux-runtime --features threading --lib --test work_pool --test work_task
+		-p nux-scripting --no-default-features --lib --test work_pool --test work_task
+	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
+		-p nux-scripting --no-default-features --features threading --lib --test work_pool --test work_task
 	NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
 		-p nux-capi --lib -- $(NUX_CAPI_ABORT_SKIP_TESTS)
 	RIVE_RUNTIME_DIR="$(RIVE_RUNTIME_DIR)" NUX_RUNTIME_PANIC=abort $(RUST_BUILD) test --locked \
@@ -390,6 +392,10 @@ lint-gate:
 	done; \
 	echo "== lint-gate (deny, features): nux-runtime --features threading =="; \
 	$(RUST_BUILD) clippy -p nux-runtime --features threading --lib --quiet; \
+	echo "== lint-gate (deny, features): nux-scripting --features engine,threading =="; \
+	$(RUST_BUILD) clippy -p nux-scripting --features engine,threading --lib --quiet; \
+	echo "== lint-gate (deny, wasm): nux-scripting engine wasm =="; \
+	$(RUST_BUILD) clippy -p nux-scripting --no-default-features --features engine,js-host-seed --lib --target wasm32-unknown-unknown --quiet; \
 	echo "== lint-gate (deny, wasm): nux-runtime import-free wasm =="; \
 	$(RUST_BUILD) clippy -p nux-runtime --no-default-features --lib --target wasm32-unknown-unknown --quiet; \
 	echo "== lint-gate (deny, wasm): nux-video-host wasm =="; \
@@ -439,7 +445,9 @@ feature-compile-gate-portable:
 		"nux-image-codec --no-default-features" "$(RUST_BUILD) test -p nux-image-codec --no-default-features --lib" \
 		"nux-model3d --no-default-features" "$(RUST_BUILD) test -p nux-model3d --no-default-features --lib" \
 		"nux-runtime --features editor" "$(RUST_BUILD) test -p nux-runtime --features editor --lib --test editor_stroke_invalidation" \
-		"nux-runtime --features threading" "$(RUST_BUILD) check -p nux-runtime --features threading --lib --test work_pool" \
+		"nux-runtime --features threading" "$(RUST_BUILD) check -p nux-runtime --features threading --lib" \
+		"nux-scripting --features threading" "$(RUST_BUILD) check -p nux-scripting --no-default-features --features threading --lib --test work_pool --test work_task" \
+		"nux-scripting --features engine,js-host-seed" "$(RUST_BUILD) check -p nux-scripting --no-default-features --features engine,js-host-seed --lib" \
 		"nux-runtime --features tools" "$(RUST_BUILD) check -p nux-runtime --features tools --lib --tests" \
 		"nux-ore-metal --features tools" "$(RUST_BUILD) test -p nux-ore-metal --features tools --lib" \
 		"nux-renderer --features with-rive-path-query tests" "$(RUST_BUILD) test -p nux-renderer --no-default-features --features with-rive-path-query --lib" \

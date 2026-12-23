@@ -12,8 +12,8 @@ use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{AnyUserData, Value};
 use crate::luau::{Error, Lua, Result, Table};
 use nux_render_api::{Factory as RenderFactory, FillRule, RawPath as RenderRawPath, RenderPath};
-use nux_runtime::ScriptNode;
-use nux_runtime::source::{
+use crate::ScriptNode;
+use nux_kernels::{
     math::{
         contour_measure::{ContourMeasure, ContourMeasureIter, RefCntContourMeasureIter},
         mat2d::Mat2D,
@@ -1196,7 +1196,7 @@ mod upstream_scripted_path_tests {
         let unrelated = Value::UserData(
             super::super::lua_data_value::create_data_value(
                 lua,
-                nux_runtime::ScriptValue::Number(1.0),
+                crate::ScriptValue::Number(1.0),
             )
             .unwrap(),
         );
@@ -1661,7 +1661,7 @@ mod budget_tests {
     use crate::luau::AnyUserData;
     use crate::vm::{ScriptExecutionLimits, ScriptVm};
     use nux_render_api::{PersistentFactory, RecordingFactory};
-    use nux_runtime::source::math::raw_path::RawPath;
+    use nux_kernels::math::raw_path::RawPath;
 
     struct Vm {
         vm: ScriptVm,

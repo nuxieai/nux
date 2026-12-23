@@ -22,9 +22,9 @@ path = "lib.rs"
 "renderer-webgl2" = ["dep:nux-renderer", "nux-renderer/renderer-webgl2", "nux-engine/builtin-shaders-glsl", "nux-render-api/builtin-shaders-glsl"]
 "ore-metal-authored-msl" = ["scripting", "nux-scripting/apple-authored-msl", "dep:nux-ore-metal", "dep:objc2", "dep:objc2-metal"]
 "android-authored-wgsl" = ["scripting", "nux-scripting/android-authored-wgsl"]
-"threading" = ["nux-runtime/threading"]
+"threading" = ["nux-runtime/threading", "nux-scripting?/threading"]
 "scripting-luau" = ["nux-engine/scripting-luau", "nux-scripting?/luau"]
-"scripting" = ["scripting-luau", "dep:nux-scripting"]
+"scripting" = ["scripting-luau", "dep:nux-scripting", "nux-scripting/engine"]
 
 [dependencies]
 "nux-engine" = { "path" = "../nux-engine", "default-features" = false }

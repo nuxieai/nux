@@ -3,7 +3,7 @@
 #![cfg(all(feature = "luau-host", feature = "compiler"))]
 
 use nux_render_api::{PersistentFactory, RecordingFactory};
-use nux_runtime::{ScriptHost, ScriptInstance, ScriptMethod};
+use nux_scripting::{ScriptHost, ScriptInstance, ScriptMethod};
 use nux_scripting::vm::ScriptVm;
 
 mod support;

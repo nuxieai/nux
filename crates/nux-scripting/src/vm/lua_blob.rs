@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{AnyUserData, Error, Lua, Result, Value};
-use nux_runtime::RuntimeBlobAsset;
+use crate::RuntimeBlobAsset;
 
 use super::userdata_tags::{self, borrow_tagged, check_tagged_userdata};
 

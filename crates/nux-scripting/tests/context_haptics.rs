@@ -3,7 +3,7 @@
 mod support;
 
 use nux_render_api::{PersistentFactory, RecordingFactory};
-use nux_runtime::{
+use nux_scripting::{
     NoopScriptHost, ScriptHapticPulse, ScriptHapticRequest, ScriptInstance, ScriptMethod,
 };
 use nux_scripting::vm::ScriptVm;

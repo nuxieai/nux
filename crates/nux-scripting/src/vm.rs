@@ -51,7 +51,7 @@ mod lua_renderer;
 mod lua_renderer_library;
 pub(crate) mod lua_video;
 mod non_finite;
-use nux_runtime::engine_now_micros;
+use nux_kernels::engine_now_micros;
 mod resource_limits;
 pub(crate) mod userdata_tags;
 #[path = "vm/view_model_slim.rs"]
@@ -93,7 +93,7 @@ use logging_scripting_context::{LoggingScriptingContext, LoggingScriptingContext
 use lua_math::install_math_globals;
 use lua_rive_base::install_host_print;
 use nux_render_api::{Factory as RenderFactory, Renderer};
-use nux_runtime::{
+use crate::{
     PreparedScriptArtboard, RuntimeScriptProgram, ScriptArtboard, ScriptAssetRegistration,
     ScriptAssetRegistrationResult, ScriptCoreString, ScriptDataConverterMethod,
     ScriptDataConverterOptionalCall, ScriptError, ScriptHost, ScriptInstance,
@@ -1234,7 +1234,7 @@ mod lifecycle_tests {
         );
         let batch = RuntimeScriptingVm::register_script_assets(
             &vm_ctor,
-            &[nux_runtime::ScriptAssetRegistration {
+            &[crate::ScriptAssetRegistration {
                 name: "batch_unsigned",
                 bytecode: &bytecode,
                 is_protocol: false,
@@ -1312,7 +1312,7 @@ mod lifecycle_tests {
 
         let cached_unsigned_batch = RuntimeScriptingVm::register_script_assets(
             &vm_ctor,
-            &[nux_runtime::ScriptAssetRegistration {
+            &[crate::ScriptAssetRegistration {
                 name: "batch_signed_util",
                 bytecode: &bytecode,
                 is_protocol: false,
@@ -1672,7 +1672,7 @@ pub struct LuaScriptInstance {
     context_mark_needs_update_requested: Rc<Cell<bool>>,
     context_emitted_events: Rc<RefCell<Vec<(String, ScriptValue)>>>,
     context_pending_cursor: Rc<RefCell<Option<Option<String>>>>,
-    context_pending_haptics: Rc<RefCell<Vec<nux_runtime::ScriptHapticRequest>>>,
+    context_pending_haptics: Rc<RefCell<Vec<crate::ScriptHapticRequest>>>,
     callback_faulted: Cell<bool>,
     context_logical_size: Rc<Cell<(f32, f32)>>,
     context_view_model_is_resolved: bool,
@@ -2102,9 +2102,9 @@ impl LuaScriptInstance {
     fn abort_pending_haptics_with_stop(&self) {
         self.callback_faulted.set(true);
         if let Ok(mut pending) = self.context_pending_haptics.try_borrow_mut() {
-            nux_runtime::push_coalesced_script_haptic(
+            crate::push_coalesced_script_haptic(
                 &mut pending,
-                nux_runtime::ScriptHapticRequest::Stop,
+                crate::ScriptHapticRequest::Stop,
             );
         }
     }
@@ -3080,7 +3080,7 @@ impl ScriptVm {
     /// scheduling any decode work.
     pub fn set_image_asset_owners(
         &self,
-        owners: std::sync::Arc<nux_runtime::RuntimeImageAssetOwners>,
+        owners: std::sync::Arc<crate::RuntimeImageAssetOwners>,
     ) {
         lua_image::set_image_asset_owners(&self.lua, owners);
     }
@@ -3089,7 +3089,7 @@ impl ScriptVm {
     /// retain the resolved owner so assignment survives registry replacement.
     pub fn set_font_asset_owners(
         &self,
-        owners: std::sync::Arc<nux_runtime::RuntimeFontAssetOwners>,
+        owners: std::sync::Arc<crate::RuntimeFontAssetOwners>,
     ) {
         lua_font::set_font_asset_owners(&self.lua, owners);
     }
@@ -3161,7 +3161,7 @@ impl ScriptVm {
 
     /// Attach the importing file's image identities independently from its
     /// optional DataContext, matching `ScriptAsset::file()` ownership in C++.
-    pub fn set_image_assets(&self, assets: nux_runtime::ScriptImageAssets) {
+    pub fn set_image_assets(&self, assets: crate::ScriptImageAssets) {
         lua_image::set_script_image_assets(&self.lua, assets);
     }
 
@@ -4176,24 +4176,24 @@ impl LuaScriptInstance {
         argument: AnyUserData,
         hit_result: Rc<Cell<listener_invocation::ScriptedPointerHitResult>>,
         log_scroll_failure: bool,
-    ) -> std::result::Result<nux_runtime::ScriptedDrawablePointerResult, ScriptError> {
+    ) -> std::result::Result<crate::ScriptedDrawablePointerResult, ScriptError> {
         let lua = table.lua();
         let _property_owner = self.enter_property_owner(&lua);
         let call_result = function.protected_call::<Value>((table, argument));
         let mut hit = match hit_result.get() {
             listener_invocation::ScriptedPointerHitResult::None => {
-                nux_runtime::ScriptedDrawablePointerHit::None
+                crate::ScriptedDrawablePointerHit::None
             }
             listener_invocation::ScriptedPointerHitResult::Hit => {
-                nux_runtime::ScriptedDrawablePointerHit::Hit
+                crate::ScriptedDrawablePointerHit::Hit
             }
             listener_invocation::ScriptedPointerHitResult::HitOpaque => {
-                nux_runtime::ScriptedDrawablePointerHit::HitOpaque
+                crate::ScriptedDrawablePointerHit::HitOpaque
             }
         };
         match call_result {
             Ok(Value::Boolean(true)) => {
-                hit = nux_runtime::ScriptedDrawablePointerHit::HitOpaque;
+                hit = crate::ScriptedDrawablePointerHit::HitOpaque;
             }
             Ok(_) => {}
             Err(error) => {
@@ -4207,7 +4207,7 @@ impl LuaScriptInstance {
                 }
             }
         }
-        Ok(nux_runtime::ScriptedDrawablePointerResult { invoked: true, hit })
+        Ok(crate::ScriptedDrawablePointerResult { invoked: true, hit })
     }
 
     #[inline(never)]
@@ -4605,13 +4605,13 @@ impl ScriptInstance for LuaScriptInstance {
         pointer_id: i32,
         local_x: f32,
         local_y: f32,
-        event: nux_runtime::source::scroll_event::ScrollEvent,
+        event: nux_kernels::scroll_event::ScrollEvent,
         timestamp: f32,
         _host: &mut dyn ScriptHost,
-    ) -> std::result::Result<nux_runtime::ScriptedDrawablePointerResult, ScriptError> {
+    ) -> std::result::Result<crate::ScriptedDrawablePointerResult, ScriptError> {
         self.reset_execution_budget();
         let Some(table) = self.table.clone() else {
-            return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
+            return Ok(crate::ScriptedDrawablePointerResult::default());
         };
         let value: Value = match table
             .get_field("pointerWheel")
@@ -4623,7 +4623,7 @@ impl ScriptInstance for LuaScriptInstance {
                 .map_err(|error| self.script_error(error))?,
         };
         let Value::Function(function) = value else {
-            return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
+            return Ok(crate::ScriptedDrawablePointerResult::default());
         };
         let lua = table.lua();
         let (argument, hit_result) = lua_input::scroll_event_argument(
@@ -4652,13 +4652,13 @@ impl ScriptInstance for LuaScriptInstance {
         dx: f32,
         dy: f32,
         _host: &mut dyn ScriptHost,
-    ) -> std::result::Result<nux_runtime::ScriptedDrawablePointerResult, ScriptError> {
+    ) -> std::result::Result<crate::ScriptedDrawablePointerResult, ScriptError> {
         self.reset_execution_budget();
         let Some(table) = self.table.clone() else {
-            return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
+            return Ok(crate::ScriptedDrawablePointerResult::default());
         };
         let Some(function) = self.lookup_script_method_field(&table, method)? else {
-            return Ok(nux_runtime::ScriptedDrawablePointerResult::default());
+            return Ok(crate::ScriptedDrawablePointerResult::default());
         };
         let lua = table.lua();
         let (argument, hit_result) = lua_input::pointer_event_argument(
@@ -4742,7 +4742,7 @@ impl ScriptInstance for LuaScriptInstance {
     fn call_path_effect_update(
         &mut self,
         source: nux_render_api::RawPath,
-        node: nux_runtime::ScriptNode,
+        node: crate::ScriptNode,
         _host: &mut dyn ScriptHost,
     ) -> std::result::Result<Option<nux_render_api::RawPath>, ScriptError> {
         self.reset_execution_budget();
@@ -4925,7 +4925,7 @@ impl ScriptInstance for LuaScriptInstance {
     fn set_video_controller(
         &mut self,
         name: &str,
-        video: Option<Rc<dyn nux_runtime::ScriptVideoController>>,
+        video: Option<Rc<dyn crate::ScriptVideoController>>,
     ) -> std::result::Result<(), ScriptError> {
         self.reset_execution_budget();
         if self.table.is_none() {
@@ -4961,7 +4961,7 @@ impl ScriptInstance for LuaScriptInstance {
             .unwrap_or_default()
     }
 
-    fn drain_haptic_requests(&mut self) -> Vec<nux_runtime::ScriptHapticRequest> {
+    fn drain_haptic_requests(&mut self) -> Vec<crate::ScriptHapticRequest> {
         self.context_pending_haptics
             .try_borrow_mut()
             .map(|mut q| std::mem::take(&mut *q))
@@ -5090,7 +5090,7 @@ fn script_value_from_lua(value: Value) -> Result<ScriptValue> {
 mod context_init_tests {
     use super::*;
     use nux_render_api::{NullFactory, PersistentFactory};
-    use nux_runtime::NoopScriptHost;
+    use crate::NoopScriptHost;
 
     #[derive(Debug)]
     struct TruthyUserData;
@@ -6126,7 +6126,7 @@ mod context_init_tests {
             instance
                 .call_scripted_drawable_input(&ScriptListenerInvocation::default(), &mut host,)
                 .expect("dead direct input"),
-            nux_runtime::ScriptedDrawableInputResult::default(),
+            crate::ScriptedDrawableInputResult::default(),
             "a dead C++ state() is not an invoked keyboard/text target"
         );
         assert_eq!(

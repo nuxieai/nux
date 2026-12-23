@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nux_render_api::{NullFactory, PersistentFactory};
-use nux_runtime::{NoopScriptHost, ScriptInstance, ScriptMethod, ScriptValue};
+use nux_scripting::{NoopScriptHost, ScriptInstance, ScriptMethod, ScriptValue};
 use nux_scripting::luau::{Function, Table, Value};
 use nux_scripting::vm::{ScriptExecutionLimits, ScriptVm};
 
@@ -231,7 +231,7 @@ fn run_instance(
     let table: Table = generator.call(Value::Nil).map_err(|e| e.to_string())?;
     let mut instance = vm.script_instance_from_table(table);
     let mut host = NoopScriptHost;
-    let text = |e: nux_runtime::ScriptError| e.to_string();
+    let text = |e: nux_scripting::ScriptError| e.to_string();
     instance
         .call_optional_method(ScriptMethod::Init, &[], &mut host)
         .map_err(text)?;

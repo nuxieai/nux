@@ -717,7 +717,7 @@ fn gpu_allocations_past_the_budget_are_refused_before_the_backend() {
 // longer valid." Every descriptor read now passes the loan on.
 #[test]
 fn gpu_descriptor_metamethods_reach_the_draw_renderer() {
-    use nux_runtime::{NoopScriptHost, ScriptInstance};
+    use crate::{NoopScriptHost, ScriptInstance};
     let (vm, mut factory) = recording_vm_and_factory(DeferredOreContext::fromReal(None));
     let table: Table = vm
         .lua()
