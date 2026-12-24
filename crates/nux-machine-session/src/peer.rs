@@ -564,6 +564,12 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
                                 peer.ever_covered_rows.insert(inst.0);
                             }
                         }
+                        if let Some((opacity, pres_progress)) = session.interactive_top_state(inst.0) {
+                            if let Ok(opacity_ops) = surface_opacity_operations(plan, comp, peer_iv, opacity) {
+                                replay_ops.extend(opacity_ops);
+                            }
+                            replay_ops.extend(surface_presentation_progress_operations(plan, comp, peer_iv, pres_progress));
+                        }
                     }
                     if !replay_ops.is_empty() {
                         peer.push_ops(bottom, replay_ops, true);
