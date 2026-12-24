@@ -644,7 +644,7 @@ pub struct Session {
     /// Logical non-zero `PROP_PRESENTATION_COVER_PROGRESS` per covered row
     /// instance id (tracked independently of primary root availability so Duo
     /// peers and non-animated cuts always settle/reset cleanly, UNIV-8924).
-    surface_cover_progress: CompactMap<u64, f32>,
+    pub(crate) surface_cover_progress: CompactMap<u64, f32>,
     /// Deferred logical cover-progress writes `(page, component, value)` keyed
     /// by covered row instance id; resolved against each row's CURRENT live root
     /// inside [`Session::apply_page`] after scheduled root swaps apply.
@@ -4932,7 +4932,10 @@ impl Session {
             .unwrap_or(initial_progress);
         if self.surface_fades.contains_key(&presentation.instance) {
             let keep_flights = would_pop && is_custom && !reduce_motion;
-            self.finish_surface_fade(presentation.instance, false, keep_flights, false);
+            // When `would_pop == false` (`presses_only`), `InteractiveBack` will not
+            // drive presentation frames or settle cover progress, so restore the
+            // interrupted entering fade (and settle its covered row to 1.0) now.
+            self.finish_surface_fade(presentation.instance, !would_pop, keep_flights, !would_pop);
         }
         if would_pop {
             self.surface_fades.for_each_mut(|_, fade| {
@@ -25074,7 +25077,7 @@ component App
       if e.name == "home"
         Home(next=open_detail) presentation="cover"
       if e.name == "detail"
-        Detail(back=go_back) presentation="custom" presentation-timing="200ms linear"
+        Detail(back=go_back) presentation="custom" presentation-timing="200ms linear" swipe="back_btn"
 
 component Home
   props
@@ -25205,6 +25208,126 @@ component Detail
                 } if v.abs() < 1e-3
             )),
             "wide peer must receive PROP_PRESENTATION_COVER_PROGRESS=0.0 reset on Cut even when primary has no root"
+        );
+
+        // Part C: Attaching a Duo peer while InteractiveBack is paused mid-scrub (p=0.4)
+        // must immediately replay stored logical cover progress (0.4) onto the newly mounted
+        // peer root without requiring another primary frame.
+        let (peer_root2, was_asleep, was_on_top) = {
+            let pv = ps.peers.get(&wide_peer).unwrap().view.of(Instance(p_home.instance)).unwrap();
+            (pv.state.as_ref().unwrap().made[0].expect("peer wide_root2"), pv.asleep, pv.place.on_top)
+        };
+        let wide_btn_id2 = peer_root2 + p_plan.element_place(wide_btn_el).unwrap().1;
+        ps.delivery().unwrap().peer_scene_press(wide_peer, p_home, PressTarget::Created(wide_btn_id2), &[], 600).unwrap();
+        assert_eq!(ps.stack().len(), 2, "peer_root={peer_root}, peer_root2={peer_root2}, asleep={was_asleep}, on_top={was_on_top}");
+        let p_detail2 = ps.presented(1).unwrap().presentation;
+        assert_eq!(ps.write_phase(p_detail2, Phase::Entering), Ok(true));
+        ps.set_now(800);
+        ps.round(p_home, true, &[], &mut |_| true).unwrap();
+        assert_eq!(ps.write_phase(p_detail2, Phase::Idle), Ok(true));
+        ps.round(p_home, true, &[], &mut |_| true).unwrap();
+        assert_eq!(ps.presentation_begin_interactive(p_detail2, Gesture::Back), Ok(true));
+        ps.presentation_scrub(p_detail2, 0.4).unwrap();
+        ps.set_now(850);
+        ps.round(p_home, true, &[], &mut |_| true).unwrap();
+        let late_peer = ps
+            .attach_peer_display(crate::peer::PeerDisplayConfig::new(Place {
+                width: primer_plan::Number::new(800.0).unwrap(),
+                height: primer_plan::Number::new(600.0).unwrap(),
+                ..Place::default()
+            }))
+            .expect("attach late peer mid-scrub");
+        let mut late_ops = Vec::new();
+        ps.peer_round(late_peer, p_home, true, &[], &mut |op| {
+            late_ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        assert!(
+            late_ops.iter().any(|op| matches!(
+                op,
+                Operation::SetCreated {
+                    property: nux_scene_driver::PROP_PRESENTATION_COVER_PROGRESS,
+                    value: primer_plan::property::Written::Number(v),
+                    ..
+                } if (*v - 0.4).abs() < 1e-3
+            )),
+            "late-attached Duo peer mid-scrub must replay stored PROP_PRESENTATION_COVER_PROGRESS=0.4"
+        );
+
+        // Part D: A `presses_only` swipe interrupting an active entering fade must settle
+        // the covered row's cover progress to 1.0 instead of leaving it stranded mid-fade.
+        const PRESSES_ONLY_SRC: &str = r##"routes nav
+  home "/"
+  confirm "/confirm"
+
+event client opened()
+
+keyframes copy_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  state prompts = 0
+  on opened
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  action open_confirm
+    nav = push(nav, path("confirm"))
+  action ask_confirm
+    prompts = prompts + 1
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(next=open_confirm) presentation="cover"
+      if e.name == "confirm"
+        Confirm(on_back=ask_confirm) presentation="custom" presentation-timing="200ms linear" swipe="back_btn"
+
+component Home
+  props
+    next: action
+  view
+    column width=390 height=844
+      box id="home_copy" width=100 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+      button id="go" press=next
+        text "Go"
+
+component Confirm
+  props
+    on_back: action
+  view
+    column width=390 height=844
+      button id="back_btn" press=on_back
+        text "Back"
+"##;
+        let po_files = [("main.pr", PRESSES_ONLY_SRC)];
+        let (po_plan, po_names, _) = primer_compile::compile_with_scene(
+            &po_files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-8924-presses-only", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&po_files)));
+        let po_bytes = primer_plan::encode_plan(po_plan.tables()).expect("encode po plan");
+        let (mut pos, _) = Session::open(&po_bytes).expect("open po session");
+        pos.delivery().unwrap().start("opened", 100).unwrap();
+        let po_home = pos.presented(0).unwrap().presentation;
+        pos.round(po_home, true, &[], &mut |_| true).unwrap();
+        let po_home_comp = pos.plan.tables().stack_routes[0].component;
+        let po_go = univ_8368_created_id(&pos, &po_names, po_home, po_home_comp, "go");
+        pos.delivery().unwrap().scene_press(po_home, PressTarget::Created(po_go), &[], 200).unwrap();
+        let po_confirm = pos.presented(1).unwrap().presentation;
+        assert_eq!(pos.write_phase(po_confirm, Phase::Entering), Ok(true));
+        pos.set_now(300); // mid-enter (cover_progress = 0.5)
+        pos.round(po_home, true, &[], &mut |_| true).unwrap();
+        assert!(pos.surface_cover_progress.get(&po_home.instance).is_some_and(|v| (*v - 0.5).abs() < 1e-3));
+        assert_eq!(pos.presentation_begin_interactive(po_confirm, Gesture::Back), Ok(true));
+        assert!(pos.interactive_back.as_ref().unwrap().presses_only);
+        pos.round(po_home, true, &[], &mut |_| true).unwrap();
+        assert!(
+            pos.surface_cover_progress.get(&po_home.instance).is_some_and(|v| (*v - 1.0).abs() < 1e-3),
+            "presses_only swipe interrupting mid-enter must settle covered Home to 1.0: {:?}",
+            pos.surface_cover_progress
         );
     }
 }

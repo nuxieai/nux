@@ -35,7 +35,7 @@ use primer_plan::{ComponentId, Plan, RegionKind, Value, property::words};
 use nux_scene_driver::{
     Fields, Operation, PressReport, PressTarget, SceneTarget, Segment, Stacked, SwipeDirection, SwipeReport, SwipeTarget,
     Uncarried, surface_drop_operations, surface_field_heard, surface_opacity_operations, surface_operations,
-    surface_presentation_cover_progress_operations, surface_presentation_progress_operations, surface_press_heard, surface_row_operations_with_roots,
+    surface_presentation_cover_progress_operations, surface_presentation_progress_operations, surface_press_heard, surface_row_operations_with_roots, surface_row_root,
     surface_script_event_heard, surface_sleep_operations, surface_slide_heard, surface_swipe_heard,
 };
 
@@ -348,6 +348,22 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
     let is_empty_surface = session.is_empty_surface();
     let primary_view = &session.device.alive.view;
     let live_ids: CompactSet<u64> = stack.iter().map(|s| s.instance.0).collect();
+    let prev_roots: CompactMap<u64, Option<u64>> = if is_empty_surface {
+        peer.view
+            .instances
+            .iter()
+            .map(|iv| {
+                let root = peer
+                    .last_component
+                    .get(&iv.instance.0)
+                    .and_then(|&comp| surface_row_root(plan, comp, iv))
+                    .map(|(id, _)| id);
+                (iv.instance.0, root)
+            })
+            .collect()
+    } else {
+        CompactMap::new()
+    };
 
     // 1. Emit teardowns for any rows that were popped since the peer's last sync.
     let mut popped_drops: Vec<(u64, Vec<Operation>)> = Vec::new();
@@ -517,6 +533,19 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
         peer.last_page_bottom.insert(inst.0, bottom);
         if let Some(comp) = stack.iter().find(|s| s.instance == inst).and_then(|s| s.component(t)) {
             peer.last_component.insert(inst.0, comp);
+            if is_empty_surface
+                && let Some(&cover_val) = session.surface_cover_progress.get(&inst.0)
+                && cover_val.to_bits() != 0.0_f32.to_bits()
+            {
+                let cur_root = surface_row_root(plan, comp, peer_iv).map(|(id, _)| id);
+                let prev_root = prev_roots.get(&inst.0).copied().flatten();
+                if cur_root.is_some() && cur_root != prev_root {
+                    let cover_ops = surface_presentation_cover_progress_operations(plan, comp, peer_iv, cover_val);
+                    if !cover_ops.is_empty() {
+                        peer.push_ops(bottom, cover_ops, true);
+                    }
+                }
+            }
         }
         if let Some(next_entry) = peer.surface_next_ids.get_or_insert(bottom, 1) {
             *next_entry = (*next_entry).max(peer_iv.next_id);
