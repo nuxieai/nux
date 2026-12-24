@@ -58,6 +58,10 @@ pub const SHARED_ELEMENT: &str = primer_plan::property::words::SHARED_ELEMENT;
 /// `animation-timeline="-primer-presentation"`: built-in scrubbable route presentation progress timeline.
 pub const PRESENTATION_TIMELINE: &str = "-primer-presentation";
 
+/// `animation-timeline="-primer-presentation-cover"`: built-in scrubbable covered-route progress timeline
+/// (`0%` uncovered at rest -> `100%` covered by an arriving `"custom"` or `"fade"` route, UNIV-8924).
+pub const PRESENTATION_COVER_TIMELINE: &str = "-primer-presentation-cover";
+
 /// In a frame: `cue="in_jar"` names that time of the block, which the
 /// element that plays it hears by [`ANIMATIONCUE`]. A block holds one.
 pub const CUE: &str = crate::cue_word!();

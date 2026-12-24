@@ -318,3 +318,86 @@ component Page
     assert!(matches!(t.stack_routes[3].swipe, Swipe::Control { mode: SwipeMode::Down, .. }));
     assert!(matches!(t.stack_routes[4].swipe, Swipe::Control { mode: SwipeMode::ContentLeft, .. }));
 }
+
+#[test]
+fn univ_8924_presentation_cover_timeline_compile_rules_and_warning_suppression() {
+    let valid_src = r##"routes nav
+  home "/"
+  detail "/detail"
+
+event client opened()
+
+keyframes fade_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  on opened
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home presentation="cover"
+      if e.name == "detail"
+        Detail presentation="custom"
+
+component Home
+  view
+    column
+      text "Outgoing copy" animation="fade_out linear" animation-timeline="-primer-presentation-cover" animation-range="0% 45%"
+
+component Detail
+  view
+    column
+      text "Incoming copy"
+"##;
+    let files = [("main.pr", valid_src)];
+    let checked = primer_compile::check_in(&files, &[], &[], "main")
+        .unwrap_or_else(|r| panic!("expected check ok:\n{}", r.text(&files)));
+    let (res, warnings) = primer_compile::emit_with_warnings(&checked, &files, &HEADER);
+    let (plan, _, _, _) = res.unwrap_or_else(|r| panic!("expected emit ok:\n{}", r.text(&files)));
+    assert!(
+        warnings.warnings.iter().all(|w| w.id != "move.nothing_flies"),
+        "custom route over covered route with -primer-presentation-cover must not emit move.nothing_flies: {:?}",
+        warnings.warnings
+    );
+
+    let t = plan.tables();
+    let cover_follows: Vec<_> = t
+        .follows
+        .iter()
+        .filter(|f| matches!(f.source, FollowRef::Presentation))
+        .collect();
+    assert_eq!(cover_follows.len(), 1, "expected 1 FollowRef::Presentation row for cover");
+    let follow = cover_follows[0];
+    let p_start = follow.parts.start as usize;
+    let p_end = follow.parts.end().unwrap_or(follow.parts.start) as usize;
+    let mut saw_axis_3 = false;
+    let mut saw_range_end = None;
+    for part in &t.follow_parts[p_start..p_end] {
+        let c_start = part.constants.start as usize;
+        let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
+        for c in &t.follow_constants[c_start..c_end] {
+            if c.property == 60040 && matches!(c.value, primer_plan::EngineValue::Unsigned(3)) {
+                saw_axis_3 = true;
+            }
+            if c.property == 60043
+                && let primer_plan::EngineValue::Number(v) = c.value
+            {
+                saw_range_end = Some(v);
+            }
+        }
+    }
+    assert!(saw_axis_3, "expected FOLLOW_AXIS_PRESENTATION_COVER (3) on FollowRow");
+    assert!((saw_range_end.expect("range_end") - 0.45).abs() < 1e-5);
+
+    // Refused when stack has NO "custom" or "fade" route.
+    let no_custom_src = valid_src.replace("Detail presentation=\"custom\"", "Detail presentation=\"push\"");
+    assert_eq!(compile_err_ids(&no_custom_src), vec!["animation-timeline.unknown"]);
+
+    // Point range refused on -primer-presentation-cover.
+    let bad_points = valid_src.replace("animation-range=\"0% 45%\"", "animation-range=\"0 120\"");
+    assert_eq!(compile_err_ids(&bad_points), vec!["animation-range.value"]);
+}

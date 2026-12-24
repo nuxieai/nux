@@ -85,9 +85,10 @@ pub use model3d::{
     Model3dTable, Model3dToneMapping, RegisteredModel3dAsset,
 };
 pub use motion::{
-    ActiveStateMachineState, FOLLOW_AXIS_PRESENTATION, InterpolatorDef, LoopMode,
-    MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PROP_KEYFRAME_HAPTIC_DURATION_MS,
-    PROP_KEYFRAME_HAPTIC_INTENSITY, PROP_PRESENTATION_PROGRESS, PropertyTransitionSpec,
+    ActiveStateMachineState, FOLLOW_AXIS_PRESENTATION, FOLLOW_AXIS_PRESENTATION_COVER,
+    InterpolatorDef, LoopMode, MotionAdvanceStats, MotionPart, MotionTable, MotionValue,
+    PROP_KEYFRAME_HAPTIC_DURATION_MS, PROP_KEYFRAME_HAPTIC_INTENSITY,
+    PROP_PRESENTATION_COVER_PROGRESS, PROP_PRESENTATION_PROGRESS, PropertyTransitionSpec,
     PropertyWrite, SPRING_MAX_SETTLE_S, SmInputError, SpringTransition, StateChangeReport,
     TYPE_KEYFRAME_HAPTIC, TransitionValue, spring_eval_ivp, spring_ivp_rest_time,
     spring_params_from_bounce, spring_params_from_physics,

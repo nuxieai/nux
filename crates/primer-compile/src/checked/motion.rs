@@ -383,6 +383,7 @@ pub enum FollowAxis {
     Y,
     X,
     Presentation,
+    PresentationCover,
 }
 
 impl FollowAxis {
@@ -391,6 +392,7 @@ impl FollowAxis {
             Self::Y => 0,
             Self::X => 1,
             Self::Presentation => 2,
+            Self::PresentationCover => 3,
         }
     }
 }

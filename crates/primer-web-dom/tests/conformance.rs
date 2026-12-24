@@ -3753,3 +3753,99 @@ component Home
         bundle.styles_css
     );
 }
+
+#[test]
+fn univ_8924_presentation_cover_emits_cover_kf_range_and_haptics() {
+    let main_pr = r#"
+keyframes cover_fade_out
+  0% opacity=1
+  100% opacity=0
+  haptic
+    50% duration=20ms intensity=0.6
+
+keyframes cover_haptic_only
+  haptic
+    40% duration=15ms intensity=0.5
+
+keyframes arrive_fade_in
+  0% opacity=0
+  100% opacity=1
+
+routes nav
+  home "/"
+  detail "/detail"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action go_detail
+    nav = push(nav, path("detail"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(next=go_detail) presentation="cover"
+      if e.name == "detail"
+        Detail(close=close) presentation="custom"
+
+component Home
+  props
+    next: action
+  view
+    column
+      box id="outgoing_copy" animation="cover_fade_out linear" animation-timeline="-primer-presentation-cover" animation-range="0% 45%"
+        text "Outgoing"
+      box id="cover_haptic" animation="cover_haptic_only linear" animation-timeline="-primer-presentation-cover"
+        text "Haptic"
+      button press=next
+        text "Next"
+
+component Detail
+  props
+    close: action
+  view
+    column
+      box id="incoming_copy" animation="arrive_fade_in linear" animation-timeline="-primer-presentation" animation-range="55% 100%"
+        text "Incoming"
+      button press=close
+        text "Close"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile presentation cover web DOM");
+    assert!(!bundle.manifest.has_canvas_islands);
+    assert!(
+        bundle.module_js.contains("\"data-pr-pres-cover-kf\": \"pr-kf-f0\"")
+            && bundle.module_js.contains("\"data-pr-pres-cover-range\": \"0 0.45\""),
+        "outgoing copy must emit data-pr-pres-cover-kf and data-pr-pres-cover-range:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("\"data-pr-pres-kf\": \"pr-kf-f2\"")
+            && bundle.module_js.contains("\"data-pr-pres-range\": \"0.55 1\""),
+        "incoming copy must emit data-pr-pres-kf and data-pr-pres-range:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("cover: true, rangeStart: 0, rangeEnd: 0.45")
+            && bundle.module_js.contains("cover: true, rangeStart: 0, rangeEnd: 1"),
+        "cover presentation haptic tracks must carry cover: true:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        !bundle.module_js.contains("\"data-pr-pres-cover-kf\": \"pr-kf-f1\""),
+        "haptic-only cover follow must NOT emit dangling data-pr-pres-cover-kf:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.styles_css.contains("@keyframes pr-kf-f0")
+            && bundle.styles_css.contains("@keyframes pr-kf-f2"),
+        "expected @keyframes for cover and arrive presentation follows:\n{}",
+        bundle.styles_css
+    );
+}

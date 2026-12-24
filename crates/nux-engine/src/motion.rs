@@ -68,11 +68,16 @@ pub const PROP_PROP_TRANSITION_INTERP_ID: u16 = 60036;
 pub const PROP_PROP_TRANSITION_REDUCIBLE: u16 = 60037;
 pub const PROP_PROP_TRANSITION_END_EVENT: u16 = 60051;
 pub const PROP_SM_LAYER_BLEND_MODE: u16 = 60052;
-/// Follow axis selector for route presentation progress (`0` = Y, `1` = X, `2` = Presentation).
+/// Follow axis selector for route presentation progress (`0` = Y, `1` = X, `2` = Presentation, `3` = PresentationCover).
 pub const FOLLOW_AXIS_PRESENTATION: u8 = 2;
+/// Follow axis selector for covered-route presentation progress (`0.0` uncovered -> `1.0` fully covered).
+pub const FOLLOW_AXIS_PRESENTATION_COVER: u8 = 3;
 /// Per-node presentation progress property (`0.0` away -> `1.0` resting on top),
 /// sampled by `AnimationFollow` bindings with `FOLLOW_AXIS_PRESENTATION`.
 pub const PROP_PRESENTATION_PROGRESS: u16 = 62050;
+/// Per-node covered-route presentation progress property (`0.0` uncovered -> `1.0` covered),
+/// sampled by `AnimationFollow` bindings with `FOLLOW_AXIS_PRESENTATION_COVER` (UNIV-8924).
+pub const PROP_PRESENTATION_COVER_PROGRESS: u16 = 62053;
 pub const PROP_SM_LAYER_MIX_VALUE: u16 = 60053;
 pub const PROP_SM_LAYER_MIX_INPUT_ID: u16 = 60054;
 pub const PROP_KEYFRAME_HAPTIC_DURATION_MS: u16 = 60055;
@@ -1129,14 +1134,14 @@ impl MotionTable {
                     let Some(anim) = self.animations.get(def_idx) else {
                         continue;
                     };
-                    if !anim.compiled
-                        || anim
-                            .follow
-                            .is_none_or(|f| f.axis != FOLLOW_AXIS_PRESENTATION)
-                    {
+                    if !anim.compiled {
                         continue;
                     }
-                    (def_idx, false)
+                    match anim.follow.map(|f| f.axis) {
+                        Some(FOLLOW_AXIS_PRESENTATION) => (def_idx, false),
+                        Some(FOLLOW_AXIS_PRESENTATION_COVER) => (def_idx, true),
+                        _ => continue,
+                    }
                 }
                 PlayingKind::StateMachine { .. } => continue,
             };
@@ -1326,7 +1331,8 @@ impl MotionTable {
         }
     }
 
-    /// Whether any active `AnimationFollow` binds to `FOLLOW_AXIS_PRESENTATION`.
+    /// Whether any active `AnimationFollow` binds to `FOLLOW_AXIS_PRESENTATION`
+    /// or `FOLLOW_AXIS_PRESENTATION_COVER`.
     #[inline]
     pub fn has_active_presentation_follows(&self) -> bool {
         self.playing.iter().any(|m| {
@@ -1340,8 +1346,12 @@ impl MotionTable {
                         ..
                     } if self.animations.get(def_idx).is_some_and(|a| {
                         a.compiled
-                            && a.follow
-                                .is_some_and(|f| f.axis == FOLLOW_AXIS_PRESENTATION)
+                            && a.follow.is_some_and(|f| {
+                                matches!(
+                                    f.axis,
+                                    FOLLOW_AXIS_PRESENTATION | FOLLOW_AXIS_PRESENTATION_COVER
+                                )
+                            })
                     })
                 )
         })
@@ -4007,7 +4017,10 @@ impl MotionTable {
                 continue;
             };
             let follow = anim.follow.unwrap_or_default();
-            if follow.axis == FOLLOW_AXIS_PRESENTATION {
+            if matches!(
+                follow.axis,
+                FOLLOW_AXIS_PRESENTATION | FOLLOW_AXIS_PRESENTATION_COVER
+            ) {
                 continue;
             }
             let Some((position, travel)) = sample_follow_source(*src_node, follow.axis) else {

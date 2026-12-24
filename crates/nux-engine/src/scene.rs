@@ -31,8 +31,9 @@ use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 use crate::media::MediaTable;
 use crate::model3d::{Model3dAdvanceStats, Model3dTable};
 use crate::motion::{
-    FOLLOW_AXIS_PRESENTATION, InterpolatorDef, MotionAdvanceStats, MotionPart, MotionTable,
-    MotionValue, PROP_PRESENTATION_PROGRESS, PropertyWrite, StateChangeReport, TransitionValue,
+    FOLLOW_AXIS_PRESENTATION, FOLLOW_AXIS_PRESENTATION_COVER, InterpolatorDef, MotionAdvanceStats,
+    MotionPart, MotionTable, MotionValue, PROP_PRESENTATION_COVER_PROGRESS,
+    PROP_PRESENTATION_PROGRESS, PropertyWrite, StateChangeReport, TransitionValue,
 };
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
 use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TYPE_ROOT_BONE};
@@ -592,7 +593,9 @@ pub(crate) fn validate_property_value(
     if matches!(tk, 1 | TYPE_LAYOUT_COMPONENT) {
         if matches!(
             property,
-            PROP_PRESENTATION_PROGRESS | PROP_TRANSITION_DRAG_TRAVEL
+            PROP_PRESENTATION_PROGRESS
+                | PROP_PRESENTATION_COVER_PROGRESS
+                | PROP_TRANSITION_DRAG_TRAVEL
         ) {
             return if matches!(value, BorrowedValue::Number(_)) {
                 Ok(())
@@ -784,6 +787,8 @@ pub struct Scene {
     follow_sources: CompactFastU64HashMap<NodeIdx, (f32, f32, f32, f32)>,
     /// Per-route presentation progress (`0.0` away -> `1.0` resting on top), keyed by route root `NodeIdx`.
     presentation_progress: CompactFastU64U32Map<NodeIdx, f32>,
+    /// Per-route covered presentation progress (`0.0` uncovered -> `1.0` fully covered), keyed by route root `NodeIdx`.
+    presentation_cover_progress: CompactFastU64U32Map<NodeIdx, f32>,
     /// Runtime SVG `viewBox` + `preserveAspectRatio` metadata keyed by drawing root `NodeIdx` (`NodeBase`).
     svg_viewbox_fits: CompactFastU64HashMap<NodeIdx, SvgViewBoxFit>,
     /// Subset of `svg_viewbox_fits` opting into runtime `ViewBoxFit` (`PROP_SVG_FIT_RUNTIME = true`).
@@ -928,6 +933,7 @@ impl Scene {
             next_internal_motion_id: 1u64 << 62,
             follow_sources: CompactFastU64HashMap::new(),
             presentation_progress: CompactFastU64U32Map::new(),
+            presentation_cover_progress: CompactFastU64U32Map::new(),
             svg_viewbox_fits: CompactFastU64HashMap::new(),
             responsive_svg_fits: CompactU64HashSet::new(),
             svg_viewbox_fits_dirty: false,
@@ -6982,6 +6988,7 @@ impl Scene {
             .unbind_dead_follow_sources(&self.tree, &mut self.haptics);
         let follow_sources = &self.follow_sources;
         let presentation_progress = &self.presentation_progress;
+        let presentation_cover_progress = &self.presentation_cover_progress;
         let scrolls_ref = &self.scrolls;
         let tree_ref = &self.tree;
         let motion = self.motions.advance(
@@ -6997,6 +7004,12 @@ impl Scene {
                 if axis == FOLLOW_AXIS_PRESENTATION {
                     return Some((
                         presentation_progress.get(&src_node).unwrap_or(1.0),
+                        1.0,
+                    ));
+                }
+                if axis == FOLLOW_AXIS_PRESENTATION_COVER {
+                    return Some((
+                        presentation_cover_progress.get(&src_node).unwrap_or(0.0),
                         1.0,
                     ));
                 }
@@ -9199,6 +9212,7 @@ impl Scene {
         for &(r_idx, maybe_cid) in &self.retire_scratch {
             self.follow_sources.remove(&r_idx);
             self.presentation_progress.remove(&r_idx);
+            self.presentation_cover_progress.remove(&r_idx);
             self.svg_viewbox_fits.remove(&r_idx);
             let was_responsive_svg = self.responsive_svg_fits.remove(&r_idx);
             if was_responsive_svg && r_idx == idx && parent_idx.is_some() && self.tree.kind(parent_idx).is_layout_box() {
@@ -9642,6 +9656,13 @@ impl Scene {
             {
                 let next = if v.is_finite() { v } else { 1.0 };
                 let prev = self.presentation_progress.insert(idx, next);
+                return prev.is_none_or(|p| p.to_bits() != next.to_bits());
+            }
+            if property == PROP_PRESENTATION_COVER_PROGRESS
+                && let BorrowedValue::Number(v) = value
+            {
+                let next = if v.is_finite() { v } else { 0.0 };
+                let prev = self.presentation_cover_progress.insert(idx, next);
                 return prev.is_none_or(|p| p.to_bits() != next.to_bits());
             }
             if property == PROP_TRANSITION_DRAG_MODE
@@ -30027,6 +30048,146 @@ mod tests {
         assert_eq!(rel.phase, PresentationDragPhase::Release);
         assert_eq!(rel.velocity, 0.0, "idle >= 40ms must zero release velocity");
         assert!(rel.progress < 0.6);
+    }
+
+    #[test]
+    fn univ_8924_presentation_cover_progress_follow_haptics_and_drop() {
+        use crate::EngineHapticCommandKind;
+        use crate::motion::{
+            FOLLOW_AXIS_PRESENTATION_COVER, PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP,
+            PROP_ANIM_WORK_END, PROP_ANIM_WORK_START, PROP_FOLLOW_AXIS, PROP_FOLLOW_RANGE_END,
+            PROP_FOLLOW_RANGE_START, PROP_FOLLOW_RANGE_UNIT, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME,
+            PROP_KEYFRAME_HAPTIC_DURATION_MS, PROP_KEYFRAME_HAPTIC_INTENSITY,
+            PROP_PRESENTATION_COVER_PROGRESS, TYPE_ANIMATION_FOLLOW, TYPE_KEYED_OBJECT,
+            TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE, TYPE_KEYFRAME_HAPTIC, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::nxcb::NxcbBuilder;
+
+        let mut scene = Scene::with_size(320.0, 640.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None) // covered route root
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 320.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 640.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None) // outgoing copy box
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 50.0)
+            // Animation: opacity 1 -> 0 over 1s, range 0.0..0.45 on FOLLOW_AXIS_PRESENTATION_COVER,
+            // with a haptic pulse at 50% (cover_progress = 0.225).
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_WORK_START, 0)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_WORK_END, 60)
+            .create(11, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(
+                ObjectRef::Id(11),
+                PROP_FOLLOW_AXIS,
+                u32::from(FOLLOW_AXIS_PRESENTATION_COVER),
+            )
+            .set_unsigned(ObjectRef::Id(11), PROP_FOLLOW_RANGE_UNIT, 1)
+            .set_number(ObjectRef::Id(11), PROP_FOLLOW_RANGE_START, 0.0)
+            .set_number(ObjectRef::Id(11), PROP_FOLLOW_RANGE_END, 0.45)
+            .create(12, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_OBJECT_ID, 0)
+            .create(13, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYED_PROPERTY_KEY, 18) // Node opacity
+            .create(14, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(13)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(14), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .create(15, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(13)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_KEYFRAME_FRAME, 60)
+            .set_number(ObjectRef::Id(15), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            .create(16, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(16), PROP_KEYED_PROPERTY_KEY, 0)
+            .create(17, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(16)), None)
+            .set_unsigned(ObjectRef::Id(17), PROP_KEYFRAME_FRAME, 30)
+            .set_unsigned(ObjectRef::Id(17), PROP_KEYFRAME_HAPTIC_DURATION_MS, 20)
+            .set_number(ObjectRef::Id(17), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.65)
+            .play_follow(
+                20,
+                Some(ObjectRef::Id(1)),
+                ObjectRef::Id(10),
+                &[Some(ObjectRef::Id(3))],
+            );
+        scene.apply_command_buffer(&b.finish()).unwrap();
+
+        // Driver property validation accepts Number and rejects Unsigned.
+        assert_eq!(
+            scene.object_supports_driver_property(
+                ObjectRef::Id(1),
+                PROP_PRESENTATION_COVER_PROGRESS,
+                DriverPropertyKind::Number
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            scene.object_supports_driver_property(
+                ObjectRef::Id(1),
+                PROP_PRESENTATION_COVER_PROGRESS,
+                DriverPropertyKind::Unsigned
+            ),
+            Some(false)
+        );
+
+        // Uncovered default is 0.0 => opacity rests at 1.0 (0% keyframe), zero haptics.
+        let rep0 = scene.step(0.0);
+        assert!(rep0.haptic_commands.is_empty(), "resting mount must be silent");
+        let child = scene.resolve_ref(ObjectRef::Id(3)).unwrap();
+        assert!((scene.transforms.opacity[child.as_usize()] - 1.0).abs() < 1e-3);
+
+        // Cover progress 0.0 -> 0.225 (halfway through 0..0.45): opacity ~0.5, haptic crosses 50% mark!
+        assert!(scene.set_driver_number(ObjectRef::Id(1), PROP_PRESENTATION_COVER_PROGRESS, 0.225));
+        let rep_mid = scene.step(0.016);
+        assert!(
+            (scene.transforms.opacity[child.as_usize()] - 0.5).abs() < 0.05,
+            "expected opacity ~0.5 at cover=0.225, got {}",
+            scene.transforms.opacity[child.as_usize()]
+        );
+        assert!(
+            rep_mid.haptic_commands.iter().any(|c| matches!(
+                &c.kind,
+                EngineHapticCommandKind::Pulses { pulses, .. } if pulses.len() == 1 && pulses[0].duration_ms == 20
+            )),
+            "scrubbing cover_progress across 0.225 must fire 20ms haptic: {:?}",
+            rep_mid.haptic_commands
+        );
+
+        // Cover progress 0.45 and 1.0: clamped at end of range => opacity == 0.0.
+        assert!(scene.set_driver_number(ObjectRef::Id(1), PROP_PRESENTATION_COVER_PROGRESS, 0.45));
+        scene.step(0.016);
+        assert!(scene.transforms.opacity[child.as_usize()].abs() < 1e-3);
+        assert!(scene.set_driver_number(ObjectRef::Id(1), PROP_PRESENTATION_COVER_PROGRESS, 1.0));
+        scene.step(0.016);
+        assert!(scene.transforms.opacity[child.as_usize()].abs() < 1e-3);
+
+        // Uncover 1.0 -> 0.0: returns to opacity 1.0 and crosses 50% haptic in reverse.
+        assert!(scene.set_driver_number(ObjectRef::Id(1), PROP_PRESENTATION_COVER_PROGRESS, 0.0));
+        let rep_back = scene.step(0.016);
+        assert!((scene.transforms.opacity[child.as_usize()] - 1.0).abs() < 1e-3);
+        assert!(
+            rep_back.haptic_commands.iter().any(|c| matches!(
+                &c.kind,
+                EngineHapticCommandKind::Pulses { pulses, .. } if pulses.len() == 1 && pulses[0].duration_ms == 20
+            )),
+            "uncovering cover_progress 1.0->0.0 must fire 20ms haptic in reverse: {:?}",
+            rep_back.haptic_commands
+        );
+
+        // Dropping root subtree cleans up `presentation_cover_progress` entry.
+        let root_idx = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        assert!(scene.presentation_cover_progress.contains_key(&root_idx));
+        let mut b_drop = NxcbBuilder::new();
+        b_drop.drop_element(ObjectRef::Id(1));
+        scene.apply_command_buffer(&b_drop.finish()).unwrap();
+        assert!(!scene.presentation_cover_progress.contains_key(&root_idx));
     }
 
     #[test]

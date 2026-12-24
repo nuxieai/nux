@@ -139,7 +139,7 @@ pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Wa
     let found = moves::of(program, meter);
     let mut warned = Vec::new();
     for upper in meter.each(&found.upper) {
-        if meter.each(&upper.steps).any(|over| !over.pairs.is_empty())
+        if meter.each(&upper.steps).any(|over| !over.pairs.is_empty() || moves::has_presentation_cover_motion(program, over.beneath, meter))
             || moves::has_custom_motion(program, upper.component, meter)
         {
             continue;

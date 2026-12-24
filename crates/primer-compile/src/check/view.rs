@@ -461,43 +461,75 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Refuses `animation-timeline="-primer-presentation"` on elements inside
-    /// components not reachable from any route presented as `"custom"` or `"fade"`.
+    /// Refuses `animation-timeline="-primer-presentation"` outside components
+    /// reachable from a `"custom"` or `"fade"` route, and refuses
+    /// `animation-timeline="-primer-presentation-cover"` outside components
+    /// reachable from any route in a stack that presents a `"custom"` or `"fade"` route.
     fn check_presentation_timelines(&mut self) {
-        self.meter.charge(self.components.len());
-        let mut reachable = vec![false; self.components.len()]; // unmetered: charged above
-        let mut worklist: Vec<usize> = Vec::new();
+        self.meter.charge(self.components.len().saturating_mul(2));
+        let mut reachable_pres = vec![false; self.components.len()]; // unmetered: charged above
+        let mut reachable_cover = vec![false; self.components.len()]; // unmetered: charged above
+        let mut worklist_pres: Vec<usize> = Vec::new();
+        let mut worklist_cover: Vec<usize> = Vec::new();
         if let Some(table) = self.table.as_ref() {
+            let mut has_custom_or_fade = false;
             for row in self.meter.each(table.rows.iter().flatten()) {
-                if matches!(row.presentation, crate::checked::Presentation::Custom | crate::checked::Presentation::Fade)
-                    && let Some(slot) = reachable.get_mut(row.component)
-                    && !*slot
-                {
-                    *slot = true;
-                    worklist.push(row.component);
+                if matches!(row.presentation, crate::checked::Presentation::Custom | crate::checked::Presentation::Fade) {
+                    has_custom_or_fade = true;
+                    if let Some(slot) = reachable_pres.get_mut(row.component)
+                        && !*slot
+                    {
+                        *slot = true;
+                        worklist_pres.push(row.component);
+                    }
+                }
+            }
+            if has_custom_or_fade {
+                for row in self.meter.each(table.rows.iter().flatten()) {
+                    if let Some(slot) = reachable_cover.get_mut(row.component)
+                        && !*slot
+                    {
+                        *slot = true;
+                        worklist_cover.push(row.component);
+                    }
                 }
             }
         }
-        while let Some(comp) = worklist.pop() {
+        while let Some(comp) = worklist_pres.pop() {
             self.meter.charge(1);
             for &(holder, ref edge) in self.meter.each(&self.uses) {
                 if holder == comp
-                    && let Some(slot) = reachable.get_mut(edge.to)
+                    && let Some(slot) = reachable_pres.get_mut(edge.to)
                     && !*slot
                 {
                     *slot = true;
-                    worklist.push(edge.to);
+                    worklist_pres.push(edge.to);
                 }
             }
         }
-        let mut bad: Vec<(usize, Span)> = Vec::new();
+        while let Some(comp) = worklist_cover.pop() {
+            self.meter.charge(1);
+            for &(holder, ref edge) in self.meter.each(&self.uses) {
+                if holder == comp
+                    && let Some(slot) = reachable_cover.get_mut(edge.to)
+                    && !*slot
+                {
+                    *slot = true;
+                    worklist_cover.push(edge.to);
+                }
+            }
+        }
+        let mut bad_pres: Vec<(usize, Span)> = Vec::new();
+        let mut bad_cover: Vec<(usize, Span)> = Vec::new();
         for (index, info) in self.meter.each(self.components.iter().enumerate()) {
-            if reachable.get(index).copied().unwrap_or(false) {
+            let allow_pres = reachable_pres.get(index).copied().unwrap_or(false);
+            let allow_cover = reachable_cover.get(index).copied().unwrap_or(false);
+            if allow_pres && allow_cover {
                 continue;
             }
-            self.collect_presentation_timelines_in(info.file, &info.view, &mut bad);
+            self.collect_presentation_timelines_in(info.file, &info.view, allow_pres, allow_cover, &mut bad_pres, &mut bad_cover);
         }
-        for (file, at) in self.meter.each(bad) {
+        for (file, at) in self.meter.each(bad_pres) {
             let message = format!(
                 "`{}=\"{}\"` can only be used inside a route presented with `{}=\"{}\"` or `\"{}\"` (or a component used by one)",
                 words::ANIMATION_TIMELINE,
@@ -508,44 +540,66 @@ impl<'a> Checker<'a> {
             );
             self.refuse(file, at, ids::ANIMATION_TIMELINE_UNKNOWN, message, ids::ANIMATION_TIMELINE_UNKNOWN.remedy());
         }
+        for (file, at) in self.meter.each(bad_cover) {
+            let message = format!(
+                "`{}=\"{}\"` can only be used inside a route in a stack that presents a `{}=\"{}\"` or `\"{}\"` route (or a component used by one)",
+                words::ANIMATION_TIMELINE,
+                words::PRESENTATION_COVER_TIMELINE,
+                words::PRESENTATION,
+                words::CUSTOM,
+                words::FADE,
+            );
+            self.refuse(file, at, ids::ANIMATION_TIMELINE_UNKNOWN, message, ids::ANIMATION_TIMELINE_UNKNOWN.remedy());
+        }
     }
 
-    fn collect_presentation_timelines_in(&self, file: usize, nodes: &[ViewNode], bad: &mut Vec<(usize, Span)>) {
+    fn collect_presentation_timelines_in(
+        &self,
+        file: usize,
+        nodes: &[ViewNode],
+        allow_pres: bool,
+        allow_cover: bool,
+        bad_pres: &mut Vec<(usize, Span)>,
+        bad_cover: &mut Vec<(usize, Span)>,
+    ) {
         for node in self.meter.each(nodes) {
             match node {
                 ViewNode::Element(el) => {
                     if let Some(anim) = &el.animation
                         && let Some(follow) = &anim.follow
-                        && follow.axis == crate::checked::FollowAxis::Presentation
                     {
-                        bad.push((file, follow.span));
+                        if !allow_pres && follow.axis == crate::checked::FollowAxis::Presentation {
+                            bad_pres.push((file, follow.span));
+                        } else if !allow_cover && follow.axis == crate::checked::FollowAxis::PresentationCover {
+                            bad_cover.push((file, follow.span));
+                        }
                     }
                     if let Some(svg) = &el.svg {
-                        self.collect_presentation_timelines_in_parts(file, &svg.parts, bad);
+                        self.collect_presentation_timelines_in_parts(file, &svg.parts, allow_pres, allow_cover, bad_pres, bad_cover);
                     }
-                    self.collect_presentation_timelines_in(file, &el.children, bad);
+                    self.collect_presentation_timelines_in(file, &el.children, allow_pres, allow_cover, bad_pres, bad_cover);
                 }
                 ViewNode::If { then, otherwise, .. } => {
-                    self.collect_presentation_timelines_in(file, core::slice::from_ref(then.as_ref()), bad);
+                    self.collect_presentation_timelines_in(file, core::slice::from_ref(then.as_ref()), allow_pres, allow_cover, bad_pres, bad_cover);
                     if let Some(other) = otherwise {
-                        self.collect_presentation_timelines_in(file, core::slice::from_ref(other.as_ref()), bad);
+                        self.collect_presentation_timelines_in(file, core::slice::from_ref(other.as_ref()), allow_pres, allow_cover, bad_pres, bad_cover);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases) {
-                        self.collect_presentation_timelines_in(file, core::slice::from_ref(&case.shows), bad);
+                        self.collect_presentation_timelines_in(file, core::slice::from_ref(&case.shows), allow_pres, allow_cover, bad_pres, bad_cover);
                     }
                 }
                 ViewNode::Use(used) => {
                     if !used.children.is_empty() {
-                        self.collect_presentation_timelines_in(file, &used.children, bad);
+                        self.collect_presentation_timelines_in(file, &used.children, allow_pres, allow_cover, bad_pres, bad_cover);
                     }
                 }
                 ViewNode::For(rows) => {
                     if rows.inline {
-                        self.collect_presentation_timelines_in(file, &rows.body, bad);
+                        self.collect_presentation_timelines_in(file, &rows.body, allow_pres, allow_cover, bad_pres, bad_cover);
                     } else if !rows.row.children.is_empty() {
-                        self.collect_presentation_timelines_in(file, &rows.row.children, bad);
+                        self.collect_presentation_timelines_in(file, &rows.row.children, allow_pres, allow_cover, bad_pres, bad_cover);
                     }
                 }
                 ViewNode::Children { .. } => {}
@@ -553,16 +607,27 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn collect_presentation_timelines_in_parts(&self, file: usize, parts: &[crate::checked::ElementDecl], bad: &mut Vec<(usize, Span)>) {
+    fn collect_presentation_timelines_in_parts(
+        &self,
+        file: usize,
+        parts: &[crate::checked::ElementDecl],
+        allow_pres: bool,
+        allow_cover: bool,
+        bad_pres: &mut Vec<(usize, Span)>,
+        bad_cover: &mut Vec<(usize, Span)>,
+    ) {
         for part in self.meter.each(parts) {
             if let Some(anim) = &part.animation
                 && let Some(follow) = &anim.follow
-                && follow.axis == crate::checked::FollowAxis::Presentation
             {
-                bad.push((file, follow.span));
+                if !allow_pres && follow.axis == crate::checked::FollowAxis::Presentation {
+                    bad_pres.push((file, follow.span));
+                } else if !allow_cover && follow.axis == crate::checked::FollowAxis::PresentationCover {
+                    bad_cover.push((file, follow.span));
+                }
             }
             if let Some(drawn) = &part.part {
-                self.collect_presentation_timelines_in_parts(file, &drawn.parts, bad);
+                self.collect_presentation_timelines_in_parts(file, &drawn.parts, allow_pres, allow_cover, bad_pres, bad_cover);
             }
         }
     }

@@ -79,7 +79,7 @@ use nux_scene_driver::{
     DrawnField, Fields, Half, IslandState, LocatedIsland, Operation, Phase, PressReport, PressTarget, Report, ResolvedCarryPair, ResolvedFlightPair, ResolvedSharedPairs, SceneTarget, Segment, SelectDisplayCache, Stacked, SurfaceFlightCopy, SwipeDirection, SwipeReport, SwipeTarget, Uncarried,
     find_handler, live_control_state, platform_control_at, resolve_surface_shared_pairs, row_key, select_menu_css_id_at, select_menu_for_press, sync_dynamic_select_displays_cached,
     surface_begin_flights_operations, surface_carried_path_root, surface_drop_flight_records_operations, surface_drop_operations_excluding_views, surface_end_flights_operations, surface_field_heard,
-    surface_opacity_operations, surface_opacity_operations_excluding_views, surface_operations, surface_presentation_progress_operations, surface_press_heard, surface_report_heard, surface_row_operations_with_roots, surface_row_root, surface_row_root_box_and_style_ids,
+    surface_opacity_operations, surface_opacity_operations_excluding_views, surface_operations, surface_presentation_cover_progress_operations, surface_presentation_progress_operations, surface_press_heard, surface_report_heard, surface_row_operations_with_roots, surface_row_root, surface_row_root_box_and_style_ids,
     surface_row_root_opacities_compact, surface_script_event_heard, surface_shared_elements, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_transition_drag_operations, surface_video_events_armed, surface_video_heard,
     VIDEO_TYPE_KEY, VideoEvent,
 };
@@ -641,6 +641,10 @@ pub struct Session {
     /// transitioning row's instance id. Driven directly from `Session::now`
     /// in [`Session::apply_page`].
     surface_fades: CompactMap<u64, SurfaceFade>,
+    /// Last emitted non-zero `PROP_PRESENTATION_COVER_PROGRESS` per covered row
+    /// instance id so non-animated cuts, replaces, or multi-pops always reset an
+    /// uncovered top route cleanly back to `0.0` (UNIV-8924).
+    surface_cover_progress: CompactMap<u64, f32>,
     /// Active Wake-Beneath Lazy-Commit interactive back/dismiss gesture on an
     /// in-scene `"custom"` or `"fade"` route (spec §5.3). Zero `Record` mutation
     /// occurs until the spring settles to commit (`p = 0.0`).
@@ -911,6 +915,9 @@ struct SurfaceFade {
     /// Underlying row kept awake while an entering row fades in so it remains
     /// visible beneath the fading row until `Phase::Idle`.
     under: Option<(u64, ComponentId)>,
+    /// Underlying covered row receiving `PROP_PRESENTATION_COVER_PROGRESS`
+    /// (`0.0 -> 1.0` on enter, `1.0 -> 0.0` on exit, UNIV-8924).
+    cover_under: Option<(u64, ComponentId)>,
     move_spec: Option<SurfaceMoveSpec>,
     from_factor: f32,
     to_factor: f32,
@@ -2618,6 +2625,7 @@ impl Session {
             surface_carried_in: CompactSet::new(),
             surface_carried_paths: CompactMap::new(),
             surface_fades: CompactMap::new(),
+            surface_cover_progress: CompactMap::new(),
             interactive_back: None,
             native_interactive: None,
             pending_interactive_commits: Vec::new(),
@@ -3395,6 +3403,7 @@ impl Session {
         self.surface_carried_in.clear();
         self.surface_carried_paths.clear();
         self.surface_fades.clear();
+        self.surface_cover_progress.clear();
         self.interactive_back = None;
         self.native_interactive = None;
         self.pending_interactive_commits.clear();
@@ -3842,6 +3851,7 @@ impl Session {
         retain_presented_or_leaving_set(&mut self.surface_carried_in, presented, &self.leaving);
         retain_presented_or_leaving_map(&mut self.surface_carried_paths, presented, &self.leaving);
         retain_presented_or_leaving_map(&mut self.surface_fades, presented, &self.leaving);
+        retain_presented_map(&mut self.surface_cover_progress, presented);
         retain_presented_or_leaving_map(&mut self.created_video_ids, presented, &self.leaving);
         retain_presented_or_leaving_map(&mut self.video_timeupdate_at, presented, &self.leaving);
         retain_presented_map(&mut self.surface_flight_next_ids, presented);
@@ -4073,6 +4083,7 @@ impl Session {
         self.surface_carried_in.clear();
         self.surface_carried_paths.clear();
         self.surface_fades.clear();
+        self.surface_cover_progress.clear();
         self.interactive_back = None;
         self.native_interactive = None;
         self.pending_interactive_commits.clear();
@@ -4517,6 +4528,20 @@ impl Session {
         } else {
             None
         };
+        let cover_under = if phase == Phase::Entering {
+            under
+        } else {
+            let live_stack = self.stack();
+            self.leaving
+                .get(&presentation.instance)
+                .and_then(|one| match one.exit {
+                    Exit::Back(to) if self.of_page(at.page.0, to) => Some(to),
+                    Exit::Several => page_entries(self.plan.tables(), &live_stack, at.page).last().copied(),
+                    _ => None,
+                })
+                .filter(|other| other.0 != presentation.instance)
+                .and_then(|other| self.component_of(other).map(|comp| (other.0, comp)))
+        };
         let move_spec = match played {
             Played::Move { other, beneath, .. }
                 if self.of_page(at.page.0, other)
@@ -4548,6 +4573,7 @@ impl Session {
                 half,
                 reduce_motion: self.device.alive.view.environment.reduce_motion,
                 under,
+                cover_under,
                 move_spec,
                 from_factor,
                 to_factor,
@@ -5042,6 +5068,19 @@ impl Session {
                     action: back.action,
                     carried: back.carried,
                 })?;
+                if self.leaving.contains_key(&back.top_id)
+                    && let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id))
+                {
+                    let cover_ops = surface_presentation_cover_progress_operations(&self.plan, back.under_comp, under_iv, 0.0);
+                    if !cover_ops.is_empty() {
+                        let translated = self.translate_ops_for_page(back.page, cover_ops);
+                        if let Some(list) = self.surface_pending_ops.get_or_default(back.page) {
+                            list.extend(translated);
+                        }
+                    }
+                    self.surface_cover_progress.remove(&back.under_id);
+                    crate::peer::mirror_presentation_cover_reset_to_peers(self, back.page, back.under_id, back.under_comp);
+                }
                 self.flush_already_settled_leaving(back.page, back.top_id);
             } else {
                 self.queue_interactive_cancel_ops(&back);
@@ -5075,6 +5114,21 @@ impl Session {
                 ops.extend(self.translate_ops_for_page(back.page, settled_progress));
             }
         }
+        let settled_cover = if let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id)) {
+            let cover_val = if back.reduce_motion { 0.0 } else { 1.0 };
+            let cover_ops = surface_presentation_cover_progress_operations(&self.plan, back.under_comp, under_iv, cover_val);
+            if !cover_ops.is_empty() {
+                ops.extend(self.translate_ops_for_page(back.page, cover_ops));
+                if cover_val.to_bits() == 0.0_f32.to_bits() {
+                    self.surface_cover_progress.remove(&back.under_id);
+                } else {
+                    self.surface_cover_progress.insert(back.under_id, cover_val);
+                }
+            }
+            Some((back.under_id, back.under_comp, cover_val))
+        } else {
+            None
+        };
         let sleep_under = if back.woke_under
             && let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id))
             && under_iv.asleep
@@ -5097,6 +5151,7 @@ impl Session {
             back.top_comp,
             true,
             sleep_under,
+            settled_cover,
         );
     }
 
@@ -5209,6 +5264,7 @@ impl Session {
         self.begun.remove(&instance);
         self.surface_carried_in.remove(&instance);
         self.surface_carried_paths.remove(&instance);
+        self.surface_cover_progress.remove(&instance);
         self.last_transition_drag.remove(&instance);
         self.fields.retain(|f| f.0 != instance);
         if let Some(view) = last_view.as_ref() {
@@ -5419,6 +5475,32 @@ impl Session {
                 ops.extend(self.translate_ops_for_page(prev.page, settled_progress));
             }
         }
+        let settled_cover = if let Some((cover_id, cover_comp)) = prev.cover_under
+            && !self.surface_fades.values().any(|f| f.cover_under.is_some_and(|(id, _)| id == cover_id))
+            && let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id))
+        {
+            let target_cover = match prev.half {
+                Half::Entered if restore_opacity => Some(if prev.reduce_motion { 0.0 } else { 1.0 }),
+                Half::Exited if !keep_flights => Some(0.0),
+                _ => None,
+            };
+            if let Some(cover_val) = target_cover {
+                let cover_ops = surface_presentation_cover_progress_operations(&self.plan, cover_comp, cover_iv, cover_val);
+                if !cover_ops.is_empty() {
+                    ops.extend(self.translate_ops_for_page(prev.page, cover_ops));
+                    if cover_val.to_bits() == 0.0_f32.to_bits() {
+                        self.surface_cover_progress.remove(&cover_id);
+                    } else {
+                        self.surface_cover_progress.insert(cover_id, cover_val);
+                    }
+                }
+                Some((cover_id, cover_comp, cover_val))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let slept_under = if sleep_under
             && let Some((under_id, under_comp)) = prev.under
             && !self.surface_fades.values().any(|f| f.under.is_some_and(|(id, _)| id == under_id))
@@ -5443,6 +5525,7 @@ impl Session {
             prev.component,
             restore_opacity,
             slept_under,
+            settled_cover,
         );
         true
     }
@@ -6535,7 +6618,7 @@ impl Session {
                 .collect();
             let mut row_root_opacities_cache: CompactMap<u64, CompactMap<u64, f32>> = CompactMap::new();
             for row_id in fade_rows {
-                let (first_paint, factor, eased, pres_progress, done, committed, component, half, under, move_info) = {
+                let (first_paint, factor, eased, pres_progress, cover_progress, done, committed, component, half, under, cover_under, move_info) = {
                     let Some(fade) = self.surface_fades.get_mut(&row_id) else {
                         continue;
                     };
@@ -6550,6 +6633,11 @@ impl Session {
                         fade.to_factor
                     } else {
                         fade.from_factor + (fade.to_factor - fade.from_factor) * eased
+                    };
+                    let cover_progress = if fade.reduce_motion {
+                        0.0
+                    } else {
+                        pres_progress
                     };
                     let committed = fade.is_committed();
                     fade.last_now = Some(self.now);
@@ -6569,7 +6657,7 @@ impl Session {
                         };
                         (spec.other_id, spec.other_comp, pairs, carried, waiting_for_carry, active_copies, spec.from_root_opacity_pinned)
                     });
-                    (first_paint, factor, eased, pres_progress, done, committed, fade.component, fade.half, fade.under, move_info)
+                    (first_paint, factor, eased, pres_progress, cover_progress, done, committed, fade.component, fade.half, fade.under, fade.cover_under, move_info)
                 };
                 let peer_wake = if first_paint && half == Half::Entered {
                     under
@@ -6618,6 +6706,22 @@ impl Session {
                 if !progress_ops.is_empty() {
                     self.apply_translated_ops(bottom, progress_ops, apply)?;
                 }
+                let cover_mirror = if let Some((cover_id, cover_comp)) = cover_under
+                    && let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id))
+                {
+                    let cover_ops = surface_presentation_cover_progress_operations(&self.plan, cover_comp, cover_iv, cover_progress);
+                    if !cover_ops.is_empty() {
+                        self.apply_translated_ops(bottom, cover_ops, apply)?;
+                        if cover_progress.to_bits() == 0.0_f32.to_bits() {
+                            self.surface_cover_progress.remove(&cover_id);
+                        } else {
+                            self.surface_cover_progress.insert(cover_id, cover_progress);
+                        }
+                    }
+                    Some((cover_id, cover_comp, cover_progress))
+                } else {
+                    None
+                };
                 crate::peer::mirror_presentation_frame_to_peers(
                     self,
                     bottom,
@@ -6626,6 +6730,7 @@ impl Session {
                     factor,
                     pres_progress,
                     peer_wake,
+                    cover_mirror,
                 );
                 if let Some((other_id, other_comp, pairs, carried, waiting_for_carry, mut existing_copies, from_root_opacity_pinned)) = move_info {
                     if waiting_for_carry {
@@ -6824,6 +6929,7 @@ impl Session {
                     p,
                     flight_progress,
                     pres_progress,
+                    cover_progress,
                     done,
                     committed,
                     top_id,
@@ -6846,6 +6952,13 @@ impl Session {
                     } else {
                         p
                     };
+                    let cover_progress = if back.reduce_motion {
+                        0.0
+                    } else if done && committed {
+                        0.0
+                    } else {
+                        p
+                    };
                     back.last_now = Some(self.now);
                     back.dirty = false;
                     back.last_progress = p;
@@ -6861,6 +6974,7 @@ impl Session {
                         p,
                         flight_progress,
                         pres_progress,
+                        cover_progress,
                         done,
                         committed,
                         back.top_id,
@@ -6893,6 +7007,20 @@ impl Session {
                         self.apply_translated_ops(bottom, progress_ops, apply)?;
                     }
                 }
+                let cover_mirror = if let Some(under_iv) = self.device.alive.view.of(Instance(under_id)) {
+                    let cover_ops = surface_presentation_cover_progress_operations(&self.plan, under_comp, under_iv, cover_progress);
+                    if !cover_ops.is_empty() {
+                        self.apply_translated_ops(bottom, cover_ops, apply)?;
+                        if cover_progress.to_bits() == 0.0_f32.to_bits() {
+                            self.surface_cover_progress.remove(&under_id);
+                        } else {
+                            self.surface_cover_progress.insert(under_id, cover_progress);
+                        }
+                    }
+                    Some((under_id, under_comp, cover_progress))
+                } else {
+                    None
+                };
                 crate::peer::mirror_presentation_frame_to_peers(
                     self,
                     bottom,
@@ -6901,6 +7029,7 @@ impl Session {
                     opacity_clamped,
                     pres_progress,
                     first_paint.then_some((under_id, under_comp)),
+                    cover_mirror,
                 );
                 if first_paint {
                     let interrupted_states = self.surface_interrupted_flight_states.remove(&bottom);
@@ -7019,6 +7148,7 @@ impl Session {
                 self.begun.remove(&instance);
                 self.surface_carried_in.remove(&instance);
                 self.surface_carried_paths.remove(&instance);
+                self.surface_cover_progress.remove(&instance);
                 self.fields.retain(|one| one.0 != instance);
                 if let Some(view) = last_view.as_ref() {
                     // Scope exclusions strictly to live rows of THIS native
@@ -7049,13 +7179,37 @@ impl Session {
                 }
             }
             self.flush_pending_ops(bottom, apply)?;
+            // Safety invariant (UNIV-8924): if the current uncovered top live row
+            // on `bottom` still holds a non-zero `PROP_PRESENTATION_COVER_PROGRESS`
+            // (e.g., after a non-animated cut, replace, multi-pop, or reset) and is
+            // not being covered by any active fade or interactive back gesture,
+            // reset it immediately to `0.0`.
+            let t = self.plan.tables();
+            let live_page_rows = page_entries(t, &stack, Instance(bottom));
+            if let Some(&top_row) = live_page_rows.last()
+                && !self.waiting.contains(&top_row.0)
+                && self.surface_cover_progress.get(&top_row.0).is_some_and(|&v| v.to_bits() != 0.0_f32.to_bits())
+                && !self.surface_fades.values().any(|f| !f.completed && f.cover_under.is_some_and(|(id, _)| id == top_row.0))
+                && !self.interactive_back.as_ref().is_some_and(|b| b.under_id == top_row.0)
+                && let Some(top_comp) = stack
+                    .iter()
+                    .find(|on| on.instance == top_row)
+                    .and_then(|on| Stacked::component(on, t))
+                && let Some(top_iv) = self.device.alive.view.of(top_row)
+            {
+                let reset_ops = surface_presentation_cover_progress_operations(&self.plan, top_comp, top_iv, 0.0);
+                if !reset_ops.is_empty() {
+                    self.apply_translated_ops(bottom, reset_ops, apply)?;
+                }
+                self.surface_cover_progress.remove(&top_row.0);
+                crate::peer::mirror_presentation_cover_reset_to_peers(self, bottom, top_row.0, top_comp);
+            }
             // Synchronize `PROP_TRANSITION_DRAG_MODE` (62051) and
             // `PROP_TRANSITION_DRAG_TRAVEL` (62052) on live in-scene rows of
             // `bottom` so `nux-engine`'s pointer arbiter handles interactive
             // pop/dismiss gestures on enabled `"custom"`/`"fade"` routes.
             let rtl_bit: u32 = if locale_is_rtl(&self.device.alive.view.environment.locale) { 0x100 } else { 0 };
             let t = self.plan.tables();
-            let live_page_rows = page_entries(t, &stack, Instance(bottom));
             let top_index = stack.len().checked_sub(1);
             let mut drag_ops_to_apply: Vec<Operation> = Vec::new();
             for row in &live_page_rows {
@@ -23341,6 +23495,486 @@ component Favs
             engine.transforms.scale_x[di],
             engine.transforms.scale_y[di],
             engine.transforms.y[di]
+        );
+    }
+
+    #[test]
+    fn univ_8924_presentation_cover_timeline_e2e_push_back_interactive_peer_cut_and_reduce_motion() {
+        const SRC: &str = r##"routes nav
+  home "/"
+  detail "/detail"
+
+event client opened()
+
+keyframes copy_out
+  0% opacity=1
+  100% opacity=0
+
+keyframes copy_in
+  0% opacity=0
+  100% opacity=1
+
+component App
+  on opened
+    open_home
+
+  action open_home
+    nav = push(nav, path("home"))
+
+  action open_detail
+    nav = push(nav, path("detail"))
+
+  action go_back
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(next=open_detail) presentation="cover"
+      if e.name == "detail"
+        Detail(back=go_back) presentation="custom" presentation-timing="400ms linear" swipe="back_btn"
+
+component Home
+  props
+    next: action
+  view
+    column width=390 height=844
+      box id="home_copy" width=240 height=60 animation="copy_out linear" animation-timeline="-primer-presentation-cover" animation-range="0% 45%"
+        text "Home copy"
+      button id="go_detail" press=next
+        text "Open"
+
+component Detail
+  props
+    back: action
+  view
+    column width=390 height=844
+      box id="detail_copy" width=240 height=60 animation="copy_in linear" animation-timeline="-primer-presentation" animation-range="55% 100%"
+        text "Detail copy"
+      button id="back_btn" press=back
+        text "Back"
+"##;
+        fn apply_ops(scene: &mut nux_engine::Scene, ops: &[Operation], label: &str) {
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    Operation::Commands { buffer, .. } => {
+                        scene.apply_command_buffer(buffer).unwrap_or_else(|err| {
+                            panic!("{label}: batch #{idx} rejected: {err:?}")
+                        });
+                    }
+                    Operation::SetCreated { id, property, value, .. } => {
+                        let mut b = nux_engine::NxcbBuilder::new();
+                        let target = nux_engine::ObjectRef::Id(*id);
+                        match value {
+                            primer_plan::property::Written::Number(v) => {
+                                b.set_number(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Unsigned(v) => {
+                                b.set_unsigned(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Bool(v) => {
+                                b.set_bool(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Color(v) => {
+                                b.set_color(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Text(s) => {
+                                b.set_text(target, *property, s);
+                            }
+                        }
+                        scene.apply_command_buffer(&b.finish()).unwrap_or_else(|err| {
+                            panic!("{label}: SetCreated #{idx} rejected: {err:?}")
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let files = [("main.pr", SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-8924", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        let mut engine = nux_engine::Scene::with_size(390.0, 844.0);
+
+        s.delivery().unwrap().start("opened", 100).unwrap();
+        let home = s.presented(0).unwrap().presentation;
+        let mut ops = Vec::new();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "mount_home");
+        engine.advance(0.016);
+
+        let peer_id = s
+            .attach_peer_display(crate::peer::PeerDisplayConfig::new(Place::default()))
+            .expect("attach peer");
+        s.peer_round(peer_id, home, true, &[], &mut |_| true).unwrap();
+
+        let home_comp = s.plan.tables().stack_routes[0].component;
+        let detail_comp = s.plan.tables().stack_routes[1].component;
+        let home_copy_id = univ_8368_created_id(&s, &names, home, home_comp, "home_copy");
+        let home_copy_idx = engine.resolve_ref(nux_engine::ObjectRef::Id(home_copy_id)).expect("home_copy").as_usize();
+        let go_detail = univ_8368_created_id(&s, &names, home, home_comp, "go_detail");
+
+        // 1. Initial rest on Home: cover_progress defaults to 0.0 -> home_copy opacity == 1.0.
+        assert!(
+            (engine.transforms.opacity[home_copy_idx] - 1.0).abs() < 1e-3,
+            "initial rest home_copy opacity expected 1.0, got {}",
+            engine.transforms.opacity[home_copy_idx]
+        );
+
+        // 2. Forward push Home -> Detail (`400ms linear`):
+        //    - t=0ms (p=0.0): home_copy=1.0, detail_copy=0.0
+        //    - t=100ms (p=0.25): home_copy ~0.444, detail_copy=0.0
+        //    - t=200ms (p=0.50): BOTH home_copy=0.0 AND detail_copy=0.0 (zero text overlap!)
+        //    - t=300ms (p=0.75): home_copy=0.0, detail_copy ~0.444
+        //    - t=400ms (p=1.0): detail_copy=1.0, Home settles at cover_progress=1.0
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_detail), &[], 1_000).unwrap();
+        let detail = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail, Phase::Entering), Ok(true));
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "enter_t0");
+        engine.advance(0.0);
+
+        let detail_copy_id = univ_8368_created_id(&s, &names, detail, detail_comp, "detail_copy");
+        let detail_copy_idx = engine.resolve_ref(nux_engine::ObjectRef::Id(detail_copy_id)).expect("detail_copy").as_usize();
+        assert!((engine.transforms.opacity[home_copy_idx] - 1.0).abs() < 1e-3);
+        assert!(engine.transforms.opacity[detail_copy_idx].abs() < 1e-3);
+
+        // t=100ms (p=0.25)
+        s.set_now(1_100);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "enter_t100");
+        engine.advance(0.1);
+        assert!(
+            (engine.transforms.opacity[home_copy_idx] - (1.0 - 0.25 / 0.45)).abs() < 0.05,
+            "t=100ms home_copy expected ~0.444, got {}",
+            engine.transforms.opacity[home_copy_idx]
+        );
+        assert!(engine.transforms.opacity[detail_copy_idx].abs() < 1e-3);
+
+        // t=200ms (p=0.50): clean dead-zone gap with ZERO overlap!
+        s.set_now(1_200);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "enter_t200");
+        engine.advance(0.1);
+        assert!(
+            engine.transforms.opacity[home_copy_idx].abs() < 1e-3
+                && engine.transforms.opacity[detail_copy_idx].abs() < 1e-3,
+            "t=200ms dead-zone must have ZERO text overlap: home={}, detail={}",
+            engine.transforms.opacity[home_copy_idx],
+            engine.transforms.opacity[detail_copy_idx]
+        );
+
+        // t=400ms (p=1.0): enter settles.
+        s.set_now(1_400);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "enter_t400");
+        engine.advance(0.2);
+        assert!((engine.transforms.opacity[detail_copy_idx] - 1.0).abs() < 1e-3);
+        assert_eq!(s.half(detail), Ok(Some(Half::Entered)));
+        assert_eq!(s.write_phase(detail, Phase::Idle), Ok(true));
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "enter_idle");
+        engine.advance(0.016);
+        s.peer_round(peer_id, home, true, &[], &mut |_| true).unwrap();
+
+        // 3. Programmatic back (`Phase::Exiting`, 400ms linear): Home uncovers smoothly 1.0 -> 0.0!
+        let back_btn = univ_8368_created_id(&s, &names, detail, detail_comp, "back_btn");
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_btn), &[], 2_000).unwrap();
+        assert_eq!(s.write_phase(detail, Phase::Exiting), Ok(true));
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "exit_t0");
+        engine.advance(0.0);
+        // At t=0 of exit, cover_progress=1.0 -> home_copy starts invisible (no flash!).
+        assert!(
+            engine.transforms.opacity[home_copy_idx].abs() < 1e-3,
+            "exit t=0 must NOT flash home_copy: {}",
+            engine.transforms.opacity[home_copy_idx]
+        );
+
+        // At t=200ms (p=0.50): both invisible (zero overlap on back too!).
+        s.set_now(2_200);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "exit_t200");
+        engine.advance(0.2);
+        assert!(
+            engine.transforms.opacity[home_copy_idx].abs() < 1e-3
+                && engine.transforms.opacity[detail_copy_idx].abs() < 1e-3,
+            "exit t=200ms must have ZERO overlap: home={}, detail={}",
+            engine.transforms.opacity[home_copy_idx],
+            engine.transforms.opacity[detail_copy_idx]
+        );
+
+        // At t=300ms (p=0.25): home_copy fading back in (~0.444), detail_copy already 0.0!
+        s.set_now(2_300);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "exit_t300");
+        engine.advance(0.1);
+        assert!(
+            (engine.transforms.opacity[home_copy_idx] - (1.0 - 0.25 / 0.45)).abs() < 0.05,
+            "exit t=300ms home_copy expected ~0.444, got {}",
+            engine.transforms.opacity[home_copy_idx]
+        );
+
+        // At t=400ms (p=0.0): home_copy fully visible at 1.0!
+        s.set_now(2_400);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "exit_t400");
+        engine.advance(0.1);
+        assert!((engine.transforms.opacity[home_copy_idx] - 1.0).abs() < 1e-3);
+        s.left(detail).unwrap();
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "exit_left");
+        engine.advance(0.016);
+        s.peer_round(peer_id, home, true, &[], &mut |_| true).unwrap();
+
+        // 4. Push Detail again -> test InteractiveBack scrub + cancel + Duo peer + commit!
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_detail), &[], 3_000).unwrap();
+        let detail2 = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail2, Phase::Entering), Ok(true));
+        s.set_now(3_400);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "enter2_t400");
+        assert_eq!(s.write_phase(detail2, Phase::Idle), Ok(true));
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "enter2_idle");
+        engine.advance(0.016);
+        s.peer_round(peer_id, home, true, &[], &mut |_| true).unwrap();
+
+        // Begin interactive back, scrub to p=0.25 -> Home wakes and shows ~0.444 opacity, Duo peer mirrors 0.25!
+        assert_eq!(s.presentation_begin_interactive(detail2, Gesture::Back), Ok(true));
+        s.presentation_scrub(detail2, 0.25).unwrap();
+        s.set_now(3_500);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "interactive_scrub");
+        engine.advance(0.016);
+        assert!(
+            (engine.transforms.opacity[home_copy_idx] - (1.0 - 0.25 / 0.45)).abs() < 0.05,
+            "interactive scrub p=0.25 home_copy expected ~0.444, got {}",
+            engine.transforms.opacity[home_copy_idx]
+        );
+        let mut peer_ops = Vec::new();
+        s.peer_round(peer_id, home, true, &[], &mut |op| {
+            peer_ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        assert!(
+            peer_ops.iter().any(|op| matches!(
+                op,
+                Operation::SetCreated {
+                    property: nux_scene_driver::PROP_PRESENTATION_COVER_PROGRESS,
+                    value: primer_plan::property::Written::Number(v),
+                    ..
+                } if (*v - 0.25).abs() < 1e-3
+            )),
+            "Duo peer must mirror InteractiveBack PROP_PRESENTATION_COVER_PROGRESS=0.25"
+        );
+
+        // Cancel interactive back -> settles back to cover_progress=1.0!
+        s.presentation_release(detail2, false, 0.0).unwrap();
+        s.set_now(5_000);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "interactive_cancel_settle");
+        engine.advance(0.016);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 1.0).abs() < 1e-3),
+            "cancelled InteractiveBack must settle Home cover_progress back to 1.0: {:?}",
+            s.surface_cover_progress
+        );
+
+        // Commit interactive back -> settles Home cover_progress to 0.0 (home_copy == 1.0)!
+        assert_eq!(s.presentation_begin_interactive(detail2, Gesture::Back), Ok(true));
+        s.presentation_scrub(detail2, 0.2).unwrap();
+        s.presentation_release(detail2, true, -2.0).unwrap();
+        s.set_now(7_000);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "interactive_commit_settle");
+        engine.advance(0.016);
+        // Flush deferred commit + teardown round.
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "interactive_commit_after");
+        engine.advance(0.016);
+        assert_eq!(s.stack().len(), 1);
+        assert!(s.surface_cover_progress.get(&home.instance).is_none());
+        assert!(
+            (engine.transforms.opacity[home_copy_idx] - 1.0).abs() < 1e-3,
+            "committed InteractiveBack must leave home_copy at opacity 1.0, got {}",
+            engine.transforms.opacity[home_copy_idx]
+        );
+        s.peer_round(peer_id, home, true, &[], &mut |_| true).unwrap();
+
+        // 5. Non-animated Cut recovery: push Detail -> settle (cover_progress=1.0) -> instant closed+left ->
+        //    apply_page safety invariant resets Home cover_progress to 0.0 on primary AND Duo peer!
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_detail), &[], 8_000).unwrap();
+        let detail3 = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail3, Phase::Entering), Ok(true));
+        s.set_now(8_400);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "enter3_t400");
+        assert_eq!(s.write_phase(detail3, Phase::Idle), Ok(true));
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "enter3_idle");
+        s.peer_round(peer_id, home, true, &[], &mut |_| true).unwrap();
+        assert!(s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 1.0).abs() < 1e-3));
+
+        // Cut pop without Exiting fade:
+        s.delivery().unwrap().closed(detail3.instance, 8_500).unwrap();
+        s.left(detail3).unwrap();
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "cut_pop");
+        engine.advance(0.016);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_none(),
+            "non-animated Cut pop must reset uncovered Home surface_cover_progress"
+        );
+        assert!(
+            (engine.transforms.opacity[home_copy_idx] - 1.0).abs() < 1e-3,
+            "non-animated Cut pop must restore home_copy opacity to 1.0, got {}",
+            engine.transforms.opacity[home_copy_idx]
+        );
+        peer_ops.clear();
+        s.peer_round(peer_id, home, true, &[], &mut |op| {
+            peer_ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        assert!(
+            peer_ops.iter().any(|op| matches!(
+                op,
+                Operation::SetCreated {
+                    property: nux_scene_driver::PROP_PRESENTATION_COVER_PROGRESS,
+                    value: primer_plan::property::Written::Number(v),
+                    ..
+                } if v.abs() < 1e-3
+            )),
+            "Duo peer must mirror non-animated Cut cover_progress reset to 0.0"
+        );
+
+        // 6. Reduce Motion: cover_progress remains 0.0 throughout push (no motion on under).
+        let mut rm_env = s.device.alive.view.environment.clone();
+        rm_env.reduce_motion = true;
+        s.delivery().unwrap().environment(rm_env, 9_000).unwrap();
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_detail), &[], 9_100).unwrap();
+        let detail4 = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail4, Phase::Entering), Ok(true));
+        s.set_now(9_300);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "rm_enter_mid");
+        engine.advance(0.2);
+        assert!(
+            (engine.transforms.opacity[home_copy_idx] - 1.0).abs() < 1e-3,
+            "reduce_motion must keep cover_progress at 0.0 (home_copy opacity 1.0), got {}",
+            engine.transforms.opacity[home_copy_idx]
         );
     }
 }
