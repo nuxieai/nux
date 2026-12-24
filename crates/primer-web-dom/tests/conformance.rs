@@ -3849,3 +3849,87 @@ component Detail
         bundle.styles_css
     );
 }
+
+#[test]
+fn univ_8924_multi_heading_presentation_cover_emits_distinct_target_keyframes() {
+    let main_pr = r#"
+keyframes split_cover
+  "title"
+    0% opacity=1
+    100% opacity=0
+  "subtitle"
+    0% translate="0 0"
+    100% translate="0 24"
+
+routes nav
+  home "/"
+  detail "/detail"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action go_detail
+    nav = push(nav, path("detail"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(next=go_detail) presentation="cover"
+      if e.name == "detail"
+        Detail(close=close) presentation="custom"
+
+component Home
+  props
+    next: action
+  view
+    column id="hero_wrap" animation="split_cover linear" animation-timeline="-primer-presentation-cover" animation-range="0% 45%"
+      box id="title"
+        text "Title"
+      box id="subtitle"
+        text "Subtitle"
+      button press=next
+        text "Next"
+
+component Detail
+  props
+    close: action
+  view
+    column
+      button press=close
+        text "Close"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile multi-heading presentation cover");
+    let title_idx = bundle.module_js.find("id: \"title\"").expect("title element");
+    let subtitle_idx = bundle.module_js.find("id: \"subtitle\"").expect("subtitle element");
+    let title_slice = &bundle.module_js[title_idx..subtitle_idx];
+    let subtitle_slice = &bundle.module_js[subtitle_idx..];
+
+    assert!(
+        title_slice.contains("\"data-pr-pres-cover-kf\": \"pr-kf-f0-s0\""),
+        "title must reference its own slot keyframe pr-kf-f0-s0:\n{title_slice}"
+    );
+    assert!(
+        subtitle_slice.contains("\"data-pr-pres-cover-kf\": \"pr-kf-f0-s1\""),
+        "subtitle must reference its own slot keyframe pr-kf-f0-s1:\n{subtitle_slice}"
+    );
+
+    let kf0_start = bundle.styles_css.find("@keyframes pr-kf-f0-s0").expect("pr-kf-f0-s0 rule");
+    let kf1_start = bundle.styles_css.find("@keyframes pr-kf-f0-s1").expect("pr-kf-f0-s1 rule");
+    let kf0 = &bundle.styles_css[kf0_start..kf1_start];
+    let kf1 = &bundle.styles_css[kf1_start..];
+    assert!(
+        kf0.contains("opacity:") && !kf0.contains("transform:"),
+        "title keyframe rule must contain only opacity (not subtitle's transform):\n{kf0}"
+    );
+    assert!(
+        kf1.contains("transform:") && !kf1.contains("opacity:"),
+        "subtitle keyframe rule must contain only transform (not title's opacity):\n{kf1}"
+    );
+}

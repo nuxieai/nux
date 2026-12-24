@@ -218,10 +218,25 @@ impl CssEmitter {
             let Some(parts) = tables.follow_parts.get(start..end) else {
                 continue;
             };
-            if let Some(kf) = build_keyframes(
+            let visual_slots = collect_visual_keyed_slots(
+                parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
+            );
+            if visual_slots.len() > 1 {
+                for slot in visual_slots {
+                    if let Some(kf) = build_keyframes_for_slot(
+                        tables,
+                        &format!("pr-kf-f{idx}-s{slot}"),
+                        parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
+                        Some(slot),
+                    ) {
+                        self.keyframes.push(kf);
+                    }
+                }
+            } else if let Some(kf) = build_keyframes_for_slot(
                 tables,
                 &format!("pr-kf-f{idx}"),
                 parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
+                visual_slots.first().copied(),
             ) {
                 self.keyframes.push(kf);
             }
@@ -1553,10 +1568,54 @@ fn trim_kf_track_to_work_area(
     out
 }
 
+fn collect_visual_keyed_slots<'a>(
+    parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
+) -> Vec<u32> {
+    let mut slots: Vec<u32> = Vec::new();
+    let mut current_slot: Option<u32> = None;
+    let mut current_prop_is_css = false;
+    for (kind, consts) in parts {
+        match kind {
+            keys::TYPE_LINEAR_ANIMATION => {
+                current_slot = None;
+                current_prop_is_css = false;
+            }
+            keys::TYPE_KEYED_OBJECT => {
+                current_slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
+                current_prop_is_css = false;
+            }
+            keys::TYPE_KEYED_PROPERTY => {
+                current_prop_is_css = current_slot.is_some()
+                    && find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY)
+                        .and_then(|k| keys::css_property_for_key(k as u16))
+                        .is_some();
+            }
+            keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR if current_prop_is_css => {
+                if let Some(slot) = current_slot
+                    && !slots.contains(&slot)
+                {
+                    slots.push(slot);
+                }
+            }
+            _ => {}
+        }
+    }
+    slots
+}
+
 fn build_keyframes<'a>(
     tables: &Tables,
     name: &str,
     parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
+) -> Option<String> {
+    build_keyframes_for_slot(tables, name, parts, None)
+}
+
+fn build_keyframes_for_slot<'a>(
+    tables: &Tables,
+    name: &str,
+    parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
+    target_slot: Option<u32>,
 ) -> Option<String> {
     let collected: Vec<(u16, &'a [ConstantRow])> = parts.collect();
 
@@ -1610,10 +1669,12 @@ fn build_keyframes<'a>(
     }
 
     let mut anim_blocks: Vec<AnimTimingBlock> = Vec::new();
+    let mut current_slot: Option<u32> = None;
 
     for &(kind, consts) in &collected {
         match kind {
             keys::TYPE_LINEAR_ANIMATION => {
+                current_slot = None;
                 let anim_name = find_text(tables, consts, keys::PROP_ANIMATION_NAME).unwrap_or("");
                 let is_aux = anim_name == "motion.still"
                     || anim_name.ends_with(".wait")
@@ -1638,7 +1699,20 @@ fn build_keyframes<'a>(
                     tracks: Vec::new(),
                 });
             }
+            keys::TYPE_KEYED_OBJECT => {
+                current_slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
+            }
             keys::TYPE_KEYED_PROPERTY => {
+                if target_slot.is_some() && current_slot != target_slot {
+                    if let Some(block) = anim_blocks.last_mut() {
+                        block.tracks.push(RawPropTrack {
+                            prop: "",
+                            prop_key: 0,
+                            keys: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
                 if anim_blocks.is_empty() {
                     anim_blocks.push(AnimTimingBlock {
                         fps: 60.0,

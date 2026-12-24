@@ -5135,20 +5135,6 @@ impl Session {
                     action: back.action,
                     carried: back.carried,
                 })?;
-                if self.leaving.contains_key(&back.top_id)
-                    && !self.waiting.contains(&back.under_id)
-                    && let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id))
-                {
-                    let cover_ops = surface_presentation_cover_progress_operations(&self.plan, back.under_comp, under_iv, 0.0);
-                    if !cover_ops.is_empty() {
-                        let translated = self.translate_ops_for_page(back.page, cover_ops);
-                        if let Some(list) = self.surface_pending_ops.get_or_default(back.page) {
-                            list.extend(translated);
-                        }
-                    }
-                    self.surface_cover_progress.remove(&back.under_id);
-                    crate::peer::mirror_presentation_cover_reset_to_peers(self, back.page, back.under_id, back.under_comp);
-                }
                 self.flush_already_settled_leaving(back.page, back.top_id);
             } else {
                 self.queue_interactive_cancel_ops(&back);
@@ -24717,5 +24703,166 @@ component Detail
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
         apply_ops(&mut engine, &ops, "d2_left_over_waiting_d1");
+    }
+
+    #[test]
+    fn univ_8924_forced_interactive_commit_with_queued_root_swap_resets_current_root() {
+        const SRC: &str = r##"routes nav
+  home "/"
+  detail "/detail"
+
+event client opened()
+
+keyframes copy_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  state alt_home = false
+  state arm_flip = false
+
+  on opened
+    open_home
+
+  task flip_timer when arm_flip
+    after(400ms, do_flip)
+
+  action open_home
+    nav = push(nav, path("home"))
+
+  action open_detail
+    arm_flip = true
+    nav = push(nav, path("detail"))
+
+  action do_flip
+    alt_home = true
+
+  action go_back
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(alt=alt_home, next=open_detail) presentation="cover"
+      if e.name == "detail"
+        Detail(back=go_back) presentation="custom" presentation-timing="300ms linear" swipe="back_btn"
+
+component Home
+  props
+    alt: boolean
+    next: action
+  view
+    if alt
+      column id="alt_home_root" width=390 height=844
+        box id="alt_home_copy" width=200 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+          text "Alt"
+    else
+      column id="orig_home_root" width=390 height=844
+        box id="orig_home_copy" width=200 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+        button id="go_detail" press=next
+          text "Open"
+
+component Detail
+  props
+    back: action
+  view
+    column width=390 height=844
+      button id="back_btn" press=back
+        text "Back"
+"##;
+        fn apply_ops(scene: &mut nux_engine::Scene, ops: &[Operation], label: &str) {
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    Operation::Commands { buffer, .. } => {
+                        scene.apply_command_buffer(buffer).unwrap_or_else(|err| {
+                            panic!("{label}: batch #{idx} rejected: {err:?}")
+                        });
+                    }
+                    Operation::SetCreated { id, property, value, .. } => {
+                        let mut b = nux_engine::NxcbBuilder::new();
+                        let target = nux_engine::ObjectRef::Id(*id);
+                        match value {
+                            primer_plan::property::Written::Number(v) => { b.set_number(target, *property, *v); }
+                            primer_plan::property::Written::Unsigned(v) => { b.set_unsigned(target, *property, *v); }
+                            primer_plan::property::Written::Bool(v) => { b.set_bool(target, *property, *v); }
+                            primer_plan::property::Written::Color(v) => { b.set_color(target, *property, *v); }
+                            primer_plan::property::Written::Text(s) => { b.set_text(target, *property, s); }
+                        }
+                        scene.apply_command_buffer(&b.finish()).unwrap_or_else(|err| {
+                            panic!("{label}: SetCreated #{idx} (id={id}, prop={property}) rejected: {err:?}")
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let files = [("main.pr", SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-8924-force-commit", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        let mut engine = nux_engine::Scene::with_size(390.0, 844.0);
+
+        s.delivery().unwrap().start("opened", 100).unwrap();
+        let home = s.presented(0).unwrap().presentation;
+        let mut ops = Vec::new();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "mount_home");
+
+        let home_comp = s.plan.tables().stack_routes[0].component;
+        let orig_root = s.device.alive.view.of(Instance(home.instance)).unwrap().state.as_ref().unwrap().made[0].expect("orig_root");
+        let go_obj = names.object(home_comp, "go_detail").expect("go_detail");
+        let home_region = &plan.tables().regions_of(home_comp).unwrap()[0];
+        let else_arm = home_region.arms.nth(1).expect("else arm");
+        let go_el = plan
+            .arm_content(else_arm)
+            .iter()
+            .copied()
+            .find(|&el| plan.tables().element_objects_of(el).is_some_and(|objs| objs.first().and_then(|o| o.object) == Some(go_obj)))
+            .expect("go_el");
+        let go_detail = orig_root + plan.element_place(go_el).unwrap().1;
+
+        // Push Detail and settle -> Home cover_progress == 1.0 on orig_root.
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_detail), &[], 200).unwrap();
+        let detail = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail, Phase::Entering), Ok(true));
+        s.set_now(500);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "enter_detail");
+        assert_eq!(s.write_phase(detail, Phase::Idle), Ok(true));
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "detail_idle");
+
+        // Begin InteractiveBack, scrub to 0.4, release commit=true (now SpringSettling commit),
+        // and queue `flip_home` (which swaps Home's conditional root from orig_root -> alt_root!).
+        assert_eq!(s.presentation_begin_interactive(detail, Gesture::Back), Ok(true));
+        s.presentation_scrub(detail, 0.4).unwrap();
+        s.set_now(600);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "scrub_04");
+        s.presentation_release(detail, true, -1.0).unwrap();
+        let wake_flip = s.wake_asked().expect("flip_timer wake");
+        s.delivery().unwrap().wake(wake_flip).unwrap();
+
+        // Force-settle interactive (backgrounding): commits Detail AND drains queued `flip_home`
+        // (retiring orig_root and creating alt_root!). Next round MUST NOT emit SetCreated on
+        // retired orig_root, and must cleanly reset Home's cover progress on the new alt_root!
+        s.presentation_force_settle_interactive().unwrap();
+        let alt_root = s.device.alive.view.of(Instance(home.instance)).unwrap().state.as_ref().unwrap().made[0].expect("alt_root");
+        assert_ne!(orig_root, alt_root, "queued flip_home must swap Home root");
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "after_force_settle_with_root_swap");
+        engine.advance(0.016);
+        assert_eq!(s.stack().len(), 1);
+        assert!(s.surface_cover_progress.get(&home.instance).is_none());
     }
 }
