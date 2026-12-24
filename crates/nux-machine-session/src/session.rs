@@ -641,10 +641,14 @@ pub struct Session {
     /// transitioning row's instance id. Driven directly from `Session::now`
     /// in [`Session::apply_page`].
     surface_fades: CompactMap<u64, SurfaceFade>,
-    /// Last emitted non-zero `PROP_PRESENTATION_COVER_PROGRESS` per covered row
-    /// instance id so non-animated cuts, replaces, or multi-pops always reset an
-    /// uncovered top route cleanly back to `0.0` (UNIV-8924).
+    /// Logical non-zero `PROP_PRESENTATION_COVER_PROGRESS` per covered row
+    /// instance id (tracked independently of primary root availability so Duo
+    /// peers and non-animated cuts always settle/reset cleanly, UNIV-8924).
     surface_cover_progress: CompactMap<u64, f32>,
+    /// Deferred logical cover-progress writes `(page, component, value)` keyed
+    /// by covered row instance id; resolved against each row's CURRENT live root
+    /// inside [`Session::apply_page`] after scheduled root swaps apply.
+    surface_cover_pending: CompactMap<u64, (u64, ComponentId, f32)>,
     /// Active Wake-Beneath Lazy-Commit interactive back/dismiss gesture on an
     /// in-scene `"custom"` or `"fade"` route (spec §5.3). Zero `Record` mutation
     /// occurs until the spring settles to commit (`p = 0.0`).
@@ -2655,6 +2659,7 @@ impl Session {
             surface_carried_paths: CompactMap::new(),
             surface_fades: CompactMap::new(),
             surface_cover_progress: CompactMap::new(),
+            surface_cover_pending: CompactMap::new(),
             interactive_back: None,
             native_interactive: None,
             pending_interactive_commits: Vec::new(),
@@ -3433,6 +3438,7 @@ impl Session {
         self.surface_carried_paths.clear();
         self.surface_fades.clear();
         self.surface_cover_progress.clear();
+        self.surface_cover_pending.clear();
         self.interactive_back = None;
         self.native_interactive = None;
         self.pending_interactive_commits.clear();
@@ -3881,6 +3887,7 @@ impl Session {
         retain_presented_or_leaving_map(&mut self.surface_carried_paths, presented, &self.leaving);
         retain_presented_or_leaving_map(&mut self.surface_fades, presented, &self.leaving);
         retain_presented_map(&mut self.surface_cover_progress, presented);
+        retain_presented_map(&mut self.surface_cover_pending, presented);
         retain_presented_or_leaving_map(&mut self.created_video_ids, presented, &self.leaving);
         retain_presented_or_leaving_map(&mut self.video_timeupdate_at, presented, &self.leaving);
         retain_presented_map(&mut self.surface_flight_next_ids, presented);
@@ -4113,6 +4120,7 @@ impl Session {
         self.surface_carried_paths.clear();
         self.surface_fades.clear();
         self.surface_cover_progress.clear();
+        self.surface_cover_pending.clear();
         self.interactive_back = None;
         self.native_interactive = None;
         self.pending_interactive_commits.clear();
@@ -4357,6 +4365,7 @@ impl Session {
         });
         let left = self.leaving.values().any(|one| one.page == bottom.0 && (one.left || !one.held.is_empty()));
         let surface_fades = self.surface_pending_ops.get(&bottom.0).is_some_and(|ops| !ops.is_empty())
+            || self.surface_cover_pending.values().any(|&(page, _, _)| page == bottom.0)
             || !self.pending_interactive_commits.is_empty()
             || self.interactive_back.as_ref().is_some_and(|back| {
                 back.page == bottom.0
@@ -5143,6 +5152,14 @@ impl Session {
         self.drain_queued_external()
     }
 
+    fn set_logical_cover_progress(&mut self, row_id: u64, value: f32) {
+        if value.to_bits() == 0.0_f32.to_bits() {
+            self.surface_cover_progress.remove(&row_id);
+        } else {
+            self.surface_cover_progress.insert(row_id, value);
+        }
+    }
+
     fn queue_interactive_end_flights(&mut self, back: &InteractiveBack) {
         let mut record_ids = self.surface_interrupted_flight_records.remove(&back.page).unwrap_or_default();
         self.surface_interrupted_flight_states.remove(&back.page);
@@ -5168,23 +5185,12 @@ impl Session {
                 ops.extend(self.translate_ops_for_page(back.page, settled_progress));
             }
         }
-        let settled_cover = if !self.waiting.contains(&back.under_id)
-            && let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id))
-        {
+        if !self.waiting.contains(&back.under_id) {
             let cover_val = if back.reduce_motion { 0.0 } else { 1.0 };
-            let cover_ops = surface_presentation_cover_progress_operations(&self.plan, back.under_comp, under_iv, cover_val);
-            if !cover_ops.is_empty() {
-                ops.extend(self.translate_ops_for_page(back.page, cover_ops));
-                if cover_val.to_bits() == 0.0_f32.to_bits() {
-                    self.surface_cover_progress.remove(&back.under_id);
-                } else {
-                    self.surface_cover_progress.insert(back.under_id, cover_val);
-                }
-            }
-            Some((back.under_id, back.under_comp, cover_val))
-        } else {
-            None
-        };
+            self.set_logical_cover_progress(back.under_id, cover_val);
+            self.surface_cover_pending
+                .insert(back.under_id, (back.page, back.under_comp, cover_val));
+        }
         let sleep_under = if back.woke_under
             && let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id))
             && under_iv.asleep
@@ -5207,7 +5213,6 @@ impl Session {
             back.top_comp,
             true,
             sleep_under,
-            settled_cover,
         );
     }
 
@@ -5321,6 +5326,7 @@ impl Session {
         self.surface_carried_in.remove(&instance);
         self.surface_carried_paths.remove(&instance);
         self.surface_cover_progress.remove(&instance);
+        self.surface_cover_pending.remove(&instance);
         self.last_transition_drag.remove(&instance);
         self.fields.retain(|f| f.0 != instance);
         if let Some(view) = last_view.as_ref() {
@@ -5531,10 +5537,9 @@ impl Session {
                 ops.extend(self.translate_ops_for_page(prev.page, settled_progress));
             }
         }
-        let settled_cover = if let Some((cover_id, cover_comp)) = prev.cover_under
+        if let Some((cover_id, cover_comp)) = prev.cover_under
             && !self.waiting.contains(&cover_id)
             && !self.surface_fades.values().any(|f| f.cover_under.is_some_and(|(id, _)| id == cover_id))
-            && let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id))
         {
             let target_cover = match prev.half {
                 Half::Entered if restore_opacity => Some(if prev.reduce_motion { 0.0 } else { 1.0 }),
@@ -5548,22 +5553,11 @@ impl Session {
                 _ => None,
             };
             if let Some(cover_val) = target_cover {
-                let cover_ops = surface_presentation_cover_progress_operations(&self.plan, cover_comp, cover_iv, cover_val);
-                if !cover_ops.is_empty() {
-                    ops.extend(self.translate_ops_for_page(prev.page, cover_ops));
-                    if cover_val.to_bits() == 0.0_f32.to_bits() {
-                        self.surface_cover_progress.remove(&cover_id);
-                    } else {
-                        self.surface_cover_progress.insert(cover_id, cover_val);
-                    }
-                }
-                Some((cover_id, cover_comp, cover_val))
-            } else {
-                None
+                self.set_logical_cover_progress(cover_id, cover_val);
+                self.surface_cover_pending
+                    .insert(cover_id, (prev.page, cover_comp, cover_val));
             }
-        } else {
-            None
-        };
+        }
         let slept_under = if sleep_under
             && let Some((under_id, under_comp)) = prev.under
             && !self.surface_fades.values().any(|f| f.under.is_some_and(|(id, _)| id == under_id))
@@ -5588,7 +5582,6 @@ impl Session {
             prev.component,
             restore_opacity,
             slept_under,
-            settled_cover,
         );
         true
     }
@@ -6775,15 +6768,13 @@ impl Session {
                         || page_entries(self.plan.tables(), &stack, Instance(bottom))
                             .last()
                             .is_some_and(|r| r.0 == cover_id))
-                    && let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id))
                 {
-                    let cover_ops = surface_presentation_cover_progress_operations(&self.plan, cover_comp, cover_iv, cover_progress);
-                    if !cover_ops.is_empty() {
-                        self.apply_translated_ops(bottom, cover_ops, apply)?;
-                        if cover_progress.to_bits() == 0.0_f32.to_bits() {
-                            self.surface_cover_progress.remove(&cover_id);
-                        } else {
-                            self.surface_cover_progress.insert(cover_id, cover_progress);
+                    self.set_logical_cover_progress(cover_id, cover_progress);
+                    self.surface_cover_pending.remove(&cover_id);
+                    if let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id)) {
+                        let cover_ops = surface_presentation_cover_progress_operations(&self.plan, cover_comp, cover_iv, cover_progress);
+                        if !cover_ops.is_empty() {
+                            self.apply_translated_ops(bottom, cover_ops, apply)?;
                         }
                     }
                     Some((cover_id, cover_comp, cover_progress))
@@ -7075,16 +7066,13 @@ impl Session {
                         self.apply_translated_ops(bottom, progress_ops, apply)?;
                     }
                 }
-                let cover_mirror = if !self.waiting.contains(&under_id)
-                    && let Some(under_iv) = self.device.alive.view.of(Instance(under_id))
-                {
-                    let cover_ops = surface_presentation_cover_progress_operations(&self.plan, under_comp, under_iv, cover_progress);
-                    if !cover_ops.is_empty() {
-                        self.apply_translated_ops(bottom, cover_ops, apply)?;
-                        if cover_progress.to_bits() == 0.0_f32.to_bits() {
-                            self.surface_cover_progress.remove(&under_id);
-                        } else {
-                            self.surface_cover_progress.insert(under_id, cover_progress);
+                let cover_mirror = if !self.waiting.contains(&under_id) {
+                    self.set_logical_cover_progress(under_id, cover_progress);
+                    self.surface_cover_pending.remove(&under_id);
+                    if let Some(under_iv) = self.device.alive.view.of(Instance(under_id)) {
+                        let cover_ops = surface_presentation_cover_progress_operations(&self.plan, under_comp, under_iv, cover_progress);
+                        if !cover_ops.is_empty() {
+                            self.apply_translated_ops(bottom, cover_ops, apply)?;
                         }
                     }
                     Some((under_id, under_comp, cover_progress))
@@ -7219,6 +7207,7 @@ impl Session {
                 self.surface_carried_in.remove(&instance);
                 self.surface_carried_paths.remove(&instance);
                 self.surface_cover_progress.remove(&instance);
+                self.surface_cover_pending.remove(&instance);
                 self.fields.retain(|one| one.0 != instance);
                 if let Some(view) = last_view.as_ref() {
                     // Scope exclusions strictly to live rows of THIS native
@@ -7249,11 +7238,36 @@ impl Session {
                 }
             }
             self.flush_pending_ops(bottom, apply)?;
+            // Drain deferred cover-progress writes for `bottom` against each row's
+            // CURRENT live root (guaranteed post-`scheduled`, so conditional root
+            // swaps between `write_phase`/`force_settle` and `round` never target
+            // retired IDs).
+            let pending_cover_ids: Vec<u64> = self
+                .surface_cover_pending
+                .iter()
+                .filter(|(_, (page, _, _))| *page == bottom)
+                .map(|(id, _)| *id)
+                .collect();
+            for cover_id in pending_cover_ids {
+                let Some((_, cover_comp, cover_val)) = self.surface_cover_pending.remove(&cover_id) else {
+                    continue;
+                };
+                if self.waiting.contains(&cover_id) {
+                    continue;
+                }
+                if let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id)) {
+                    let cover_ops = surface_presentation_cover_progress_operations(&self.plan, cover_comp, cover_iv, cover_val);
+                    if !cover_ops.is_empty() {
+                        self.apply_translated_ops(bottom, cover_ops, apply)?;
+                    }
+                }
+                crate::peer::mirror_presentation_cover_value_to_peers(self, bottom, cover_id, cover_comp, cover_val);
+            }
             // Safety invariant (UNIV-8924): if the current uncovered top live row
             // on `bottom` still holds a non-zero `PROP_PRESENTATION_COVER_PROGRESS`
             // (e.g., after a non-animated cut, replace, multi-pop, or reset) and is
             // not being covered by any active fade or interactive back gesture,
-            // reset it immediately to `0.0`.
+            // reset it immediately to `0.0` on primary and all Duo peers.
             let t = self.plan.tables();
             let live_page_rows = page_entries(t, &stack, Instance(bottom));
             if let Some(&top_row) = live_page_rows.last()
@@ -7275,14 +7289,16 @@ impl Session {
                     .iter()
                     .find(|on| on.instance == top_row)
                     .and_then(|on| Stacked::component(on, t))
-                && let Some(top_iv) = self.device.alive.view.of(top_row)
             {
-                let reset_ops = surface_presentation_cover_progress_operations(&self.plan, top_comp, top_iv, 0.0);
-                if !reset_ops.is_empty() {
-                    self.apply_translated_ops(bottom, reset_ops, apply)?;
+                if let Some(top_iv) = self.device.alive.view.of(top_row) {
+                    let reset_ops = surface_presentation_cover_progress_operations(&self.plan, top_comp, top_iv, 0.0);
+                    if !reset_ops.is_empty() {
+                        self.apply_translated_ops(bottom, reset_ops, apply)?;
+                    }
                 }
                 self.surface_cover_progress.remove(&top_row.0);
-                crate::peer::mirror_presentation_cover_reset_to_peers(self, bottom, top_row.0, top_comp);
+                self.surface_cover_pending.remove(&top_row.0);
+                crate::peer::mirror_presentation_cover_value_to_peers(self, bottom, top_row.0, top_comp, 0.0);
             }
             // Synchronize `PROP_TRANSITION_DRAG_MODE` (62051) and
             // `PROP_TRANSITION_DRAG_TRAVEL` (62052) on live in-scene rows of
@@ -24864,5 +24880,331 @@ component Detail
         engine.advance(0.016);
         assert_eq!(s.stack().len(), 1);
         assert!(s.surface_cover_progress.get(&home.instance).is_none());
+    }
+
+    #[test]
+    fn univ_8924_deferred_cover_settle_after_root_swap_and_responsive_peer_reset() {
+        // Part A: `finish_surface_fade` (`Half::Exited` -> `left()` before `round()`) queues a
+        // deferred cover settle (`0.0`); if a delivery swaps Home's conditional root before the
+        // next `round()`, `apply_page` must resolve the cover write against the NEW live root
+        // (never targeting the retired root ID).
+        const SWAP_SRC: &str = r##"routes nav
+  home "/"
+  detail "/detail"
+
+event client opened()
+
+keyframes copy_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  state alt_home = false
+  state arm_flip = false
+
+  on opened
+    open_home
+
+  task flip_timer when arm_flip
+    after(50ms, do_flip)
+
+  action open_home
+    nav = push(nav, path("home"))
+
+  action open_detail
+    nav = push(nav, path("detail"))
+
+  action do_flip
+    alt_home = true
+
+  action go_back_and_arm
+    arm_flip = true
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(alt=alt_home, next=open_detail) presentation="cover"
+      if e.name == "detail"
+        Detail(back=go_back_and_arm) presentation="custom" presentation-timing="200ms linear"
+
+component Home
+  props
+    alt: boolean
+    next: action
+  view
+    if alt
+      column id="alt_home_root" width=390 height=844
+        box id="alt_home_copy" width=200 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+          text "Alt"
+    else
+      column id="orig_home_root" width=390 height=844
+        box id="orig_home_copy" width=200 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+        button id="go_detail" press=next
+          text "Open"
+
+component Detail
+  props
+    back: action
+  view
+    column width=390 height=844
+      button id="back_btn" press=back
+        text "Back"
+"##;
+        fn apply_ops(scene: &mut nux_engine::Scene, ops: &[Operation], label: &str) {
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    Operation::Commands { buffer, .. } => {
+                        scene.apply_command_buffer(buffer).unwrap_or_else(|err| {
+                            panic!("{label}: batch #{idx} rejected: {err:?}")
+                        });
+                    }
+                    Operation::SetCreated { id, property, value, .. } => {
+                        let mut b = nux_engine::NxcbBuilder::new();
+                        let target = nux_engine::ObjectRef::Id(*id);
+                        match value {
+                            primer_plan::property::Written::Number(v) => { b.set_number(target, *property, *v); }
+                            primer_plan::property::Written::Unsigned(v) => { b.set_unsigned(target, *property, *v); }
+                            primer_plan::property::Written::Bool(v) => { b.set_bool(target, *property, *v); }
+                            primer_plan::property::Written::Color(v) => { b.set_color(target, *property, *v); }
+                            primer_plan::property::Written::Text(s) => { b.set_text(target, *property, s); }
+                        }
+                        scene.apply_command_buffer(&b.finish()).unwrap_or_else(|err| {
+                            panic!("{label}: SetCreated #{idx} (id={id}, prop={property}) rejected: {err:?}")
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let files = [("main.pr", SWAP_SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-8924-deferred-swap", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        let mut engine = nux_engine::Scene::with_size(390.0, 844.0);
+
+        s.delivery().unwrap().start("opened", 100).unwrap();
+        let home = s.presented(0).unwrap().presentation;
+        let mut ops = Vec::new();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "mount_home");
+
+        let home_comp = s.plan.tables().stack_routes[0].component;
+        let detail_comp = s.plan.tables().stack_routes[1].component;
+        let orig_root = s.device.alive.view.of(Instance(home.instance)).unwrap().state.as_ref().unwrap().made[0].expect("orig_root");
+        let go_obj = names.object(home_comp, "go_detail").expect("go_detail");
+        let home_region = &plan.tables().regions_of(home_comp).unwrap()[0];
+        let else_arm = home_region.arms.nth(1).expect("else arm");
+        let go_el = plan
+            .arm_content(else_arm)
+            .iter()
+            .copied()
+            .find(|&el| plan.tables().element_objects_of(el).is_some_and(|objs| objs.first().and_then(|o| o.object) == Some(go_obj)))
+            .expect("go_el");
+        let go_detail = orig_root + plan.element_place(go_el).unwrap().1;
+
+        // Push Detail and settle.
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_detail), &[], 200).unwrap();
+        let detail = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail, Phase::Entering), Ok(true));
+        s.set_now(400);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "enter_detail");
+        assert_eq!(s.write_phase(detail, Phase::Idle), Ok(true));
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "detail_idle");
+
+        // Start Exiting fade on Detail, interrupt mid-exit with `left(detail)` (queues deferred cover=0.0
+        // in `surface_cover_pending`), THEN fire `flip_timer` (swaps Home root orig_root -> alt_root)
+        // BEFORE the next `round()`!
+        let back_btn = univ_8368_created_id(&s, &names, detail, detail_comp, "back_btn");
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_btn), &[], 500).unwrap();
+        assert_eq!(s.write_phase(detail, Phase::Exiting), Ok(true));
+        s.set_now(540);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "exit_mid");
+        let wake_flip = s.wake_asked().expect("flip_timer wake");
+        s.left(detail).unwrap();
+        s.delivery().unwrap().wake(wake_flip).unwrap();
+        let alt_root = s.device.alive.view.of(Instance(home.instance)).unwrap().state.as_ref().unwrap().made[0].expect("alt_root");
+        assert_ne!(orig_root, alt_root);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "after_deferred_settle_and_root_swap");
+        assert!(s.surface_cover_progress.get(&home.instance).is_none());
+
+        // Part B: Responsive Home has NO mounted layout root on narrow primary (`width=390`),
+        // while a wide Duo peer (`width=800`) mounts Home's layout root. Logical cover progress
+        // must still be tracked so cutting Detail resets the Duo peer back to `0.0`!
+        const PEER_SRC: &str = r##"routes nav
+  home "/"
+  detail "/detail"
+
+event client opened()
+event client go_detail_ev()
+
+keyframes copy_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  on opened
+    open_home
+
+  action open_home
+    nav = push(nav, path("home"))
+
+  action open_detail
+    nav = push(nav, path("detail"))
+
+  action go_back
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(next=open_detail) presentation="cover"
+      if e.name == "detail"
+        Detail(back=go_back) presentation="custom" presentation-timing="200ms linear"
+
+component Home
+  props
+    next: action
+  view
+    if env(width) > 500
+      column id="wide_root" width=800 height=600
+        box id="wide_copy" width=200 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+          text "Wide"
+        button id="go_detail_wide" press=next
+          text "Open"
+
+component Detail
+  props
+    back: action
+  view
+    column width=390 height=844
+      button id="back_btn" press=back
+        text "Back"
+"##;
+        let peer_files = [("main.pr", PEER_SRC)];
+        let (p_plan, p_names, _p_scene) = primer_compile::compile_with_scene(
+            &peer_files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-8924-resp-peer", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&peer_files)));
+        let p_bytes = primer_plan::encode_plan(p_plan.tables()).expect("encode peer plan");
+        let (mut ps, _) = Session::open(&p_bytes).expect("open peer session");
+        ps.delivery().unwrap().start("opened", 100).unwrap();
+        let p_home = ps.presented(0).unwrap().presentation;
+        ps.delivery().unwrap().place(
+            p_home.instance,
+            Place {
+                width: primer_plan::Number::new(390.0).unwrap(),
+                height: primer_plan::Number::new(844.0).unwrap(),
+                ..Place::default()
+            },
+            100,
+        ).unwrap();
+        ps.round(p_home, true, &[], &mut |_| true).unwrap();
+
+        let wide_peer = ps
+            .attach_peer_display(crate::peer::PeerDisplayConfig::new(Place {
+                width: primer_plan::Number::new(800.0).unwrap(),
+                height: primer_plan::Number::new(600.0).unwrap(),
+                ..Place::default()
+            }))
+            .expect("attach wide peer");
+        ps.peer_round(wide_peer, p_home, true, &[], &mut |_| true).unwrap();
+
+        // Primary Home has NO mounted root (empty view on width=390), while wide peer mounts `wide_root`.
+        let p_home_comp = ps.plan.tables().stack_routes[0].component;
+        let p_detail_comp = ps.plan.tables().stack_routes[1].component;
+        assert!(
+            surface_presentation_cover_progress_operations(
+                &ps.plan,
+                p_home_comp,
+                ps.device.alive.view.of(Instance(p_home.instance)).unwrap(),
+                1.0
+            )
+            .is_empty(),
+            "narrow primary Home must have no mounted root"
+        );
+
+        // Press `go_detail_wide` from the wide peer -> pushes Detail!
+        let peer_view = ps.peers.get(&wide_peer).unwrap().view.of(Instance(p_home.instance)).unwrap();
+        let peer_root = peer_view.state.as_ref().unwrap().made[0].expect("peer wide_root");
+        let wide_btn_obj = p_names.object(p_home_comp, "go_detail_wide").expect("go_detail_wide");
+        let p_home_region = &p_plan.tables().regions_of(p_home_comp).unwrap()[0];
+        let then_arm = p_home_region.arms.nth(0).expect("then arm");
+        let wide_btn_el = p_plan
+            .arm_content(then_arm)
+            .iter()
+            .copied()
+            .find(|&el| p_plan.tables().element_objects_of(el).is_some_and(|objs| objs.first().and_then(|o| o.object) == Some(wide_btn_obj)))
+            .expect("wide_btn_el");
+        let wide_btn_id = peer_root + p_plan.element_place(wide_btn_el).unwrap().1;
+        ps.delivery().unwrap().peer_scene_press(wide_peer, p_home, PressTarget::Created(wide_btn_id), &[], 200).unwrap();
+        let p_detail = ps.presented(1).unwrap().presentation;
+        assert_eq!(ps.write_phase(p_detail, Phase::Entering), Ok(true));
+        ps.set_now(400);
+        ps.round(p_home, true, &[], &mut |_| true).unwrap();
+        assert_eq!(ps.write_phase(p_detail, Phase::Idle), Ok(true));
+        ps.round(p_home, true, &[], &mut |_| true).unwrap();
+        assert!(
+            ps.surface_cover_progress.get(&p_home.instance).is_some_and(|v| (*v - 1.0).abs() < 1e-3),
+            "logical cover progress must record 1.0 even when primary has no mounted root: {:?}",
+            ps.surface_cover_progress
+        );
+        let mut peer_enter_ops = Vec::new();
+        ps.peer_round(wide_peer, p_home, true, &[], &mut |op| {
+            peer_enter_ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        assert!(
+            peer_enter_ops.iter().any(|op| matches!(
+                op,
+                Operation::SetCreated {
+                    property: nux_scene_driver::PROP_PRESENTATION_COVER_PROGRESS,
+                    value: primer_plan::property::Written::Number(v),
+                    ..
+                } if (*v - 1.0).abs() < 1e-3
+            )),
+            "wide peer must receive PROP_PRESENTATION_COVER_PROGRESS=1.0"
+        );
+
+        // Cut Detail -> wide peer MUST receive PROP_PRESENTATION_COVER_PROGRESS=0.0 reset!
+        let p_back = univ_8368_created_id(&ps, &p_names, p_detail, p_detail_comp, "back_btn");
+        ps.delivery().unwrap().scene_press(p_home, PressTarget::Created(p_back), &[], 500).unwrap();
+        ps.left(p_detail).unwrap();
+        ps.round(p_home, true, &[], &mut |_| true).unwrap();
+        assert!(ps.surface_cover_progress.get(&p_home.instance).is_none());
+        let mut peer_reset_ops = Vec::new();
+        ps.peer_round(wide_peer, p_home, true, &[], &mut |op| {
+            peer_reset_ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        assert!(
+            peer_reset_ops.iter().any(|op| matches!(
+                op,
+                Operation::SetCreated {
+                    property: nux_scene_driver::PROP_PRESENTATION_COVER_PROGRESS,
+                    value: primer_plan::property::Written::Number(v),
+                    ..
+                } if v.abs() < 1e-3
+            )),
+            "wide peer must receive PROP_PRESENTATION_COVER_PROGRESS=0.0 reset on Cut even when primary has no root"
+        );
     }
 }

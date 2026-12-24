@@ -506,6 +506,9 @@ struct ComponentIndex<'a> {
     obj_islands: BTreeMap<ObjectId, &'a IslandRow>,
     /// Script/animator inputs indexed by `ObjectId`.
     obj_inputs: BTreeMap<ObjectId, Vec<&'a InputRow>>,
+    /// Precomputed visual presentation follow metadata indexed by `(ElementId, axis)`
+    /// (`FOLLOW_AXIS_PRESENTATION` or `FOLLOW_AXIS_PRESENTATION_COVER`) -> `(kf_name, range_start, range_end)`.
+    pres_follows: BTreeMap<(ElementId, u32), (String, f32, f32)>,
     /// Element `id`s both defined and referenced by `popovertarget`/`commandfor`
     /// inside this component (instance-scoped so sibling component instances do
     /// not collide in the DOM).
@@ -538,6 +541,7 @@ impl<'a> ComponentIndex<'a> {
             obj_handlers: BTreeMap::new(),
             obj_islands: BTreeMap::new(),
             obj_inputs: BTreeMap::new(),
+            pres_follows: BTreeMap::new(),
             scoped_overlay_ids: BTreeSet::new(),
             modal_target_ids: BTreeSet::new(),
         };
@@ -656,6 +660,81 @@ impl<'a> ComponentIndex<'a> {
         for input_id in comp.inputs.iter() {
             if let Some(input) = tables.inputs.get(input_id.index()) {
                 idx.obj_inputs.entry(input.object).or_default().push(input);
+            }
+        }
+
+        for (follow_idx, row) in tables.follows.iter().enumerate() {
+            if row.component != comp_id || !matches!(row.source, primer_plan::FollowRef::Presentation) {
+                continue;
+            }
+            let t_start = row.targets.start as usize;
+            let t_end = row.targets.end().unwrap_or(row.targets.start) as usize;
+            let p_start = row.parts.start as usize;
+            let p_end = row.parts.end().unwrap_or(row.parts.start) as usize;
+            let (Some(targets), Some(parts)) = (
+                tables.follow_targets.get(t_start..t_end),
+                tables.follow_parts.get(p_start..p_end),
+            ) else {
+                continue;
+            };
+            let mut axis = keys::FOLLOW_AXIS_PRESENTATION;
+            let mut range_start = 0.0_f32;
+            let mut range_end = 1.0_f32;
+            let mut visual_slots: BTreeSet<u32> = BTreeSet::new();
+            let mut current_slot: Option<u32> = None;
+            let mut current_prop_is_css = false;
+            for part in parts {
+                let c_start = part.constants.start as usize;
+                let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
+                let consts = tables.follow_constants.get(c_start..c_end).unwrap_or(&[]);
+                match part.kind {
+                    keys::TYPE_LINEAR_ANIMATION => {
+                        current_slot = None;
+                        current_prop_is_css = false;
+                    }
+                    keys::TYPE_ANIMATION_FOLLOW => {
+                        if let Some(a) = find_uint(consts, keys::PROP_FOLLOW_AXIS) {
+                            axis = a;
+                        }
+                        if let Some(s) = find_number(consts, keys::PROP_FOLLOW_RANGE_START) {
+                            range_start = s;
+                        }
+                        if let Some(e) = find_number(consts, keys::PROP_FOLLOW_RANGE_END) {
+                            range_end = e;
+                        }
+                    }
+                    keys::TYPE_KEYED_OBJECT => {
+                        current_slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
+                        current_prop_is_css = false;
+                    }
+                    keys::TYPE_KEYED_PROPERTY => {
+                        current_prop_is_css = current_slot.is_some()
+                            && find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY)
+                                .and_then(|k| keys::css_property_for_key(k as u16))
+                                .is_some();
+                    }
+                    keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR if current_prop_is_css => {
+                        if let Some(slot) = current_slot {
+                            visual_slots.insert(slot);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let multi_target = visual_slots.len() > 1;
+            for slot in visual_slots {
+                if let Some(target) = targets.get(slot as usize)
+                    && let primer_plan::FollowRef::Made { element, .. } = target.target
+                {
+                    let kf_name = if multi_target {
+                        format!("pr-kf-f{follow_idx}-s{slot}")
+                    } else {
+                        format!("pr-kf-f{follow_idx}")
+                    };
+                    idx.pres_follows
+                        .entry((element, axis))
+                        .or_insert((kf_name, range_start, range_end));
+                }
             }
         }
 
@@ -2802,6 +2881,7 @@ fn build_common_props_vec(
 
 fn push_presentation_motion_props(
     tables: &Tables,
+    idx: &ComponentIndex<'_>,
     el_id: ElementId,
     props: &mut Vec<String>,
     ctx: &mut EmitCtx,
@@ -2872,121 +2952,28 @@ fn push_presentation_motion_props(
         props.push(format!("\"data-pr-exit-ms\": {}", js_string(&duration_ms.to_string())));
     }
 
-    let find_pres_follow = |want_axis: u32| -> Option<(String, f32, f32)> {
-        for (follow_idx, row) in tables.follows.iter().enumerate() {
-            if !matches!(row.source, primer_plan::FollowRef::Presentation) {
-                continue;
-            }
-            let t_start = row.targets.start as usize;
-            let t_end = row.targets.end().unwrap_or(row.targets.start) as usize;
-            let p_start = row.parts.start as usize;
-            let p_end = row.parts.end().unwrap_or(row.parts.start) as usize;
-            let (Some(targets), Some(parts)) = (
-                tables.follow_targets.get(t_start..t_end),
-                tables.follow_parts.get(p_start..p_end),
-            ) else {
-                continue;
-            };
-            let mut axis = keys::FOLLOW_AXIS_PRESENTATION;
-            let mut range_start = 0.0_f32;
-            let mut range_end = 1.0_f32;
-            for part in parts {
-                if part.kind == keys::TYPE_ANIMATION_FOLLOW {
-                    let c_start = part.constants.start as usize;
-                    let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
-                    let consts = tables.follow_constants.get(c_start..c_end).unwrap_or(&[]);
-                    if let Some(a) = find_uint(consts, keys::PROP_FOLLOW_AXIS) {
-                        axis = a;
-                    }
-                    if let Some(s) = find_number(consts, keys::PROP_FOLLOW_RANGE_START) {
-                        range_start = s;
-                    }
-                    if let Some(e) = find_number(consts, keys::PROP_FOLLOW_RANGE_END) {
-                        range_end = e;
-                    }
-                }
-            }
-            if axis != want_axis {
-                continue;
-            }
-            // Only attach `data-pr-pres-kf` / `data-pr-pres-cover-kf` to target slots that carry
-            // actual visual CSS keyframes (never to haptic-only owners of a multi-target block).
-            // Partition distinct visual target slots into per-slot `@keyframes` rules matching
-            // `emit_css::emit_motion_keyframes`.
-            let mut visual_slots: Vec<u32> = Vec::new();
-            let mut matched_slot: Option<u32> = None;
-            let mut current_slot: Option<u32> = None;
-            let mut current_prop_is_css = false;
-            for part in parts {
-                let c_start = part.constants.start as usize;
-                let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
-                let consts = tables.follow_constants.get(c_start..c_end).unwrap_or(&[]);
-                match part.kind {
-                    keys::TYPE_LINEAR_ANIMATION => {
-                        current_slot = None;
-                        current_prop_is_css = false;
-                    }
-                    keys::TYPE_KEYED_OBJECT => {
-                        current_slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
-                        current_prop_is_css = false;
-                    }
-                    keys::TYPE_KEYED_PROPERTY => {
-                        current_prop_is_css = current_slot.is_some()
-                            && find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY)
-                                .and_then(|k| keys::css_property_for_key(k as u16))
-                                .is_some();
-                    }
-                    keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR if current_prop_is_css => {
-                        if let Some(slot) = current_slot {
-                            if !visual_slots.contains(&slot) {
-                                visual_slots.push(slot);
-                            }
-                            if matched_slot.is_none()
-                                && targets.get(slot as usize).is_some_and(|t| {
-                                    matches!(t.target, primer_plan::FollowRef::Made { element, .. } if element == el_id)
-                                })
-                            {
-                                matched_slot = Some(slot);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(slot) = matched_slot {
-                let kf_name = if visual_slots.len() > 1 {
-                    format!("pr-kf-f{follow_idx}-s{slot}")
-                } else {
-                    format!("pr-kf-f{follow_idx}")
-                };
-                return Some((kf_name, range_start, range_end));
-            }
-        }
-        None
-    };
-
-    if let Some((kf_name, range_start, range_end)) = find_pres_follow(keys::FOLLOW_AXIS_PRESENTATION) {
-        props.push(format!("\"data-pr-pres-kf\": {}", js_string(&kf_name)));
+    if let Some((kf_name, range_start, range_end)) = idx.pres_follows.get(&(el_id, keys::FOLLOW_AXIS_PRESENTATION)) {
+        props.push(format!("\"data-pr-pres-kf\": {}", js_string(kf_name)));
         if range_start.abs() > 1e-6 || (range_end - 1.0).abs() > 1e-6 {
             props.push(format!(
                 "\"data-pr-pres-range\": {}",
                 js_string(&format!(
                     "{} {}",
-                    js_number(f32_to_clean_f64(range_start)),
-                    js_number(f32_to_clean_f64(range_end))
+                    js_number(f32_to_clean_f64(*range_start)),
+                    js_number(f32_to_clean_f64(*range_end))
                 ))
             ));
         }
     }
-    if let Some((kf_name, range_start, range_end)) = find_pres_follow(keys::FOLLOW_AXIS_PRESENTATION_COVER) {
-        props.push(format!("\"data-pr-pres-cover-kf\": {}", js_string(&kf_name)));
+    if let Some((kf_name, range_start, range_end)) = idx.pres_follows.get(&(el_id, keys::FOLLOW_AXIS_PRESENTATION_COVER)) {
+        props.push(format!("\"data-pr-pres-cover-kf\": {}", js_string(kf_name)));
         if range_start.abs() > 1e-6 || (range_end - 1.0).abs() > 1e-6 {
             props.push(format!(
                 "\"data-pr-pres-cover-range\": {}",
                 js_string(&format!(
                     "{} {}",
-                    js_number(f32_to_clean_f64(range_start)),
-                    js_number(f32_to_clean_f64(range_end))
+                    js_number(f32_to_clean_f64(*range_start)),
+                    js_number(f32_to_clean_f64(*range_end))
                 ))
             ));
         }
@@ -3885,7 +3872,7 @@ fn push_app_element_props_inner(
 
         push_app_desktop_event_props(tables, handlers, skip_keydown, props, ctx);
     }
-    push_presentation_motion_props(tables, el_id, props, ctx);
+    push_presentation_motion_props(tables, idx, el_id, props, ctx);
 }
 
 fn push_app_desktop_event_props(
@@ -4000,7 +3987,7 @@ fn emit_host_module_element(
     }
     push_app_desktop_event_props(tables, handlers, false, &mut dom_attrs, ctx);
     push_haptic_track_props(tables, el_id, &mut dom_attrs);
-    push_presentation_motion_props(tables, el_id, &mut dom_attrs, ctx);
+    push_presentation_motion_props(tables, idx, el_id, &mut dom_attrs, ctx);
     if !dom_attrs.is_empty() {
         opts.push(format!("attrs: {{ {} }}", dom_attrs.join(", ")));
     }

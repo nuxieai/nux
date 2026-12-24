@@ -1571,6 +1571,7 @@ fn trim_kf_track_to_work_area(
 fn collect_visual_keyed_slots<'a>(
     parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
 ) -> Vec<u32> {
+    let mut seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut slots: Vec<u32> = Vec::new();
     let mut current_slot: Option<u32> = None;
     let mut current_prop_is_css = false;
@@ -1592,7 +1593,7 @@ fn collect_visual_keyed_slots<'a>(
             }
             keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR if current_prop_is_css => {
                 if let Some(slot) = current_slot
-                    && !slots.contains(&slot)
+                    && seen.insert(slot)
                 {
                     slots.push(slot);
                 }
