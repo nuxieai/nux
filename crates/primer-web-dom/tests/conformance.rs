@@ -3677,6 +3677,7 @@ component App
       Home()
 
 component Home
+  state big = false
   view
     column width=300 height=400
       svg id="sliced" viewBox="10 20 300 280" width=60 preserveAspectRatio="xMinYMax slice"
@@ -3685,6 +3686,8 @@ component Home
         rect x=0 y=0 width=300 height=280 fill=#111111
       svg id="auto_ratio" viewBox="0 0 300 280" width="50%"
         circle cx=150 cy=140 r=80 fill=#222222
+      svg id="bound_size" viewBox="0 0 300 280" width=(big ? 160 : 80) height=(big ? 140 : 70)
+        circle cx=150 cy=140 r=80 fill=#333333
 "##;
     let plan = compile_source(&[("main.pr", source)], "main");
     let bundle = compile_plan(&plan).expect("compile_plan");
@@ -3706,6 +3709,11 @@ component Home
     assert!(
         bundle.module_js.contains("preserveAspectRatio: \"none\""),
         "expected preserveAspectRatio=\"none\" in module_js:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("width: () =>") && bundle.module_js.contains("height: () =>"),
+        "expected bound dynamic width/height style entries on svg in module_js:\n{}",
         bundle.module_js
     );
     assert!(

@@ -91,6 +91,10 @@ pub const PROP_SVG_FIT_MODE: u16 = 64054;
 /// Normalized alignment in `[0.0, 1.0]` (`0.0` = Min, `0.5` = Mid, `1.0` = Max).
 pub const PROP_SVG_ALIGN_X: u16 = 64055;
 pub const PROP_SVG_ALIGN_Y: u16 = 64056;
+/// `true` on responsive `<svg>` root `NodeBase`s so `nux-engine` refits them to
+/// their parent box's solved content rect on layout changes (static fixed-point
+/// `<svg>`s omit this flag and retain their compiled transforms).
+pub const PROP_SVG_FIT_RUNTIME: u16 = 64057;
 
 pub const SVG_FIT_MODE_MEET: u32 = 0;
 pub const SVG_FIT_MODE_SLICE: u32 = 1;
