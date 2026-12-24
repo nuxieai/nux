@@ -4528,6 +4528,12 @@ impl Session {
         } else {
             None
         };
+        let live_page_top = if phase == Phase::Exiting {
+            let live_stack = self.stack();
+            page_entries(self.plan.tables(), &live_stack, at.page).last().copied()
+        } else {
+            None
+        };
         let cover_under = if phase == Phase::Entering {
             under
         } else {
@@ -4538,7 +4544,7 @@ impl Session {
                     Exit::Several => one.beneath.last().copied().filter(|other| self.of_page(at.page.0, *other)),
                     _ => None,
                 })
-                .filter(|other| other.0 != presentation.instance)
+                .filter(|other| other.0 != presentation.instance && live_page_top == Some(*other))
                 .and_then(|other| self.component_of(other).map(|comp| (other.0, comp)))
         };
         let move_spec = match played {
@@ -4563,6 +4569,16 @@ impl Session {
         self.finish_surface_fade(presentation.instance, false, keep_flights, true);
         if !keep_flights {
             self.end_interrupted_surface_flights(at.page.0);
+        }
+        // Assign exclusive cover ownership for `cover_under`: any older fade
+        // targeting the same covered row relinquishes ownership so overlapping
+        // exit/enter transitions never race or overwrite a newer cover.
+        if let Some((cover_id, _)) = cover_under {
+            self.surface_fades.for_each_mut(|_, fade| {
+                if fade.cover_under.is_some_and(|(id, _)| id == cover_id) {
+                    fade.cover_under = None;
+                }
+            });
         }
         self.surface_fades.insert(
             presentation.instance,
@@ -4866,6 +4882,13 @@ impl Session {
             let keep_flights = would_pop && is_custom && !reduce_motion;
             self.finish_surface_fade(presentation.instance, false, keep_flights, false);
         }
+        if would_pop {
+            self.surface_fades.for_each_mut(|_, fade| {
+                if fade.cover_under.is_some_and(|(id, _)| id == under_entry.instance.0) {
+                    fade.cover_under = None;
+                }
+            });
+        }
         let (pairs, carried) = if would_pop && is_custom && !reduce_motion {
             let mut resolved = self.resolve_shared_between(under_entry.instance, under_comp, Instance(presentation.instance), top_comp);
             resolved.carried.retain(|pair| {
@@ -5068,6 +5091,7 @@ impl Session {
                     carried: back.carried,
                 })?;
                 if self.leaving.contains_key(&back.top_id)
+                    && !self.waiting.contains(&back.under_id)
                     && let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id))
                 {
                     let cover_ops = surface_presentation_cover_progress_operations(&self.plan, back.under_comp, under_iv, 0.0);
@@ -5113,7 +5137,9 @@ impl Session {
                 ops.extend(self.translate_ops_for_page(back.page, settled_progress));
             }
         }
-        let settled_cover = if let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id)) {
+        let settled_cover = if !self.waiting.contains(&back.under_id)
+            && let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id))
+        {
             let cover_val = if back.reduce_motion { 0.0 } else { 1.0 };
             let cover_ops = surface_presentation_cover_progress_operations(&self.plan, back.under_comp, under_iv, cover_val);
             if !cover_ops.is_empty() {
@@ -5475,12 +5501,19 @@ impl Session {
             }
         }
         let settled_cover = if let Some((cover_id, cover_comp)) = prev.cover_under
+            && !self.waiting.contains(&cover_id)
             && !self.surface_fades.values().any(|f| f.cover_under.is_some_and(|(id, _)| id == cover_id))
             && let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id))
         {
             let target_cover = match prev.half {
                 Half::Entered if restore_opacity => Some(if prev.reduce_motion { 0.0 } else { 1.0 }),
-                Half::Exited if !keep_flights => Some(0.0),
+                Half::Exited if !keep_flights => {
+                    let live_stack = self.stack();
+                    let still_top = page_entries(self.plan.tables(), &live_stack, Instance(prev.page))
+                        .last()
+                        .is_some_and(|r| r.0 == cover_id);
+                    still_top.then_some(0.0)
+                }
                 _ => None,
             };
             if let Some(cover_val) = target_cover {
@@ -6706,6 +6739,11 @@ impl Session {
                     self.apply_translated_ops(bottom, progress_ops, apply)?;
                 }
                 let cover_mirror = if let Some((cover_id, cover_comp)) = cover_under
+                    && !self.waiting.contains(&cover_id)
+                    && (half == Half::Entered
+                        || page_entries(self.plan.tables(), &stack, Instance(bottom))
+                            .last()
+                            .is_some_and(|r| r.0 == cover_id))
                     && let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id))
                 {
                     let cover_ops = surface_presentation_cover_progress_operations(&self.plan, cover_comp, cover_iv, cover_progress);
@@ -7006,7 +7044,9 @@ impl Session {
                         self.apply_translated_ops(bottom, progress_ops, apply)?;
                     }
                 }
-                let cover_mirror = if let Some(under_iv) = self.device.alive.view.of(Instance(under_id)) {
+                let cover_mirror = if !self.waiting.contains(&under_id)
+                    && let Some(under_iv) = self.device.alive.view.of(Instance(under_id))
+                {
                     let cover_ops = surface_presentation_cover_progress_operations(&self.plan, under_comp, under_iv, cover_progress);
                     if !cover_ops.is_empty() {
                         self.apply_translated_ops(bottom, cover_ops, apply)?;
@@ -24111,9 +24151,373 @@ component Fresh
         assert_eq!(s.write_phase(top, Phase::Exiting), Ok(true));
         let top_fade = s.surface_fades.get(&top.instance).expect("top exiting fade");
         assert_eq!(
-            top_fade.cover_under,
-            Some((home.instance, home_comp)),
-            "Exit::Several must target recorded beneath route (Home), NOT newly pushed Fresh"
+            top_fade.cover_under, None,
+            "Exit::Several must NOT drive Fresh or covered Home once Fresh is already pushed on top"
         );
+    }
+
+    #[test]
+    fn univ_8924_overlapping_exit_and_enter_on_same_covered_row_keeps_new_cover_at_one() {
+        const SRC: &str = r##"routes nav
+  home "/"
+  detail_a "/a"
+  detail_b "/b"
+
+event client opened()
+
+keyframes copy_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  on opened
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  action open_a
+    nav = push(nav, path("detail_a"))
+  action open_b
+    nav = push(nav, path("detail_b"))
+  action go_back
+    nav = back(nav)
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(go_a=open_a, go_b=open_b) presentation="cover"
+      if e.name == "detail_a"
+        DetailA(back=go_back) presentation="custom" presentation-timing="400ms linear"
+      if e.name == "detail_b"
+        DetailB(back=go_back) presentation="custom" presentation-timing="150ms linear"
+
+component Home
+  props
+    go_a: action
+    go_b: action
+  view
+    column width=390 height=844
+      box id="home_copy" width=240 height=60 animation="copy_out linear" animation-timeline="-primer-presentation-cover" animation-range="0% 45%"
+        text "Home copy"
+      button id="go_a" press=go_a
+        text "A"
+      button id="go_b" press=go_b
+        text "B"
+
+component DetailA
+  props
+    back: action
+  view
+    column width=390 height=844
+      button id="back_a" press=back
+        text "Back A"
+
+component DetailB
+  props
+    back: action
+  view
+    column width=390 height=844
+      button id="back_b" press=back
+        text "Back B"
+"##;
+        fn apply_ops(scene: &mut nux_engine::Scene, ops: &[Operation], label: &str) {
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    Operation::Commands { buffer, .. } => {
+                        scene.apply_command_buffer(buffer).unwrap_or_else(|err| {
+                            panic!("{label}: batch #{idx} rejected: {err:?}")
+                        });
+                    }
+                    Operation::SetCreated { id, property, value, .. } => {
+                        let mut b = nux_engine::NxcbBuilder::new();
+                        let target = nux_engine::ObjectRef::Id(*id);
+                        match value {
+                            primer_plan::property::Written::Number(v) => { b.set_number(target, *property, *v); }
+                            primer_plan::property::Written::Unsigned(v) => { b.set_unsigned(target, *property, *v); }
+                            primer_plan::property::Written::Bool(v) => { b.set_bool(target, *property, *v); }
+                            primer_plan::property::Written::Color(v) => { b.set_color(target, *property, *v); }
+                            primer_plan::property::Written::Text(s) => { b.set_text(target, *property, s); }
+                        }
+                        scene.apply_command_buffer(&b.finish()).unwrap_or_else(|err| {
+                            panic!("{label}: SetCreated #{idx} rejected: {err:?}")
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let files = [("main.pr", SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-8924-overlap", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        let mut engine = nux_engine::Scene::with_size(390.0, 844.0);
+
+        s.delivery().unwrap().start("opened", 100).unwrap();
+        let home = s.presented(0).unwrap().presentation;
+        let mut ops = Vec::new();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "mount_home");
+        engine.advance(0.016);
+
+        let home_comp = s.plan.tables().stack_routes[0].component;
+        let detail_a_comp = s.plan.tables().stack_routes[1].component;
+        let detail_b_comp = s.plan.tables().stack_routes[2].component;
+        let home_copy_id = univ_8368_created_id(&s, &names, home, home_comp, "home_copy");
+        let home_copy_idx = engine.resolve_ref(nux_engine::ObjectRef::Id(home_copy_id)).expect("home_copy").as_usize();
+        let go_a = univ_8368_created_id(&s, &names, home, home_comp, "go_a");
+        let go_b = univ_8368_created_id(&s, &names, home, home_comp, "go_b");
+
+        // Push DetailA (400ms) and settle -> Home cover_progress == 1.0.
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_a), &[], 1_000).unwrap();
+        let detail_a = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail_a, Phase::Entering), Ok(true));
+        s.set_now(1_400);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "enter_a_end");
+        assert_eq!(s.write_phase(detail_a, Phase::Idle), Ok(true));
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "enter_a_idle");
+        engine.advance(0.016);
+
+        // Start DetailA 400ms exit at t=2000, tick to t=2100.
+        let back_a = univ_8368_created_id(&s, &names, detail_a, detail_a_comp, "back_a");
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_a), &[], 2_000).unwrap();
+        assert_eq!(s.write_phase(detail_a, Phase::Exiting), Ok(true));
+        s.set_now(2_100);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "exit_a_t100");
+        engine.advance(0.1);
+
+        // Push faster DetailB (150ms) over Home BEFORE DetailA finishes exiting!
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_b), &[], 2_100).unwrap();
+        let detail_b = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail_b, Phase::Entering), Ok(true));
+        // DetailB took exclusive cover ownership of Home; DetailA relinquished it.
+        assert_eq!(s.surface_fades.get(&detail_a.instance).and_then(|f| f.cover_under), None);
+        assert_eq!(
+            s.surface_fades.get(&detail_b.instance).and_then(|f| f.cover_under),
+            Some((home.instance, home_comp))
+        );
+
+        // At t=2250, DetailB finishes entering while DetailA is STILL mid-exit (250ms / 400ms)!
+        s.set_now(2_250);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "enter_b_done");
+        assert_eq!(s.write_phase(detail_b, Phase::Idle), Ok(true));
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "enter_b_idle");
+        engine.advance(0.15);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 1.0).abs() < 1e-3),
+            "Home must settle at cover_progress=1.0 under DetailB: {:?}",
+            s.surface_cover_progress
+        );
+
+        // Now DetailA finishes its remaining 400ms exit and tears down at t=2400 ->
+        // MUST NOT reset Home cover_progress back to 0.0 while DetailB still covers Home!
+        s.set_now(2_400);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "exit_a_done");
+        s.left(detail_a).unwrap();
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "exit_a_left");
+        engine.advance(0.15);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 1.0).abs() < 1e-3),
+            "completing old DetailA exit must NOT reset Home cover_progress while DetailB covers it: {:?}",
+            s.surface_cover_progress
+        );
+        assert!(
+            engine.transforms.opacity[home_copy_idx].abs() < 1e-3,
+            "Home copy must remain covered (opacity 0.0) under DetailB, got {}",
+            engine.transforms.opacity[home_copy_idx]
+        );
+
+        // Finally pop DetailB -> Home uncovers back to 0.0 (home_copy == 1.0).
+        let back_b = univ_8368_created_id(&s, &names, detail_b, detail_b_comp, "back_b");
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_b), &[], 3_000).unwrap();
+        assert_eq!(s.write_phase(detail_b, Phase::Exiting), Ok(true));
+        s.set_now(3_150);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "exit_b_done");
+        s.left(detail_b).unwrap();
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "exit_b_left");
+        engine.advance(0.15);
+        assert!(s.surface_cover_progress.get(&home.instance).is_none());
+        assert!((engine.transforms.opacity[home_copy_idx] - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn univ_8924_exiting_over_waiting_row_with_swapped_root_emits_no_uncreated_cover_writes() {
+        const SRC: &str = r##"routes nav
+  home "/"
+  detail "/detail"
+
+event client opened()
+
+keyframes copy_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  state use_alt = false
+
+  on opened
+    open_home
+
+  action open_home
+    nav = push(nav, path("home"))
+
+  action open_two
+    nav = push(push(nav, path("detail")), path("detail"))
+
+  action swap_and_pop
+    use_alt = true
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(go_two=open_two) presentation="cover"
+      if e.name == "detail"
+        Detail(alt=use_alt, back=swap_and_pop) presentation="custom" presentation-timing="200ms linear"
+
+component Home
+  props
+    go_two: action
+  view
+    column width=390 height=844
+      button id="go_two" press=go_two
+        text "Open two"
+
+component Detail
+  props
+    alt: boolean
+    back: action
+  view
+    if alt
+      column id="alt_root" width=390 height=844
+        box id="alt_copy" width=100 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+    else
+      column id="orig_root" width=390 height=844
+        box id="orig_copy" width=100 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+        button id="back_btn" press=back
+          text "Back"
+"##;
+        fn apply_ops(scene: &mut nux_engine::Scene, ops: &[Operation], label: &str) {
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    Operation::Commands { buffer, .. } => {
+                        scene.apply_command_buffer(buffer).unwrap_or_else(|err| {
+                            panic!("{label}: batch #{idx} rejected: {err:?}")
+                        });
+                    }
+                    Operation::SetCreated { id, property, value, .. } => {
+                        let mut b = nux_engine::NxcbBuilder::new();
+                        let target = nux_engine::ObjectRef::Id(*id);
+                        match value {
+                            primer_plan::property::Written::Number(v) => { b.set_number(target, *property, *v); }
+                            primer_plan::property::Written::Unsigned(v) => { b.set_unsigned(target, *property, *v); }
+                            primer_plan::property::Written::Bool(v) => { b.set_bool(target, *property, *v); }
+                            primer_plan::property::Written::Color(v) => { b.set_color(target, *property, *v); }
+                            primer_plan::property::Written::Text(s) => { b.set_text(target, *property, s); }
+                        }
+                        scene.apply_command_buffer(&b.finish()).unwrap_or_else(|err| {
+                            panic!("{label}: SetCreated #{idx} (id={id}, prop={property}) rejected: {err:?}")
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let files = [("main.pr", SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-8924-wait-swap", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        let mut engine = nux_engine::Scene::with_size(390.0, 844.0);
+
+        s.delivery().unwrap().start("opened", 100).unwrap();
+        let home = s.presented(0).unwrap().presentation;
+        let mut ops = Vec::new();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "mount_home");
+
+        let home_comp = s.plan.tables().stack_routes[0].component;
+        let detail_comp = s.plan.tables().stack_routes[1].component;
+        let go_two = univ_8368_created_id(&s, &names, home, home_comp, "go_two");
+
+        // Push Detail #1 and Detail #2 together; release ONLY Detail #2 so Detail #1 remains waiting (pre-flushed).
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_two), &[], 200).unwrap();
+        let detail1 = s.presented(1).unwrap().presentation;
+        let detail2 = s.presented(2).unwrap().presentation;
+        let d1_orig_root = s.device.alive.view.of(Instance(detail1.instance)).unwrap().state.as_ref().unwrap().made[0].expect("d1 orig_root");
+        let d2_orig_root = s.device.alive.view.of(Instance(detail2.instance)).unwrap().state.as_ref().unwrap().made[0].expect("d2 orig_root");
+        assert_eq!(s.write_phase(detail2, Phase::Entering), Ok(true));
+        s.set_now(400);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "mount_d2_preflush_d1");
+        assert_eq!(s.write_phase(detail2, Phase::Idle), Ok(true));
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "d2_idle");
+        assert!(s.waiting.contains(&detail1.instance), "Detail #1 must still be waiting");
+
+        // Press back on Detail #2 -> swaps still-waiting Detail #1's root (orig_root -> uncreated alt_root in held) AND pops Detail #2!
+        let back_obj = names.object(detail_comp, "back_btn").expect("back_btn");
+        let detail_region = &plan.tables().regions_of(detail_comp).unwrap()[0];
+        let else_arm = detail_region.arms.nth(1).expect("else arm");
+        let back_el = plan
+            .arm_content(else_arm)
+            .iter()
+            .copied()
+            .find(|&el| plan.tables().element_objects_of(el).is_some_and(|objs| objs.first().and_then(|o| o.object) == Some(back_obj)))
+            .expect("back_el");
+        let back2_id = d2_orig_root + plan.element_place(back_el).unwrap().1;
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(back2_id), &[], 500).unwrap();
+        let d1_alt_root = s.device.alive.view.of(Instance(detail1.instance)).unwrap().state.as_ref().unwrap().made[0].expect("d1 alt_root");
+        assert_ne!(d1_orig_root, d1_alt_root, "waiting Detail #1 must have swapped to uncreated alt_root");
+
+        // Exit Detail #2 while Detail #1 is still waiting: every emitted op must be valid in nux_engine::Scene!
+        assert_eq!(s.write_phase(detail2, Phase::Exiting), Ok(true));
+        for now in [500i64, 600, 700] {
+            s.set_now(now);
+            ops.clear();
+            s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+            assert!(
+                !ops.iter().any(|op| matches!(
+                    op,
+                    Operation::SetCreated { id, property: nux_scene_driver::PROP_PRESENTATION_COVER_PROGRESS, .. }
+                        if *id == s.to_engine_id(home.instance, d1_alt_root)
+                )),
+                "must NOT emit PROP_PRESENTATION_COVER_PROGRESS to uncreated waiting root {d1_alt_root}"
+            );
+            apply_ops(&mut engine, &ops, "exit_d2_over_waiting_d1");
+            engine.advance(0.1);
+        }
+        s.left(detail2).unwrap();
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "d2_left_over_waiting_d1");
     }
 }
