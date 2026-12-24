@@ -3892,9 +3892,9 @@ impl Session {
         retain_presented_or_leaving_set(&mut self.surface_carried_in, presented, &self.leaving);
         retain_presented_or_leaving_map(&mut self.surface_carried_paths, presented, &self.leaving);
         retain_presented_or_leaving_map(&mut self.surface_fades, presented, &self.leaving);
-        retain_presented_map(&mut self.surface_cover_progress, presented);
-        retain_presented_map(&mut self.surface_cover_pending, presented);
-        retain_presented_map(&mut self.surface_cover_applied_source, presented);
+        retain_presented_or_leaving_map(&mut self.surface_cover_progress, presented, &self.leaving);
+        retain_presented_or_leaving_map(&mut self.surface_cover_pending, presented, &self.leaving);
+        retain_presented_or_leaving_map(&mut self.surface_cover_applied_source, presented, &self.leaving);
         retain_presented_or_leaving_map(&mut self.created_video_ids, presented, &self.leaving);
         retain_presented_or_leaving_map(&mut self.video_timeupdate_at, presented, &self.leaving);
         retain_presented_map(&mut self.surface_flight_next_ids, presented);
@@ -5186,6 +5186,30 @@ impl Session {
         }
     }
 
+    fn cover_row_exists(&self, row_id: u64) -> bool {
+        self.device.alive.view.of(Instance(row_id)).is_some()
+            || self.leaving.get(&row_id).is_some_and(|one| !one.left)
+    }
+
+    fn cover_view_for(&self, row_id: u64) -> Option<&InstanceView> {
+        self.device
+            .alive
+            .view
+            .of(Instance(row_id))
+            .or_else(|| self.leaving.get(&row_id).filter(|one| !one.left).and_then(|one| one.last_view.as_ref()))
+    }
+
+    fn relinquish_cover_for(&mut self, instance: u64) {
+        self.surface_cover_progress.remove(&instance);
+        self.surface_cover_pending.remove(&instance);
+        self.surface_cover_applied_source.remove(&instance);
+        self.surface_fades.for_each_mut(|_, fade| {
+            if fade.cover_under.is_some_and(|(id, _)| id == instance) {
+                fade.cover_under = None;
+            }
+        });
+    }
+
     fn queue_interactive_end_flights(&mut self, back: &InteractiveBack) {
         let mut record_ids = self.surface_interrupted_flight_records.remove(&back.page).unwrap_or_default();
         self.surface_interrupted_flight_states.remove(&back.page);
@@ -5353,9 +5377,7 @@ impl Session {
         self.begun.remove(&instance);
         self.surface_carried_in.remove(&instance);
         self.surface_carried_paths.remove(&instance);
-        self.surface_cover_progress.remove(&instance);
-        self.surface_cover_pending.remove(&instance);
-        self.surface_cover_applied_source.remove(&instance);
+        self.relinquish_cover_for(instance);
         self.last_transition_drag.remove(&instance);
         self.fields.retain(|f| f.0 != instance);
         if let Some(view) = last_view.as_ref() {
@@ -5568,6 +5590,7 @@ impl Session {
         }
         if let Some((cover_id, cover_comp)) = prev.cover_under
             && !self.waiting.contains(&cover_id)
+            && self.cover_row_exists(cover_id)
             && !self.surface_fades.values().any(|f| f.cover_under.is_some_and(|(id, _)| id == cover_id))
         {
             let target_cover = match prev.half {
@@ -6797,6 +6820,7 @@ impl Session {
                 }
                 let cover_mirror = if let Some((cover_id, cover_comp)) = cover_under
                     && !self.waiting.contains(&cover_id)
+                    && self.cover_row_exists(cover_id)
                     && (half == Half::Entered
                         || page_entries(self.plan.tables(), &stack, Instance(bottom))
                             .last()
@@ -6804,7 +6828,7 @@ impl Session {
                 {
                     self.set_logical_cover_progress(cover_id, cover_progress);
                     self.surface_cover_pending.remove(&cover_id);
-                    if let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id)) {
+                    if let Some(cover_iv) = self.cover_view_for(cover_id) {
                         let cover_ops = surface_presentation_cover_progress_operations(&self.plan, cover_comp, cover_iv, cover_progress);
                         let src_id = (cover_progress.to_bits() != 0.0_f32.to_bits()
                             || self.surface_cover_applied_source.contains_key(&cover_id))
@@ -7254,9 +7278,7 @@ impl Session {
                 self.begun.remove(&instance);
                 self.surface_carried_in.remove(&instance);
                 self.surface_carried_paths.remove(&instance);
-                self.surface_cover_progress.remove(&instance);
-                self.surface_cover_pending.remove(&instance);
-                self.surface_cover_applied_source.remove(&instance);
+                self.relinquish_cover_for(instance);
                 self.fields.retain(|one| one.0 != instance);
                 if let Some(view) = last_view.as_ref() {
                     // Scope exclusions strictly to live rows of THIS native
@@ -7304,7 +7326,7 @@ impl Session {
                 if self.waiting.contains(&cover_id) {
                     continue;
                 }
-                if let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id)) {
+                if let Some(cover_iv) = self.cover_view_for(cover_id) {
                     let cover_ops = surface_presentation_cover_progress_operations(&self.plan, cover_comp, cover_iv, cover_val);
                     let src_id = (cover_val.to_bits() != 0.0_f32.to_bits()
                         || self.surface_cover_applied_source.contains_key(&cover_id))
