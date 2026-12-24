@@ -585,11 +585,18 @@ impl<'a> Checker<'a> {
                 if !can_static_box || fixed_width.is_none() || fixed_height.is_none() {
                     let at = element.tag.span;
                     let (across, down) = (fixed_width.unwrap_or(300.0), fixed_height.unwrap_or(150.0));
-                    let message = format!("This `{}` has no `viewBox`, so both its `width` and `height` are its drawing's numbers.", words::SVG);
-                    let fix = Remedy::written(
-                        Written::SvgNoViewBox,
-                        format!("Write the `viewBox`, as `viewBox=\"0 0 {} {}\"`, or write both `width` and `height`.", spelled(across), spelled(down)),
-                    );
+                    let (message, fix_text) = if fixed_width.is_some() && fixed_height.is_some() {
+                        (
+                            format!("This `{}` has no `viewBox`, so its limits, padding, and borders must be numbers the compiler can work out.", words::SVG),
+                            format!("Write the `viewBox`, as `viewBox=\"0 0 {} {}\"`, or write fixed point limits, padding, and borders.", spelled(across), spelled(down)),
+                        )
+                    } else {
+                        (
+                            format!("This `{}` has no `viewBox`, so both its `width` and `height` are its drawing's numbers.", words::SVG),
+                            format!("Write the `viewBox`, as `viewBox=\"0 0 {} {}\"`, or write both `width` and `height`.", spelled(across), spelled(down)),
+                        )
+                    };
+                    let fix = Remedy::written(Written::SvgNoViewBox, fix_text);
                     self.refuse(file, at, ids::SVG_SIZE, message, fix);
                     return None;
                 }

@@ -3606,22 +3606,18 @@ fn collect_dynamic_style_entries_filtered(
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!("visibility: () => ({expr})"));
             }
-            "width" if !app_only => {
+            "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "flex-basis"
+                if !app_only =>
+            {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
-                    "width: () => (typeof ({expr}) === \"number\" ? ({expr}) + \"px\" : String({expr}))"
-                ));
-            }
-            "height" if !app_only => {
-                let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
-                style_entries.push(format!(
-                    "height: () => (typeof ({expr}) === \"number\" ? ({expr}) + \"px\" : String({expr}))"
-                ));
-            }
-            "min-width" | "max-width" | "min-height" | "max-height" | "flex-basis" if !app_only => {
-                let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
-                style_entries.push(format!(
-                    "{}: () => {{ const _v = ({expr}); return typeof _v === \"number\" ? _v + \"px\" : String(_v); }}",
+                    "{}: () => {{ const _v = ({expr}); if (typeof _v === \"number\") return Math.max(0, _v) + \"px\"; const _s = String(_v); return /^-?\\d+(?:\\.\\d+)?$/.test(_s) ? Math.max(0, Number(_s)) + \"px\" : _s; }}",
                     js_string(key)
                 ));
             }

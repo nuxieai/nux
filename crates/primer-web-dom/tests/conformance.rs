@@ -3718,8 +3718,8 @@ component Home
         bundle.module_js
     );
     assert!(
-        bundle.module_js.contains("width: () =>")
-            && bundle.module_js.contains("height: () =>")
+        bundle.module_js.contains("\"width\": () =>")
+            && bundle.module_js.contains("\"height\": () =>")
             && bundle.module_js.contains("\"max-width\": () =>")
             && bundle.module_js.contains("\"aspect-ratio\": () =>")
             && bundle.module_js.contains("\"flex\": () =>")
@@ -3728,6 +3728,11 @@ component Home
             && !bundle.module_js.contains("\"border-right-style\": () =>"),
         "expected bound dynamic sizing style entries and default border-style only when unspecified in module_js:\n{}",
         bundle.module_js
+    );
+    assert!(
+        bundle.styles_css.contains("border-width: 0;") && bundle.styles_css.contains("border-style: dashed;"),
+        "expected explicit border-style to zero unspecified sides in styles_css:\n{}",
+        bundle.styles_css
     );
     assert!(
         bundle.styles_css.contains("aspect-ratio:"),
