@@ -291,6 +291,10 @@ pub enum TestDoes {
     ExpectHaptic { preset: String, intensity: Option<f32> },
     /// `expect not haptic` (any haptic) or `expect not haptic "selection"`.
     ExpectNotHaptic(Option<String>),
+    /// `expect status-bar "<value>"`: expected resolved status bar state.
+    ExpectStatusBar(primer_plan::ResolvedStatusBar),
+    /// `expect home-bar "<value>"`: expected resolved home bar state.
+    ExpectHomeBar(primer_plan::ResolvedHomeBar),
     /// `size 390x844`: from now on each page presented on the device the
     /// steps act on, or on every device before any `on` line, is given
     /// this width and height, in points, with no insets.

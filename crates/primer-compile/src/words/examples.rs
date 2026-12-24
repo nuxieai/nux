@@ -2307,9 +2307,10 @@ test \"the welcome opens in the dark at a larger text size\"
 
 /// A screen that configures device status bar and home indicator appearance.
 pub(super) const SYSTEM_BARS: Program = Program {
-    files: &[File {
-        path: "main.pr",
-        text: "\
+    files: &[
+        File {
+            path: "main.pr",
+            text: "\
 routes nav
   home \"/\"
 
@@ -2331,7 +2332,17 @@ component Home
     column status-bar=\"light-content\" home-bar=\"auto-hide\" background-color=\"#101820\"
       text \"Hello\" color=\"#ffffff\"
 ",
-    }],
+        },
+        File {
+            path: "main.test.pr",
+            text: "\
+test \"home sets status-bar and home-bar\"
+  event opened
+  expect status-bar \"light-content\"
+  expect home-bar \"auto-hide\"
+",
+        },
+    ],
     root: "main",
     assets: &[],
     drawings: &[],

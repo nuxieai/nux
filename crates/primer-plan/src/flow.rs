@@ -126,6 +126,64 @@ pub struct ComponentSystemBars {
     pub root_backdrop_dark: u32,
 }
 
+/// Resolved status-bar value asserted by `expect status-bar "<value>"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedStatusBar {
+    LightContent,
+    DarkContent,
+    Hidden,
+}
+
+impl ResolvedStatusBar {
+    pub const ALL: [Self; 3] = [Self::LightContent, Self::DarkContent, Self::Hidden];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LightContent => "light-content",
+            Self::DarkContent => "dark-content",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "light-content" => Some(Self::LightContent),
+            "dark-content" => Some(Self::DarkContent),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+}
+
+/// Resolved home-bar value asserted by `expect home-bar "<value>"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedHomeBar {
+    LightContent,
+    DarkContent,
+    AutoHide,
+}
+
+impl ResolvedHomeBar {
+    pub const ALL: [Self; 3] = [Self::LightContent, Self::DarkContent, Self::AutoHide];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LightContent => "light-content",
+            Self::DarkContent => "dark-content",
+            Self::AutoHide => "auto-hide",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "light-content" => Some(Self::LightContent),
+            "dark-content" => Some(Self::DarkContent),
+            "auto-hide" => Some(Self::AutoHide),
+            _ => None,
+        }
+    }
+}
+
 /// Effective per-presentation status bar and home/navigation bar appearance
 /// consumed identically by Editor Canvas, Play, Recordings, iOS, and Android.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +196,30 @@ pub struct ResolvedSystemBars {
     pub home_light_ink: bool,
     /// `true` => iOS `prefersHomeIndicatorAutoHidden` / Android transient nav bar / Editor hidden pill.
     pub home_auto_hide: bool,
+}
+
+impl ResolvedSystemBars {
+    /// Canonical resolved status-bar state for test assertions.
+    pub const fn status(self) -> ResolvedStatusBar {
+        if !self.status_visible {
+            ResolvedStatusBar::Hidden
+        } else if self.status_light_ink {
+            ResolvedStatusBar::LightContent
+        } else {
+            ResolvedStatusBar::DarkContent
+        }
+    }
+
+    /// Canonical resolved home-bar state for test assertions.
+    pub const fn home(self) -> ResolvedHomeBar {
+        if self.home_auto_hide {
+            ResolvedHomeBar::AutoHide
+        } else if self.home_light_ink {
+            ResolvedHomeBar::LightContent
+        } else {
+            ResolvedHomeBar::DarkContent
+        }
+    }
 }
 
 /// Returns `true` when white ink achieves higher or equal WCAG 2.1 contrast

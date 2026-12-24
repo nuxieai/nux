@@ -339,6 +339,12 @@ pub enum Act {
     /// Since the last `expect haptic` / `expect not haptic` step (or test start),
     /// the Experience emitted no haptic (or none matching `preset` when written).
     ExpectNotHaptic { preset: Option<String> },
+    /// The top presentation resolves to this status-bar state (`"light-content"`,
+    /// `"dark-content"`, or `"hidden"`).
+    ExpectStatusBar(primer_plan::ResolvedStatusBar),
+    /// The top presentation resolves to this home-bar state (`"light-content"`,
+    /// `"dark-content"`, or `"auto-hide"`).
+    ExpectHomeBar(primer_plan::ResolvedHomeBar),
     /// From now on each page presented is given this width and height, in
     /// points, with no insets: on the device the steps act on, or, before
     /// any [`Act::On`], on every device, those made later too.
@@ -946,6 +952,8 @@ impl<'p> Emit<'p> {
             }
             TestDoes::ExpectHaptic { preset, intensity } => Act::ExpectHaptic { preset: preset.clone(), intensity: *intensity },
             TestDoes::ExpectNotHaptic(preset) => Act::ExpectNotHaptic { preset: preset.clone() },
+            TestDoes::ExpectStatusBar(value) => Act::ExpectStatusBar(*value),
+            TestDoes::ExpectHomeBar(value) => Act::ExpectHomeBar(*value),
         })
     }
 
@@ -1913,7 +1921,9 @@ impl<'p> Emit<'p> {
             | Act::ExpectCalled { .. }
             | Act::ExpectNotCalled { .. }
             | Act::ExpectHaptic { .. }
-            | Act::ExpectNotHaptic { .. } => &[],
+            | Act::ExpectNotHaptic { .. }
+            | Act::ExpectStatusBar(_)
+            | Act::ExpectHomeBar(_) => &[],
         };
         let mut total: u32 = 0;
         for value in self.m().each(carried) {

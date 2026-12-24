@@ -2303,6 +2303,10 @@ pub enum Does {
     ExpectHaptic { preset: Text, intensity: Option<Expr> },
     /// `expect not haptic` (any haptic) or `expect not haptic "selection"`.
     ExpectNotHaptic(Option<Text>),
+    /// `expect status-bar "light-content"` (`"light-content"`, `"dark-content"`, or `"hidden"`).
+    ExpectStatusBar(Text),
+    /// `expect home-bar "auto-hide"` (`"light-content"`, `"dark-content"`, or `"auto-hide"`).
+    ExpectHomeBar(Text),
     /// `size 390x844`: the size each presented page is given, a width and
     /// a height in whole points, each above zero.
     Size { width: u32, height: u32 },

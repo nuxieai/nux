@@ -1923,7 +1923,9 @@ fn take_step_kind(does: &syn::Does) -> &'static str {
         | syn::Does::ExpectCalled { .. }
         | syn::Does::ExpectNotCalled(_)
         | syn::Does::ExpectHaptic { .. }
-        | syn::Does::ExpectNotHaptic(_) => "expect",
+        | syn::Does::ExpectNotHaptic(_)
+        | syn::Does::ExpectStatusBar(_)
+        | syn::Does::ExpectHomeBar(_) => "expect",
         syn::Does::Offline => "offline",
         syn::Does::Online => "online",
         syn::Does::Answers { .. } => "answers",

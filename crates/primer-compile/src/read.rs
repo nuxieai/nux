@@ -5259,6 +5259,14 @@ fn expectation(cursor: &mut Cursor) -> Read<Does> {
         };
         return Ok(Does::ExpectHaptic { preset, intensity });
     }
+    if cursor.eat_word(words::STATUS_BAR) {
+        let value = cursor.text("a resolved status-bar value in quotes: `\"light-content\"`, `\"dark-content\"`, or `\"hidden\"`")?;
+        return Ok(Does::ExpectStatusBar(value));
+    }
+    if cursor.eat_word(words::HOME_BAR) {
+        let value = cursor.text("a resolved home-bar value in quotes: `\"light-content\"`, `\"dark-content\"`, or `\"auto-hide\"`")?;
+        return Ok(Does::ExpectHomeBar(value));
+    }
     if cursor.eat_word(words::NOT) {
         if cursor.eat_word(words::HAPTIC) {
             let preset = if cursor.at_text() {
@@ -5320,6 +5328,8 @@ fn expectation(cursor: &mut Cursor) -> Read<Does> {
             &not_called,
             words::HAPTIC,
             &not_haptic,
+            words::STATUS_BAR,
+            words::HOME_BAR,
         ]),
     ))
 }

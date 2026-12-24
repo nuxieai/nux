@@ -806,6 +806,8 @@ impl Found {
                 }
             }
             syn::Does::ExpectNotHaptic(_) => step_words(self, &[EXPECT, NOT, HAPTIC]),
+            syn::Does::ExpectStatusBar(_) => step_words(self, &[EXPECT, STATUS_BAR]),
+            syn::Does::ExpectHomeBar(_) => step_words(self, &[EXPECT, HOME_BAR]),
             // What `prefer` names and its value, and the numbers, hold
             // no word of the table.
             syn::Does::Size { .. } => step_words(self, &[SIZE]),

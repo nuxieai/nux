@@ -4627,7 +4627,9 @@ fn covered_tests(tests: &[TestDecl]) {
                 | TestDoes::ExpectCalled { ext: _, fields: _ } // the extern's row, made by a line of the program (`test::called_row`), constants or a host's row
                 | TestDoes::ExpectNotCalled(_)
                 | TestDoes::ExpectHaptic { preset: _, intensity: _ }
-                | TestDoes::ExpectNotHaptic(_) => {}
+                | TestDoes::ExpectNotHaptic(_)
+                | TestDoes::ExpectStatusBar(_)
+                | TestDoes::ExpectHomeBar(_) => {}
             }
         }
     }

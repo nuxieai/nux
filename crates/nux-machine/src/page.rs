@@ -7,9 +7,10 @@
 //! `cover`) starts a native page. So a native page is a run of entries: its
 //! bottom, which a host presents, then the in-scene rows drawn over it.
 
-use primer_plan::{Presentation, RowId, StackRouteRow, Tables};
+use primer_plan::{Presentation, ResolvedSystemBars, RowId, StackRouteRow, Tables, Value, property};
 
 use crate::record::{OnStack, Shown};
+use crate::view::View;
 
 /// The index of the bottom entry of the native page the entry at `index`
 /// of `stack` (bottom first) is in. `None` at or past the top.
@@ -44,6 +45,62 @@ pub(crate) fn presented(t: &Tables, shown: Shown) -> Option<(Presentation, Optio
 /// row is not in the plan starts a native page.
 fn in_scene(t: &Tables, shown: Shown) -> bool {
     presented(t, shown).is_some_and(|(presentation, _)| presentation.in_scene())
+}
+
+/// Resolves the effective system status bar and home/navigation bar appearance
+/// for the entry at `index` of `stack`, combining static component root
+/// metadata, live reactive `status-bar=` / `home-bar=` bindings, WCAG backdrop
+/// contrast, device `env(dark)`, and sheet segment rules.
+pub fn system_bars(t: &Tables, stack: &[OnStack], view: &View, index: usize) -> Option<ResolvedSystemBars> {
+    let entry = stack.get(index)?;
+    let component = match entry.shown {
+        Shown::Route(route) => t.routes.get(route.index()).map(|row| row.component),
+        Shown::Entry(route) => t.stack_routes.get(route.index()).map(|row| row.component),
+    }?;
+    let row = t.components.get(component.index())?;
+
+    // Determine whether this presentation belongs to a sheet segment
+    // (either directly presented as a sheet or pushed inside a sheet).
+    let mut is_sheet = false;
+    let mut cursor = bottom(t, stack, index);
+    while let Some(at) = cursor {
+        match stack.get(at).and_then(|on| presented(t, on.shown)).map(|(pres, _)| pres) {
+            Some(Presentation::Sheet) => {
+                is_sheet = true;
+                break;
+            }
+            Some(Presentation::Push) if at > 0 => {
+                cursor = bottom(t, stack, at.saturating_sub(1));
+            }
+            _ => break,
+        }
+    }
+
+    let mut status_override: Option<&str> = None;
+    let mut home_override: Option<&str> = None;
+    if let Some(state) = view.of(entry.instance).and_then(|iv| iv.state.as_ref())
+        && let Some(bindings) = t.bindings_of(component)
+    {
+        for (offset, binding) in bindings.iter().enumerate() {
+            if binding.object != row.root {
+                continue;
+            }
+            let Some(key) = t.string(binding.key) else {
+                continue;
+            };
+            if key == property::words::STATUS_BAR {
+                if let Some(Some(Value::Text(text))) = state.written.get(offset) {
+                    status_override = Some(text.as_str());
+                }
+            } else if key == property::words::HOME_BAR {
+                if let Some(Some(Value::Text(text))) = state.written.get(offset) {
+                    home_override = Some(text.as_str());
+                }
+            }
+        }
+    }
+
+    Some(row.system_bars.resolve(status_override, home_override, row.canvas, view.environment.dark, is_sheet))
 }
 
 #[cfg(test)]

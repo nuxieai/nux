@@ -700,7 +700,9 @@ fn lower_act(act: &Act) -> TakeAction {
         | Act::ExpectCalled { .. }
         | Act::ExpectNotCalled { .. }
         | Act::ExpectHaptic { .. }
-        | Act::ExpectNotHaptic { .. } => TakeAction::ExpectMachineOnly,
+        | Act::ExpectNotHaptic { .. }
+        | Act::ExpectStatusBar(_)
+        | Act::ExpectHomeBar(_) => TakeAction::ExpectMachineOnly,
     }
 }
 
