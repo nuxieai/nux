@@ -5081,15 +5081,17 @@ impl Session {
                 };
                 let v0 = raw_v.clamp(-MAX_RELEASE_VELOCITY, MAX_RELEASE_VELOCITY);
                 let (omega0, zeta) = spring_params_from_curve(back.timing.curve);
+                let cur_cover = back.cover_progress_at(cur_p, self.now);
                 let rest_ms = if back.reduce_motion {
                     0
                 } else {
-                    let cur_cover = back.cover_progress_at(cur_p, self.now);
                     let cover_x0 = f64::from(cur_cover) - f64::from(target);
                     let rest_s = spring_ivp_rest_time(omega0, zeta, x0, v0)
                         .max(spring_ivp_rest_time(omega0, zeta, cover_x0, 0.0));
                     (rest_s * 1000.0).ceil().max(0.0) as u64
                 };
+                back.initial_progress = cur_p;
+                back.cover_start = cur_cover;
                 back.clock = PresentationClock::SpringSettling {
                     target,
                     x0,
@@ -6584,6 +6586,7 @@ impl Session {
             let mut waiting_rows: Vec<(u64, Option<ComponentId>)> = Vec::new();
             let mut pre_flushed_now: Vec<(u64, ComponentId)> = Vec::new();
             let mut wake_now: Vec<(u64, ComponentId)> = Vec::new();
+            let mut cover_replay_candidates: Vec<(u64, ComponentId)> = Vec::new();
             let component_for = |row: Instance| -> Option<ComponentId> {
                 stack
                     .iter()
@@ -6593,16 +6596,25 @@ impl Session {
             for row in page_entries(self.plan.tables(), &stack, Instance(bottom)) {
                 if !self.waiting.contains(&row.0) {
                     let ops = self.held.remove(&row.0).unwrap_or_default();
+                    let had_ops = !ops.is_empty();
                     let seqs = self.surface_held_seq.remove(&row.0).unwrap_or_default();
                     let meta = self.surface_held_refs.remove(&row.0).unwrap_or_default();
                     push_scheduled(ops, seqs, meta, &mut scheduled, &mut max_scheduled_alloc, &mut scheduled_refs);
                     self.surface_unmounted.remove(&row.0);
                     self.surface_unmounted_defs.remove(&row.0);
                     self.surface_pre_flushed.remove(&row.0);
-                    if self.surface_pre_slept.remove(&row.0)
+                    let woke = self.surface_pre_slept.remove(&row.0);
+                    if (had_ops || woke)
                         && let Some(comp) = component_for(row)
                     {
-                        wake_now.push((row.0, comp));
+                        if woke {
+                            wake_now.push((row.0, comp));
+                        }
+                        if self.surface_cover_progress.contains_key(&row.0)
+                            || self.surface_cover_applied_source.contains_key(&row.0)
+                        {
+                            cover_replay_candidates.push((row.0, comp));
+                        }
                     }
                 } else {
                     waiting_rows.push((row.0, component_for(row)));
@@ -7407,30 +7419,26 @@ impl Session {
                 crate::peer::mirror_presentation_cover_value_to_peers(self, bottom, top_row.0, top_comp, 0.0);
             }
             // Replay stored cover progress (including `0.0` resets when a previously
-            // covered live root becomes primary again!) onto any live row on `bottom`
-            // whose primary presentation source changed.
-            for &row in &live_page_rows {
-                if self.waiting.contains(&row.0) {
+            // covered live root becomes primary again) onto only the rows whose
+            // scene structure changed on this frame.
+            for &(row_id, row_comp) in &cover_replay_candidates {
+                if self.waiting.contains(&row_id) {
                     continue;
                 }
-                let cover_val = self.surface_cover_progress.get(&row.0).copied().unwrap_or(0.0);
+                let cover_val = self.surface_cover_progress.get(&row_id).copied().unwrap_or(0.0);
                 if cover_val.to_bits() == 0.0_f32.to_bits()
-                    && !self.surface_cover_applied_source.contains_key(&row.0)
+                    && !self.surface_cover_applied_source.contains_key(&row_id)
                 {
                     continue;
                 }
-                if let Some(row_comp) = stack
-                    .iter()
-                    .find(|on| on.instance == row)
-                    .and_then(|on| Stacked::component(on, self.plan.tables()))
-                    && let Some(row_iv) = self.device.alive.view.of(row)
+                if let Some(row_iv) = self.device.alive.view.of(Instance(row_id))
                     && let Some(cur_src) = surface_presentation_source_id(&self.plan, row_comp, row_iv)
-                    && self.surface_cover_applied_source.get(&row.0) != Some(&cur_src)
+                    && self.surface_cover_applied_source.get(&row_id) != Some(&cur_src)
                 {
                     let replay_ops = surface_presentation_cover_progress_operations(&self.plan, row_comp, row_iv, cover_val);
                     if !replay_ops.is_empty() {
                         self.apply_translated_ops(bottom, replay_ops, apply)?;
-                        self.surface_cover_applied_source.insert(row.0, cur_src);
+                        self.surface_cover_applied_source.insert(row_id, cur_src);
                     }
                 }
             }
@@ -24552,6 +24560,17 @@ component DetailB
         let mid_commit_cover = released.cover_progress_at(0.0, Moment(100 + (released_rest_ms / 2) as i64));
         assert!(mid_commit_cover > 0.0 && mid_commit_cover < 0.75, "commit settle must ease inherited cover smoothly toward 0: {mid_commit_cover}");
         assert!(released.cover_progress_at(0.0, Moment(100 + released_rest_ms as i64)).abs() < 1e-5);
+        // Releasing after scrubbing `0.0 -> 0.5` (cover = 0.875) must re-anchor at `0.875`
+        // (zero jump back to `0.75`) and settle smoothly toward `0.0`.
+        if let Some(back) = s.interactive_back.as_mut() {
+            back.clock = PresentationClock::Interactive { progress: 0.5 };
+            back.initial_progress = 0.0;
+            back.cover_start = 0.75;
+        }
+        s.presentation_release(detail_b, true, 0.0).unwrap();
+        let scrub_released = s.interactive_back.as_ref().expect("scrub_released");
+        assert!((scrub_released.cover_progress_at(0.5, Moment(100)) - 0.875).abs() < 1e-5);
+        assert!(scrub_released.cover_progress_at(0.0, Moment(100)).abs() < 1e-5);
         // Overshooting re-catch anchors (`p0 < 0` or `p0 > 1`) must evaluate to exact `c0` at `p == p0`.
         if let Some(back) = s.interactive_back.as_mut() {
             back.clock = PresentationClock::Interactive { progress: -0.1 };
