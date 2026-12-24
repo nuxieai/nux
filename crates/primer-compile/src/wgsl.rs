@@ -65,6 +65,7 @@ pub enum WgslProblem {
     ColorOnNonVec4 { span: Span, name: String, found: String },
     DefaultOutOfRange { span: Span, name: String, detail: String },
     ReservedStructRedeclared { span: Span, name: String },
+    NonPremultipliedAlpha { span: Span, fn_name: String, snippet: String },
 }
 
 /// Result of statically reading one `.wgsl` hook file.
@@ -1053,6 +1054,9 @@ pub(crate) fn read(source: &str, meter: &Meter) -> WgslAnalysis {
                     || (out.has_material3d_fn && detect_fs_material_unlit_toks(&toks, meter));
             }
         }
+    }
+    if !meter.out() && !out.is_material3d_hook {
+        crate::wgsl_alpha::check(source, meter, &mut out.problems);
     }
 
     out

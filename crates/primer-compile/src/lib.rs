@@ -61,6 +61,7 @@ mod tokens;
 pub mod walk;
 pub mod warnings;
 pub mod wgsl;
+mod wgsl_alpha;
 pub mod words;
 
 pub use check::{

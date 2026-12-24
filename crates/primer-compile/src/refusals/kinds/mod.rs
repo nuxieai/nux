@@ -361,6 +361,7 @@ mod send_answer_type;
 mod send_no_mutation;
 mod send_place;
 mod send_read;
+mod shader_non_premultiplied_alpha;
 mod shape_attribute;
 mod shape_rule_type;
 mod shape_rule_value;
@@ -903,6 +904,7 @@ pub mod public {
     pub use super::send_no_mutation::SEND_NO_MUTATION;
     pub use super::send_place::SEND_PLACE;
     pub use super::send_read::SEND_READ;
+    pub use super::shader_non_premultiplied_alpha::SHADER_NON_PREMULTIPLIED_ALPHA;
     pub use super::shape_attribute::SHAPE_ATTRIBUTE;
     pub use super::shape_rule_type::SHAPE_RULE_TYPE;
     pub use super::shape_rule_value::SHAPE_RULE_VALUE;
@@ -1446,6 +1448,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(send_no_mutation::ORDER), send_no_mutation::SEND_NO_MUTATION),
     (Some(send_place::ORDER), send_place::SEND_PLACE),
     (Some(send_read::ORDER), send_read::SEND_READ),
+    (None, shader_non_premultiplied_alpha::SHADER_NON_PREMULTIPLIED_ALPHA),
     (Some(shape_attribute::ORDER), shape_attribute::SHAPE_ATTRIBUTE),
     (Some(shape_rule_type::ORDER), shape_rule_type::SHAPE_RULE_TYPE),
     (Some(shape_rule_value::ORDER), shape_rule_value::SHAPE_RULE_VALUE),
@@ -2074,6 +2077,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/send_no_mutation.rs", send_no_mutation::SEND_NO_MUTATION),
     ("src/refusals/kinds/send_place.rs", send_place::SEND_PLACE),
     ("src/refusals/kinds/send_read.rs", send_read::SEND_READ),
+    ("src/refusals/kinds/shader_non_premultiplied_alpha.rs", shader_non_premultiplied_alpha::SHADER_NON_PREMULTIPLIED_ALPHA),
     ("src/refusals/kinds/shape_attribute.rs", shape_attribute::SHAPE_ATTRIBUTE),
     ("src/refusals/kinds/shape_rule_type.rs", shape_rule_type::SHAPE_RULE_TYPE),
     ("src/refusals/kinds/shape_rule_value.rs", shape_rule_value::SHAPE_RULE_VALUE),

@@ -6012,6 +6012,18 @@ impl<'a> Checker<'a> {
                     let message = format!("`{name}` is provided by Nuxie's engine prelude and must not be redeclared");
                     self.refuse(shader_file, *span, ids::CANVAS_SCRIPT_KIND, message, ids::CANVAS_SCRIPT_KIND.remedy());
                 }
+                crate::wgsl::WgslProblem::NonPremultipliedAlpha { span, fn_name, snippet } => {
+                    let message = format!(
+                        "`{fn_name}` returns non-premultiplied alpha (`{snippet}`); multiply RGB by alpha: `vec4<f32>(rgb * a, a)`"
+                    );
+                    self.refuse(
+                        shader_file,
+                        *span,
+                        ids::SHADER_NON_PREMULTIPLIED_ALPHA,
+                        message,
+                        ids::SHADER_NON_PREMULTIPLIED_ALPHA.remedy(),
+                    );
+                }
             }
         }
         if self.meter.out() {
