@@ -9565,6 +9565,7 @@ impl<'p> Emit<'p> {
                     property(app_keys::PROP_SVG_FIT_MODE, V::Uint(fit_mode)),
                     property(app_keys::PROP_SVG_ALIGN_X, V::Double(stored(align_x))),
                     property(app_keys::PROP_SVG_ALIGN_Y, V::Double(stored(align_y))),
+                    property(app_keys::PROP_SVG_FIT_RUNTIME, V::Bool(true)),
                 ],
             )
         } else {

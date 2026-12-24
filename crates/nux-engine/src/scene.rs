@@ -84,6 +84,8 @@ pub const PROP_SVG_FIT_MODE: u16 = 64054;
 /// Normalized alignment in `[0.0, 1.0]` (`0.0` = Min, `0.5` = Mid, `1.0` = Max).
 pub const PROP_SVG_ALIGN_X: u16 = 64055;
 pub const PROP_SVG_ALIGN_Y: u16 = 64056;
+/// `true` on responsive `<svg>` root `NodeBase`s to enable runtime `ViewBoxFit`.
+pub const PROP_SVG_FIT_RUNTIME: u16 = 64057;
 
 pub const SVG_FIT_MODE_MEET: u32 = 0;
 pub const SVG_FIT_MODE_SLICE: u32 = 1;
@@ -629,6 +631,13 @@ pub(crate) fn validate_property_value(
                 Err(BatchProblem::ValueDoesNotFit { property })
             };
         }
+        if property == PROP_SVG_FIT_RUNTIME {
+            return if matches!(value, BorrowedValue::Bool(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
     }
     let Some(meta) = crate::schema_table::property_meta_in_hierarchy(tk, property) else {
         return Err(BatchProblem::PropertyNotOnKind { kind: tk, property });
@@ -777,6 +786,10 @@ pub struct Scene {
     presentation_progress: CompactFastU64U32Map<NodeIdx, f32>,
     /// Runtime SVG `viewBox` + `preserveAspectRatio` metadata keyed by drawing root `NodeIdx` (`NodeBase`).
     svg_viewbox_fits: CompactFastU64HashMap<NodeIdx, SvgViewBoxFit>,
+    /// Subset of `svg_viewbox_fits` opting into runtime `ViewBoxFit` (`PROP_SVG_FIT_RUNTIME = true`).
+    responsive_svg_fits: CompactU64HashSet<NodeIdx>,
+    /// Set when any responsive SVG's `viewBox`/fit metadata changes, so `sync_svg_viewbox_fits` runs even if layout didn't re-solve.
+    svg_viewbox_fits_dirty: bool,
     /// Sparse component names (`Component.name`, key 4) keyed by `NodeIdx`.
     node_names: CompactFastU64HashMap<NodeIdx, String>,
     walk_scratch: Vec<(NodeIdx, bool, bool)>,
@@ -916,6 +929,8 @@ impl Scene {
             follow_sources: CompactFastU64HashMap::new(),
             presentation_progress: CompactFastU64U32Map::new(),
             svg_viewbox_fits: CompactFastU64HashMap::new(),
+            responsive_svg_fits: CompactU64HashSet::new(),
+            svg_viewbox_fits_dirty: false,
             node_names: CompactFastU64HashMap::new(),
             walk_scratch: Vec::new(),
             retire_scratch: Vec::new(),
@@ -1577,12 +1592,30 @@ impl Scene {
         any_resized
     }
 
-    fn sync_svg_viewbox_fits(&mut self) {
-        if self.svg_viewbox_fits.is_empty() {
+    fn sync_svg_viewbox_fits(&mut self, layout_ran: bool) {
+        if self.responsive_svg_fits.is_empty() || (!layout_ran && !self.svg_viewbox_fits_dirty) {
             return;
         }
-        let mut updates: Vec<(NodeIdx, f32, f32, f32, f32)> = Vec::new();
-        for (node, &fit) in self.svg_viewbox_fits.iter() {
+        self.svg_viewbox_fits_dirty = false;
+        let held_f32 = |v: f64| -> f32 {
+            if v.is_nan() {
+                0.0
+            } else {
+                v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+            }
+        };
+        let clamp_scale = |by: f64| -> f32 {
+            let held = held_f32(by);
+            if held == 0.0 && by > 0.0 {
+                f32::from_bits(1)
+            } else {
+                held
+            }
+        };
+        for node in self.responsive_svg_fits.iter() {
+            let Some(&fit) = self.svg_viewbox_fits.get(&node) else {
+                continue;
+            };
             if !self.tree.is_idx_alive(node) || self.tree.kind(node) != NodeKind::Node {
                 continue;
             }
@@ -1624,25 +1657,10 @@ impl Scene {
                             ((s, s), ((width - vb_w * s) * align_x, (height - vb_h * s) * align_y))
                         }
                     };
-                    let clamp_pos = |by: f64| -> f32 {
-                        let f = by as f32;
-                        if !f.is_finite() {
-                            0.0
-                        } else if f == 0.0 && by > 0.0 {
-                            f32::from_bits(1)
-                        } else {
-                            f
-                        }
-                    };
-                    (clamp_pos(sx), clamp_pos(sy), ax, ay)
+                    (clamp_scale(sx), clamp_scale(sy), ax, ay)
                 };
-            let new_x = (f64::from(c.x) + along_x - vb_x * f64::from(scale_x)) as f32;
-            let new_y = (f64::from(c.y) + along_y - vb_y * f64::from(scale_y)) as f32;
-            let new_x = if new_x.is_finite() { new_x } else { 0.0 };
-            let new_y = if new_y.is_finite() { new_y } else { 0.0 };
-            updates.push((node, new_x, new_y, scale_x, scale_y));
-        }
-        for (node, new_x, new_y, scale_x, scale_y) in updates {
+            let new_x = held_f32(f64::from(c.x) + along_x - vb_x * f64::from(scale_x));
+            let new_y = held_f32(f64::from(c.y) + along_y - vb_y * f64::from(scale_y));
             let ni = node.as_usize();
             let mut changed = false;
             if let Some(slot) = self.transforms.x.get_mut(ni)
@@ -1693,7 +1711,7 @@ impl Scene {
                 &mut self.transforms,
             );
         }
-        self.sync_svg_viewbox_fits();
+        self.sync_svg_viewbox_fits(layout.taffy_ran);
         let _ = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
@@ -3162,7 +3180,7 @@ impl Scene {
                 &mut self.transforms,
             );
         }
-        self.sync_svg_viewbox_fits();
+        self.sync_svg_viewbox_fits(layout.taffy_ran);
         let _ = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
@@ -7095,7 +7113,7 @@ impl Scene {
         if self.flights.has_active() {
             self.flights.mark_lifted_dirty_for_rest(&mut self.tree);
         }
-        self.sync_svg_viewbox_fits();
+        self.sync_svg_viewbox_fits(layout.taffy_ran);
         let mut transforms_updated = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
@@ -7184,7 +7202,7 @@ impl Scene {
                             .saturating_add(scroll_kb2.offsets_applied);
                         scroll.owes_time |= scroll_kb2.owes_time;
                     }
-                    self.sync_svg_viewbox_fits();
+                    self.sync_svg_viewbox_fits(layout_kb.taffy_ran);
                 }
                 transforms_updated = transforms_updated.saturating_add(
                     self.transforms
@@ -7369,7 +7387,7 @@ impl Scene {
                         .saturating_add(layout_takeoff.rects_changed);
                     layout.taffy_ran = true;
                 }
-                self.sync_svg_viewbox_fits();
+                self.sync_svg_viewbox_fits(layout_takeoff.taffy_ran);
                 transforms_updated = transforms_updated.saturating_add(
                     self.transforms
                         .update_dirty(&mut self.tree, &mut self.walk_scratch),
@@ -9181,6 +9199,7 @@ impl Scene {
             self.follow_sources.remove(&r_idx);
             self.presentation_progress.remove(&r_idx);
             self.svg_viewbox_fits.remove(&r_idx);
+            self.responsive_svg_fits.remove(&r_idx);
             self.node_names.remove(&r_idx);
             self.input.on_node_retired(r_idx);
             self.motions.cancel_transitions_for_node(r_idx);
@@ -10410,7 +10429,10 @@ impl Scene {
                             && entry.vb_x.to_bits() != v.to_bits()
                         {
                             entry.vb_x = v;
-                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            if self.responsive_svg_fits.contains(&idx) {
+                                self.svg_viewbox_fits_dirty = true;
+                                self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            }
                             return true;
                         }
                         return false;
@@ -10420,7 +10442,10 @@ impl Scene {
                             && entry.vb_y.to_bits() != v.to_bits()
                         {
                             entry.vb_y = v;
-                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            if self.responsive_svg_fits.contains(&idx) {
+                                self.svg_viewbox_fits_dirty = true;
+                                self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            }
                             return true;
                         }
                         return false;
@@ -10430,7 +10455,10 @@ impl Scene {
                             && entry.vb_w.to_bits() != v.to_bits()
                         {
                             entry.vb_w = v;
-                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            if self.responsive_svg_fits.contains(&idx) {
+                                self.svg_viewbox_fits_dirty = true;
+                                self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            }
                             return true;
                         }
                         return false;
@@ -10440,7 +10468,10 @@ impl Scene {
                             && entry.vb_h.to_bits() != v.to_bits()
                         {
                             entry.vb_h = v;
-                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            if self.responsive_svg_fits.contains(&idx) {
+                                self.svg_viewbox_fits_dirty = true;
+                                self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            }
                             return true;
                         }
                         return false;
@@ -10450,7 +10481,10 @@ impl Scene {
                             && entry.mode != v
                         {
                             entry.mode = v;
-                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            if self.responsive_svg_fits.contains(&idx) {
+                                self.svg_viewbox_fits_dirty = true;
+                                self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            }
                             return true;
                         }
                         return false;
@@ -10460,7 +10494,10 @@ impl Scene {
                             && entry.align_x.to_bits() != v.to_bits()
                         {
                             entry.align_x = v;
-                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            if self.responsive_svg_fits.contains(&idx) {
+                                self.svg_viewbox_fits_dirty = true;
+                                self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            }
                             return true;
                         }
                         return false;
@@ -10470,7 +10507,22 @@ impl Scene {
                             && entry.align_y.to_bits() != v.to_bits()
                         {
                             entry.align_y = v;
-                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            if self.responsive_svg_fits.contains(&idx) {
+                                self.svg_viewbox_fits_dirty = true;
+                                self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            }
+                            return true;
+                        }
+                        return false;
+                    }
+                    (PROP_SVG_FIT_RUNTIME, BorrowedValue::Bool(enabled)) => {
+                        if enabled {
+                            if self.responsive_svg_fits.insert(idx) {
+                                self.svg_viewbox_fits_dirty = true;
+                                self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                                return true;
+                            }
+                        } else if self.responsive_svg_fits.remove(&idx) {
                             return true;
                         }
                         return false;
@@ -35612,7 +35664,8 @@ mod tests {
             .set_number(ObjectRef::Id(3), PROP_SVG_VIEWBOX_H, 100.0)
             .set_unsigned(ObjectRef::Id(3), PROP_SVG_FIT_MODE, SVG_FIT_MODE_MEET)
             .set_number(ObjectRef::Id(3), PROP_SVG_ALIGN_X, 0.5)
-            .set_number(ObjectRef::Id(3), PROP_SVG_ALIGN_Y, 0.5);
+            .set_number(ObjectRef::Id(3), PROP_SVG_ALIGN_Y, 0.5)
+            .set_bool(ObjectRef::Id(3), PROP_SVG_FIT_RUNTIME, true);
         scene.apply_command_buffer(&b.finish()).expect("apply svg fit");
         scene.advance(0.0);
 
@@ -35673,10 +35726,58 @@ mod tests {
         assert!((scene.transforms.scale_x[ni] - 0.5).abs() < 1e-4);
         assert!((scene.transforms.scale_y[ni] - 0.5).abs() < 1e-4);
 
-        // Drop parent subtree and verify `svg_viewbox_fits` entry is cleaned up.
+        // Drop parent subtree and verify `svg_viewbox_fits` and `responsive_svg_fits` entries are cleaned up.
         let mut b_drop = NxcbBuilder::new();
         b_drop.drop_element(ObjectRef::Id(1));
         scene.apply_command_buffer(&b_drop.finish()).expect("drop");
         assert!(scene.svg_viewbox_fits.is_empty());
+        assert!(scene.responsive_svg_fits.is_empty());
+
+        // Overflowing viewBox (1e-40 in a 24pt box) saturates scale to f32::MAX (matching svg_placed),
+        // and static SVGs without PROP_SVG_FIT_RUNTIME retain their compiled transforms untouched.
+        let mut b_edge = NxcbBuilder::new();
+        b_edge
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::BOX_SIZING, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 24.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 24.0)
+            .create(12, TYPE_NODE, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(12), PROP_SVG_VIEWBOX_X, 1.0)
+            .set_number(ObjectRef::Id(12), PROP_SVG_VIEWBOX_Y, -1.0)
+            .set_number(ObjectRef::Id(12), PROP_SVG_VIEWBOX_W, 1e-40_f32)
+            .set_number(ObjectRef::Id(12), PROP_SVG_VIEWBOX_H, 1e-40_f32)
+            .set_bool(ObjectRef::Id(12), PROP_SVG_FIT_RUNTIME, true)
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(22, TYPE_NODE, Some(ObjectRef::Id(20)), None)
+            .set_number(ObjectRef::Id(22), PROP_NODE_X, 7.0)
+            .set_number(ObjectRef::Id(22), PROP_NODE_Y, 9.0)
+            .set_number(ObjectRef::Id(22), PROP_SCALE_X, 3.5)
+            .set_number(ObjectRef::Id(22), PROP_SCALE_Y, 3.5)
+            .set_number(ObjectRef::Id(22), PROP_SVG_VIEWBOX_W, 24.0)
+            .set_number(ObjectRef::Id(22), PROP_SVG_VIEWBOX_H, 24.0);
+        scene.apply_command_buffer(&b_edge.finish()).expect("edge");
+        scene.advance(0.016);
+
+        let ov = scene.resolve_ref(ObjectRef::Id(12)).unwrap().as_usize();
+        assert_eq!(scene.transforms.scale_x[ov], f32::MAX);
+        assert_eq!(scene.transforms.scale_y[ov], f32::MAX);
+        assert_eq!(scene.transforms.x[ov], -f32::MAX);
+        assert_eq!(scene.transforms.y[ov], f32::MAX);
+
+        let st_node = scene.resolve_ref(ObjectRef::Id(22)).unwrap();
+        assert!(!scene.responsive_svg_fits.contains(&st_node));
+        let st = st_node.as_usize();
+        assert_eq!(scene.transforms.x[st], 7.0);
+        assert_eq!(scene.transforms.y[st], 9.0);
+        assert_eq!(scene.transforms.scale_x[st], 3.5);
+        assert_eq!(scene.transforms.scale_y[st], 3.5);
     }
 }

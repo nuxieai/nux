@@ -2545,9 +2545,9 @@ fn emit_svg_element(
         props.push(format!("id: {}", emit_id_expr(idx, name)));
         props.push(format!("\"data-pr-id\": {}", js_string(name)));
     }
-    let app_styles = collect_app_only_dynamic_style_entries(tables, idx, objects, bindings, ctx);
-    if !app_styles.is_empty() {
-        props.push(format!("style: {{ {} }}", app_styles.join(", ")));
+    let style_entries = collect_dynamic_style_entries(tables, idx, objects, bindings, ctx);
+    if !style_entries.is_empty() {
+        props.push(format!("style: {{ {} }}", style_entries.join(", ")));
     }
     push_app_element_props(tables, idx, el_id, objects, handlers, &mut props, ctx);
     let h_sym = ctx.use_rt("h");
