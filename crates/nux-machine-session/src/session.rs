@@ -5207,6 +5207,22 @@ impl Session {
                 .is_some_and(|b| !b.presses_only && b.under_id == row_id)
     }
 
+    pub(crate) fn interactive_top_state(&self, row_id: u64) -> Option<(f32, f32)> {
+        let back = self.interactive_back.as_ref()?;
+        if back.presses_only || back.top_id != row_id {
+            return None;
+        }
+        let (p, _) = back.clock.eval_at(self.now, back.timing.curve);
+        let done = back.clock.is_done(self.now);
+        let committed = back.clock.is_committed();
+        let pres_progress = if back.reduce_motion {
+            if done && committed { 0.0 } else { 1.0 }
+        } else {
+            p
+        };
+        Some((p.clamp(0.0, 1.0), pres_progress))
+    }
+
     fn set_logical_cover_progress(&mut self, row_id: u64, value: f32) {
         if value.to_bits() == 0.0_f32.to_bits() {
             self.surface_cover_progress.remove(&row_id);
