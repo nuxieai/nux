@@ -18,7 +18,7 @@ use crate::compact_map::{
 };
 use crate::draw_order::{DrawOp, DrawOrder, DrawStats, InterleavedDrawOp};
 use crate::filter::{FilterTable, TYPE_BOX_FILTER};
-use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
+use crate::flight::{FlightPose, FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT};
 use crate::haptic::{EngineHapticCommand, HapticQueue};
 use crate::id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, FilterId, ImageId, Model3dId,
@@ -2009,16 +2009,16 @@ impl Scene {
         self.reduce_motion
     }
 
-    /// Snapshot current world rects for all live boxes with a nonzero `flightKey` (61108).
-    pub fn snapshot_flight_keys(&self) -> HashMap<u32, WorldRect> {
+    /// Snapshot current affine world poses for all live boxes with a nonzero `flightKey` (61108).
+    pub fn snapshot_flight_keys(&self) -> HashMap<u32, FlightPose> {
         FlightTable::snapshot_flight_keys(&self.tree, &self.layout, &self.transforms)
     }
 
     /// Start damped-spring Magic Move flights for every live box whose `flightKey`
-    /// appears in `before` and whose settled world rect moved or resized.
+    /// appears in `before` and whose settled world pose moved, resized, or rotated.
     pub fn start_keyed_spring_flights(
         &mut self,
-        before: &HashMap<u32, WorldRect>,
+        before: &HashMap<u32, FlightPose>,
         spring: InterpolatorDef,
         duration: f32,
     ) -> usize {
@@ -7039,6 +7039,7 @@ impl Scene {
         // running the takeoff size barrier.
         if self.flights.has_active() {
             let mut saved_css: Vec<(BoxId, u16, f32)> = Vec::new();
+            let mut saved_xform: Vec<(NodeIdx, u16, f32)> = Vec::new();
             if self.motions.has_active_time_motions()
                 || self.motions.has_active_presentation_follows()
             {
@@ -7050,6 +7051,37 @@ impl Scene {
                     for root in pending_to {
                         if !self.tree.is_idx_alive(root) {
                             continue;
+                        }
+                        // Also probe one-shot transform end values (e.g. `CarryEasing`
+                        // easing `scaleX`/`scaleY`/`rotation`/`x`/`y` on a carried
+                        // `transferable` root) so destination pose capture sees the
+                        // true resting target transform.
+                        end_nums.clear();
+                        self.motions
+                            .collect_one_shot_end_numbers(root, &mut end_nums);
+                        let ri = root.as_usize();
+                        for &(prop, end_val) in &end_nums {
+                            let slot = match prop {
+                                PROP_NODE_X | PROP_NODE_X_ALT => self.transforms.x.get_mut(ri),
+                                PROP_NODE_Y | PROP_NODE_Y_ALT => self.transforms.y.get_mut(ri),
+                                PROP_ROTATION => self.transforms.rotation.get_mut(ri),
+                                PROP_SCALE_X => self.transforms.scale_x.get_mut(ri),
+                                PROP_SCALE_Y => self.transforms.scale_y.get_mut(ri),
+                                _ => None,
+                            };
+                            if let Some(cur_slot) = slot
+                                && cur_slot.to_bits() != end_val.to_bits()
+                            {
+                                let cur = *cur_slot;
+                                if !saved_xform
+                                    .iter()
+                                    .any(|&(n, p, _)| n == root && p == prop)
+                                {
+                                    saved_xform.push((root, prop, cur));
+                                }
+                                *cur_slot = end_val;
+                                self.tree.mark_dirty(root, DirtyBits::LOCAL_TRANSFORM);
+                            }
                         }
                         stack.push(root);
                         while let Some(node) = stack.pop() {
@@ -7092,6 +7124,7 @@ impl Scene {
                 }
             }
             let probed_css = !saved_css.is_empty();
+            let probed_xform = !saved_xform.is_empty();
             if probed_css {
                 let _ = self.layout.solve(
                     &mut self.tree,
@@ -7102,6 +7135,8 @@ impl Scene {
                     &mut self.scripts,
                     &self.input,
                 );
+            }
+            if probed_css || probed_xform {
                 transforms_updated = transforms_updated.saturating_add(
                     self.transforms
                         .update_dirty(&mut self.tree, &mut self.walk_scratch),
@@ -7116,6 +7151,23 @@ impl Scene {
                 for (box_id, prop, prev_val) in saved_css {
                     self.layout
                         .set_css_property(box_id, prop, BorrowedValue::Number(prev_val));
+                }
+            }
+            if probed_xform {
+                for (node, prop, prev_val) in saved_xform {
+                    let ni = node.as_usize();
+                    let slot = match prop {
+                        PROP_NODE_X | PROP_NODE_X_ALT => self.transforms.x.get_mut(ni),
+                        PROP_NODE_Y | PROP_NODE_Y_ALT => self.transforms.y.get_mut(ni),
+                        PROP_ROTATION => self.transforms.rotation.get_mut(ni),
+                        PROP_SCALE_X => self.transforms.scale_x.get_mut(ni),
+                        PROP_SCALE_Y => self.transforms.scale_y.get_mut(ni),
+                        _ => None,
+                    };
+                    if let Some(cur_slot) = slot {
+                        *cur_slot = prev_val;
+                        self.tree.mark_dirty(node, DirtyBits::LOCAL_TRANSFORM);
+                    }
                 }
             }
             if needs_layout_pass || probed_css {
@@ -7142,6 +7194,11 @@ impl Scene {
                         .saturating_add(layout_takeoff.rects_changed);
                     layout.taffy_ran = true;
                 }
+                transforms_updated = transforms_updated.saturating_add(
+                    self.transforms
+                        .update_dirty(&mut self.tree, &mut self.walk_scratch),
+                );
+            } else if probed_xform {
                 transforms_updated = transforms_updated.saturating_add(
                     self.transforms
                         .update_dirty(&mut self.tree, &mut self.walk_scratch),
@@ -7181,6 +7238,7 @@ impl Scene {
                 &mut self.tree,
                 &self.layout,
                 &mut self.transforms,
+                &self.motions,
                 &mut self.walk_scratch,
             );
             if lift_changed {
@@ -16770,6 +16828,1376 @@ mod tests {
             (rm.height - 180.0).abs() < 0.5,
             "mid height={}, expected 180",
             rm.height
+        );
+    }
+
+    #[test]
+    fn univ_8921_layout_flight_preserves_transferable_root_scale_rotate_and_carry_easing() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME,
+            PROP_KEYFRAME_INTERP_TYPE, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY,
+            TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // Row A (1) placeholder hero_a (3): 300x280 at (50, 60), origin (0.5, 0.5), scale 0.9, rot -0.2.
+        // Row B (10) carried hero_b (12): 300x280 at (10, 20), origin (0.5, 0.5),
+        //   currently at scale 0.9, rot -0.2 with a OneShot CarryEasing LinearAnimation
+        //   easing scaleX/Y: 0.9 -> 0.56 and rotation: -0.2 -> 0.15 over 24 frames (0.4s).
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_SCALE_X, 0.9)
+            .set_number(ObjectRef::Id(3), PROP_SCALE_Y, 0.9)
+            .set_number(ObjectRef::Id(3), PROP_ROTATION, -0.2)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(4), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(4), inset_left_kind + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(4), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(4), inset_top_kind + 1, 60.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 280.0)
+            .create(5, 1039, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(5), PROP_COMPONENT_ORIGIN_X, 0.5)
+            .set_number(ObjectRef::Id(5), PROP_COMPONENT_ORIGIN_Y, 0.5)
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(12), PROP_SCALE_X, 0.9)
+            .set_number(ObjectRef::Id(12), PROP_SCALE_Y, 0.9)
+            .set_number(ObjectRef::Id(12), PROP_ROTATION, -0.2)
+            .create(
+                13,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(12)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(13), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(13), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(13), inset_left_kind + 1, 10.0)
+            .set_unsigned(ObjectRef::Id(13), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(13), inset_top_kind + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 280.0)
+            .create(14, 1039, Some(ObjectRef::Id(12)), None)
+            .set_number(ObjectRef::Id(14), PROP_COMPONENT_ORIGIN_X, 0.5)
+            .set_number(ObjectRef::Id(14), PROP_COMPONENT_ORIGIN_Y, 0.5)
+            // OneShot CarryEasing animation (30) easing hero_b's scaleX/Y: 0.9 -> 0.56, rot: -0.2 -> 0.15.
+            .create(30, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_DURATION, 24)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_LOOP, 0)
+            .create(31, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(30)), None)
+            .set_unsigned(ObjectRef::Id(31), PROP_KEYED_OBJECT_ID, 0)
+            .create(32, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(
+                ObjectRef::Id(32),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_SCALE_X),
+            )
+            .create(33, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(33), PROP_KEYFRAME_DOUBLE_VALUE, 0.9)
+            .create(34, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(34), PROP_KEYFRAME_FRAME, 24)
+            .set_unsigned(ObjectRef::Id(34), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(34), PROP_KEYFRAME_DOUBLE_VALUE, 0.56)
+            .create(35, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(
+                ObjectRef::Id(35),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_SCALE_Y),
+            )
+            .create(36, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(35)), None)
+            .set_unsigned(ObjectRef::Id(36), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(36), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(36), PROP_KEYFRAME_DOUBLE_VALUE, 0.9)
+            .create(37, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(35)), None)
+            .set_unsigned(ObjectRef::Id(37), PROP_KEYFRAME_FRAME, 24)
+            .set_unsigned(ObjectRef::Id(37), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(37), PROP_KEYFRAME_DOUBLE_VALUE, 0.56)
+            .create(38, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(
+                ObjectRef::Id(38),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_ROTATION),
+            )
+            .create(39, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(38)), None)
+            .set_unsigned(ObjectRef::Id(39), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(39), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(39), PROP_KEYFRAME_DOUBLE_VALUE, -0.2)
+            .create(40, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(38)), None)
+            .set_unsigned(ObjectRef::Id(40), PROP_KEYFRAME_FRAME, 24)
+            .set_unsigned(ObjectRef::Id(40), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(40), PROP_KEYFRAME_DOUBLE_VALUE, 0.15)
+            .play(45, ObjectRef::Id(30), &[Some(ObjectRef::Id(12))])
+            .create(50, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(50), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(50), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(50), PROP_LIVE_FLIGHT_PROGRESS, 0.0)
+            .set_number(ObjectRef::Id(50), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(50),
+                element: ObjectRef::Id(12),
+                from: ObjectRef::Id(3),
+                to: ObjectRef::Id(12),
+                anchor: ObjectRef::Id(12),
+                from_row_root: Some(ObjectRef::Id(1)),
+                to_row_root: Some(ObjectRef::Id(10)),
+            }]);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.0);
+
+        let idx3 = scene.resolve_ref(ObjectRef::Id(3)).expect("hero_a");
+        let idx12 = scene.resolve_ref(ObjectRef::Id(12)).expect("hero_b");
+        let w_from = scene.transforms.world(idx3);
+        let w0 = scene.transforms.world(idx12);
+        let r0 = scene.layout.solved_rect(BoxId(scene.tree.payload(idx12)));
+        // Layout size must remain unscaled 300x280 (never shrunk by scale=0.9).
+        assert!((r0.width - 300.0).abs() < 0.1 && (r0.height - 280.0).abs() < 0.1);
+        // Takeoff matrix must match departure matrix bit-for-bit (zero pop to scale=1.0).
+        for k in 0..6 {
+            assert!(
+                (w0[k] - w_from[k]).abs() < 1e-3,
+                "takeoff world[{k}]={} != departure {} (popped at takeoff!)",
+                w0[k],
+                w_from[k]
+            );
+        }
+
+        // Mid-flight: t = 0.2s (50% of 0.4s) and progress = 0.5.
+        let mut mid = NxcbBuilder::new();
+        mid.set_number(ObjectRef::Id(50), PROP_LIVE_FLIGHT_PROGRESS, 0.5);
+        scene.apply_command_buffer(&mid.finish()).expect("mid");
+        scene.advance(0.2);
+        let wm = scene.transforms.world(idx12);
+        let sx_mid = wm[0].hypot(wm[1]);
+        let rot_mid = wm[1].atan2(wm[0]);
+        assert!(
+            (sx_mid - 0.73).abs() < 0.02,
+            "mid-flight scale={sx_mid}, expected ~0.73 (clobbered to 1.0!)"
+        );
+        assert!(
+            (rot_mid - (-0.025)).abs() < 0.02,
+            "mid-flight rot={rot_mid}, expected ~-0.025"
+        );
+        let center_mid = wm * nux_kernels::math::vec2d::Vec2D::new(150.0, 140.0);
+        // Departure center=(200, 200), Destination center=(160, 160) -> Midpoint=(180, 180).
+        assert!(
+            (center_mid.x - 180.0).abs() < 0.5 && (center_mid.y - 180.0).abs() < 0.5,
+            "mid-flight center=({}, {}), expected (180, 180)",
+            center_mid.x,
+            center_mid.y
+        );
+
+        // Advance past CarryEasing completion (t = 0.45s) while flight is STILL active at p = 1.0:
+        // must hold destination scale=0.56 and rot=0.15 without snapping back to 0.9!
+        let mut pre_land = NxcbBuilder::new();
+        pre_land.set_number(ObjectRef::Id(50), PROP_LIVE_FLIGHT_PROGRESS, 1.0);
+        scene.apply_command_buffer(&pre_land.finish()).expect("pre_land");
+        scene.advance(0.25);
+        let w_pre = scene.transforms.world(idx12);
+        let sx_pre = w_pre[0].hypot(w_pre[1]);
+        let rot_pre = w_pre[1].atan2(w_pre[0]);
+        assert!(
+            (sx_pre - 0.56).abs() < 1e-3 && (rot_pre - 0.15).abs() < 1e-3,
+            "pre-landing scale={sx_pre}, rot={rot_pre}, expected (0.56, 0.15)"
+        );
+
+        // EndFlights: resting world matrix must match pre-landing matrix (zero landing snap!).
+        let mut end = NxcbBuilder::new();
+        end.end_flights();
+        scene.apply_command_buffer(&end.finish()).expect("end");
+        scene.advance(0.016);
+        let w_landed = scene.transforms.world(idx12);
+        for k in 0..6 {
+            assert!(
+                (w_landed[k] - w_pre[k]).abs() < 1e-3,
+                "landing snap world[{k}]: pre={} -> landed={}",
+                w_pre[k],
+                w_landed[k]
+            );
+        }
+    }
+
+    #[test]
+    fn univ_8921_layout_flight_interpolates_static_scale_rotate_ancestor_and_interruption() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // Ancestor A (1) scaled by 1.2; box A (3) at scale 0.5, rot 0.4 -> world scale 0.6.
+        // Ancestor B (10) identity; box B (12) at scale 1.0, rot 0.0 -> world scale 1.0.
+        // Simulates InteractiveBack / two-copy flight with no CarryEasing running.
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_X, 1.2)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_Y, 1.2)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_SCALE_X, 0.5)
+            .set_number(ObjectRef::Id(3), PROP_SCALE_Y, 0.5)
+            .set_number(ObjectRef::Id(3), PROP_ROTATION, 0.4)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(4), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(4), inset_left_kind + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(4), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(4), inset_top_kind + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(5, 1039, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(5), PROP_COMPONENT_ORIGIN_X, 0.5)
+            .set_number(ObjectRef::Id(5), PROP_COMPONENT_ORIGIN_Y, 0.5)
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(12), PROP_SCALE_X, 1.0)
+            .set_number(ObjectRef::Id(12), PROP_SCALE_Y, 1.0)
+            .set_number(ObjectRef::Id(12), PROP_ROTATION, 0.0)
+            .create(
+                13,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(12)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(13), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(13), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(13), inset_left_kind + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(13), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(13), inset_top_kind + 1, 180.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(14, 1039, Some(ObjectRef::Id(12)), None)
+            .set_number(ObjectRef::Id(14), PROP_COMPONENT_ORIGIN_X, 0.5)
+            .set_number(ObjectRef::Id(14), PROP_COMPONENT_ORIGIN_Y, 0.5)
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(20),
+                element: ObjectRef::Id(12),
+                from: ObjectRef::Id(3),
+                to: ObjectRef::Id(12),
+                anchor: ObjectRef::Id(12),
+                from_row_root: Some(ObjectRef::Id(1)),
+                to_row_root: Some(ObjectRef::Id(10)),
+            }]);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.016);
+
+        let idx12 = scene.resolve_ref(ObjectRef::Id(12)).expect("box B");
+        let wm = scene.transforms.world(idx12);
+        // At p=0.5: composed world scale = lerp(1.2*0.5 = 0.6, 1.0, 0.5) = 0.8;
+        // rot = lerp(0.4, 0.0, 0.5) = 0.2.
+        let sx_mid = wm[0].hypot(wm[1]);
+        let rot_mid = wm[1].atan2(wm[0]);
+        assert!(
+            (sx_mid - 0.8).abs() < 1e-3,
+            "mid world scale={sx_mid}, expected 0.8"
+        );
+        assert!(
+            (rot_mid - 0.2).abs() < 1e-3,
+            "mid world rot={rot_mid}, expected 0.2"
+        );
+
+        // Interrupt mid-flight with a reverse flight starting at p=0.0: must start at exact `wm`!
+        let mut rev = NxcbBuilder::new();
+        rev.create(21, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(21), PROP_LIVE_FLIGHT_KEY, 2)
+            .set_unsigned(ObjectRef::Id(21), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(21), PROP_LIVE_FLIGHT_PROGRESS, 0.0)
+            .set_number(ObjectRef::Id(21), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(21),
+                element: ObjectRef::Id(12),
+                from: ObjectRef::Id(12),
+                to: ObjectRef::Id(3),
+                anchor: ObjectRef::Id(12),
+                from_row_root: Some(ObjectRef::Id(10)),
+                to_row_root: Some(ObjectRef::Id(1)),
+            }]);
+        scene.apply_command_buffer(&rev.finish()).expect("reverse");
+        scene.advance(0.016);
+        let w_rev0 = scene.transforms.world(idx12);
+        for k in 0..6 {
+            assert!(
+                (w_rev0[k] - wm[k]).abs() < 1e-3,
+                "mid-flight interrupt world[{k}]: prev={} -> rev0={}",
+                wm[k],
+                w_rev0[k]
+            );
+        }
+    }
+
+    #[test]
+    fn univ_8921_scale_mode_flight_preserves_rotation() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+
+        let mut scene = Scene::with_size(400.0, 200.0);
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_ROTATION, 0.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_left_kind + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(2), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_top_kind + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 40.0)
+            .create(3, 1039, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_COMPONENT_ORIGIN_X, 0.5)
+            .set_number(ObjectRef::Id(3), PROP_COMPONENT_ORIGIN_Y, 0.5)
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .set_number(ObjectRef::Id(10), PROP_ROTATION, core::f32::consts::FRAC_PI_2)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_left_kind + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_top_kind + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 80.0)
+            .create(12, 1039, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(12), PROP_COMPONENT_ORIGIN_X, 0.5)
+            .set_number(ObjectRef::Id(12), PROP_COMPONENT_ORIGIN_Y, 0.5)
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(20),
+                element: ObjectRef::Id(10),
+                from: ObjectRef::Id(1),
+                to: ObjectRef::Id(10),
+                anchor: ObjectRef::Id(10),
+                from_row_root: None,
+                to_row_root: None,
+            }]);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.016);
+
+        let idx10 = scene.resolve_ref(ObjectRef::Id(10)).expect("box 10");
+        let w = scene.transforms.world(idx10);
+        let rot = w[1].atan2(w[0]);
+        let sx = w[0].hypot(w[1]);
+        assert!(
+            (rot - core::f32::consts::FRAC_PI_4).abs() < 1e-3,
+            "scale-mode mid rot={rot}, expected FRAC_PI_4"
+        );
+        // Rendered width at p=0.5 is 150 on 200px box -> sx = 0.75.
+        assert!((sx - 0.75).abs() < 1e-3, "scale-mode mid sx={sx}, expected 0.75");
+    }
+
+    #[test]
+    fn univ_8921_sheared_ancestor_short_anim_latch_and_mixed_mode_alignment() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME,
+            PROP_KEYFRAME_INTERP_TYPE, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY,
+            TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use nux_kernels::math::vec2d::Vec2D;
+
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+
+        // 1. Sheared ancestor (non-uniform scale (2.0, 1.0) on grandparent + rotation 0.5 on parent)
+        // must round-trip bit-exactly at takeoff (p=0) and landing (p=1) in both Layout and Scale modes.
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_X, 2.0)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_Y, 1.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_ROTATION, 0.5)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 150.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 150.0)
+            .create(5, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(3)), None)
+            .create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(5)), None)
+            .set_unsigned(ObjectRef::Id(6), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(6), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(6), inset_left_kind + 1, 10.0)
+            .set_unsigned(ObjectRef::Id(6), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(6), inset_top_kind + 1, 10.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 60.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_left_kind + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_top_kind + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 90.0)
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(20),
+                element: ObjectRef::Id(10),
+                from: ObjectRef::Id(5),
+                to: ObjectRef::Id(10),
+                anchor: ObjectRef::Id(10),
+                from_row_root: Some(ObjectRef::Id(1)),
+                to_row_root: None,
+            }]);
+        scene.apply_command_buffer(&b.finish()).expect("shear setup");
+        scene.advance(0.0);
+        let idx5 = scene.resolve_ref(ObjectRef::Id(5)).unwrap();
+        let idx10 = scene.resolve_ref(ObjectRef::Id(10)).unwrap();
+        let w_from = scene.transforms.world(idx5);
+        let w_scale_0 = scene.transforms.world(idx10);
+        // Verify all 4 corners of sheared departure box match Scale-mode takeoff at p=0.
+        for (fx, fy, sx, sy) in [
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32),
+            (80.0, 0.0, 120.0, 0.0),
+            (0.0, 60.0, 0.0, 90.0),
+            (80.0, 60.0, 120.0, 90.0),
+        ] {
+            let pf = w_from * Vec2D::new(fx, fy);
+            let ps = w_scale_0 * Vec2D::new(sx, sy);
+            assert!(
+                (pf.x - ps.x).abs() < 1e-2 && (pf.y - ps.y).abs() < 1e-2,
+                "sheared corner mismatch at p=0: from=({},{}) vs scale0=({},{})",
+                pf.x, pf.y, ps.x, ps.y
+            );
+        }
+
+        // 2. Short one-shot transform animation completing mid-flight (0.15s) while flight is at p=0.5
+        // must NOT snap back to endpoint interpolation (0.75) once the animation completes.
+        let mut s2 = Scene::with_size(400.0, 400.0);
+        let mut b2 = NxcbBuilder::new();
+        b2.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_X, 1.0)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_Y, 1.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .set_number(ObjectRef::Id(10), PROP_SCALE_X, 1.0)
+            .set_number(ObjectRef::Id(10), PROP_SCALE_Y, 1.0)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_left_kind + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(30, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_DURATION, 9) // 0.15s
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_LOOP, 0)
+            .create(31, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(30)), None)
+            .set_unsigned(ObjectRef::Id(31), PROP_KEYED_OBJECT_ID, 0)
+            .create(32, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(ObjectRef::Id(32), PROP_KEYED_PROPERTY_KEY, u32::from(PROP_SCALE_X))
+            .create(33, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(33), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .create(34, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(34), PROP_KEYFRAME_FRAME, 9)
+            .set_unsigned(ObjectRef::Id(34), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(34), PROP_KEYFRAME_DOUBLE_VALUE, 0.5)
+            .play(35, ObjectRef::Id(30), &[Some(ObjectRef::Id(10))])
+            .create(40, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(40), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(40), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_PROGRESS, 0.0)
+            .set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(40),
+                element: ObjectRef::Id(10),
+                from: ObjectRef::Id(1),
+                to: ObjectRef::Id(10),
+                anchor: ObjectRef::Id(10),
+                from_row_root: None,
+                to_row_root: None,
+            }]);
+        s2.apply_command_buffer(&b2.finish()).expect("short anim setup");
+        s2.advance(0.0);
+        // Advance to t=0.2s (animation completed at 0.15s!) while flight is only at p=0.5.
+        let mut mid = NxcbBuilder::new();
+        mid.set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_PROGRESS, 0.5);
+        s2.apply_command_buffer(&mid.finish()).expect("mid");
+        s2.advance(0.2);
+        let idx_s2 = s2.resolve_ref(ObjectRef::Id(10)).unwrap();
+        let sx_after_done = s2.transforms.world(idx_s2)[0];
+        assert!(
+            (sx_after_done - 0.5).abs() < 1e-3,
+            "completed short scale animation snapped back mid-flight: got {sx_after_done}, expected 0.5"
+        );
+
+        // 3. Mixed-mode pair (Scale copy + Layout copy sharing from=100px@scale1, to=200px@scale0.5):
+        // all 4 world-space corners must stay registered at p=0.5!
+        let mut s3 = Scene::with_size(400.0, 400.0);
+        let mut b3 = NxcbBuilder::new();
+        b3.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_X, 1.0)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_Y, 1.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_left_kind + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(2), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_top_kind + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(3, 1039, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_COMPONENT_ORIGIN_X, 0.5)
+            .set_number(ObjectRef::Id(3), PROP_COMPONENT_ORIGIN_Y, 0.5)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .set_number(ObjectRef::Id(10), PROP_SCALE_X, 0.5)
+            .set_number(ObjectRef::Id(10), PROP_SCALE_Y, 0.5)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_left_kind + 1, 150.0)
+            .set_unsigned(ObjectRef::Id(11), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_top_kind + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(12, 1039, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(12), PROP_COMPONENT_ORIGIN_X, 0.5)
+            .set_number(ObjectRef::Id(12), PROP_COMPONENT_ORIGIN_Y, 0.5)
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 0) // Scale outgoing copy (1)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 0.5)
+            .create(21, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(21), PROP_LIVE_FLIGHT_KEY, 2)
+            .set_unsigned(ObjectRef::Id(21), PROP_LIVE_FLIGHT_SIZE_MODE, 1) // Layout incoming copy (10)
+            .set_number(ObjectRef::Id(21), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(21), PROP_LIVE_FLIGHT_FADE, 0.5)
+            .begin_flights(&[
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(20),
+                    element: ObjectRef::Id(1),
+                    from: ObjectRef::Id(1),
+                    to: ObjectRef::Id(10),
+                    anchor: ObjectRef::Id(1),
+                    from_row_root: None,
+                    to_row_root: None,
+                },
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(21),
+                    element: ObjectRef::Id(10),
+                    from: ObjectRef::Id(1),
+                    to: ObjectRef::Id(10),
+                    anchor: ObjectRef::Id(10),
+                    from_row_root: None,
+                    to_row_root: None,
+                },
+            ]);
+        s3.apply_command_buffer(&b3.finish()).expect("mixed setup");
+        s3.advance(0.016);
+        let idx_scale = s3.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let idx_layout = s3.resolve_ref(ObjectRef::Id(10)).unwrap();
+        let ws = s3.transforms.world(idx_scale);
+        let wl = s3.transforms.world(idx_layout);
+        let rl = s3.layout.solved_rect(BoxId(s3.tree.payload(idx_layout)));
+        // Both copies must render the exact same 112.5x112.5 quad at p=0.5!
+        for (sx, sy, lx, ly) in [
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32),
+            (100.0, 0.0, rl.width, 0.0),
+            (0.0, 100.0, 0.0, rl.height),
+            (100.0, 100.0, rl.width, rl.height),
+        ] {
+            let ps = ws * Vec2D::new(sx, sy);
+            let pl = wl * Vec2D::new(lx, ly);
+            assert!(
+                (ps.x - pl.x).abs() < 1e-2 && (ps.y - pl.y).abs() < 1e-2,
+                "mixed-mode corner mismatch at p=0.5: scale=({},{}) vs layout=({},{})",
+                ps.x, ps.y, pl.x, pl.y
+            );
+        }
+    }
+
+    #[test]
+    fn univ_8921_reflected_ancestor_world_center_invariance_and_composed_shortest_arc() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use nux_kernels::math::vec2d::Vec2D;
+
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+
+        // 1. Reflected ancestor (scale_x = -1, rot = 0°) -> same ancestor rotated 1°:
+        // must NOT collapse midpoint scale to 0 or flip ~180°!
+        let mut s1 = Scene::with_size(400.0, 400.0);
+        let mut b1 = NxcbBuilder::new();
+        b1.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_X, -1.0)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_Y, 1.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 80.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .set_number(ObjectRef::Id(10), PROP_SCALE_X, -1.0)
+            .set_number(ObjectRef::Id(10), PROP_SCALE_Y, 1.0)
+            .set_number(ObjectRef::Id(10), PROP_ROTATION, 1.0_f32.to_radians())
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(13, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 80.0)
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(20),
+                element: ObjectRef::Id(12),
+                from: ObjectRef::Id(3),
+                to: ObjectRef::Id(12),
+                anchor: ObjectRef::Id(12),
+                from_row_root: Some(ObjectRef::Id(1)),
+                to_row_root: Some(ObjectRef::Id(10)),
+            }]);
+        s1.apply_command_buffer(&b1.finish()).expect("reflected setup");
+        s1.advance(0.016);
+        let wm1 = s1.transforms.world(s1.resolve_ref(ObjectRef::Id(12)).unwrap());
+        let det1 = wm1[0] * wm1[3] - wm1[1] * wm1[2];
+        assert!(
+            (wm1[0].hypot(wm1[1]) - 1.0).abs() < 1e-2 && (det1 + 1.0).abs() < 1e-2,
+            "reflected midpoint collapsed or flipped: mat={wm1:?}, det={det1}"
+        );
+
+        // 2. World-center invariance: departure parent scale 1 + own_tx 100 vs arrival
+        // parent scale 2 + own_tx 50 (identical world center X). Midpoint must have ZERO drift!
+        let mut s2 = Scene::with_size(400.0, 400.0);
+        let mut b2 = NxcbBuilder::new();
+        b2.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_X, 1.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_NODE_X, 100.0)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 40.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .set_number(ObjectRef::Id(10), PROP_SCALE_X, 2.0)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(12), PROP_NODE_X, 50.0)
+            .create(13, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 40.0);
+        s2.apply_command_buffer(&b2.finish()).expect("center setup");
+        s2.advance(0.0);
+        let c_from = s2.transforms.world(s2.resolve_ref(ObjectRef::Id(3)).unwrap())
+            * Vec2D::new(20.0, 20.0);
+        let c_to = s2.transforms.world(s2.resolve_ref(ObjectRef::Id(12)).unwrap())
+            * Vec2D::new(20.0, 20.0);
+        let expected_mid_x = 0.5 * (c_from.x + c_to.x);
+        let mut f2 = NxcbBuilder::new();
+        f2.create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(20),
+                element: ObjectRef::Id(12),
+                from: ObjectRef::Id(3),
+                to: ObjectRef::Id(12),
+                anchor: ObjectRef::Id(12),
+                from_row_root: Some(ObjectRef::Id(1)),
+                to_row_root: Some(ObjectRef::Id(10)),
+            }]);
+        s2.apply_command_buffer(&f2.finish()).expect("center flight");
+        s2.advance(0.016);
+        let c_mid = s2.transforms.world(s2.resolve_ref(ObjectRef::Id(12)).unwrap())
+            * Vec2D::new(20.0, 20.0);
+        assert!(
+            (c_mid.x - expected_mid_x).abs() < 1e-2,
+            "world center drifted mid-flight: got {}, expected {} (from={}, to={})",
+            c_mid.x, expected_mid_x, c_from.x, c_to.x
+        );
+
+        // 3. Composed shortest-arc rotation: departure identity, arrival parent=170° + own=170°
+        // (= -20° world). Midpoint rotation must be -10°, NOT +170°!
+        let mut s3 = Scene::with_size(400.0, 400.0);
+        let mut b3 = NxcbBuilder::new();
+        b3.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_left_kind + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(2), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_top_kind + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 60.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 60.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .set_number(ObjectRef::Id(10), PROP_ROTATION, 170.0_f32.to_radians())
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(12), PROP_ROTATION, 170.0_f32.to_radians())
+            .create(13, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 60.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 60.0)
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(20),
+                element: ObjectRef::Id(12),
+                from: ObjectRef::Id(1),
+                to: ObjectRef::Id(12),
+                anchor: ObjectRef::Id(12),
+                from_row_root: None,
+                to_row_root: Some(ObjectRef::Id(10)),
+            }]);
+        s3.apply_command_buffer(&b3.finish()).expect("shortest arc setup");
+        s3.advance(0.016);
+        let wm3 = s3.transforms.world(s3.resolve_ref(ObjectRef::Id(12)).unwrap());
+        let rot3_deg = wm3[1].atan2(wm3[0]).to_degrees();
+        assert!(
+            (rot3_deg - (-10.0)).abs() < 0.2,
+            "composed rotation spun the long way: got {rot3_deg} deg, expected -10 deg"
+        );
+    }
+
+    #[test]
+    fn univ_8921_non_centered_origin_pivot_inactive_blend_and_keyed_spring_orientation() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::motion::{
+            InterpolatorDef, PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP,
+            PROP_BLEND_ANIM_ANIMATION_ID, PROP_BLEND_ANIM_DIRECT_MIX_VALUE,
+            PROP_BLEND_ANIM_DIRECT_SOURCE, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME, PROP_KEYFRAME_INTERP_TYPE,
+            PROP_TRANSITION_STATE_TO_ID, TYPE_BLEND_ANIMATION_DIRECT, TYPE_BLEND_STATE_DIRECT,
+            TYPE_ENTRY_STATE, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE,
+            TYPE_LINEAR_ANIMATION, TYPE_STATE_MACHINE, TYPE_STATE_MACHINE_LAYER,
+            TYPE_STATE_TRANSITION,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+
+        // 1. Non-centered origin (default top-left origin = 0,0): a 100px box whose scale
+        // animates 1.0 -> 0.5 faster than flight progress must keep its left edge pinned at x=0
+        // instead of drifting to x=12.5!
+        let mut s1 = Scene::with_size(400.0, 400.0);
+        let mut b1 = NxcbBuilder::new();
+        b1.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_X, 1.0)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_Y, 1.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .set_number(ObjectRef::Id(10), PROP_SCALE_X, 1.0)
+            .set_number(ObjectRef::Id(10), PROP_SCALE_Y, 1.0)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(30, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_DURATION, 6) // 0.10s
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_LOOP, 0)
+            .create(31, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(30)), None)
+            .set_unsigned(ObjectRef::Id(31), PROP_KEYED_OBJECT_ID, 0)
+            .create(32, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(ObjectRef::Id(32), PROP_KEYED_PROPERTY_KEY, u32::from(PROP_SCALE_X))
+            .create(33, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(33), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .create(34, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(34), PROP_KEYFRAME_FRAME, 6)
+            .set_unsigned(ObjectRef::Id(34), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(34), PROP_KEYFRAME_DOUBLE_VALUE, 0.5)
+            .play(35, ObjectRef::Id(30), &[Some(ObjectRef::Id(10))])
+            .create(40, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(40), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(40), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_PROGRESS, 0.0)
+            .set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(40),
+                element: ObjectRef::Id(10),
+                from: ObjectRef::Id(1),
+                to: ObjectRef::Id(10),
+                anchor: ObjectRef::Id(10),
+                from_row_root: None,
+                to_row_root: None,
+            }]);
+        s1.apply_command_buffer(&b1.finish()).expect("pivot setup");
+        s1.advance(0.0);
+        let mut mid = NxcbBuilder::new();
+        mid.set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_PROGRESS, 0.5);
+        s1.apply_command_buffer(&mid.finish()).expect("pivot mid");
+        s1.advance(0.15);
+        let w1 = s1.transforms.world(s1.resolve_ref(ObjectRef::Id(10)).unwrap());
+        assert!(
+            (w1[0] - 0.5).abs() < 1e-3 && w1[4].abs() < 1e-2,
+            "non-centered origin drifted: scale={}, tx={} (expected scale=0.5, tx=0.0)",
+            w1[0], w1[4]
+        );
+
+        // 2. BlendDirect with a zero-weight child keying scale_x and an active child keying opacity:
+        // inactive scale child must NOT suppress static scale interpolation!
+        let mut s2 = Scene::with_size(400.0, 400.0);
+        let mut b2 = NxcbBuilder::new();
+        b2.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_X, 0.5)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .set_number(ObjectRef::Id(10), PROP_SCALE_X, 1.0)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            // Anim 20: keys scale_x (will get 0% weight in BlendDirect)
+            .create(20, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_DURATION, 30)
+            .create(21, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), PROP_KEYED_OBJECT_ID, 0)
+            .create(22, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(21)), None)
+            .set_unsigned(ObjectRef::Id(22), PROP_KEYED_PROPERTY_KEY, u32::from(PROP_SCALE_X))
+            .create(23, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(23), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(23), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            // Anim 25: keys opacity (will get 100% weight in BlendDirect)
+            .create(25, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(25), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(25), PROP_ANIM_DURATION, 30)
+            .create(26, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(25)), None)
+            .set_unsigned(ObjectRef::Id(26), PROP_KEYED_OBJECT_ID, 0)
+            .create(27, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(26)), None)
+            .set_unsigned(ObjectRef::Id(27), PROP_KEYED_PROPERTY_KEY, u32::from(PROP_OPACITY))
+            .create(28, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(27)), None)
+            .set_unsigned(ObjectRef::Id(28), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(28), PROP_KEYFRAME_DOUBLE_VALUE, 0.8)
+            // State machine with BlendDirect state
+            .create(30, TYPE_STATE_MACHINE, None, None)
+            .create(31, TYPE_STATE_MACHINE_LAYER, Some(ObjectRef::Id(30)), None)
+            .create(32, TYPE_ENTRY_STATE, Some(ObjectRef::Id(31)), None)
+            .create(33, TYPE_BLEND_STATE_DIRECT, Some(ObjectRef::Id(31)), None)
+            .create(34, TYPE_BLEND_ANIMATION_DIRECT, Some(ObjectRef::Id(33)), None)
+            .set_id(ObjectRef::Id(34), PROP_BLEND_ANIM_ANIMATION_ID, ObjectRef::Id(20))
+            .set_unsigned(ObjectRef::Id(34), PROP_BLEND_ANIM_DIRECT_SOURCE, 1)
+            .set_number(ObjectRef::Id(34), PROP_BLEND_ANIM_DIRECT_MIX_VALUE, 0.0)
+            .create(35, TYPE_BLEND_ANIMATION_DIRECT, Some(ObjectRef::Id(33)), None)
+            .set_id(ObjectRef::Id(35), PROP_BLEND_ANIM_ANIMATION_ID, ObjectRef::Id(25))
+            .set_unsigned(ObjectRef::Id(35), PROP_BLEND_ANIM_DIRECT_SOURCE, 1)
+            .set_number(ObjectRef::Id(35), PROP_BLEND_ANIM_DIRECT_MIX_VALUE, 100.0)
+            .create(36, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(32)), None)
+            .set_id(ObjectRef::Id(36), PROP_TRANSITION_STATE_TO_ID, ObjectRef::Id(33))
+            .play(37, ObjectRef::Id(30), &[Some(ObjectRef::Id(10))])
+            .create(40, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(40), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(40), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(40),
+                element: ObjectRef::Id(10),
+                from: ObjectRef::Id(1),
+                to: ObjectRef::Id(10),
+                anchor: ObjectRef::Id(10),
+                from_row_root: None,
+                to_row_root: None,
+            }]);
+        s2.apply_command_buffer(&b2.finish()).expect("blend setup");
+        s2.advance(0.016);
+        let w2 = s2.transforms.world(s2.resolve_ref(ObjectRef::Id(10)).unwrap());
+        assert!(
+            (w2[0] - 0.75).abs() < 1e-2,
+            "zero-weight BlendDirect child suppressed static scale lerp: got {}, expected 0.75",
+            w2[0]
+        );
+
+        // 3. KeyedSpringFlight moving from an unrotated parent to a 90°-rotated parent must
+        // smoothly interpolate orientation from 0° instead of snapping to 90° at takeoff!
+        let mut s3 = Scene::with_size(400.0, 400.0);
+        let mut b3 = NxcbBuilder::new();
+        b3.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::FLIGHT_KEY, 77)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .set_number(ObjectRef::Id(10), PROP_ROTATION, core::f32::consts::FRAC_PI_2)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0);
+        s3.apply_command_buffer(&b3.finish()).expect("keyed setup");
+        s3.advance(0.0);
+        let before = s3.snapshot_flight_keys();
+        // Reparent box 3 under rotated parent 10.
+        let mut mv = NxcbBuilder::new();
+        mv.move_element(ObjectRef::Id(3), ObjectRef::Id(10), None);
+        s3.apply_command_buffer(&mv.finish()).expect("keyed move");
+        s3.advance(0.0);
+        let started = s3.start_keyed_spring_flights(
+            &before,
+            InterpolatorDef::CubicEase {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 1.0,
+                y2: 1.0,
+            },
+            0.4,
+        );
+        assert_eq!(started, 1);
+        // Right at takeoff (dt=0): orientation must stay ~0°, NOT jump to 90°!
+        s3.advance(0.0);
+        let idx3 = s3.resolve_ref(ObjectRef::Id(3)).unwrap();
+        let w_k0 = s3.transforms.world(idx3);
+        let rot_k0 = w_k0[1].atan2(w_k0[0]).to_degrees();
+        assert!(
+            rot_k0.abs() < 1.0,
+            "keyed spring snapped to destination rotation at takeoff: {rot_k0} deg"
+        );
+        // Halfway (dt=0.2s): ~45°!
+        s3.advance(0.2);
+        let w_km = s3.transforms.world(idx3);
+        let rot_km = w_km[1].atan2(w_km[0]).to_degrees();
+        assert!(
+            (rot_km - 45.0).abs() < 1.5,
+            "keyed spring mid rotation={rot_km} deg, expected ~45 deg"
+        );
+
+        // 4. Reflected parent + live scale animation + static rotation: parent rot +170°,
+        // local rot -170° under Y-reflected parent yields world rot -20° (NOT +340°!).
+        // Also verifies changing endpoint origin (0.0 -> 0.5) reproduces exact takeoff at p=0.
+        let mut s4 = Scene::with_size(400.0, 400.0);
+        let mut b4 = NxcbBuilder::new();
+        b4.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_Y, -1.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .set_number(ObjectRef::Id(10), PROP_SCALE_Y, -1.0)
+            .set_number(ObjectRef::Id(10), PROP_ROTATION, 170.0_f32.to_radians())
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(12), PROP_ROTATION, (-170.0_f32).to_radians())
+            .create(13, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(14, 1039, Some(ObjectRef::Id(12)), None)
+            .set_number(ObjectRef::Id(14), PROP_COMPONENT_ORIGIN_X, 0.5)
+            .set_number(ObjectRef::Id(14), PROP_COMPONENT_ORIGIN_Y, 0.5)
+            .create(30, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_DURATION, 24)
+            .create(31, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(30)), None)
+            .set_unsigned(ObjectRef::Id(31), PROP_KEYED_OBJECT_ID, 0)
+            .create(32, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(ObjectRef::Id(32), PROP_KEYED_PROPERTY_KEY, u32::from(PROP_SCALE_X))
+            .create(33, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(33), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .create(34, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(34), PROP_KEYFRAME_FRAME, 24)
+            .set_unsigned(ObjectRef::Id(34), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(34), PROP_KEYFRAME_DOUBLE_VALUE, 0.8)
+            .play(35, ObjectRef::Id(30), &[Some(ObjectRef::Id(12))])
+            .create(40, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(40), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(40), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_PROGRESS, 0.0)
+            .set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(40),
+                element: ObjectRef::Id(12),
+                from: ObjectRef::Id(3),
+                to: ObjectRef::Id(12),
+                anchor: ObjectRef::Id(12),
+                from_row_root: Some(ObjectRef::Id(1)),
+                to_row_root: Some(ObjectRef::Id(10)),
+            }]);
+        s4.apply_command_buffer(&b4.finish()).expect("reflected live setup");
+        s4.advance(0.0);
+        let idx_f4 = s4.resolve_ref(ObjectRef::Id(3)).unwrap();
+        let idx_t4 = s4.resolve_ref(ObjectRef::Id(12)).unwrap();
+        let wf4 = s4.transforms.world(idx_f4);
+        let wt4_0 = s4.transforms.world(idx_t4);
+        assert!(
+            (wt4_0[4] - wf4[4]).abs() < 1e-2 && (wt4_0[5] - wf4[5]).abs() < 1e-2,
+            "changing endpoint origin displaced takeoff: got ({},{}), expected ({},{})",
+            wt4_0[4], wt4_0[5], wf4[4], wf4[5]
+        );
+        let mut mid4 = NxcbBuilder::new();
+        mid4.set_number(ObjectRef::Id(40), PROP_LIVE_FLIGHT_PROGRESS, 0.5);
+        s4.apply_command_buffer(&mid4.finish()).expect("reflected live mid");
+        s4.advance(0.2);
+        let wt4_m = s4.transforms.world(idx_t4);
+        let rot4_m = wt4_m[1].atan2(wt4_m[0]).to_degrees();
+        assert!(
+            (rot4_m - (-10.0)).abs() < 0.5,
+            "reflected parent live flight spun long way: got {rot4_m} deg, expected -10 deg"
+        );
+
+        // 5. Dynamic non-animated property write mid-flight (`Set` on scale_x while
+        // size override is held) updates destination smoothly and lands with zero snap.
+        let mut s5 = Scene::with_size(400.0, 400.0);
+        let mut b5 = NxcbBuilder::new();
+        b5.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_SCALE_X, 1.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .set_number(ObjectRef::Id(10), PROP_SCALE_X, 1.0)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 160.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.25)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(20),
+                element: ObjectRef::Id(10),
+                from: ObjectRef::Id(1),
+                to: ObjectRef::Id(10),
+                anchor: ObjectRef::Id(10),
+                from_row_root: None,
+                to_row_root: None,
+            }]);
+        s5.apply_command_buffer(&b5.finish()).expect("dyn prop setup");
+        s5.advance(0.016);
+        // Mid-flight ordinary write updates destination scale_x from 1.0 -> 0.6.
+        let mut dyn_write = NxcbBuilder::new();
+        dyn_write
+            .set_number(ObjectRef::Id(10), PROP_SCALE_X, 0.6)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 1.0);
+        s5.apply_command_buffer(&dyn_write.finish()).expect("dyn prop update");
+        s5.advance(0.016);
+        let w5_pre = s5.transforms.world(s5.resolve_ref(ObjectRef::Id(10)).unwrap());
+        assert!(
+            (w5_pre[0] - 0.6).abs() < 1e-3,
+            "mid-flight bound scale_x write ignored before landing: got {}, expected 0.6",
+            w5_pre[0]
+        );
+
+        // 6. Mid-flight animation activation on rotating top-left-origin box causes ZERO jump.
+        let mut s6 = Scene::with_size(400.0, 400.0);
+        let mut b6 = NxcbBuilder::new();
+        b6.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_ROTATION, 0.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), Some(ObjectRef::Id(1)))
+            .set_number(ObjectRef::Id(10), PROP_ROTATION, core::f32::consts::FRAC_PI_2)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(20),
+                element: ObjectRef::Id(10),
+                from: ObjectRef::Id(1),
+                to: ObjectRef::Id(10),
+                anchor: ObjectRef::Id(10),
+                from_row_root: None,
+                to_row_root: None,
+            }]);
+        s6.apply_command_buffer(&b6.finish()).expect("mid-act setup");
+        s6.advance(0.0);
+        let idx6 = s6.resolve_ref(ObjectRef::Id(10)).unwrap();
+        let w6_before = s6.transforms.world(idx6);
+        let mut act = NxcbBuilder::new();
+        act.create(30, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(30), PROP_ANIM_DURATION, 24)
+            .create(31, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(30)), None)
+            .set_unsigned(ObjectRef::Id(31), PROP_KEYED_OBJECT_ID, 0)
+            .create(32, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(ObjectRef::Id(32), PROP_KEYED_PROPERTY_KEY, u32::from(PROP_SCALE_X))
+            .create(33, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(33), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .play(35, ObjectRef::Id(30), &[Some(ObjectRef::Id(10))]);
+        s6.apply_command_buffer(&act.finish()).expect("mid-act play");
+        s6.advance(0.0);
+        let w6_after = s6.transforms.world(idx6);
+        for k in 0..6 {
+            assert!(
+                (w6_after[k] - w6_before[k]).abs() < 1e-3,
+                "mid-flight anim activation jumped world[{k}]: {} -> {}",
+                w6_before[k], w6_after[k]
+            );
+        }
+
+        // 7. Zero-sized container still animates its translation on KeyedSpringFlight.
+        let mut s7 = Scene::with_size(400.0, 400.0);
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b7 = NxcbBuilder::new();
+        b7.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_left_kind + 1, 10.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLIGHT_KEY, 99);
+        s7.apply_command_buffer(&b7.finish()).expect("zero setup");
+        s7.advance(0.0);
+        let before7 = s7.snapshot_flight_keys();
+        let mut mv7 = NxcbBuilder::new();
+        mv7.set_number(ObjectRef::Id(2), inset_left_kind + 1, 110.0);
+        s7.apply_command_buffer(&mv7.finish()).expect("zero move");
+        s7.advance(0.0);
+        let started7 = s7.start_keyed_spring_flights(
+            &before7,
+            InterpolatorDef::CubicEase {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 1.0,
+                y2: 1.0,
+            },
+            0.4,
+        );
+        assert_eq!(started7, 1);
+        s7.advance(0.2);
+        let w7_mid = s7.transforms.world(s7.resolve_ref(ObjectRef::Id(1)).unwrap());
+        assert!(
+            (w7_mid[4] - 60.0).abs() < 1.0,
+            "zero-sized box keyed spring skipped translation: tx={}, expected ~60.0",
+            w7_mid[4]
         );
     }
 

@@ -3061,9 +3061,18 @@ pub fn resolve_surface_shared_pairs(
         if used_lower_boxes.contains(&l.box_id) || used_upper_boxes.contains(&u.box_id) {
             continue;
         }
-        if let (Some(lp), Some(up)) = (l.rest_pose, u.rest_pose)
-            && lp == up
-        {
+        let same_transferable = matches!(
+            (&l.transferable, &u.transferable),
+            (Some((lc, _)), Some((uc, _))) if lc == uc
+        );
+        // Same-component `transferable` pairs always fly even when their root
+        // carries a dynamic or animated `scale`/`rotate`/`translate`, because
+        // `FlightTable` preserves live local transforms and `CarryEasing` eases
+        // numeric transform props smoothly across the flight. Non-transferable
+        // pairs with static poses also interpolate differing transforms cleanly.
+        let pose_compatible = same_transferable
+            || matches!((l.rest_pose, u.rest_pose), (Some(_), Some(_)));
+        if pose_compatible {
             used_lower_boxes.insert(l.box_id);
             used_upper_boxes.insert(u.box_id);
             candidates.push((l, u));

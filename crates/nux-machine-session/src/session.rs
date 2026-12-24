@@ -22835,4 +22835,249 @@ component Home
             "reply-only exit guard (`when m != none`) must not mark AfterMoment(100) send as server-read-affecting"
         );
     }
+
+    #[test]
+    fn univ_8921_transferable_root_dynamic_scale_eases_through_custom_flight_without_pop_or_snap() {
+        const SRC: &str = r##"routes nav
+  feed "/"
+  favs "/favs"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("feed"))
+  action to_favs
+    nav = push(nav, path("favs"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "feed"
+        Feed(next=to_favs) presentation="cover"
+      if e.name == "favs"
+        Favs presentation="custom" presentation-timing="400ms linear"
+
+component Crumb transferable
+  props
+    zoom: number
+  view
+    stack id="crumb_root" width=300 height=280 scale=(zoom == 1 ? 1 : zoom > 0.7 ? 0.9 : 0.56) background-color="#e28743"
+      box width=60 height=60 background-color="#ffffff"
+
+component Feed
+  props
+    next: action
+  view
+    column width=390 height=844 align-items="center"
+      Crumb(zoom=0.8) shared-element="crumb"
+      button id="go" press=next
+        text "Next"
+
+component Favs
+  view
+    column width=390 height=844 align-items="center"
+      box height=120
+      Crumb(zoom=0.5) shared-element="crumb"
+"##;
+        fn apply_ops(scene: &mut nux_engine::Scene, ops: &[Operation], label: &str) {
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    Operation::Commands { buffer, .. } => {
+                        scene.apply_command_buffer(buffer).unwrap_or_else(|err| {
+                            panic!("{label}: batch #{idx} rejected: {err:?}")
+                        });
+                    }
+                    Operation::SetCreated { id, property, value, .. } => {
+                        let mut b = nux_engine::NxcbBuilder::new();
+                        let target = nux_engine::ObjectRef::Id(*id);
+                        match value {
+                            primer_plan::property::Written::Number(v) => {
+                                b.set_number(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Unsigned(v) => {
+                                b.set_unsigned(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Bool(v) => {
+                                b.set_bool(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Color(v) => {
+                                b.set_color(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Text(s) => {
+                                b.set_text(target, *property, s);
+                            }
+                        }
+                        scene.apply_command_buffer(&b.finish()).unwrap_or_else(|err| {
+                            panic!("{label}: SetCreated #{idx} rejected: {err:?}")
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let files = [("main.pr", SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-8921", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        let mut engine = nux_engine::Scene::with_size(390.0, 844.0);
+
+        s.delivery().unwrap().start("opened", 100).unwrap();
+        let feed = s.presented(0).unwrap().presentation;
+        let mut ops = Vec::new();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "initial");
+        engine.advance(0.0);
+
+        // Locate the transferable Crumb root node created under Feed.
+        let crumb_comp = s
+            .plan
+            .tables()
+            .components
+            .iter()
+            .enumerate()
+            .find_map(|(i, _)| names.object(ComponentId(i as u32), "crumb_root").map(|_| ComponentId(i as u32)))
+            .expect("Crumb component");
+        let crumb_base = s
+            .device()
+            .alive
+            .view
+            .of(Instance(feed.instance))
+            .unwrap()
+            .nested
+            .iter()
+            .find_map(|n| n.state.made_with)
+            .expect("Crumb nested made_with");
+        let crumb_obj = names.object(crumb_comp, "crumb_root").expect("crumb_root");
+        let crumb_el = s
+            .plan
+            .instance_content(crumb_comp)
+            .iter()
+            .copied()
+            .find(|&el| {
+                s.plan
+                    .tables()
+                    .element_objects_of(el)
+                    .is_some_and(|objs| objs.first().and_then(|o| o.object) == Some(crumb_obj))
+            })
+            .expect("crumb_root element");
+        let crumb_id = crumb_base + s.plan.instance_place(crumb_el).unwrap();
+        let crumb_node = engine
+            .resolve_ref(nux_engine::ObjectRef::Id(crumb_id))
+            .expect("crumb_root node in engine");
+        let w_rest_feed = engine.transforms.world(crumb_node);
+        assert!(
+            (w_rest_feed[0] - 0.9).abs() < 1e-3,
+            "Feed resting scale={}, expected 0.9",
+            w_rest_feed[0]
+        );
+
+        // Tap "go" to push Favs (`presentation="custom" presentation-timing="400ms linear"`).
+        let feed_comp = s.plan.tables().stack_routes[0].component;
+        let go_btn = univ_8368_created_id(&s, &names, feed, feed_comp, "go");
+        s.delivery()
+            .unwrap()
+            .scene_press(feed, PressTarget::Created(go_btn), &[], 1_000)
+            .unwrap();
+        let favs = s.presented(1).unwrap().presentation;
+
+        // Entering + takeoff (`row_begun`): CarryEasing + BeginFlights start at t = 1_000ms.
+        assert_eq!(s.write_phase(favs, Phase::Entering), Ok(true));
+        ops.clear();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "mount_favs");
+        engine.advance(0.0);
+
+        s.delivery().unwrap().row_begun(favs, 1_000).unwrap();
+        ops.clear();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "takeoff");
+        engine.advance(0.0);
+
+        let w_takeoff = engine.transforms.world(crumb_node);
+        assert!(
+            (w_takeoff[0] - 0.9).abs() < 0.03,
+            "takeoff scale={}, expected ~0.9 (popped to 1.0!)",
+            w_takeoff[0]
+        );
+        let r_takeoff = engine
+            .layout
+            .solved_rect(nux_engine::BoxId(engine.tree.payload(crumb_node)));
+        assert!(
+            (r_takeoff.width - 300.0).abs() < 0.5 && (r_takeoff.height - 280.0).abs() < 0.5,
+            "layout size must remain unscaled 300x280 during takeoff, got {}x{}",
+            r_takeoff.width,
+            r_takeoff.height
+        );
+
+        // Mid-flight (t = 1_200ms = 50% of 400ms): scale eases smoothly near 0.73.
+        s.set_now(1_200);
+        ops.clear();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "mid_flight");
+        engine.advance(0.2);
+        let w_mid = engine.transforms.world(crumb_node);
+        assert!(
+            w_mid[0] > 0.65 && w_mid[0] < 0.82,
+            "mid-flight scale={}, expected ~0.73 (flew at 1.0!)",
+            w_mid[0]
+        );
+
+        // Pre-landing (t = 1_400ms = 100%): reaches ~0.56 before EndFlights.
+        s.set_now(1_400);
+        ops.clear();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "pre_land");
+        engine.advance(0.2);
+        let w_pre_land = engine.transforms.world(crumb_node);
+        assert!(
+            (w_pre_land[0] - 0.56).abs() < 0.03,
+            "pre-landing scale={}, expected ~0.56",
+            w_pre_land[0]
+        );
+
+        // Settle (`Phase::Idle` -> `EndFlights`): must land with zero snap!
+        assert_eq!(s.write_phase(favs, Phase::Idle), Ok(true));
+        ops.clear();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "settle");
+        engine.advance(0.016);
+        let w_settled = engine.transforms.world(crumb_node);
+        assert!(
+            (w_settled[0] - 0.56).abs() < 1e-3 && (w_settled[0] - w_pre_land[0]).abs() < 0.03,
+            "settled scale={}, pre_land={}, expected ~0.56 with zero landing snap",
+            w_settled[0],
+            w_pre_land[0]
+        );
+    }
 }

@@ -79,6 +79,24 @@ pub const PROP_KEYFRAME_HAPTIC_DURATION_MS: u16 = 60055;
 pub const PROP_KEYFRAME_HAPTIC_INTENSITY: u16 = 60056;
 pub const PROP_TRANSITION_IS_HOLD: u16 = 60023;
 
+pub const TRANSFORM_CHAN_X: u8 = 1 << 0;
+pub const TRANSFORM_CHAN_Y: u8 = 1 << 1;
+pub const TRANSFORM_CHAN_ROTATION: u8 = 1 << 2;
+pub const TRANSFORM_CHAN_SCALE_X: u8 = 1 << 3;
+pub const TRANSFORM_CHAN_SCALE_Y: u8 = 1 << 4;
+
+#[inline]
+fn transform_channel_bit(property_key: u16) -> u8 {
+    match property_key {
+        crate::scene::PROP_NODE_X | crate::scene::PROP_NODE_X_ALT => TRANSFORM_CHAN_X,
+        crate::scene::PROP_NODE_Y | crate::scene::PROP_NODE_Y_ALT => TRANSFORM_CHAN_Y,
+        crate::scene::PROP_ROTATION => TRANSFORM_CHAN_ROTATION,
+        crate::scene::PROP_SCALE_X => TRANSFORM_CHAN_SCALE_X,
+        crate::scene::PROP_SCALE_Y => TRANSFORM_CHAN_SCALE_Y,
+        _ => 0,
+    }
+}
+
 /// Schema property keys for animations & keyframes.
 pub const PROP_KEYED_OBJECT_ID: u16 = 51;
 pub const PROP_KEYED_PROPERTY_KEY: u16 = 53;
@@ -1139,6 +1157,170 @@ impl MotionTable {
                 };
                 if let Some(&end_val) = anim.kf_f32.get(end_idx) {
                     upsert(track.property_key, end_val);
+                }
+            }
+        }
+    }
+
+    /// Populate `out` with a per-node bitmask (`TRANSFORM_CHAN_*`) of local
+    /// transform channels (`x`, `y`, `rotation`, `scale_x`, `scale_y`) currently
+    /// driven by an active animation, contributing state-machine blend child,
+    /// follow, or property transition in one O(M) pass.
+    pub(crate) fn collect_active_transform_channels(&self, out: &mut CompactU64HashMap<NodeIdx, u8>) {
+        out.clear();
+        let mut mark = |target: NodeIdx, bit: u8| {
+            if bit != 0 {
+                let prev = out.get(&target).copied().unwrap_or(0);
+                out.insert(target, prev | bit);
+            }
+        };
+        for rt in &self.running_prop_transitions {
+            mark(rt.target, transform_channel_bit(rt.property));
+        }
+        for t in &self.transitions {
+            mark(t.target, transform_channel_bit(t.property));
+        }
+        let mut scan_anim = |anim: &AnimationDef, targets: &[Option<NodeIdx>]| {
+            if !anim.compiled {
+                return;
+            }
+            for track in &anim.tracks {
+                if track.kind != TrackKind::Number || track.range.start >= track.range.end {
+                    continue;
+                }
+                let bit = transform_channel_bit(track.property_key);
+                if bit != 0
+                    && let Some(Some(t)) = targets.get(track.slot as usize)
+                {
+                    mark(*t, bit);
+                }
+            }
+        };
+        for pm in &self.playing {
+            if !pm.alive || pm.asleep {
+                continue;
+            }
+            match &pm.kind {
+                PlayingKind::Animation {
+                    def_idx,
+                    finished,
+                    exit_element,
+                    ..
+                } => {
+                    if *finished || exit_element.is_some() {
+                        continue;
+                    }
+                    if let Some(anim) = self.animations.get(*def_idx) {
+                        scan_anim(anim, &pm.targets);
+                    }
+                }
+                PlayingKind::Follow {
+                    def_idx, source, ..
+                } => {
+                    if source.is_none() {
+                        continue;
+                    }
+                    if let Some(anim) = self.animations.get(*def_idx) {
+                        scan_anim(anim, &pm.targets);
+                    }
+                }
+                PlayingKind::StateMachine { layers, inputs, .. } => {
+                    for layer in layers {
+                        for state_opt in [layer.from_state.map(|(s, _)| s), layer.current_state] {
+                            let Some(sid) = state_opt else { continue };
+                            let Some(st) = self.sm_states.get(sid) else {
+                                continue;
+                            };
+                            match &st.kind {
+                                SmStateKind::Animation(aidx) => {
+                                    if let Some(anim) = self.animations.get(*aidx as usize) {
+                                        scan_anim(anim, &pm.targets);
+                                    }
+                                }
+                                SmStateKind::Blend1D {
+                                    input_idx, anims, ..
+                                } => {
+                                    if anims.is_empty() {
+                                        continue;
+                                    }
+                                    let input_val = input_idx
+                                        .and_then(|idx| inputs.get(idx))
+                                        .map_or(0.0, |v| match *v {
+                                            SmInputValue::Number(n) if n.is_finite() => n,
+                                            _ => 0.0,
+                                        });
+                                    if anims.len() == 1 || input_val <= anims[0].value {
+                                        if let Some(anim) =
+                                            self.animations.get(anims[0].anim_idx as usize)
+                                        {
+                                            scan_anim(anim, &pm.targets);
+                                        }
+                                    } else {
+                                        let last = anims.len() - 1;
+                                        if input_val >= anims[last].value {
+                                            if let Some(anim) =
+                                                self.animations.get(anims[last].anim_idx as usize)
+                                            {
+                                                scan_anim(anim, &pm.targets);
+                                            }
+                                        } else {
+                                            let hi = anims.partition_point(|a| a.value < input_val);
+                                            let lo = hi.saturating_sub(1);
+                                            let denom = anims[hi].value - anims[lo].value;
+                                            if denom.abs() <= 1e-6
+                                                || (input_val - anims[hi].value).abs() <= 1e-6
+                                            {
+                                                if let Some(anim) = self
+                                                    .animations
+                                                    .get(anims[hi].anim_idx as usize)
+                                                {
+                                                    scan_anim(anim, &pm.targets);
+                                                }
+                                            } else {
+                                                if let Some(anim) = self
+                                                    .animations
+                                                    .get(anims[lo].anim_idx as usize)
+                                                {
+                                                    scan_anim(anim, &pm.targets);
+                                                }
+                                                if let Some(anim) = self
+                                                    .animations
+                                                    .get(anims[hi].anim_idx as usize)
+                                                {
+                                                    scan_anim(anim, &pm.targets);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                SmStateKind::BlendDirect { anims } => {
+                                    for ba in anims {
+                                        let raw_weight = if ba.source == 1 {
+                                            ba.mix_value / 100.0
+                                        } else {
+                                            ba.input_idx
+                                                .and_then(|idx| inputs.get(idx))
+                                                .map_or(0.0, |v| match *v {
+                                                    SmInputValue::Number(n) if n.is_finite() => {
+                                                        n / 100.0
+                                                    }
+                                                    _ => 0.0,
+                                                })
+                                        };
+                                        if raw_weight.clamp(0.0, 1.0) <= 0.0 {
+                                            continue;
+                                        }
+                                        if let Some(anim) =
+                                            self.animations.get(ba.anim_idx as usize)
+                                        {
+                                            scan_anim(anim, &pm.targets);
+                                        }
+                                    }
+                                }
+                                SmStateKind::Entry | SmStateKind::Exit | SmStateKind::Any => {}
+                            }
+                        }
+                    }
                 }
             }
         }
