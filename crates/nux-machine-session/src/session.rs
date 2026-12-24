@@ -5082,19 +5082,19 @@ impl Session {
                 let v0 = raw_v.clamp(-MAX_RELEASE_VELOCITY, MAX_RELEASE_VELOCITY);
                 let (omega0, zeta) = spring_params_from_curve(back.timing.curve);
                 let cur_cover = back.cover_progress_at(cur_p, self.now);
+                let mut anchor_p = cur_p;
                 let rest_ms = if back.reduce_motion {
                     0
                 } else {
                     let mut rest_s = spring_ivp_rest_time(omega0, zeta, x0, v0);
-                    let needs_separate_cover_settle = (cur_cover - cur_p).abs() > 1e-6
-                        && ((commit && cur_p <= 1e-6) || (!commit && (1.0 - cur_p) <= 1e-6));
-                    if needs_separate_cover_settle {
-                        let cover_x0 = f64::from(cur_cover) - f64::from(target);
-                        rest_s = rest_s.max(spring_ivp_rest_time(omega0, zeta, cover_x0, 0.0));
+                    let cover_disp = f64::from(cur_cover) - f64::from(target);
+                    if (cur_cover - cur_p).abs() > 1e-6 && rest_s <= 1e-6 && cover_disp.abs() > 1e-3 {
+                        anchor_p = target;
+                        rest_s = spring_ivp_rest_time(omega0, zeta, cover_disp, 0.0);
                     }
                     (rest_s * 1000.0).ceil().max(0.0) as u64
                 };
-                back.initial_progress = cur_p;
+                back.initial_progress = anchor_p;
                 back.cover_start = cur_cover;
                 back.clock = PresentationClock::SpringSettling {
                     target,
@@ -25794,6 +25794,7 @@ keyframes fade_cover
 
 component App
   state show_b = false
+  state show_a = true
   on opened
     open_home
   action open_home
@@ -25809,7 +25810,7 @@ component App
   view
     for e in stack(nav) key=e.id
       if e.name == "home"
-        Home(show_b=show_b, next=open_mid, toggle=toggle_b) presentation="cover"
+        Home(show_a=show_a, show_b=show_b, next=open_mid, toggle=toggle_b) presentation="cover"
       if e.name == "mid"
         Mid(next=open_top, back=go_back, toggle=toggle_b) presentation="fade" presentation-timing="200ms linear"
       if e.name == "top"
@@ -25817,18 +25818,20 @@ component App
 
 component Home
   props
+    show_a: boolean
     show_b: boolean
     next: action
     toggle: action
   view
     if show_b
       box id="root_b" width=10 height=10
-    column id="root_a" width=390 height=844
-      box id="home_copy" width=100 height=40 animation="fade_cover linear" animation-timeline="-primer-presentation-cover"
-      button id="go_mid" press=next
-        text "Mid"
-      button id="toggle_home" press=toggle
-        text "Toggle"
+    if show_a
+      column id="root_a" width=390 height=844
+        box id="home_copy" width=100 height=40 animation="fade_cover linear" animation-timeline="-primer-presentation-cover"
+        button id="go_mid" press=next
+          text "Mid"
+        button id="toggle_home" press=toggle
+          text "Toggle"
 
 component Mid
   props
@@ -25883,7 +25886,21 @@ component Top
         let r14_home_comp = r14.plan.tables().stack_routes[0].component;
         let r14_mid_comp = r14.plan.tables().stack_routes[1].component;
         let r14_top_comp = r14.plan.tables().stack_routes[2].component;
-        let go_mid = univ_8368_created_id(&r14, &r14_names, r14_home, r14_home_comp, "go_mid");
+        let r14_home_region_a = &r14_plan.tables().regions_of(r14_home_comp).unwrap()[1];
+        let r14_home_arm_a = r14_home_region_a.arms.nth(0).expect("show_a arm");
+        let r14_home_arm_el = |obj_name: &str| -> primer_plan::ElementId {
+            let obj = r14_names.object(r14_home_comp, obj_name).expect(obj_name);
+            r14_plan
+                .arm_content(r14_home_arm_a)
+                .iter()
+                .copied()
+                .find(|&el| r14_plan.tables().element_objects_of(el).is_some_and(|objs| objs.first().and_then(|o| o.object) == Some(obj)))
+                .expect("arm_a element")
+        };
+        let r14_home_base_a = r14.device.alive.view.of(Instance(r14_home.instance)).unwrap().state.as_ref().unwrap().made[1].expect("root_a base");
+        let go_mid = r14_home_base_a + r14_plan.element_place(r14_home_arm_el("go_mid")).unwrap().1;
+        let src_a_primary = surface_presentation_source_id(&r14.plan, r14_home_comp, r14.device.alive.view.of(Instance(r14_home.instance)).unwrap()).expect("src_a_primary");
+        let src_a_peer = surface_presentation_source_id(&r14.plan, r14_home_comp, r14.peers.get(&r14_peer).unwrap().view.of(Instance(r14_home.instance)).unwrap()).expect("src_a_peer");
 
         // Push Mid (presentation="fade" with cover opacity follow on its own root!).
         r14.delivery().unwrap().scene_press(r14_home, PressTarget::Created(go_mid), &[], 200).unwrap();
@@ -25959,6 +25976,10 @@ component Top
         r14_p_ops.clear();
         r14.peer_round(r14_peer, r14_home, true, &[], &mut |op| { r14_p_ops.push(op.clone()); true }).unwrap();
         apply_ops(&mut r14_peer_engine, &r14_p_ops, "r14_peer_mount_root_b_covered");
+        let src_b_primary = surface_presentation_source_id(&r14.plan, r14_home_comp, r14.device.alive.view.of(Instance(r14_home.instance)).unwrap()).expect("src_b_primary");
+        let src_b_peer = surface_presentation_source_id(&r14.plan, r14_home_comp, r14.peers.get(&r14_peer).unwrap().view.of(Instance(r14_home.instance)).unwrap()).expect("src_b_peer");
+        assert_ne!(src_b_primary, src_a_primary, "mounting earlier conditional root_b must switch primary presentation source");
+        assert_ne!(src_b_peer, src_a_peer, "mounting earlier conditional root_b must switch peer presentation source");
 
         // Exit Mid (fade out + uncover Home while `root_b` is primary!).
         let mid_back = univ_8368_created_id(&r14, &r14_names, r14_mid, r14_mid_comp, "mid_back");
@@ -25986,13 +26007,15 @@ component Top
         // Now drop `root_b` while Home is uncovered (`cover_progress == 0.0`): `root_a`
         // becomes primary again and MUST be reset from stale `1.0` back to `0.0` on BOTH
         // primary and Duo peer!
-        let toggle_home = univ_8368_created_id(&r14, &r14_names, r14_home, r14_home_comp, "toggle_home");
+        let toggle_home = r14_home_base_a + r14_plan.element_place(r14_home_arm_el("toggle_home")).unwrap().1;
         r14.delivery().unwrap().scene_press(r14_home, PressTarget::Created(toggle_home), &[], 1_100).unwrap();
         r14_ops.clear();
         r14.round(r14_home, true, &[], &mut |op| { r14_ops.push(op.clone()); true }).unwrap();
         apply_ops(&mut r14_engine, &r14_ops, "r14_drop_root_b");
         r14_engine.advance(0.016);
-        let home_copy_id = univ_8368_created_id(&r14, &r14_names, r14_home, r14_home_comp, "home_copy");
+        let src_after_primary = surface_presentation_source_id(&r14.plan, r14_home_comp, r14.device.alive.view.of(Instance(r14_home.instance)).unwrap()).expect("src_after_primary");
+        assert_eq!(src_after_primary, src_a_primary, "dropping root_b must return primary source to still-live root_a");
+        let home_copy_id = r14_home_base_a + r14_plan.element_place(r14_home_arm_el("home_copy")).unwrap().1;
         let home_copy_idx = r14_engine.resolve_ref(nux_engine::ObjectRef::Id(home_copy_id)).expect("home_copy");
         assert!(
             (r14_engine.transforms.render_opacity(home_copy_idx) - 1.0).abs() < 0.05,
@@ -26004,15 +26027,22 @@ component Top
         apply_ops(&mut r14_peer_engine, &r14_p_ops, "r14_peer_drop_root_b");
         r14_peer_engine.advance(0.016);
         let peer_home_iv = r14.peers.get(&r14_peer).unwrap().view.of(Instance(r14_home.instance)).unwrap();
-        let peer_base = peer_home_iv.state.as_ref().unwrap().made_with.expect("peer_base");
-        let home_copy_obj = r14_names.object(r14_home_comp, "home_copy").expect("home_copy_obj");
-        let home_copy_el = r14_plan
-            .instance_content(r14_home_comp)
-            .iter()
-            .copied()
-            .find(|&el| r14_plan.tables().element_objects_of(el).is_some_and(|objs| objs.first().and_then(|o| o.object) == Some(home_copy_obj)))
-            .expect("home_copy_el");
-        let peer_copy_id = peer_base + r14_plan.instance_place(home_copy_el).unwrap();
+        let src_after_peer = surface_presentation_source_id(&r14.plan, r14_home_comp, peer_home_iv).expect("src_after_peer");
+        assert_ne!(src_after_peer, src_b_peer, "dropping root_b must switch peer presentation source away from root_b");
+        assert!(
+            r14_p_ops.iter().any(|op| matches!(
+                op,
+                Operation::SetCreated {
+                    id,
+                    property: nux_scene_driver::PROP_PRESENTATION_COVER_PROGRESS,
+                    value: primer_plan::property::Written::Number(v),
+                    ..
+                } if *id == src_after_peer && v.abs() < 1e-3
+            )),
+            "peer must emit explicit PROP_PRESENTATION_COVER_PROGRESS=0.0 reset onto re-selected root_a ({src_after_peer})"
+        );
+        let peer_base_a = peer_home_iv.state.as_ref().unwrap().made[1].expect("peer_base_a");
+        let peer_copy_id = peer_base_a + r14_plan.element_place(r14_home_arm_el("home_copy")).unwrap().1;
         let peer_copy_idx = r14_peer_engine.resolve_ref(nux_engine::ObjectRef::Id(peer_copy_id)).expect("peer_copy");
         assert!(
             (r14_peer_engine.transforms.render_opacity(peer_copy_idx) - 1.0).abs() < 0.05,
