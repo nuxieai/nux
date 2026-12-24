@@ -782,7 +782,8 @@ fn element_named<'p>(meter: &Meter, program: &'p Checked, element: &'p ElementDe
     let tag = element.tag.text.as_str();
     let (flies, size, kind) = match tag {
         words::TEXT => (written_words(meter, element), SizeKind::Text, CopyKind::Other),
-        words::SYMBOL | words::SVG => (true, SizeKind::Icon, CopyKind::Other),
+        words::SYMBOL => (true, SizeKind::Icon, CopyKind::Other),
+        words::SVG => (true, if element.svg.as_ref().is_some_and(|svg| svg.responsive) { SizeKind::Other } else { SizeKind::Icon }, CopyKind::Other),
         words::IMAGE | words::VIDEO | crate::library::CANVAS | crate::library::SCENE3D | words::INPUT | words::TOGGLE | words::SLIDER | words::SELECT | words::OPTION | words::PROGRESS => (true, SizeKind::Other, CopyKind::Other),
         // A box with words of its own is no box to the rule.
         _ if element.content.is_some() => (true, SizeKind::Other, CopyKind::Other),

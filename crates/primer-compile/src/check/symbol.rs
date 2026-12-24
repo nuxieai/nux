@@ -21,7 +21,7 @@ use super::Checker;
 use super::types::is_poison;
 use super::near::{Pick, What};
 use crate::checked::{AttributeDecl, Expr, ExprKind, Shown, Symbol, SymbolContour, SymbolShape};
-use crate::refusals::{self as ids, Edit, Raised, Remedy, Written};
+use crate::refusals::{self as ids, Remedy, Written};
 use crate::symbols::{SymbolName, symbol_name};
 use crate::syntax::{self as syn, Span};
 use crate::words;
@@ -234,10 +234,11 @@ impl<'a> Checker<'a> {
             let other = if across_held == Some(side) { down_held.is_some() } else { across_held.is_some() };
             // An `svg` with neither side written is refused (`svg.size`),
             // so taking its only side off is no way to follow the fix.
-            let (drawing, then, by) = match sizing {
-                Sizing::Symbol => ("icon", Some(if other { "keeps its own size" } else { "stays 24 points" }), Written::SymbolPadding),
-                Sizing::Svg => ("drawing", other.then_some("follows its other side"), Written::SvgPadding),
+            let (drawing, then) = match sizing {
+                Sizing::Symbol => ("icon", Some(if other { "keeps its own size" } else { "stays 24 points" })),
+                Sizing::Svg => ("drawing", other.then_some("follows its other side")),
             };
+            let by = Written::SymbolPadding;
             let (message, fix) = match then {
                 Some(then) => (
                     format!(
@@ -284,32 +285,11 @@ impl<'a> Checker<'a> {
 
     /// A drawing of `view`'s shape in its box, its sides and their limits
     /// known or not written, and its padding and border on a side written,
-    /// or limited, known. An `svg` with neither side written, or with no
-    /// `viewBox` and one side, is refused at its tag (`svg.size`).
-    fn drawing_boxed(&mut self, file: usize, element: &syn::Element, sizing: Sizing, view: Option<(f64, f64)>, attributes: &[AttributeDecl], limits: &Limits) -> Option<Fitted> {
-        if sizing == Sizing::Svg && (limits.width.is_none() || limits.height.is_none()) {
-            let at = element.tag.span;
-            match view {
-                Some((across, _)) if limits.width.is_none() && limits.height.is_none() => {
-                    let side = spelled(across);
-                    let message = format!("This `{}` has no `width` or `height`, and its drawing is fitted to the side written.", words::SVG);
-                    let fix = Remedy::written(Written::SvgUnsized, format!("Write `width={side}`, the `viewBox`'s own width, or the width it shows at."));
-                    let write = Some(Edit { at: syn::along(at.end, 0), text: format!(" width={side}") });
-                    self.raise(Raised { write, ..Raised::new(file, at, ids::SVG_SIZE, message, fix) });
-                    return None;
-                }
-                Some(_) => {}
-                None => {
-                    let (across, down) = (limits.width.unwrap_or(300.0), limits.height.unwrap_or(150.0));
-                    let message = format!("This `{}` has no `viewBox`, so both its `width` and `height` are its drawing's numbers.", words::SVG);
-                    let fix = Remedy::written(
-                        Written::SvgNoViewBox,
-                        format!("Write the `viewBox`, as `viewBox=\"0 0 {} {}\"`, or write both `width` and `height`.", spelled(across), spelled(down)),
-                    );
-                    self.refuse(file, at, ids::SVG_SIZE, message, fix);
-                    return None;
-                }
-            }
+    /// or limited, known. (`svg_decl` validates `svg.size` upfront before
+    /// calling `drawing_sized` for statically-sized `svg`s.)
+    fn drawing_boxed(&mut self, _file: usize, _element: &syn::Element, sizing: Sizing, view: Option<(f64, f64)>, attributes: &[AttributeDecl], limits: &Limits) -> Option<Fitted> {
+        if sizing == Sizing::Svg && view.is_none() && (limits.width.is_none() || limits.height.is_none()) {
+            return None;
         }
         // With no `viewBox`, both sides are written: the drawing's shape is
         // its box's.

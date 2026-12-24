@@ -76,3 +76,22 @@ pub const DATA_ATTR_KIND_STRING: u32 = 0;
 pub const DATA_ATTR_KIND_NUMBER: u32 = 1;
 pub const DATA_ATTR_KIND_BOOL: u32 = 2;
 pub const DATA_ATTR_KIND_VALUE: u32 = 3;
+
+/// Runtime SVG `viewBox` + `preserveAspectRatio` metadata attached on the
+/// `<svg>` drawing's root `NodeBase` (type key `2`) so `nux-engine` can fit
+/// responsive `<svg>`s to their solved content box every layout pass and
+/// `primer-web-dom` can emit exact `viewBox` / `preserveAspectRatio` attributes
+/// (UNIV-7324).
+pub const PROP_SVG_VIEWBOX_X: u16 = 64050;
+pub const PROP_SVG_VIEWBOX_Y: u16 = 64051;
+pub const PROP_SVG_VIEWBOX_W: u16 = 64052;
+pub const PROP_SVG_VIEWBOX_H: u16 = 64053;
+/// `0` = Meet (default), `1` = Slice, `2` = Fill (`preserveAspectRatio="none"`).
+pub const PROP_SVG_FIT_MODE: u16 = 64054;
+/// Normalized alignment in `[0.0, 1.0]` (`0.0` = Min, `0.5` = Mid, `1.0` = Max).
+pub const PROP_SVG_ALIGN_X: u16 = 64055;
+pub const PROP_SVG_ALIGN_Y: u16 = 64056;
+
+pub const SVG_FIT_MODE_MEET: u32 = 0;
+pub const SVG_FIT_MODE_SLICE: u32 = 1;
+pub const SVG_FIT_MODE_FILL: u32 = 2;

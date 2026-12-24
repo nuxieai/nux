@@ -67,8 +67,54 @@ use crate::video::{VideoAdvanceStats, VideoAssetEntry, VideoTable};
 
 /// Schema type key for `Artboard`.
 pub const TYPE_ARTBOARD: u16 = 1;
+/// Schema type key for `Node` (`NodeBase`).
+pub const TYPE_NODE: u16 = 2;
 /// Schema type key for `LayoutComponent`.
 pub const TYPE_LAYOUT_COMPONENT: u16 = 409;
+
+/// Runtime SVG `viewBox` + `preserveAspectRatio` metadata on an `<svg>`'s
+/// root `NodeBase` (`TYPE_NODE = 2`), mirrored from `primer_plan::property::app_keys`
+/// (UNIV-7324).
+pub const PROP_SVG_VIEWBOX_X: u16 = 64050;
+pub const PROP_SVG_VIEWBOX_Y: u16 = 64051;
+pub const PROP_SVG_VIEWBOX_W: u16 = 64052;
+pub const PROP_SVG_VIEWBOX_H: u16 = 64053;
+/// `0` = Meet (default), `1` = Slice, `2` = Fill (`preserveAspectRatio="none"`).
+pub const PROP_SVG_FIT_MODE: u16 = 64054;
+/// Normalized alignment in `[0.0, 1.0]` (`0.0` = Min, `0.5` = Mid, `1.0` = Max).
+pub const PROP_SVG_ALIGN_X: u16 = 64055;
+pub const PROP_SVG_ALIGN_Y: u16 = 64056;
+
+pub const SVG_FIT_MODE_MEET: u32 = 0;
+pub const SVG_FIT_MODE_SLICE: u32 = 1;
+pub const SVG_FIT_MODE_FILL: u32 = 2;
+
+/// Stored SVG `viewBox` + `preserveAspectRatio` parameters for a `NodeBase`
+/// fitted to its parent `LayoutComponent`'s solved content box every layout pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SvgViewBoxFit {
+    vb_x: f32,
+    vb_y: f32,
+    vb_w: f32,
+    vb_h: f32,
+    mode: u32,
+    align_x: f32,
+    align_y: f32,
+}
+
+impl Default for SvgViewBoxFit {
+    fn default() -> Self {
+        Self {
+            vb_x: 0.0,
+            vb_y: 0.0,
+            vb_w: 0.0,
+            vb_h: 0.0,
+            mode: SVG_FIT_MODE_MEET,
+            align_x: 0.5,
+            align_y: 0.5,
+        }
+    }
+}
 
 /// High-bit tag distinguishing 2D script event slot payloads from `<scene3d>` event slot payloads.
 const SCRIPT_EVENT_SLOT_TAG: u32 = 0x8000_0000;
@@ -560,6 +606,30 @@ pub(crate) fn validate_property_value(
             };
         }
     }
+    if tk == TYPE_NODE {
+        if matches!(
+            property,
+            PROP_SVG_VIEWBOX_X
+                | PROP_SVG_VIEWBOX_Y
+                | PROP_SVG_VIEWBOX_W
+                | PROP_SVG_VIEWBOX_H
+                | PROP_SVG_ALIGN_X
+                | PROP_SVG_ALIGN_Y
+        ) {
+            return if matches!(value, BorrowedValue::Number(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if property == PROP_SVG_FIT_MODE {
+            return if matches!(value, BorrowedValue::Unsigned(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+    }
     let Some(meta) = crate::schema_table::property_meta_in_hierarchy(tk, property) else {
         return Err(BatchProblem::PropertyNotOnKind { kind: tk, property });
     };
@@ -705,6 +775,8 @@ pub struct Scene {
     follow_sources: CompactFastU64HashMap<NodeIdx, (f32, f32, f32, f32)>,
     /// Per-route presentation progress (`0.0` away -> `1.0` resting on top), keyed by route root `NodeIdx`.
     presentation_progress: CompactFastU64U32Map<NodeIdx, f32>,
+    /// Runtime SVG `viewBox` + `preserveAspectRatio` metadata keyed by drawing root `NodeIdx` (`NodeBase`).
+    svg_viewbox_fits: CompactFastU64HashMap<NodeIdx, SvgViewBoxFit>,
     /// Sparse component names (`Component.name`, key 4) keyed by `NodeIdx`.
     node_names: CompactFastU64HashMap<NodeIdx, String>,
     walk_scratch: Vec<(NodeIdx, bool, bool)>,
@@ -843,6 +915,7 @@ impl Scene {
             next_internal_motion_id: 1u64 << 62,
             follow_sources: CompactFastU64HashMap::new(),
             presentation_progress: CompactFastU64U32Map::new(),
+            svg_viewbox_fits: CompactFastU64HashMap::new(),
             node_names: CompactFastU64HashMap::new(),
             walk_scratch: Vec::new(),
             retire_scratch: Vec::new(),
@@ -1504,6 +1577,104 @@ impl Scene {
         any_resized
     }
 
+    fn sync_svg_viewbox_fits(&mut self) {
+        if self.svg_viewbox_fits.is_empty() {
+            return;
+        }
+        let mut updates: Vec<(NodeIdx, f32, f32, f32, f32)> = Vec::new();
+        for (node, &fit) in self.svg_viewbox_fits.iter() {
+            if !self.tree.is_idx_alive(node) || self.tree.kind(node) != NodeKind::Node {
+                continue;
+            }
+            if self.tree.any_in_ancestry_has_flag(
+                node,
+                NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
+            ) {
+                continue;
+            }
+            let vb_w = f64::from(fit.vb_w);
+            let vb_h = f64::from(fit.vb_h);
+            if !vb_w.is_finite() || !vb_h.is_finite() || vb_w <= 0.0 || vb_h <= 0.0 {
+                continue;
+            }
+            let parent = self.tree.parent(node);
+            if !parent.is_some() || !self.tree.kind(parent).is_layout_box() {
+                continue;
+            }
+            let parent_box = BoxId(self.tree.payload(parent));
+            let c = self.layout.solved_content_rect(parent_box);
+            let width = f64::from(c.width);
+            let height = f64::from(c.height);
+            let vb_x = f64::from(fit.vb_x);
+            let vb_y = f64::from(fit.vb_y);
+            let (scale_x, scale_y, along_x, along_y) =
+                if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                    (0.0_f32, 0.0_f32, 0.0_f64, 0.0_f64)
+                } else {
+                    let align_x = f64::from(fit.align_x.clamp(0.0, 1.0));
+                    let align_y = f64::from(fit.align_y.clamp(0.0, 1.0));
+                    let ((sx, sy), (ax, ay)) = match fit.mode {
+                        SVG_FIT_MODE_FILL => ((width / vb_w, height / vb_h), (0.0, 0.0)),
+                        SVG_FIT_MODE_SLICE => {
+                            let s = (width / vb_w).max(height / vb_h);
+                            ((s, s), ((width - vb_w * s) * align_x, (height - vb_h * s) * align_y))
+                        }
+                        _ => {
+                            let s = (width / vb_w).min(height / vb_h);
+                            ((s, s), ((width - vb_w * s) * align_x, (height - vb_h * s) * align_y))
+                        }
+                    };
+                    let clamp_pos = |by: f64| -> f32 {
+                        let f = by as f32;
+                        if !f.is_finite() {
+                            0.0
+                        } else if f == 0.0 && by > 0.0 {
+                            f32::from_bits(1)
+                        } else {
+                            f
+                        }
+                    };
+                    (clamp_pos(sx), clamp_pos(sy), ax, ay)
+                };
+            let new_x = (f64::from(c.x) + along_x - vb_x * f64::from(scale_x)) as f32;
+            let new_y = (f64::from(c.y) + along_y - vb_y * f64::from(scale_y)) as f32;
+            let new_x = if new_x.is_finite() { new_x } else { 0.0 };
+            let new_y = if new_y.is_finite() { new_y } else { 0.0 };
+            updates.push((node, new_x, new_y, scale_x, scale_y));
+        }
+        for (node, new_x, new_y, scale_x, scale_y) in updates {
+            let ni = node.as_usize();
+            let mut changed = false;
+            if let Some(slot) = self.transforms.x.get_mut(ni)
+                && slot.to_bits() != new_x.to_bits()
+            {
+                *slot = new_x;
+                changed = true;
+            }
+            if let Some(slot) = self.transforms.y.get_mut(ni)
+                && slot.to_bits() != new_y.to_bits()
+            {
+                *slot = new_y;
+                changed = true;
+            }
+            if let Some(slot) = self.transforms.scale_x.get_mut(ni)
+                && slot.to_bits() != scale_x.to_bits()
+            {
+                *slot = scale_x;
+                changed = true;
+            }
+            if let Some(slot) = self.transforms.scale_y.get_mut(ni)
+                && slot.to_bits() != scale_y.to_bits()
+            {
+                *slot = scale_y;
+                changed = true;
+            }
+            if changed {
+                self.tree.mark_dirty(node, DirtyBits::LOCAL_TRANSFORM);
+            }
+        }
+    }
+
     fn resolve_layout_and_transforms(&mut self) {
         let layout = self.layout.solve(
             &mut self.tree,
@@ -1522,6 +1693,7 @@ impl Scene {
                 &mut self.transforms,
             );
         }
+        self.sync_svg_viewbox_fits();
         let _ = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
@@ -2990,6 +3162,7 @@ impl Scene {
                 &mut self.transforms,
             );
         }
+        self.sync_svg_viewbox_fits();
         let _ = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
@@ -6922,6 +7095,7 @@ impl Scene {
         if self.flights.has_active() {
             self.flights.mark_lifted_dirty_for_rest(&mut self.tree);
         }
+        self.sync_svg_viewbox_fits();
         let mut transforms_updated = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
@@ -7010,6 +7184,7 @@ impl Scene {
                             .saturating_add(scroll_kb2.offsets_applied);
                         scroll.owes_time |= scroll_kb2.owes_time;
                     }
+                    self.sync_svg_viewbox_fits();
                 }
                 transforms_updated = transforms_updated.saturating_add(
                     self.transforms
@@ -7194,6 +7369,7 @@ impl Scene {
                         .saturating_add(layout_takeoff.rects_changed);
                     layout.taffy_ran = true;
                 }
+                self.sync_svg_viewbox_fits();
                 transforms_updated = transforms_updated.saturating_add(
                     self.transforms
                         .update_dirty(&mut self.tree, &mut self.walk_scratch),
@@ -9004,6 +9180,7 @@ impl Scene {
         for &(r_idx, maybe_cid) in &self.retire_scratch {
             self.follow_sources.remove(&r_idx);
             self.presentation_progress.remove(&r_idx);
+            self.svg_viewbox_fits.remove(&r_idx);
             self.node_names.remove(&r_idx);
             self.input.on_node_retired(r_idx);
             self.motions.cancel_transitions_for_node(r_idx);
@@ -10225,6 +10402,81 @@ impl Scene {
                     }
                 }
                 return false;
+            }
+            NodeKind::Node => {
+                match (property, value) {
+                    (PROP_SVG_VIEWBOX_X, BorrowedValue::Number(v)) => {
+                        if let Some(entry) = self.svg_viewbox_fits.get_or_default(idx)
+                            && entry.vb_x.to_bits() != v.to_bits()
+                        {
+                            entry.vb_x = v;
+                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            return true;
+                        }
+                        return false;
+                    }
+                    (PROP_SVG_VIEWBOX_Y, BorrowedValue::Number(v)) => {
+                        if let Some(entry) = self.svg_viewbox_fits.get_or_default(idx)
+                            && entry.vb_y.to_bits() != v.to_bits()
+                        {
+                            entry.vb_y = v;
+                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            return true;
+                        }
+                        return false;
+                    }
+                    (PROP_SVG_VIEWBOX_W, BorrowedValue::Number(v)) => {
+                        if let Some(entry) = self.svg_viewbox_fits.get_or_default(idx)
+                            && entry.vb_w.to_bits() != v.to_bits()
+                        {
+                            entry.vb_w = v;
+                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            return true;
+                        }
+                        return false;
+                    }
+                    (PROP_SVG_VIEWBOX_H, BorrowedValue::Number(v)) => {
+                        if let Some(entry) = self.svg_viewbox_fits.get_or_default(idx)
+                            && entry.vb_h.to_bits() != v.to_bits()
+                        {
+                            entry.vb_h = v;
+                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            return true;
+                        }
+                        return false;
+                    }
+                    (PROP_SVG_FIT_MODE, BorrowedValue::Unsigned(v)) => {
+                        if let Some(entry) = self.svg_viewbox_fits.get_or_default(idx)
+                            && entry.mode != v
+                        {
+                            entry.mode = v;
+                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            return true;
+                        }
+                        return false;
+                    }
+                    (PROP_SVG_ALIGN_X, BorrowedValue::Number(v)) => {
+                        if let Some(entry) = self.svg_viewbox_fits.get_or_default(idx)
+                            && entry.align_x.to_bits() != v.to_bits()
+                        {
+                            entry.align_x = v;
+                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            return true;
+                        }
+                        return false;
+                    }
+                    (PROP_SVG_ALIGN_Y, BorrowedValue::Number(v)) => {
+                        if let Some(entry) = self.svg_viewbox_fits.get_or_default(idx)
+                            && entry.align_y.to_bits() != v.to_bits()
+                        {
+                            entry.align_y = v;
+                            self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                            return true;
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -35336,5 +35588,95 @@ mod tests {
                 scene.scrolls.scroll(sid).unwrap().offset_y
             );
         }
+    }
+
+    #[test]
+    fn univ_7324_svg_viewbox_fit_meet_slice_fill_padding_origin_resize_and_drop() {
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::BOX_SIZING, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 140.0)
+            .set_number(ObjectRef::Id(2), css_keys::PADDING_TOP, 20.0)
+            .set_number(ObjectRef::Id(2), css_keys::PADDING_TOP + 2, 10.0)
+            .set_number(ObjectRef::Id(2), css_keys::PADDING_TOP + 4, 20.0)
+            .set_number(ObjectRef::Id(2), css_keys::PADDING_TOP + 6, 10.0)
+            .create(3, TYPE_NODE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_SVG_VIEWBOX_X, 10.0)
+            .set_number(ObjectRef::Id(3), PROP_SVG_VIEWBOX_Y, -20.0)
+            .set_number(ObjectRef::Id(3), PROP_SVG_VIEWBOX_W, 200.0)
+            .set_number(ObjectRef::Id(3), PROP_SVG_VIEWBOX_H, 100.0)
+            .set_unsigned(ObjectRef::Id(3), PROP_SVG_FIT_MODE, SVG_FIT_MODE_MEET)
+            .set_number(ObjectRef::Id(3), PROP_SVG_ALIGN_X, 0.5)
+            .set_number(ObjectRef::Id(3), PROP_SVG_ALIGN_Y, 0.5);
+        scene.apply_command_buffer(&b.finish()).expect("apply svg fit");
+        scene.advance(0.0);
+
+        let svg_node = scene.resolve_ref(ObjectRef::Id(3)).unwrap();
+        let ni = svg_node.as_usize();
+        // Content box = (10, 20, 280, 100). viewBox = (10, -20, 200, 100).
+        // Meet scale = min(280/200, 100/100) = 1.0.
+        // along_x = (280 - 200) * 0.5 = 40.0 -> x = 10 + 40 - 10 * 1.0 = 40.0
+        // along_y = (100 - 100) * 0.5 = 0.0  -> y = 20 + 0 - (-20) * 1.0 = 40.0
+        assert!((scene.transforms.scale_x[ni] - 1.0).abs() < 1e-4);
+        assert!((scene.transforms.scale_y[ni] - 1.0).abs() < 1e-4);
+        assert!((scene.transforms.x[ni] - 40.0).abs() < 1e-4);
+        assert!((scene.transforms.y[ni] - 40.0).abs() < 1e-4);
+
+        // Switch to Slice + xMinYMax (align_x = 0.0, align_y = 1.0).
+        // Slice scale = max(280/200, 100/100) = 1.4.
+        // along_x = 0 -> x = 10 + 0 - 10 * 1.4 = -4.0
+        // along_y = (100 - 140) * 1.0 = -40 -> y = 20 - 40 - (-20) * 1.4 = 8.0
+        let mut b_slice = NxcbBuilder::new();
+        b_slice
+            .set_unsigned(ObjectRef::Id(3), PROP_SVG_FIT_MODE, SVG_FIT_MODE_SLICE)
+            .set_number(ObjectRef::Id(3), PROP_SVG_ALIGN_X, 0.0)
+            .set_number(ObjectRef::Id(3), PROP_SVG_ALIGN_Y, 1.0);
+        scene.apply_command_buffer(&b_slice.finish()).expect("slice");
+        scene.advance(0.016);
+        assert!((scene.transforms.scale_x[ni] - 1.4).abs() < 1e-4);
+        assert!((scene.transforms.scale_y[ni] - 1.4).abs() < 1e-4);
+        assert!((scene.transforms.x[ni] - (-4.0)).abs() < 1e-4);
+        assert!((scene.transforms.y[ni] - 8.0).abs() < 1e-4);
+
+        // Switch to Fill (preserveAspectRatio="none"): scale_x = 280/200 = 1.4, scale_y = 100/100 = 1.0.
+        let mut b_fill = NxcbBuilder::new();
+        b_fill.set_unsigned(ObjectRef::Id(3), PROP_SVG_FIT_MODE, SVG_FIT_MODE_FILL);
+        scene.apply_command_buffer(&b_fill.finish()).expect("fill");
+        scene.advance(0.016);
+        assert!((scene.transforms.scale_x[ni] - 1.4).abs() < 1e-4);
+        assert!((scene.transforms.scale_y[ni] - 1.0).abs() < 1e-4);
+        assert!((scene.transforms.x[ni] - (-4.0)).abs() < 1e-4);
+        assert!((scene.transforms.y[ni] - 40.0).abs() < 1e-4);
+
+        // Resize parent to 0x0 content box (width=20 with 10+10 padding) -> scale collapses to 0.0, then recovers.
+        let mut b_zero = NxcbBuilder::new();
+        b_zero
+            .set_unsigned(ObjectRef::Id(3), PROP_SVG_FIT_MODE, SVG_FIT_MODE_MEET)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 20.0);
+        scene.apply_command_buffer(&b_zero.finish()).expect("zero");
+        scene.advance(0.016);
+        assert_eq!(scene.transforms.scale_x[ni], 0.0);
+        assert_eq!(scene.transforms.scale_y[ni], 0.0);
+
+        let mut b_grow = NxcbBuilder::new();
+        b_grow
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 240.0);
+        scene.apply_command_buffer(&b_grow.finish()).expect("grow");
+        scene.advance(0.016);
+        // Content box = (10, 20, 100, 200) -> Meet scale = min(100/200, 200/100) = 0.5.
+        assert!((scene.transforms.scale_x[ni] - 0.5).abs() < 1e-4);
+        assert!((scene.transforms.scale_y[ni] - 0.5).abs() < 1e-4);
+
+        // Drop parent subtree and verify `svg_viewbox_fits` entry is cleaned up.
+        let mut b_drop = NxcbBuilder::new();
+        b_drop.drop_element(ObjectRef::Id(1));
+        scene.apply_command_buffer(&b_drop.finish()).expect("drop");
+        assert!(scene.svg_viewbox_fits.is_empty());
     }
 }

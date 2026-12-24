@@ -1186,10 +1186,6 @@ fn place(by: Written) -> Case {
             .into(),
         W::SvgTitleWords => Row::main("svg.not_written_out", drawn("        title title\n")).or(&[("        title title\n", "        title \"Ring\"\n")]).into(),
         // The drawing's box.
-        W::SvgPadding => Row::main("svg.size", beside_title(&DRAWN.replace("width=24\n", "width=32 height=32 padding-left=(title == \"\" ? 0 : 8)\n")))
-            .or(&[("width=32 height=32 padding-left", "height=32 padding-left")])
-            .or(&[("padding-left=(title == \"\" ? 0 : 8)", "padding-left=8")])
-            .into(),
         W::SvgUnsized => Row::main("svg.size", beside_title(&DRAWN.replace(" width=24\n", "\n"))).or(&[("viewBox=\"0 0 24 24\"\n", "viewBox=\"0 0 24 24\" width=24\n")]).into(),
         W::SvgNoViewBox => Row::main("svg.size", beside_title(&DRAWN.replace("viewBox=\"0 0 24 24\" ", "")))
             .or(&[("      svg width=24\n", "      svg viewBox=\"0 0 24 24\" width=24\n")])

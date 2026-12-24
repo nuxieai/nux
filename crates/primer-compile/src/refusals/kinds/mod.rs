@@ -2580,7 +2580,6 @@ super::written_places! {
     SvgDashesWork,
     SvgIfInside,
     SvgNoViewBox,
-    SvgPadding,
     SvgPaintKeyedTwice,
     SvgPaintWorked,
     SvgPartClass,

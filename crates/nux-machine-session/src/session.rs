@@ -23080,4 +23080,267 @@ component Favs
             w_pre_land[0]
         );
     }
+
+    #[test]
+    fn univ_7324_responsive_svg_inside_transferable_resizes_smoothly_across_layout_flight() {
+        const SRC: &str = r##"routes nav
+  feed "/"
+  favs "/favs"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("feed"))
+  action to_favs
+    nav = push(nav, path("favs"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "feed"
+        Feed(next=to_favs) presentation="cover"
+      if e.name == "favs"
+        Favs presentation="custom" presentation-timing="400ms linear"
+
+component Mascot transferable
+  props
+    size: number
+  view
+    stack id="mascot_root" width=size height=size
+      svg id="art" viewBox="0 0 300 280" width="100%" height="100%"
+        circle cx=150 cy=140 r=100 fill=#e28743
+
+component Feed
+  props
+    next: action
+  view
+    column width=390 height=844 align-items="center"
+      Mascot(size=300) shared-element="mascot"
+      svg id="half_banner" viewBox="0 0 300 280" width="50%"
+        rect x=0 y=0 width=300 height=280 fill=#222222
+      button id="go" press=next
+        text "Next"
+
+component Favs
+  view
+    column width=390 height=844 align-items="center"
+      box height=120
+      Mascot(size=168) shared-element="mascot"
+"##;
+        fn apply_ops(scene: &mut nux_engine::Scene, ops: &[Operation], label: &str) {
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    Operation::Commands { buffer, .. } => {
+                        scene.apply_command_buffer(buffer).unwrap_or_else(|err| {
+                            panic!("{label}: batch #{idx} rejected: {err:?}")
+                        });
+                    }
+                    Operation::SetCreated { id, property, value, .. } => {
+                        let mut b = nux_engine::NxcbBuilder::new();
+                        let target = nux_engine::ObjectRef::Id(*id);
+                        match value {
+                            primer_plan::property::Written::Number(v) => {
+                                b.set_number(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Unsigned(v) => {
+                                b.set_unsigned(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Bool(v) => {
+                                b.set_bool(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Color(v) => {
+                                b.set_color(target, *property, *v);
+                            }
+                            primer_plan::property::Written::Text(s) => {
+                                b.set_text(target, *property, s);
+                            }
+                        }
+                        scene.apply_command_buffer(&b.finish()).unwrap_or_else(|err| {
+                            panic!("{label}: SetCreated #{idx} rejected: {err:?}")
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let files = [("main.pr", SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-7324", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        let mut engine = nux_engine::Scene::with_size(390.0, 844.0);
+
+        s.delivery().unwrap().start("opened", 100).unwrap();
+        let feed = s.presented(0).unwrap().presentation;
+        let mut ops = Vec::new();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "initial");
+        engine.advance(0.0);
+
+        // 1. Standalone responsive `<svg viewBox="0 0 300 280" width="50%">` derives height via Taffy aspect-ratio.
+        let feed_comp = s.plan.tables().stack_routes[0].component;
+        let half_id = univ_8368_created_id(&s, &names, feed, feed_comp, "half_banner");
+        let half_box_node = engine
+            .resolve_ref(nux_engine::ObjectRef::Id(half_id))
+            .expect("half_banner box");
+        let half_rect = engine
+            .layout
+            .solved_rect(nux_engine::BoxId(engine.tree.payload(half_box_node)));
+        let expected_w = 195.0; // 50% of 390
+        let expected_h = expected_w * 280.0 / 300.0;
+        assert!(
+            (half_rect.width - expected_w).abs() < 0.5 && (half_rect.height - expected_h).abs() < 0.5,
+            "half_banner expected {expected_w}x{expected_h}, got {}x{}",
+            half_rect.width,
+            half_rect.height
+        );
+
+        // 2. Locate `art` (`<svg width="100%" height="100%">`) and its `NodeBase` child inside transferable `Mascot`.
+        let mascot_comp = s
+            .plan
+            .tables()
+            .components
+            .iter()
+            .enumerate()
+            .find_map(|(i, _)| names.object(ComponentId(i as u32), "art").map(|_| ComponentId(i as u32)))
+            .expect("Mascot component");
+        let mascot_base = s
+            .device()
+            .alive
+            .view
+            .of(Instance(feed.instance))
+            .unwrap()
+            .nested
+            .iter()
+            .find_map(|n| n.state.made_with)
+            .expect("Mascot nested made_with");
+        let art_obj = names.object(mascot_comp, "art").unwrap();
+        let art_el = s
+            .plan
+            .instance_content(mascot_comp)
+            .iter()
+            .copied()
+            .find(|&el| {
+                s.plan
+                    .tables()
+                    .element_objects_of(el)
+                    .is_some_and(|objs| objs.first().and_then(|o| o.object) == Some(art_obj))
+            })
+            .expect("art element");
+        let art_id = mascot_base + s.plan.instance_place(art_el).unwrap();
+        let art_box_node = engine
+            .resolve_ref(nux_engine::ObjectRef::Id(art_id))
+            .expect("art box");
+        let mut art_draw_node = None;
+        let mut child = engine.tree.first_child(art_box_node);
+        while child.is_some() {
+            if engine.tree.kind(child) == nux_engine::NodeKind::Node {
+                art_draw_node = Some(child);
+                break;
+            }
+            child = engine.tree.next_sibling(child);
+        }
+        let art_draw_node = art_draw_node.expect("responsive svg NodeBase directly under art box");
+        let di = art_draw_node.as_usize();
+
+        // At rest on Feed (300x300 box, viewBox 300x280): scale = 1.0, y = (300 - 280) * 0.5 = 10.0.
+        assert!(
+            (engine.transforms.scale_x[di] - 1.0).abs() < 1e-3
+                && (engine.transforms.scale_y[di] - 1.0).abs() < 1e-3
+                && (engine.transforms.y[di] - 10.0).abs() < 1e-2,
+            "at rest on Feed expected scale=1.0, y=10.0; got scale=({}, {}), y={}",
+            engine.transforms.scale_x[di],
+            engine.transforms.scale_y[di],
+            engine.transforms.y[di]
+        );
+
+        // Press `go` -> push Favs (`presentation="custom" presentation-timing="400ms linear"`, `size: 300 -> 168`).
+        let go_btn = univ_8368_created_id(&s, &names, feed, feed_comp, "go");
+        s.delivery()
+            .unwrap()
+            .scene_press(feed, PressTarget::Created(go_btn), &[], 1_000)
+            .unwrap();
+        let favs = s.presented(1).expect("Favs presented").presentation;
+        assert_eq!(s.write_phase(favs, Phase::Entering), Ok(true));
+        ops.clear();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "mount_favs");
+        engine.advance(0.0);
+
+        s.delivery().unwrap().row_begun(favs, 1_000).unwrap();
+        ops.clear();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "takeoff");
+        engine.advance(0.0);
+
+        // Takeoff (t=0): box holds near 300x300, svg scale stays ~1.0 (no pop!).
+        assert!(
+            (engine.transforms.scale_x[di] - 1.0).abs() < 0.05,
+            "takeoff svg scale must stay ~1.0, got {}",
+            engine.transforms.scale_x[di]
+        );
+
+        // Mid-flight (t=200ms = 50% of 400ms): box ~234x234 -> svg scale smoothly refits to ~234/300 = 0.78!
+        s.set_now(1_200);
+        ops.clear();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "mid_flight");
+        engine.advance(0.2);
+        assert!(
+            engine.transforms.scale_x[di] > 0.68 && engine.transforms.scale_x[di] < 0.88,
+            "mid-flight svg scale expected ~0.78 (smooth resize with flying box), got {}",
+            engine.transforms.scale_x[di]
+        );
+
+        // Landing + settle: box = 168x168 -> svg scale = 168/300 = 0.56, y = (168 - 280*0.56)*0.5 = 5.6.
+        s.set_now(1_400);
+        ops.clear();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "pre_land");
+        engine.advance(0.2);
+        assert_eq!(s.write_phase(favs, Phase::Idle), Ok(true));
+        ops.clear();
+        s.round(feed, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "settle");
+        engine.advance(0.016);
+        assert!(
+            (engine.transforms.scale_x[di] - 0.56).abs() < 1e-3
+                && (engine.transforms.scale_y[di] - 0.56).abs() < 1e-3
+                && (engine.transforms.y[di] - 5.6).abs() < 1e-2,
+            "settled svg expected scale=0.56, y=5.6; got scale=({}, {}), y={}",
+            engine.transforms.scale_x[di],
+            engine.transforms.scale_y[di],
+            engine.transforms.y[di]
+        );
+    }
 }

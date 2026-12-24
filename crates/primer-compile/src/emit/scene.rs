@@ -5223,13 +5223,24 @@ impl<'p> Emit<'p> {
             // side neither it nor the use writes `max-content`, its least
             // size, and no shrink unless one of them gives one. What the
             // use gives is written over it below.
-            // A root `svg` is placed as a root `symbol` is.
-            let drawing = root.symbol.as_ref().map(|symbol| (symbol.least, symbol.written)).or_else(|| root.svg.as_ref().map(|svg| (svg.least, svg.written)));
+            // A root `svg` is placed as a root `symbol` is when statically sized,
+            // or preserves its `viewBox` aspect ratio when responsive.
+            let drawing = root
+                .symbol
+                .as_ref()
+                .map(|symbol| (symbol.least, symbol.written))
+                .or_else(|| root.svg.as_ref().filter(|svg| !svg.responsive).map(|svg| (svg.least, svg.written)));
             if let Some((least, written)) = drawing {
                 let meter = self.m();
                 let gives = |name: &str| meter.each(root.attributes.iter().chain(&used.attributes)).any(|attribute| attribute.name.text == name);
                 let written = (written.0 || gives("width"), written.1 || gives("height"));
                 Self::symbol_placed(board, keys, item, least, written, gives("flex-shrink") || gives("flex"));
+            } else if let Some(svg) = root.svg.as_ref().filter(|svg| svg.responsive) {
+                let meter = self.m();
+                let gives = |name: &str| meter.each(root.attributes.iter().chain(&used.attributes)).any(|attribute| attribute.name.text == name);
+                if !svg.has_aspect_ratio && !gives("aspect-ratio") && svg.view_box.2 > 0.0 && svg.view_box.3 > 0.0 {
+                    board.put(item, keys.get("LayoutCssStyleBase::aspectRatioPropertyKey"), V::Double(stored(svg.view_box.2 / svg.view_box.3)));
+                }
             }
         }
         // Where it is placed, each in the item record: written out, or the
@@ -8199,15 +8210,24 @@ impl<'p> Emit<'p> {
             if let Some(symbol) = &element.symbol {
                 Self::symbol_sized(writing, keys, drawn, symbol.least, symbol.written, look::starting(self.m(), element, above, "flex-shrink").is_none());
             }
-            // An `svg`'s box, as a `symbol`'s.
+            // An `svg`'s box: statically-sized `svg`s match `symbol`;
+            // responsive `svg`s size via CSS/Taffy and preserve `viewBox`
+            // aspect ratio unless the author wrote `aspect-ratio`.
             if let Some(svg) = &element.svg {
-                Self::symbol_sized(writing, keys, drawn, svg.least, svg.written, look::starting(self.m(), element, above, "flex-shrink").is_none());
+                if !svg.responsive {
+                    Self::symbol_sized(writing, keys, drawn, svg.least, svg.written, look::starting(self.m(), element, above, "flex-shrink").is_none());
+                } else if !svg.has_aspect_ratio && svg.view_box.2 > 0.0 && svg.view_box.3 > 0.0 {
+                    writing.put(drawn.layout, keys.get("LayoutCssStyleBase::aspectRatioPropertyKey"), V::Double(stored(svg.view_box.2 / svg.view_box.3)));
+                }
             }
         }
         let mut bound: Vec<(&'p str, Vec<(Target, bool)>)> = Vec::new();
         let mut uneased: Vec<&'p str> = Vec::new();
         for (attribute, property, writer) in self.m().each(looks) {
-            if !drawn.run && (element.symbol.is_some() || element.svg.is_some()) && matches!(attribute.name.text.as_str(), "min-width" | "min-height") {
+            if !drawn.run
+                && (element.symbol.is_some() || element.svg.as_ref().is_some_and(|svg| !svg.responsive))
+                && matches!(attribute.name.text.as_str(), "min-width" | "min-height")
+            {
                 continue;
             }
             // A `scroll` and an `input` own their overflow (refused as `overflow.own`).
@@ -9522,10 +9542,45 @@ impl<'p> Emit<'p> {
     /// `svg`'s `color`, and its animation is refused ([`Self::parts_animated`]).
     /// The records a key lands in are given, by part.
     fn svg_records(board: &mut element::Writing<'p>, keys: &Keys, at: u32, svg: &'p Svg, current: Option<u32>) -> ((usize, usize), PartRecords) {
-        // Worked out and held to a 32-bit float's range by the checker
-        // (`check::svg`), and written as it is.
-        let placed = svg.placed;
-        let node = Self::drawing_box(board, keys, at, svg.size, (f64::from(placed.x), f64::from(placed.y)), (f64::from(placed.scale_x), f64::from(placed.scale_y)));
+        use primer_plan::property::app_keys;
+        let (vb_x, vb_y, vb_w, vb_h) = svg.view_box;
+        let (fit_mode, align_x, align_y) = match svg.fit {
+            crate::checked::SvgFit::Fill => (app_keys::SVG_FIT_MODE_FILL, 0.5, 0.5),
+            crate::checked::SvgFit::Scaled { x, y, slice } => (
+                if slice { app_keys::SVG_FIT_MODE_SLICE } else { app_keys::SVG_FIT_MODE_MEET },
+                x,
+                y,
+            ),
+        };
+        let node = if svg.responsive {
+            let parent_id = keys.get("ComponentBase::parentIdPropertyKey");
+            board.push(
+                keys.get("NodeBase"),
+                vec![
+                    property(parent_id, V::Uint(at)),
+                    property(app_keys::PROP_SVG_VIEWBOX_X, V::Double(stored(vb_x))),
+                    property(app_keys::PROP_SVG_VIEWBOX_Y, V::Double(stored(vb_y))),
+                    property(app_keys::PROP_SVG_VIEWBOX_W, V::Double(stored(vb_w))),
+                    property(app_keys::PROP_SVG_VIEWBOX_H, V::Double(stored(vb_h))),
+                    property(app_keys::PROP_SVG_FIT_MODE, V::Uint(fit_mode)),
+                    property(app_keys::PROP_SVG_ALIGN_X, V::Double(stored(align_x))),
+                    property(app_keys::PROP_SVG_ALIGN_Y, V::Double(stored(align_y))),
+                ],
+            )
+        } else {
+            // Worked out and held to a 32-bit float's range by the checker
+            // (`check::svg`), and written as it is.
+            let placed = svg.placed;
+            let node = Self::drawing_box(board, keys, at, svg.size, (f64::from(placed.x), f64::from(placed.y)), (f64::from(placed.scale_x), f64::from(placed.scale_y)));
+            board.set(node, app_keys::PROP_SVG_VIEWBOX_X, V::Double(stored(vb_x)));
+            board.set(node, app_keys::PROP_SVG_VIEWBOX_Y, V::Double(stored(vb_y)));
+            board.set(node, app_keys::PROP_SVG_VIEWBOX_W, V::Double(stored(vb_w)));
+            board.set(node, app_keys::PROP_SVG_VIEWBOX_H, V::Double(stored(vb_h)));
+            board.set(node, app_keys::PROP_SVG_FIT_MODE, V::Uint(fit_mode));
+            board.set(node, app_keys::PROP_SVG_ALIGN_X, V::Double(stored(align_x)));
+            board.set(node, app_keys::PROP_SVG_ALIGN_Y, V::Double(stored(align_y)));
+            node
+        };
         let from = board.paints.len();
         // Each paint a key reaches, by its part.
         let mut keyed: HashMap<Span, Vec<&'p str>> = HashMap::new();

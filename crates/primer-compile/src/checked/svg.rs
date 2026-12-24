@@ -61,6 +61,18 @@ pub struct Svg {
     /// Where its drawing sits in its box: its `viewBox` fitted as its
     /// `preserveAspectRatio` says, in the form the scene stores.
     pub placed: SvgPlaced,
+    /// The drawing's coordinate space `(x, y, width, height)`, either written
+    /// in `viewBox=` or implicit `(0, 0, width, height)` when both fixed point
+    /// sides were written without a `viewBox`.
+    pub view_box: (f64, f64, f64, f64),
+    /// How `view_box` fits inside the solved content box (`preserveAspectRatio`).
+    pub fit: SvgFit,
+    /// Whether the `<svg>`'s box is sized at runtime (e.g. `%`, `flex`, bound
+    /// size, or dynamic padding) so `nux-engine` updates the drawing root
+    /// `NodeBase` transform from `solved_content_rect` every layout pass.
+    pub responsive: bool,
+    /// Whether the author explicitly wrote `aspect-ratio=` on the `<svg>`.
+    pub has_aspect_ratio: bool,
     pub size: (f64, f64),
     pub least: (Option<f64>, Option<f64>),
     pub written: (bool, bool),
