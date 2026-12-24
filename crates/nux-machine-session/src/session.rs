@@ -883,6 +883,34 @@ struct InteractiveBack {
     dirty: bool,
     last_now: Option<Moment>,
     last_progress: f32,
+    /// Upper route's presentation factor and underlying route's cover progress
+    /// captured when the gesture began, so interrupting an enter preserves cover
+    /// continuity instead of jumping to `initial_progress`.
+    initial_progress: f32,
+    cover_start: f32,
+}
+
+impl InteractiveBack {
+    fn cover_progress_at(&self, p: f32) -> f32 {
+        let p0 = self.initial_progress;
+        let c0 = self.cover_start;
+        if (p0 - c0).abs() <= 1e-6 {
+            return p;
+        }
+        if p <= p0 {
+            if p0 > 1e-6 {
+                (p / p0) * c0
+            } else if p <= 0.0 {
+                0.0
+            } else {
+                c0 + (1.0 - c0) * p
+            }
+        } else if (1.0 - p0) > 1e-6 {
+            c0 + ((p - p0) / (1.0 - p0)) * (1.0 - c0)
+        } else {
+            p
+        }
+    }
 }
 
 /// Settled interactive commit handed from `apply_page` to `round`'s post-apply
@@ -4892,6 +4920,11 @@ impl Session {
             .get(&presentation.instance)
             .map(|f| if f.last_now.is_some() { f.last_factor } else { f.factor_at(self.now) })
             .unwrap_or(1.0);
+        let cover_start = self
+            .surface_cover_progress
+            .get(&under_entry.instance.0)
+            .copied()
+            .unwrap_or(initial_progress);
         if self.surface_fades.contains_key(&presentation.instance) {
             let keep_flights = would_pop && is_custom && !reduce_motion;
             self.finish_surface_fade(presentation.instance, false, keep_flights, false);
@@ -4941,6 +4974,8 @@ impl Session {
             dirty: true,
             last_now: None,
             last_progress: initial_progress,
+            initial_progress,
+            cover_start,
         });
         Ok(true)
     }
@@ -7008,7 +7043,7 @@ impl Session {
                     } else if done && committed {
                         0.0
                     } else {
-                        p
+                        back.cover_progress_at(p)
                     };
                     back.last_now = Some(self.now);
                     back.dirty = false;
@@ -7245,7 +7280,7 @@ impl Session {
                 && !self.leaving.iter().any(|(leaving_id, one)| {
                     one.page == bottom
                         && !one.left
-                        && !self.surface_fades.contains_key(leaving_id)
+                        && !self.surface_fades.get(leaving_id).is_some_and(|f| f.half == Half::Exited)
                         && match one.exit {
                             Exit::Back(to) => to == top_row,
                             Exit::Several => one.beneath.last() == Some(&top_row),
@@ -24208,9 +24243,9 @@ component App
       if e.name == "home"
         Home(go_a=open_a, go_b=open_b) presentation="cover"
       if e.name == "detail_a"
-        DetailA(back=go_back) presentation="custom" presentation-timing="400ms linear"
+        DetailA(back=go_back) presentation="custom" presentation-timing="2000ms linear"
       if e.name == "detail_b"
-        DetailB(back=go_back) presentation="custom" presentation-timing="150ms linear"
+        DetailB(back=go_back) presentation="custom" presentation-timing="150ms linear" swipe="back_b"
 
 component Home
   props
@@ -24294,11 +24329,11 @@ component DetailB
         let go_a = univ_8368_created_id(&s, &names, home, home_comp, "go_a");
         let go_b = univ_8368_created_id(&s, &names, home, home_comp, "go_b");
 
-        // Push DetailA (400ms) and settle -> Home cover_progress == 1.0.
+        // Push DetailA (2000ms) and settle -> Home cover_progress == 1.0.
         s.delivery().unwrap().scene_press(home, PressTarget::Created(go_a), &[], 1_000).unwrap();
         let detail_a = s.presented(1).unwrap().presentation;
         assert_eq!(s.write_phase(detail_a, Phase::Entering), Ok(true));
-        s.set_now(1_400);
+        s.set_now(3_000);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
         apply_ops(&mut engine, &ops, "enter_a_end");
@@ -24308,18 +24343,18 @@ component DetailB
         apply_ops(&mut engine, &ops, "enter_a_idle");
         engine.advance(0.016);
 
-        // Start DetailA 400ms exit at t=2000, tick to t=2100.
+        // Start DetailA 2000ms exit at t=4000, tick to t=4500 (25% exited -> Home cover_progress = 0.75).
         let back_a = univ_8368_created_id(&s, &names, detail_a, detail_a_comp, "back_a");
-        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_a), &[], 2_000).unwrap();
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_a), &[], 4_000).unwrap();
         assert_eq!(s.write_phase(detail_a, Phase::Exiting), Ok(true));
-        s.set_now(2_100);
+        s.set_now(4_500);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
-        apply_ops(&mut engine, &ops, "exit_a_t100");
-        engine.advance(0.1);
+        apply_ops(&mut engine, &ops, "exit_a_t500");
+        engine.advance(0.5);
 
         // Push faster DetailB (150ms) over Home BEFORE DetailA finishes exiting!
-        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_b), &[], 2_100).unwrap();
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_b), &[], 4_500).unwrap();
         let detail_b = s.presented(1).unwrap().presentation;
         assert_eq!(s.write_phase(detail_b, Phase::Entering), Ok(true));
         // DetailB took exclusive cover ownership of Home; DetailA relinquished it.
@@ -24329,9 +24364,9 @@ component DetailB
             Some((home.instance, home_comp))
         );
 
-        // At t=2100 (DetailB first paint, eased=0.0): Home cover_progress MUST stay continuous
-        // at 0.75 (NOT jump back to 0.0!) and glide 0.75 -> 0.875 at t=2175 (eased=0.5).
-        s.set_now(2_100);
+        // At t=4500 (DetailB first paint, eased=0.0): Home cover_progress MUST stay continuous
+        // at 0.75 (NOT jump back to 0.0!) and glide 0.75 -> 0.875 at t=4575 (eased=0.5).
+        s.set_now(4_500);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
         apply_ops(&mut engine, &ops, "enter_b_t0");
@@ -24346,7 +24381,7 @@ component DetailB
             "Home copy must stay hidden at cover_progress=0.75, got {}",
             engine.transforms.opacity[home_copy_idx]
         );
-        s.set_now(2_175);
+        s.set_now(4_575);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
         apply_ops(&mut engine, &ops, "enter_b_mid");
@@ -24357,27 +24392,48 @@ component DetailB
             s.surface_cover_progress
         );
 
-        // At t=2250, DetailB finishes entering while DetailA is STILL mid-exit (250ms / 400ms)!
-        s.set_now(2_250);
+        // Beginning InteractiveBack right at DetailB's midpoint (upper factor=0.5, Home cover=0.875)
+        // must preserve Home cover_progress=0.875 (zero jump down to 0.5!), interpolate smoothly on scrub,
+        // and settle cleanly back to 1.0 on cancel!
+        assert_eq!(s.presentation_begin_interactive(detail_b, Gesture::Back), Ok(true));
+        s.set_now(4_576);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
-        apply_ops(&mut engine, &ops, "enter_b_done");
-        assert_eq!(s.write_phase(detail_b, Phase::Idle), Ok(true));
+        apply_ops(&mut engine, &ops, "interactive_interrupt_start");
+        engine.advance(0.016);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 0.875).abs() < 1e-3),
+            "InteractiveBack interrupting overlapping enter must preserve cover_progress=0.875 (no jump to 0.5): {:?}",
+            s.surface_cover_progress
+        );
+        s.presentation_scrub(detail_b, 0.25).unwrap();
+        s.set_now(4_580);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
-        apply_ops(&mut engine, &ops, "enter_b_idle");
-        engine.advance(0.075);
+        apply_ops(&mut engine, &ops, "interactive_interrupt_scrub");
+        engine.advance(0.016);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 0.4375).abs() < 1e-3),
+            "InteractiveBack scrub p=0.25 must interpolate cover_progress smoothly to 0.4375: {:?}",
+            s.surface_cover_progress
+        );
+        s.presentation_release(detail_b, false, 0.0).unwrap();
+        s.set_now(5_500);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "interactive_interrupt_cancel_done");
+        engine.advance(0.92);
         assert!(
             s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 1.0).abs() < 1e-3),
-            "Home must settle at cover_progress=1.0 under DetailB: {:?}",
+            "Home must settle at cover_progress=1.0 under cancelled DetailB: {:?}",
             s.surface_cover_progress
         );
 
         // Cutting DetailB (pop via `back_b` + immediate `left` without `Exiting` fade)
-        // while unrelated DetailA's exit is STILL running must immediately recover Home's
+        // while unrelated DetailA's exit is STILL running (5510 < 6000) must immediately recover Home's
         // cover_progress back to 0.0 (home_copy opacity 1.0)!
         let back_b1 = univ_8368_created_id(&s, &names, detail_b, detail_b_comp, "back_b");
-        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_b1), &[], 2_260).unwrap();
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_b1), &[], 5_510).unwrap();
         s.left(detail_b).unwrap();
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
@@ -24394,16 +24450,58 @@ component DetailB
             engine.transforms.opacity[home_copy_idx]
         );
 
-        // Push DetailB again while DetailA finishes its remaining exit at t=2400 ->
-        // completing old DetailA exit must NOT reset Home cover_progress back to 0.0 under DetailB!
-        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_b), &[], 2_270).unwrap();
+        // Pop mid-enter with an intermediate `round()` before `write_phase(Exiting)`:
+        // `leave()` marks DetailB_mid's entering fade completed, and the intermediate round must KEEP
+        // interrupted cover_progress (~0.5) without flashing back to 0.0!
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_b), &[], 5_520).unwrap();
+        let detail_b_mid = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail_b_mid, Phase::Entering), Ok(true));
+        s.set_now(5_595); // 75ms / 150ms -> cover_progress = 0.5
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "enter_b_mid_before_interrupt_pop");
+        engine.advance(0.075);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 0.5).abs() < 1e-3),
+            "expected cover_progress=0.5 mid-enter: {:?}",
+            s.surface_cover_progress
+        );
+        let back_b_mid = univ_8368_created_id(&s, &names, detail_b_mid, detail_b_comp, "back_b");
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_b_mid), &[], 5_596).unwrap();
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "round_between_mid_enter_pop_and_exit_phase");
+        engine.advance(0.016);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 0.5).abs() < 1e-3),
+            "round between mid-enter pop and write_phase(Exiting) must keep interrupted cover_progress=0.5 (no flash to 0.0): {:?}",
+            s.surface_cover_progress
+        );
+        assert_eq!(s.write_phase(detail_b_mid, Phase::Exiting), Ok(true));
+        s.set_now(5_596);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "mid_enter_exit_t0");
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 0.5).abs() < 1e-3),
+            "Exiting fade after mid-enter pop must start smoothly at 0.5: {:?}",
+            s.surface_cover_progress
+        );
+        s.left(detail_b_mid).unwrap();
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "mid_enter_exit_left");
+
+        // Push DetailB2 while DetailA finishes its remaining exit at t=6000 ->
+        // completing old DetailA exit must NOT reset Home cover_progress back to 0.0 under DetailB2!
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_b), &[], 5_600).unwrap();
         let detail_b2 = s.presented(1).unwrap().presentation;
         assert_eq!(s.write_phase(detail_b2, Phase::Entering), Ok(true));
-        s.set_now(2_420);
+        s.set_now(6_050);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
         apply_ops(&mut engine, &ops, "enter_b2_and_exit_a_done");
-        engine.advance(0.15);
+        engine.advance(0.45);
         assert_eq!(s.write_phase(detail_b2, Phase::Idle), Ok(true));
         s.left(detail_a).unwrap();
         ops.clear();
@@ -24423,9 +24521,9 @@ component DetailB
 
         // Finally pop DetailB2 -> Home uncovers back to 0.0 (home_copy == 1.0).
         let back_b = univ_8368_created_id(&s, &names, detail_b2, detail_b_comp, "back_b");
-        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_b), &[], 3_000).unwrap();
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_b), &[], 7_000).unwrap();
         assert_eq!(s.write_phase(detail_b2, Phase::Exiting), Ok(true));
-        s.set_now(3_150);
+        s.set_now(7_150);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
         apply_ops(&mut engine, &ops, "exit_b2_done");
