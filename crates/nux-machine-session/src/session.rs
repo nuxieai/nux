@@ -5073,7 +5073,10 @@ impl Session {
                 let rest_ms = if back.reduce_motion {
                     0
                 } else {
-                    let rest_s = spring_ivp_rest_time(omega0, zeta, x0, v0);
+                    let cur_cover = back.cover_progress_at(cur_p, self.now);
+                    let cover_x0 = f64::from(cur_cover) - f64::from(target);
+                    let rest_s = spring_ivp_rest_time(omega0, zeta, x0, v0)
+                        .max(spring_ivp_rest_time(omega0, zeta, cover_x0, 0.0));
                     (rest_s * 1000.0).ceil().max(0.0) as u64
                 };
                 back.clock = PresentationClock::SpringSettling {
@@ -24501,7 +24504,7 @@ component DetailB
         );
         // Check degenerate interactive-back interruption right on frame 0 (`initial_progress=0.0`,
         // `cover_start=0.75`): `cover_progress_at(0.0)` must preserve 0.75 with zero jump to 0.0.
-        let mut deg_back = InteractiveBack {
+        let deg_back = InteractiveBack {
             page: home.instance,
             top_id: detail_b.instance,
             top_comp: detail_b_comp,
@@ -24525,20 +24528,21 @@ component DetailB
         assert!((deg_back.cover_progress_at(0.0, Moment(100)) - 0.75).abs() < 1e-5);
         assert!((deg_back.cover_progress_at(0.5, Moment(100)) - 0.875).abs() < 1e-5);
         assert!((deg_back.cover_progress_at(1.0, Moment(100)) - 1.0).abs() < 1e-5);
-        deg_back.clock = PresentationClock::SpringSettling {
-            target: 0.0,
-            x0: 0.0,
-            v0: 0.0,
-            omega0: 18.0,
-            zeta: 1.0,
-            started_at: Moment(100),
-            rest_ms: 200,
-            commit: true,
+        let saved_back = s.interactive_back.replace(deg_back);
+        let saved_now = s.now;
+        s.set_now(100);
+        s.presentation_release(detail_b, true, 0.0).unwrap();
+        let released = s.interactive_back.as_ref().expect("released back");
+        let released_rest_ms = match released.clock {
+            PresentationClock::SpringSettling { rest_ms, commit: true, .. } => rest_ms,
+            _ => panic!("expected SpringSettling commit"),
         };
-        assert!((deg_back.cover_progress_at(0.0, Moment(100)) - 0.75).abs() < 1e-5);
-        let mid_commit_cover = deg_back.cover_progress_at(0.0, Moment(200));
+        assert!(released_rest_ms > 0, "release with zero upper displacement must still grant settle time for inherited cover");
+        let mid_commit_cover = released.cover_progress_at(0.0, Moment(100 + (released_rest_ms / 2) as i64));
         assert!(mid_commit_cover > 0.0 && mid_commit_cover < 0.75, "commit settle must ease inherited cover smoothly toward 0: {mid_commit_cover}");
-        assert!(deg_back.cover_progress_at(0.0, Moment(300)).abs() < 1e-5);
+        assert!(released.cover_progress_at(0.0, Moment(100 + released_rest_ms as i64)).abs() < 1e-5);
+        s.interactive_back = saved_back;
+        s.now = saved_now;
         s.set_now(4_575);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
