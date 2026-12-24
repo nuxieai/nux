@@ -680,7 +680,7 @@ impl<'a> ComponentIndex<'a> {
             let mut axis = keys::FOLLOW_AXIS_PRESENTATION;
             let mut range_start = 0.0_f32;
             let mut range_end = 1.0_f32;
-            let mut visual_slots: BTreeSet<u32> = BTreeSet::new();
+            let mut visual_elements: BTreeSet<ElementId> = BTreeSet::new();
             let mut current_slot: Option<u32> = None;
             let mut current_prop_is_css = false;
             for part in parts {
@@ -714,27 +714,26 @@ impl<'a> ComponentIndex<'a> {
                                 .is_some();
                     }
                     keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR if current_prop_is_css => {
-                        if let Some(slot) = current_slot {
-                            visual_slots.insert(slot);
+                        if let Some(slot) = current_slot
+                            && let Some(target) = targets.get(slot as usize)
+                            && let primer_plan::FollowRef::Made { element, .. } = target.target
+                        {
+                            visual_elements.insert(element);
                         }
                     }
                     _ => {}
                 }
             }
-            let multi_target = visual_slots.len() > 1;
-            for slot in visual_slots {
-                if let Some(target) = targets.get(slot as usize)
-                    && let primer_plan::FollowRef::Made { element, .. } = target.target
-                {
-                    let kf_name = if multi_target {
-                        format!("pr-kf-f{follow_idx}-s{slot}")
-                    } else {
-                        format!("pr-kf-f{follow_idx}")
-                    };
-                    idx.pres_follows
-                        .entry((element, axis))
-                        .or_insert((kf_name, range_start, range_end));
-                }
+            let multi_element = visual_elements.len() > 1;
+            for element in visual_elements {
+                let kf_name = if multi_element {
+                    format!("pr-kf-f{follow_idx}-e{}", element.index())
+                } else {
+                    format!("pr-kf-f{follow_idx}")
+                };
+                idx.pres_follows
+                    .entry((element, axis))
+                    .or_insert((kf_name, range_start, range_end));
             }
         }
 

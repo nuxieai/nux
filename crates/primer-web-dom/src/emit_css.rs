@@ -213,32 +213,41 @@ impl CssEmitter {
             if !matches!(follow.source, primer_plan::FollowRef::Presentation) {
                 continue;
             }
-            let start = follow.parts.start as usize;
-            let end = follow.parts.end().unwrap_or(follow.parts.start) as usize;
-            let Some(parts) = tables.follow_parts.get(start..end) else {
+            let t_start = follow.targets.start as usize;
+            let t_end = follow.targets.end().unwrap_or(follow.targets.start) as usize;
+            let p_start = follow.parts.start as usize;
+            let p_end = follow.parts.end().unwrap_or(follow.parts.start) as usize;
+            let (Some(targets), Some(parts)) = (
+                tables.follow_targets.get(t_start..t_end),
+                tables.follow_parts.get(p_start..p_end),
+            ) else {
                 continue;
             };
-            let visual_slots = collect_visual_keyed_slots(
+            let visual_by_element = collect_visual_keyed_slots_by_element(
+                targets,
                 parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
             );
-            if visual_slots.len() > 1 {
-                for slot in visual_slots {
-                    if let Some(kf) = build_keyframes_for_slot(
+            if visual_by_element.len() > 1 {
+                for (el_id, slots) in &visual_by_element {
+                    if let Some(kf) = build_keyframes_for_slots(
                         tables,
-                        &format!("pr-kf-f{idx}-s{slot}"),
+                        &format!("pr-kf-f{idx}-e{}", el_id.index()),
                         parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
-                        Some(slot),
+                        Some(slots),
                     ) {
                         self.keyframes.push(kf);
                     }
                 }
-            } else if let Some(kf) = build_keyframes_for_slot(
-                tables,
-                &format!("pr-kf-f{idx}"),
-                parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
-                visual_slots.first().copied(),
-            ) {
-                self.keyframes.push(kf);
+            } else {
+                let single_slots = visual_by_element.values().next();
+                if let Some(kf) = build_keyframes_for_slots(
+                    tables,
+                    &format!("pr-kf-f{idx}"),
+                    parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
+                    single_slots,
+                ) {
+                    self.keyframes.push(kf);
+                }
             }
         }
     }
@@ -1568,11 +1577,12 @@ fn trim_kf_track_to_work_area(
     out
 }
 
-fn collect_visual_keyed_slots<'a>(
+fn collect_visual_keyed_slots_by_element<'a>(
+    targets: &[primer_plan::FollowTargetRow],
     parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
-) -> Vec<u32> {
-    let mut seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-    let mut slots: Vec<u32> = Vec::new();
+) -> BTreeMap<primer_plan::ElementId, std::collections::BTreeSet<u32>> {
+    let mut by_element: BTreeMap<primer_plan::ElementId, std::collections::BTreeSet<u32>> =
+        BTreeMap::new();
     let mut current_slot: Option<u32> = None;
     let mut current_prop_is_css = false;
     for (kind, consts) in parts {
@@ -1593,15 +1603,16 @@ fn collect_visual_keyed_slots<'a>(
             }
             keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR if current_prop_is_css => {
                 if let Some(slot) = current_slot
-                    && seen.insert(slot)
+                    && let Some(target) = targets.get(slot as usize)
+                    && let primer_plan::FollowRef::Made { element, .. } = target.target
                 {
-                    slots.push(slot);
+                    by_element.entry(element).or_default().insert(slot);
                 }
             }
             _ => {}
         }
     }
-    slots
+    by_element
 }
 
 fn build_keyframes<'a>(
@@ -1609,14 +1620,14 @@ fn build_keyframes<'a>(
     name: &str,
     parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
 ) -> Option<String> {
-    build_keyframes_for_slot(tables, name, parts, None)
+    build_keyframes_for_slots(tables, name, parts, None)
 }
 
-fn build_keyframes_for_slot<'a>(
+fn build_keyframes_for_slots<'a>(
     tables: &Tables,
     name: &str,
     parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
-    target_slot: Option<u32>,
+    target_slots: Option<&std::collections::BTreeSet<u32>>,
 ) -> Option<String> {
     let collected: Vec<(u16, &'a [ConstantRow])> = parts.collect();
 
@@ -1704,7 +1715,9 @@ fn build_keyframes_for_slot<'a>(
                 current_slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
             }
             keys::TYPE_KEYED_PROPERTY => {
-                if target_slot.is_some() && current_slot != target_slot {
+                if let Some(allowed) = target_slots
+                    && !current_slot.is_some_and(|s| allowed.contains(&s))
+                {
                     if let Some(block) = anim_blocks.last_mut() {
                         block.tracks.push(RawPropTrack {
                             prop: "",
