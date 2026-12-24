@@ -699,6 +699,8 @@ impl<'a> Checker<'a> {
             syn::Does::ExpectNotCalled(ext) => self.expected_called(root, file, site, ext, &[], &[]).map(|(ext, _)| TestDoes::ExpectNotCalled(ext)),
             syn::Does::ExpectHaptic { preset, intensity } => self.expected_haptic(file, preset, intensity.as_ref()),
             syn::Does::ExpectNotHaptic(preset) => self.expected_not_haptic(file, preset.as_ref()),
+            syn::Does::ExpectStatusBar(value) => self.expected_status_bar(file, value),
+            syn::Does::ExpectHomeBar(value) => self.expected_home_bar(file, value),
             syn::Does::Call { .. } => {
                 let message = format!(
                     "`{}` starts a send's steps as a test's first step, and this test plays a person: it answers the send whole, `book_call {} id=\"c_1\"`",
@@ -754,6 +756,34 @@ impl<'a> Checker<'a> {
             return Some(TestDoes::ExpectNotHaptic(Some(resolved_preset)));
         }
         Some(TestDoes::ExpectNotHaptic(None))
+    }
+
+    /// `expect status-bar "<value>"`: validate resolved status-bar literal.
+    fn expected_status_bar(&mut self, file: usize, value: &syn::Text) -> Option<TestDoes> {
+        if let Some(resolved) = primer_plan::ResolvedStatusBar::parse(&value.text) {
+            return Some(TestDoes::ExpectStatusBar(resolved));
+        }
+        let message = format!(
+            "`{}` is not a resolved `{}` value; expected `\"light-content\"`, `\"dark-content\"`, or `\"hidden\"`",
+            value.text,
+            words::STATUS_BAR
+        );
+        self.refuse(file, value.span, ids::ENUM_NOT_MEMBER, message, ids::ENUM_NOT_MEMBER.remedy());
+        None
+    }
+
+    /// `expect home-bar "<value>"`: validate resolved home-bar literal.
+    fn expected_home_bar(&mut self, file: usize, value: &syn::Text) -> Option<TestDoes> {
+        if let Some(resolved) = primer_plan::ResolvedHomeBar::parse(&value.text) {
+            return Some(TestDoes::ExpectHomeBar(resolved));
+        }
+        let message = format!(
+            "`{}` is not a resolved `{}` value; expected `\"light-content\"`, `\"dark-content\"`, or `\"auto-hide\"`",
+            value.text,
+            words::HOME_BAR
+        );
+        self.refuse(file, value.span, ids::ENUM_NOT_MEMBER, message, ids::ENUM_NOT_MEMBER.remedy());
+        None
     }
 
     /// Peels trailing pacing clauses (`hold=`, `duration=`, `at=`) that
@@ -4833,7 +4863,9 @@ fn step_kind_name(does: &syn::Does) -> &'static str {
         | syn::Does::ExpectCalled { .. }
         | syn::Does::ExpectNotCalled(_)
         | syn::Does::ExpectHaptic { .. }
-        | syn::Does::ExpectNotHaptic(_) => words::EXPECT,
+        | syn::Does::ExpectNotHaptic(_)
+        | syn::Does::ExpectStatusBar(_)
+        | syn::Does::ExpectHomeBar(_) => words::EXPECT,
     }
 }
 

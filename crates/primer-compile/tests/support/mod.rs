@@ -781,7 +781,9 @@ impl Walk<'_> {
             TestDoes::ExpectNotSent(_)
             | TestDoes::ExpectNotCalled(_)
             | TestDoes::ExpectHaptic { .. }
-            | TestDoes::ExpectNotHaptic(_) => {}
+            | TestDoes::ExpectNotHaptic(_)
+            | TestDoes::ExpectStatusBar(_)
+            | TestDoes::ExpectHomeBar(_) => {}
             TestDoes::ExpectCalled { ext, fields } => {
                 let declared = self.program.externs.get(ext.0).map_or(0, |declared| declared.parameters.len());
                 for field in fields {

@@ -110,7 +110,9 @@ fn carried_within_limits(tests: &[CompiledTest]) {
                 | Act::ExpectNotSent { .. }
                 | Act::ExpectNotCalled { .. }
                 | Act::ExpectHaptic { .. }
-                | Act::ExpectNotHaptic { .. } => Vec::new(),
+                | Act::ExpectNotHaptic { .. }
+                | Act::ExpectStatusBar(_)
+                | Act::ExpectHomeBar(_) => Vec::new(),
                 Act::ExpectState { value, empty, .. } => core::iter::once(value).chain(empty).collect(),
                 // A constant's value is worked out when the test is compiled;
                 // both sides of the comparison are carried.
@@ -262,6 +264,8 @@ fn shown(plan: &Plan, act: &Act) -> String {
             Some(preset) => format!("expect not haptic {preset:?}"),
             None => "expect not haptic".to_string(),
         },
+        Act::ExpectStatusBar(value) => format!("expect status-bar {:?}", value.as_str()),
+        Act::ExpectHomeBar(value) => format!("expect home-bar {:?}", value.as_str()),
     }
 }
 
@@ -1196,4 +1200,64 @@ fn a_resource_s_bodies_ask_the_host_as_a_derive_s_body_does() {
     let by_read = hosts(&compiled(program("name == \"\"", body, "current(check)")));
     assert_eq!(by_read, by_derive);
     assert!(by_read.2 && !by_read.0.is_empty() && !by_read.1.is_empty(), "{by_read:?}");
+}
+
+#[test]
+fn expect_status_bar_and_home_bar_compile_and_refuse_invalid_values() {
+    let main_pr = "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column status-bar=\"light-content\" home-bar=\"auto-hide\"
+      text \"Hi\"
+";
+    let valid_test = "\
+test \"all resolved status-bar and home-bar values compile\"
+  event opened
+  expect status-bar \"light-content\"
+  expect status-bar \"dark-content\"
+  expect status-bar \"hidden\"
+  expect home-bar \"light-content\"
+  expect home-bar \"dark-content\"
+  expect home-bar \"auto-hide\"
+";
+    let (plan, tests) = compile_with_tests(&[("main.pr", main_pr), ("main.test.pr", valid_test)], "main", &HEADER)
+        .unwrap_or_else(|refusals| panic!("expected valid test to compile: {refusals:#?}"));
+    assert_eq!(tests.len(), 1);
+    let steps: Vec<String> = tests[0].steps.iter().map(|s| shown(&plan, &s.act)).collect();
+    assert_eq!(
+        steps,
+        [
+            "event opened on Client",
+            "expect status-bar \"light-content\"",
+            "expect status-bar \"dark-content\"",
+            "expect status-bar \"hidden\"",
+            "expect home-bar \"light-content\"",
+            "expect home-bar \"dark-content\"",
+            "expect home-bar \"auto-hide\"",
+        ]
+    );
+
+    // `"auto"` is an authoring input, not a resolved assertion value.
+    let bad_status = "test \"auto rejected\"\n  event opened\n  expect status-bar \"auto\"\n";
+    let err = compile_with_tests(&[("main.pr", main_pr), ("main.test.pr", bad_status)], "main", &HEADER).unwrap_err();
+    assert!(err.refusals.iter().any(|r| r.id == "enum.not_member"), "expected enum.not_member, got {err:#?}");
+
+    // `"hidden"` is invalid for `home-bar` (which uses `"auto-hide"`).
+    let bad_home = "test \"hidden rejected\"\n  event opened\n  expect home-bar \"hidden\"\n";
+    let err = compile_with_tests(&[("main.pr", main_pr), ("main.test.pr", bad_home)], "main", &HEADER).unwrap_err();
+    assert!(err.refusals.iter().any(|r| r.id == "enum.not_member"), "expected enum.not_member, got {err:#?}");
 }

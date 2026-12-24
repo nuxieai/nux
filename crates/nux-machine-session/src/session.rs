@@ -4206,65 +4206,7 @@ impl Session {
         let Some(index) = stack.iter().position(|one| one.instance() == instance) else {
             return Err(Status::UnknownInstance);
         };
-        let Some(entry) = stack.get(index) else {
-            return Err(Status::UnknownInstance);
-        };
-        let Some(component) = entry.component(tables) else {
-            return Err(Status::UnknownInstance);
-        };
-        let Some(row) = tables.components.get(component.index()) else {
-            return Err(Status::UnknownInstance);
-        };
-
-        // Determine whether this presentation belongs to a sheet segment
-        // (either directly presented as a sheet or pushed inside a sheet).
-        let mut is_sheet = false;
-        let mut cursor = page::bottom(tables, &stack, index);
-        while let Some(at) = cursor {
-            match stack.get(at).and_then(|on| route_of(tables, on.shown)).map(|(_, pres)| pres) {
-                Some(primer_plan::Presentation::Sheet) => {
-                    is_sheet = true;
-                    break;
-                }
-                Some(primer_plan::Presentation::Push) if at > 0 => {
-                    cursor = page::bottom(tables, &stack, at.saturating_sub(1));
-                }
-                _ => break,
-            }
-        }
-
-        // Read latest evaluated dynamic `status-bar` / `home-bar` root bindings if present.
-        let mut status_override: Option<&str> = None;
-        let mut home_override: Option<&str> = None;
-        if let Some(state) = self.device.alive.view.of(instance).and_then(|iv| iv.state.as_ref())
-            && let Some(bindings) = tables.bindings_of(component)
-        {
-            for (offset, binding) in bindings.iter().enumerate() {
-                if binding.object != row.root {
-                    continue;
-                }
-                let Some(key) = tables.string(binding.key) else {
-                    continue;
-                };
-                if key == primer_plan::property::words::STATUS_BAR {
-                    if let Some(Some(primer_plan::Value::Text(text))) = state.written.get(offset) {
-                        status_override = Some(text.as_str());
-                    }
-                } else if key == primer_plan::property::words::HOME_BAR {
-                    if let Some(Some(primer_plan::Value::Text(text))) = state.written.get(offset) {
-                        home_override = Some(text.as_str());
-                    }
-                }
-            }
-        }
-
-        Ok(row.system_bars.resolve(
-            status_override,
-            home_override,
-            row.canvas,
-            self.device.alive.view.environment.dark,
-            is_sheet,
-        ))
+        page::system_bars(tables, &stack, &self.device.alive.view, index).ok_or(Status::UnknownInstance)
     }
 
     /// The scene's assets, each at its position among them: what the host

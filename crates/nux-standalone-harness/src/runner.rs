@@ -714,6 +714,8 @@ fn expected_text(plan: &Plan, act: Option<&Act>) -> String {
             format!("no `{preset}` haptic")
         }
         Some(Act::ExpectNotHaptic { preset: None }) => "no haptic".to_owned(),
+        Some(Act::ExpectStatusBar(want)) => format!("status-bar is {:?}", want.as_str()),
+        Some(Act::ExpectHomeBar(want)) => format!("home-bar is {:?}", want.as_str()),
         Some(Act::Reply { ext, .. } | Act::Fail { ext, .. }) => {
             format!("a send of `{}` out, to answer", extern_name(plan, *ext))
         }
@@ -3442,6 +3444,8 @@ fn run_one(
                 });
                 check_route(&session, want.as_deref())
             }
+            Act::ExpectStatusBar(want) => check_status_bar(&session, *want),
+            Act::ExpectHomeBar(want) => check_home_bar(&session, *want),
             Act::ExpectOwed(action) => {
                 let want = plan
                     .tables()
@@ -3786,6 +3790,140 @@ test "haptic-only starting action finishes cleanly"
         let results = run_tests(&[("main.pr", main_pr), ("main.test.pr", test_pr)]);
         assert_eq!(results.len(), 1);
         assert!(results[0].failure.is_none(), "haptic-only test failed: {:?}", results[0].failure);
+    }
+
+    #[test]
+    fn expect_status_bar_and_home_bar_covers_static_auto_reactive_sheet_and_failures() {
+        let main_pr = r##"
+routes nav
+  intro "/"
+  dark_auto "/dark"
+  sheet_view "/sheet"
+
+event client opened()
+
+component App
+  on opened
+    begin
+
+  action begin
+    nav = push(nav, path("intro"))
+
+  action to_dark
+    nav = push(nav, path("dark_auto"))
+
+  action to_sheet
+    nav = push(nav, path("sheet_view"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "intro"
+        Intro(next=to_dark)  presentation="cover"
+      if e.name == "dark_auto"
+        DarkAuto(open_sheet=to_sheet)  presentation="push"
+      if e.name == "sheet_view"
+        SheetView  presentation="sheet" swipe=none
+
+component Intro
+  props
+    next: action
+  state ready = false
+  action reveal
+    ready = true
+  view
+    column id="page" status-bar=(ready ? "light-content" : "hidden") home-bar=(ready ? "dark-content" : "auto-hide") background-color="#101820"
+      button id="reveal" press=reveal
+        text "Reveal"
+      button id="next" press=next
+        text "Next"
+
+component DarkAuto
+  props
+    open_sheet: action
+  view
+    column id="page" background-color="light-dark(#ffffff, #101820)"
+      button id="sheet" press=open_sheet
+        text "Open sheet"
+
+component SheetView
+  view
+    column id="page" status-bar="hidden" home-bar="auto-hide" background-color="#ffffff"
+      text "Sheet"
+"##;
+        let test_pr = r#"
+test "reactive status-bar, auto contrast, and sheet rules"
+  event opened
+  expect status-bar "hidden"
+  expect home-bar "auto-hide"
+  tap "reveal"
+  expect status-bar "light-content"
+  expect home-bar "dark-content"
+  tap "next"
+  expect status-bar "dark-content"
+  expect home-bar "dark-content"
+  prefer prefers-color-scheme dark
+  expect status-bar "light-content"
+  expect home-bar "light-content"
+  tap "sheet"
+  expect status-bar "light-content"
+  expect home-bar "auto-hide"
+
+test "mismatch reports resolved bar value"
+  event opened
+  expect status-bar "dark-content"
+"#;
+        let results = run_tests(&[("main.pr", main_pr), ("main.test.pr", test_pr)]);
+        assert_eq!(results.len(), 2);
+        assert!(results[0].failure.is_none(), "system-bars test failed: {:?}", results[0].failure);
+        let failure = results[1].failure.as_ref().expect("mismatch test should fail");
+        assert!(
+            failure.found.iter().any(|line| line.contains("hidden")),
+            "expected actual resolved status-bar in failure: {:?}",
+            failure
+        );
+    }
+}
+
+fn check_top_system_bars(session: &StandaloneSession<'_>) -> Result<primer_plan::ResolvedSystemBars, Vec<String>> {
+    if !session.started() {
+        return Err(session.no_experience_lines());
+    }
+    if let Some(ending) = session.ended() {
+        return Err(vec![describe_ending(&ending)]);
+    }
+    let Some(stack) = session.record().map(|r| r.stack()) else {
+        return Err(session.open_lines());
+    };
+    let Some(top_index) = stack.len().checked_sub(1) else {
+        return Err(session.open_lines());
+    };
+    nux_machine::page::system_bars(session.plan.tables(), &stack, session.view(), top_index)
+        .ok_or_else(|| session.open_lines())
+}
+
+fn check_status_bar(
+    session: &StandaloneSession<'_>,
+    want: primer_plan::ResolvedStatusBar,
+) -> Result<(), Vec<String>> {
+    let bars = check_top_system_bars(session)?;
+    let got = bars.status();
+    if got == want {
+        Ok(())
+    } else {
+        Err(vec![format!("status-bar is {:?}", got.as_str())])
+    }
+}
+
+fn check_home_bar(
+    session: &StandaloneSession<'_>,
+    want: primer_plan::ResolvedHomeBar,
+) -> Result<(), Vec<String>> {
+    let bars = check_top_system_bars(session)?;
+    let got = bars.home();
+    if got == want {
+        Ok(())
+    } else {
+        Err(vec![format!("home-bar is {:?}", got.as_str())])
     }
 }
 
