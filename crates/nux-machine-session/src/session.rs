@@ -5211,20 +5211,39 @@ impl Session {
                 .is_some_and(|b| !b.presses_only && b.under_id == row_id)
     }
 
-    pub(crate) fn interactive_top_state(&self, row_id: u64) -> Option<(f32, f32)> {
-        let back = self.interactive_back.as_ref()?;
-        if back.presses_only || back.top_id != row_id {
-            return None;
+    pub(crate) fn active_presentation_top_state(&self, row_id: u64) -> Option<(f32, f32)> {
+        if let Some(back) = self.interactive_back.as_ref()
+            && !back.presses_only
+            && back.top_id == row_id
+        {
+            let (p, _) = back.clock.eval_at(self.now, back.timing.curve);
+            let done = back.clock.is_done(self.now);
+            let committed = back.clock.is_committed();
+            let pres_progress = if back.reduce_motion {
+                if done && committed { 0.0 } else { 1.0 }
+            } else {
+                p
+            };
+            return Some((p.clamp(0.0, 1.0), pres_progress));
         }
-        let (p, _) = back.clock.eval_at(self.now, back.timing.curve);
-        let done = back.clock.is_done(self.now);
-        let committed = back.clock.is_committed();
-        let pres_progress = if back.reduce_motion {
-            if done && committed { 0.0 } else { 1.0 }
-        } else {
-            p
-        };
-        Some((p.clamp(0.0, 1.0), pres_progress))
+        if let Some(fade) = self.surface_fades.get(&row_id)
+            && !fade.completed
+            && !self.waiting.contains(&row_id)
+        {
+            let waiting_for_carry = fade.move_spec.as_ref().is_some_and(|spec| spec.waiting_for_carry);
+            let (eased, factor) = if waiting_for_carry {
+                (0.0, fade.from_factor)
+            } else {
+                (fade.eased_at(self.now), fade.factor_at(self.now))
+            };
+            let pres_progress = if fade.reduce_motion {
+                fade.to_factor
+            } else {
+                fade.from_factor + (fade.to_factor - fade.from_factor) * eased
+            };
+            return Some((factor.clamp(0.0, 1.0), pres_progress));
+        }
+        None
     }
 
     fn set_logical_cover_progress(&mut self, row_id: u64, value: f32) {
