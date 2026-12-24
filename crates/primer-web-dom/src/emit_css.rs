@@ -409,7 +409,10 @@ fn extract_element_css(
                         2 => "dotted",
                         _ => "solid",
                     };
-                    base.push("border-width: 0;".to_owned());
+                    // Emit the zero-width reset before any per-side widths from
+                    // `extract_layout_css` so static `border-*-width` declarations win
+                    // while unspecified sides stay 0 instead of browser `medium`.
+                    base.insert(0, "border-width: 0;".to_owned());
                     base.push(format!("border-style: {word};"));
                 }
             }
