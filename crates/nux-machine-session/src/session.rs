@@ -5155,6 +5155,16 @@ impl Session {
         self.drain_queued_external()
     }
 
+    pub(crate) fn is_row_cover_transitioning(&self, row_id: u64) -> bool {
+        self.surface_fades
+            .values()
+            .any(|f| !f.completed && f.cover_under.is_some_and(|(id, _)| id == row_id))
+            || self
+                .interactive_back
+                .as_ref()
+                .is_some_and(|b| !b.presses_only && b.under_id == row_id)
+    }
+
     fn set_logical_cover_progress(&mut self, row_id: u64, value: f32) {
         if value.to_bits() == 0.0_f32.to_bits() {
             self.surface_cover_progress.remove(&row_id);
@@ -6718,7 +6728,7 @@ impl Session {
                     });
                     (first_paint, factor, eased, pres_progress, cover_progress, done, committed, fade.component, fade.half, fade.under, fade.cover_under, move_info)
                 };
-                let peer_wake = if first_paint && half == Half::Entered {
+                let peer_wake = if (first_paint || scheduled_nonempty) && half == Half::Entered {
                     under
                 } else if first_paint && half == Half::Exited {
                     move_info.as_ref().map(|(other_id, other_comp, ..)| (*other_id, *other_comp))
@@ -7049,7 +7059,7 @@ impl Session {
                         back.from_root_opacity_pinned,
                     )
                 };
-                if first_paint
+                if (first_paint || scheduled_nonempty)
                     && let Some(under_iv) = self.device.alive.view.of(Instance(under_id))
                     && let Ok(wakes) = surface_sleep_operations(&self.plan, under_comp, under_iv, false)
                 {
@@ -7089,7 +7099,7 @@ impl Session {
                     top_comp,
                     opacity_clamped,
                     pres_progress,
-                    first_paint.then_some((under_id, under_comp)),
+                    (first_paint || scheduled_nonempty).then_some((under_id, under_comp)),
                     cover_mirror,
                 );
                 if first_paint {
@@ -25243,16 +25253,23 @@ component Detail
             true
         })
         .unwrap();
+        let mut peer_engine = nux_engine::Scene::with_size(800.0, 600.0);
+        apply_ops(&mut peer_engine, &late_ops, "late_peer_mid_scrub");
+        peer_engine.advance(0.016);
+        let late_root = ps.peers.get(&late_peer).unwrap().view.of(Instance(p_home.instance)).unwrap().state.as_ref().unwrap().made[0].expect("late_root");
+        let wide_copy_obj = p_names.object(p_home_comp, "wide_copy").expect("wide_copy");
+        let wide_copy_el = p_plan
+            .arm_content(then_arm)
+            .iter()
+            .copied()
+            .find(|&el| p_plan.tables().element_objects_of(el).is_some_and(|objs| objs.first().and_then(|o| o.object) == Some(wide_copy_obj)))
+            .expect("wide_copy_el");
+        let wide_copy_id = late_root + p_plan.element_place(wide_copy_el).unwrap().1;
+        let wide_copy_idx = peer_engine.resolve_ref(nux_engine::ObjectRef::Id(wide_copy_id)).expect("wide_copy node").as_usize();
         assert!(
-            late_ops.iter().any(|op| matches!(
-                op,
-                Operation::SetCreated {
-                    property: nux_scene_driver::PROP_PRESENTATION_COVER_PROGRESS,
-                    value: primer_plan::property::Written::Number(v),
-                    ..
-                } if (*v - 0.4).abs() < 1e-3
-            )),
-            "late-attached Duo peer mid-scrub must replay stored PROP_PRESENTATION_COVER_PROGRESS=0.4"
+            (peer_engine.transforms.opacity[wide_copy_idx] - 0.6).abs() < 0.05,
+            "late-attached Duo peer mid-scrub (p=0.4) must wake cover follow and render opacity ~0.6, got {}",
+            peer_engine.transforms.opacity[wide_copy_idx]
         );
 
         // Part D: A `presses_only` swipe interrupting an active entering fade must settle
