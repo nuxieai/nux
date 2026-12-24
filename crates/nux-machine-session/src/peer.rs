@@ -565,7 +565,7 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
                             }
                         }
                     }
-                    if let Some((opacity, pres_progress)) = session.interactive_top_state(inst.0) {
+                    if let Some((opacity, pres_progress)) = session.active_presentation_top_state(inst.0) {
                         if let Ok(opacity_ops) = surface_opacity_operations(plan, comp, peer_iv, opacity) {
                             replay_ops.extend(opacity_ops);
                         }
