@@ -897,18 +897,14 @@ impl InteractiveBack {
         if (p0 - c0).abs() <= 1e-6 {
             return p;
         }
-        if p <= p0 {
-            if p0 > 1e-6 {
-                (p / p0) * c0
-            } else if p <= 0.0 {
-                0.0
-            } else {
-                c0 + (1.0 - c0) * p
-            }
-        } else if (1.0 - p0) > 1e-6 {
-            c0 + ((p - p0) / (1.0 - p0)) * (1.0 - c0)
+        if p0 <= 1e-6 {
+            c0 + (1.0 - c0) * p
+        } else if (1.0 - p0) <= 1e-6 {
+            p * c0
+        } else if p <= p0 {
+            (p / p0) * c0
         } else {
-            p
+            c0 + ((p - p0) / (1.0 - p0)) * (1.0 - c0)
         }
     }
 }
@@ -24381,6 +24377,33 @@ component DetailB
             "Home copy must stay hidden at cover_progress=0.75, got {}",
             engine.transforms.opacity[home_copy_idx]
         );
+        // Check degenerate interactive-back interruption right on frame 0 (`initial_progress=0.0`,
+        // `cover_start=0.75`): `cover_progress_at(0.0)` must preserve 0.75 with zero jump to 0.0.
+        let deg_back = InteractiveBack {
+            page: home.instance,
+            top_id: detail_b.instance,
+            top_comp: detail_b_comp,
+            under_id: home.instance,
+            under_comp: home_comp,
+            reduce_motion: false,
+            presses_only: false,
+            action: InteractiveAction::Close { instance: Instance(detail_b.instance) },
+            timing: PresentationTiming::default_timing().exit,
+            clock: PresentationClock::Interactive { progress: 0.0 },
+            pairs: Vec::new(),
+            carried: Vec::new(),
+            active_copies: Vec::new(),
+            from_root_opacity_pinned: false,
+            woke_under: false,
+            dirty: false,
+            last_now: None,
+            last_progress: 0.0,
+            initial_progress: 0.0,
+            cover_start: 0.75,
+        };
+        assert!((deg_back.cover_progress_at(0.0) - 0.75).abs() < 1e-5);
+        assert!((deg_back.cover_progress_at(0.5) - 0.875).abs() < 1e-5);
+        assert!((deg_back.cover_progress_at(1.0) - 1.0).abs() < 1e-5);
         s.set_now(4_575);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
