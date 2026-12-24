@@ -78,6 +78,10 @@ pub const PROP_PRESENTATION_PROGRESS: u16 = 62050;
 /// Per-node covered-route presentation progress property (`0.0` uncovered -> `1.0` covered),
 /// sampled by `AnimationFollow` bindings with `FOLLOW_AXIS_PRESENTATION_COVER` (UNIV-8924).
 pub const PROP_PRESENTATION_COVER_PROGRESS: u16 = 62053;
+/// Per-node route presentation fade multiplier (`0.0..=1.0`, default `1.0`),
+/// composed multiplicatively with `PROP_OPACITY` so a route's own fade never
+/// fights a `FOLLOW_AXIS_PRESENTATION_COVER` animation keying root opacity (UNIV-8924).
+pub const PROP_PRESENTATION_FADE_FACTOR: u16 = 62054;
 pub const PROP_SM_LAYER_MIX_VALUE: u16 = 60053;
 pub const PROP_SM_LAYER_MIX_INPUT_ID: u16 = 60054;
 pub const PROP_KEYFRAME_HAPTIC_DURATION_MS: u16 = 60055;

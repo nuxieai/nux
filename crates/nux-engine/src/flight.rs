@@ -2018,11 +2018,7 @@ fn sample_flight_pose_stopping_before(
         let mut op = 1.0f32;
         let mut cursor = node;
         while cursor.is_some() && cursor != stop {
-            op *= transforms
-                .opacity
-                .get(cursor.as_usize())
-                .copied()
-                .unwrap_or(1.0);
+            op *= transforms.effective_opacity(cursor);
             cursor = tree.parent(cursor);
         }
         op
@@ -2074,11 +2070,7 @@ fn sample_world_rect_stopping_before(
         let mut op = 1.0f32;
         let mut cursor = node;
         while cursor.is_some() && cursor != stop {
-            op *= transforms
-                .opacity
-                .get(cursor.as_usize())
-                .copied()
-                .unwrap_or(1.0);
+            op *= transforms.effective_opacity(cursor);
             cursor = tree.parent(cursor);
         }
         op
@@ -2139,7 +2131,7 @@ fn propagate_lifted_descendants(
             *slot = world;
         }
         let parent_op = transforms.render_opacity(parent);
-        let self_op = transforms.opacity.get(ni).copied().unwrap_or(1.0);
+        let self_op = transforms.effective_opacity(node);
         if let Some(slot) = transforms.render_opacity.get_mut(ni) {
             *slot = parent_op * self_op;
         }

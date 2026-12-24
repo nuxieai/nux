@@ -1419,6 +1419,14 @@ pub const PROP_TRANSITION_DRAG_TRAVEL: u16 = 62052;
 /// Fork-band schema key for covered-route presentation progress `0.0..1.0`
 /// (`0.0` uncovered -> `1.0` covered) on an underlying route's primary root box (UNIV-8924).
 pub const PROP_PRESENTATION_COVER_PROGRESS: u16 = 62053;
+/// Fork-band schema key for route presentation fade multiplier (`0.0..=1.0`),
+/// composed multiplicatively with `PROP_OPACITY` on roots with cover opacity follows (UNIV-8924).
+pub const PROP_PRESENTATION_FADE_FACTOR: u16 = 62054;
+const ANIMATION_FOLLOW_TYPE_KEY: u16 = 60006;
+const FOLLOW_AXIS_PROPERTY_KEY: u16 = 60040;
+const FOLLOW_AXIS_PRESENTATION_COVER_VALUE: u32 = 3;
+const KEYED_OBJECT_TYPE_KEY: u16 = 25;
+const KEYED_OBJECT_ID_PROPERTY_KEY: u16 = 51;
 
 fn element_has_live_motion_on(
     plan: &Plan,
@@ -1531,6 +1539,101 @@ fn root_has_live_opacity_motion(
     element_has_live_motion_on(plan, comp, state, element, WORLD_OPACITY_PROPERTY_KEY, true)
 }
 
+fn root_has_cover_opacity_follow(
+    plan: &Plan,
+    comp: ComponentId,
+    state: &ComponentView,
+    element: primer_plan::ElementId,
+) -> bool {
+    let t = plan.tables();
+    let follow_first = t.follows.partition_point(|follow| follow.component < comp);
+    for (idx, live) in state.follow_motions.iter().enumerate() {
+        if live.is_none() {
+            continue;
+        }
+        let Some(follow_idx) = follow_first.checked_add(idx).and_then(|i| u32::try_from(i).ok()) else {
+            continue;
+        };
+        let follow_id = primer_plan::FollowId(follow_idx);
+        let Some(follow_row) = t.follows.get(follow_id.index()) else {
+            continue;
+        };
+        if follow_row.component != comp {
+            break;
+        }
+        if !matches!(follow_row.source, primer_plan::FollowRef::Presentation) {
+            continue;
+        }
+        let Some(targets) = t.follow_targets_of(follow_id) else {
+            continue;
+        };
+        let has_root_target = targets.iter().any(|target| {
+            matches!(
+                target.target,
+                primer_plan::FollowRef::Made { element: target_el, position: 0 } if target_el == element
+            )
+        });
+        if !has_root_target {
+            continue;
+        }
+        let Some(parts) = t.follow_parts_of(follow_id) else {
+            continue;
+        };
+        let mut is_cover = false;
+        let mut current_slot: Option<u32> = None;
+        let mut keys_root_opacity = false;
+        for (part_pos, part) in parts.iter().enumerate() {
+            let Some(consts) = u32::try_from(part_pos)
+                .ok()
+                .and_then(|pos| follow_row.parts.nth(pos))
+                .and_then(|part_id| t.follow_constants_of(part_id))
+            else {
+                continue;
+            };
+            match part.kind {
+                ANIMATION_FOLLOW_TYPE_KEY => {
+                    if consts.iter().any(|c| {
+                        c.property == FOLLOW_AXIS_PROPERTY_KEY
+                            && matches!(c.value, primer_plan::EngineValue::Unsigned(v) if v == FOLLOW_AXIS_PRESENTATION_COVER_VALUE)
+                    }) {
+                        is_cover = true;
+                    }
+                }
+                KEYED_OBJECT_TYPE_KEY => {
+                    current_slot = consts.iter().find_map(|c| {
+                        (c.property == KEYED_OBJECT_ID_PROPERTY_KEY)
+                            .then_some(&c.value)
+                            .and_then(|v| match *v {
+                                primer_plan::EngineValue::Unsigned(id) => Some(id),
+                                _ => None,
+                            })
+                    });
+                }
+                KEYED_PROPERTY_TYPE_KEY => {
+                    if let Some(slot) = current_slot
+                        && let Some(target) = targets.get(slot as usize)
+                        && matches!(
+                            target.target,
+                            primer_plan::FollowRef::Made { element: target_el, position: 0 } if target_el == element
+                        )
+                        && consts.iter().any(|c| {
+                            c.property == KEYED_PROPERTY_KEY_PROPERTY_KEY
+                                && matches!(c.value, primer_plan::EngineValue::Unsigned(v) if v == u32::from(WORLD_OPACITY_PROPERTY_KEY))
+                        })
+                    {
+                        keys_root_opacity = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if is_cover && keys_root_opacity {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resolve a root element's live resting opacity (static constant overridden by
 /// any evaluated dynamic binding in `state.written` and any placed use-site
 /// constant/binding override), plus whether an active animation/follow drives
@@ -1615,6 +1718,7 @@ struct SurfaceRootOpacity {
     id: u64,
     base_opacity: f32,
     animated: bool,
+    has_cover_opacity_follow: bool,
     has_transition: bool,
 }
 
@@ -1653,6 +1757,7 @@ fn push_own_surface_roots_with_opacity(
                         id,
                         base_opacity,
                         animated,
+                        has_cover_opacity_follow: root_has_cover_opacity_follow(plan, comp, state, element),
                         has_transition: root_has_property_transition(plan, element),
                     });
                 }
@@ -1687,6 +1792,7 @@ fn push_own_surface_roots_with_opacity(
                                 id,
                                 base_opacity,
                                 animated,
+                                has_cover_opacity_follow: root_has_cover_opacity_follow(plan, comp, state, element),
                                 has_transition: root_has_property_transition(plan, element),
                             });
                             pushed = true;
@@ -1699,6 +1805,7 @@ fn push_own_surface_roots_with_opacity(
                         id: arm_base,
                         base_opacity: 1.0,
                         animated: false,
+                        has_cover_opacity_follow: false,
                         has_transition: true,
                     });
                 }
@@ -1707,6 +1814,7 @@ fn push_own_surface_roots_with_opacity(
                     id: arm_base,
                     base_opacity: 1.0,
                     animated: false,
+                    has_cover_opacity_follow: false,
                     has_transition: true,
                 });
             }
@@ -1930,6 +2038,18 @@ fn surface_opacity_operations_with_keep(
     let mut ops = Vec::with_capacity(roots.len());
     let mut fallback_batch: Vec<commands::Command> = Vec::new();
     for root in roots {
+        if root.has_cover_opacity_follow {
+            // Compose route fade multiplicatively via `PROP_PRESENTATION_FADE_FACTOR`
+            // so a resting or active `-primer-presentation-cover` follow keying
+            // root `opacity` never overwrites this route's own entrance/exit fade.
+            ops.push(Operation::SetCreated {
+                path: Vec::new(),
+                id: root.id,
+                property: PROP_PRESENTATION_FADE_FACTOR,
+                value: Written::Number(factor),
+            });
+            continue;
+        }
         if root.animated && factor >= 1.0 {
             continue;
         }

@@ -5181,7 +5181,6 @@ impl Session {
     fn set_logical_cover_progress(&mut self, row_id: u64, value: f32) {
         if value.to_bits() == 0.0_f32.to_bits() {
             self.surface_cover_progress.remove(&row_id);
-            self.surface_cover_applied_source.remove(&row_id);
         } else {
             self.surface_cover_progress.insert(row_id, value);
         }
@@ -6802,7 +6801,8 @@ impl Session {
                     self.surface_cover_pending.remove(&cover_id);
                     if let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id)) {
                         let cover_ops = surface_presentation_cover_progress_operations(&self.plan, cover_comp, cover_iv, cover_progress);
-                        let src_id = (cover_progress.to_bits() != 0.0_f32.to_bits())
+                        let src_id = (cover_progress.to_bits() != 0.0_f32.to_bits()
+                            || self.surface_cover_applied_source.contains_key(&cover_id))
                             .then(|| surface_presentation_source_id(&self.plan, cover_comp, cover_iv))
                             .flatten();
                         if !cover_ops.is_empty() {
@@ -7107,7 +7107,8 @@ impl Session {
                     self.surface_cover_pending.remove(&under_id);
                     if let Some(under_iv) = self.device.alive.view.of(Instance(under_id)) {
                         let cover_ops = surface_presentation_cover_progress_operations(&self.plan, under_comp, under_iv, cover_progress);
-                        let src_id = (cover_progress.to_bits() != 0.0_f32.to_bits())
+                        let src_id = (cover_progress.to_bits() != 0.0_f32.to_bits()
+                            || self.surface_cover_applied_source.contains_key(&under_id))
                             .then(|| surface_presentation_source_id(&self.plan, under_comp, under_iv))
                             .flatten();
                         if !cover_ops.is_empty() {
@@ -7300,7 +7301,8 @@ impl Session {
                 }
                 if let Some(cover_iv) = self.device.alive.view.of(Instance(cover_id)) {
                     let cover_ops = surface_presentation_cover_progress_operations(&self.plan, cover_comp, cover_iv, cover_val);
-                    let src_id = (cover_val.to_bits() != 0.0_f32.to_bits())
+                    let src_id = (cover_val.to_bits() != 0.0_f32.to_bits()
+                        || self.surface_cover_applied_source.contains_key(&cover_id))
                         .then(|| surface_presentation_source_id(&self.plan, cover_comp, cover_iv))
                         .flatten();
                     if !cover_ops.is_empty() {
@@ -7341,26 +7343,29 @@ impl Session {
             {
                 if let Some(top_iv) = self.device.alive.view.of(top_row) {
                     let reset_ops = surface_presentation_cover_progress_operations(&self.plan, top_comp, top_iv, 0.0);
+                    let top_src = surface_presentation_source_id(&self.plan, top_comp, top_iv);
                     if !reset_ops.is_empty() {
                         self.apply_translated_ops(bottom, reset_ops, apply)?;
+                        if let Some(src_id) = top_src {
+                            self.surface_cover_applied_source.insert(top_row.0, src_id);
+                        }
                     }
                 }
                 self.surface_cover_progress.remove(&top_row.0);
                 self.surface_cover_pending.remove(&top_row.0);
-                self.surface_cover_applied_source.remove(&top_row.0);
                 crate::peer::mirror_presentation_cover_value_to_peers(self, bottom, top_row.0, top_comp, 0.0);
             }
-            // Replay stored non-zero cover progress onto any covered live row on
-            // `bottom` whose primary presentation source was replaced (e.g., via
-            // conditional arm swap or responsive resize after settlement).
+            // Replay stored cover progress (including `0.0` resets when a previously
+            // covered live root becomes primary again!) onto any live row on `bottom`
+            // whose primary presentation source changed.
             for &row in &live_page_rows {
                 if self.waiting.contains(&row.0) {
                     continue;
                 }
-                let Some(&cover_val) = self.surface_cover_progress.get(&row.0) else {
-                    continue;
-                };
-                if cover_val.to_bits() == 0.0_f32.to_bits() {
+                let cover_val = self.surface_cover_progress.get(&row.0).copied().unwrap_or(0.0);
+                if cover_val.to_bits() == 0.0_f32.to_bits()
+                    && !self.surface_cover_applied_source.contains_key(&row.0)
+                {
                     continue;
                 }
                 if let Some(row_comp) = stack
@@ -25651,6 +25656,251 @@ component Other
             other_fade.cover_from.abs() < 1e-4,
             "forced interactive commit before queued push must clear cover progress so next enter starts at cover_from=0.0, got {}",
             other_fade.cover_from
+        );
+
+        // Part G (Codex R14 P1 + P2):
+        // 1. A `fade` route whose own root has `-primer-presentation-cover` animating opacity
+        //    must preserve its own enter/exit fade via `PROP_PRESENTATION_FADE_FACTOR`.
+        // 2. When an earlier conditional root B mounts over live root A while covered, then
+        //    uncovers while B is primary, then B drops so A becomes primary again, BOTH primary
+        //    and Duo peer must reset A's `PROP_PRESENTATION_COVER_PROGRESS` back to `0.0`.
+        const R14_SRC: &str = r##"routes nav
+  home "/"
+  mid "/mid"
+  top "/top"
+
+event client opened()
+
+keyframes fade_cover
+  0% opacity=1
+  100% opacity=0
+
+component App
+  state show_b = false
+  on opened
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  action open_mid
+    nav = push(nav, path("mid"))
+  action open_top
+    nav = push(nav, path("top"))
+  action go_back
+    nav = back(nav)
+  action toggle_b
+    show_b = not show_b
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(show_b=show_b, next=open_mid, toggle=toggle_b) presentation="cover"
+      if e.name == "mid"
+        Mid(next=open_top, back=go_back, toggle=toggle_b) presentation="fade" presentation-timing="200ms linear"
+      if e.name == "top"
+        Top(back=go_back) presentation="custom" presentation-timing="200ms linear"
+
+component Home
+  props
+    show_b: boolean
+    next: action
+    toggle: action
+  view
+    if show_b
+      box id="root_b" width=10 height=10
+    column id="root_a" width=390 height=844
+      box id="home_copy" width=100 height=40 animation="fade_cover linear" animation-timeline="-primer-presentation-cover"
+      button id="go_mid" press=next
+        text "Mid"
+      button id="toggle_home" press=toggle
+        text "Toggle"
+
+component Mid
+  props
+    next: action
+    back: action
+    toggle: action
+  view
+    column id="mid_root" width=390 height=844 animation="fade_cover linear" animation-timeline="-primer-presentation-cover"
+      button id="go_top" press=next
+        text "Top"
+      button id="mid_back" press=back
+        text "Back"
+      button id="toggle_mid" press=toggle
+        text "Toggle"
+
+component Top
+  props
+    back: action
+  view
+    column width=390 height=844
+      button id="top_back" press=back
+        text "Back"
+"##;
+        let r14_files = [("main.pr", R14_SRC)];
+        let (r14_plan, r14_names, _) = primer_compile::compile_with_scene(
+            &r14_files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-8924-r14", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&r14_files)));
+        let r14_bytes = primer_plan::encode_plan(r14_plan.tables()).expect("encode r14");
+        let (mut r14, _) = Session::open(&r14_bytes).expect("open r14");
+        let mut r14_engine = nux_engine::Scene::with_size(390.0, 844.0);
+        r14.delivery().unwrap().start("opened", 100).unwrap();
+        let r14_home = r14.presented(0).unwrap().presentation;
+        let mut r14_ops = Vec::new();
+        r14.round(r14_home, true, &[], &mut |op| { r14_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_engine, &r14_ops, "r14_mount_home");
+
+        let r14_peer = r14
+            .attach_peer_display(crate::peer::PeerDisplayConfig::new(Place {
+                width: primer_plan::Number::new(390.0).unwrap(),
+                height: primer_plan::Number::new(844.0).unwrap(),
+                ..Place::default()
+            }))
+            .expect("attach r14 peer");
+        let mut r14_peer_engine = nux_engine::Scene::with_size(390.0, 844.0);
+        let mut r14_p_ops = Vec::new();
+        r14.peer_round(r14_peer, r14_home, true, &[], &mut |op| { r14_p_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_peer_engine, &r14_p_ops, "r14_peer_mount_home");
+
+        let r14_home_comp = r14.plan.tables().stack_routes[0].component;
+        let r14_mid_comp = r14.plan.tables().stack_routes[1].component;
+        let r14_top_comp = r14.plan.tables().stack_routes[2].component;
+        let go_mid = univ_8368_created_id(&r14, &r14_names, r14_home, r14_home_comp, "go_mid");
+
+        // Push Mid (presentation="fade" with cover opacity follow on its own root!).
+        r14.delivery().unwrap().scene_press(r14_home, PressTarget::Created(go_mid), &[], 200).unwrap();
+        let r14_mid = r14.presented(1).unwrap().presentation;
+        assert_eq!(r14.write_phase(r14_mid, Phase::Entering), Ok(true));
+        r14.set_now(300); // midpoint of 200ms linear fade -> factor = 0.5
+        r14_ops.clear();
+        r14.round(r14_home, true, &[], &mut |op| { r14_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_engine, &r14_ops, "r14_mid_enter_half");
+        r14_engine.advance(0.016);
+        let mid_root_id = univ_8368_created_id(&r14, &r14_names, r14_mid, r14_mid_comp, "mid_root");
+        let mid_root_idx = r14_engine.resolve_ref(nux_engine::ObjectRef::Id(mid_root_id)).expect("mid_root");
+        assert!(
+            (r14_engine.transforms.render_opacity(mid_root_idx) - 0.5).abs() < 0.05,
+            "Mid entering fade must preserve render_opacity ~0.5 despite cover opacity follow on root, got {}",
+            r14_engine.transforms.render_opacity(mid_root_idx)
+        );
+        // Settle Mid to Idle (`factor = 1.0`, Home covered at `cover_progress = 1.0` on `root_a`).
+        r14.set_now(400);
+        r14_ops.clear();
+        r14.round(r14_home, true, &[], &mut |op| { r14_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_engine, &r14_ops, "r14_mid_enter_done");
+        assert_eq!(r14.write_phase(r14_mid, Phase::Idle), Ok(true));
+        r14_ops.clear();
+        r14.round(r14_home, true, &[], &mut |op| { r14_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_engine, &r14_ops, "r14_mid_idle");
+        r14_p_ops.clear();
+        r14.peer_round(r14_peer, r14_home, true, &[], &mut |op| { r14_p_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_peer_engine, &r14_p_ops, "r14_peer_mid_idle");
+        r14_engine.advance(0.016);
+        assert!(
+            (r14_engine.transforms.render_opacity(mid_root_idx) - 1.0).abs() < 0.02,
+            "Mid settled Idle must reach render_opacity 1.0, got {}",
+            r14_engine.transforms.render_opacity(mid_root_idx)
+        );
+
+        // Push Top over Mid -> Mid's own root cover opacity animates to ~0.5 mid-cover!
+        let go_top = univ_8368_created_id(&r14, &r14_names, r14_mid, r14_mid_comp, "go_top");
+        r14.delivery().unwrap().scene_press(r14_home, PressTarget::Created(go_top), &[], 500).unwrap();
+        let r14_top = r14.presented(2).unwrap().presentation;
+        assert_eq!(r14.write_phase(r14_top, Phase::Entering), Ok(true));
+        r14.set_now(600);
+        r14_ops.clear();
+        r14.round(r14_home, true, &[], &mut |op| { r14_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_engine, &r14_ops, "r14_top_enter_half");
+        r14_p_ops.clear();
+        r14.peer_round(r14_peer, r14_home, true, &[], &mut |op| { r14_p_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_peer_engine, &r14_p_ops, "r14_peer_top_enter_half");
+        r14_engine.advance(0.016);
+        assert!(
+            (r14_engine.transforms.render_opacity(mid_root_idx) - 0.5).abs() < 0.05,
+            "Mid covered mid-enter by Top must animate cover opacity ~0.5, got {}",
+            r14_engine.transforms.render_opacity(mid_root_idx)
+        );
+        // Pop Top immediately back to Mid.
+        let top_back = univ_8368_created_id(&r14, &r14_names, r14_top, r14_top_comp, "top_back");
+        r14.delivery().unwrap().scene_press(r14_home, PressTarget::Created(top_back), &[], 650).unwrap();
+        r14.left(r14_top).unwrap();
+        r14_ops.clear();
+        r14.round(r14_home, true, &[], &mut |op| { r14_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_engine, &r14_ops, "r14_top_cut");
+        r14_p_ops.clear();
+        r14.peer_round(r14_peer, r14_home, true, &[], &mut |op| { r14_p_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_peer_engine, &r14_p_ops, "r14_peer_top_cut");
+
+        // Now while Home is covered on `root_a` (`cover_progress = 1.0`), mount `root_b`
+        // BEFORE `root_a` without dropping `root_a`!
+        let toggle_mid = univ_8368_created_id(&r14, &r14_names, r14_mid, r14_mid_comp, "toggle_mid");
+        r14.delivery().unwrap().scene_press(r14_home, PressTarget::Created(toggle_mid), &[], 700).unwrap();
+        r14_ops.clear();
+        r14.round(r14_home, true, &[], &mut |op| { r14_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_engine, &r14_ops, "r14_mount_root_b_covered");
+        r14_p_ops.clear();
+        r14.peer_round(r14_peer, r14_home, true, &[], &mut |op| { r14_p_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_peer_engine, &r14_p_ops, "r14_peer_mount_root_b_covered");
+
+        // Exit Mid (fade out + uncover Home while `root_b` is primary!).
+        let mid_back = univ_8368_created_id(&r14, &r14_names, r14_mid, r14_mid_comp, "mid_back");
+        r14.delivery().unwrap().scene_press(r14_home, PressTarget::Created(mid_back), &[], 800).unwrap();
+        assert_eq!(r14.write_phase(r14_mid, Phase::Exiting), Ok(true));
+        r14.set_now(900); // midpoint of Mid exit fade -> factor = 0.5
+        r14_ops.clear();
+        r14.round(r14_home, true, &[], &mut |op| { r14_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_engine, &r14_ops, "r14_mid_exit_half");
+        r14_engine.advance(0.016);
+        assert!(
+            (r14_engine.transforms.render_opacity(mid_root_idx) - 0.5).abs() < 0.05,
+            "Mid exiting fade must preserve render_opacity ~0.5 despite cover opacity follow on root, got {}",
+            r14_engine.transforms.render_opacity(mid_root_idx)
+        );
+        r14.set_now(1_000);
+        r14.left(r14_mid).unwrap();
+        r14_ops.clear();
+        r14.round(r14_home, true, &[], &mut |op| { r14_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_engine, &r14_ops, "r14_mid_left");
+        r14_p_ops.clear();
+        r14.peer_round(r14_peer, r14_home, true, &[], &mut |op| { r14_p_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_peer_engine, &r14_p_ops, "r14_peer_mid_left");
+
+        // Now drop `root_b` while Home is uncovered (`cover_progress == 0.0`): `root_a`
+        // becomes primary again and MUST be reset from stale `1.0` back to `0.0` on BOTH
+        // primary and Duo peer!
+        let toggle_home = univ_8368_created_id(&r14, &r14_names, r14_home, r14_home_comp, "toggle_home");
+        r14.delivery().unwrap().scene_press(r14_home, PressTarget::Created(toggle_home), &[], 1_100).unwrap();
+        r14_ops.clear();
+        r14.round(r14_home, true, &[], &mut |op| { r14_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_engine, &r14_ops, "r14_drop_root_b");
+        r14_engine.advance(0.016);
+        let home_copy_id = univ_8368_created_id(&r14, &r14_names, r14_home, r14_home_comp, "home_copy");
+        let home_copy_idx = r14_engine.resolve_ref(nux_engine::ObjectRef::Id(home_copy_id)).expect("home_copy");
+        assert!(
+            (r14_engine.transforms.render_opacity(home_copy_idx) - 1.0).abs() < 0.05,
+            "re-selecting previously covered root_a after dropping root_b must reset cover_progress to 0.0 on primary (opacity ~1.0), got {}",
+            r14_engine.transforms.render_opacity(home_copy_idx)
+        );
+        r14_p_ops.clear();
+        r14.peer_round(r14_peer, r14_home, true, &[], &mut |op| { r14_p_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r14_peer_engine, &r14_p_ops, "r14_peer_drop_root_b");
+        r14_peer_engine.advance(0.016);
+        let peer_home_iv = r14.peers.get(&r14_peer).unwrap().view.of(Instance(r14_home.instance)).unwrap();
+        let peer_base = peer_home_iv.state.as_ref().unwrap().made_with.expect("peer_base");
+        let home_copy_obj = r14_names.object(r14_home_comp, "home_copy").expect("home_copy_obj");
+        let home_copy_el = r14_plan
+            .instance_content(r14_home_comp)
+            .iter()
+            .copied()
+            .find(|&el| r14_plan.tables().element_objects_of(el).is_some_and(|objs| objs.first().and_then(|o| o.object) == Some(home_copy_obj)))
+            .expect("home_copy_el");
+        let peer_copy_id = peer_base + r14_plan.instance_place(home_copy_el).unwrap();
+        let peer_copy_idx = r14_peer_engine.resolve_ref(nux_engine::ObjectRef::Id(peer_copy_id)).expect("peer_copy");
+        assert!(
+            (r14_peer_engine.transforms.render_opacity(peer_copy_idx) - 1.0).abs() < 0.05,
+            "re-selecting previously covered root_a after dropping root_b must reset cover_progress to 0.0 on Duo peer (opacity ~1.0), got {}",
+            r14_peer_engine.transforms.render_opacity(peer_copy_idx)
         );
     }
 }

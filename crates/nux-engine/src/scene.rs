@@ -33,6 +33,7 @@ use crate::model3d::{Model3dAdvanceStats, Model3dTable};
 use crate::motion::{
     FOLLOW_AXIS_PRESENTATION, FOLLOW_AXIS_PRESENTATION_COVER, InterpolatorDef, MotionAdvanceStats,
     MotionPart, MotionTable, MotionValue, PROP_PRESENTATION_COVER_PROGRESS,
+    PROP_PRESENTATION_FADE_FACTOR,
     PROP_PRESENTATION_PROGRESS, PropertyWrite, StateChangeReport, TransitionValue,
 };
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
@@ -595,6 +596,7 @@ pub(crate) fn validate_property_value(
             property,
             PROP_PRESENTATION_PROGRESS
                 | PROP_PRESENTATION_COVER_PROGRESS
+                | PROP_PRESENTATION_FADE_FACTOR
                 | PROP_TRANSITION_DRAG_TRAVEL
         ) {
             return if matches!(value, BorrowedValue::Number(_)) {
@@ -9213,6 +9215,7 @@ impl Scene {
             self.follow_sources.remove(&r_idx);
             self.presentation_progress.remove(&r_idx);
             self.presentation_cover_progress.remove(&r_idx);
+            self.transforms.set_fade_factor(r_idx, 1.0);
             self.svg_viewbox_fits.remove(&r_idx);
             let was_responsive_svg = self.responsive_svg_fits.remove(&r_idx);
             if was_responsive_svg && r_idx == idx && parent_idx.is_some() && self.tree.kind(parent_idx).is_layout_box() {
@@ -9564,13 +9567,7 @@ impl Scene {
         let z_opt = self.layout.z_index(owner_box);
         let fade_outside = self.layout.fade_outside(owner_box);
         let above_rank = self.layout.above_rank(owner_box);
-        let is_translucent = self
-            .transforms
-            .opacity
-            .get(owner_node.as_usize())
-            .copied()
-            .unwrap_or(1.0)
-            < 1.0;
+        let is_translucent = self.transforms.effective_opacity(owner_node) < 1.0;
         let has_transform_transition = self
             .motions
             .has_property_transition_for(owner_node, PROP_NODE_X)
@@ -9664,6 +9661,23 @@ impl Scene {
                 let next = if v.is_finite() { v } else { 0.0 };
                 let prev = self.presentation_cover_progress.insert(idx, next);
                 return prev.is_none_or(|p| p.to_bits() != next.to_bits());
+            }
+            if property == PROP_PRESENTATION_FADE_FACTOR
+                && let BorrowedValue::Number(v) = value
+            {
+                let was_translucent = self.transforms.effective_opacity(idx) < 1.0;
+                if self.transforms.set_fade_factor(idx, v) {
+                    let is_translucent = self.transforms.effective_opacity(idx) < 1.0;
+                    self.tree.mark_dirty(idx, DirtyBits::OPACITY);
+                    if self.tree.kind(idx) == NodeKind::Box
+                        && was_translucent != is_translucent
+                        && idx != NodeIdx::ROOT
+                    {
+                        self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
+                    }
+                    return true;
+                }
+                return false;
             }
             if property == PROP_TRANSITION_DRAG_MODE
                 && let BorrowedValue::Unsigned(raw) = value
@@ -10733,14 +10747,13 @@ impl Scene {
                 }
             }
             (PROP_OPACITY, BorrowedValue::Number(v)) => {
-                if let Some(slot) = self.transforms.opacity.get_mut(i)
-                    && slot.to_bits() != v.to_bits()
-                {
-                    let was_translucent = *slot < 1.0;
-                    *slot = v;
+                if self.transforms.opacity.get(i).is_some_and(|slot| slot.to_bits() != v.to_bits()) {
+                    let was_translucent = self.transforms.effective_opacity(idx) < 1.0;
+                    self.transforms.opacity[i] = v;
+                    let is_translucent = self.transforms.effective_opacity(idx) < 1.0;
                     self.tree.mark_dirty(idx, DirtyBits::OPACITY);
                     match self.tree.kind(idx) {
-                        NodeKind::Box if was_translucent != (v < 1.0) && idx != NodeIdx::ROOT => {
+                        NodeKind::Box if was_translucent != is_translucent && idx != NodeIdx::ROOT => {
                             self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
                         }
                         NodeKind::ShaderDrawable => {
