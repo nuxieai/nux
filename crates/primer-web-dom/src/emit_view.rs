@@ -2872,7 +2872,7 @@ fn push_presentation_motion_props(
         props.push(format!("\"data-pr-exit-ms\": {}", js_string(&duration_ms.to_string())));
     }
 
-    let find_pres_follow = |want_axis: u32| -> Option<(usize, f32, f32)> {
+    let find_pres_follow = |want_axis: u32| -> Option<(String, f32, f32)> {
         for (follow_idx, row) in tables.follows.iter().enumerate() {
             if !matches!(row.source, primer_plan::FollowRef::Presentation) {
                 continue;
@@ -2911,7 +2911,11 @@ fn push_presentation_motion_props(
             }
             // Only attach `data-pr-pres-kf` / `data-pr-pres-cover-kf` to target slots that carry
             // actual visual CSS keyframes (never to haptic-only owners of a multi-target block).
-            let mut current_target_matches = false;
+            // Partition distinct visual target slots into per-slot `@keyframes` rules matching
+            // `emit_css::emit_motion_keyframes`.
+            let mut visual_slots: Vec<u32> = Vec::new();
+            let mut matched_slot: Option<u32> = None;
+            let mut current_slot: Option<u32> = None;
             let mut current_prop_is_css = false;
             for part in parts {
                 let c_start = part.constants.start as usize;
@@ -2919,41 +2923,50 @@ fn push_presentation_motion_props(
                 let consts = tables.follow_constants.get(c_start..c_end).unwrap_or(&[]);
                 match part.kind {
                     keys::TYPE_LINEAR_ANIMATION => {
-                        current_target_matches = false;
+                        current_slot = None;
                         current_prop_is_css = false;
                     }
                     keys::TYPE_KEYED_OBJECT => {
-                        let slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
-                        current_target_matches = slot
-                            .and_then(|s| targets.get(s as usize))
-                            .is_some_and(|t| {
-                                matches!(t.target, primer_plan::FollowRef::Made { element, .. } if element == el_id)
-                            });
+                        current_slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
                         current_prop_is_css = false;
                     }
                     keys::TYPE_KEYED_PROPERTY => {
-                        current_prop_is_css = current_target_matches
+                        current_prop_is_css = current_slot.is_some()
                             && find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY)
                                 .and_then(|k| keys::css_property_for_key(k as u16))
                                 .is_some();
                     }
-                    keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR
-                        if current_target_matches && current_prop_is_css =>
-                    {
-                        return Some((follow_idx, range_start, range_end));
+                    keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR if current_prop_is_css => {
+                        if let Some(slot) = current_slot {
+                            if !visual_slots.contains(&slot) {
+                                visual_slots.push(slot);
+                            }
+                            if matched_slot.is_none()
+                                && targets.get(slot as usize).is_some_and(|t| {
+                                    matches!(t.target, primer_plan::FollowRef::Made { element, .. } if element == el_id)
+                                })
+                            {
+                                matched_slot = Some(slot);
+                            }
+                        }
                     }
                     _ => {}
                 }
+            }
+            if let Some(slot) = matched_slot {
+                let kf_name = if visual_slots.len() > 1 {
+                    format!("pr-kf-f{follow_idx}-s{slot}")
+                } else {
+                    format!("pr-kf-f{follow_idx}")
+                };
+                return Some((kf_name, range_start, range_end));
             }
         }
         None
     };
 
-    if let Some((follow_idx, range_start, range_end)) = find_pres_follow(keys::FOLLOW_AXIS_PRESENTATION) {
-        props.push(format!(
-            "\"data-pr-pres-kf\": {}",
-            js_string(&format!("pr-kf-f{follow_idx}"))
-        ));
+    if let Some((kf_name, range_start, range_end)) = find_pres_follow(keys::FOLLOW_AXIS_PRESENTATION) {
+        props.push(format!("\"data-pr-pres-kf\": {}", js_string(&kf_name)));
         if range_start.abs() > 1e-6 || (range_end - 1.0).abs() > 1e-6 {
             props.push(format!(
                 "\"data-pr-pres-range\": {}",
@@ -2965,11 +2978,8 @@ fn push_presentation_motion_props(
             ));
         }
     }
-    if let Some((follow_idx, range_start, range_end)) = find_pres_follow(keys::FOLLOW_AXIS_PRESENTATION_COVER) {
-        props.push(format!(
-            "\"data-pr-pres-cover-kf\": {}",
-            js_string(&format!("pr-kf-f{follow_idx}"))
-        ));
+    if let Some((kf_name, range_start, range_end)) = find_pres_follow(keys::FOLLOW_AXIS_PRESENTATION_COVER) {
+        props.push(format!("\"data-pr-pres-cover-kf\": {}", js_string(&kf_name)));
         if range_start.abs() > 1e-6 || (range_end - 1.0).abs() > 1e-6 {
             props.push(format!(
                 "\"data-pr-pres-cover-range\": {}",
