@@ -168,6 +168,9 @@ pub(crate) struct PeerDisplay {
     pub(crate) resume_motions: CompactMap<u64, Vec<(Vec<Step>, u64)>>,
     /// Reusable scrub-resume motion definitions cached per native page bottom (`UNIV-8393`).
     pub(crate) scrub_defs: CompactMap<u64, SortedVecMap<crate::scrub::ScrubDefKey, u64>>,
+    /// Row instance IDs that have ever received non-zero `PROP_PRESENTATION_COVER_PROGRESS`
+    /// on this peer display, so re-selecting an older still-live root resets it to `0.0` (UNIV-8924).
+    pub(crate) ever_covered_rows: CompactSet<u64>,
 }
 
 impl PeerDisplay {
@@ -191,6 +194,7 @@ impl PeerDisplay {
             paused_scrub_motions: CompactMap::new(),
             resume_motions: CompactMap::new(),
             scrub_defs: CompactMap::new(),
+            ever_covered_rows: CompactSet::new(),
         }
     }
 
@@ -213,6 +217,7 @@ impl PeerDisplay {
         self.paused_scrub_motions.clear();
         self.resume_motions.clear();
         self.scrub_defs.clear();
+        self.ever_covered_rows.clear();
     }
 
     pub(crate) fn effective_place(&self, instance: u64, bottom: u64, on_top: bool) -> Place {
@@ -530,6 +535,7 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
     // 6. Commit peer view and update bookkeeping.
     peer.last_page_bottom.clear();
     peer.last_component.clear();
+    peer.ever_covered_rows.retain(|id| result.view.instances.iter().any(|iv| iv.instance.0 == *id));
     for peer_iv in &result.view.instances {
         let inst = peer_iv.instance;
         let bottom = native_page(t, &stack, inst).map_or(inst.0, |b| b.0);
@@ -549,11 +555,15 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
                     {
                         replay_ops.extend(wakes);
                     }
-                    if root_changed
-                        && let Some(&cover_val) = session.surface_cover_progress.get(&inst.0)
-                        && cover_val.to_bits() != 0.0_f32.to_bits()
-                    {
-                        replay_ops.extend(surface_presentation_cover_progress_operations(plan, comp, peer_iv, cover_val));
+                    if root_changed {
+                        let cover_val = session.surface_cover_progress.get(&inst.0).copied().unwrap_or(0.0);
+                        let is_nonzero = cover_val.to_bits() != 0.0_f32.to_bits();
+                        if is_nonzero || (prev_root.is_some() && peer.ever_covered_rows.contains(&inst.0)) {
+                            replay_ops.extend(surface_presentation_cover_progress_operations(plan, comp, peer_iv, cover_val));
+                            if is_nonzero {
+                                peer.ever_covered_rows.insert(inst.0);
+                            }
+                        }
                     }
                     if !replay_ops.is_empty() {
                         peer.push_ops(bottom, replay_ops, true);
@@ -974,7 +984,11 @@ pub(crate) fn mirror_presentation_frame_to_peers(
         if let Some((cover_id, cover_comp, cover_progress)) = cover_under
             && let Some(cover_iv) = peer.view.of(Instance(cover_id))
         {
-            ops.extend(surface_presentation_cover_progress_operations(&session.plan, cover_comp, cover_iv, cover_progress));
+            let cover_ops = surface_presentation_cover_progress_operations(&session.plan, cover_comp, cover_iv, cover_progress);
+            if !cover_ops.is_empty() && cover_progress.to_bits() != 0.0_f32.to_bits() {
+                peer.ever_covered_rows.insert(cover_id);
+            }
+            ops.extend(cover_ops);
         }
         if !ops.is_empty() {
             peer.push_ops(bottom, ops, true);
@@ -1041,6 +1055,9 @@ pub(crate) fn mirror_presentation_cover_value_to_peers(
         if let Some(row_iv) = peer.view.of(Instance(row_id)) {
             let ops = surface_presentation_cover_progress_operations(&session.plan, component, row_iv, cover_val);
             if !ops.is_empty() {
+                if cover_val.to_bits() != 0.0_f32.to_bits() {
+                    peer.ever_covered_rows.insert(row_id);
+                }
                 peer.push_ops(bottom, ops, true);
             }
         }

@@ -35,6 +35,10 @@ pub struct TransformTable {
     /// Android `EdgeEffect` overscroll stretch, which stretches scrolled content
     /// while leaving the viewport box and its overflow clip unscaled).
     child_transforms: CompactU64HashMap<NodeIdx, Mat2D>,
+    /// Sparse route presentation fade multipliers (`< 1.0`) composed
+    /// multiplicatively with `opacity[i]` when computing `effective_opacity`
+    /// and `render_opacity` (UNIV-8924).
+    fade_factors: CompactU64HashMap<NodeIdx, f32>,
 }
 
 impl TransformTable {
@@ -58,6 +62,7 @@ impl TransformTable {
             render_opacity: Vec::new(),
             authored_transform: Vec::new(),
             child_transforms: CompactU64HashMap::new(),
+            fade_factors: CompactU64HashMap::new(),
         };
         table.ensure_and_reset_slot(NodeIdx::ROOT);
         table
@@ -175,6 +180,7 @@ impl TransformTable {
             if let Some(v) = self.authored_transform.get_mut(i) {
                 *v = false;
             }
+            self.fade_factors.remove(&idx);
         }
     }
 
@@ -200,6 +206,38 @@ impl TransformTable {
             .get(idx.as_usize())
             .copied()
             .unwrap_or(1.0)
+    }
+
+    #[inline]
+    pub fn fade_factor(&self, idx: NodeIdx) -> f32 {
+        self.fade_factors.get(&idx).copied().unwrap_or(1.0)
+    }
+
+    #[inline]
+    pub fn effective_opacity(&self, idx: NodeIdx) -> f32 {
+        let own = self.opacity.get(idx.as_usize()).copied().unwrap_or(1.0);
+        let factor = self.fade_factor(idx);
+        if factor.to_bits() == 1.0_f32.to_bits() {
+            own
+        } else {
+            (own * factor).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Set or clear a route presentation fade factor (`1.0` removes the entry).
+    /// Returns `true` if the stored factor changed.
+    pub fn set_fade_factor(&mut self, idx: NodeIdx, factor: f32) -> bool {
+        let clamped = if factor.is_finite() {
+            factor.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if clamped >= 1.0 {
+            self.fade_factors.remove(&idx).is_some()
+        } else {
+            let prev = self.fade_factors.insert(idx, clamped);
+            prev.is_none_or(|p| p.to_bits() != clamped.to_bits())
+        }
     }
 
     /// Set or clear an optional post-transform applied to direct children of `parent`.
@@ -382,7 +420,7 @@ impl TransformTable {
             }
 
             if opacity_dirty {
-                let own_opacity = self.opacity[i];
+                let own_opacity = self.effective_opacity(idx);
                 let parent = tree.parent(idx);
                 let render_opacity = if parent.is_some() {
                     let pi = parent.as_usize();

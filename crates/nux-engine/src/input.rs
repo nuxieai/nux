@@ -2687,25 +2687,12 @@ fn collect_hoisted_layers(
         let flags = tree.flags(child);
         let visible_for_pass = !flags.intersects(NodeFlags(
             NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
-        )) && (!skip_zero_opacity
-            || transforms
-                .opacity
-                .get(child.as_usize())
-                .copied()
-                .unwrap_or(1.0)
-                > 0.0);
+        )) && (!skip_zero_opacity || transforms.effective_opacity(child) > 0.0);
         if visible_for_pass {
             if let Some(layer) = child_stacking_layer(tree, layout, child) {
                 match layer {
                     HitStackingLayer::Above(z_index, above_rank) => {
-                        if collect_above
-                            && transforms
-                                .opacity
-                                .get(child.as_usize())
-                                .copied()
-                                .unwrap_or(1.0)
-                                > 0.0
-                        {
+                        if collect_above && transforms.effective_opacity(child) > 0.0 {
                             let idx = *order;
                             *order += 1;
                             pos_above.push((z_index, above_rank, idx, child));
@@ -3290,13 +3277,7 @@ fn collect_hits_in_flow(
     )) {
         return;
     }
-    if transforms
-        .opacity
-        .get(node.as_usize())
-        .copied()
-        .unwrap_or(1.0)
-        <= 0.0
-    {
+    if transforms.effective_opacity(node) <= 0.0 {
         return;
     }
     let iso = draw_order.node_isolation(tree, layout, shaders, node);
@@ -3350,13 +3331,7 @@ fn collect_hits_positioned_auto(
     )) {
         return;
     }
-    if transforms
-        .opacity
-        .get(node.as_usize())
-        .copied()
-        .unwrap_or(1.0)
-        <= 0.0
-    {
+    if transforms.effective_opacity(node) <= 0.0 {
         return;
     }
     let iso = draw_order.node_isolation(tree, layout, shaders, node);
@@ -3444,8 +3419,7 @@ fn collect_hits_subtree(
     )) {
         return;
     }
-    let ni = node.as_usize();
-    if transforms.opacity.get(ni).copied().unwrap_or(1.0) <= 0.0 {
+    if transforms.effective_opacity(node) <= 0.0 {
         return;
     }
 

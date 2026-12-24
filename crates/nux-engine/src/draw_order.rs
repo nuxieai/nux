@@ -1612,12 +1612,7 @@ fn node_has_opacity_isolation(
     node != NodeIdx::ROOT
         && tree.kind(node) == NodeKind::Box
         && layout.has_css_style(BoxId(tree.payload(node)))
-        && transforms
-            .opacity
-            .get(node.as_usize())
-            .copied()
-            .unwrap_or(1.0)
-            < 1.0
+        && transforms.effective_opacity(node) < 1.0
 }
 
 /// Find the highest strict ancestor of `anchor` strictly below `stop_at` that
@@ -6309,11 +6304,7 @@ impl DrawOrder {
                         capture_opacity_divisor,
                     )
                 } else if layout.fade_outside(box_id) >= 2 {
-                    let raw = transforms
-                        .opacity
-                        .get(node.as_usize())
-                        .copied()
-                        .unwrap_or(1.0)
+                    let raw = transforms.effective_opacity(node)
                         * layout.effective_hover_opacity(tree, node);
                     scale_capture_opacity(raw, capture_opacity_divisor)
                 } else {
@@ -7321,11 +7312,7 @@ fn compute_group_opacity(
     effect_stack: &[ActiveOffscreenCapture],
     node: NodeIdx,
 ) -> (f32, f32, bool) {
-    let own_opacity = transforms
-        .opacity
-        .get(node.as_usize())
-        .copied()
-        .unwrap_or(1.0);
+    let own_opacity = transforms.effective_opacity(node);
     let flight_override_opacity = flights.render_override(node).and_then(|o| o.opacity);
     let is_fade_outside_escape =
         tree.kind(node) == NodeKind::Box && layout.fade_outside(BoxId(tree.payload(node))) >= 2;
@@ -9217,14 +9204,7 @@ fn subtree_needs_opacity_isolation(
         if flags.intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0)) {
             continue;
         }
-        if node != owner
-            && transforms
-                .opacity
-                .get(node.as_usize())
-                .copied()
-                .unwrap_or(1.0)
-                <= 0.0
-        {
+        if node != owner && transforms.effective_opacity(node) <= 0.0 {
             continue;
         }
         let kind = tree.kind(node);
@@ -9408,12 +9388,7 @@ fn effective_box_draw_opacity(
             raw
         }
     } else if layout.fade_outside(box_id) >= 2 {
-        let raw = transforms
-            .opacity
-            .get(node.as_usize())
-            .copied()
-            .unwrap_or(1.0)
-            * layout.effective_hover_opacity(tree, node);
+        let raw = transforms.effective_opacity(node) * layout.effective_hover_opacity(tree, node);
         if capture_opacity_divisor < 1.0 && capture_opacity_divisor > 0.0 {
             (raw / capture_opacity_divisor).clamp(0.0, 1.0)
         } else {
