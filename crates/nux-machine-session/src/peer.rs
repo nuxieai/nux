@@ -539,9 +539,16 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
                 let cur_root = surface_presentation_source_id(plan, comp, peer_iv);
                 let prev_root = prev_roots.get(&inst.0).copied().flatten();
                 if cur_root.is_some() && cur_root != prev_root {
-                    let cover_ops = surface_presentation_cover_progress_operations(plan, comp, peer_iv, cover_val);
-                    if !cover_ops.is_empty() {
-                        peer.push_ops(bottom, cover_ops, true);
+                    let mut replay_ops = Vec::new();
+                    if session.is_row_cover_transitioning(inst.0)
+                        && peer_iv.asleep
+                        && let Ok(wakes) = surface_sleep_operations(plan, comp, peer_iv, false)
+                    {
+                        replay_ops.extend(wakes);
+                    }
+                    replay_ops.extend(surface_presentation_cover_progress_operations(plan, comp, peer_iv, cover_val));
+                    if !replay_ops.is_empty() {
+                        peer.push_ops(bottom, replay_ops, true);
                     }
                 }
             }
