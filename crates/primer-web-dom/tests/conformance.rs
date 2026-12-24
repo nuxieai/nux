@@ -3665,3 +3665,52 @@ component RawHome
         "expected WebDomError::Unsupported, got {raw_err:?}"
     );
 }
+
+#[test]
+fn univ_7324_svg_emits_real_viewbox_and_preserve_aspect_ratio() {
+    let source = r##"routes nav
+  home "/"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  view
+    column width=300 height=400
+      svg id="sliced" viewBox="10 20 300 280" width=60 preserveAspectRatio="xMinYMax slice"
+        circle cx=150 cy=140 r=80 fill=#e28743
+      svg id="responsive" viewBox="0 0 300 280" width="100%" height="100%" preserveAspectRatio="none"
+        rect x=0 y=0 width=300 height=280 fill=#111111
+      svg id="auto_ratio" viewBox="0 0 300 280" width="50%"
+        circle cx=150 cy=140 r=80 fill=#222222
+"##;
+    let plan = compile_source(&[("main.pr", source)], "main");
+    let bundle = compile_plan(&plan).expect("compile_plan");
+    assert!(
+        bundle.module_js.contains("viewBox: \"10 20 300 280\""),
+        "expected static svg real viewBox in module_js:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("preserveAspectRatio: \"xMinYMax slice\""),
+        "expected preserveAspectRatio=\"xMinYMax slice\" in module_js:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("viewBox: \"0 0 300 280\""),
+        "expected responsive svg real viewBox in module_js:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("preserveAspectRatio: \"none\""),
+        "expected preserveAspectRatio=\"none\" in module_js:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.styles_css.contains("aspect-ratio:"),
+        "expected automatic aspect-ratio CSS for responsive svg:\n{}",
+        bundle.styles_css
+    );
+}

@@ -5344,3 +5344,58 @@ component Page
         "expected EnvField::KeyboardInsetHeight in compiled bytecode"
     );
 }
+
+#[test]
+fn univ_7324_responsive_svg_emits_viewbox_metadata_and_aspect_ratio() {
+    let page = "\
+component Page
+  props
+    close: action
+  state big = false
+  view
+    column width=300 height=400
+      svg id=\"fill\" viewBox=\"0 0 300 280\" width=\"100%\" height=\"100%\"
+        circle cx=150 cy=140 r=100 fill=#e28743
+      svg id=\"half\" viewBox=\"0 0 300 280\" width=\"50%\"
+        circle cx=150 cy=140 r=100 fill=#e28743
+      svg id=\"flexed\" viewBox=\"0 0 300 280\" flex=1
+        circle cx=150 cy=140 r=100 fill=#e28743
+      svg id=\"dyn\" viewBox=\"0 0 300 280\" width=(big ? 160 : 80)
+        circle cx=150 cy=140 r=100 fill=#e28743
+      svg id=\"custom_ar\" viewBox=\"0 0 300 280\" width=100 aspect-ratio=2
+        circle cx=150 cy=140 r=100 fill=#e28743
+      svg id=\"dyn_pad\" viewBox=\"0 0 24 24\" width=32 height=32 padding-left=(big ? 8 : 0)
+        circle cx=12 cy=12 r=10 fill=#e28743
+";
+    let (plan, _names, scene) = compiled(page);
+    let r = Records::of(&scene);
+    for id in ["fill", "half", "flexed", "dyn", "custom_ar", "dyn_pad"] {
+        let el = r.named(id);
+        assert!(
+            r.children(el, "LayoutComponentBase").is_empty(),
+            "responsive svg `{id}` must mount NodeBase directly under its own box without a fixed held LayoutComponent"
+        );
+        let node = r.child(el, "NodeBase");
+        assert_eq!(r.children(node, "NodeBase").len(), 1, "responsive svg `{id}` draws its part");
+    }
+    let half_css = r.child(r.named("half"), "LayoutCssStyleBase");
+    let expected_ar = (300.0_f64 / 280.0_f64) as f32;
+    assert!(
+        (r.number(half_css, "aspectRatio").expect("auto aspect-ratio on half") - expected_ar).abs() < 1e-4,
+        "half svg must receive automatic viewBox aspect-ratio"
+    );
+    let custom_ar_css = r.child(r.named("custom_ar"), "LayoutCssStyleBase");
+    assert_eq!(
+        r.number(custom_ar_css, "aspectRatio"),
+        Some(2.0),
+        "explicit aspect-ratio=2 must not be overwritten by viewBox ratio"
+    );
+
+    // Verify `PROP_SVG_VIEWBOX_*` constants are present on `NodeBase` in the compiled plan.
+    let tables = plan.tables();
+    let has_vb_w = tables
+        .constants
+        .iter()
+        .any(|c| c.property == primer_plan::property::app_keys::PROP_SVG_VIEWBOX_W && matches!(c.value, EngineValue::Number(n) if (n - 300.0).abs() < 1e-3));
+    assert!(has_vb_w, "expected PROP_SVG_VIEWBOX_W=300 on compiled svg NodeBase");
+}

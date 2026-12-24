@@ -2483,10 +2483,64 @@ fn emit_svg_element(
     handlers: &[HandlerId],
     ctx: &mut EmitCtx,
 ) -> String {
+    let mut view_box_attr = "0 0 24 24".to_owned();
+    let mut preserve_aspect_ratio: Option<String> = None;
+    for obj in objects {
+        if obj.kind != keys::TYPE_NODE {
+            continue;
+        }
+        let nc = object_constants(tables, obj);
+        if let (Some(vb_w), Some(vb_h)) = (
+            find_number(nc, keys::PROP_SVG_VIEWBOX_W),
+            find_number(nc, keys::PROP_SVG_VIEWBOX_H),
+        ) && vb_w > 0.0
+            && vb_h > 0.0
+        {
+            let vb_x = find_number(nc, keys::PROP_SVG_VIEWBOX_X).unwrap_or(0.0);
+            let vb_y = find_number(nc, keys::PROP_SVG_VIEWBOX_Y).unwrap_or(0.0);
+            view_box_attr = format!(
+                "{} {} {} {}",
+                js_number(f64::from(vb_x)),
+                js_number(f64::from(vb_y)),
+                js_number(f64::from(vb_w)),
+                js_number(f64::from(vb_h)),
+            );
+            let fit_mode = find_uint(nc, keys::PROP_SVG_FIT_MODE).unwrap_or(keys::SVG_FIT_MODE_MEET);
+            if fit_mode == keys::SVG_FIT_MODE_FILL {
+                preserve_aspect_ratio = Some("none".to_owned());
+            } else {
+                let align_x = find_number(nc, keys::PROP_SVG_ALIGN_X).unwrap_or(0.5);
+                let align_y = find_number(nc, keys::PROP_SVG_ALIGN_Y).unwrap_or(0.5);
+                let ax = if align_x <= 0.25 {
+                    "xMin"
+                } else if align_x >= 0.75 {
+                    "xMax"
+                } else {
+                    "xMid"
+                };
+                let ay = if align_y <= 0.25 {
+                    "YMin"
+                } else if align_y >= 0.75 {
+                    "YMax"
+                } else {
+                    "YMid"
+                };
+                let ms = if fit_mode == keys::SVG_FIT_MODE_SLICE { "slice" } else { "meet" };
+                let par = format!("{ax}{ay} {ms}");
+                if par != "xMidYMid meet" {
+                    preserve_aspect_ratio = Some(par);
+                }
+            }
+            break;
+        }
+    }
     let mut props: Vec<String> = vec![
         format!("class: {}", js_string(&join_classes("pr-svg", css_class))),
-        "viewBox: \"0 0 24 24\"".to_owned(),
+        format!("viewBox: {}", js_string(&view_box_attr)),
     ];
+    if let Some(par) = preserve_aspect_ratio {
+        props.push(format!("preserveAspectRatio: {}", js_string(&par)));
+    }
     if let Some(name) = el_name {
         props.push(format!("id: {}", emit_id_expr(idx, name)));
         props.push(format!("\"data-pr-id\": {}", js_string(name)));

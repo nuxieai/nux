@@ -496,23 +496,190 @@ impl<'a> Checker<'a> {
     }
 
     /// The drawing `read` of `element`, an `svg` in `file`, in its box,
-    /// sized by `attributes` as placed ([`Self::drawing_sized`]): none
-    /// when any of it is refused.
+    /// sized by `attributes` as placed ([`Self::drawing_sized`] when fixed
+    /// points, or runtime `ViewBoxFit` when responsive with a `viewBox` /
+    /// implicit box): none when any of it is refused.
     /// `keyed` is each property the `svg`'s own animation keys: its paint
     /// among them passes to its parts ([`Svg::keyed`]).
     pub(super) fn svg_decl(&mut self, file: usize, element: &'a syn::Element, mut read: SvgRead<'a>, attributes: &[AttributeDecl], keyed: (Option<&Animation>, &[String])) -> Option<Svg> {
         self.part_joins(file, &mut read, keyed.0);
         self.mark_fill_box_groups(&mut read);
         let view = read.view_box.ok()?;
-        let fitted = self.drawing_sized(file, element, Sizing::Svg, view.map(|(_, _, width, height)| (width, height)), attributes)?;
-        if !read.whole {
+        let mut has_width = false;
+        let mut has_height = false;
+        let mut has_flex_size = false;
+        let mut has_min_size = false;
+        let mut has_aspect_ratio = false;
+        let mut fixed_width: Option<f64> = None;
+        let mut fixed_height: Option<f64> = None;
+        let mut fixed_across_limit = false;
+        let mut fixed_down_limit = false;
+        let mut all_sides_fixed = true;
+        let mut poisoned_sizing = false;
+        for attribute in self.meter.each(attributes) {
+            let name = attribute.name.text.as_str();
+            match name {
+                "aspect-ratio" => has_aspect_ratio = true,
+                "flex" | "flex-grow" | "flex-basis" => {
+                    has_flex_size = true;
+                    if matches!(&attribute.value, crate::checked::Shown::Bound(expr) | crate::checked::Shown::Fixed(expr) if super::types::is_poison(&expr.ty)) {
+                        poisoned_sizing = true;
+                    }
+                }
+                "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height" => {
+                    match name {
+                        "width" => has_width = true,
+                        "height" => has_height = true,
+                        "min-width" | "min-height" => has_min_size = true,
+                        _ => {}
+                    }
+                    match &attribute.value {
+                        crate::checked::Shown::Fixed(crate::checked::Expr { kind: crate::checked::ExprKind::Number(points), .. }) => match name {
+                            "width" => fixed_width = Some(*points),
+                            "height" => fixed_height = Some(*points),
+                            "min-width" | "max-width" => fixed_across_limit = true,
+                            "min-height" | "max-height" => fixed_down_limit = true,
+                            _ => {}
+                        },
+                        crate::checked::Shown::Bound(expr) | crate::checked::Shown::Fixed(expr) if super::types::is_poison(&expr.ty) => {
+                            poisoned_sizing = true;
+                        }
+                        _ => all_sides_fixed = false,
+                    }
+                }
+                _ => {}
+            }
+        }
+        let across_held = fixed_width.is_some() || fixed_across_limit;
+        let down_held = fixed_height.is_some() || fixed_down_limit;
+        let mut all_held_pad_border_fixed = true;
+        for attribute in self.meter.each(attributes) {
+            let held = match attribute.name.text.as_str() {
+                "padding-left" | "padding-right" | "border-left-width" | "border-right-width" => across_held,
+                "padding-top" | "padding-bottom" | "border-top-width" | "border-bottom-width" => down_held,
+                "border-width" => across_held || down_held,
+                _ => continue,
+            };
+            if !held {
+                continue;
+            }
+            match &attribute.value {
+                crate::checked::Shown::Fixed(crate::checked::Expr { kind: crate::checked::ExprKind::Number(_), .. }) => {}
+                crate::checked::Shown::Bound(expr) | crate::checked::Shown::Fixed(expr) if super::types::is_poison(&expr.ty) => {
+                    poisoned_sizing = true;
+                }
+                _ => all_held_pad_border_fixed = false,
+            }
+        }
+        if poisoned_sizing {
             return None;
         }
-        // With no `viewBox`, both sides are written, and are its numbers.
-        let view_box = view.unwrap_or((0.0, 0.0, fitted.size.0, fitted.size.1));
-        let placed = self.svg_placed(file, element, &read, view_box, fitted.size)?;
-        let (parts, keyed) = self.svg_drawn(file, &read, view_box, keyed)?;
-        Some(Svg { placed, size: fitted.size, least: fitted.least, written: fitted.written, parts, keyed })
+        let has_sizing_attr = has_width || has_height || has_flex_size || has_min_size;
+        let is_static_fixed = !has_flex_size && !has_aspect_ratio && all_sides_fixed && all_held_pad_border_fixed;
+        match view {
+            None => {
+                // Without a `viewBox`, both `width` and `height` must be compile-time
+                // point numbers so the drawing has a coordinate space.
+                let (Some(w), Some(h)) = (fixed_width, fixed_height) else {
+                    let at = element.tag.span;
+                    let (across, down) = (fixed_width.unwrap_or(300.0), fixed_height.unwrap_or(150.0));
+                    let message = format!("This `{}` has no `viewBox`, so both its `width` and `height` are its drawing's numbers.", words::SVG);
+                    let fix = Remedy::written(
+                        Written::SvgNoViewBox,
+                        format!("Write the `viewBox`, as `viewBox=\"0 0 {} {}\"`, or write both `width` and `height`.", spelled(across), spelled(down)),
+                    );
+                    self.refuse(file, at, ids::SVG_SIZE, message, fix);
+                    return None;
+                };
+                if is_static_fixed {
+                    let fitted = self.drawing_sized(file, element, Sizing::Svg, None, attributes)?;
+                    if !read.whole {
+                        return None;
+                    }
+                    let view_box = (0.0, 0.0, fitted.size.0, fitted.size.1);
+                    let placed = self.svg_placed(file, element, &read, view_box, fitted.size)?;
+                    let (parts, keyed) = self.svg_drawn(file, &read, view_box, keyed)?;
+                    return Some(Svg {
+                        placed,
+                        view_box,
+                        fit: read.fit,
+                        responsive: false,
+                        has_aspect_ratio: false,
+                        size: fitted.size,
+                        least: fitted.least,
+                        written: fitted.written,
+                        parts,
+                        keyed,
+                    });
+                }
+                if !read.whole || w <= 0.0 || h <= 0.0 {
+                    return None;
+                }
+                let view_box = (0.0, 0.0, w, h);
+                let placed = SvgPlaced { x: 0.0, y: 0.0, scale_x: 1.0, scale_y: 1.0 };
+                let (parts, keyed) = self.svg_drawn(file, &read, view_box, keyed)?;
+                Some(Svg {
+                    placed,
+                    view_box,
+                    fit: read.fit,
+                    responsive: true,
+                    has_aspect_ratio,
+                    size: (w, h),
+                    least: (None, None),
+                    written: (true, true),
+                    parts,
+                    keyed,
+                })
+            }
+            Some(view_box @ (_, _, vw, vh)) => {
+                if !has_sizing_attr {
+                    let at = element.tag.span;
+                    let side = spelled(vw);
+                    let message = format!("This `{}` has no `width` or `height`, and its drawing is fitted to the side written.", words::SVG);
+                    let fix = Remedy::written(Written::SvgUnsized, format!("Write `width={side}`, the `viewBox`'s own width, or the width it shows at."));
+                    let write = Some(Edit { at: syn::along(at.end, 0), text: format!(" width={side}") });
+                    self.raise(Raised { write, ..Raised::new(file, at, ids::SVG_SIZE, message, fix) });
+                    return None;
+                }
+                if is_static_fixed && (fixed_width.is_some() || fixed_height.is_some()) {
+                    let fitted = self.drawing_sized(file, element, Sizing::Svg, Some((vw, vh)), attributes)?;
+                    if !read.whole {
+                        return None;
+                    }
+                    let placed = self.svg_placed(file, element, &read, view_box, fitted.size)?;
+                    let (parts, keyed) = self.svg_drawn(file, &read, view_box, keyed)?;
+                    return Some(Svg {
+                        placed,
+                        view_box,
+                        fit: read.fit,
+                        responsive: false,
+                        has_aspect_ratio: false,
+                        size: fitted.size,
+                        least: fitted.least,
+                        written: fitted.written,
+                        parts,
+                        keyed,
+                    });
+                }
+                if !read.whole || vw <= 0.0 || vh <= 0.0 {
+                    return None;
+                }
+                let placed = SvgPlaced { x: 0.0, y: 0.0, scale_x: 1.0, scale_y: 1.0 };
+                let (parts, keyed) = self.svg_drawn(file, &read, view_box, keyed)?;
+                Some(Svg {
+                    placed,
+                    view_box,
+                    fit: read.fit,
+                    responsive: true,
+                    has_aspect_ratio,
+                    size: (vw, vh),
+                    least: (None, None),
+                    written: (has_width, has_height),
+                    parts,
+                    keyed,
+                })
+            }
+        }
     }
 
     /// Marks each unmoved static `fill-box` ancestor group that holds a
