@@ -3865,6 +3865,10 @@ keyframes single_multi_slot
   0% opacity=1 background-color="#111111"
   100% opacity=0 background-color="#222222"
 
+keyframes own_opacity
+  0% opacity=1
+  100% opacity=0.25
+
 routes nav
   home "/"
   detail "/detail"
@@ -3894,7 +3898,7 @@ component Home
     column id="hero_wrap" animation="split_cover linear" animation-timeline="-primer-presentation-cover" animation-range="0% 45%"
       box id="title" background-color="#112233"
         text "Title"
-      box id="subtitle"
+      box id="subtitle" animation="own_opacity linear" animation-timeline="-primer-presentation-cover" animation-range="20% 80%"
         text "Subtitle"
       box id="single_box" background-color="#111111" animation="single_multi_slot linear" animation-timeline="-primer-presentation-cover"
         text "Single"
@@ -3927,12 +3931,32 @@ component Detail
         rest[..end].to_owned()
     };
     let title_kf = extract_kf(title_slice, "title");
-    let subtitle_kf = extract_kf(subtitle_slice, "subtitle");
+    let subtitle_kfs = extract_kf(subtitle_slice, "subtitle");
     let single_kf = extract_kf(single_slice, "single_box");
-    assert_ne!(title_kf, subtitle_kf, "distinct visual headings must get distinct keyframe names");
+    let subtitle_parts: Vec<&str> = subtitle_kfs.split(',').collect();
+    assert_eq!(
+        subtitle_parts.len(),
+        2,
+        "subtitle targeted by both parent heading (translate) and own cover animation (opacity) must preserve both keyframe names: {subtitle_kfs}"
+    );
+    assert!(
+        subtitle_slice.contains("\"data-pr-pres-cover-range\": \"0 0.45,0.2 0.8\"")
+            || subtitle_slice.contains("\"data-pr-pres-cover-range\": \"0.2 0.8,0 0.45\""),
+        "subtitle must preserve per-follow ranges aligned with keyframe names:\n{subtitle_slice}"
+    );
+    let subtitle_heading_kf = subtitle_parts
+        .iter()
+        .copied()
+        .find(|kf| kf.starts_with("pr-kf-f0-e"))
+        .expect("parent heading keyframe on subtitle");
+    let subtitle_own_kf = subtitle_parts
+        .iter()
+        .copied()
+        .find(|kf| *kf != subtitle_heading_kf)
+        .expect("own keyframe on subtitle");
+    assert_ne!(title_kf, subtitle_heading_kf, "distinct visual headings must get distinct keyframe names");
     assert!(title_kf.starts_with("pr-kf-f0-e"), "multi-element title kf expected pr-kf-f0-e*: {title_kf}");
-    assert!(subtitle_kf.starts_with("pr-kf-f0-e"), "multi-element subtitle kf expected pr-kf-f0-e*: {subtitle_kf}");
-    assert_eq!(single_kf, "pr-kf-f1", "single-element multi-slot follow must keep single rule pr-kf-f1");
+    assert!(single_kf.starts_with("pr-kf-f") && !single_kf.contains("-e"), "single-element multi-slot follow must keep single rule: {single_kf}");
 
     let extract_rule = |name: &str| -> &str {
         let needle = format!("@keyframes {name} {{");
@@ -3942,15 +3966,20 @@ component Detail
         &rest[..end]
     };
     let title_rule = extract_rule(&title_kf);
-    let subtitle_rule = extract_rule(&subtitle_kf);
+    let subtitle_heading_rule = extract_rule(subtitle_heading_kf);
+    let subtitle_own_rule = extract_rule(subtitle_own_kf);
     let single_rule = extract_rule(&single_kf);
     assert!(
         title_rule.contains("opacity:") && title_rule.contains("background-color:") && !title_rule.contains("transform:"),
         "title keyframe rule must merge both opacity and background-color (not subtitle's transform):\n{title_rule}"
     );
     assert!(
-        subtitle_rule.contains("transform:") && !subtitle_rule.contains("opacity:") && !subtitle_rule.contains("background-color:"),
-        "subtitle keyframe rule must contain only transform:\n{subtitle_rule}"
+        subtitle_heading_rule.contains("transform:") && !subtitle_heading_rule.contains("opacity:") && !subtitle_heading_rule.contains("background-color:"),
+        "subtitle heading keyframe rule must contain only transform:\n{subtitle_heading_rule}"
+    );
+    assert!(
+        subtitle_own_rule.contains("opacity:") && !subtitle_own_rule.contains("transform:"),
+        "subtitle own keyframe rule must contain only opacity:\n{subtitle_own_rule}"
     );
     assert!(
         single_rule.contains("opacity:") && single_rule.contains("background-color:"),

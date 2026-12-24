@@ -507,8 +507,9 @@ struct ComponentIndex<'a> {
     /// Script/animator inputs indexed by `ObjectId`.
     obj_inputs: BTreeMap<ObjectId, Vec<&'a InputRow>>,
     /// Precomputed visual presentation follow metadata indexed by `(ElementId, axis)`
-    /// (`FOLLOW_AXIS_PRESENTATION` or `FOLLOW_AXIS_PRESENTATION_COVER`) -> `(kf_name, range_start, range_end)`.
-    pres_follows: BTreeMap<(ElementId, u32), (String, f32, f32)>,
+    /// (`FOLLOW_AXIS_PRESENTATION` or `FOLLOW_AXIS_PRESENTATION_COVER`) ->
+    /// list of `(kf_name, range_start, range_end)` in follow-table order.
+    pres_follows: BTreeMap<(ElementId, u32), Vec<(String, f32, f32)>>,
     /// Element `id`s both defined and referenced by `popovertarget`/`commandfor`
     /// inside this component (instance-scoped so sibling component instances do
     /// not collide in the DOM).
@@ -683,6 +684,7 @@ impl<'a> ComponentIndex<'a> {
             let mut visual_elements: BTreeSet<ElementId> = BTreeSet::new();
             let mut current_slot: Option<u32> = None;
             let mut current_prop_is_css = false;
+            let mut current_is_aux = false;
             for part in parts {
                 let c_start = part.constants.start as usize;
                 let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
@@ -691,6 +693,10 @@ impl<'a> ComponentIndex<'a> {
                     keys::TYPE_LINEAR_ANIMATION => {
                         current_slot = None;
                         current_prop_is_css = false;
+                        let anim_name = find_text(tables, consts, keys::PROP_ANIMATION_NAME).unwrap_or("");
+                        current_is_aux = anim_name == "motion.still"
+                            || anim_name.ends_with(".wait")
+                            || anim_name.ends_with(".rest");
                     }
                     keys::TYPE_ANIMATION_FOLLOW => {
                         if let Some(a) = find_uint(consts, keys::PROP_FOLLOW_AXIS) {
@@ -713,7 +719,7 @@ impl<'a> ComponentIndex<'a> {
                                 .and_then(|k| keys::css_property_for_key(k as u16))
                                 .is_some();
                     }
-                    keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR if current_prop_is_css => {
+                    keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR if current_prop_is_css && !current_is_aux => {
                         if let Some(slot) = current_slot
                             && let Some(target) = targets.get(slot as usize)
                             && let primer_plan::FollowRef::Made { element, .. } = target.target
@@ -733,7 +739,8 @@ impl<'a> ComponentIndex<'a> {
                 };
                 idx.pres_follows
                     .entry((element, axis))
-                    .or_insert((kf_name, range_start, range_end));
+                    .or_default()
+                    .push((kf_name, range_start, range_end));
             }
         }
 
@@ -2951,31 +2958,31 @@ fn push_presentation_motion_props(
         props.push(format!("\"data-pr-exit-ms\": {}", js_string(&duration_ms.to_string())));
     }
 
-    if let Some((kf_name, range_start, range_end)) = idx.pres_follows.get(&(el_id, keys::FOLLOW_AXIS_PRESENTATION)) {
-        props.push(format!("\"data-pr-pres-kf\": {}", js_string(kf_name)));
-        if range_start.abs() > 1e-6 || (range_end - 1.0).abs() > 1e-6 {
-            props.push(format!(
-                "\"data-pr-pres-range\": {}",
-                js_string(&format!(
-                    "{} {}",
-                    js_number(f32_to_clean_f64(*range_start)),
-                    js_number(f32_to_clean_f64(*range_end))
-                ))
-            ));
+    let push_pres_follow_attrs = |props: &mut Vec<String>, entries: &[(String, f32, f32)], kf_attr: &str, range_attr: &str| {
+        if entries.is_empty() {
+            return;
         }
+        let kfs: Vec<&str> = entries.iter().map(|(kf, _, _)| kf.as_str()).collect();
+        props.push(format!("\"{kf_attr}\": {}", js_string(&kfs.join(","))));
+        if entries.iter().any(|(_, s, e)| s.abs() > 1e-6 || (*e - 1.0).abs() > 1e-6) {
+            let ranges: Vec<String> = entries
+                .iter()
+                .map(|(_, s, e)| {
+                    format!(
+                        "{} {}",
+                        js_number(f32_to_clean_f64(*s)),
+                        js_number(f32_to_clean_f64(*e))
+                    )
+                })
+                .collect();
+            props.push(format!("\"{range_attr}\": {}", js_string(&ranges.join(","))));
+        }
+    };
+    if let Some(entries) = idx.pres_follows.get(&(el_id, keys::FOLLOW_AXIS_PRESENTATION)) {
+        push_pres_follow_attrs(props, entries, "data-pr-pres-kf", "data-pr-pres-range");
     }
-    if let Some((kf_name, range_start, range_end)) = idx.pres_follows.get(&(el_id, keys::FOLLOW_AXIS_PRESENTATION_COVER)) {
-        props.push(format!("\"data-pr-pres-cover-kf\": {}", js_string(kf_name)));
-        if range_start.abs() > 1e-6 || (range_end - 1.0).abs() > 1e-6 {
-            props.push(format!(
-                "\"data-pr-pres-cover-range\": {}",
-                js_string(&format!(
-                    "{} {}",
-                    js_number(f32_to_clean_f64(*range_start)),
-                    js_number(f32_to_clean_f64(*range_end))
-                ))
-            ));
-        }
+    if let Some(entries) = idx.pres_follows.get(&(el_id, keys::FOLLOW_AXIS_PRESENTATION_COVER)) {
+        push_pres_follow_attrs(props, entries, "data-pr-pres-cover-kf", "data-pr-pres-cover-range");
     }
 }
 

@@ -223,32 +223,13 @@ impl CssEmitter {
             ) else {
                 continue;
             };
-            let visual_by_element = collect_visual_keyed_slots_by_element(
+            emit_follow_keyframes(
+                tables,
+                idx,
                 targets,
                 parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
+                &mut self.keyframes,
             );
-            if visual_by_element.len() > 1 {
-                for (el_id, slots) in &visual_by_element {
-                    if let Some(kf) = build_keyframes_for_slots(
-                        tables,
-                        &format!("pr-kf-f{idx}-e{}", el_id.index()),
-                        parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
-                        Some(slots),
-                    ) {
-                        self.keyframes.push(kf);
-                    }
-                }
-            } else {
-                let single_slots = visual_by_element.values().next();
-                if let Some(kf) = build_keyframes_for_slots(
-                    tables,
-                    &format!("pr-kf-f{idx}"),
-                    parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
-                    single_slots,
-                ) {
-                    self.keyframes.push(kf);
-                }
-            }
         }
     }
 
@@ -1577,58 +1558,28 @@ fn trim_kf_track_to_work_area(
     out
 }
 
-fn collect_visual_keyed_slots_by_element<'a>(
-    targets: &[primer_plan::FollowTargetRow],
-    parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
-) -> BTreeMap<primer_plan::ElementId, std::collections::BTreeSet<u32>> {
-    let mut by_element: BTreeMap<primer_plan::ElementId, std::collections::BTreeSet<u32>> =
-        BTreeMap::new();
-    let mut current_slot: Option<u32> = None;
-    let mut current_prop_is_css = false;
-    for (kind, consts) in parts {
-        match kind {
-            keys::TYPE_LINEAR_ANIMATION => {
-                current_slot = None;
-                current_prop_is_css = false;
-            }
-            keys::TYPE_KEYED_OBJECT => {
-                current_slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
-                current_prop_is_css = false;
-            }
-            keys::TYPE_KEYED_PROPERTY => {
-                current_prop_is_css = current_slot.is_some()
-                    && find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY)
-                        .and_then(|k| keys::css_property_for_key(k as u16))
-                        .is_some();
-            }
-            keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR if current_prop_is_css => {
-                if let Some(slot) = current_slot
-                    && let Some(target) = targets.get(slot as usize)
-                    && let primer_plan::FollowRef::Made { element, .. } = target.target
-                {
-                    by_element.entry(element).or_default().insert(slot);
-                }
-            }
-            _ => {}
-        }
-    }
-    by_element
+struct RawPropTrack {
+    slot: Option<u32>,
+    prop: &'static str,
+    prop_key: u16,
+    keys: Vec<RawKf>,
 }
 
-fn build_keyframes<'a>(
-    tables: &Tables,
-    name: &str,
-    parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
-) -> Option<String> {
-    build_keyframes_for_slots(tables, name, parts, None)
+struct AnimTimingBlock {
+    fps: f64,
+    duration_frames: f64,
+    speed: f32,
+    enable_work_area: bool,
+    work_start: u32,
+    work_end: Option<u32>,
+    is_aux: bool,
+    tracks: Vec<RawPropTrack>,
 }
 
-fn build_keyframes_for_slots<'a>(
+fn parse_keyframe_parts<'a>(
     tables: &Tables,
-    name: &str,
     parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
-    target_slots: Option<&std::collections::BTreeSet<u32>>,
-) -> Option<String> {
+) -> (BTreeMap<u32, KfInterpSpec>, Vec<AnimTimingBlock>) {
     let collected: Vec<(u16, &'a [ConstantRow])> = parts.collect();
 
     // Index interpolator objects by their 0-based position in `collected`.
@@ -1661,23 +1612,6 @@ fn build_keyframes_for_slots<'a>(
             }
             _ => {}
         }
-    }
-
-    struct RawPropTrack {
-        prop: &'static str,
-        prop_key: u16,
-        keys: Vec<RawKf>,
-    }
-
-    struct AnimTimingBlock {
-        fps: f64,
-        duration_frames: f64,
-        speed: f32,
-        enable_work_area: bool,
-        work_start: u32,
-        work_end: Option<u32>,
-        is_aux: bool,
-        tracks: Vec<RawPropTrack>,
     }
 
     let mut anim_blocks: Vec<AnimTimingBlock> = Vec::new();
@@ -1715,18 +1649,6 @@ fn build_keyframes_for_slots<'a>(
                 current_slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
             }
             keys::TYPE_KEYED_PROPERTY => {
-                if let Some(allowed) = target_slots
-                    && !current_slot.is_some_and(|s| allowed.contains(&s))
-                {
-                    if let Some(block) = anim_blocks.last_mut() {
-                        block.tracks.push(RawPropTrack {
-                            prop: "",
-                            prop_key: 0,
-                            keys: Vec::new(),
-                        });
-                    }
-                    continue;
-                }
                 if anim_blocks.is_empty() {
                     anim_blocks.push(AnimTimingBlock {
                         fps: 60.0,
@@ -1744,6 +1666,7 @@ fn build_keyframes_for_slots<'a>(
                     let prop = prop_key.and_then(keys::css_property_for_key);
                     if let (Some(prop), Some(prop_key)) = (prop, prop_key) {
                         block.tracks.push(RawPropTrack {
+                            slot: current_slot,
                             prop,
                             prop_key,
                             keys: Vec::new(),
@@ -1752,6 +1675,7 @@ fn build_keyframes_for_slots<'a>(
                         // Sentinel track prevents subsequent non-CSS keyframes (e.g. KeyFrameHaptic)
                         // from appending to the previous visual track.
                         block.tracks.push(RawPropTrack {
+                            slot: None,
                             prop: "",
                             prop_key: 0,
                             keys: Vec::new(),
@@ -1803,6 +1727,75 @@ fn build_keyframes_for_slots<'a>(
         }
     }
 
+    (interps, anim_blocks)
+}
+
+fn build_keyframes<'a>(
+    tables: &Tables,
+    name: &str,
+    parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
+) -> Option<String> {
+    let (interps, anim_blocks) = parse_keyframe_parts(tables, parts);
+    render_keyframes_from_blocks(name, &interps, anim_blocks)
+}
+
+fn emit_follow_keyframes<'a>(
+    tables: &Tables,
+    follow_idx: usize,
+    targets: &[primer_plan::FollowTargetRow],
+    parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
+    out: &mut Vec<String>,
+) {
+    let (interps, anim_blocks) = parse_keyframe_parts(tables, parts);
+    let mut by_element: BTreeMap<primer_plan::ElementId, Vec<AnimTimingBlock>> = BTreeMap::new();
+    for block in anim_blocks {
+        if block.is_aux {
+            continue;
+        }
+        let mut tracks_for_block: BTreeMap<primer_plan::ElementId, Vec<RawPropTrack>> = BTreeMap::new();
+        for track in block.tracks {
+            if track.prop.is_empty() || track.keys.is_empty() {
+                continue;
+            }
+            if let Some(slot) = track.slot
+                && let Some(target) = targets.get(slot as usize)
+                && let primer_plan::FollowRef::Made { element, .. } = target.target
+            {
+                tracks_for_block.entry(element).or_default().push(track);
+            }
+        }
+        for (el_id, tracks) in tracks_for_block {
+            by_element.entry(el_id).or_default().push(AnimTimingBlock {
+                fps: block.fps,
+                duration_frames: block.duration_frames,
+                speed: block.speed,
+                enable_work_area: block.enable_work_area,
+                work_start: block.work_start,
+                work_end: block.work_end,
+                is_aux: false,
+                tracks,
+            });
+        }
+    }
+    let multi_element = by_element.len() > 1;
+    for (el_id, blocks) in by_element {
+        let name = if multi_element {
+            format!("pr-kf-f{follow_idx}-e{}", el_id.index())
+        } else {
+            format!("pr-kf-f{follow_idx}")
+        };
+        if let Some(kf) = render_keyframes_from_blocks(&name, &interps, blocks) {
+            out.push(kf);
+        }
+    }
+}
+
+fn render_keyframes_from_blocks(
+    name: &str,
+    interps: &BTreeMap<u32, KfInterpSpec>,
+    anim_blocks: Vec<AnimTimingBlock>,
+) -> Option<String> {
+
     let mut frames: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut filter_frames: BTreeMap<u32, primer_plan::property::filter::ElementFilter<String>> = BTreeMap::new();
     let mut backdrop_frames: BTreeMap<u32, primer_plan::property::filter::BackdropFilter> = BTreeMap::new();
@@ -1838,7 +1831,7 @@ fn build_keyframes_for_slots<'a>(
             }
             track.keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
             let resolved_keys: Vec<(f64, KeyframeVal)> = if block.enable_work_area {
-                trim_kf_track_to_work_area(&track.keys, &interps, block.fps, ws, we)
+                trim_kf_track_to_work_area(&track.keys, interps, block.fps, ws, we)
             } else {
                 track.keys.into_iter().map(|k| (k.frame, k.val)).collect()
             };
