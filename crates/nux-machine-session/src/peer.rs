@@ -473,11 +473,14 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
         step(plan, record.clone(), view_in, event)
     };
 
-    let apply_scene_effects = |peer: &mut PeerDisplay, view_after: &View, effects: &[Effect]| -> Result<(), PeerError> {
+    let apply_scene_effects = |peer: &mut PeerDisplay, view_after: &View, effects: &[Effect], touched: &mut Vec<u64>| -> Result<(), PeerError> {
         for effect in effects {
             let Effect::Scene { instance, writes } = effect else { continue };
             if writes.is_empty() {
                 continue;
+            }
+            if !touched.contains(&instance.0) {
+                touched.push(instance.0);
             }
             if let Some(comp) = stack
                 .iter()
@@ -500,8 +503,9 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
         Ok(())
     };
 
+    let mut touched_instances: Vec<u64> = Vec::new();
     let mut result = run_shadow_pass(view);
-    apply_scene_effects(peer, &result.view, &result.effects)?;
+    apply_scene_effects(peer, &result.view, &result.effects, &mut touched_instances)?;
 
     // 5. Catch-up pass: if Pass 1 newly mounted nested `use`/`for` components
     //    whose component-local `slots` were already mutated on primary, copy
@@ -519,7 +523,7 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
     }
     if need_nested_catchup {
         let second = run_shadow_pass(result.view);
-        apply_scene_effects(peer, &second.view, &second.effects)?;
+        apply_scene_effects(peer, &second.view, &second.effects, &mut touched_instances)?;
         result = second;
     }
 
@@ -535,7 +539,9 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
             if is_empty_surface {
                 let cur_root = surface_presentation_source_id(plan, comp, peer_iv);
                 let prev_root = prev_roots.get(&inst.0).copied().flatten();
-                if cur_root.is_some() && cur_root != prev_root {
+                let root_changed = cur_root.is_some() && cur_root != prev_root;
+                let wrote_scene = touched_instances.contains(&inst.0);
+                if root_changed || wrote_scene {
                     let mut replay_ops = Vec::new();
                     if session.is_row_cover_transitioning(inst.0)
                         && peer_iv.asleep
@@ -543,7 +549,8 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
                     {
                         replay_ops.extend(wakes);
                     }
-                    if let Some(&cover_val) = session.surface_cover_progress.get(&inst.0)
+                    if root_changed
+                        && let Some(&cover_val) = session.surface_cover_progress.get(&inst.0)
                         && cover_val.to_bits() != 0.0_f32.to_bits()
                     {
                         replay_ops.extend(surface_presentation_cover_progress_operations(plan, comp, peer_iv, cover_val));

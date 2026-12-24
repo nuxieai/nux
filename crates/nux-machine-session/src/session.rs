@@ -5149,6 +5149,11 @@ impl Session {
                 }
             } else if should_commit {
                 self.queue_interactive_end_flights(&back);
+                if !self.waiting.contains(&back.under_id) {
+                    self.set_logical_cover_progress(back.under_id, 0.0);
+                    self.surface_cover_pending
+                        .insert(back.under_id, (back.page, back.under_comp, 0.0));
+                }
                 self.execute_interactive_commit(PendingInteractiveCommit {
                     top_id: back.top_id,
                     under_id: back.under_id,
@@ -6744,7 +6749,8 @@ impl Session {
                     move_info.as_ref().map(|(other_id, other_comp, ..)| (*other_id, *other_comp))
                 } else {
                     None
-                };
+                }
+                .filter(|(wake_id, _)| !self.waiting.contains(wake_id));
                 if let Some((wake_id, wake_comp)) = peer_wake
                     && let Some(wake_iv) = self.device.alive.view.of(Instance(wake_id))
                     && let Ok(wakes) = surface_sleep_operations(&self.plan, wake_comp, wake_iv, false)
@@ -7075,7 +7081,8 @@ impl Session {
                         back.from_root_opacity_pinned,
                     )
                 };
-                if (first_paint || scheduled_nonempty)
+                let wake_under = (first_paint || scheduled_nonempty) && !self.waiting.contains(&under_id);
+                if wake_under
                     && let Some(under_iv) = self.device.alive.view.of(Instance(under_id))
                     && let Ok(wakes) = surface_sleep_operations(&self.plan, under_comp, under_iv, false)
                 {
@@ -7121,7 +7128,7 @@ impl Session {
                     top_comp,
                     opacity_clamped,
                     pres_progress,
-                    (first_paint || scheduled_nonempty).then_some((under_id, under_comp)),
+                    wake_under.then_some((under_id, under_comp)),
                     cover_mirror,
                 );
                 if first_paint {
@@ -25479,6 +25486,171 @@ component Confirm
                 } if (*v - 1.0).abs() < 1e-3
             )),
             "widening settled covered primary row must replay PROP_PRESENTATION_COVER_PROGRESS=1.0 onto newly mounted root"
+        );
+
+        // Part F (Codex R12 P2 #2 + P2 #3):
+        // 1. Force-settling an interactive back commit while a queued external event
+        //    pushes another custom route must clear `under`'s cover progress to 0.0
+        //    BEFORE draining the queued push, so the new enter starts at `cover_from = 0.0`.
+        // 2. Resizing a Duo peer mid-enter to mount a conditional child with a cover
+        //    follow under an UNCHANGED route root must wake the newly mounted follow.
+        const R12_SRC: &str = r##"routes nav
+  home "/"
+  detail "/detail"
+  other "/other"
+
+event client opened()
+
+keyframes copy_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  state arm_other = false
+  on opened
+    open_home
+  task other_timer when arm_other and here
+    after(500ms, open_other)
+  action open_home
+    nav = push(nav, path("home"))
+  action open_detail
+    arm_other = true
+    nav = push(nav, path("detail"))
+  action open_other
+    arm_other = false
+    nav = push(nav, path("other"))
+  action go_back
+    nav = back(nav)
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(next=open_detail) presentation="cover"
+      if e.name == "detail"
+        Detail(back=go_back) presentation="custom" presentation-timing="200ms linear" swipe="back_btn"
+      if e.name == "other"
+        Other(back=go_back) presentation="custom" presentation-timing="200ms linear"
+
+component Home
+  props
+    next: action
+  view
+    column id="stable_root" width="100%" height="100%"
+      box id="base_copy" width=100 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+      if env(width) > 500
+        box id="wide_child" width=100 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+      button id="go_btn" press=next
+        text "Go"
+
+component Detail
+  props
+    back: action
+  view
+    column width=390 height=844
+      button id="back_btn" press=back
+        text "Back"
+
+component Other
+  props
+    back: action
+  view
+    column width=390 height=844
+      button id="other_back" press=back
+        text "Back"
+"##;
+        let r12_files = [("main.pr", R12_SRC)];
+        let (r12_plan, r12_names, _) = primer_compile::compile_with_scene(
+            &r12_files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-8924-r12", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&r12_files)));
+        let r12_bytes = primer_plan::encode_plan(r12_plan.tables()).expect("encode r12");
+        let (mut r12, _) = Session::open(&r12_bytes).expect("open r12");
+        r12.delivery().unwrap().start("opened", 100).unwrap();
+        let r12_home = r12.presented(0).unwrap().presentation;
+        r12.round(r12_home, true, &[], &mut |_| true).unwrap();
+        let r12_home_comp = r12.plan.tables().stack_routes[0].component;
+        let r12_go = univ_8368_created_id(&r12, &r12_names, r12_home, r12_home_comp, "go_btn");
+
+        // Attach a narrow Duo peer (390 -> mounts `stable_root` without `wide_child`).
+        let r12_peer = r12
+            .attach_peer_display(crate::peer::PeerDisplayConfig::new(Place {
+                width: primer_plan::Number::new(390.0).unwrap(),
+                height: primer_plan::Number::new(844.0).unwrap(),
+                ..Place::default()
+            }))
+            .expect("attach r12 peer");
+        let mut r12_peer_engine = nux_engine::Scene::with_size(390.0, 844.0);
+        let mut r12_p_ops = Vec::new();
+        r12.peer_round(r12_peer, r12_home, true, &[], &mut |op| { r12_p_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r12_peer_engine, &r12_p_ops, "r12_peer_init");
+
+        // Push Detail and advance mid-enter (`cover_progress = 0.5`).
+        r12.delivery().unwrap().scene_press(r12_home, PressTarget::Created(r12_go), &[], 200).unwrap();
+        let r12_detail = r12.presented(1).unwrap().presentation;
+        assert_eq!(r12.write_phase(r12_detail, Phase::Entering), Ok(true));
+        r12.set_now(300);
+        r12.round(r12_home, true, &[], &mut |_| true).unwrap();
+        r12_p_ops.clear();
+        r12.peer_round(r12_peer, r12_home, true, &[], &mut |op| { r12_p_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r12_peer_engine, &r12_p_ops, "r12_peer_mid_enter");
+
+        // Resize ONLY the Duo peer to 800x600 while enter is active -> mounts `wide_child`
+        // under UNCHANGED `stable_root` and wakes its cover follow!
+        r12.update_peer_display(
+            r12_peer,
+            crate::peer::PeerDisplayConfig::new(Place {
+                width: primer_plan::Number::new(800.0).unwrap(),
+                height: primer_plan::Number::new(600.0).unwrap(),
+                ..Place::default()
+            }),
+        ).unwrap();
+        r12_p_ops.clear();
+        r12.peer_round(r12_peer, r12_home, true, &[], &mut |op| { r12_p_ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut r12_peer_engine, &r12_p_ops, "r12_peer_resize_mid_enter");
+        r12_peer_engine.advance(0.016);
+        let r12_home_region = &r12_plan.tables().regions_of(r12_home_comp).unwrap()[0];
+        let r12_then_arm = r12_home_region.arms.nth(0).expect("r12 then arm");
+        let wide_child_obj = r12_names.object(r12_home_comp, "wide_child").expect("wide_child");
+        let wide_child_el = r12_plan
+            .arm_content(r12_then_arm)
+            .iter()
+            .copied()
+            .find(|&el| r12_plan.tables().element_objects_of(el).is_some_and(|objs| objs.first().and_then(|o| o.object) == Some(wide_child_obj)))
+            .expect("wide_child_el");
+        let r12_peer_home_iv = r12.peers.get(&r12_peer).unwrap().view.of(Instance(r12_home.instance)).unwrap();
+        let wide_child_base = r12_peer_home_iv.state.as_ref().unwrap().made[0].expect("wide_child_base");
+        let wide_child_id = wide_child_base + r12_plan.element_place(wide_child_el).unwrap().1;
+        let wide_child_idx = r12_peer_engine.resolve_ref(nux_engine::ObjectRef::Id(wide_child_id)).expect("wide_child node").as_usize();
+        assert!(
+            (r12_peer_engine.transforms.opacity[wide_child_idx] - 0.5).abs() < 0.05,
+            "newly mounted peer child under unchanged root mid-enter must wake and render opacity ~0.5, got {}",
+            r12_peer_engine.transforms.opacity[wide_child_idx]
+        );
+
+        // Settle Detail to Idle, start interactive back (scrub p=0.4, release commit=true),
+        // queue `push_other` during the interactive fence, then force-settle!
+        r12.set_now(400);
+        r12.round(r12_home, true, &[], &mut |_| true).unwrap();
+        assert_eq!(r12.write_phase(r12_detail, Phase::Idle), Ok(true));
+        r12.round(r12_home, true, &[], &mut |_| true).unwrap();
+        assert_eq!(r12.presentation_begin_interactive(r12_detail, Gesture::Back), Ok(true));
+        r12.presentation_scrub(r12_detail, 0.4).unwrap();
+        r12.set_now(450);
+        r12.round(r12_home, true, &[], &mut |_| true).unwrap();
+        assert!(r12.surface_cover_progress.get(&r12_home.instance).is_some_and(|v| (*v - 0.4).abs() < 1e-3));
+        let wake_other = r12.wake_asked().expect("other_timer wake");
+        r12.presentation_release(r12_detail, true, 0.0).unwrap();
+        r12.delivery().unwrap().wake(wake_other).unwrap();
+        r12.presentation_force_settle_interactive().unwrap();
+        let r12_other = r12.presented(1).expect("queued push_other must mount Other").presentation;
+        assert_ne!(r12_other.instance, r12_detail.instance);
+        assert_eq!(r12.write_phase(r12_other, Phase::Entering), Ok(true));
+        let other_fade = r12.surface_fades.get(&r12_other.instance).expect("Other enter fade");
+        assert!(
+            other_fade.cover_from.abs() < 1e-4,
+            "forced interactive commit before queued push must clear cover progress so next enter starts at cover_from=0.0, got {}",
+            other_fade.cover_from
         );
     }
 }
