@@ -532,10 +532,7 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
         peer.last_page_bottom.insert(inst.0, bottom);
         if let Some(comp) = stack.iter().find(|s| s.instance == inst).and_then(|s| s.component(t)) {
             peer.last_component.insert(inst.0, comp);
-            if is_empty_surface
-                && let Some(&cover_val) = session.surface_cover_progress.get(&inst.0)
-                && cover_val.to_bits() != 0.0_f32.to_bits()
-            {
+            if is_empty_surface {
                 let cur_root = surface_presentation_source_id(plan, comp, peer_iv);
                 let prev_root = prev_roots.get(&inst.0).copied().flatten();
                 if cur_root.is_some() && cur_root != prev_root {
@@ -546,7 +543,11 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
                     {
                         replay_ops.extend(wakes);
                     }
-                    replay_ops.extend(surface_presentation_cover_progress_operations(plan, comp, peer_iv, cover_val));
+                    if let Some(&cover_val) = session.surface_cover_progress.get(&inst.0)
+                        && cover_val.to_bits() != 0.0_f32.to_bits()
+                    {
+                        replay_ops.extend(surface_presentation_cover_progress_operations(plan, comp, peer_iv, cover_val));
+                    }
                     if !replay_ops.is_empty() {
                         peer.push_ops(bottom, replay_ops, true);
                     }
