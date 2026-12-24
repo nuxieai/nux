@@ -887,7 +887,6 @@ struct InteractiveBack {
     carried: Vec<ResolvedCarryPair>,
     active_copies: Vec<SurfaceFlightCopy>,
     from_root_opacity_pinned: bool,
-    woke_under: bool,
     dirty: bool,
     last_now: Option<Moment>,
     last_progress: f32,
@@ -899,13 +898,25 @@ struct InteractiveBack {
 }
 
 impl InteractiveBack {
-    fn cover_progress_at(&self, p: f32) -> f32 {
+    fn cover_progress_at(&self, p: f32, now: Moment) -> f32 {
         let p0 = self.initial_progress;
         let c0 = self.cover_start;
         if (p0 - c0).abs() <= 1e-6 {
             return p;
         }
         if p0 <= 1e-6 {
+            if let PresentationClock::SpringSettling {
+                commit: true,
+                started_at,
+                rest_ms,
+                ..
+            } = self.clock
+            {
+                let elapsed = now.0.saturating_sub(started_at.0).max(0) as f32;
+                let frac = if rest_ms > 0 { (elapsed / rest_ms as f32).clamp(0.0, 1.0) } else { 1.0 };
+                let eased = 1.0 - (1.0 - frac).powi(3);
+                return c0 * (1.0 - eased) + (1.0 - c0) * p;
+            }
             c0 + (1.0 - c0) * p
         } else if (1.0 - p0) <= 1e-6 {
             p * c0
@@ -4888,6 +4899,9 @@ impl Session {
         if let Some(back) = self.interactive_back.as_mut() {
             if back.top_id == presentation.instance {
                 let (cur_p, _) = back.clock.eval_at(self.now, back.timing.curve);
+                let cur_cover = back.cover_progress_at(cur_p, self.now);
+                back.initial_progress = cur_p;
+                back.cover_start = cur_cover;
                 back.clock = PresentationClock::Interactive { progress: cur_p };
                 back.dirty = true;
                 return Ok(true);
@@ -4986,7 +5000,6 @@ impl Session {
             carried,
             active_copies: Vec::new(),
             from_root_opacity_pinned: false,
-            woke_under: false,
             dirty: true,
             last_now: None,
             last_progress: initial_progress,
@@ -5246,7 +5259,7 @@ impl Session {
         } else {
             None
         };
-        if back.woke_under
+        if !self.waiting.contains(&back.under_id)
             && let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id))
             && under_iv.asleep
             && let Ok(sleeps) = surface_sleep_operations(&self.plan, back.under_comp, under_iv, true)
@@ -7080,7 +7093,7 @@ impl Session {
                     } else if done && committed {
                         0.0
                     } else {
-                        back.cover_progress_at(p)
+                        back.cover_progress_at(p, self.now)
                     };
                     back.last_now = Some(self.now);
                     back.dirty = false;
@@ -7116,9 +7129,6 @@ impl Session {
                     && let Ok(wakes) = surface_sleep_operations(&self.plan, under_comp, under_iv, false)
                 {
                     self.apply_translated_ops(bottom, wakes, apply)?;
-                    if let Some(back) = self.interactive_back.as_mut() {
-                        back.woke_under = true;
-                    }
                 }
                 let opacity_clamped = p.clamp(0.0, 1.0);
                 if let Some(top_iv) = self.device.alive.view.of(Instance(top_id)) {
@@ -24491,7 +24501,7 @@ component DetailB
         );
         // Check degenerate interactive-back interruption right on frame 0 (`initial_progress=0.0`,
         // `cover_start=0.75`): `cover_progress_at(0.0)` must preserve 0.75 with zero jump to 0.0.
-        let deg_back = InteractiveBack {
+        let mut deg_back = InteractiveBack {
             page: home.instance,
             top_id: detail_b.instance,
             top_comp: detail_b_comp,
@@ -24506,16 +24516,29 @@ component DetailB
             carried: Vec::new(),
             active_copies: Vec::new(),
             from_root_opacity_pinned: false,
-            woke_under: false,
             dirty: false,
             last_now: None,
             last_progress: 0.0,
             initial_progress: 0.0,
             cover_start: 0.75,
         };
-        assert!((deg_back.cover_progress_at(0.0) - 0.75).abs() < 1e-5);
-        assert!((deg_back.cover_progress_at(0.5) - 0.875).abs() < 1e-5);
-        assert!((deg_back.cover_progress_at(1.0) - 1.0).abs() < 1e-5);
+        assert!((deg_back.cover_progress_at(0.0, Moment(100)) - 0.75).abs() < 1e-5);
+        assert!((deg_back.cover_progress_at(0.5, Moment(100)) - 0.875).abs() < 1e-5);
+        assert!((deg_back.cover_progress_at(1.0, Moment(100)) - 1.0).abs() < 1e-5);
+        deg_back.clock = PresentationClock::SpringSettling {
+            target: 0.0,
+            x0: 0.0,
+            v0: 0.0,
+            omega0: 18.0,
+            zeta: 1.0,
+            started_at: Moment(100),
+            rest_ms: 200,
+            commit: true,
+        };
+        assert!((deg_back.cover_progress_at(0.0, Moment(100)) - 0.75).abs() < 1e-5);
+        let mid_commit_cover = deg_back.cover_progress_at(0.0, Moment(200));
+        assert!(mid_commit_cover > 0.0 && mid_commit_cover < 0.75, "commit settle must ease inherited cover smoothly toward 0: {mid_commit_cover}");
+        assert!(deg_back.cover_progress_at(0.0, Moment(300)).abs() < 1e-5);
         s.set_now(4_575);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
