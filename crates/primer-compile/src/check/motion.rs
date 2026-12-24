@@ -2089,17 +2089,19 @@ impl<'a> Checker<'a> {
         let tokens: Vec<&str> = written.split_whitespace().collect(); // unmetered: charged above
         let [name] = tokens.as_slice() else {
             let message = format!(
-                "`{}=` takes one timeline name starting with `--` (such as `\"--plans\"`) or `\"{}\"`",
+                "`{}=` takes one timeline name starting with `--` (such as `\"--plans\"`), `\"{}\"`, or `\"{}\"`",
                 words::ANIMATION_TIMELINE,
-                words::PRESENTATION_TIMELINE
+                words::PRESENTATION_TIMELINE,
+                words::PRESENTATION_COVER_TIMELINE,
             );
             self.refuse(file, value.span, ids::ANIMATION_TIMELINE_VALUE, message, ids::ANIMATION_TIMELINE_VALUE.remedy());
             return None;
         };
-        if *name != words::PRESENTATION_TIMELINE && !is_dashed_name(name) {
+        if *name != words::PRESENTATION_TIMELINE && *name != words::PRESENTATION_COVER_TIMELINE && !is_dashed_name(name) {
             let message = format!(
-                "`{name}` is not a timeline name: a timeline name starts with `--` (such as `--plans`) or is `{}`",
-                words::PRESENTATION_TIMELINE
+                "`{name}` is not a timeline name: a timeline name starts with `--` (such as `--plans`), or is `{}` or `{}`",
+                words::PRESENTATION_TIMELINE,
+                words::PRESENTATION_COVER_TIMELINE,
             );
             self.refuse(file, value.span, ids::ANIMATION_TIMELINE_VALUE, message, ids::ANIMATION_TIMELINE_VALUE.remedy());
             return None;
@@ -2279,17 +2281,21 @@ impl<'a> Checker<'a> {
         if let Some(animation) = &mut element.animation
             && let Some(follow) = &mut animation.follow
         {
-            if follow.name == words::PRESENTATION_TIMELINE {
+            if follow.name == words::PRESENTATION_TIMELINE || follow.name == words::PRESENTATION_COVER_TIMELINE {
                 if follow.unit == FollowRangeUnit::Points {
                     let message = format!(
                         "`{}` progress runs from `0%` to `100%`, so `{}=` must use percents (such as `\"0% 50%\"`) or `\"normal\"`",
-                        words::PRESENTATION_TIMELINE,
+                        follow.name,
                         words::ANIMATION_RANGE
                     );
                     self.refuse(file, follow.span, ids::ANIMATION_RANGE_VALUE, message, ids::ANIMATION_RANGE_VALUE.remedy());
                     element.animation = None;
                 } else {
-                    follow.axis = FollowAxis::Presentation;
+                    follow.axis = if follow.name == words::PRESENTATION_COVER_TIMELINE {
+                        FollowAxis::PresentationCover
+                    } else {
+                        FollowAxis::Presentation
+                    };
                     if follow.default_range {
                         follow.range_end = 1.0;
                     }
@@ -2314,8 +2320,12 @@ impl<'a> Checker<'a> {
         // Propagate resolved follow onto any part joins created during `svg_decl`.
         for joined in self.meter.each(element.joins.iter_mut()) {
             if let Some(follow) = &mut joined.follow {
-                if follow.name == words::PRESENTATION_TIMELINE {
-                    follow.axis = FollowAxis::Presentation;
+                if follow.name == words::PRESENTATION_TIMELINE || follow.name == words::PRESENTATION_COVER_TIMELINE {
+                    follow.axis = if follow.name == words::PRESENTATION_COVER_TIMELINE {
+                        FollowAxis::PresentationCover
+                    } else {
+                        FollowAxis::Presentation
+                    };
                     if follow.default_range {
                         follow.range_end = 1.0;
                     }

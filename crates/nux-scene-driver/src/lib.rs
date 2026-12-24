@@ -1416,6 +1416,9 @@ pub const PROP_PRESENTATION_PROGRESS: u16 = 62050;
 pub const PROP_TRANSITION_DRAG_MODE: u16 = 62051;
 /// Fork-band schema key for interactive transition drag travel in points.
 pub const PROP_TRANSITION_DRAG_TRAVEL: u16 = 62052;
+/// Fork-band schema key for covered-route presentation progress `0.0..1.0`
+/// (`0.0` uncovered -> `1.0` covered) on an underlying route's primary root box (UNIV-8924).
+pub const PROP_PRESENTATION_COVER_PROGRESS: u16 = 62053;
 
 fn element_has_live_motion_on(
     plan: &Plan,
@@ -3169,6 +3172,30 @@ pub fn surface_presentation_progress_operations(
         path: Vec::new(),
         id: root_id,
         property: PROP_PRESENTATION_PROGRESS,
+        value: Written::Number(value),
+    }]
+}
+
+/// Emit `PROP_PRESENTATION_COVER_PROGRESS` (62053) on `(component, instance_view)`'s
+/// primary root `LayoutComponent` box so `animation-timeline="-primer-presentation-cover"`
+/// animations on an underlying covered route track live cover progress (`0.0` uncovered -> `1.0` covered).
+pub fn surface_presentation_cover_progress_operations(
+    plan: &Plan,
+    component: ComponentId,
+    instance_view: &InstanceView,
+    progress: f32,
+) -> Vec<Operation> {
+    let Some(state) = instance_view.state.as_ref() else {
+        return Vec::new();
+    };
+    let Some(root_id) = nux_machine::presentation_source_id(plan, component, state, &instance_view.nested) else {
+        return Vec::new();
+    };
+    let value = if progress.is_finite() { progress } else { 0.0 };
+    vec![Operation::SetCreated {
+        path: Vec::new(),
+        id: root_id,
+        property: PROP_PRESENTATION_COVER_PROGRESS,
         value: Written::Number(value),
     }]
 }

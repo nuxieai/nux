@@ -169,6 +169,105 @@ pub(crate) fn has_custom_motion(program: &Checked, component: ComponentId, meter
     false
 }
 
+/// Whether `component` (or any component it transitively uses) declares any
+/// `animation-timeline="-primer-presentation-cover"` animation.
+pub(crate) fn has_presentation_cover_motion(program: &Checked, component: ComponentId, meter: &Meter) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![component];
+    while let Some(comp) = stack.pop() { // unmetered: each component visited at most once, charged below
+        if !visited.insert(comp) {
+            continue;
+        }
+        meter.charge(1);
+        let Some(decl) = program.components.get(comp.0) else { continue };
+        if view_has_presentation_cover_motion(meter, &decl.view, &mut stack) {
+            return true;
+        }
+    }
+    false
+}
+
+fn view_has_presentation_cover_motion(meter: &Meter, nodes: &[ViewNode], stack: &mut Vec<ComponentId>) -> bool {
+    for node in meter.each(nodes) {
+        match node {
+            ViewNode::Element(el) => {
+                if el
+                    .animation
+                    .as_ref()
+                    .and_then(|a| a.follow.as_ref())
+                    .is_some_and(|f| f.axis == crate::checked::FollowAxis::PresentationCover)
+                {
+                    return true;
+                }
+                if let Some(svg) = &el.svg
+                    && parts_have_follow_axis(meter, &svg.parts, crate::checked::FollowAxis::PresentationCover)
+                {
+                    return true;
+                }
+                if view_has_presentation_cover_motion(meter, &el.children, stack) {
+                    return true;
+                }
+            }
+            ViewNode::Use(used) => {
+                stack.push(used.component);
+                if view_has_presentation_cover_motion(meter, &used.children, stack) {
+                    return true;
+                }
+            }
+            ViewNode::If { then, otherwise, .. } => {
+                if view_has_presentation_cover_motion(meter, core::slice::from_ref(then.as_ref()), stack) {
+                    return true;
+                }
+                if let Some(other) = otherwise
+                    && view_has_presentation_cover_motion(meter, core::slice::from_ref(other.as_ref()), stack)
+                {
+                    return true;
+                }
+            }
+            ViewNode::Match { cases, .. } => {
+                for case in meter.each(cases) {
+                    if view_has_presentation_cover_motion(meter, core::slice::from_ref(&case.shows), stack) {
+                        return true;
+                    }
+                }
+            }
+            ViewNode::For(rows) => {
+                if rows.inline {
+                    if view_has_presentation_cover_motion(meter, &rows.body, stack) {
+                        return true;
+                    }
+                } else {
+                    stack.push(rows.row.component);
+                    if view_has_presentation_cover_motion(meter, &rows.row.children, stack) {
+                        return true;
+                    }
+                }
+            }
+            ViewNode::Children { .. } => {}
+        }
+    }
+    false
+}
+
+fn parts_have_follow_axis(meter: &Meter, parts: &[ElementDecl], axis: crate::checked::FollowAxis) -> bool {
+    for part in meter.each(parts) {
+        if part
+            .animation
+            .as_ref()
+            .and_then(|a| a.follow.as_ref())
+            .is_some_and(|f| f.axis == axis)
+        {
+            return true;
+        }
+        if let Some(drawn) = &part.part
+            && parts_have_follow_axis(meter, &drawn.parts, axis)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn view_has_custom_motion(meter: &Meter, nodes: &[ViewNode], stack: &mut Vec<ComponentId>) -> bool {
     for node in meter.each(nodes) {
         match node {
@@ -176,7 +275,17 @@ fn view_has_custom_motion(meter: &Meter, nodes: &[ViewNode], stack: &mut Vec<Com
                 if el.shared_element.is_some() {
                     return true;
                 }
-                if el.animation.as_ref().and_then(|a| a.follow.as_ref()).is_some_and(|f| f.axis == crate::checked::FollowAxis::Presentation) {
+                if el
+                    .animation
+                    .as_ref()
+                    .and_then(|a| a.follow.as_ref())
+                    .is_some_and(|f| f.axis == crate::checked::FollowAxis::Presentation)
+                {
+                    return true;
+                }
+                if let Some(svg) = &el.svg
+                    && parts_have_follow_axis(meter, &svg.parts, crate::checked::FollowAxis::Presentation)
+                {
                     return true;
                 }
                 if view_has_custom_motion(meter, &el.children, stack) {
@@ -219,6 +328,9 @@ fn view_has_custom_motion(meter: &Meter, nodes: &[ViewNode], stack: &mut Vec<Com
                         return true;
                     }
                     stack.push(rows.row.component);
+                    if view_has_custom_motion(meter, &rows.row.children, stack) {
+                        return true;
+                    }
                 }
             }
             ViewNode::Children { .. } => {}

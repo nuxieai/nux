@@ -55,6 +55,7 @@ pub mod public {
     pub use super::motion::PART_PAINT_KEYED;
     pub use super::motion::PATH_DATA;
     pub use super::motion::PRESENTATIONEND;
+    pub use super::motion::PRESENTATION_COVER_TIMELINE;
     pub use super::motion::PRESENTATION_TIMELINE;
     pub use super::motion::PRESENTATION_TIMING;
     pub use super::motion::QUANTIZE;

@@ -2872,62 +2872,114 @@ fn push_presentation_motion_props(
         props.push(format!("\"data-pr-exit-ms\": {}", js_string(&duration_ms.to_string())));
     }
 
-    if let Some((follow_idx, _)) = tables.follows.iter().enumerate().find(|(_, row)| {
-        if !matches!(row.source, primer_plan::FollowRef::Presentation) {
-            return false;
-        }
-        let t_start = row.targets.start as usize;
-        let t_end = row.targets.end().unwrap_or(row.targets.start) as usize;
-        let p_start = row.parts.start as usize;
-        let p_end = row.parts.end().unwrap_or(row.parts.start) as usize;
-        let (Some(targets), Some(parts)) = (
-            tables.follow_targets.get(t_start..t_end),
-            tables.follow_parts.get(p_start..p_end),
-        ) else {
-            return false;
-        };
-        // Only attach `data-pr-pres-kf` to target slots that carry actual visual
-        // CSS keyframes (never to haptic-only owners of a multi-target block).
-        let mut current_target_matches = false;
-        let mut current_prop_is_css = false;
-        for part in parts {
-            let c_start = part.constants.start as usize;
-            let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
-            let consts = tables.follow_constants.get(c_start..c_end).unwrap_or(&[]);
-            match part.kind {
-                keys::TYPE_LINEAR_ANIMATION => {
-                    current_target_matches = false;
-                    current_prop_is_css = false;
+    let find_pres_follow = |want_axis: u32| -> Option<(usize, f32, f32)> {
+        for (follow_idx, row) in tables.follows.iter().enumerate() {
+            if !matches!(row.source, primer_plan::FollowRef::Presentation) {
+                continue;
+            }
+            let t_start = row.targets.start as usize;
+            let t_end = row.targets.end().unwrap_or(row.targets.start) as usize;
+            let p_start = row.parts.start as usize;
+            let p_end = row.parts.end().unwrap_or(row.parts.start) as usize;
+            let (Some(targets), Some(parts)) = (
+                tables.follow_targets.get(t_start..t_end),
+                tables.follow_parts.get(p_start..p_end),
+            ) else {
+                continue;
+            };
+            let mut axis = keys::FOLLOW_AXIS_PRESENTATION;
+            let mut range_start = 0.0_f32;
+            let mut range_end = 1.0_f32;
+            for part in parts {
+                if part.kind == keys::TYPE_ANIMATION_FOLLOW {
+                    let c_start = part.constants.start as usize;
+                    let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
+                    let consts = tables.follow_constants.get(c_start..c_end).unwrap_or(&[]);
+                    if let Some(a) = find_uint(consts, keys::PROP_FOLLOW_AXIS) {
+                        axis = a;
+                    }
+                    if let Some(s) = find_number(consts, keys::PROP_FOLLOW_RANGE_START) {
+                        range_start = s;
+                    }
+                    if let Some(e) = find_number(consts, keys::PROP_FOLLOW_RANGE_END) {
+                        range_end = e;
+                    }
                 }
-                keys::TYPE_KEYED_OBJECT => {
-                    let slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
-                    current_target_matches = slot
-                        .and_then(|s| targets.get(s as usize))
-                        .is_some_and(|t| {
-                            matches!(t.target, primer_plan::FollowRef::Made { element, .. } if element == el_id)
-                        });
-                    current_prop_is_css = false;
+            }
+            if axis != want_axis {
+                continue;
+            }
+            // Only attach `data-pr-pres-kf` / `data-pr-pres-cover-kf` to target slots that carry
+            // actual visual CSS keyframes (never to haptic-only owners of a multi-target block).
+            let mut current_target_matches = false;
+            let mut current_prop_is_css = false;
+            for part in parts {
+                let c_start = part.constants.start as usize;
+                let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
+                let consts = tables.follow_constants.get(c_start..c_end).unwrap_or(&[]);
+                match part.kind {
+                    keys::TYPE_LINEAR_ANIMATION => {
+                        current_target_matches = false;
+                        current_prop_is_css = false;
+                    }
+                    keys::TYPE_KEYED_OBJECT => {
+                        let slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
+                        current_target_matches = slot
+                            .and_then(|s| targets.get(s as usize))
+                            .is_some_and(|t| {
+                                matches!(t.target, primer_plan::FollowRef::Made { element, .. } if element == el_id)
+                            });
+                        current_prop_is_css = false;
+                    }
+                    keys::TYPE_KEYED_PROPERTY => {
+                        current_prop_is_css = current_target_matches
+                            && find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY)
+                                .and_then(|k| keys::css_property_for_key(k as u16))
+                                .is_some();
+                    }
+                    keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR
+                        if current_target_matches && current_prop_is_css =>
+                    {
+                        return Some((follow_idx, range_start, range_end));
+                    }
+                    _ => {}
                 }
-                keys::TYPE_KEYED_PROPERTY => {
-                    current_prop_is_css = current_target_matches
-                        && find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY)
-                            .and_then(|k| keys::css_property_for_key(k as u16))
-                            .is_some();
-                }
-                keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR
-                    if current_target_matches && current_prop_is_css =>
-                {
-                    return true;
-                }
-                _ => {}
             }
         }
-        false
-    }) {
+        None
+    };
+
+    if let Some((follow_idx, range_start, range_end)) = find_pres_follow(keys::FOLLOW_AXIS_PRESENTATION) {
         props.push(format!(
             "\"data-pr-pres-kf\": {}",
             js_string(&format!("pr-kf-f{follow_idx}"))
         ));
+        if range_start.abs() > 1e-6 || (range_end - 1.0).abs() > 1e-6 {
+            props.push(format!(
+                "\"data-pr-pres-range\": {}",
+                js_string(&format!(
+                    "{} {}",
+                    js_number(f32_to_clean_f64(range_start)),
+                    js_number(f32_to_clean_f64(range_end))
+                ))
+            ));
+        }
+    }
+    if let Some((follow_idx, range_start, range_end)) = find_pres_follow(keys::FOLLOW_AXIS_PRESENTATION_COVER) {
+        props.push(format!(
+            "\"data-pr-pres-cover-kf\": {}",
+            js_string(&format!("pr-kf-f{follow_idx}"))
+        ));
+        if range_start.abs() > 1e-6 || (range_end - 1.0).abs() > 1e-6 {
+            props.push(format!(
+                "\"data-pr-pres-cover-range\": {}",
+                js_string(&format!(
+                    "{} {}",
+                    js_number(f32_to_clean_f64(range_start)),
+                    js_number(f32_to_clean_f64(range_end))
+                ))
+            ));
+        }
     }
 }
 
@@ -3308,6 +3360,7 @@ fn push_presentation_haptic_track_props(tables: &Tables, el_id: ElementId, props
         let mut work_end: Option<u32> = None;
         let mut range_start = 0.0f32;
         let mut range_end = 1.0f32;
+        let mut is_cover = false;
         let mut pulses: Vec<(f64, u32, f64)> = Vec::new();
         let mut current_target_matches = false;
 
@@ -3326,6 +3379,9 @@ fn push_presentation_haptic_track_props(tables: &Tables, el_id: ElementId, props
                     current_target_matches = false;
                 }
                 keys::TYPE_ANIMATION_FOLLOW => {
+                    if let Some(axis) = find_uint(consts, keys::PROP_FOLLOW_AXIS) {
+                        is_cover = axis == keys::FOLLOW_AXIS_PRESENTATION_COVER;
+                    }
                     if let Some(s) = find_number(consts, keys::PROP_FOLLOW_RANGE_START) {
                         range_start = s;
                     }
@@ -3392,8 +3448,9 @@ fn push_presentation_haptic_track_props(tables: &Tables, el_id: ElementId, props
                 )
             })
             .collect();
+        let cover_field = if is_cover { " cover: true," } else { "" };
         tracks_js.push(format!(
-            "{{ id: {}, rangeStart: {}, rangeEnd: {}, startSec: {}, durationSec: {}, pulses: [{}] }}",
+            "{{ id: {},{cover_field} rangeStart: {}, rangeEnd: {}, startSec: {}, durationSec: {}, pulses: [{}] }}",
             js_string(&format!("f{follow_idx}")),
             js_number(f32_to_clean_f64(range_start)),
             js_number(f32_to_clean_f64(range_end)),

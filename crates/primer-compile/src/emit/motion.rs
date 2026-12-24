@@ -2627,7 +2627,7 @@ impl<'p> Emit<'p> {
                 continue;
             }
             let Some(follow) = motion.follow.as_mut() else { continue };
-            if follow.axis == FollowAxis::Presentation {
+            if matches!(follow.axis, FollowAxis::Presentation | FollowAxis::PresentationCover) {
                 continue;
             }
             let Some(source) = board.follow_sources.get(&follow.source).copied() else {
@@ -3944,7 +3944,7 @@ impl<'p> Emit<'p> {
             if let Some(follow) = &motion.follow
                 && follow.record.is_none()
             {
-                let source = if follow.axis == FollowAxis::Presentation {
+                let source = if matches!(follow.axis, FollowAxis::Presentation | FollowAxis::PresentationCover) {
                     PendingFollowRef::Presentation
                 } else if let Some(&(made, position)) = board.made_follow_sources.get(&follow.source) {
                     PendingFollowRef::Made { made, position }
