@@ -918,6 +918,11 @@ struct SurfaceFade {
     /// Underlying covered row receiving `PROP_PRESENTATION_COVER_PROGRESS`
     /// (`0.0 -> 1.0` on enter, `1.0 -> 0.0` on exit, UNIV-8924).
     cover_under: Option<(u64, ComponentId)>,
+    /// Starting and target cover progress for `cover_under` (seeded from
+    /// `surface_cover_progress` so interrupting an active exit continues smoothly
+    /// without snapping back to `0.0`).
+    cover_from: f32,
+    cover_to: f32,
     move_spec: Option<SurfaceMoveSpec>,
     from_factor: f32,
     to_factor: f32,
@@ -4580,6 +4585,13 @@ impl Session {
                 }
             });
         }
+        // Seed cover progress from the last applied value on `cover_under` so an
+        // entering transition that interrupts an in-flight exit glides smoothly
+        // from the current cover progress to `1.0` with zero jump back to `0.0`.
+        let cover_from = cover_under
+            .and_then(|(id, _)| self.surface_cover_progress.get(&id).copied())
+            .unwrap_or(from_factor);
+        let cover_to = if phase == Phase::Entering { 1.0 } else { 0.0 };
         self.surface_fades.insert(
             presentation.instance,
             SurfaceFade {
@@ -4589,6 +4601,8 @@ impl Session {
                 reduce_motion: self.device.alive.view.environment.reduce_motion,
                 under,
                 cover_under,
+                cover_from,
+                cover_to,
                 move_spec,
                 from_factor,
                 to_factor,
@@ -6669,7 +6683,7 @@ impl Session {
                     let cover_progress = if fade.reduce_motion {
                         0.0
                     } else {
-                        pres_progress
+                        fade.cover_from + (fade.cover_to - fade.cover_from) * eased
                     };
                     let committed = fade.is_committed();
                     fade.last_now = Some(self.now);
@@ -7228,7 +7242,16 @@ impl Session {
             if let Some(&top_row) = live_page_rows.last()
                 && !self.waiting.contains(&top_row.0)
                 && self.surface_cover_progress.get(&top_row.0).is_some_and(|&v| v.to_bits() != 0.0_f32.to_bits())
-                && !self.leaving.values().any(|one| one.page == bottom && !one.left)
+                && !self.leaving.iter().any(|(leaving_id, one)| {
+                    one.page == bottom
+                        && !one.left
+                        && !self.surface_fades.contains_key(leaving_id)
+                        && match one.exit {
+                            Exit::Back(to) => to == top_row,
+                            Exit::Several => one.beneath.last() == Some(&top_row),
+                            Exit::Under => false,
+                        }
+                })
                 && !self.surface_fades.values().any(|f| !f.completed && f.cover_under.is_some_and(|(id, _)| id == top_row.0))
                 && !self.interactive_back.as_ref().is_some_and(|b| b.under_id == top_row.0)
                 && let Some(top_comp) = stack
@@ -24306,6 +24329,34 @@ component DetailB
             Some((home.instance, home_comp))
         );
 
+        // At t=2100 (DetailB first paint, eased=0.0): Home cover_progress MUST stay continuous
+        // at 0.75 (NOT jump back to 0.0!) and glide 0.75 -> 0.875 at t=2175 (eased=0.5).
+        s.set_now(2_100);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "enter_b_t0");
+        engine.advance(0.0);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 0.75).abs() < 1e-3),
+            "DetailB takeoff over mid-exit Home must preserve cover_progress=0.75 (no jump to 0.0): {:?}",
+            s.surface_cover_progress
+        );
+        assert!(
+            engine.transforms.opacity[home_copy_idx].abs() < 1e-3,
+            "Home copy must stay hidden at cover_progress=0.75, got {}",
+            engine.transforms.opacity[home_copy_idx]
+        );
+        s.set_now(2_175);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "enter_b_mid");
+        engine.advance(0.075);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 0.875).abs() < 1e-3),
+            "DetailB midpoint must interpolate cover_progress smoothly 0.75->0.875: {:?}",
+            s.surface_cover_progress
+        );
+
         // At t=2250, DetailB finishes entering while DetailA is STILL mid-exit (250ms / 400ms)!
         s.set_now(2_250);
         ops.clear();
@@ -24315,47 +24366,73 @@ component DetailB
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
         apply_ops(&mut engine, &ops, "enter_b_idle");
-        engine.advance(0.15);
+        engine.advance(0.075);
         assert!(
             s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 1.0).abs() < 1e-3),
             "Home must settle at cover_progress=1.0 under DetailB: {:?}",
             s.surface_cover_progress
         );
 
-        // Now DetailA finishes its remaining 400ms exit and tears down at t=2400 ->
-        // MUST NOT reset Home cover_progress back to 0.0 while DetailB still covers Home!
-        s.set_now(2_400);
+        // Cutting DetailB (pop via `back_b` + immediate `left` without `Exiting` fade)
+        // while unrelated DetailA's exit is STILL running must immediately recover Home's
+        // cover_progress back to 0.0 (home_copy opacity 1.0)!
+        let back_b1 = univ_8368_created_id(&s, &names, detail_b, detail_b_comp, "back_b");
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(back_b1), &[], 2_260).unwrap();
+        s.left(detail_b).unwrap();
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
-        apply_ops(&mut engine, &ops, "exit_a_done");
+        apply_ops(&mut engine, &ops, "cut_b_while_a_exits");
+        engine.advance(0.016);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_none(),
+            "cutting DetailB while unrelated DetailA exit is running must immediately reset Home cover_progress: {:?}",
+            s.surface_cover_progress
+        );
+        assert!(
+            (engine.transforms.opacity[home_copy_idx] - 1.0).abs() < 1e-3,
+            "Home copy must recover immediately to 1.0 after DetailB cut, got {}",
+            engine.transforms.opacity[home_copy_idx]
+        );
+
+        // Push DetailB again while DetailA finishes its remaining exit at t=2400 ->
+        // completing old DetailA exit must NOT reset Home cover_progress back to 0.0 under DetailB!
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_b), &[], 2_270).unwrap();
+        let detail_b2 = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail_b2, Phase::Entering), Ok(true));
+        s.set_now(2_420);
+        ops.clear();
+        s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
+        apply_ops(&mut engine, &ops, "enter_b2_and_exit_a_done");
+        engine.advance(0.15);
+        assert_eq!(s.write_phase(detail_b2, Phase::Idle), Ok(true));
         s.left(detail_a).unwrap();
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
-        apply_ops(&mut engine, &ops, "exit_a_left");
+        apply_ops(&mut engine, &ops, "exit_a_left_under_b2");
         engine.advance(0.15);
         assert!(
             s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 1.0).abs() < 1e-3),
-            "completing old DetailA exit must NOT reset Home cover_progress while DetailB covers it: {:?}",
+            "completing old DetailA exit must NOT reset Home cover_progress while DetailB2 covers it: {:?}",
             s.surface_cover_progress
         );
         assert!(
             engine.transforms.opacity[home_copy_idx].abs() < 1e-3,
-            "Home copy must remain covered (opacity 0.0) under DetailB, got {}",
+            "Home copy must remain covered (opacity 0.0) under DetailB2, got {}",
             engine.transforms.opacity[home_copy_idx]
         );
 
-        // Finally pop DetailB -> Home uncovers back to 0.0 (home_copy == 1.0).
-        let back_b = univ_8368_created_id(&s, &names, detail_b, detail_b_comp, "back_b");
+        // Finally pop DetailB2 -> Home uncovers back to 0.0 (home_copy == 1.0).
+        let back_b = univ_8368_created_id(&s, &names, detail_b2, detail_b_comp, "back_b");
         s.delivery().unwrap().scene_press(home, PressTarget::Created(back_b), &[], 3_000).unwrap();
-        assert_eq!(s.write_phase(detail_b, Phase::Exiting), Ok(true));
+        assert_eq!(s.write_phase(detail_b2, Phase::Exiting), Ok(true));
         s.set_now(3_150);
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
-        apply_ops(&mut engine, &ops, "exit_b_done");
-        s.left(detail_b).unwrap();
+        apply_ops(&mut engine, &ops, "exit_b2_done");
+        s.left(detail_b2).unwrap();
         ops.clear();
         s.round(home, true, &[], &mut |op| { ops.push(op.clone()); true }).unwrap();
-        apply_ops(&mut engine, &ops, "exit_b_left");
+        apply_ops(&mut engine, &ops, "exit_b2_left");
         engine.advance(0.15);
         assert!(s.surface_cover_progress.get(&home.instance).is_none());
         assert!((engine.transforms.opacity[home_copy_idx] - 1.0).abs() < 1e-3);

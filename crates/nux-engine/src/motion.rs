@@ -1161,18 +1161,15 @@ impl MotionTable {
             let Some(anim) = self.animations.get(def_idx) else {
                 continue;
             };
-            if let Some(eval_time) = eval_follow_time {
-                let mut writes = Vec::new();
-                eval_animation_tracks(anim, &self.interpolators, &pm.targets, eval_time, &mut writes);
-                for write in writes {
-                    if write.target == target
-                        && let MotionValue::Number(val) = write.value
-                    {
-                        upsert(write.property, val);
-                    }
-                }
-                continue;
-            }
+            let follow_frame = eval_follow_time.map(|eval_time| {
+                let fps = anim.fps.max(1) as f32;
+                let frame_f = if anim.quantize {
+                    (eval_time * fps + 1e-5).floor()
+                } else {
+                    eval_time * fps
+                };
+                (frame_f, fps)
+            });
             for track in &anim.tracks {
                 if track.kind != TrackKind::Number || track.range.start >= track.range.end {
                     continue;
@@ -1180,13 +1177,21 @@ impl MotionTable {
                 if pm.targets.get(track.slot as usize) != Some(&Some(target)) {
                     continue;
                 }
-                let end_idx = if reverse_end {
-                    track.range.start as usize
+                if let Some((frame_f, fps)) = follow_frame {
+                    if let MotionValue::Number(val) =
+                        eval_track_value(anim, &self.interpolators, track, frame_f, fps)
+                    {
+                        upsert(track.property_key, val);
+                    }
                 } else {
-                    track.range.end.saturating_sub(1) as usize
-                };
-                if let Some(&end_val) = anim.kf_f32.get(end_idx) {
-                    upsert(track.property_key, end_val);
+                    let end_idx = if reverse_end {
+                        track.range.start as usize
+                    } else {
+                        track.range.end.saturating_sub(1) as usize
+                    };
+                    if let Some(&end_val) = anim.kf_f32.get(end_idx) {
+                        upsert(track.property_key, end_val);
+                    }
                 }
             }
         }
@@ -5955,6 +5960,58 @@ fn collect_animation_callbacks(
     }
 }
 
+fn eval_track_value(
+    anim: &AnimationDef,
+    interpolators: &[InterpolatorDef],
+    track: &TrackDef,
+    frame_f: f32,
+    fps: f32,
+) -> MotionValue {
+    let start = track.range.start as usize;
+    let end = track.range.end as usize;
+    let frames = &anim.kf_frames[start..end];
+    if frames.len() == 1 || frame_f <= frames[0] as f32 {
+        read_kf_value(anim, track.kind, start)
+    } else if frame_f >= frames[frames.len() - 1] as f32 {
+        read_kf_value(anim, track.kind, end - 1)
+    } else {
+        // Binary search for the segment `[lo, lo + 1]` bracketing `frame_f`.
+        let pos = frames.partition_point(|&f| (f as f32) <= frame_f);
+        let lo = pos.saturating_sub(1);
+        let hi = (lo + 1).min(frames.len() - 1);
+        let idx_lo = start + lo;
+        let idx_hi = start + hi;
+        let interp_type = anim.kf_interp_type[idx_lo];
+        if interp_type == 0 || matches!(track.kind, TrackKind::Bool | TrackKind::Unsigned) {
+            read_kf_value(anim, track.kind, idx_lo)
+        } else {
+            let f0 = frames[lo] as f32;
+            let f1 = frames[hi] as f32;
+            let span = (f1 - f0).max(1e-6);
+            let raw = ((frame_f - f0) / span).clamp(0.0, 1.0);
+            let from_val = read_kf_value(anim, track.kind, idx_lo);
+            let to_val = read_kf_value(anim, track.kind, idx_hi);
+            if interp_type == 2
+                && let Some(&interp) = interpolators.get(anim.kf_interp_id[idx_lo] as usize)
+            {
+                if let (
+                    InterpolatorDef::CubicValue { x1, y1, x2, y2 },
+                    MotionValue::Number(from),
+                    MotionValue::Number(to),
+                ) = (interp, from_val, to_val)
+                {
+                    MotionValue::Number(cubic_bezier_value(x1, y1, x2, y2, from, to, raw))
+                } else {
+                    let factor = interp.evaluate(raw, span / fps);
+                    lerp_motion_value(from_val, to_val, factor)
+                }
+            } else {
+                lerp_motion_value(from_val, to_val, raw)
+            }
+        }
+    }
+}
+
 fn eval_animation_tracks(
     anim: &AnimationDef,
     interpolators: &[InterpolatorDef],
@@ -5976,52 +6033,10 @@ fn eval_animation_tracks(
         let Some(Some(target)) = targets.get(track.slot as usize).copied() else {
             continue;
         };
-        let start = track.range.start as usize;
-        let end = track.range.end as usize;
-        if start >= end {
+        if track.range.start >= track.range.end {
             continue;
         }
-        let frames = &anim.kf_frames[start..end];
-        let value = if frames.len() == 1 || frame_f <= frames[0] as f32 {
-            read_kf_value(anim, track.kind, start)
-        } else if frame_f >= frames[frames.len() - 1] as f32 {
-            read_kf_value(anim, track.kind, end - 1)
-        } else {
-            // Binary search for the segment `[lo, lo + 1]` bracketing `frame_f`.
-            let pos = frames.partition_point(|&f| (f as f32) <= frame_f);
-            let lo = pos.saturating_sub(1);
-            let hi = (lo + 1).min(frames.len() - 1);
-            let idx_lo = start + lo;
-            let idx_hi = start + hi;
-            let interp_type = anim.kf_interp_type[idx_lo];
-            if interp_type == 0 || matches!(track.kind, TrackKind::Bool | TrackKind::Unsigned) {
-                read_kf_value(anim, track.kind, idx_lo)
-            } else {
-                let f0 = frames[lo] as f32;
-                let f1 = frames[hi] as f32;
-                let span = (f1 - f0).max(1e-6);
-                let raw = ((frame_f - f0) / span).clamp(0.0, 1.0);
-                let from_val = read_kf_value(anim, track.kind, idx_lo);
-                let to_val = read_kf_value(anim, track.kind, idx_hi);
-                if interp_type == 2
-                    && let Some(&interp) = interpolators.get(anim.kf_interp_id[idx_lo] as usize)
-                {
-                    if let (
-                        InterpolatorDef::CubicValue { x1, y1, x2, y2 },
-                        MotionValue::Number(from),
-                        MotionValue::Number(to),
-                    ) = (interp, from_val, to_val)
-                    {
-                        MotionValue::Number(cubic_bezier_value(x1, y1, x2, y2, from, to, raw))
-                    } else {
-                        let factor = interp.evaluate(raw, span / fps);
-                        lerp_motion_value(from_val, to_val, factor)
-                    }
-                } else {
-                    lerp_motion_value(from_val, to_val, raw)
-                }
-            }
-        };
+        let value = eval_track_value(anim, interpolators, track, frame_f, fps);
         out.push(PropertyWrite {
             target,
             property: track.property_key,
