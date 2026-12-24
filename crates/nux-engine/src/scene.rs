@@ -1635,6 +1635,7 @@ impl Scene {
                 continue;
             }
             let parent_box = BoxId(self.tree.payload(parent));
+            self.layout.set_clip_content_box(parent_box, true);
             let c = self.layout.solved_content_rect(parent_box);
             let width = f64::from(c.width);
             let height = f64::from(c.height);
@@ -9199,7 +9200,21 @@ impl Scene {
             self.follow_sources.remove(&r_idx);
             self.presentation_progress.remove(&r_idx);
             self.svg_viewbox_fits.remove(&r_idx);
-            self.responsive_svg_fits.remove(&r_idx);
+            let was_responsive_svg = self.responsive_svg_fits.remove(&r_idx);
+            if was_responsive_svg && r_idx == idx && parent_idx.is_some() && self.tree.kind(parent_idx).is_layout_box() {
+                let mut has_other = false;
+                let mut c = self.tree.first_child(parent_idx);
+                while c.is_some() {
+                    if self.responsive_svg_fits.contains(&c) {
+                        has_other = true;
+                        break;
+                    }
+                    c = self.tree.next_sibling(c);
+                }
+                if !has_other {
+                    self.layout.set_clip_content_box(BoxId(self.tree.payload(parent_idx)), false);
+                }
+            }
             self.node_names.remove(&r_idx);
             self.input.on_node_retired(r_idx);
             self.motions.cancel_transitions_for_node(r_idx);
@@ -10516,13 +10531,35 @@ impl Scene {
                         return false;
                     }
                     (PROP_SVG_FIT_RUNTIME, BorrowedValue::Bool(enabled)) => {
+                        let parent = self.tree.parent(idx);
                         if enabled {
+                            if parent.is_some() && self.tree.kind(parent).is_layout_box() {
+                                self.layout
+                                    .set_clip_content_box(BoxId(self.tree.payload(parent)), true);
+                            }
                             if self.responsive_svg_fits.insert(idx) {
                                 self.svg_viewbox_fits_dirty = true;
                                 self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
                                 return true;
                             }
                         } else if self.responsive_svg_fits.remove(&idx) {
+                            if parent.is_some() && self.tree.kind(parent).is_layout_box() {
+                                let mut has_other = false;
+                                let mut c = self.tree.first_child(parent);
+                                while c.is_some() {
+                                    if self.responsive_svg_fits.contains(&c) {
+                                        has_other = true;
+                                        break;
+                                    }
+                                    c = self.tree.next_sibling(c);
+                                }
+                                if !has_other {
+                                    self.layout.set_clip_content_box(
+                                        BoxId(self.tree.payload(parent)),
+                                        false,
+                                    );
+                                }
+                            }
                             return true;
                         }
                         return false;
@@ -35691,10 +35728,19 @@ mod tests {
             .set_number(ObjectRef::Id(3), PROP_SVG_ALIGN_Y, 1.0);
         scene.apply_command_buffer(&b_slice.finish()).expect("slice");
         scene.advance(0.016);
-        assert!((scene.transforms.scale_x[ni] - 1.4).abs() < 1e-4);
-        assert!((scene.transforms.scale_y[ni] - 1.4).abs() < 1e-4);
-        assert!((scene.transforms.x[ni] - (-4.0)).abs() < 1e-4);
-        assert!((scene.transforms.y[ni] - 8.0).abs() < 1e-4);
+        assert!(
+            (scene.transforms.scale_x[ni] - 1.4).abs() < 1e-4
+                && (scene.transforms.scale_y[ni] - 1.4).abs() < 1e-4
+                && (scene.transforms.x[ni] - (-4.0)).abs() < 1e-4
+                && (scene.transforms.y[ni] - 8.0).abs() < 1e-4
+        );
+        // Responsive SVG container clips strictly to its content box (10, 20, 290, 120),
+        // preventing `slice` from painting over padding.
+        let box_node = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let box_id = BoxId(scene.tree.payload(box_node));
+        assert!(scene.layout.clips_to_content_box(box_id));
+        let cbox = scene.layout.box_content_box(box_id);
+        assert_eq!(cbox, Aabb::new(10.0, 20.0, 290.0, 120.0));
 
         // Switch to Fill (preserveAspectRatio="none"): scale_x = 280/200 = 1.4, scale_y = 100/100 = 1.0.
         let mut b_fill = NxcbBuilder::new();

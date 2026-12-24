@@ -3572,6 +3572,10 @@ fn collect_dynamic_style_entries_filtered(
     let has_pseudo_opacity = has_binding_key(tables, bindings, "hover-opacity")
         || has_binding_key(tables, bindings, "active-opacity");
     let shadow_inset = has_inset_shadow(tables, objects);
+    let has_explicit_border_style = objects.iter().any(|o| {
+        o.kind == keys::TYPE_BOX_BORDER
+            && find_uint(object_constants(tables, o), keys::PROP_BOX_BORDER_STYLE).is_some()
+    });
     let mut style_entries: Vec<String> = Vec::new();
     for &b_id in bindings {
         let Some(b) = tables.bindings.get(b_id.index()) else {
@@ -3625,11 +3629,14 @@ fn collect_dynamic_style_entries_filtered(
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!("{}: () => String({expr})", js_string(key)));
             }
-            "padding-top"
-            | "padding-right"
-            | "padding-bottom"
-            | "padding-left"
-            | "border-width"
+            "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+                let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
+                style_entries.push(format!(
+                    "{}: () => {{ const _v = ({expr}); if (typeof _v === \"number\") return Math.max(0, _v) + \"px\"; const _s = String(_v); return /^-?\\d+(?:\\.\\d+)?$/.test(_s) ? Math.max(0, Number(_s)) + \"px\" : _s; }}",
+                    js_string(key)
+                ));
+            }
+            "border-width"
             | "border-top-width"
             | "border-right-width"
             | "border-bottom-width"
@@ -3639,6 +3646,19 @@ fn collect_dynamic_style_entries_filtered(
                     "{}: () => {{ const _v = ({expr}); if (typeof _v === \"number\") return Math.max(0, _v) + \"px\"; const _s = String(_v); return /^-?\\d+(?:\\.\\d+)?$/.test(_s) ? Math.max(0, Number(_s)) + \"px\" : _s; }}",
                     js_string(key)
                 ));
+                if !has_explicit_border_style {
+                    let style_prop = match key {
+                        "border-top-width" => "border-top-style",
+                        "border-right-width" => "border-right-style",
+                        "border-bottom-width" => "border-bottom-style",
+                        "border-left-width" => "border-left-style",
+                        _ => "border-style",
+                    };
+                    style_entries.push(format!(
+                        "{}: () => {{ const _v = ({expr}); const _n = typeof _v === \"number\" ? _v : parseFloat(String(_v)); return Number.isFinite(_n) && _n > 0 ? \"solid\" : \"none\"; }}",
+                        js_string(style_prop)
+                    ));
+                }
             }
             "margin-top"
             | "margin-right"
