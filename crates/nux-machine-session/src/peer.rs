@@ -950,7 +950,6 @@ pub(crate) fn mirror_presentation_end_to_peers(
     component: ComponentId,
     restore_opacity: bool,
     sleep_under: Option<(u64, ComponentId)>,
-    settled_cover: Option<(u64, ComponentId, f32)>,
 ) {
     if session.peers.is_empty() || !session.is_empty_surface() {
         return;
@@ -967,11 +966,6 @@ pub(crate) fn mirror_presentation_end_to_peers(
             }
             ops.extend(surface_presentation_progress_operations(&session.plan, component, row_iv, 1.0));
         }
-        if let Some((cover_id, cover_comp, cover_val)) = settled_cover
-            && let Some(cover_iv) = peer.view.of(Instance(cover_id))
-        {
-            ops.extend(surface_presentation_cover_progress_operations(&session.plan, cover_comp, cover_iv, cover_val));
-        }
         if let Some((under_id, under_comp)) = sleep_under
             && let Some(under_iv) = peer.view.of(Instance(under_id))
             && under_iv.asleep
@@ -986,13 +980,14 @@ pub(crate) fn mirror_presentation_end_to_peers(
     }
 }
 
-/// Mirror an uncovered top-row `PROP_PRESENTATION_COVER_PROGRESS = 0.0` reset
-/// onto every attached Duo peer display.
-pub(crate) fn mirror_presentation_cover_reset_to_peers(
+/// Mirror a deferred or uncovered-top `PROP_PRESENTATION_COVER_PROGRESS` write
+/// onto every attached Duo peer display, resolved against each peer's current root.
+pub(crate) fn mirror_presentation_cover_value_to_peers(
     session: &mut Session,
     bottom: u64,
     row_id: u64,
     component: ComponentId,
+    cover_val: f32,
 ) {
     if session.peers.is_empty() || !session.is_empty_surface() {
         return;
@@ -1001,7 +996,7 @@ pub(crate) fn mirror_presentation_cover_reset_to_peers(
     for id in ids {
         let Some(mut peer) = session.peers.remove(&id) else { continue };
         if let Some(row_iv) = peer.view.of(Instance(row_id)) {
-            let ops = surface_presentation_cover_progress_operations(&session.plan, component, row_iv, 0.0);
+            let ops = surface_presentation_cover_progress_operations(&session.plan, component, row_iv, cover_val);
             if !ops.is_empty() {
                 peer.push_ops(bottom, ops, true);
             }
