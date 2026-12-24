@@ -3694,6 +3694,8 @@ component Home
         circle cx=12 cy=12 r=8 fill=#555555
       svg id="dashed_border" viewBox="0 0 24 24" width=32 height=32 border-style="dashed" border-right-width=(big ? 6 : 0)
         circle cx=12 cy=12 r=8 fill=#666666
+      svg id="static_dashed_border" viewBox="0 0 24 24" width=32 height=32 border-style="dashed" border-right-width=6
+        circle cx=12 cy=12 r=8 fill=#777777
 "##;
     let plan = compile_source(&[("main.pr", source)], "main");
     let bundle = compile_plan(&plan).expect("compile_plan");
@@ -3733,6 +3735,17 @@ component Home
         bundle.styles_css.contains("border-width: 0;") && bundle.styles_css.contains("border-style: dashed;"),
         "expected explicit border-style to zero unspecified sides in styles_css:\n{}",
         bundle.styles_css
+    );
+    let static_rule = bundle
+        .styles_css
+        .lines()
+        .find(|line| line.contains("border-right-width: 6px;"))
+        .expect("static dashed border rule with border-right-width: 6px");
+    let reset_pos = static_rule.find("border-width: 0;").expect("border-width: 0 reset");
+    let right_pos = static_rule.find("border-right-width: 6px;").expect("border-right-width: 6px");
+    assert!(
+        reset_pos < right_pos,
+        "border-width: 0 reset must precede static border-right-width: 6px in rule:\n{static_rule}"
     );
     assert!(
         bundle.styles_css.contains("aspect-ratio:"),
