@@ -3614,6 +3614,17 @@ fn collect_dynamic_style_entries_filtered(
                     "height: () => (typeof ({expr}) === \"number\" ? ({expr}) + \"px\" : String({expr}))"
                 ));
             }
+            "min-width" | "max-width" | "min-height" | "max-height" | "flex-basis" if !app_only => {
+                let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
+                style_entries.push(format!(
+                    "{}: () => {{ const _v = ({expr}); return typeof _v === \"number\" ? _v + \"px\" : String(_v); }}",
+                    js_string(key)
+                ));
+            }
+            "aspect-ratio" | "flex-grow" | "flex-shrink" if !app_only => {
+                let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
+                style_entries.push(format!("{}: () => String({expr})", js_string(key)));
+            }
             "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(

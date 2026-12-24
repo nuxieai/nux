@@ -578,9 +578,10 @@ impl<'a> Checker<'a> {
         let is_static_fixed = !has_flex_size && !has_aspect_ratio && all_sides_fixed && all_held_pad_border_fixed;
         match view {
             None => {
-                // Without a `viewBox`, both `width` and `height` must be compile-time
-                // point numbers so the drawing has a coordinate space.
-                let (Some(w), Some(h)) = (fixed_width, fixed_height) else {
+                // Without an explicit `viewBox`, the drawing's coordinate space is
+                // its CSS content box (compile-time fixed points, padding, border,
+                // and limits). Responsive or dynamic sizing requires an explicit `viewBox`.
+                if !is_static_fixed || fixed_width.is_none() || fixed_height.is_none() {
                     let at = element.tag.span;
                     let (across, down) = (fixed_width.unwrap_or(300.0), fixed_height.unwrap_or(150.0));
                     let message = format!("This `{}` has no `viewBox`, so both its `width` and `height` are its drawing's numbers.", words::SVG);
@@ -590,43 +591,23 @@ impl<'a> Checker<'a> {
                     );
                     self.refuse(file, at, ids::SVG_SIZE, message, fix);
                     return None;
-                };
-                if is_static_fixed {
-                    let fitted = self.drawing_sized(file, element, Sizing::Svg, None, attributes)?;
-                    if !read.whole {
-                        return None;
-                    }
-                    let view_box = (0.0, 0.0, fitted.size.0, fitted.size.1);
-                    let placed = self.svg_placed(file, element, &read, view_box, fitted.size)?;
-                    let (parts, keyed) = self.svg_drawn(file, &read, view_box, keyed)?;
-                    return Some(Svg {
-                        placed,
-                        view_box,
-                        fit: read.fit,
-                        responsive: false,
-                        has_aspect_ratio: false,
-                        size: fitted.size,
-                        least: fitted.least,
-                        written: fitted.written,
-                        parts,
-                        keyed,
-                    });
                 }
-                if !read.whole || w <= 0.0 || h <= 0.0 {
+                let fitted = self.drawing_sized(file, element, Sizing::Svg, None, attributes)?;
+                if !read.whole {
                     return None;
                 }
-                let view_box = (0.0, 0.0, w, h);
-                let placed = SvgPlaced { x: 0.0, y: 0.0, scale_x: 1.0, scale_y: 1.0 };
+                let view_box = (0.0, 0.0, fitted.size.0, fitted.size.1);
+                let placed = self.svg_placed(file, element, &read, view_box, fitted.size)?;
                 let (parts, keyed) = self.svg_drawn(file, &read, view_box, keyed)?;
                 Some(Svg {
                     placed,
                     view_box,
                     fit: read.fit,
-                    responsive: true,
-                    has_aspect_ratio,
-                    size: (w, h),
-                    least: (None, None),
-                    written: (true, true),
+                    responsive: false,
+                    has_aspect_ratio: false,
+                    size: fitted.size,
+                    least: fitted.least,
+                    written: fitted.written,
                     parts,
                     keyed,
                 })

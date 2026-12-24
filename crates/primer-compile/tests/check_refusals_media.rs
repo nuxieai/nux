@@ -291,6 +291,7 @@ fn each_mistake_of_a_drawing_is_refused_where_it_is_written() {
         ("", "  svg viewBox=\"0 0 24 24\"\n    circle cx=12 cy=12 r=10".to_owned(), "svg.size", "svg", 0),
         ("", "  svg width=24\n    circle cx=12 cy=12 r=10".to_owned(), "svg.size", "svg", 0),
         ("", "  svg width=\"50%\" height=24\n    circle cx=12 cy=12 r=10".to_owned(), "svg.size", "svg", 0),
+        ("", "  svg width=32 height=32 padding-left=(expanded ? 8 : 0)\n    circle cx=12 cy=12 r=10".to_owned(), "svg.size", "svg", 0),
     ] {
         symbol_refused(tops, &format!("column\n{body}"), id, needle, nth);
     }
