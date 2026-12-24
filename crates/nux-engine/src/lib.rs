@@ -62,7 +62,7 @@ pub use filter::{
 };
 pub use flight::{
     FlightRenderOverride, FlightShadowOverride, FlightTable, LiveFlightRecord, LiveStepRecord,
-    LiveStepUnitRecord, ResolvedSurfaceFlight, WorldRect,
+    FlightPose, LiveStepUnitRecord, ResolvedSurfaceFlight, WorldRect,
 };
 pub use haptic::{
     EngineHapticCommand, EngineHapticCommandKind, EngineHapticPulse, HAPTIC_PRESET_NAMES,

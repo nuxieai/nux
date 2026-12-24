@@ -20,7 +20,10 @@ use crate::compact_map::CompactU64HashMap;
 use crate::draw_order::DrawOrder;
 use crate::id::{BoxId, NodeId, NodeIdx};
 use crate::layout::LayoutTable;
-use crate::motion::InterpolatorDef;
+use crate::motion::{
+    InterpolatorDef, MotionTable, TRANSFORM_CHAN_ROTATION, TRANSFORM_CHAN_SCALE_X,
+    TRANSFORM_CHAN_SCALE_Y, TRANSFORM_CHAN_X, TRANSFORM_CHAN_Y,
+};
 use crate::nxcb::BorrowedValue;
 use crate::shader::ShaderTable;
 use crate::transform::TransformTable;
@@ -70,6 +73,176 @@ pub struct WorldRect {
     pub width: f32,
     pub height: f32,
     pub opacity: f32,
+}
+
+/// Decomposed 2D linear transform `(scale_x, scale_y, shear_x, rotation_rad)`
+/// representing `R(rot) * [[sx, shear_x], [0, sy]]` (exact QR factorization of
+/// any 2x2 linear matrix so sheared ancestor transforms round-trip bit-exactly).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Linear2D {
+    sx: f32,
+    sy: f32,
+    shear_x: f32,
+    rot: f32,
+}
+
+impl Default for Linear2D {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Linear2D {
+    const IDENTITY: Self = Self {
+        sx: 1.0,
+        sy: 1.0,
+        shear_x: 0.0,
+        rot: 0.0,
+    };
+
+    #[inline]
+    fn from_mat2d(m: Mat2D) -> Self {
+        let a = m[0];
+        let b = m[1];
+        let c = m[2];
+        let d = m[3];
+        if a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 {
+            return Self::IDENTITY;
+        }
+        if b == 0.0 && c == 0.0 && a >= 0.0 {
+            return Self {
+                sx: a,
+                sy: d,
+                shear_x: 0.0,
+                rot: 0.0,
+            };
+        }
+        let sx_mag = a.hypot(b);
+        if sx_mag > 1e-6 {
+            let cos = a / sx_mag;
+            let sin = b / sx_mag;
+            Self {
+                sx: sx_mag,
+                sy: -c * sin + d * cos,
+                shear_x: c * cos + d * sin,
+                rot: b.atan2(a),
+            }
+        } else {
+            let sy_mag = c.hypot(d);
+            if sy_mag > 1e-6 {
+                Self {
+                    sx: 0.0,
+                    sy: sy_mag,
+                    shear_x: 0.0,
+                    rot: (-c).atan2(d),
+                }
+            } else {
+                Self {
+                    sx: 0.0,
+                    sy: 0.0,
+                    shear_x: 0.0,
+                    rot: 0.0,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn to_mat2d_linear(self) -> [f32; 4] {
+        if self.rot == 0.0 {
+            [self.sx, 0.0, self.shear_x, self.sy]
+        } else {
+            let (s, cs) = self.rot.sin_cos();
+            [
+                cs * self.sx,
+                s * self.sx,
+                cs * self.shear_x - s * self.sy,
+                s * self.shear_x + cs * self.sy,
+            ]
+        }
+    }
+
+    #[inline]
+    fn lerp(a: Self, b: Self, p: f32) -> Self {
+        let sx = lerp_scale(a.sx, b.sx, p);
+        let sy = lerp_scale(a.sy, b.sy, p);
+        let shear_x = lerp(a.shear_x, b.shear_x, p);
+        let rot = lerp_angle(a.rot, b.rot, p);
+        Self {
+            sx,
+            sy,
+            shear_x,
+            rot,
+        }
+    }
+}
+
+#[inline]
+fn lerp_scale(a: f32, b: f32, t: f32) -> f32 {
+    let v = lerp(a, b, t);
+    if a >= 0.0 && b >= 0.0 {
+        v.max(0.0)
+    } else {
+        v
+    }
+}
+
+#[inline]
+fn shortest_angle_delta(a: f32, b: f32) -> f32 {
+    if a == b {
+        return 0.0;
+    }
+    let tau = core::f32::consts::TAU;
+    let pi = core::f32::consts::PI;
+    (b - a + pi).rem_euclid(tau) - pi
+}
+
+#[inline]
+fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
+    a + shortest_angle_delta(a, b) * t
+}
+
+#[inline]
+fn mul_linear(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+    ]
+}
+
+#[inline]
+fn inv_linear(m: [f32; 4]) -> Option<[f32; 4]> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if det.abs() > 1e-8 {
+        let inv = 1.0 / det;
+        Some([m[3] * inv, -m[1] * inv, -m[2] * inv, m[0] * inv])
+    } else {
+        None
+    }
+}
+
+/// Full 2D affine flight endpoint pose capturing unscaled layout dimensions,
+/// world-space visual center and authored pivot, composed world linear
+/// transform, decomposed parent and own linear transforms, own local translate,
+/// and ancestor opacity.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlightPose {
+    layout_w: f32,
+    layout_h: f32,
+    center_x: f32,
+    center_y: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+    origin_x: f32,
+    origin_y: f32,
+    world_linear: Linear2D,
+    parent_linear: Linear2D,
+    own_linear: Linear2D,
+    own_tx: f32,
+    own_ty: f32,
+    opacity: f32,
 }
 
 /// Authored `LiveFlight` (62003) control record.
@@ -354,13 +527,18 @@ struct ActiveSurfaceFlight {
     from_row_root: Option<NodeIdx>,
     to_row_root: Option<NodeIdx>,
     pre_move_slot: Option<PreMoveAnchor>,
-    last_from: WorldRect,
-    last_to: WorldRect,
-    from_override: Option<WorldRect>,
-    live_end: Option<WorldRect>,
+    last_from: FlightPose,
+    last_to: FlightPose,
+    from_override: Option<FlightPose>,
+    live_end: Option<FlightPose>,
     has_from: bool,
     has_to: bool,
     currently_lifted: bool,
+    /// Latched bitmask of local transform channels driven by an active animation
+    /// during this flight. Keeping finished channels latched prevents a short
+    /// one-shot transform animation (e.g. `CarryEasing` or `transition`) that
+    /// settles mid-flight from snapping back to endpoint interpolation.
+    live_anim_channels: u8,
     render_override: FlightRenderOverride,
 }
 
@@ -368,7 +546,7 @@ struct ActiveSurfaceFlight {
 #[derive(Clone, Copy, Debug)]
 struct KeyedSpringFlight {
     node: NodeIdx,
-    from_rect: WorldRect,
+    from_pose: FlightPose,
     elapsed: f32,
     duration: f32,
     spring: InterpolatorDef,
@@ -387,10 +565,10 @@ pub struct FlightTable {
     active_keyed: Vec<KeyedSpringFlight>,
     completed_keyed: Vec<NodeIdx>,
     render_overrides: CompactU64HashMap<NodeIdx, FlightRenderOverride>,
-    /// Pre-move resting world rectangles captured right before `CommandRecord::Move`
+    /// Pre-move resting poses captured right before `CommandRecord::Move`
     /// reparents a live node (used when a carried `transferable` component flies
     /// back from a vacated leaving row via `BeginFlights` with `from == to`).
-    recently_moved: CompactU64HashMap<NodeIdx, WorldRect>,
+    recently_moved: CompactU64HashMap<NodeIdx, FlightPose>,
     /// Pre-move CSS paint-order anchors captured right before a cross-row
     /// `CommandRecord::Move` detaches a live node from its departed row.
     recently_moved_slots: CompactU64HashMap<NodeIdx, PreMoveAnchor>,
@@ -407,7 +585,11 @@ pub struct FlightTable {
     /// whose sibling endpoint or row root was dropped in the same frame before an
     /// interrupting `BeginFlights` replaces the lift (so `f.element` keeps its
     /// exact mid-flight departure pose regardless of Drop/Move command order).
-    interrupted_by_drop: CompactU64HashMap<NodeIdx, WorldRect>,
+    interrupted_by_drop: CompactU64HashMap<NodeIdx, FlightPose>,
+    /// Reusable per-frame scratch map of active transform channels (`TRANSFORM_CHAN_*`)
+    /// populated once per `apply_pose_and_settle` pass instead of rescanning all motions
+    /// per Layout flight.
+    live_chan_scratch: CompactU64HashMap<NodeIdx, u8>,
 }
 
 impl FlightTable {
@@ -429,6 +611,7 @@ impl FlightTable {
             departed_row_isolation: CompactU64HashMap::new(),
             snapshot_gen_counter: 0,
             interrupted_by_drop: CompactU64HashMap::new(),
+            live_chan_scratch: CompactU64HashMap::new(),
         }
     }
 
@@ -975,11 +1158,11 @@ impl FlightTable {
         // Exclude the owning page row root (direct child of `NodeIdx::ROOT`)
         // from ancestor opacity so row fade opacity never double-multiplies into
         // `LiveFlight::fade`.
-        if let Some(rect) =
-            sample_world_rect_stopping_before(node, old_row_root, tree, layout, transforms)
-            && (rect.width > 0.0 || rect.height > 0.0)
+        if let Some(pose) =
+            sample_flight_pose_stopping_before(node, old_row_root, tree, layout, transforms)
+            && (pose.layout_w > 0.0 || pose.layout_h > 0.0)
         {
-            let _ = self.recently_moved.get_or_insert_with(node, || rect);
+            let _ = self.recently_moved.get_or_insert_with(node, || pose);
         }
     }
 
@@ -1056,12 +1239,13 @@ impl FlightTable {
                 to_row_root: f.to_row_root,
                 pre_move_slot,
                 last_from: from_override.unwrap_or_default(),
-                last_to: WorldRect::default(),
+                last_to: FlightPose::default(),
                 from_override,
                 live_end: None,
                 has_from: from_override.is_some(),
                 has_to: false,
                 currently_lifted: false,
+                live_anim_channels: 0,
                 render_override: FlightRenderOverride {
                     opacity: None,
                     shadow: None,
@@ -1120,12 +1304,12 @@ impl FlightTable {
         self.interrupted_by_drop.remove(&node);
     }
 
-    /// Snapshot current world rectangles for all live boxes with a nonzero `flightKey` (61108).
+    /// Snapshot current affine world poses for all live boxes with a nonzero `flightKey` (61108).
     pub fn snapshot_flight_keys(
         tree: &TreeTable,
         layout: &LayoutTable,
         transforms: &TransformTable,
-    ) -> HashMap<u32, WorldRect> {
+    ) -> HashMap<u32, FlightPose> {
         let mut map = HashMap::new();
         for raw in 0..tree.slot_count() {
             let idx = NodeIdx(raw as u32);
@@ -1134,19 +1318,20 @@ impl FlightTable {
             }
             let key = layout.flight_key(BoxId(tree.payload(idx)));
             if key != 0
-                && let Some(rect) = sample_world_rect(idx, tree, layout, transforms)
+                && let Some(pose) =
+                    sample_flight_pose_stopping_before(idx, None, tree, layout, transforms)
             {
-                map.insert(key, rect);
+                map.insert(key, pose);
             }
         }
         map
     }
 
     /// Start damped-spring Magic Move flights for every live box whose `flightKey`
-    /// appears in `before` and whose world rect changed.
+    /// appears in `before` and whose world pose changed.
     pub fn start_keyed_spring_flights(
         &mut self,
-        before: &HashMap<u32, WorldRect>,
+        before: &HashMap<u32, FlightPose>,
         spring: InterpolatorDef,
         duration: f32,
         tree: &TreeTable,
@@ -1163,22 +1348,29 @@ impl FlightTable {
                 continue;
             }
             let key = layout.flight_key(BoxId(tree.payload(idx)));
-            let Some(&from_rect) = before.get(&key) else {
+            let Some(&from_pose) = before.get(&key) else {
                 continue;
             };
-            let Some(to_rect) = sample_world_rect(idx, tree, layout, transforms) else {
+            let Some(to_pose) =
+                sample_flight_pose_stopping_before(idx, None, tree, layout, transforms)
+            else {
                 continue;
             };
-            let moved = (from_rect.x - to_rect.x).abs() > 0.01
-                || (from_rect.y - to_rect.y).abs() > 0.01
-                || (from_rect.width - to_rect.width).abs() > 0.01
-                || (from_rect.height - to_rect.height).abs() > 0.01;
+            let moved = (from_pose.center_x - to_pose.center_x).abs() > 0.01
+                || (from_pose.center_y - to_pose.center_y).abs() > 0.01
+                || (from_pose.layout_w - to_pose.layout_w).abs() > 0.01
+                || (from_pose.layout_h - to_pose.layout_h).abs() > 0.01
+                || (from_pose.world_linear.sx - to_pose.world_linear.sx).abs() > 1e-3
+                || (from_pose.world_linear.sy - to_pose.world_linear.sy).abs() > 1e-3
+                || (from_pose.world_linear.shear_x - to_pose.world_linear.shear_x).abs() > 1e-3
+                || shortest_angle_delta(from_pose.world_linear.rot, to_pose.world_linear.rot).abs()
+                    > 1e-3;
             if !moved {
                 continue;
             }
             let flight = KeyedSpringFlight {
                 node: idx,
-                from_rect,
+                from_pose,
                 elapsed: 0.0,
                 duration: duration.max(0.001),
                 spring,
@@ -1193,17 +1385,17 @@ impl FlightTable {
         started
     }
 
-    /// Start a single carried-`Move` spring flight directly on `node` from `from_rect`.
+    /// Start a single carried-`Move` spring flight directly on `node` from `from_pose`.
     pub fn start_node_spring_flight(
         &mut self,
         node: NodeIdx,
-        from_rect: WorldRect,
+        from_pose: FlightPose,
         spring: InterpolatorDef,
         duration: f32,
     ) {
         let flight = KeyedSpringFlight {
             node,
-            from_rect,
+            from_pose,
             elapsed: 0.0,
             duration: duration.max(0.001),
             spring,
@@ -1231,8 +1423,8 @@ impl FlightTable {
             let box_id = BoxId(tree.payload(f.element));
             let p = rec.progress;
             if rec.size_mode == 1 && f.has_from && f.has_to {
-                let w = lerp(f.last_from.width, f.last_to.width, p).max(0.0);
-                let h = lerp(f.last_from.height, f.last_to.height, p).max(0.0);
+                let w = lerp(f.last_from.layout_w, f.last_to.layout_w, p).max(0.0);
+                let h = lerp(f.last_from.layout_h, f.last_to.layout_h, p).max(0.0);
                 layout.set_flight_size_override(box_id, w, h);
             } else {
                 layout.clear_flight_size_override(box_id);
@@ -1280,24 +1472,24 @@ impl FlightTable {
             };
             let was_ready = f.has_from && f.has_to;
             if !f.has_from
-                && let Some(rect) = sample_world_rect_stopping_before(
+                && let Some(pose) = sample_flight_pose_stopping_before(
                     f.from,
                     f.from_row_root,
                     tree,
                     layout,
                     transforms,
                 )
-                && (rec.size_mode == 0 || rect.width > 0.0 || rect.height > 0.0)
+                && (rec.size_mode == 0 || pose.layout_w > 0.0 || pose.layout_h > 0.0)
             {
-                f.last_from = rect;
+                f.last_from = pose;
                 f.has_from = true;
             }
             if !f.has_to
-                && let Some(rect) =
-                    sample_world_rect_stopping_before(f.to, f.to_row_root, tree, layout, transforms)
-                && (rec.size_mode == 0 || rect.width > 0.0 || rect.height > 0.0)
+                && let Some(pose) =
+                    sample_flight_pose_stopping_before(f.to, f.to_row_root, tree, layout, transforms)
+                && (rec.size_mode == 0 || pose.layout_w > 0.0 || pose.layout_h > 0.0)
             {
-                f.last_to = rect;
+                f.last_to = pose;
                 f.has_to = true;
             }
             if !was_ready && f.has_from && f.has_to && rec.size_mode == 1 {
@@ -1317,6 +1509,7 @@ impl FlightTable {
         tree: &mut TreeTable,
         layout: &LayoutTable,
         transforms: &mut TransformTable,
+        motions: &MotionTable,
         walk_scratch: &mut Vec<(NodeIdx, bool, bool)>,
     ) -> bool {
         if !self.has_active() {
@@ -1324,10 +1517,19 @@ impl FlightTable {
         }
 
         // 1. In-place surface flights (`BeginFlights`).
-        // Pass 3a: sample all resting endpoint rects BEFORE mutating any
+        let has_layout_flight = self.active_surface.iter().any(|f| {
+            self.records
+                .get(f.record_slot as usize)
+                .is_some_and(|r| r.alive && r.size_mode != 0)
+        });
+        if has_layout_flight {
+            motions.collect_active_transform_channels(&mut self.live_chan_scratch);
+        }
+
+        // Pass 3a: sample all resting endpoint poses BEFORE mutating any
         // `transforms.world[f.element]`, so multi-copy flights sharing an
         // endpoint (`copy 0: element = from`, `copy 1: element = to, from = copy0`)
-        // read identical resting departure/destination rects instead of
+        // read identical resting departure/destination poses instead of
         // double-interpolating copy 1 off copy 0's already-lifted transform.
         for f in &mut self.active_surface {
             if self
@@ -1354,7 +1556,7 @@ impl FlightTable {
                 f.last_from = over;
                 f.has_from = true;
             } else if !from_asleep
-                && let Some(rect) = sample_world_rect_stopping_before(
+                && let Some(pose) = sample_flight_pose_stopping_before(
                     f.from,
                     f.from_row_root,
                     tree,
@@ -1363,9 +1565,9 @@ impl FlightTable {
                 )
             {
                 if from_has_size_hold && f.has_from {
-                    f.last_from.opacity = rect.opacity;
+                    f.last_from.opacity = pose.opacity;
                 } else {
-                    f.last_from = rect;
+                    f.last_from = pose;
                     f.has_from = true;
                 }
             }
@@ -1374,13 +1576,69 @@ impl FlightTable {
                 .is_some_and(|r| tree.flags(r).intersects(NodeFlags::ASLEEP))
                 || tree.flags(f.to).intersects(NodeFlags::ASLEEP);
             if !to_asleep
-                && let Some(rect) =
-                    sample_world_rect_stopping_before(f.to, f.to_row_root, tree, layout, transforms)
+                && let Some(pose) =
+                    sample_flight_pose_stopping_before(f.to, f.to_row_root, tree, layout, transforms)
             {
                 if to_has_size_hold && f.has_to {
-                    f.last_to.opacity = rect.opacity;
+                    f.last_to.opacity = pose.opacity;
+                    // Preserve frozen resting layout dimensions while keeping non-animated
+                    // direct local transform writes (`scale`, `rotate`, `translate`) live
+                    // so bound updates mid-flight smoothly track and land with zero snap.
+                    let anim_ch = f.live_anim_channels
+                        | self.live_chan_scratch.get(&f.to).copied().unwrap_or(0);
+                    let mut lin_changed = false;
+                    if (anim_ch & TRANSFORM_CHAN_SCALE_X) == 0
+                        && f.last_to.own_linear.sx.to_bits() != pose.own_linear.sx.to_bits()
+                    {
+                        f.last_to.own_linear.sx = pose.own_linear.sx;
+                        lin_changed = true;
+                    }
+                    if (anim_ch & TRANSFORM_CHAN_SCALE_Y) == 0
+                        && f.last_to.own_linear.sy.to_bits() != pose.own_linear.sy.to_bits()
+                    {
+                        f.last_to.own_linear.sy = pose.own_linear.sy;
+                        lin_changed = true;
+                    }
+                    if (anim_ch & TRANSFORM_CHAN_ROTATION) == 0
+                        && f.last_to.own_linear.rot.to_bits() != pose.own_linear.rot.to_bits()
+                    {
+                        f.last_to.own_linear.rot = pose.own_linear.rot;
+                        lin_changed = true;
+                    }
+                    let pl = f.last_to.parent_linear.to_mat2d_linear();
+                    let mut tx_delta = 0.0f32;
+                    let mut ty_delta = 0.0f32;
+                    if (anim_ch & TRANSFORM_CHAN_X) == 0
+                        && f.last_to.own_tx.to_bits() != pose.own_tx.to_bits()
+                    {
+                        tx_delta = pose.own_tx - f.last_to.own_tx;
+                        f.last_to.own_tx = pose.own_tx;
+                    }
+                    if (anim_ch & TRANSFORM_CHAN_Y) == 0
+                        && f.last_to.own_ty.to_bits() != pose.own_ty.to_bits()
+                    {
+                        ty_delta = pose.own_ty - f.last_to.own_ty;
+                        f.last_to.own_ty = pose.own_ty;
+                    }
+                    if tx_delta != 0.0 || ty_delta != 0.0 {
+                        let wx = pl[0] * tx_delta + pl[2] * ty_delta;
+                        let wy = pl[1] * tx_delta + pl[3] * ty_delta;
+                        f.last_to.pivot_x += wx;
+                        f.last_to.pivot_y += wy;
+                        f.last_to.center_x += wx;
+                        f.last_to.center_y += wy;
+                    }
+                    if lin_changed {
+                        let m = mul_linear(pl, f.last_to.own_linear.to_mat2d_linear());
+                        f.last_to.world_linear =
+                            Linear2D::from_mat2d(Mat2D::new(m[0], m[1], m[2], m[3], 0.0, 0.0));
+                        let dcx = (0.5 - f.last_to.origin_x) * f.last_to.layout_w;
+                        let dcy = (0.5 - f.last_to.origin_y) * f.last_to.layout_h;
+                        f.last_to.center_x = f.last_to.pivot_x + m[0] * dcx + m[2] * dcy;
+                        f.last_to.center_y = f.last_to.pivot_y + m[1] * dcx + m[3] * dcy;
+                    }
                 } else {
-                    f.last_to = rect;
+                    f.last_to = pose;
                     f.has_to = true;
                 }
             }
@@ -1407,11 +1665,6 @@ impl FlightTable {
             }
 
             let p = rec.progress;
-            let target_x = lerp(f.last_from.x, f.last_to.x, p) + rec.path_x;
-            let target_y = lerp(f.last_from.y, f.last_to.y, p) + rec.path_y;
-            let target_w = lerp(f.last_from.width, f.last_to.width, p).max(0.0);
-            let target_h = lerp(f.last_from.height, f.last_to.height, p).max(0.0);
-
             let elem_rect = node_size(f.element, tree, layout);
             if rec.size_mode == 0 && (elem_rect.0 <= 1e-4 || elem_rect.1 <= 1e-4) {
                 f.currently_lifted = false;
@@ -1421,26 +1674,154 @@ impl FlightTable {
                 self.render_overrides.remove(&f.element);
                 continue;
             }
-            let (sx, sy) = if rec.size_mode == 0 {
-                (target_w / elem_rect.0, target_h / elem_rect.1)
+
+            let ancestor_opacity =
+                lerp(f.last_from.opacity, f.last_to.opacity, p.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+
+            let cur_ox = lerp(f.last_from.origin_x, f.last_to.origin_x, p);
+            let cur_oy = lerp(f.last_from.origin_y, f.last_to.origin_y, p);
+            let cur_parent =
+                Linear2D::lerp(f.last_from.parent_linear, f.last_to.parent_linear, p);
+            let pl = cur_parent.to_mat2d_linear();
+            let base_world =
+                Linear2D::lerp(f.last_from.world_linear, f.last_to.world_linear, p);
+            let base_own = Linear2D::lerp(f.last_from.own_linear, f.last_to.own_linear, p);
+            let base_own_tx = lerp(f.last_from.own_tx, f.last_to.own_tx, p);
+            let base_own_ty = lerp(f.last_from.own_ty, f.last_to.own_ty, p);
+            let interp_w = lerp(f.last_from.layout_w, f.last_to.layout_w, p).max(0.0);
+            let interp_h = lerp(f.last_from.layout_h, f.last_to.layout_h, p).max(0.0);
+            let px = cur_ox * elem_rect.0;
+            let py = cur_oy * elem_rect.1;
+            let hw = 0.5 * elem_rect.0;
+            let hh = 0.5 * elem_rect.1;
+
+            // Unified pivot-based affine pose across Scale mode, static Layout mode,
+            // and live-animated Layout mode:
+            // - Mixed-mode Scale & Layout copies share the exact same world pivot,
+            //   interpolated origin, and composed linear transform so all 4 corners
+            //   stay registered corner-for-corner.
+            // - Live transform animations apply a delta `inv(L_base) * L_live` on top
+            //   of the unified base pose, so activating or completing an animation
+            //   mid-flight is continuous with zero jump under any origin or reflection.
+            let (lifted, live_pose) = if rec.size_mode == 0 {
+                let world_lin = base_world.to_mat2d_linear();
+                let lin = mul_linear(
+                    world_lin,
+                    [interp_w / elem_rect.0, 0.0, 0.0, interp_h / elem_rect.1],
+                );
+                let piv_x = lerp(f.last_from.pivot_x, f.last_to.pivot_x, p) + rec.path_x;
+                let piv_y = lerp(f.last_from.pivot_y, f.last_to.pivot_y, p) + rec.path_y;
+                let tx = piv_x - (lin[0] * px + lin[2] * py);
+                let ty = piv_y - (lin[1] * px + lin[3] * py);
+                let mat = Mat2D::new(lin[0], lin[1], lin[2], lin[3], tx, ty);
+                let lc = mat * Vec2D::new(hw, hh);
+                let pose = FlightPose {
+                    layout_w: interp_w,
+                    layout_h: interp_h,
+                    center_x: lc.x,
+                    center_y: lc.y,
+                    pivot_x: piv_x,
+                    pivot_y: piv_y,
+                    origin_x: cur_ox,
+                    origin_y: cur_oy,
+                    world_linear: base_world,
+                    parent_linear: cur_parent,
+                    own_linear: base_own,
+                    own_tx: base_own_tx,
+                    own_ty: base_own_ty,
+                    opacity: ancestor_opacity,
+                };
+                (mat, pose)
             } else {
-                (1.0, 1.0)
+                const LINEAR_MASK: u8 =
+                    TRANSFORM_CHAN_SCALE_X | TRANSFORM_CHAN_SCALE_Y | TRANSFORM_CHAN_ROTATION;
+                let frame_ch = self.live_chan_scratch.get(&f.element).copied().unwrap_or(0);
+                f.live_anim_channels |= frame_ch;
+                let active_ch = f.live_anim_channels;
+                let ei = f.element.as_usize();
+                let cur_own_tx = if (active_ch & TRANSFORM_CHAN_X) != 0 {
+                    transforms.x.get(ei).copied().unwrap_or(0.0)
+                } else {
+                    base_own_tx
+                };
+                let cur_own_ty = if (active_ch & TRANSFORM_CHAN_Y) != 0 {
+                    transforms.y.get(ei).copied().unwrap_or(0.0)
+                } else {
+                    base_own_ty
+                };
+                let delta_tx = cur_own_tx - base_own_tx;
+                let delta_ty = cur_own_ty - base_own_ty;
+                let piv_x = lerp(f.last_from.pivot_x, f.last_to.pivot_x, p)
+                    + rec.path_x
+                    + pl[0] * delta_tx
+                    + pl[2] * delta_ty;
+                let piv_y = lerp(f.last_from.pivot_y, f.last_to.pivot_y, p)
+                    + rec.path_y
+                    + pl[1] * delta_tx
+                    + pl[3] * delta_ty;
+
+                let (lin, cur_world, cur_own) = if (active_ch & LINEAR_MASK) == 0 {
+                    (base_world.to_mat2d_linear(), base_world, base_own)
+                } else {
+                    let cur_own_sx = if (active_ch & TRANSFORM_CHAN_SCALE_X) != 0 {
+                        transforms.scale_x.get(ei).copied().unwrap_or(1.0)
+                    } else {
+                        base_own.sx
+                    };
+                    let cur_own_sy = if (active_ch & TRANSFORM_CHAN_SCALE_Y) != 0 {
+                        transforms.scale_y.get(ei).copied().unwrap_or(1.0)
+                    } else {
+                        base_own.sy
+                    };
+                    let cur_own_rot = if (active_ch & TRANSFORM_CHAN_ROTATION) != 0 {
+                        transforms.rotation.get(ei).copied().unwrap_or(0.0)
+                    } else {
+                        base_own.rot
+                    };
+                    let co = Linear2D {
+                        sx: cur_own_sx,
+                        sy: cur_own_sy,
+                        shear_x: base_own.shear_x,
+                        rot: cur_own_rot,
+                    };
+                    let m = if let Some(inv_base) = inv_linear(base_own.to_mat2d_linear()) {
+                        let delta_local = mul_linear(inv_base, co.to_mat2d_linear());
+                        mul_linear(base_world.to_mat2d_linear(), delta_local)
+                    } else {
+                        mul_linear(pl, co.to_mat2d_linear())
+                    };
+                    let cw =
+                        Linear2D::from_mat2d(Mat2D::new(m[0], m[1], m[2], m[3], 0.0, 0.0));
+                    (m, cw, co)
+                };
+                let tx = piv_x - (lin[0] * px + lin[2] * py);
+                let ty = piv_y - (lin[1] * px + lin[3] * py);
+                let mat = Mat2D::new(lin[0], lin[1], lin[2], lin[3], tx, ty);
+                let lc = mat * Vec2D::new(hw, hh);
+                let pose = FlightPose {
+                    layout_w: interp_w,
+                    layout_h: interp_h,
+                    center_x: lc.x,
+                    center_y: lc.y,
+                    pivot_x: piv_x,
+                    pivot_y: piv_y,
+                    origin_x: cur_ox,
+                    origin_y: cur_oy,
+                    world_linear: cur_world,
+                    parent_linear: cur_parent,
+                    own_linear: cur_own,
+                    own_tx: cur_own_tx,
+                    own_ty: cur_own_ty,
+                    opacity: ancestor_opacity,
+                };
+                (mat, pose)
             };
 
             f.currently_lifted = true;
             if !was_lifted {
                 lift_set_changed = true;
             }
-            let ancestor_opacity =
-                lerp(f.last_from.opacity, f.last_to.opacity, p.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            f.live_end = Some(WorldRect {
-                x: target_x,
-                y: target_y,
-                width: target_w,
-                height: target_h,
-                opacity: ancestor_opacity,
-            });
-            let lifted = Mat2D::new(sx, 0.0, 0.0, sy, target_x, target_y);
+            f.live_end = Some(live_pose);
             if let Some(slot) = transforms.world.get_mut(f.element.as_usize()) {
                 *slot = lifted;
             }
@@ -1486,22 +1867,33 @@ impl FlightTable {
                 let finished = self.active_keyed.swap_remove(ki);
                 self.completed_keyed.push(finished.node);
             } else {
-                if let Some(to_rect) = sample_world_rect(kf.node, tree, layout, transforms) {
-                    let cur_x = lerp(kf.from_rect.x, to_rect.x, eased);
-                    let cur_y = lerp(kf.from_rect.y, to_rect.y, eased);
-                    let cur_w = lerp(kf.from_rect.width, to_rect.width, eased).max(0.0);
-                    let cur_h = lerp(kf.from_rect.height, to_rect.height, eased).max(0.0);
-                    let sx = if to_rect.width > 1e-4 {
-                        cur_w / to_rect.width
+                if let Some(to_pose) =
+                    sample_flight_pose_stopping_before(kf.node, None, tree, layout, transforms)
+                {
+                    let elem_rect = node_size(kf.node, tree, layout);
+                    let interp_w = lerp(kf.from_pose.layout_w, to_pose.layout_w, eased).max(0.0);
+                    let interp_h = lerp(kf.from_pose.layout_h, to_pose.layout_h, eased).max(0.0);
+                    let sx_ratio = if elem_rect.0 > 1e-4 {
+                        interp_w / elem_rect.0
                     } else {
                         1.0
                     };
-                    let sy = if to_rect.height > 1e-4 {
-                        cur_h / to_rect.height
+                    let sy_ratio = if elem_rect.1 > 1e-4 {
+                        interp_h / elem_rect.1
                     } else {
                         1.0
                     };
-                    let lifted = Mat2D::new(sx, 0.0, 0.0, sy, cur_x, cur_y);
+                    let cur_world =
+                        Linear2D::lerp(kf.from_pose.world_linear, to_pose.world_linear, eased);
+                    let world_lin = cur_world.to_mat2d_linear();
+                    let lin = mul_linear(world_lin, [sx_ratio, 0.0, 0.0, sy_ratio]);
+                    let cx = lerp(kf.from_pose.center_x, to_pose.center_x, eased);
+                    let cy = lerp(kf.from_pose.center_y, to_pose.center_y, eased);
+                    let hw = 0.5 * elem_rect.0;
+                    let hh = 0.5 * elem_rect.1;
+                    let tx = cx - (lin[0] * hw + lin[2] * hh);
+                    let ty = cy - (lin[1] * hw + lin[3] * hh);
+                    let lifted = Mat2D::new(lin[0], lin[1], lin[2], lin[3], tx, ty);
                     if let Some(slot) = transforms.world.get_mut(kf.node.as_usize()) {
                         *slot = lifted;
                     }
@@ -1580,6 +1972,79 @@ pub fn sample_world_rect(
     transforms: &TransformTable,
 ) -> Option<WorldRect> {
     sample_world_rect_stopping_before(node, None, tree, layout, transforms)
+}
+
+/// Sample a node's full 2D affine pose (`FlightPose`), accumulating ancestor
+/// opacity up to (but excluding) `stop_before` so a row root's own crossfade
+/// opacity does not double-multiply into `LiveFlight.fade`.
+fn sample_flight_pose_stopping_before(
+    node: NodeIdx,
+    stop_before: Option<NodeIdx>,
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    transforms: &TransformTable,
+) -> Option<FlightPose> {
+    if !tree.is_idx_alive(node) {
+        return None;
+    }
+    let world = transforms.world(node);
+    let (layout_w, layout_h) = node_size(node, tree, layout);
+    let ni = node.as_usize();
+    let own_tx = transforms.x.get(ni).copied().unwrap_or(0.0);
+    let own_ty = transforms.y.get(ni).copied().unwrap_or(0.0);
+    let own_linear = Linear2D {
+        sx: transforms.scale_x.get(ni).copied().unwrap_or(1.0),
+        sy: transforms.scale_y.get(ni).copied().unwrap_or(1.0),
+        shear_x: 0.0,
+        rot: transforms.rotation.get(ni).copied().unwrap_or(0.0),
+    };
+    let parent = tree.parent(node);
+    let parent_world = if parent.is_some() {
+        let mut pw = transforms.world(parent);
+        if let Some(ct) = transforms.child_transform(parent) {
+            pw = pw * ct;
+        }
+        pw
+    } else {
+        Mat2D::default()
+    };
+    let ox = transforms.origin_x.get(ni).copied().unwrap_or(0.0);
+    let oy = transforms.origin_y.get(ni).copied().unwrap_or(0.0);
+    let parent_linear = Linear2D::from_mat2d(parent_world);
+    let world_linear = Linear2D::from_mat2d(world);
+    let center = world * Vec2D::new(0.5 * layout_w, 0.5 * layout_h);
+    let pivot = world * Vec2D::new(ox * layout_w, oy * layout_h);
+    let opacity = if let Some(stop) = stop_before {
+        let mut op = 1.0f32;
+        let mut cursor = node;
+        while cursor.is_some() && cursor != stop {
+            op *= transforms
+                .opacity
+                .get(cursor.as_usize())
+                .copied()
+                .unwrap_or(1.0);
+            cursor = tree.parent(cursor);
+        }
+        op
+    } else {
+        transforms.render_opacity(node)
+    };
+    Some(FlightPose {
+        layout_w,
+        layout_h,
+        center_x: center.x,
+        center_y: center.y,
+        pivot_x: pivot.x,
+        pivot_y: pivot.y,
+        origin_x: ox,
+        origin_y: oy,
+        world_linear,
+        parent_linear,
+        own_linear,
+        own_tx,
+        own_ty,
+        opacity,
+    })
 }
 
 /// Sample a node's settled world-space bounding rectangle, accumulating

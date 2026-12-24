@@ -134,7 +134,9 @@ pub(crate) fn use_shared_meta(
     };
     let solid = flight_rules::solid(&named.copy);
     let plain_corners = flight_rules::outline(&named.outline());
-    let rest_pose = Some([[0.0, 0.0], [0.0, 0.0], [1.0, 1.0]]);
+    let rest_pose = use_pose(meter, program, owner, used, &|_, _| placed).map(|[(tx, ty), (rx, ry), (sx, sy)]| {
+        [[tx as f32, ty as f32], [rx as f32, ry as f32], [sx as f32, sy as f32]]
+    });
     let transferable = program
         .components
         .get(used.component.0)
@@ -423,7 +425,13 @@ pub(crate) fn of_with<'p>(
             let Some(own) = named.get(upper) else { continue };
             for one in meter.each(own) {
                 meter.charge(named.get(beneath).map_or(0, Vec::len));
-                if one.flies && found(beneath, one.id).is_some_and(|other| other.flies && rests_alike(meter, program, one.thing, other.thing)) {
+                if one.flies
+                    && found(beneath, one.id).is_some_and(|other| {
+                        other.flies
+                            && (one.marked(program).is_some() && one.marked(program) == other.marked(program)
+                                || rests_alike(meter, program, *upper, one.thing, *beneath, other.thing, &use_placed))
+                    })
+                {
                     matched.push((*upper, *beneath, one.id));
                 }
             }
@@ -528,18 +536,78 @@ fn carry<'p>(program: &'p Checked, upper: &Named<'p>, beneath: &Named<'p>, rides
     }
 }
 
-/// Whether two ends of a match rest in the same pose, so they may pair
-/// (spec line 163): the same slide, turn and scale, each proved from what
-/// is written ([`pose`]). One the compiler cannot prove rests differently.
-fn rests_alike(meter: &Meter, program: &Checked, one: Thing<'_>, other: Thing<'_>) -> bool {
-    pose(meter, program, one).is_some_and(|pose| Some(pose) == self::pose(meter, program, other))
+/// Whether two ends of a match have known static resting poses so they may pair
+/// (`FlightTable` interpolates differing scale, rotation, and translation cleanly).
+fn rests_alike(
+    meter: &Meter,
+    program: &Checked,
+    one_owner: ComponentId,
+    one: Thing<'_>,
+    other_owner: ComponentId,
+    other: Thing<'_>,
+    use_placed: &impl Fn(ComponentId, &UseDecl) -> bool,
+) -> bool {
+    pose_of(meter, program, one_owner, one, use_placed).is_some()
+        && pose_of(meter, program, other_owner, other, use_placed).is_some()
+}
+
+fn pose_of(
+    meter: &Meter,
+    program: &Checked,
+    owner: ComponentId,
+    thing: Thing<'_>,
+    use_placed: &impl Fn(ComponentId, &UseDecl) -> bool,
+) -> Option<[(f64, f64); 3]> {
+    match thing {
+        Thing::Element(element) => pose(meter, program, Thing::Element(element)),
+        Thing::Use(used) => use_pose(meter, program, owner, used, use_placed),
+    }
+}
+
+/// The resting pose of a component use: an unplaced `NestedArtboard` host
+/// (`Shape::Placement`) rests unmoved; a placed use (`Shape::Css`) walks
+/// single-use wrappers (with cycle protection) and reads the single root
+/// element's static resting pose (`None` if multi-root, conditional, cyclic,
+/// animated, or dynamic).
+fn use_pose<'p>(
+    meter: &Meter,
+    program: &'p Checked,
+    mut owner: ComponentId,
+    mut used: &'p UseDecl,
+    use_placed: &impl Fn(ComponentId, &UseDecl) -> bool,
+) -> Option<[(f64, f64); 3]> {
+    let mut visited: Vec<ComponentId> = Vec::new();
+    loop {
+        if !meter.charge(visited.len().saturating_add(1)) {
+            return None;
+        }
+        if !use_placed(owner, used) {
+            return Some([(0.0, 0.0), (0.0, 0.0), (1.0, 1.0)]);
+        }
+        let current = used.component;
+        if visited.contains(&current) {
+            return None;
+        }
+        visited.push(current);
+        let decl = program.components.get(current.0)?;
+        let [only] = decl.view.as_slice() else {
+            return None;
+        };
+        match only {
+            ViewNode::Element(element) => return pose(meter, program, Thing::Element(element)),
+            ViewNode::Use(inner) => {
+                owner = current;
+                used = inner;
+            }
+            ViewNode::If { .. } | ViewNode::Match { .. } | ViewNode::For(_) | ViewNode::Children { .. } => return None,
+        }
+    }
 }
 
 /// The slide, turn and scale `thing` rests in, each as two numbers
 /// (a turn and 0), as the scene writes them: written out on the element or
 /// by its style, else none. `None` where its animation keys one, or a value
-/// is chosen or worked out as the view runs ([`plain`]). A use rests
-/// unmoved: its placement takes none of them.
+/// is chosen or worked out as the view runs ([`plain`]).
 fn pose(meter: &Meter, program: &Checked, thing: Thing<'_>) -> Option<[(f64, f64); 3]> {
     let Thing::Element(element) = thing else { return Some([(0.0, 0.0), (0.0, 0.0), (1.0, 1.0)]) };
     let mut pose = [(0.0, 0.0), (0.0, 0.0), (1.0, 1.0)];
@@ -550,10 +618,21 @@ fn pose(meter: &Meter, program: &Checked, thing: Thing<'_>) -> Option<[(f64, f64
         let Some(given) = meter.each(&element.attributes).filter(|attribute| attribute.name.text == name).last() else { continue };
         *rest = plain(element, given, |value| match value {
             Shown::Fixed(expr) => match &expr.kind {
-                ExprKind::Number(turn) => Some((*turn, 0.0)),
+                ExprKind::Number(n) => {
+                    if name == words::SCALE {
+                        Some((*n, *n))
+                    } else {
+                        Some((*n, 0.0))
+                    }
+                }
                 ExprKind::Text(text) => {
                     let mut parts = text.split_whitespace().map(|part| part.parse::<f64>().ok());
-                    Some((parts.next()??, parts.next()??))
+                    let first = parts.next()??;
+                    match parts.next() {
+                        Some(second) => Some((first, second?)),
+                        None if name == words::SCALE => Some((first, first)),
+                        None => Some((first, 0.0)),
+                    }
                 }
                 _ => None,
             },
@@ -1079,5 +1158,88 @@ component Second
         let same = over.pairs.iter().find(|p| p.id == "same").expect("same pair");
         assert_eq!(same.filter_blur, None);
         assert_eq!(same.backdrop_blur, None);
+    }
+
+    #[test]
+    fn univ_8921_placed_use_reads_root_rest_pose_and_transferable_dynamic_scale_pairs() {
+        let src = "\
+event client opened()
+
+routes nav
+  feed \"/\"
+  favs \"/favs\"
+
+component App
+  on opened
+    begin
+  action begin
+    nav = push(nav, path(\"feed\"))
+  action go
+    nav = push(nav, path(\"favs\"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"feed\"
+        Feed(next=go)  presentation=\"cover\"
+      if e.name == \"favs\"
+        Favs  presentation=\"custom\"
+
+component Crumb transferable
+  props
+    zoom: number
+  view
+    stack width=300 height=280 scale=(zoom == 1 ? 1 : zoom > 0.7 ? 0.9 : 0.56)
+      box width=80 height=80 background-color=#e28743
+
+component StaticBadge
+  view
+    box width=80 height=80 scale=0.8 rotate=15 background-color=#336699
+
+component Feed
+  props
+    next: action
+  view
+    column width=\"100%\" height=\"100%\"
+      Crumb(zoom=0.8) shared-element=\"crumb\"
+      StaticBadge shared-element=\"badge\"
+      button id=\"go\" press=next
+        text \"Next\"
+
+component Favs
+  view
+    column width=\"100%\" height=\"100%\"
+      Crumb(zoom=0.5) shared-element=\"crumb\"
+      StaticBadge shared-element=\"badge\"
+";
+        let checked = crate::check_in(&[("main.pr", src)], &[], &[], "main")
+            .unwrap_or_else(|e| panic!("program failed to check: {e:#?}"));
+        let meter = Meter::new(u64::MAX);
+        let feed_id = checked.components.iter().position(|c| c.name.text == "Feed").map(crate::checked::ComponentId).expect("Feed");
+        let favs_id = checked.components.iter().position(|c| c.name.text == "Favs").map(crate::checked::ComponentId).expect("Favs");
+        let feed_decl = &checked.components[feed_id.0];
+        let crate::checked::ViewNode::Element(col) = &feed_decl.view[0] else { panic!("column") };
+        let crate::checked::ViewNode::Use(crumb_use) = &col.children[0] else { panic!("Crumb use") };
+        let crate::checked::ViewNode::Use(badge_use) = &col.children[1] else { panic!("StaticBadge use") };
+
+        // Placed component use reads its root element's actual pose:
+        // - Dynamic `scale=(...)` on `Crumb` root => `rest_pose: None`
+        // - Static `scale=0.8 rotate=15` on `StaticBadge` root => exact `[0.8, 0.8]` and `[15.0, 0.0]`
+        let crumb_meta = super::use_shared_meta(&meter, &checked, feed_id, crumb_use, true);
+        assert_eq!(crumb_meta.rest_pose, None);
+        assert!(crumb_meta.transferable.is_some());
+
+        let badge_meta = super::use_shared_meta(&meter, &checked, feed_id, badge_use, true);
+        let pose = badge_meta.rest_pose.expect("StaticBadge rest_pose");
+        assert_eq!(pose[0], [0.0, 0.0]);
+        assert!((pose[1][0] - 15.0_f32.to_radians()).abs() < 1e-5);
+        assert_eq!(pose[1][1], 0.0);
+        assert_eq!(pose[2], [0.8, 0.8]);
+
+        // Both `crumb` (transferable with dynamic root `scale=`) and `badge` pair in `moves::of_with`.
+        let moves = super::of_with(&checked, &meter, |_, _| true);
+        let upper = moves.upper.iter().find(|u| u.component == favs_id).expect("Favs upper");
+        let over = upper.steps.iter().find(|s| s.beneath == feed_id).expect("Favs over Feed");
+        let crumb_pair = over.pairs.iter().find(|p| p.id == "crumb").expect("crumb pair");
+        assert!(crumb_pair.carried.is_some(), "Crumb with dynamic root scale must still transfer");
+        assert!(over.pairs.iter().any(|p| p.id == "badge"), "StaticBadge pair must exist");
     }
 }
