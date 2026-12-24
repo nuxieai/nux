@@ -904,6 +904,11 @@ impl InteractiveBack {
         if (p0 - c0).abs() <= 1e-6 {
             return p;
         }
+        let settle_ease = |started_at: Moment, rest_ms: u64| -> f32 {
+            let elapsed = now.0.saturating_sub(started_at.0).max(0) as f32;
+            let frac = if rest_ms > 0 { (elapsed / rest_ms as f32).clamp(0.0, 1.0) } else { 1.0 };
+            1.0 - (1.0 - frac).powi(3)
+        };
         if p0 <= 1e-6 {
             if let PresentationClock::SpringSettling {
                 commit: true,
@@ -912,14 +917,20 @@ impl InteractiveBack {
                 ..
             } = self.clock
             {
-                let elapsed = now.0.saturating_sub(started_at.0).max(0) as f32;
-                let frac = if rest_ms > 0 { (elapsed / rest_ms as f32).clamp(0.0, 1.0) } else { 1.0 };
-                let eased = 1.0 - (1.0 - frac).powi(3);
-                return c0 * (1.0 - eased) + (1.0 - c0) * p;
+                return c0 * (1.0 - settle_ease(started_at, rest_ms));
             }
-            c0 + (1.0 - c0) * p
+            c0 + ((p - p0) / (1.0 - p0)) * (1.0 - c0)
         } else if (1.0 - p0) <= 1e-6 {
-            p * c0
+            if let PresentationClock::SpringSettling {
+                commit: false,
+                started_at,
+                rest_ms,
+                ..
+            } = self.clock
+            {
+                return c0 + (1.0 - c0) * settle_ease(started_at, rest_ms);
+            }
+            (p / p0) * c0
         } else if p <= p0 {
             (p / p0) * c0
         } else {
@@ -24541,6 +24552,19 @@ component DetailB
         let mid_commit_cover = released.cover_progress_at(0.0, Moment(100 + (released_rest_ms / 2) as i64));
         assert!(mid_commit_cover > 0.0 && mid_commit_cover < 0.75, "commit settle must ease inherited cover smoothly toward 0: {mid_commit_cover}");
         assert!(released.cover_progress_at(0.0, Moment(100 + released_rest_ms as i64)).abs() < 1e-5);
+        // Overshooting re-catch anchors (`p0 < 0` or `p0 > 1`) must evaluate to exact `c0` at `p == p0`.
+        if let Some(back) = s.interactive_back.as_mut() {
+            back.clock = PresentationClock::Interactive { progress: -0.1 };
+            back.initial_progress = -0.1;
+            back.cover_start = -0.175;
+            assert!((back.cover_progress_at(-0.1, Moment(100)) - (-0.175)).abs() < 1e-5);
+            assert!((back.cover_progress_at(1.0, Moment(100)) - 1.0).abs() < 1e-5);
+            back.clock = PresentationClock::Interactive { progress: 1.1 };
+            back.initial_progress = 1.1;
+            back.cover_start = 1.15;
+            assert!((back.cover_progress_at(1.1, Moment(100)) - 1.15).abs() < 1e-5);
+            assert!(back.cover_progress_at(0.0, Moment(100)).abs() < 1e-5);
+        }
         s.interactive_back = saved_back;
         s.now = saved_now;
         s.set_now(4_575);
