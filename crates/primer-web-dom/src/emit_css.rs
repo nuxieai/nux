@@ -409,6 +409,7 @@ fn extract_element_css(
                         2 => "dotted",
                         _ => "solid",
                     };
+                    base.push("border-width: 0;".to_owned());
                     base.push(format!("border-style: {word};"));
                 }
             }
