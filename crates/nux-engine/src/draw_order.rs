@@ -5355,11 +5355,21 @@ impl DrawOrder {
             (true, true)
         };
         let border = layout.solved_border(box_id);
-        let pad_box = layout.box_padding_box(box_id);
         let radii = layout.box_radii(box_id);
-        let inner = inner_radii(radii, border);
+        let (clip_box, inner) = if layout.clips_to_content_box(box_id) {
+            let pad = layout.solved_padding(box_id);
+            let inset = [
+                border[0] + pad[0],
+                border[1] + pad[1],
+                border[2] + pad[2],
+                border[3] + pad[3],
+            ];
+            (layout.box_content_box(box_id), inner_radii(radii, inset))
+        } else {
+            (layout.box_padding_box(box_id), inner_radii(radii, border))
+        };
         let mut raw = RawPath::default();
-        if add_overflow_clip(&mut raw, pad_box, inner, axes) {
+        if add_overflow_clip(&mut raw, clip_box, inner, axes) {
             let clip_rp = make_nonzero_render_path(factory, &raw);
             renderer.transform(RenderMat2D(*world.values()));
             renderer.clip_path(clip_rp.as_ref());

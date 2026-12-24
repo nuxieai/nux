@@ -244,6 +244,7 @@ pub struct LayoutTable {
     hovered_scratch: Vec<BoxId>,
     solved_rect: Vec<LayoutRect>,
     solved_content_rect: Vec<LayoutRect>,
+    clip_content_box: Vec<bool>,
     style_queued: Vec<bool>,
     children_queued: Vec<bool>,
     /// Paints (`Fill`/`Stroke`) attached directly to a CSS box.
@@ -328,6 +329,7 @@ impl LayoutTable {
             hovered_scratch: Vec::new(),
             solved_rect: vec![LayoutRect::default()],
             solved_content_rect: vec![LayoutRect::default()],
+            clip_content_box: vec![false],
             style_queued: vec![true],
             children_queued: vec![false],
             box_paints: vec![Vec::new()],
@@ -392,6 +394,7 @@ impl LayoutTable {
             self.hovered.reserve(needed);
             self.solved_rect.reserve(needed);
             self.solved_content_rect.reserve(needed);
+            self.clip_content_box.reserve(needed);
             self.style_queued.reserve(needed);
             self.children_queued.reserve(needed);
             self.box_paints.reserve(needed);
@@ -444,6 +447,31 @@ impl LayoutTable {
             .get(id.as_usize())
             .copied()
             .unwrap_or_default()
+    }
+
+    /// Whether overflow clipping on `id` should clip to its CSS content box
+    /// (border + padding inset) rather than its padding box — used by responsive
+    /// `<svg>` containers so `preserveAspectRatio="... slice"` never bleeds into padding.
+    #[inline]
+    pub fn clips_to_content_box(&self, id: BoxId) -> bool {
+        self.clip_content_box
+            .get(id.as_usize())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn set_clip_content_box(&mut self, id: BoxId, clip: bool) {
+        if let Some(slot) = self.clip_content_box.get_mut(id.as_usize()) {
+            *slot = clip;
+        }
+    }
+
+    /// CSS content box (`border_box` inset by `solved_border` + `solved_padding`) in box-local coordinates.
+    #[inline]
+    pub fn box_content_box(&self, id: BoxId) -> Aabb {
+        let c = self.solved_content_rect(id);
+        Aabb::new(c.x, c.y, c.x + c.width, c.y + c.height)
     }
 
     /// Taffy-solved border widths `[top, right, bottom, left]` for `id`.
@@ -983,6 +1011,9 @@ impl LayoutTable {
             if let Some(v) = self.solved_content_rect.get_mut(i) {
                 *v = LayoutRect::default();
             }
+            if let Some(v) = self.clip_content_box.get_mut(i) {
+                *v = false;
+            }
             if let Some(v) = self.style_queued.get_mut(i) {
                 *v = false;
             }
@@ -1022,6 +1053,7 @@ impl LayoutTable {
             self.hovered.push(false);
             self.solved_rect.push(LayoutRect::default());
             self.solved_content_rect.push(LayoutRect::default());
+            self.clip_content_box.push(false);
             self.style_queued.push(false);
             self.children_queued.push(false);
             self.box_paints.push(Vec::new());
@@ -1779,6 +1811,9 @@ impl LayoutTable {
             *slot = u32::MAX;
         }
         if let Some(v) = self.style_queued.get_mut(i) {
+            *v = false;
+        }
+        if let Some(v) = self.clip_content_box.get_mut(i) {
             *v = false;
         }
         if let Some(v) = self.children_queued.get_mut(i) {
