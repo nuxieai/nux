@@ -138,9 +138,15 @@ pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Wa
     let Some(router) = &root.router else { return Vec::new() };
     let found = moves::of(program, meter);
     let mut warned = Vec::new();
+    let mut cover_motion_cache: std::collections::BTreeMap<crate::checked::ComponentId, bool> = std::collections::BTreeMap::new();
     for upper in meter.each(&found.upper) {
-        if meter.each(&upper.steps).any(|over| !over.pairs.is_empty() || moves::has_presentation_cover_motion(program, over.beneath, meter))
-            || moves::has_custom_motion(program, upper.component, meter)
+        if moves::has_custom_motion(program, upper.component, meter)
+            || meter.each(&upper.steps).any(|over| !over.pairs.is_empty())
+            || meter.each(&upper.steps).any(|over| {
+                *cover_motion_cache
+                    .entry(over.beneath)
+                    .or_insert_with(|| moves::has_presentation_cover_motion(program, over.beneath, meter))
+            })
         {
             continue;
         }
