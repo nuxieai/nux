@@ -4531,12 +4531,11 @@ impl Session {
         let cover_under = if phase == Phase::Entering {
             under
         } else {
-            let live_stack = self.stack();
             self.leaving
                 .get(&presentation.instance)
                 .and_then(|one| match one.exit {
                     Exit::Back(to) if self.of_page(at.page.0, to) => Some(to),
-                    Exit::Several => page_entries(self.plan.tables(), &live_stack, at.page).last().copied(),
+                    Exit::Several => one.beneath.last().copied().filter(|other| self.of_page(at.page.0, *other)),
                     _ => None,
                 })
                 .filter(|other| other.0 != presentation.instance)
@@ -7189,6 +7188,7 @@ impl Session {
             if let Some(&top_row) = live_page_rows.last()
                 && !self.waiting.contains(&top_row.0)
                 && self.surface_cover_progress.get(&top_row.0).is_some_and(|&v| v.to_bits() != 0.0_f32.to_bits())
+                && !self.leaving.values().any(|one| one.page == bottom && !one.left)
                 && !self.surface_fades.values().any(|f| !f.completed && f.cover_under.is_some_and(|(id, _)| id == top_row.0))
                 && !self.interactive_back.as_ref().is_some_and(|b| b.under_id == top_row.0)
                 && let Some(top_comp) = stack
@@ -23713,8 +23713,28 @@ component Detail
         s.peer_round(peer_id, home, true, &[], &mut |_| true).unwrap();
 
         // 3. Programmatic back (`Phase::Exiting`, 400ms linear): Home uncovers smoothly 1.0 -> 0.0!
+        //    An intermediate round between pop and `write_phase(Phase::Exiting)` must NOT
+        //    prematurely reset cover_progress to 0.0 while `detail` is still mounted above Home.
         let back_btn = univ_8368_created_id(&s, &names, detail, detail_comp, "back_btn");
         s.delivery().unwrap().scene_press(home, PressTarget::Created(back_btn), &[], 2_000).unwrap();
+        ops.clear();
+        s.round(home, true, &[], &mut |op| {
+            ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        apply_ops(&mut engine, &ops, "between_pop_and_exit_phase");
+        engine.advance(0.016);
+        assert!(
+            s.surface_cover_progress.get(&home.instance).is_some_and(|v| (*v - 1.0).abs() < 1e-3),
+            "round between pop and write_phase(Exiting) must keep cover_progress=1.0: {:?}",
+            s.surface_cover_progress
+        );
+        assert!(
+            engine.transforms.opacity[home_copy_idx].abs() < 1e-3,
+            "round between pop and write_phase(Exiting) must NOT flash home_copy: {}",
+            engine.transforms.opacity[home_copy_idx]
+        );
         assert_eq!(s.write_phase(detail, Phase::Exiting), Ok(true));
         ops.clear();
         s.round(home, true, &[], &mut |op| {
@@ -23975,6 +23995,125 @@ component Detail
             (engine.transforms.opacity[home_copy_idx] - 1.0).abs() < 1e-3,
             "reduce_motion must keep cover_progress at 0.0 (home_copy opacity 1.0), got {}",
             engine.transforms.opacity[home_copy_idx]
+        );
+    }
+
+    #[test]
+    fn univ_8924_exit_several_uses_recorded_beneath_even_if_new_route_pushed_before_exit_phase() {
+        const SRC: &str = r##"routes nav
+  home "/"
+  mid "/mid"
+  top "/top"
+  fresh "/fresh"
+
+event client opened()
+
+keyframes copy_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  on opened
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  action open_mid
+    nav = push(nav, path("mid"))
+  action open_top
+    nav = push(nav, path("top"))
+  action pop_to_home
+    nav = back(back(nav))
+  action open_fresh
+    nav = push(nav, path("fresh"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(go_mid=open_mid, go_fresh=open_fresh) presentation="cover"
+      if e.name == "mid"
+        Mid(go_top=open_top) presentation="custom"
+      if e.name == "top"
+        Top(pop_all=pop_to_home) presentation="custom"
+      if e.name == "fresh"
+        Fresh presentation="custom"
+
+component Home
+  props
+    go_mid: action
+    go_fresh: action
+  view
+    column width=390 height=844
+      box id="home_copy" width=100 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+      button id="go_mid" press=go_mid
+        text "Mid"
+      button id="go_fresh" press=go_fresh
+        text "Fresh"
+
+component Mid
+  props
+    go_top: action
+  view
+    column width=390 height=844
+      button id="go_top" press=go_top
+        text "Top"
+
+component Top
+  props
+    pop_all: action
+  view
+    column width=390 height=844
+      button id="pop_all" press=pop_all
+        text "PopAll"
+
+component Fresh
+  view
+    column width=390 height=844
+      box id="fresh_copy" width=100 height=40 animation="copy_out linear" animation-timeline="-primer-presentation-cover"
+"##;
+        let files = [("main.pr", SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "univ-8924-several", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("opened", 100).unwrap();
+        let home = s.presented(0).unwrap().presentation;
+        s.round(home, true, &[], &mut |_| true).unwrap();
+
+        let home_comp = s.plan.tables().stack_routes[0].component;
+        let mid_comp = s.plan.tables().stack_routes[1].component;
+        let top_comp = s.plan.tables().stack_routes[2].component;
+        let go_mid = univ_8368_created_id(&s, &names, home, home_comp, "go_mid");
+        let go_fresh = univ_8368_created_id(&s, &names, home, home_comp, "go_fresh");
+
+        // Push Mid and settle.
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_mid), &[], 200).unwrap();
+        let mid = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(mid, Phase::Idle), Ok(false));
+        s.round(home, true, &[], &mut |_| true).unwrap();
+
+        // Push Top and settle.
+        let go_top = univ_8368_created_id(&s, &names, mid, mid_comp, "go_top");
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_top), &[], 300).unwrap();
+        let top = s.presented(2).unwrap().presentation;
+        assert_eq!(s.write_phase(top, Phase::Idle), Ok(false));
+        s.round(home, true, &[], &mut |_| true).unwrap();
+
+        // Multi-pop Top + Mid (`Exit::Several`), then push Fresh BEFORE `write_phase(top, Phase::Exiting)`.
+        let pop_all = univ_8368_created_id(&s, &names, top, top_comp, "pop_all");
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(pop_all), &[], 400).unwrap();
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_fresh), &[], 450).unwrap();
+        let fresh = s.presented(1).unwrap().presentation;
+        assert_ne!(fresh.instance, home.instance);
+
+        assert_eq!(s.write_phase(top, Phase::Exiting), Ok(true));
+        let top_fade = s.surface_fades.get(&top.instance).expect("top exiting fade");
+        assert_eq!(
+            top_fade.cover_under,
+            Some((home.instance, home_comp)),
+            "Exit::Several must target recorded beneath route (Home), NOT newly pushed Fresh"
         );
     }
 }
