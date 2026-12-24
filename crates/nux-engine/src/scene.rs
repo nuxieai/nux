@@ -30143,6 +30143,59 @@ mod tests {
         let child = scene.resolve_ref(ObjectRef::Id(3)).unwrap();
         assert!((scene.transforms.opacity[child.as_usize()] - 1.0).abs() < 1e-3);
 
+        // Resting end-state probe for normal range (0..0.45) at cover_progress=0.0 returns 1.0.
+        let mut resting = Vec::new();
+        scene.motions.collect_one_shot_end_numbers(child, &mut resting);
+        assert!(
+            resting.iter().any(|&(k, v)| k == 18 && (v - 1.0).abs() < 1e-3),
+            "normal cover follow resting probe expected opacity 1.0, got {resting:?}"
+        );
+
+        // Reversed range (`100% 0%`) resting probe at cover_progress=0.0 evaluates the final
+        // keyframe (`0.0`) rather than unconditionally returning the first keyframe (`1.0`).
+        let mut b_rev = NxcbBuilder::new();
+        b_rev
+            .create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(31, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(31), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(31), PROP_ANIM_DURATION, 60)
+            .set_unsigned(ObjectRef::Id(31), PROP_ANIM_LOOP, 0)
+            .set_unsigned(ObjectRef::Id(31), PROP_ANIM_WORK_START, 0)
+            .set_unsigned(ObjectRef::Id(31), PROP_ANIM_WORK_END, 60)
+            .create(32, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(
+                ObjectRef::Id(32),
+                PROP_FOLLOW_AXIS,
+                u32::from(FOLLOW_AXIS_PRESENTATION_COVER),
+            )
+            .set_unsigned(ObjectRef::Id(32), PROP_FOLLOW_RANGE_UNIT, 1)
+            .set_number(ObjectRef::Id(32), PROP_FOLLOW_RANGE_START, 1.0)
+            .set_number(ObjectRef::Id(32), PROP_FOLLOW_RANGE_END, 0.0)
+            .create(33, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(ObjectRef::Id(33), PROP_KEYED_OBJECT_ID, 0)
+            .create(34, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(33)), None)
+            .set_unsigned(ObjectRef::Id(34), PROP_KEYED_PROPERTY_KEY, 18)
+            .create(35, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(34)), None)
+            .set_unsigned(ObjectRef::Id(35), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(35), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .create(36, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(34)), None)
+            .set_unsigned(ObjectRef::Id(36), PROP_KEYFRAME_FRAME, 60)
+            .set_number(ObjectRef::Id(36), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            .play_follow(
+                37,
+                Some(ObjectRef::Id(1)),
+                ObjectRef::Id(31),
+                &[Some(ObjectRef::Id(30))],
+            );
+        scene.apply_command_buffer(&b_rev.finish()).unwrap();
+        let rev_child = scene.resolve_ref(ObjectRef::Id(30)).unwrap();
+        let mut rev_resting = Vec::new();
+        scene.motions.collect_one_shot_end_numbers(rev_child, &mut rev_resting);
+        assert!(
+            rev_resting.iter().any(|&(k, v)| k == 18 && v.abs() < 1e-3),
+            "reversed cover follow (1.0..0.0) resting probe at cover=0.0 must return final keyframe 0.0, got {rev_resting:?}"
+        );
+
         // Cover progress 0.0 -> 0.225 (halfway through 0..0.45): opacity ~0.5, haptic crosses 50% mark!
         assert!(scene.set_driver_number(ObjectRef::Id(1), PROP_PRESENTATION_COVER_PROGRESS, 0.225));
         let rep_mid = scene.step(0.016);

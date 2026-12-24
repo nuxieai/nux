@@ -1103,7 +1103,7 @@ impl MotionTable {
             if !pm.alive || pm.asleep {
                 continue;
             }
-            let (def_idx, reverse_end) = match pm.kind {
+            let (def_idx, eval_follow_time, reverse_end) = match pm.kind {
                 PlayingKind::Animation {
                     def_idx,
                     direction,
@@ -1123,7 +1123,7 @@ impl MotionTable {
                     {
                         continue;
                     }
-                    (def_idx, direction < 0.0)
+                    (def_idx, None, direction < 0.0)
                 }
                 PlayingKind::Follow {
                     def_idx, source, ..
@@ -1137,17 +1137,42 @@ impl MotionTable {
                     if !anim.compiled {
                         continue;
                     }
-                    match anim.follow.map(|f| f.axis) {
-                        Some(FOLLOW_AXIS_PRESENTATION) => (def_idx, false),
-                        Some(FOLLOW_AXIS_PRESENTATION_COVER) => (def_idx, true),
+                    let Some(follow) = anim.follow else {
+                        continue;
+                    };
+                    let resting_sample = match follow.axis {
+                        FOLLOW_AXIS_PRESENTATION => 1.0_f32,
+                        FOLLOW_AXIS_PRESENTATION_COVER => 0.0_f32,
                         _ => continue,
-                    }
+                    };
+                    let range = follow.range_end - follow.range_start;
+                    let progress = if range.abs() > 1e-6 {
+                        ((resting_sample - follow.range_start) / range).clamp(0.0, 1.0)
+                    } else if resting_sample >= follow.range_end {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let eval_time = anim.start_seconds() + progress * anim.duration_seconds();
+                    (def_idx, Some(eval_time), false)
                 }
                 PlayingKind::StateMachine { .. } => continue,
             };
             let Some(anim) = self.animations.get(def_idx) else {
                 continue;
             };
+            if let Some(eval_time) = eval_follow_time {
+                let mut writes = Vec::new();
+                eval_animation_tracks(anim, &self.interpolators, &pm.targets, eval_time, &mut writes);
+                for write in writes {
+                    if write.target == target
+                        && let MotionValue::Number(val) = write.value
+                    {
+                        upsert(write.property, val);
+                    }
+                }
+                continue;
+            }
             for track in &anim.tracks {
                 if track.kind != TrackKind::Number || track.range.start >= track.range.end {
                     continue;
