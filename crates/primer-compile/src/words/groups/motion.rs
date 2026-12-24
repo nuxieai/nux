@@ -48,7 +48,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(
         ANIMATION_TIMELINE,
         Place::Attribute,
-        "Drives `animation=` from a scroll/drag timeline (`\"--plans\"`) or route presentation (`\"-primer-presentation\"`, `\"-primer-presentation-cover\"`).",
+        "Drives `animation=` from a scroll/drag (`\"--plans\"`) or route (`\"-primer-presentation\"`, `\"-primer-presentation-cover\"`).",
         MOTION_SCROLL,
     ),
     word(
