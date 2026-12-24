@@ -1393,3 +1393,105 @@ end
         );
     }
 }
+
+#[test]
+fn refuses_non_premultiplied_alpha_and_allows_valid_premultiplied_shaders() {
+    // 1. `@fragment` surface shader returning non-premultiplied alpha is refused with `shader.non_premultiplied_alpha`.
+    let surface_main = program_shell(
+        r#"      shader "shaders/straight.wgsl" width=240 height=120
+"#,
+    );
+    let straight_surface = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let rgb = vec3<f32>(0.2, 0.6, 1.0);
+    let a = 1.0 - smoothstep(0.2, 0.5, length(in.uv - vec2<f32>(0.5)));
+    return vec4<f32>(rgb, a);
+}
+"#;
+    let files1 = [("main.pr", surface_main.as_str()), ("shaders/straight.wgsl", straight_surface)];
+    let err1 = check_in(&files1, ASSETS, &[], "main")
+        .expect_err("non-premultiplied @fragment return must be refused");
+    assert_eq!(err1.refusals.len(), 1, "expected 1 refusal: {err1:?}");
+    assert_eq!(err1.refusals[0].id, "shader.non_premultiplied_alpha");
+    assert_eq!(err1.refusals[0].file, "shaders/straight.wgsl");
+    assert!(
+        err1.refusals[0].fix.contains("vec4<f32>(rgb * a, a)"),
+        "expected fix hint, got: {}",
+        err1.refusals[0].fix
+    );
+
+    // 2. `shader-paint` `fn paint(p: NuxPaint)` returning non-premultiplied alpha is refused.
+    let paint_main = program_shell(
+        r#"      box width=200 height=80
+        shader-paint "shaders/straight_paint.wgsl"
+        text "Badge"
+"#,
+    );
+    let straight_paint = r#"
+fn paint(p: NuxPaint) -> vec4<f32> {
+    let a = smoothstep(0.0, 1.0, p.uv.x);
+    return vec4<f32>(1.0, 0.8, 0.2, a);
+}
+"#;
+    let files2 = [
+        ("main.pr", paint_main.as_str()),
+        ("shaders/straight_paint.wgsl", straight_paint),
+    ];
+    let err2 = check_in(&files2, ASSETS, &[], "main")
+        .expect_err("non-premultiplied fn paint return must be refused");
+    assert_eq!(err2.refusals.len(), 1, "expected 1 refusal: {err2:?}");
+    assert_eq!(err2.refusals[0].id, "shader.non_premultiplied_alpha");
+    assert_eq!(err2.refusals[0].file, "shaders/straight_paint.wgsl");
+
+    // 3. Valid premultiplied forms compile cleanly:
+    //    - `vec4<f32>(rgb * a, a)` and `vec4<f32>(vec3<f32>(a) * rgb, a)`
+    //    - `let pm = rgb * raw_a; let a = clamp(raw_a, 0.0, 1.0); return vec4<f32>(pm, a);`
+    //    - opaque `1.0` alpha and transparent `vec4<f32>(0.0)`
+    //    - non-color helper `fn pack(...) -> vec4<f32>` ignored
+    let valid_main = program_shell(
+        r#"      shader "shaders/valid_surface.wgsl" width=240 height=120
+      box width=200 height=80
+        shader-paint "shaders/valid_paint.wgsl"
+        text "Badge"
+"#,
+    );
+    let valid_surface = r#"
+fn pack(v: vec3<f32>, w: f32) -> vec4<f32> {
+    return vec4<f32>(v, w);
+}
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    if (in.uv.x < 0.05) {
+        return vec4<f32>(0.0);
+    }
+    let packed = pack(vec3<f32>(in.uv, 0.5), 0.4);
+    let raw_a = 1.0 - smoothstep(0.2, 0.5, length(in.uv - vec2<f32>(0.5)));
+    let a = clamp(raw_a, 0.0, 1.0);
+    let pm = packed.rgb * raw_a;
+    if (in.uv.y > 0.8) {
+        return vec4<f32>(vec3<f32>(a) * packed.rgb, a);
+    }
+    if (in.uv.y < 0.1) {
+        return vec4<f32>(packed.rgb, 1.0);
+    }
+    return vec4<f32>(pm, a);
+}
+"#;
+    let valid_paint = r#"
+fn paint(p: NuxPaint) -> vec4<f32> {
+    let rgb = vec3<f32>(1.0, 0.8, 0.2);
+    let a = smoothstep(0.0, 1.0, p.uv.x);
+    return vec4<f32>(rgb * a, a);
+}
+"#;
+    let files3 = [
+        ("main.pr", valid_main.as_str()),
+        ("shaders/valid_surface.wgsl", valid_surface),
+        ("shaders/valid_paint.wgsl", valid_paint),
+    ];
+    compile_with_scene_in(&files3, ASSETS, &[], "main", &HEADER).unwrap_or_else(|r| {
+        panic!("valid premultiplied shaders must compile cleanly:\n{}", r.text(&files3))
+    });
+}

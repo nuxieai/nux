@@ -107,6 +107,10 @@ fn problem_detail(p: &WgslProblem) -> (u32, String) {
         WgslProblem::ReservedStructRedeclared { span, name } => {
             (span.start.line, format!("reserved struct `{name}` cannot be redeclared"))
         }
+        WgslProblem::NonPremultipliedAlpha { span, fn_name, snippet } => (
+            span.start.line,
+            format!("`{fn_name}` returns non-premultiplied alpha (`{snippet}`); multiply RGB by alpha: `vec4<f32>(rgb * a, a)`"),
+        ),
     }
 }
 

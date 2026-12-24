@@ -243,3 +243,49 @@ fn paint(p: NuxPaint) -> vec4<f32> {
     valid_glb.extend_from_slice(json);
     assert_eq!(asset_kind("assets/trophy.glb", &valid_glb), AssetKind::Model3d);
 }
+
+#[test]
+fn primer_folder_compile_refuses_non_premultiplied_alpha_with_canonical_id() {
+    use primer_compile::Header;
+    use primer_folder::{Compiled, Folder, compile};
+
+    let header = Header { app: "app", experience: "wgsl-alpha", version: 1 };
+    let main_pr = r#"use shader from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column width=320 height=200
+      shader "shaders/glow.wgsl" width=320 height=200
+"#;
+    let straight_wgsl = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let rgb = vec3<f32>(0.9, 0.3, 0.2);
+    let a = smoothstep(0.1, 0.9, in.uv.x);
+    return vec4<f32>(rgb, a);
+}
+"#;
+    let files = [("main.pr", main_pr), ("shaders/glow.wgsl", straight_wgsl)];
+    match compile(&Folder { root: "main", header, files: &files, assets: &[], drawings: &[] }) {
+        Compiled::Built(_) => panic!("straight-alpha WGSL must be refused by primer_folder::compile"),
+        Compiled::Refused(refused) => {
+            assert_eq!(refused.refusals.len(), 1, "expected 1 refusal: {refused:?}");
+            assert_eq!(refused.refusals[0].id, "shader.non_premultiplied_alpha");
+            assert_eq!(refused.refusals[0].file, "shaders/glow.wgsl");
+        }
+    }
+}
