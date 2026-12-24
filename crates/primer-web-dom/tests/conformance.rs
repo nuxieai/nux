@@ -3852,14 +3852,18 @@ component Detail
 
 #[test]
 fn univ_8924_multi_heading_presentation_cover_emits_distinct_target_keyframes() {
-    let main_pr = r#"
+    let main_pr = r##"
 keyframes split_cover
   "title"
-    0% opacity=1
-    100% opacity=0
+    0% opacity=1 background-color="#112233"
+    100% opacity=0 background-color="#445566"
   "subtitle"
     0% translate="0 0"
     100% translate="0 24"
+
+keyframes single_multi_slot
+  0% opacity=1 background-color="#111111"
+  100% opacity=0 background-color="#222222"
 
 routes nav
   home "/"
@@ -3888,10 +3892,12 @@ component Home
     next: action
   view
     column id="hero_wrap" animation="split_cover linear" animation-timeline="-primer-presentation-cover" animation-range="0% 45%"
-      box id="title"
+      box id="title" background-color="#112233"
         text "Title"
       box id="subtitle"
         text "Subtitle"
+      box id="single_box" background-color="#111111" animation="single_multi_slot linear" animation-timeline="-primer-presentation-cover"
+        text "Single"
       button press=next
         text "Next"
 
@@ -3902,34 +3908,52 @@ component Detail
     column
       button press=close
         text "Close"
-"#;
+"##;
 
     let plan = compile_source(&[("main.pr", main_pr)], "main");
     let bundle = compile_plan(&plan).expect("compile multi-heading presentation cover");
     let title_idx = bundle.module_js.find("id: \"title\"").expect("title element");
     let subtitle_idx = bundle.module_js.find("id: \"subtitle\"").expect("subtitle element");
+    let single_idx = bundle.module_js.find("id: \"single_box\"").expect("single_box element");
     let title_slice = &bundle.module_js[title_idx..subtitle_idx];
-    let subtitle_slice = &bundle.module_js[subtitle_idx..];
+    let subtitle_slice = &bundle.module_js[subtitle_idx..single_idx];
+    let single_slice = &bundle.module_js[single_idx..];
 
-    assert!(
-        title_slice.contains("\"data-pr-pres-cover-kf\": \"pr-kf-f0-s0\""),
-        "title must reference its own slot keyframe pr-kf-f0-s0:\n{title_slice}"
-    );
-    assert!(
-        subtitle_slice.contains("\"data-pr-pres-cover-kf\": \"pr-kf-f0-s1\""),
-        "subtitle must reference its own slot keyframe pr-kf-f0-s1:\n{subtitle_slice}"
-    );
+    let extract_kf = |slice: &str, label: &str| -> String {
+        let marker = "\"data-pr-pres-cover-kf\": \"";
+        let start = slice.find(marker).unwrap_or_else(|| panic!("{label} missing cover kf:\n{slice}")) + marker.len();
+        let rest = &slice[start..];
+        let end = rest.find('"').expect("closing quote");
+        rest[..end].to_owned()
+    };
+    let title_kf = extract_kf(title_slice, "title");
+    let subtitle_kf = extract_kf(subtitle_slice, "subtitle");
+    let single_kf = extract_kf(single_slice, "single_box");
+    assert_ne!(title_kf, subtitle_kf, "distinct visual headings must get distinct keyframe names");
+    assert!(title_kf.starts_with("pr-kf-f0-e"), "multi-element title kf expected pr-kf-f0-e*: {title_kf}");
+    assert!(subtitle_kf.starts_with("pr-kf-f0-e"), "multi-element subtitle kf expected pr-kf-f0-e*: {subtitle_kf}");
+    assert_eq!(single_kf, "pr-kf-f1", "single-element multi-slot follow must keep single rule pr-kf-f1");
 
-    let kf0_start = bundle.styles_css.find("@keyframes pr-kf-f0-s0").expect("pr-kf-f0-s0 rule");
-    let kf1_start = bundle.styles_css.find("@keyframes pr-kf-f0-s1").expect("pr-kf-f0-s1 rule");
-    let kf0 = &bundle.styles_css[kf0_start..kf1_start];
-    let kf1 = &bundle.styles_css[kf1_start..];
+    let extract_rule = |name: &str| -> &str {
+        let needle = format!("@keyframes {name} {{");
+        let start = bundle.styles_css.find(&needle).unwrap_or_else(|| panic!("missing {needle} in:\n{}", bundle.styles_css));
+        let rest = &bundle.styles_css[start..];
+        let end = rest.find("\n}\n").map(|i| i + 2).unwrap_or(rest.len());
+        &rest[..end]
+    };
+    let title_rule = extract_rule(&title_kf);
+    let subtitle_rule = extract_rule(&subtitle_kf);
+    let single_rule = extract_rule(&single_kf);
     assert!(
-        kf0.contains("opacity:") && !kf0.contains("transform:"),
-        "title keyframe rule must contain only opacity (not subtitle's transform):\n{kf0}"
+        title_rule.contains("opacity:") && title_rule.contains("background-color:") && !title_rule.contains("transform:"),
+        "title keyframe rule must merge both opacity and background-color (not subtitle's transform):\n{title_rule}"
     );
     assert!(
-        kf1.contains("transform:") && !kf1.contains("opacity:"),
-        "subtitle keyframe rule must contain only transform (not title's opacity):\n{kf1}"
+        subtitle_rule.contains("transform:") && !subtitle_rule.contains("opacity:") && !subtitle_rule.contains("background-color:"),
+        "subtitle keyframe rule must contain only transform:\n{subtitle_rule}"
+    );
+    assert!(
+        single_rule.contains("opacity:") && single_rule.contains("background-color:"),
+        "single-element multi-slot keyframe rule must keep BOTH opacity and background-color:\n{single_rule}"
     );
 }

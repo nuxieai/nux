@@ -35,7 +35,7 @@ use primer_plan::{ComponentId, Plan, RegionKind, Value, property::words};
 use nux_scene_driver::{
     Fields, Operation, PressReport, PressTarget, SceneTarget, Segment, Stacked, SwipeDirection, SwipeReport, SwipeTarget,
     Uncarried, surface_drop_operations, surface_field_heard, surface_opacity_operations, surface_operations,
-    surface_presentation_cover_progress_operations, surface_presentation_progress_operations, surface_press_heard, surface_row_operations_with_roots, surface_row_root,
+    surface_presentation_cover_progress_operations, surface_presentation_progress_operations, surface_presentation_source_id, surface_press_heard, surface_row_operations_with_roots,
     surface_script_event_heard, surface_sleep_operations, surface_slide_heard, surface_swipe_heard,
 };
 
@@ -356,8 +356,7 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
                 let root = peer
                     .last_component
                     .get(&iv.instance.0)
-                    .and_then(|&comp| surface_row_root(plan, comp, iv))
-                    .map(|(id, _)| id);
+                    .and_then(|&comp| surface_presentation_source_id(plan, comp, iv));
                 (iv.instance.0, root)
             })
             .collect()
@@ -537,7 +536,7 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
                 && let Some(&cover_val) = session.surface_cover_progress.get(&inst.0)
                 && cover_val.to_bits() != 0.0_f32.to_bits()
             {
-                let cur_root = surface_row_root(plan, comp, peer_iv).map(|(id, _)| id);
+                let cur_root = surface_presentation_source_id(plan, comp, peer_iv);
                 let prev_root = prev_roots.get(&inst.0).copied().flatten();
                 if cur_root.is_some() && cur_root != prev_root {
                     let cover_ops = surface_presentation_cover_progress_operations(plan, comp, peer_iv, cover_val);

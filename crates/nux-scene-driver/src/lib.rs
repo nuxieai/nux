@@ -3176,6 +3176,18 @@ pub fn surface_presentation_progress_operations(
     }]
 }
 
+/// Resolve the machine object ID that hosts presentation progress properties
+/// (`PROP_PRESENTATION_PROGRESS` / `PROP_PRESENTATION_COVER_PROGRESS`) for
+/// `(component, instance_view)`, including routes with multiple live root boxes.
+pub fn surface_presentation_source_id(
+    plan: &Plan,
+    component: ComponentId,
+    instance_view: &InstanceView,
+) -> Option<u64> {
+    let state = instance_view.state.as_ref()?;
+    nux_machine::presentation_source_id(plan, component, state, &instance_view.nested)
+}
+
 /// Emit `PROP_PRESENTATION_COVER_PROGRESS` (62053) on `(component, instance_view)`'s
 /// primary root `LayoutComponent` box so `animation-timeline="-primer-presentation-cover"`
 /// animations on an underlying covered route track live cover progress (`0.0` uncovered -> `1.0` covered).
@@ -3185,10 +3197,7 @@ pub fn surface_presentation_cover_progress_operations(
     instance_view: &InstanceView,
     progress: f32,
 ) -> Vec<Operation> {
-    let Some(state) = instance_view.state.as_ref() else {
-        return Vec::new();
-    };
-    let Some(root_id) = nux_machine::presentation_source_id(plan, component, state, &instance_view.nested) else {
+    let Some(root_id) = surface_presentation_source_id(plan, component, instance_view) else {
         return Vec::new();
     };
     let value = if progress.is_finite() { progress } else { 0.0 };
