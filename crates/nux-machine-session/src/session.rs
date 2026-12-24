@@ -5085,9 +5085,13 @@ impl Session {
                 let rest_ms = if back.reduce_motion {
                     0
                 } else {
-                    let cover_x0 = f64::from(cur_cover) - f64::from(target);
-                    let rest_s = spring_ivp_rest_time(omega0, zeta, x0, v0)
-                        .max(spring_ivp_rest_time(omega0, zeta, cover_x0, 0.0));
+                    let mut rest_s = spring_ivp_rest_time(omega0, zeta, x0, v0);
+                    let needs_separate_cover_settle = (cur_cover - cur_p).abs() > 1e-6
+                        && ((commit && cur_p <= 1e-6) || (!commit && (1.0 - cur_p) <= 1e-6));
+                    if needs_separate_cover_settle {
+                        let cover_x0 = f64::from(cur_cover) - f64::from(target);
+                        rest_s = rest_s.max(spring_ivp_rest_time(omega0, zeta, cover_x0, 0.0));
+                    }
                     (rest_s * 1000.0).ceil().max(0.0) as u64
                 };
                 back.initial_progress = cur_p;
