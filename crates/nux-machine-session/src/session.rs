@@ -5217,16 +5217,18 @@ impl Session {
             self.surface_cover_pending
                 .insert(back.under_id, (back.page, back.under_comp, cover_val));
         }
-        let sleep_under = if back.woke_under
+        let sleep_under_for_peers = if !self.waiting.contains(&back.under_id) {
+            Some((back.under_id, back.under_comp))
+        } else {
+            None
+        };
+        if back.woke_under
             && let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id))
             && under_iv.asleep
             && let Ok(sleeps) = surface_sleep_operations(&self.plan, back.under_comp, under_iv, true)
         {
             ops.extend(self.translate_ops_for_page(back.page, sleeps));
-            Some((back.under_id, back.under_comp))
-        } else {
-            None
-        };
+        }
         if !ops.is_empty()
             && let Some(list) = self.surface_pending_ops.get_or_default(back.page)
         {
@@ -5238,7 +5240,7 @@ impl Session {
             back.top_id,
             back.top_comp,
             true,
-            sleep_under,
+            sleep_under_for_peers,
         );
     }
 
@@ -5585,14 +5587,17 @@ impl Session {
                     .insert(cover_id, (prev.page, cover_comp, cover_val));
             }
         }
-        let slept_under = if sleep_under
+        let peer_sleep_under = if sleep_under
             && let Some((under_id, under_comp)) = prev.under
+            && !self.waiting.contains(&under_id)
             && !self.surface_fades.values().any(|f| f.under.is_some_and(|(id, _)| id == under_id))
-            && let Some(under_iv) = self.device.alive.view.of(Instance(under_id))
-            && under_iv.asleep
-            && let Ok(sleeps) = surface_sleep_operations(&self.plan, under_comp, under_iv, true)
         {
-            ops.extend(self.translate_ops_for_page(prev.page, sleeps));
+            if let Some(under_iv) = self.device.alive.view.of(Instance(under_id))
+                && under_iv.asleep
+                && let Ok(sleeps) = surface_sleep_operations(&self.plan, under_comp, under_iv, true)
+            {
+                ops.extend(self.translate_ops_for_page(prev.page, sleeps));
+            }
             Some((under_id, under_comp))
         } else {
             None
@@ -5608,7 +5613,7 @@ impl Session {
             instance,
             prev.component,
             restore_opacity,
-            slept_under,
+            peer_sleep_under,
         );
         true
     }
