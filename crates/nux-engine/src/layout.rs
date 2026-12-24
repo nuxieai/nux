@@ -2236,28 +2236,6 @@ impl LayoutTable {
                         if let Some(slot) = self.solved_rect.get_mut(bi) {
                             *slot = new_rect;
                         }
-                        let content_x = layout.padding.left + layout.border.left;
-                        let content_y = layout.padding.top + layout.border.top;
-                        let content_w = (layout.size.width
-                            - layout.padding.left
-                            - layout.padding.right
-                            - layout.border.left
-                            - layout.border.right)
-                            .max(0.0);
-                        let content_h = (layout.size.height
-                            - layout.padding.top
-                            - layout.padding.bottom
-                            - layout.border.top
-                            - layout.border.bottom)
-                            .max(0.0);
-                        if let Some(slot) = self.solved_content_rect.get_mut(bi) {
-                            *slot = LayoutRect {
-                                x: content_x,
-                                y: content_y,
-                                width: content_w,
-                                height: content_h,
-                            };
-                        }
                         stats.rects_changed = stats.rects_changed.saturating_add(1);
 
                         // Root artboard stays at origin (0, 0); child boxes apply solved (x, y).
@@ -2274,6 +2252,30 @@ impl LayoutTable {
                             }
                             tree.mark_dirty(node, DirtyBits::WORLD_TRANSFORM);
                         }
+                    }
+                    let new_content_rect = LayoutRect {
+                        x: layout.padding.left + layout.border.left,
+                        y: layout.padding.top + layout.border.top,
+                        width: (layout.size.width
+                            - layout.padding.left
+                            - layout.padding.right
+                            - layout.border.left
+                            - layout.border.right)
+                            .max(0.0),
+                        height: (layout.size.height
+                            - layout.padding.top
+                            - layout.padding.bottom
+                            - layout.border.top
+                            - layout.border.bottom)
+                            .max(0.0),
+                    };
+                    if let Some(slot) = self.solved_content_rect.get_mut(bi)
+                        && (slot.x.to_bits() != new_content_rect.x.to_bits()
+                            || slot.y.to_bits() != new_content_rect.y.to_bits()
+                            || slot.width.to_bits() != new_content_rect.width.to_bits()
+                            || slot.height.to_bits() != new_content_rect.height.to_bits())
+                    {
+                        *slot = new_content_rect;
                     }
                 }
 

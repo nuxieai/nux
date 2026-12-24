@@ -3621,11 +3621,19 @@ fn collect_dynamic_style_entries_filtered(
                     js_string(key)
                 ));
             }
-            "aspect-ratio" | "flex-grow" | "flex-shrink" if !app_only => {
+            "aspect-ratio" | "flex" | "flex-grow" | "flex-shrink" if !app_only => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!("{}: () => String({expr})", js_string(key)));
             }
-            "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+            "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "border-width"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
                     "{}: () => {{ const _v = ({expr}); if (typeof _v === \"number\") return Math.max(0, _v) + \"px\"; const _s = String(_v); return /^-?\\d+(?:\\.\\d+)?$/.test(_s) ? Math.max(0, Number(_s)) + \"px\" : _s; }}",

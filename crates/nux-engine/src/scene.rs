@@ -35726,6 +35726,22 @@ mod tests {
         assert!((scene.transforms.scale_x[ni] - 0.5).abs() < 1e-4);
         assert!((scene.transforms.scale_y[ni] - 0.5).abs() < 1e-4);
 
+        // Change ONLY padding-left on a fixed border-box (outer rect stays 120x240) -> content width drops 100 -> 60.
+        // Meet scale must immediately update from 0.5 to 60/200 = 0.3 and x must shift with new left inset.
+        let mut b_pad = NxcbBuilder::new();
+        b_pad.set_number(ObjectRef::Id(2), css_keys::PADDING_TOP + 6, 50.0);
+        scene.apply_command_buffer(&b_pad.finish()).expect("pad");
+        scene.advance(0.016);
+        assert!(
+            (scene.transforms.scale_x[ni] - 0.3).abs() < 1e-4
+                && (scene.transforms.scale_y[ni] - 0.3).abs() < 1e-4
+                && (scene.transforms.x[ni] - (50.0 - 10.0 * 0.3)).abs() < 1e-4,
+            "padding-only change on border-box must refresh solved_content_rect and refit SVG: scale=({}, {}), x={}",
+            scene.transforms.scale_x[ni],
+            scene.transforms.scale_y[ni],
+            scene.transforms.x[ni]
+        );
+
         // Drop parent subtree and verify `svg_viewbox_fits` and `responsive_svg_fits` entries are cleaned up.
         let mut b_drop = NxcbBuilder::new();
         b_drop.drop_element(ObjectRef::Id(1));

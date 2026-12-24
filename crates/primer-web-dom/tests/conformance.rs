@@ -3690,6 +3690,8 @@ component Home
         circle cx=150 cy=140 r=80 fill=#333333
       svg id="bound_limits" viewBox="0 0 300 280" width="100%" max-width=(big ? 160 : 80) aspect-ratio=(big ? 2 : 1)
         circle cx=150 cy=140 r=80 fill=#444444
+      svg id="bound_flex_border" viewBox="0 0 24 24" flex=(big ? 2 : 1) border-left-width=(big ? 8 : 0)
+        circle cx=12 cy=12 r=8 fill=#555555
 "##;
     let plan = compile_source(&[("main.pr", source)], "main");
     let bundle = compile_plan(&plan).expect("compile_plan");
@@ -3717,7 +3719,9 @@ component Home
         bundle.module_js.contains("width: () =>")
             && bundle.module_js.contains("height: () =>")
             && bundle.module_js.contains("\"max-width\": () =>")
-            && bundle.module_js.contains("\"aspect-ratio\": () =>"),
+            && bundle.module_js.contains("\"aspect-ratio\": () =>")
+            && bundle.module_js.contains("\"flex\": () =>")
+            && bundle.module_js.contains("\"border-left-width\": () =>"),
         "expected bound dynamic sizing style entries on svg in module_js:\n{}",
         bundle.module_js
     );

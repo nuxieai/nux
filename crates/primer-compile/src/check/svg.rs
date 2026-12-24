@@ -575,13 +575,14 @@ impl<'a> Checker<'a> {
             return None;
         }
         let has_sizing_attr = has_width || has_height || has_flex_size || has_min_size;
-        let is_static_fixed = !has_flex_size && !has_aspect_ratio && all_sides_fixed && all_held_pad_border_fixed;
+        let can_static_box = all_sides_fixed && all_held_pad_border_fixed;
+        let is_static_fixed = can_static_box && !has_flex_size && !has_aspect_ratio;
         match view {
             None => {
                 // Without an explicit `viewBox`, the drawing's coordinate space is
                 // its CSS content box (compile-time fixed points, padding, border,
                 // and limits). Responsive or dynamic sizing requires an explicit `viewBox`.
-                if !is_static_fixed || fixed_width.is_none() || fixed_height.is_none() {
+                if !can_static_box || fixed_width.is_none() || fixed_height.is_none() {
                     let at = element.tag.span;
                     let (across, down) = (fixed_width.unwrap_or(300.0), fixed_height.unwrap_or(150.0));
                     let message = format!("This `{}` has no `viewBox`, so both its `width` and `height` are its drawing's numbers.", words::SVG);

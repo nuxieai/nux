@@ -5366,6 +5366,8 @@ component Page
         circle cx=150 cy=140 r=100 fill=#e28743
       svg id=\"dyn_pad\" viewBox=\"0 0 24 24\" width=32 height=32 padding-left=(big ? 8 : 0)
         circle cx=12 cy=12 r=10 fill=#e28743
+      svg id=\"fixed_no_vb\" width=32 height=32 aspect-ratio=1 flex=1
+        circle cx=16 cy=16 r=10 fill=#e28743
 ";
     let (plan, _names, scene) = compiled(page);
     let r = Records::of(&scene);
