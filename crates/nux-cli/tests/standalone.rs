@@ -854,6 +854,27 @@ component Home
     assert_eq!(missing_poster[0]["key"].as_str(), Some("clip"));
     assert_eq!(missing_poster[0]["file"].as_str(), Some("main.pr"));
     assert_eq!(missing_poster[0]["kind"].as_str(), Some("video poster"));
+    let poster_missing_steps = parsed_poster["media_steps"]
+        .as_array()
+        .expect("media_steps still emitted on --strict-media refusal");
+    assert_eq!(poster_missing_steps.len(), 1, "{out_poster_json}");
+    assert_eq!(poster_missing_steps[0]["kind"].as_str(), Some("video"));
+    assert!(poster_missing_steps[0]["step"].is_null());
+    assert_eq!(
+        poster_missing_steps[0]["chosen"].as_str(),
+        Some(format!("sha256:{video_hash}").as_str())
+    );
+    assert_eq!(poster_missing_steps[0]["address"].as_str(), Some(media_asset_rel.as_str()));
+    assert_eq!(poster_missing_steps[0]["width"].as_u64(), Some(320));
+    assert_eq!(poster_missing_steps[0]["height"].as_u64(), Some(180));
+    assert_eq!(poster_missing_steps[0]["bytes"].as_u64(), Some(mp4_bytes.len() as u64));
+    assert_eq!(
+        poster_missing_steps[0]["poster"].as_str(),
+        Some(format!("{media_asset_rel}.poster.jpg").as_str())
+    );
+    assert_eq!(poster_missing_steps[0]["poster_width"].as_u64(), Some(0));
+    assert_eq!(poster_missing_steps[0]["poster_height"].as_u64(), Some(0));
+    assert_eq!(poster_missing_steps[0]["poster_bytes"].as_u64(), Some(0));
 
     // Adding a valid local `.mp4.poster.jpg` resolves the poster so `--strict-media` passes.
     let mut jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
@@ -869,6 +890,7 @@ component Home
     let video_steps = parsed_ok["media_steps"].as_array().expect("video media_steps array");
     assert_eq!(video_steps.len(), 1, "{out_poster_ok}");
     assert_eq!(video_steps[0]["kind"].as_str(), Some("video"));
+    assert!(video_steps[0]["step"].is_null());
     assert_eq!(video_steps[0]["chosen"].as_str(), Some(format!("sha256:{video_hash}").as_str()));
     assert_eq!(video_steps[0]["address"].as_str(), Some(media_asset_rel.as_str()));
     assert_eq!(video_steps[0]["width"].as_u64(), Some(320));
