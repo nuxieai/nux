@@ -893,10 +893,16 @@ pub enum ShaderInputValue {
     Value(Shown),
     /// A vector uniform (`Vec2`, `Vec3`, or `Vec4`) as fixed floats.
     Vec(Vec<f32>),
-    /// A picture asset texture (`Image`).
+    /// A single static picture asset texture (`Image`).
     Image(Picture),
-    /// A video asset texture (`Video`).
+    /// A reactive finite-domain picture asset texture (`Image`), e.g. an
+    /// enum-keyed publish-time `nuxie/media` picture.
+    ImageChoices(Expr, Vec<Picture>),
+    /// A single static video asset texture (`Video`).
     Video(VideoAsset),
+    /// A reactive finite-domain video asset texture (`Video`), e.g. an
+    /// enum-keyed publish-time `nuxie/media` video.
+    VideoChoices(Expr, Vec<VideoAsset>),
 }
 
 /// One input attribute written on `shader`, `shader-effect`, or `shader-paint`,

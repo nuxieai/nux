@@ -6059,39 +6059,173 @@ impl<'a> Checker<'a> {
         let binding_key = format!("${tag}:input:{}", attr_name.text);
         match matched {
             MatchedShaderInput::Texture(tex_name) => {
-                let syn::ExprKind::Text(path) = &value.kind else {
-                    let message = format!("`{tex_name}` takes a quoted picture or video path for this `{tag}` texture binding");
-                    self.refuse(file, value.span, ids::CANVAS_INPUT_VALUE, message, ids::CANVAS_INPUT_VALUE.remedy());
-                    return None;
-                };
-                let row = self.asset_row(file, value.span, path)?;
-                match row.kind {
-                    crate::AssetKind::Picture { width, height } => {
-                        let (path, width, height) = self.check_picture_limits(file, value.span, path, width, height, row.bytes)?;
-                        Some(ShaderInput {
-                            span: attr_span,
-                            name: attr_name.clone(),
-                            binding_key,
-                            kind: ShaderInputKind::Image,
-                            value: ShaderInputValue::Image(Picture { path, width, height, fit: ImageFit::Fill }),
-                        })
-                    }
-                    crate::AssetKind::Video { width, height } => {
-                        let (path, width, height) = self.check_video_limits(file, value.span, path, width, height, row.bytes)?;
-                        Some(ShaderInput {
-                            span: attr_span,
-                            name: attr_name.clone(),
-                            binding_key,
-                            kind: ShaderInputKind::Video,
-                            value: ShaderInputValue::Video(VideoAsset { path, width, height }),
-                        })
-                    }
-                    _ => {
-                        let message = format!("`{path}` is not a picture or video file for texture input `{tex_name}`");
-                        self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
-                        None
+                if let syn::ExprKind::Text(path) = &value.kind {
+                    let row = self.asset_row(file, value.span, path)?;
+                    return match row.kind {
+                        crate::AssetKind::Picture { width, height } => {
+                            let (path, width, height) = self.check_picture_limits(file, value.span, path, width, height, row.bytes)?;
+                            Some(ShaderInput {
+                                span: attr_span,
+                                name: attr_name.clone(),
+                                binding_key,
+                                kind: ShaderInputKind::Image,
+                                value: ShaderInputValue::Image(Picture { path, width, height, fit: ImageFit::Fill }),
+                            })
+                        }
+                        crate::AssetKind::Video { width, height } => {
+                            let (path, width, height) = self.check_video_limits(file, value.span, path, width, height, row.bytes)?;
+                            Some(ShaderInput {
+                                span: attr_span,
+                                name: attr_name.clone(),
+                                binding_key,
+                                kind: ShaderInputKind::Video,
+                                value: ShaderInputValue::Video(VideoAsset { path, width, height }),
+                            })
+                        }
+                        _ => {
+                            let message = format!("`{path}` is not a picture or video file for texture input `{tex_name}`");
+                            self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                            None
+                        }
+                    };
+                }
+                if !matches!(&value.kind, syn::ExprKind::Template(_)) {
+                    let before = self.refusals.len();
+                    let mut cx = self.cx(Site::Component(component));
+                    let checked = self.expr(&mut cx, value, None);
+                    if self.refusals.len() == before {
+                        if self.is_media_picture_shape(&checked.ty) {
+                            let label = self.written_at(file, value.span).unwrap_or("still");
+                            let message = format!(
+                                "`{tex_name}` takes a picture or video path in quotes or a media address for this `{tag}` texture binding. `{label}` is a `Picture`: write `{tex_name}={label}.address`.",
+                            );
+                            self.refuse(file, value.span, ids::CANVAS_INPUT_VALUE, message, ids::CANVAS_INPUT_VALUE.remedy());
+                            return None;
+                        }
+                        if self.is_media_video_shape(&checked.ty) {
+                            let label = self.written_at(file, value.span).unwrap_or("clip");
+                            let message = format!(
+                                "`{tex_name}` takes a picture or video path in quotes or a media address for this `{tag}` texture binding. `{label}` is a `Video`: write `{tex_name}={label}.address`.",
+                            );
+                            self.refuse(file, value.span, ids::CANVAS_INPUT_VALUE, message, ids::CANVAS_INPUT_VALUE.remedy());
+                            return None;
+                        }
+                        if self.is_media_model3d_shape(&checked.ty) {
+                            let label = self.written_at(file, value.span).unwrap_or("mesh");
+                            let message = format!(
+                                "`{label}` is a `Model3D`, and `{tex_name}` takes a picture or video for this `{tag}` texture binding",
+                            );
+                            self.refuse(file, value.span, ids::CANVAS_INPUT_VALUE, message, ids::CANVAS_INPUT_VALUE.remedy());
+                            return None;
+                        }
+                        if let Some((candidates, dynamic_needed)) = self.resolve_shader_media_images(component, &checked) {
+                            let mut resolved: Vec<Picture> = Vec::new();
+                            for candidate in self.meter.each(candidates) {
+                                let (path, width, height) = match candidate {
+                                    super::media::ResolvedPictureCandidate::MediaStep(step_idx) => {
+                                        let Some(step) = self.media_steps.get(step_idx).cloned() else {
+                                            return None;
+                                        };
+                                        if step.chosen.is_some() {
+                                            self.check_picture_limits(file, value.span, &step.address, step.width, step.height, step.bytes)?
+                                        } else {
+                                            (step.address, step.width, step.height)
+                                        }
+                                    }
+                                    super::media::ResolvedPictureCandidate::VideoPosterStep(step_idx) => {
+                                        let Some(step) = self.media_steps.get(step_idx).cloned() else {
+                                            return None;
+                                        };
+                                        let poster_path = step.poster?;
+                                        if step.chosen.is_some() && step.poster_bytes > 0 {
+                                            self.check_picture_limits(
+                                                file,
+                                                value.span,
+                                                &poster_path,
+                                                step.poster_width,
+                                                step.poster_height,
+                                                step.poster_bytes,
+                                            )?
+                                        } else {
+                                            (poster_path, step.poster_width, step.poster_height)
+                                        }
+                                    }
+                                    super::media::ResolvedPictureCandidate::FolderAsset { path, width, height, bytes } => {
+                                        self.check_picture_limits(file, value.span, &path, width, height, bytes)?
+                                    }
+                                };
+                                resolved.push(Picture { path, width, height, fit: ImageFit::Fill });
+                            }
+                            return match resolved.len() {
+                                0 => None,
+                                1 if !dynamic_needed => resolved.pop().map(|picture| ShaderInput {
+                                    span: attr_span,
+                                    name: attr_name.clone(),
+                                    binding_key,
+                                    kind: ShaderInputKind::Image,
+                                    value: ShaderInputValue::Image(picture),
+                                }),
+                                _ => Some(ShaderInput {
+                                    span: attr_span,
+                                    name: attr_name.clone(),
+                                    binding_key,
+                                    kind: ShaderInputKind::Image,
+                                    value: ShaderInputValue::ImageChoices(checked, resolved),
+                                }),
+                            };
+                        }
+                        if let Some((candidates, dynamic_needed)) = self.resolve_shader_media_videos(component, &checked) {
+                            let mut resolved: Vec<VideoAsset> = Vec::new();
+                            for candidate in self.meter.each(candidates) {
+                                let (path, width, height) = match candidate {
+                                    super::media::ResolvedVideoCandidate::MediaStep(step_idx) => {
+                                        let Some(step) = self.media_steps.get(step_idx).cloned() else {
+                                            return None;
+                                        };
+                                        if step.chosen.is_some() {
+                                            self.check_video_limits(file, value.span, &step.address, step.width, step.height, step.bytes)?
+                                        } else {
+                                            (step.address, step.width, step.height)
+                                        }
+                                    }
+                                    super::media::ResolvedVideoCandidate::FolderAsset { path, width, height, bytes } => {
+                                        self.check_video_limits(file, value.span, &path, width, height, bytes)?
+                                    }
+                                };
+                                resolved.push(VideoAsset { path, width, height });
+                            }
+                            return match resolved.len() {
+                                0 => None,
+                                1 if !dynamic_needed => resolved.pop().map(|video| ShaderInput {
+                                    span: attr_span,
+                                    name: attr_name.clone(),
+                                    binding_key,
+                                    kind: ShaderInputKind::Video,
+                                    value: ShaderInputValue::Video(video),
+                                }),
+                                _ => Some(ShaderInput {
+                                    span: attr_span,
+                                    name: attr_name.clone(),
+                                    binding_key,
+                                    kind: ShaderInputKind::Video,
+                                    value: ShaderInputValue::VideoChoices(checked, resolved),
+                                }),
+                            };
+                        }
+                        if self.resolve_media_model3d(component, &checked).is_some() {
+                            let message = format!(
+                                "`{tex_name}` takes a picture or video for this `{tag}` texture binding, not a 3D model",
+                            );
+                            self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                            return None;
+                        }
+                    } else {
+                        self.refusals.truncate(before);
                     }
                 }
+                let message = format!("`{tex_name}` takes a quoted picture or video path or a publish-time `nuxie/media` address for this `{tag}` texture binding");
+                self.refuse(file, value.span, ids::CANVAS_INPUT_VALUE, message, ids::CANVAS_INPUT_VALUE.remedy());
+                None
             }
             MatchedShaderInput::Uniform(field) => match field.kind {
                 crate::wgsl::WgslInputKind::Color => {

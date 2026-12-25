@@ -6,7 +6,10 @@
 use std::collections::BTreeMap;
 
 use primer_compile::engine_keys::{property_symbol_for_key, type_symbol_for_key};
-use primer_compile::{Asset, AssetKind, Header, check_in, compile_with_scene_in};
+use primer_compile::{
+    Asset, AssetKind, Header, ResolvedMedia, ResolvedPoster, check_in, check_in_with_media,
+    compile_with_scene_in, emit_for_host,
+};
 use primer_plan::{EngineValue, SceneAsset};
 
 const HEADER: Header<'static> = Header { app: "app", experience: "shader-model3d-test", version: 1 };
@@ -1494,4 +1497,473 @@ fn paint(p: NuxPaint) -> vec4<f32> {
     compile_with_scene_in(&files3, ASSETS, &[], "main", &HEADER).unwrap_or_else(|r| {
         panic!("valid premultiplied shaders must compile cleanly:\n{}", r.text(&files3))
     });
+}
+
+#[test]
+fn multipass_shader_skips_offscreen_pass_alpha_and_checks_final_pass() {
+    let valid_multipass_wgsl = r#"
+@group(1) @binding(1) var negative: texture_2d<f32>;
+@group(1) @binding(2) var depth: texture_2d<f32>;
+
+/// @pass ease scale=0.05 reads=ease.prev
+@fragment
+fn fs_ease(in: NuxVert) -> @location(0) vec4<f32> {
+    let was = textureSampleLevel(ease_prev, ease_prev_sampler, vec2<f32>(0.5), 0.0);
+    return vec4<f32>(mix(was.rgb, vec3<f32>(0.5), 0.1), 1.0);
+}
+
+/// @pass plate scale=0.5
+@fragment
+fn fs_plate(in: NuxVert) -> @location(0) vec4<f32> {
+    let c = textureSampleLevel(negative, negative_sampler, in.uv, 0.0).rgb;
+    let z = textureSampleLevel(depth, depth_sampler, in.uv, 0.0).r;
+    let calm = sign(z - 0.5) * smoothstep(0.1, 0.9, abs(z - 0.5));
+    return vec4<f32>(c, calm * 0.5 + 0.5);
+}
+
+/// @pass bokeh scale=0.5 reads=plate,ease
+@fragment
+fn fs_bokeh(in: NuxVert) -> @location(0) vec4<f32> {
+    let here = textureSampleLevel(plate, plate_sampler, in.uv, 0.0);
+    let spread = abs(here.a * 2.0 - 1.0);
+    return vec4<f32>(here.rgb, clamp(spread * 0.75, 0.0, 1.0));
+}
+
+/// @pass settle scale=0.5 reads=bokeh,ease
+@fragment
+fn fs_settle(in: NuxVert) -> @location(0) vec4<f32> {
+    let mid = textureSampleLevel(bokeh, bokeh_sampler, in.uv, 0.0);
+    return vec4<f32>(mid.rgb, mid.a);
+}
+
+/// @pass develop reads=settle,ease
+@fragment
+fn fs_develop(in: NuxVert) -> @location(0) vec4<f32> {
+    let sharp = textureSampleLevel(negative, negative_sampler, in.uv, 0.0).rgb;
+    let soft = textureSampleLevel(settle, settle_sampler, in.uv, 0.0);
+    let film = mix(sharp, soft.rgb, smoothstep(0.03, 0.16, soft.a));
+    return vec4<f32>(clamp(film, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+    let main_ok = program_shell(
+        r#"      shader "shaders/viewfinder.wgsl" width=320 height=320 negative="assets/hero.png" depth="assets/hero.png"
+"#,
+    );
+    let files_ok = [("main.pr", main_ok.as_str()), ("shaders/viewfinder.wgsl", valid_multipass_wgsl)];
+    compile_with_scene_in(&files_ok, ASSETS, &[], "main", &HEADER).unwrap_or_else(|r| {
+        panic!("multipass shader with CoC-packing intermediate passes must compile cleanly:\n{}", r.text(&files_ok))
+    });
+
+    // Invalid final composited pass must STILL be refused with `shader.non_premultiplied_alpha`,
+    // and only the final pass is flagged (never intermediate offscreen passes).
+    let bad_final_wgsl = valid_multipass_wgsl.replace(
+        "return vec4<f32>(clamp(film, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);",
+        "let fade = smoothstep(0.1, 0.9, in.uv.y);\n    return vec4<f32>(clamp(film, vec3<f32>(0.0), vec3<f32>(1.0)), fade);",
+    );
+    let files_bad = [("main.pr", main_ok.as_str()), ("shaders/viewfinder.wgsl", bad_final_wgsl.as_str())];
+    let err = check_in(&files_bad, ASSETS, &[], "main")
+        .expect_err("non-premultiplied final @pass must be refused");
+    assert_eq!(err.refusals.len(), 1, "expected exactly 1 refusal on final pass only: {err:?}");
+    assert_eq!(err.refusals[0].id, "shader.non_premultiplied_alpha");
+    assert!(
+        err.refusals[0].message.contains("fs_develop"),
+        "expected refusal on fs_develop, got: {}",
+        err.refusals[0].message
+    );
+}
+
+#[test]
+fn shader_texture_bindings_resolve_nuxie_media_pictures_videos_and_choices() {
+    let media_pr = r#"use picture, Picture, video, Video, model3d, Model3D from "nuxie/media"
+
+shape FrameSource
+  image_urls: string[]
+
+shape Negative
+  still: Picture
+  depth: Picture
+
+source server harbor_negative(): Negative
+  let still = picture(model="fal-ai/nano-banana-pro", prompt="harbor quay")
+  let depth = picture(model="fal-ai/nano-banana-pro/edit", prompt="depth map", references=FrameSource(image_urls=[still.address]))
+  Negative(still=still, depth=depth)
+
+source server mood_sky(mood: enum<"dawn", "dusk">): Picture
+  let sky = picture(model="xai/grok-imagine-image-2.0", prompt=`${mood == "dawn" ? "dawn" : "dusk"} sky`)
+  sky
+
+source server promo_clip(): Video
+  let clip = video(model="xai/grok-imagine-video", prompt="waves on stone")
+  clip
+
+source server compass_mesh(): Model3D
+  let mesh = model3d(model="tripo3d/h3.1/text-to-3d", prompt="brass compass")
+  mesh
+"#;
+
+    let main_pr = r#"use harbor_negative, mood_sky, promo_clip from "media"
+use Paywall from "paywall"
+
+routes nav
+  paywall "/"
+
+event client opened()
+
+component App
+  resource negative = harbor_negative()
+  resource promo = promo_clip()
+  state mood: enum<"dawn", "dusk"> = "dawn"
+  resource sky = mood_sky(mood=mood)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("paywall"))
+
+  action toggle_mood
+    mood = mood == "dawn" ? "dusk" : "dawn"
+
+  view
+    for e in stack(nav) key=e.id
+      Paywall(
+        negative=negative.still.address,
+        depth=negative.depth.address,
+        sky=sky.address,
+        clip=promo.address,
+        poster=promo.poster,
+        toggle=toggle_mood
+      )
+"#;
+
+    let paywall_pr = r#"use shader, shader-effect, shader-paint from "nux/graphics"
+
+component Viewfinder
+  props
+    negative: string
+    depth: string
+
+  view
+    shader "shaders/viewfinder.wgsl" id="vf" width=320 height=320 negative=negative depth=depth
+
+component Paywall
+  props
+    negative: string
+    depth: string
+    sky: string
+    clip: string
+    poster: string
+    toggle: action
+
+  view
+    column id="page"
+      Viewfinder(negative=negative, depth=depth)
+      shader "shaders/sky.wgsl" id="sky_shader" width=320 height=180 art=sky
+      shader "shaders/reel.wgsl" id="reel_shader" width=320 height=180 reel=clip
+      box id="card" width=240 height=80
+        shader-paint "shaders/paint_tex.wgsl" tex=poster
+        text "Ready"
+      shader-effect "shaders/fx_tex.wgsl" target="card" mask=depth
+      button id="flip" press=toggle
+        text "Flip"
+
+preview "Preview with empty media placeholders"
+  Paywall(negative="", depth="", sky="", clip="", poster="")
+"#;
+
+    let viewfinder_wgsl = r#"
+@group(1) @binding(1) var negative: texture_2d<f32>;
+@group(1) @binding(2) var depth: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let c = textureSample(negative, negative_sampler, in.uv).rgb;
+    let z = textureSample(depth, depth_sampler, in.uv).r;
+    return vec4<f32>(c * (0.5 + 0.5 * z), 1.0);
+}
+"#;
+    let sky_wgsl = r#"
+@group(1) @binding(1) var art: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(art, art_sampler, in.uv).rgb, 1.0);
+}
+"#;
+    let reel_wgsl = r#"
+@group(1) @binding(1) var reel: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(reel, reel_sampler, in.uv).rgb, 1.0);
+}
+"#;
+    let paint_tex_wgsl = r#"
+@group(1) @binding(1) var tex: texture_2d<f32>;
+
+fn paint(p: NuxPaint) -> vec4<f32> {
+    return vec4<f32>(textureSample(tex, tex_sampler, p.uv).rgb, 1.0);
+}
+"#;
+    let fx_tex_wgsl = r#"
+@group(1) @binding(1) var mask: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let layer = textureSample(nux_layer, nux_sampler, in.uv);
+    let m = textureSample(mask, mask_sampler, in.uv).r;
+    return vec4<f32>(layer.rgb * m, layer.a * m);
+}
+"#;
+
+    let files = [
+        ("main.pr", main_pr),
+        ("media.pr", media_pr),
+        ("paywall.pr", paywall_pr),
+        ("shaders/viewfinder.wgsl", viewfinder_wgsl),
+        ("shaders/sky.wgsl", sky_wgsl),
+        ("shaders/reel.wgsl", reel_wgsl),
+        ("shaders/paint_tex.wgsl", paint_tex_wgsl),
+        ("shaders/fx_tex.wgsl", fx_tex_wgsl),
+    ];
+
+    // 1. Unresolved stand-in check succeeds with zero folder assets and discovers all 5 media steps.
+    let standin_checked = check_in_with_media(&files, &[], &[], &[], "main")
+        .unwrap_or_else(|r| panic!("stand-in check failed:\n{}", r.text(&files)));
+    assert_eq!(standin_checked.media_steps.len(), 5, "expected still, depth, dawn, dusk, clip");
+    let recipe_of = |steps: &[primer_compile::MediaStep], key: &str| -> String {
+        steps
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap_or_else(|| panic!("missing media step `{key}` in {:?}", steps.iter().map(|s| &s.key).collect::<Vec<_>>()))
+            .recipe
+            .clone()
+    };
+    let still_recipe = recipe_of(&standin_checked.media_steps, "negative/still");
+    let dawn_recipe = recipe_of(&standin_checked.media_steps, "sky/dawn/sky");
+    let dusk_recipe = recipe_of(&standin_checked.media_steps, "sky/dusk/sky");
+    let clip_recipe = recipe_of(&standin_checked.media_steps, "promo/clip");
+
+    let still_path = ".nuxie/media/1111111111111111111111111111111111111111111111111111111111111111.jpg";
+    let depth_path = ".nuxie/media/2222222222222222222222222222222222222222222222222222222222222222.png";
+    let dawn_path = ".nuxie/media/3333333333333333333333333333333333333333333333333333333333333333.png";
+    let dusk_path = ".nuxie/media/4444444444444444444444444444444444444444444444444444444444444444.png";
+    let clip_path = ".nuxie/media/5555555555555555555555555555555555555555555555555555555555555555.mp4";
+    let poster_path = ".nuxie/media/5555555555555555555555555555555555555555555555555555555555555555.mp4.poster.jpg";
+
+    // First resolve step 1 (still) so we get step 2's (depth) resolved downstream recipe.
+    let partial_media = [ResolvedMedia {
+        recipe: &still_recipe,
+        chosen: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        path: still_path,
+        width: 1024,
+        height: 1024,
+        bytes: 4096,
+        poster: None,
+    }];
+    let mid_checked = check_in_with_media(&files, &[], &[], &partial_media, "main")
+        .unwrap_or_else(|r| panic!("partial resolved check failed:\n{}", r.text(&files)));
+    let depth_recipe = mid_checked.media_steps[1].recipe.clone();
+
+    let resolved_media = [
+        partial_media[0],
+        ResolvedMedia {
+            recipe: &depth_recipe,
+            chosen: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            path: depth_path,
+            width: 512,
+            height: 512,
+            bytes: 2048,
+            poster: None,
+        },
+        ResolvedMedia {
+            recipe: &dawn_recipe,
+            chosen: "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            path: dawn_path,
+            width: 512,
+            height: 512,
+            bytes: 2048,
+            poster: None,
+        },
+        ResolvedMedia {
+            recipe: &dusk_recipe,
+            chosen: "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+            path: dusk_path,
+            width: 512,
+            height: 512,
+            bytes: 2048,
+            poster: None,
+        },
+        ResolvedMedia {
+            recipe: &clip_recipe,
+            chosen: "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+            path: clip_path,
+            width: 640,
+            height: 360,
+            bytes: 8192,
+            poster: Some(ResolvedPoster {
+                path: poster_path,
+                width: 640,
+                height: 360,
+                bytes: 1024,
+            }),
+        },
+    ];
+
+    // 2. Fully resolved check + emit registers every `.nuxie/media/*` asset in `scene.assets`
+    //    and binds `ShaderInputImageBase` / `ShaderInputVideoBase` dynamically where needed.
+    let resolved_checked = check_in_with_media(&files, &[], &[], &resolved_media, "main")
+        .unwrap_or_else(|r| panic!("resolved check failed:\n{}", r.text(&files)));
+    let host = emit_for_host(&resolved_checked, &files, &HEADER)
+        .unwrap_or_else(|r| panic!("emit_for_host failed:\n{}", r.text(&files)));
+
+    let pic_paths: Vec<&str> = host
+        .scene
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            SceneAsset::Picture { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    let vid_paths: Vec<&str> = host
+        .scene
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            SceneAsset::Video { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    for expected in [still_path, depth_path, dawn_path, dusk_path, poster_path] {
+        assert!(
+            pic_paths.contains(&expected),
+            "expected resolved media picture `{expected}` in scene.assets: {pic_paths:?}"
+        );
+    }
+    assert!(
+        vid_paths.contains(&clip_path),
+        "expected resolved media video `{clip_path}` in scene.assets: {vid_paths:?}"
+    );
+    assert!(
+        host.plan.tables().binding_targets.iter().any(|t| {
+            t.kind == primer_plan::property::ValueKind::ImageAsset
+                && property_symbol_for_key(t.property) == Some("ShaderInputImageBase::assetIdPropertyKey")
+        }),
+        "expected reactive ImageAsset binding targeting ShaderInputImageBase::assetIdPropertyKey"
+    );
+
+    // 3. Direct `Picture` record (missing `.address`), direct `Video` record, and `Model3D.address`
+    //    are refused cleanly with actionable messages.
+    let bad_picture_main = r#"use harbor_negative from "media"
+use Picture from "nuxie/media"
+use shader from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource negative = harbor_negative()
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home(still=negative.still)
+
+component Home
+  props
+    still: Picture
+  view
+    shader "shaders/sky.wgsl" width=200 height=200 art=still
+"#;
+    let bad_pic_files = [
+        ("main.pr", bad_picture_main),
+        ("media.pr", media_pr),
+        ("shaders/sky.wgsl", sky_wgsl),
+    ];
+    let bad_pic_err = check_in_with_media(&bad_pic_files, &[], &[], &[], "main")
+        .expect_err("bare Picture record in shader texture binding must be refused");
+    assert_eq!(bad_pic_err.refusals[0].id, "canvas.input_value");
+    assert!(
+        bad_pic_err.refusals[0].message.contains("art=still.address"),
+        "expected .address hint, got: {}",
+        bad_pic_err.refusals[0].message
+    );
+
+    let bad_video_main = r#"use promo_clip from "media"
+use Video from "nuxie/media"
+use shader from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource promo = promo_clip()
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home(clip=promo)
+
+component Home
+  props
+    clip: Video
+  view
+    shader "shaders/reel.wgsl" width=200 height=200 reel=clip
+"#;
+    let bad_vid_files = [
+        ("main.pr", bad_video_main),
+        ("media.pr", media_pr),
+        ("shaders/reel.wgsl", reel_wgsl),
+    ];
+    let bad_vid_err = check_in_with_media(&bad_vid_files, &[], &[], &[], "main")
+        .expect_err("bare Video record in shader texture binding must be refused");
+    assert_eq!(bad_vid_err.refusals[0].id, "canvas.input_value");
+    assert!(
+        bad_vid_err.refusals[0].message.contains("reel=clip.address"),
+        "expected .address hint, got: {}",
+        bad_vid_err.refusals[0].message
+    );
+
+    let bad_model_main = r#"use compass_mesh from "media"
+use shader from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource compass = compass_mesh()
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home(mesh=compass.address)
+
+component Home
+  props
+    mesh: string
+  view
+    shader "shaders/sky.wgsl" width=200 height=200 art=mesh
+"#;
+    let bad_model_files = [
+        ("main.pr", bad_model_main),
+        ("media.pr", media_pr),
+        ("shaders/sky.wgsl", sky_wgsl),
+    ];
+    let bad_model_err = check_in_with_media(&bad_model_files, &[], &[], &[], "main")
+        .expect_err("Model3D address in shader texture binding must be refused");
+    assert_eq!(bad_model_err.refusals[0].id, "asset.kind");
 }

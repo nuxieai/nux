@@ -2730,6 +2730,9 @@ impl<'p> Emit<'p> {
                 for (_, picture) in self.m().each(description.shader_images.iter()) {
                     self.picture_listed(&keys, asset_name_key, asset_key, &mut assets, &mut records, picture);
                 }
+                for picture in self.m().each(description.shader_image_choices.iter()) {
+                    self.picture_listed(&keys, asset_name_key, asset_key, &mut assets, &mut records, picture);
+                }
                 for (_, scene3d) in self.m().each(description.scenes3d.iter()) {
                     for picture in self.m().each(scene3d.images.iter()) {
                         self.picture_listed(&keys, asset_name_key, asset_key, &mut assets, &mut records, picture);
@@ -2800,6 +2803,9 @@ impl<'p> Emit<'p> {
                     self.video_listed(&keys, asset_name_key, asset_key, source_key, content_type_key, &mut assets, &mut records, video);
                 }
                 for (_, video) in self.m().each(description.shader_videos.iter()) {
+                    self.video_listed(&keys, asset_name_key, asset_key, source_key, content_type_key, &mut assets, &mut records, video);
+                }
+                for video in self.m().each(description.shader_video_choices.iter()) {
                     self.video_listed(&keys, asset_name_key, asset_key, source_key, content_type_key, &mut assets, &mut records, video);
                 }
             }
@@ -9402,6 +9408,30 @@ impl<'p> Emit<'p> {
                     );
                     writing.drew_shader_image(input_node, picture);
                 }
+                crate::checked::ShaderInputValue::ImageChoices(_, pictures) => {
+                    let input_node = writing.push(
+                        keys.get("ShaderInputImageBase"),
+                        vec![
+                            property(parent_id, V::Uint(shader_node)),
+                            property(name_key, V::String(input.name.text.clone())),
+                        ],
+                    );
+                    for picture in self.m().each(pictures) {
+                        writing.drew_shader_image_choice(picture);
+                    }
+                    self.push_bound(
+                        bound_out,
+                        input.binding_key.as_str(),
+                        (
+                            Target {
+                                local_id: input_node,
+                                property: keys.get("ShaderInputImageBase::assetIdPropertyKey"),
+                                kind: ValueKind::ImageAsset,
+                            },
+                            false,
+                        ),
+                    );
+                }
                 crate::checked::ShaderInputValue::Video(video) => {
                     let input_node = writing.push(
                         keys.get("ShaderInputVideoBase"),
@@ -9411,6 +9441,30 @@ impl<'p> Emit<'p> {
                         ],
                     );
                     writing.drew_shader_video(input_node, video);
+                }
+                crate::checked::ShaderInputValue::VideoChoices(_, videos) => {
+                    let input_node = writing.push(
+                        keys.get("ShaderInputVideoBase"),
+                        vec![
+                            property(parent_id, V::Uint(shader_node)),
+                            property(name_key, V::String(input.name.text.clone())),
+                        ],
+                    );
+                    for video in self.m().each(videos) {
+                        writing.drew_shader_video_choice(video);
+                    }
+                    self.push_bound(
+                        bound_out,
+                        input.binding_key.as_str(),
+                        (
+                            Target {
+                                local_id: input_node,
+                                property: keys.get("ShaderInputVideoBase::assetIdPropertyKey"),
+                                kind: ValueKind::VideoAsset,
+                            },
+                            false,
+                        ),
+                    );
                 }
                 crate::checked::ShaderInputValue::Vec(vals) => {
                     let mut props = vec![

@@ -5105,10 +5105,21 @@ fn attr_uses_device_supports_haptics(attr: &crate::checked::AttributeDecl, devic
 
 fn shader_inputs_use_device_supports_haptics(inputs: &[crate::checked::ShaderInput], device_shape: ShapeId, meter: &Meter) -> bool {
     for input in meter.each(inputs) {
-        if let crate::checked::ShaderInputValue::Value(shown) = &input.value
-            && shown_uses_device_supports_haptics(shown, device_shape, meter)
-        {
-            return true;
+        match &input.value {
+            crate::checked::ShaderInputValue::Value(shown) => {
+                if shown_uses_device_supports_haptics(shown, device_shape, meter) {
+                    return true;
+                }
+            }
+            crate::checked::ShaderInputValue::ImageChoices(expr, _)
+            | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                if expr_uses_device_supports_haptics(expr, device_shape, meter) {
+                    return true;
+                }
+            }
+            crate::checked::ShaderInputValue::Vec(_)
+            | crate::checked::ShaderInputValue::Image(_)
+            | crate::checked::ShaderInputValue::Video(_) => {}
         }
     }
     false

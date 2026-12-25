@@ -1200,7 +1200,17 @@ fn charge_element_clone(meter: &Meter, root: &ElementDecl) -> bool {
                     crate::checked::ShaderInputValue::Value(shown) => charge_shown_clone(meter, shown),
                     crate::checked::ShaderInputValue::Vec(vals) => meter.charge(vals.len().max(1)),
                     crate::checked::ShaderInputValue::Image(pic) => meter.charge(pic.path.len().max(1)),
+                    crate::checked::ShaderInputValue::ImageChoices(expr, pics) => {
+                        charge_expr_clone(meter, expr)
+                            && meter.each(pics).all(|pic| meter.charge(pic.path.len().max(1)))
+                            && !meter.out()
+                    }
                     crate::checked::ShaderInputValue::Video(vid) => meter.charge(vid.path.len().max(1)),
+                    crate::checked::ShaderInputValue::VideoChoices(expr, vids) => {
+                        charge_expr_clone(meter, expr)
+                            && meter.each(vids).all(|vid| meter.charge(vid.path.len().max(1)))
+                            && !meter.out()
+                    }
                 };
                 if !charged {
                     return false;
@@ -1224,7 +1234,17 @@ fn charge_element_clone(meter: &Meter, root: &ElementDecl) -> bool {
                     crate::checked::ShaderInputValue::Value(shown) => charge_shown_clone(meter, shown),
                     crate::checked::ShaderInputValue::Vec(vals) => meter.charge(vals.len().max(1)),
                     crate::checked::ShaderInputValue::Image(pic) => meter.charge(pic.path.len().max(1)),
+                    crate::checked::ShaderInputValue::ImageChoices(expr, pics) => {
+                        charge_expr_clone(meter, expr)
+                            && meter.each(pics).all(|pic| meter.charge(pic.path.len().max(1)))
+                            && !meter.out()
+                    }
                     crate::checked::ShaderInputValue::Video(vid) => meter.charge(vid.path.len().max(1)),
+                    crate::checked::ShaderInputValue::VideoChoices(expr, vids) => {
+                        charge_expr_clone(meter, expr)
+                            && meter.each(vids).all(|vid| meter.charge(vid.path.len().max(1)))
+                            && !meter.out()
+                    }
                 };
                 if !charged {
                     return false;
@@ -1248,7 +1268,17 @@ fn charge_element_clone(meter: &Meter, root: &ElementDecl) -> bool {
                     crate::checked::ShaderInputValue::Value(shown) => charge_shown_clone(meter, shown),
                     crate::checked::ShaderInputValue::Vec(vals) => meter.charge(vals.len().max(1)),
                     crate::checked::ShaderInputValue::Image(pic) => meter.charge(pic.path.len().max(1)),
+                    crate::checked::ShaderInputValue::ImageChoices(expr, pics) => {
+                        charge_expr_clone(meter, expr)
+                            && meter.each(pics).all(|pic| meter.charge(pic.path.len().max(1)))
+                            && !meter.out()
+                    }
                     crate::checked::ShaderInputValue::Video(vid) => meter.charge(vid.path.len().max(1)),
+                    crate::checked::ShaderInputValue::VideoChoices(expr, vids) => {
+                        charge_expr_clone(meter, expr)
+                            && meter.each(vids).all(|vid| meter.charge(vid.path.len().max(1)))
+                            && !meter.out()
+                    }
                 };
                 if !charged {
                     return false;
@@ -2200,8 +2230,15 @@ impl<'a> Capture<'a> {
                 }
             }
             for input in self.meter.each(shader.inputs.iter_mut()) {
-                if let crate::checked::ShaderInputValue::Value(shown) = &mut input.value {
-                    self.rewrite_shown(shown);
+                match &mut input.value {
+                    crate::checked::ShaderInputValue::Value(shown) => self.rewrite_shown(shown),
+                    crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                    | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                        self.rewrite_expr(expr);
+                    }
+                    crate::checked::ShaderInputValue::Vec(_)
+                    | crate::checked::ShaderInputValue::Image(_)
+                    | crate::checked::ShaderInputValue::Video(_) => {}
                 }
             }
         }
@@ -2218,8 +2255,15 @@ impl<'a> Capture<'a> {
                 }
             }
             for input in self.meter.each(effect.inputs.iter_mut()) {
-                if let crate::checked::ShaderInputValue::Value(shown) = &mut input.value {
-                    self.rewrite_shown(shown);
+                match &mut input.value {
+                    crate::checked::ShaderInputValue::Value(shown) => self.rewrite_shown(shown),
+                    crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                    | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                        self.rewrite_expr(expr);
+                    }
+                    crate::checked::ShaderInputValue::Vec(_)
+                    | crate::checked::ShaderInputValue::Image(_)
+                    | crate::checked::ShaderInputValue::Video(_) => {}
                 }
             }
         }
@@ -2230,8 +2274,15 @@ impl<'a> Capture<'a> {
                 }
             }
             for input in self.meter.each(paint.inputs.iter_mut()) {
-                if let crate::checked::ShaderInputValue::Value(shown) = &mut input.value {
-                    self.rewrite_shown(shown);
+                match &mut input.value {
+                    crate::checked::ShaderInputValue::Value(shown) => self.rewrite_shown(shown),
+                    crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                    | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                        self.rewrite_expr(expr);
+                    }
+                    crate::checked::ShaderInputValue::Vec(_)
+                    | crate::checked::ShaderInputValue::Image(_)
+                    | crate::checked::ShaderInputValue::Video(_) => {}
                 }
             }
         }

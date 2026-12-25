@@ -637,16 +637,24 @@ fn worked<'e>(meter: &Meter, tokens: &[TokenDecl], element: &'e ElementDecl, inh
             }
         }
         for input in meter.each(&shader.inputs) {
-            let crate::checked::ShaderInputValue::Value(shown) = &input.value else {
-                continue;
-            };
-            if look::shader_input_fixed(meter, tokens, input, inherits).is_some() {
-                continue;
-            }
-            if input.kind == crate::checked::ShaderInputKind::Color {
-                worked.push((input.binding_key.as_str(), Worked::CanvasColor(shown)));
-            } else if let Shown::Bound(expr) | Shown::Fixed(expr) = shown {
-                worked.push((input.binding_key.as_str(), Worked::Content(expr)));
+            match &input.value {
+                crate::checked::ShaderInputValue::Value(shown) => {
+                    if look::shader_input_fixed(meter, tokens, input, inherits).is_some() {
+                        continue;
+                    }
+                    if input.kind == crate::checked::ShaderInputKind::Color {
+                        worked.push((input.binding_key.as_str(), Worked::CanvasColor(shown)));
+                    } else if let Shown::Bound(expr) | Shown::Fixed(expr) = shown {
+                        worked.push((input.binding_key.as_str(), Worked::Content(expr)));
+                    }
+                }
+                crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                    worked.push((input.binding_key.as_str(), Worked::Content(expr)));
+                }
+                crate::checked::ShaderInputValue::Vec(_)
+                | crate::checked::ShaderInputValue::Image(_)
+                | crate::checked::ShaderInputValue::Video(_) => {}
             }
         }
     }
@@ -663,16 +671,24 @@ fn worked<'e>(meter: &Meter, tokens: &[TokenDecl], element: &'e ElementDecl, inh
             }
         }
         for input in meter.each(&effect.inputs) {
-            let crate::checked::ShaderInputValue::Value(shown) = &input.value else {
-                continue;
-            };
-            if look::shader_input_fixed(meter, tokens, input, inherits).is_some() {
-                continue;
-            }
-            if input.kind == crate::checked::ShaderInputKind::Color {
-                worked.push((input.binding_key.as_str(), Worked::CanvasColor(shown)));
-            } else if let Shown::Bound(expr) | Shown::Fixed(expr) = shown {
-                worked.push((input.binding_key.as_str(), Worked::Content(expr)));
+            match &input.value {
+                crate::checked::ShaderInputValue::Value(shown) => {
+                    if look::shader_input_fixed(meter, tokens, input, inherits).is_some() {
+                        continue;
+                    }
+                    if input.kind == crate::checked::ShaderInputKind::Color {
+                        worked.push((input.binding_key.as_str(), Worked::CanvasColor(shown)));
+                    } else if let Shown::Bound(expr) | Shown::Fixed(expr) = shown {
+                        worked.push((input.binding_key.as_str(), Worked::Content(expr)));
+                    }
+                }
+                crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                    worked.push((input.binding_key.as_str(), Worked::Content(expr)));
+                }
+                crate::checked::ShaderInputValue::Vec(_)
+                | crate::checked::ShaderInputValue::Image(_)
+                | crate::checked::ShaderInputValue::Video(_) => {}
             }
         }
     }
@@ -689,16 +705,24 @@ fn worked<'e>(meter: &Meter, tokens: &[TokenDecl], element: &'e ElementDecl, inh
             }
         }
         for input in meter.each(&paint.inputs) {
-            let crate::checked::ShaderInputValue::Value(shown) = &input.value else {
-                continue;
-            };
-            if look::shader_input_fixed(meter, tokens, input, inherits).is_some() {
-                continue;
-            }
-            if input.kind == crate::checked::ShaderInputKind::Color {
-                worked.push((input.binding_key.as_str(), Worked::CanvasColor(shown)));
-            } else if let Shown::Bound(expr) | Shown::Fixed(expr) = shown {
-                worked.push((input.binding_key.as_str(), Worked::Content(expr)));
+            match &input.value {
+                crate::checked::ShaderInputValue::Value(shown) => {
+                    if look::shader_input_fixed(meter, tokens, input, inherits).is_some() {
+                        continue;
+                    }
+                    if input.kind == crate::checked::ShaderInputKind::Color {
+                        worked.push((input.binding_key.as_str(), Worked::CanvasColor(shown)));
+                    } else if let Shown::Bound(expr) | Shown::Fixed(expr) = shown {
+                        worked.push((input.binding_key.as_str(), Worked::Content(expr)));
+                    }
+                }
+                crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                    worked.push((input.binding_key.as_str(), Worked::Content(expr)));
+                }
+                crate::checked::ShaderInputValue::Vec(_)
+                | crate::checked::ShaderInputValue::Image(_)
+                | crate::checked::ShaderInputValue::Video(_) => {}
             }
         }
     }

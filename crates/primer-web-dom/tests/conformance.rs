@@ -818,6 +818,80 @@ component Home
 }
 
 #[test]
+fn reactive_shader_media_texture_emits_dynamic_input_and_manifests_choices() {
+    let media_pr = r#"use picture, Picture from "nuxie/media"
+
+source server mood_sky(mood: enum<"day", "night">): Picture
+  let sky = picture(model="xai/grok-imagine-image-2.0", prompt=`${mood == "day" ? "day" : "night"}`)
+  sky
+"#;
+    let main_pr = r#"use mood_sky from "media"
+use shader from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state mood: enum<"day", "night"> = "day"
+  resource sky = mood_sky(mood=mood)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action toggle
+    mood = mood == "day" ? "night" : "day"
+
+  view
+    for e in stack(nav) key=e.id
+      Home(art=sky.address, toggle=toggle)
+
+component Home
+  props
+    art: string
+    toggle: action
+
+  view
+    column
+      shader "shaders/sky.wgsl" id="sky_box" width=240 height=120 art=art
+      button id="flip" press=toggle
+        text "Flip"
+"#;
+    let sky_wgsl = r#"
+@group(1) @binding(1) var art: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(art, art_sampler, in.uv).rgb, 1.0);
+}
+"#;
+    let files = [
+        ("main.pr", main_pr),
+        ("media.pr", media_pr),
+        ("shaders/sky.wgsl", sky_wgsl),
+    ];
+    let (plan, _, _) = compile_with_scene_in(&files, &[], &[], "main", &header())
+        .unwrap_or_else(|refused| panic!("compile reactive shader media failed:\n{}", refused.text(&files)));
+    let bundle = compile_plan(&plan).expect("compile reactive shader media bundle");
+    assert!(bundle.manifest.has_canvas_islands);
+    assert!(
+        bundle.manifest.assets.iter().any(|a| a == "media/sky/day/sky")
+            && bundle.manifest.assets.iter().any(|a| a == "media/sky/night/sky"),
+        "expected both reactive media choices in web-dom manifest: {:?}",
+        bundle.manifest.assets
+    );
+    assert!(
+        bundle.module_js.contains("\"art\": () => ("),
+        "expected reactive art getter in web-dom module:\n{}",
+        bundle.module_js
+    );
+}
+
+#[test]
 fn scene3d_emits_canvas_island_with_model3d_material3d_and_trigger_inputs() {
     let holo_wgsl = r#"/// @material3d
 struct Inputs {
