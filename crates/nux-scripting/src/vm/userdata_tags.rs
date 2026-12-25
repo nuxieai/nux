@@ -51,7 +51,7 @@ enum UserdataTag {
     ContourMeasure = 14 + 68,
     PathMeasure = 14 + 69,
 
-    // Batch C: Image, Mesh, Blob & Video (7 types: 84..=90)
+    // Batch C: Image, Mesh, Blob, Video & Audio Processors (13 types: 84..=96)
     Image,
     ImageSampler,
     VertexBuffer,
@@ -59,6 +59,12 @@ enum UserdataTag {
     ImageMeshInstances,
     Blob,
     VideoController,
+    AudioProcessor,
+    AudioRing,
+    AudioSnapshot,
+    AudioBlob,
+    AudioRegionView,
+    AudioRegion,
 
     // Batch D: GPU Canvas ORE (11 types: 101..=111)
     OreCanvas,
@@ -135,6 +141,12 @@ pub(crate) const TRIANGLE_BUFFER: u8 = UserdataTag::TriangleBuffer as u8;
 pub(crate) const IMAGE_MESH_INSTANCES: u8 = UserdataTag::ImageMeshInstances as u8;
 pub(crate) const BLOB: u8 = UserdataTag::Blob as u8;
 pub(crate) const VIDEO_CONTROLLER: u8 = UserdataTag::VideoController as u8;
+pub(crate) const AUDIO_PROCESSOR: u8 = UserdataTag::AudioProcessor as u8;
+pub(crate) const AUDIO_RING: u8 = UserdataTag::AudioRing as u8;
+pub(crate) const AUDIO_SNAPSHOT: u8 = UserdataTag::AudioSnapshot as u8;
+pub(crate) const AUDIO_BLOB: u8 = UserdataTag::AudioBlob as u8;
+pub(crate) const AUDIO_REGION_VIEW: u8 = UserdataTag::AudioRegionView as u8;
+pub(crate) const AUDIO_REGION: u8 = UserdataTag::AudioRegion as u8;
 
 // Batch D: GPU Canvas ORE
 pub(crate) const ORE_CANVAS: u8 = UserdataTag::OreCanvas as u8;

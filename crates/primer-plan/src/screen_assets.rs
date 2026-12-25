@@ -382,7 +382,9 @@ impl Plan {
             let should_mark = match asset {
                 SceneAsset::Picture { .. } => mark_all_pictures,
                 SceneAsset::Video { .. } => mark_all_videos,
-                SceneAsset::Shader { .. } | SceneAsset::Audio { .. } => has_script,
+                SceneAsset::Script { .. } | SceneAsset::Shader { .. } | SceneAsset::Audio { .. } => {
+                    has_script
+                }
                 _ => false,
             };
             if should_mark && let Some(flag) = needed.get_mut(ordinal) {

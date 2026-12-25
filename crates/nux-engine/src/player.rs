@@ -998,6 +998,21 @@ impl EngineFile {
             def.clone()
         };
         let mut scene = Scene::with_size(def.width, def.height);
+        #[cfg(feature = "scripting-luau")]
+        let audio_installer = script_backend
+            .as_ref()
+            .and_then(|backend| backend.audio_processor_installer());
+        #[cfg(feature = "scripting-luau")]
+        let audio_mixer: Arc<dyn crate::audio::ExternalAudioProcessorHost> =
+            if let Some(installer) = audio_installer.as_ref() {
+                scene.scene3d.set_audio_installer(Rc::clone(installer));
+                installer.mixer()
+            } else {
+                Arc::new(crate::audio::NoopAudioProcessorHost)
+            };
+        #[cfg(not(feature = "scripting-luau"))]
+        let audio_mixer: Arc<dyn crate::audio::ExternalAudioProcessorHost> =
+            Arc::new(crate::audio::NoopAudioProcessorHost);
         if let Some(backend) = script_backend {
             scene.scripts.set_external_backend(backend);
             scene.scripts.sync_interactive_flags(&mut scene.tree);
@@ -1010,9 +1025,15 @@ impl EngineFile {
             Rc::clone(&synced_models3d_revision),
         ));
         let assets_for_subscenes = Rc::clone(&self.assets);
+        #[cfg(feature = "scripting-luau")]
+        let audio_installer_for_subscenes = audio_installer.clone();
         scene
             .scripts
             .set_scene_initializer(Rc::new(move |sub_scene| {
+                #[cfg(feature = "scripting-luau")]
+                if let Some(installer) = audio_installer_for_subscenes.as_ref() {
+                    sub_scene.scene3d.set_audio_installer(Rc::clone(installer));
+                }
                 let sub_synced_asset_rev = Rc::new(Cell::new(0u64));
                 let sub_synced_models3d_rev = Rc::new(Cell::new(0u64));
                 sub_scene.set_lazy_model3d_sync(make_lazy_model3d_sync(
@@ -1041,6 +1062,7 @@ impl EngineFile {
         Ok(EnginePlayer {
             id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed),
             scene,
+            audio_mixer,
             assets: Rc::clone(&self.assets),
             synced_asset_revision,
             synced_models3d_revision,
@@ -1310,6 +1332,7 @@ pub trait EngineDriver {
 pub struct EnginePlayer {
     id: u64,
     pub scene: Scene,
+    audio_mixer: Arc<dyn crate::audio::ExternalAudioProcessorHost>,
     assets: Rc<RefCell<EngineAssetStore>>,
     synced_asset_revision: Rc<Cell<u64>>,
     synced_models3d_revision: Rc<Cell<u64>>,
@@ -1327,11 +1350,23 @@ pub struct EnginePlayer {
     recorded_batches_overflowed: bool,
 }
 
+impl Drop for EnginePlayer {
+    fn drop(&mut self) {
+        self.audio_mixer.stop_all();
+    }
+}
+
 impl EnginePlayer {
     /// Process-unique identifier for this live [`EnginePlayer`] instance.
     #[inline]
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Thread-safe handle to this player's host-pull Luau audio processor mixer.
+    #[inline]
+    pub fn audio_processor_mixer(&self) -> Arc<dyn crate::audio::ExternalAudioProcessorHost> {
+        Arc::clone(&self.audio_mixer)
     }
 
     /// Pull late-arriving assets and re-solve dirty layout/transforms without

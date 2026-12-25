@@ -2948,6 +2948,22 @@ impl<'p> Emit<'p> {
         for board in self.m().each(boards.iter().map(|(board, _)| board)) {
             for description in self.m().each(board.descriptions()) {
                 for (_, canvas) in self.m().each(description.canvases.iter()) {
+                    for proc_path in self.m().each(canvas.audio_processors.iter()) {
+                        self.meter.charge(assets.len());
+                        let shown = |asset: &SceneAsset| matches!(asset, SceneAsset::Script { path } if path == proc_path);
+                        if !assets.iter().any(shown) { // unmetered: charged above, one for each asset
+                            let position = assets.len();
+                            self.meter.charge(proc_path.len());
+                            assets.push(SceneAsset::Script { path: proc_path.clone() });
+                            records.push(RuntimeObjectRecord {
+                                type_key: keys.get("ScriptAssetBase"),
+                                properties: vec![
+                                    property(asset_name_key, V::String(proc_path.clone())),
+                                    property(asset_key, V::Uint(u32::try_from(position).unwrap_or(u32::MAX))),
+                                ],
+                            });
+                        }
+                    }
                     self.meter.charge(assets.len());
                     let shown = |asset: &SceneAsset| matches!(asset, SceneAsset::Script { path } if *path == canvas.script);
                     if !assets.iter().any(shown) { // unmetered: charged above, one for each asset
@@ -2964,6 +2980,22 @@ impl<'p> Emit<'p> {
                     }
                 }
                 for (_, scene3d) in self.m().each(description.scenes3d.iter()) {
+                    for proc_path in self.m().each(scene3d.audio_processors.iter()) {
+                        self.meter.charge(assets.len());
+                        let shown = |asset: &SceneAsset| matches!(asset, SceneAsset::Script { path } if path == proc_path);
+                        if !assets.iter().any(shown) { // unmetered: charged above, one for each asset
+                            let position = assets.len();
+                            self.meter.charge(proc_path.len());
+                            assets.push(SceneAsset::Script { path: proc_path.clone() });
+                            records.push(RuntimeObjectRecord {
+                                type_key: keys.get("ScriptAssetBase"),
+                                properties: vec![
+                                    property(asset_name_key, V::String(proc_path.clone())),
+                                    property(asset_key, V::Uint(u32::try_from(position).unwrap_or(u32::MAX))),
+                                ],
+                            });
+                        }
+                    }
                     self.meter.charge(assets.len());
                     let shown = |asset: &SceneAsset| matches!(asset, SceneAsset::Script { path } if *path == scene3d.script);
                     if !assets.iter().any(shown) { // unmetered: charged above, one for each asset

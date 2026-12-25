@@ -67,7 +67,8 @@ pub use engine_host::{EngineScriptBackend, EngineScriptHost};
 
 #[cfg(feature = "luau-host")]
 pub use vm::{
-    BytecodeValidationError, DecodedImageRgba, ScriptImageDecodeHandle, ScriptImageDecoder,
+    AudioProcessorFormat, AudioProcessorHandle, AudioProcessorMixer, BytecodeValidationError,
+    DecodedImageRgba, ScriptImageDecodeHandle, ScriptImageDecoder,
     validate_executable_luau_bytecode,
 };
 

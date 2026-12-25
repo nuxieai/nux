@@ -54,6 +54,8 @@ pub(crate) enum ScriptProblem {
     ReservedInput { span: Span, name: String },
     /// A `:shader(...)` call computes its shader path instead of writing plain quotes.
     ComputedShader { span: Span },
+    /// An `Audio.start(...)` call computes its processor path instead of writing plain quotes.
+    ComputedAudioProcessor { span: Span },
     /// A `context:emit(...)` call does not pass a plain literal event name.
     ComputedEmit { span: Span },
 }
@@ -67,9 +69,11 @@ pub(crate) struct ScriptAnalysis {
     pub(crate) events: Vec<Scene3dDeclaredEvent>,
     event_index: HashMap<String, usize>,
     pub(crate) shaders: Vec<ShaderCall>,
+    pub(crate) audio_processors: Vec<AssetCall>,
     pub(crate) emits: Vec<EmitCall>,
     pub(crate) has_haptics: bool,
     pub(crate) unique_shaders: Arc<[String]>,
+    pub(crate) unique_audio_processors: Arc<[String]>,
     pub(crate) problems: Vec<ScriptProblem>,
     pub(crate) inputs_known: bool,
 }
@@ -144,6 +148,8 @@ pub(crate) enum Scene3dProblem {
     ReservedName { span: Span, name: String },
     /// A `:model` / `:material` / `:image` / `:audio` call does not pass a plain literal path.
     ComputedAsset { span: Span, kind: &'static str },
+    /// An `Audio.start(...)` call does not pass a plain literal processor path.
+    ComputedAudioProcessor { span: Span },
     /// An `:emit(...)` call does not pass a plain literal event name.
     ComputedEmit { span: Span },
 }
@@ -160,6 +166,7 @@ pub(crate) struct Scene3dAnalysis {
     pub(crate) materials: Vec<AssetCall>,
     pub(crate) images: Vec<AssetCall>,
     pub(crate) audio: Vec<AssetCall>,
+    pub(crate) audio_processors: Vec<AssetCall>,
     pub(crate) emits: Vec<EmitCall>,
     pub(crate) has_haptics: bool,
     pub(crate) material_sets: Vec<MaterialSetCall>,
@@ -167,6 +174,7 @@ pub(crate) struct Scene3dAnalysis {
     pub(crate) unique_materials: Arc<[String]>,
     pub(crate) unique_images: Arc<[String]>,
     pub(crate) unique_audio: Arc<[String]>,
+    pub(crate) unique_audio_processors: Arc<[String]>,
     pub(crate) problems: Vec<Scene3dProblem>,
     pub(crate) contract_known: bool,
 }
@@ -326,6 +334,14 @@ pub(crate) fn read(source: &str, meter: &Meter) -> ScriptAnalysis {
     if meter.out() {
         return ScriptAnalysis::default();
     }
+    let (audio_calls, computed_audio) = scan_audio_processor_starts(source, &lines, &tokens, meter);
+    if meter.out() {
+        return ScriptAnalysis::default();
+    }
+    out.audio_processors = audio_calls;
+    for span in computed_audio {
+        out.problems.push(ScriptProblem::ComputedAudioProcessor { span });
+    }
     scan_canvas_emits(source, &lines, &tokens, factory_info, meter, &mut out);
     if meter.out() {
         return ScriptAnalysis::default();
@@ -349,6 +365,10 @@ pub(crate) fn read(source: &str, meter: &Meter) -> ScriptAnalysis {
         }
     }
     out.unique_shaders = Arc::from(unique_shaders);
+    out.unique_audio_processors = dedup_asset_calls(&out.audio_processors, meter);
+    if meter.out() {
+        return ScriptAnalysis::default();
+    }
     out
 }
 
@@ -378,6 +398,14 @@ pub(crate) fn read_scene3d(source: &str, meter: &Meter) -> Scene3dAnalysis {
     if meter.out() {
         return Scene3dAnalysis::default();
     }
+    let (audio_calls, computed_audio) = scan_audio_processor_starts(source, &lines, &tokens, meter);
+    if meter.out() {
+        return Scene3dAnalysis::default();
+    }
+    out.audio_processors = audio_calls;
+    for span in computed_audio {
+        out.problems.push(Scene3dProblem::ComputedAudioProcessor { span });
+    }
     out.contract_known = !out.problems.iter().any(|problem| {
         meter.charge(1);
         matches!(problem, Scene3dProblem::NotScene3d { .. } | Scene3dProblem::BadTypeAlias { .. })
@@ -401,7 +429,166 @@ pub(crate) fn read_scene3d(source: &str, meter: &Meter) -> Scene3dAnalysis {
     if meter.out() {
         return Scene3dAnalysis::default();
     }
+    out.unique_audio_processors = dedup_asset_calls(&out.audio_processors, meter);
+    if meter.out() {
+        return Scene3dAnalysis::default();
+    }
     out
+}
+
+/// Scans an audio processor `.luau` file for static `require("...")` module
+/// dependencies, returning `(static_requires, computed_require_spans)`.
+pub(crate) fn read_audio_processor_requires(
+    source: &str,
+    meter: &Meter,
+) -> (Vec<AssetCall>, Vec<Span>) {
+    meter.charge(1);
+    if meter.out() {
+        return (Vec::new(), Vec::new());
+    }
+    let lines = LineIndex::of(source, meter);
+    if meter.out() {
+        return (Vec::new(), Vec::new());
+    }
+    let tokens = lex(source, meter);
+    if meter.out() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut requires = Vec::new();
+    let mut computed = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        meter.charge(1);
+        if meter.out() {
+            return (Vec::new(), Vec::new());
+        }
+        if is_ident(tokens.get(i), "require")
+            && !is_member_name(&tokens, i)
+            && !is_ident(i.checked_sub(1).and_then(|p| tokens.get(p)), "function")
+        {
+            let call_idx = i.saturating_add(1);
+            match tokens.get(call_idx) {
+                Some(tok) if is_punct(Some(tok), '(') => {
+                    if let Some(close) = matching_close(&tokens, call_idx, '(', ')', meter) {
+                        let args = tokens.get(call_idx.saturating_add(1)..close).unwrap_or(&[]);
+                        match args {
+                            [Tok { kind: TokKind::String(path), start, end }] if !path.is_empty() => {
+                                requires.push(AssetCall {
+                                    path: path.clone(),
+                                    span: lines.span(source, *start, *end),
+                                });
+                            }
+                            _ => {
+                                let span = match (args.first(), args.last()) {
+                                    (Some(a), Some(b)) => lines.span(source, a.start, b.end),
+                                    _ => {
+                                        let close_end = tokens.get(close).map_or(tok.end, |t| t.end);
+                                        lines.span(source, tok.start, close_end)
+                                    }
+                                };
+                                computed.push(span);
+                            }
+                        }
+                        i = close.saturating_add(1);
+                        continue;
+                    }
+                    if meter.out() {
+                        return (Vec::new(), Vec::new());
+                    }
+                }
+                Some(Tok { kind: TokKind::String(path), start, end }) if !path.is_empty() => {
+                    requires.push(AssetCall {
+                        path: path.clone(),
+                        span: lines.span(source, *start, *end),
+                    });
+                    i = call_idx.saturating_add(1);
+                    continue;
+                }
+                Some(Tok { kind: TokKind::Interpolated, start, end }) => {
+                    computed.push(lines.span(source, *start, *end));
+                    i = call_idx.saturating_add(1);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    (requires, computed)
+}
+
+fn scan_audio_processor_starts(
+    source: &str,
+    lines: &LineIndex,
+    tokens: &[Tok],
+    meter: &Meter,
+) -> (Vec<AssetCall>, Vec<Span>) {
+    let mut calls = Vec::new();
+    let mut computed = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        meter.charge(1);
+        if meter.out() {
+            return (Vec::new(), Vec::new());
+        }
+        if is_ident(tokens.get(i), "Audio")
+            && !is_member_name(tokens, i)
+            && !is_ident(i.checked_sub(1).and_then(|p| tokens.get(p)), "function")
+            && is_punct(tokens.get(i.saturating_add(1)), '.')
+            && is_ident(tokens.get(i.saturating_add(2)), "start")
+        {
+            let call_idx = i.saturating_add(3);
+            match tokens.get(call_idx) {
+                Some(tok) if is_punct(Some(tok), '(') => {
+                    if let Some(close) = matching_close(tokens, call_idx, '(', ')', meter) {
+                        let first = first_call_arg(tokens, call_idx.saturating_add(1), close, meter);
+                        if meter.out() {
+                            return (Vec::new(), Vec::new());
+                        }
+                        match first {
+                            [Tok { kind: TokKind::String(path), start, end }] if !path.is_empty() => {
+                                calls.push(AssetCall {
+                                    path: path.clone(),
+                                    span: lines.span(source, *start, *end),
+                                });
+                            }
+                            _ => {
+                                let span = match (first.first(), first.last()) {
+                                    (Some(a), Some(b)) => lines.span(source, a.start, b.end),
+                                    _ => {
+                                        let close_end = tokens.get(close).map_or(tok.end, |t| t.end);
+                                        lines.span(source, tok.start, close_end)
+                                    }
+                                };
+                                computed.push(span);
+                            }
+                        }
+                        i = close.saturating_add(1);
+                        continue;
+                    }
+                    if meter.out() {
+                        return (Vec::new(), Vec::new());
+                    }
+                }
+                Some(Tok { kind: TokKind::String(path), start, end }) if !path.is_empty() => {
+                    calls.push(AssetCall {
+                        path: path.clone(),
+                        span: lines.span(source, *start, *end),
+                    });
+                    i = call_idx.saturating_add(1);
+                    continue;
+                }
+                Some(Tok { kind: TokKind::Interpolated, start, end }) => {
+                    computed.push(lines.span(source, *start, *end));
+                    i = call_idx.saturating_add(1);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    (calls, computed)
 }
 
 fn dedup_asset_calls(calls: &[AssetCall], meter: &Meter) -> Arc<[String]> {
@@ -4777,6 +4964,9 @@ fn scene3d_inspection_problems(s3: &Scene3dAnalysis) -> Vec<(u32, String)> {
             Scene3dProblem::ComputedAsset { span, kind } => {
                 (span.start.line, format!("`:{kind}(...)` must receive a plain quoted path"))
             }
+            Scene3dProblem::ComputedAudioProcessor { span } => {
+                (span.start.line, "`Audio.start(...)` must receive a plain quoted processor path".to_owned())
+            }
             Scene3dProblem::ComputedEmit { span } => {
                 (span.start.line, "`:emit(...)` must receive a plain quoted event name".to_owned())
             }
@@ -4857,6 +5047,9 @@ pub fn inspect(source: &str) -> LuauScriptInspection {
             }
             ScriptProblem::ComputedShader { span } => {
                 (span.start.line, "`:shader(...)` must receive a plain quoted path".to_owned())
+            }
+            ScriptProblem::ComputedAudioProcessor { span } => {
+                (span.start.line, "`Audio.start(...)` must receive a plain quoted processor path".to_owned())
             }
             ScriptProblem::ComputedEmit { span } => {
                 (span.start.line, "`:emit(...)` must receive a plain quoted event name".to_owned())
@@ -6304,5 +6497,109 @@ end
             !s3d_unrelated.has_haptics,
             "unrelated fake:haptic or scene:stopHaptics alone must not set has_haptics"
         );
+    }
+
+    #[test]
+    fn scans_audio_processor_starts_and_requires_in_canvas_and_scene3d() {
+        let canvas_src = r#"
+type Inputs = {}
+return function(): Node<Inputs>
+    return {
+        init = function(self)
+            -- Audio.start("ignored/comment.luau")
+            local _ = "Audio.start('ignored/string.luau')"
+            self.synth = Audio.start("audio/bowl.luau", { freq = 432 })
+            self.pad = Audio.start "audio/pad.luau"
+            return true
+        end,
+        draw = function(self, _r) end,
+    }
+end
+"#;
+        let meter = Meter::new(500_000);
+        let canvas = read(canvas_src, &meter);
+        assert!(canvas.problems.is_empty(), "unexpected canvas problems: {:?}", canvas.problems);
+        assert_eq!(
+            canvas.unique_audio_processors.as_ref(),
+            &["audio/bowl.luau".to_owned(), "audio/pad.luau".to_owned()]
+        );
+
+        let scene3d_src = r#"
+type Inputs = {}
+return function(scene: Scene3D<Inputs>)
+    return {
+        init = function(self)
+            self.bowl = Audio.start("audio/bowl.luau", { freq = 528 })
+        end,
+    }
+end
+"#;
+        let s3d = analyze_scene3d(scene3d_src);
+        assert!(s3d.problems.is_empty(), "unexpected scene3d problems: {:?}", s3d.problems);
+        assert_eq!(s3d.unique_audio_processors.as_ref(), &["audio/bowl.luau".to_owned()]);
+
+        let computed_canvas = read(
+            r#"
+type Inputs = {}
+return function(): Node<Inputs>
+    return {
+        init = function(self)
+            local name = "audio/bowl.luau"
+            self.synth = Audio.start(name, { freq = 440 })
+            return true
+        end,
+        draw = function(self, _r) end,
+    }
+end
+"#,
+            &Meter::new(500_000),
+        );
+        assert!(
+            computed_canvas
+                .problems
+                .iter()
+                .any(|p| matches!(p, ScriptProblem::ComputedAudioProcessor { .. })),
+            "computed Audio.start(name) must be refused on canvas: {:?}",
+            computed_canvas.problems
+        );
+
+        let computed_s3d = analyze_scene3d(
+            r#"
+type Inputs = {}
+return function(scene: Scene3D<Inputs>)
+    return {
+        init = function(self)
+            local p = "audio/bowl.luau"
+            self.synth = Audio.start(p)
+        end,
+    }
+end
+"#,
+        );
+        assert!(
+            computed_s3d
+                .problems
+                .iter()
+                .any(|p| matches!(p, Scene3dProblem::ComputedAudioProcessor { .. })),
+            "computed Audio.start(p) must be refused on scene3d: {:?}",
+            computed_s3d.problems
+        );
+
+        let proc_src = r#"
+local dsp = require("audio/dsp.luau")
+local env = require "audio/env.luau"
+local dyn = require(module_name)
+return {
+    process = function(self, out, frames)
+        local _ = dsp
+        local _ = env
+        local _ = dyn
+    end,
+}
+"#;
+        let (reqs, computed_reqs) = read_audio_processor_requires(proc_src, &Meter::new(500_000));
+        let req_paths: Vec<&str> = reqs.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(req_paths, vec!["audio/dsp.luau", "audio/env.luau"]);
+        assert_eq!(computed_reqs.len(), 1, "expected 1 computed require span");
     }
 }

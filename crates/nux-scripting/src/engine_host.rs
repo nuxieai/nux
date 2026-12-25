@@ -8,8 +8,116 @@ use std::sync::Arc;
 
 use nux_render_api::{Factory, GpuCanvasShaderProvenance};
 
+use crate::vm::luau_audio_processor_engine::{AudioProcessorMixer, ProcessorFormat};
 use crate::vm::{ScriptExecutionLimits, ScriptVm};
 use crate::{ScriptError, ScriptInstance, ScriptViewModel};
+
+impl nux_engine::ExternalAudioProcessorHost for AudioProcessorMixer {
+    fn active_lane_count(&self) -> usize {
+        AudioProcessorMixer::active_lane_count(self)
+    }
+
+    fn render_interleaved(
+        &self,
+        out: &mut [f32],
+        frames: usize,
+        channels: usize,
+        sample_rate: u32,
+    ) -> usize {
+        AudioProcessorMixer::render_interleaved(self, out, frames, channels, sample_rate)
+    }
+
+    fn render_planar(
+        &self,
+        channels: &mut [&mut [f32]],
+        frames: usize,
+        sample_rate: u32,
+    ) -> usize {
+        AudioProcessorMixer::render_planar(self, channels, frames, sample_rate)
+    }
+
+    fn configure_format(&self, sample_rate: u32, channels: u32, max_frames: u32) {
+        AudioProcessorMixer::configure_format(self, sample_rate, channels, max_frames);
+    }
+
+    fn set_offline(&self, enabled: bool, sample_rate: u32, channels: u32, max_frames: u32) {
+        AudioProcessorMixer::set_offline(
+            self,
+            enabled,
+            ProcessorFormat {
+                sample_rate,
+                channels,
+                max_frames,
+            },
+        );
+    }
+
+    fn set_offline_frame(&self, frame: u64) {
+        AudioProcessorMixer::set_offline_frame(self, frame);
+    }
+
+    fn stop_all(&self) {
+        AudioProcessorMixer::stop_all(self);
+    }
+}
+
+struct Scene3dAudioScopeImpl {
+    owner: crate::vm::lua_audio_processors::ProcessorOwner,
+    budget: Arc<crate::vm::luau_audio_shared::SharedBudget>,
+    mixer: Arc<AudioProcessorMixer>,
+}
+
+impl nux_engine::Scene3dAudioScope for Scene3dAudioScopeImpl {
+    fn poll(&mut self) {
+        let _ = self.owner.poll_standalone();
+        self.mixer.drain_retired();
+    }
+
+    fn dispose(&mut self) {
+        self.owner.dispose();
+        self.budget.close();
+        self.mixer.drain_retired();
+    }
+}
+
+struct EngineAudioProcessorInstaller {
+    modules: Rc<RefCell<BTreeMap<String, Arc<[u8]>>>>,
+    mixer: Arc<AudioProcessorMixer>,
+    memory_limit: usize,
+}
+
+impl nux_engine::ExternalAudioProcessorInstaller for EngineAudioProcessorInstaller {
+    fn register_module(&self, name: &str, raw_bytecode: &[u8]) {
+        if name.is_empty() || raw_bytecode.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.modules.try_borrow_mut() {
+            map.insert(name.to_owned(), Arc::from(raw_bytecode));
+        }
+    }
+
+    fn install_on_scene3d_vm(
+        &self,
+        vm: &mut nux_luau_vm::Vm,
+    ) -> std::result::Result<Box<dyn nux_engine::Scene3dAudioScope>, nux_engine::ScriptError> {
+        let (owner, budget) = crate::vm::lua_audio_processors::install_audio_global_for_scene3d(
+            vm,
+            Rc::clone(&self.modules),
+            Arc::clone(&self.mixer),
+            self.memory_limit,
+        )
+        .map_err(|e| nux_engine::ScriptError::VmInit(e.to_string()))?;
+        Ok(Box::new(Scene3dAudioScopeImpl {
+            owner,
+            budget,
+            mixer: Arc::clone(&self.mixer),
+        }))
+    }
+
+    fn mixer(&self) -> Arc<dyn nux_engine::ExternalAudioProcessorHost> {
+        Arc::clone(&self.mixer) as Arc<dyn nux_engine::ExternalAudioProcessorHost>
+    }
+}
 
 #[cfg(any(feature = "apple-authored-msl", feature = "android-authored-wgsl"))]
 #[allow(unsafe_code)]
@@ -130,6 +238,7 @@ pub struct EngineScriptHost {
     shaders: StringSlotMap<(Vec<u8>, Option<GpuCanvasShaderProvenance>)>,
     programs: StringSlotMap<crate::vm::ScriptProgram>,
     pending_scripts: StringSlotMap<Vec<u8>>,
+    audio_processor_modules: Rc<RefCell<BTreeMap<String, Arc<[u8]>>>>,
 }
 
 struct ActiveDrawContextGuard {
@@ -158,6 +267,20 @@ impl EngineScriptHost {
             shaders: StringSlotMap::new(),
             programs: StringSlotMap::new(),
             pending_scripts: StringSlotMap::new(),
+            audio_processor_modules: Rc::new(RefCell::new(BTreeMap::new())),
+        }
+    }
+
+    fn record_audio_processor_module(&self, name: &str, raw_bytecode: &[u8]) {
+        if name.is_empty() || raw_bytecode.is_empty() {
+            return;
+        }
+        let arc: Arc<[u8]> = Arc::from(raw_bytecode);
+        if let Ok(mut map) = self.audio_processor_modules.try_borrow_mut() {
+            map.insert(name.to_owned(), Arc::clone(&arc));
+        }
+        if let Some(vm) = self.vm.as_ref() {
+            let _ = vm.register_audio_processor_module(name, &arc);
         }
     }
 
@@ -289,6 +412,11 @@ impl EngineScriptHost {
         for (shader_name, (shader_bytes, provenance)) in self.shaders.iter() {
             vm.upsert_gpu_canvas_shader_asset(shader_name, shader_bytes, provenance.clone())?;
         }
+        if let Ok(audio_modules) = self.audio_processor_modules.try_borrow() {
+            for (module_name, raw_bytecode) in audio_modules.iter() {
+                let _ = vm.register_audio_processor_module(module_name, raw_bytecode);
+            }
+        }
         self.bound_render_context = Some(candidate);
         self.vm = Some(Rc::new(vm));
         Ok(())
@@ -352,6 +480,7 @@ impl EngineScriptHost {
         let candidate_context = self.validate_render_factory(factory)?;
         let summary = nux_engine::scene3d::Scene3dTable::inspect_enveloped_script_bytecode(bytes)
             .map_err(|e| ScriptError::new(format!("ScriptAsset '{name}': {e}")))?;
+        let raw_bytecode = nux_engine::scene3d::Scene3dTable::decode_script_bytecode_slice(bytes);
 
         // 1. Pure factory closure (`return function(...) ... end`) that fits
         //    within the hardened VM load-heap ceiling without import-keyed
@@ -365,6 +494,7 @@ impl EngineScriptHost {
             self.bound_render_context = Some(candidate_context);
             self.programs.remove(name);
             self.pending_scripts.insert(name.to_owned(), bytes.to_vec());
+            self.record_audio_processor_module(name, raw_bytecode);
             return Ok(());
         }
 
@@ -383,8 +513,38 @@ impl EngineScriptHost {
                 // Proven to fail in `<canvas>` `ScriptVm` (unconditional 3D global
                 // indexing at module load); do not enqueue for canvas compilation.
                 self.pending_scripts.remove(name);
+                self.record_audio_processor_module(name, raw_bytecode);
                 return Ok(());
             }
+        }
+
+        // 2b. Standalone audio processor modules (`{ process = fn, init = fn? }`
+        //     without `draw`) and pure utility modules (`require`-able tables)
+        //     are validated in an isolated processor sandbox without booting
+        //     the `<canvas>` `ScriptVm`.
+        let audio_probe = {
+            let existing = self
+                .audio_processor_modules
+                .try_borrow()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            crate::vm::luau_audio_processor_engine::probe_module_bytecode(
+                name,
+                raw_bytecode,
+                &existing,
+            )
+        };
+        if matches!(
+            audio_probe,
+            crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::AudioProcessor
+                | crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::UtilityTable
+                | crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::UnresolvedDependency
+        ) {
+            self.bound_render_context = Some(candidate_context);
+            self.programs.remove(name);
+            self.pending_scripts.remove(name);
+            self.record_audio_processor_module(name, raw_bytecode);
+            return Ok(());
         }
 
         // 3. Non-trivial module scope (or fallback after Scene3D validation failed):
@@ -401,6 +561,7 @@ impl EngineScriptHost {
                 self.bound_render_context = Some(candidate_context);
                 self.pending_scripts.remove(name);
                 self.programs.insert(name.to_owned(), program);
+                self.record_audio_processor_module(name, raw_bytecode);
                 Ok(())
             }
             Err(err) => {
@@ -412,6 +573,7 @@ impl EngineScriptHost {
                     self.bound_render_context = Some(candidate_context);
                     self.programs.remove(name);
                     self.pending_scripts.remove(name);
+                    self.record_audio_processor_module(name, raw_bytecode);
                     Ok(())
                 } else {
                     Err(err)
@@ -432,6 +594,7 @@ impl Default for EngineScriptHost {
 pub struct EngineScriptBackend {
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
+    audio_mixer: Arc<AudioProcessorMixer>,
 }
 
 enum ActiveFactoryContext {
@@ -466,11 +629,53 @@ impl EngineScriptBackend {
         host: Rc<RefCell<EngineScriptHost>>,
         factory: Rc<RefCell<Box<dyn Factory>>>,
     ) -> Self {
-        Self { host, factory }
+        Self::new_with_audio_mixer(host, factory, Arc::new(AudioProcessorMixer::new()))
+    }
+
+    pub fn new_with_audio_mixer(
+        host: Rc<RefCell<EngineScriptHost>>,
+        factory: Rc<RefCell<Box<dyn Factory>>>,
+        audio_mixer: Arc<AudioProcessorMixer>,
+    ) -> Self {
+        Self {
+            host,
+            factory,
+            audio_mixer,
+        }
+    }
+
+    /// Return the per-player host-pull Luau audio processor mixer bound to this backend.
+    pub fn audio_mixer(&self) -> Arc<AudioProcessorMixer> {
+        Arc::clone(&self.audio_mixer)
     }
 }
 
 impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
+    fn audio_processor_installer(
+        &self,
+    ) -> Option<Rc<dyn nux_engine::ExternalAudioProcessorInstaller>> {
+        let (modules, memory_limit) = {
+            let host = self.host.borrow();
+            (
+                Rc::clone(&host.audio_processor_modules),
+                host.execution_limits.max_memory_bytes(),
+            )
+        };
+        Some(Rc::new(EngineAudioProcessorInstaller {
+            modules,
+            mixer: Arc::clone(&self.audio_mixer),
+            memory_limit,
+        }))
+    }
+
+    fn poll_audio(&mut self) {
+        if let Ok(host) = self.host.try_borrow()
+            && let Some(vm) = host.vm.as_ref()
+        {
+            let _ = vm.poll_audio_processors();
+        }
+        self.audio_mixer.drain_retired();
+    }
     fn instantiate(
         &mut self,
         asset_id: u32,
@@ -530,6 +735,7 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
             }
         };
         let mut script_host = crate::NoopScriptHost;
+        let _audio_scope = vm.enter_audio_mixer_scope(Arc::clone(&self.audio_mixer));
         // Release `self.factory` before invoking Luau so nested `Input<Component>`
         // artboards that instantiate child scripts never re-borrow `self.factory`.
         let inner = match resolve_active_factory_context(&self.host, &self.factory)? {
@@ -559,6 +765,7 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
             protocol,
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
+            audio_mixer: Arc::clone(&self.audio_mixer),
             pixel_ratio,
             nested_haptics: Rc::new(RefCell::new(NestedArtboardHaptics::new())),
         }))
@@ -797,8 +1004,16 @@ struct EngineScriptInstanceAdapter {
     protocol: nux_engine::ScriptProtocol,
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
+    audio_mixer: Arc<AudioProcessorMixer>,
     pixel_ratio: f32,
     nested_haptics: Rc<RefCell<NestedArtboardHaptics>>,
+}
+
+impl EngineScriptInstanceAdapter {
+    fn enter_audio_mixer_scope(&self) -> Option<crate::vm::lua_audio_processors::AudioMixerScope> {
+        let vm = self.host.try_borrow().ok()?.vm.as_ref().map(Rc::clone)?;
+        Some(vm.enter_audio_mixer_scope(Arc::clone(&self.audio_mixer)))
+    }
 }
 
 fn convert_script_haptic_request(
@@ -881,6 +1096,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
                     tpl,
                     Rc::clone(&self.host),
                     Rc::clone(&self.factory),
+                    Arc::clone(&self.audio_mixer),
                     init,
                     self.pixel_ratio,
                     Rc::clone(&self.nested_haptics),
@@ -903,6 +1119,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
     }
 
     fn call_trigger(&mut self, name: &str) {
+        let _audio_scope = self.enter_audio_mixer_scope();
         let mut host = crate::NoopScriptHost;
         let _ = self.inner.call_input_trigger(name, &mut host);
     }
@@ -915,6 +1132,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         {
             return Ok(true);
         }
+        let _audio_scope = self.enter_audio_mixer_scope();
         let mut host = crate::NoopScriptHost;
         // Release `self.factory` before invoking `init(self, context)` so scripts
         // calling `self.card:instance()` on a nested `Input<Component>` canvas do not
@@ -941,6 +1159,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         {
             return Ok(false);
         }
+        let _audio_scope = self.enter_audio_mixer_scope();
         let mut host = crate::NoopScriptHost;
         self.inner
             .call_advance_truthy(dt, &mut host)
@@ -948,6 +1167,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
     }
 
     fn evaluate_condition(&mut self) -> std::result::Result<bool, nux_engine::ScriptError> {
+        let _audio_scope = self.enter_audio_mixer_scope();
         let mut host = crate::NoopScriptHost;
         match self
             .inner
@@ -966,6 +1186,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         &mut self,
         factor: f32,
     ) -> std::result::Result<f32, nux_engine::ScriptError> {
+        let _audio_scope = self.enter_audio_mixer_scope();
         let mut host = crate::NoopScriptHost;
         match self.inner.call_interpolator(
             crate::ScriptInterpolatorMethod::Interpolate,
@@ -991,6 +1212,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         max_w: f32,
         max_h: f32,
     ) -> std::result::Result<(f32, f32), nux_engine::ScriptError> {
+        let _audio_scope = self.enter_audio_mixer_scope();
         let mut host = crate::NoopScriptHost;
         self.inner
             .call_layout_measure(max_w, max_h, &mut host)
@@ -1000,6 +1222,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
 
     fn resize(&mut self, width: f32, height: f32) {
         self.inner.set_context_size(width, height);
+        let _audio_scope = self.enter_audio_mixer_scope();
         let mut host = crate::NoopScriptHost;
         if self.protocol == nux_engine::ScriptProtocol::Layout {
             let args = [
@@ -1134,6 +1357,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
             nux_engine::ScriptPointerPhase::Up => crate::ScriptMethod::PointerUp,
             nux_engine::ScriptPointerPhase::Cancel => crate::ScriptMethod::PointerCancel,
         };
+        let _audio_scope = self.enter_audio_mixer_scope();
         let mut host = crate::NoopScriptHost;
         match self
             .inner
@@ -1148,6 +1372,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
     }
 
     fn pointer_wheel(&mut self, local_x: f32, local_y: f32, dx: f32, dy: f32) -> (bool, bool) {
+        let _audio_scope = self.enter_audio_mixer_scope();
         let mut host = crate::NoopScriptHost;
         let event = nux_kernels::scroll_event::ScrollEvent {
             delta: nux_kernels::math::vec2d::Vec2D::new(dx, dy),
@@ -1174,6 +1399,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         {
             return;
         }
+        let _audio_scope = self.enter_audio_mixer_scope();
         let _draw_ctx_guard = self
             .host
             .borrow()
@@ -1321,16 +1547,19 @@ struct EngineScriptArtboard {
     template: nux_engine::ScriptArtboardTemplate,
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
+    audio_mixer: Arc<AudioProcessorMixer>,
     scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
     inner: Rc<NestedArtboardInner>,
     frame_origin: bool,
 }
 
 impl EngineScriptArtboard {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         template: nux_engine::ScriptArtboardTemplate,
         host: Rc<RefCell<EngineScriptHost>>,
         factory: Rc<RefCell<Box<dyn Factory>>>,
+        audio_mixer: Arc<AudioProcessorMixer>,
         scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
         pixel_ratio: f32,
         sink: Rc<RefCell<NestedArtboardHaptics>>,
@@ -1340,12 +1569,16 @@ impl EngineScriptArtboard {
         let mut scene = nux_engine::Scene::with_size(template.width, template.height);
         scene.haptics.set_forward_all_stops(true);
         scene.set_pixel_ratio(pixel_ratio);
-        scene
-            .scripts
-            .set_external_backend(Box::new(EngineScriptBackend::new(
-                Rc::clone(&host),
-                Rc::clone(&factory),
-            )));
+        let backend = EngineScriptBackend::new_with_audio_mixer(
+            Rc::clone(&host),
+            Rc::clone(&factory),
+            Arc::clone(&audio_mixer),
+        );
+        if let Some(installer) = nux_engine::ExternalScriptBackend::audio_processor_installer(&backend)
+        {
+            scene.scene3d.set_audio_installer(installer);
+        }
+        scene.scripts.set_external_backend(Box::new(backend));
         if let Some(init) = scene_init.as_ref() {
             init(&mut scene);
             scene.scripts.set_scene_initializer(Rc::clone(init));
@@ -1367,6 +1600,7 @@ impl EngineScriptArtboard {
             template,
             host,
             factory,
+            audio_mixer,
             scene_init,
             inner: Rc::new(NestedArtboardInner {
                 scope_id,
@@ -1384,6 +1618,7 @@ impl crate::ScriptArtboard for EngineScriptArtboard {
             template: self.template.clone(),
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
+            audio_mixer: Arc::clone(&self.audio_mixer),
             scene_init: self.scene_init.clone(),
             inner: Rc::clone(&self.inner),
             frame_origin: self.frame_origin,
@@ -1457,6 +1692,7 @@ impl crate::ScriptArtboard for EngineScriptArtboard {
             self.template.clone(),
             Rc::clone(&self.host),
             Rc::clone(&self.factory),
+            Arc::clone(&self.audio_mixer),
             self.scene_init.clone(),
             dpr,
             Rc::clone(&self.inner.sink),

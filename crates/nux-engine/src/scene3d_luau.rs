@@ -196,9 +196,34 @@ struct Scene3dMetatables {
     audio_mt: Table,
 }
 
+/// RAII wrapper ensuring `<scene3d>` Luau audio processors stop immediately
+/// on early initialization errors, controller failure, unmount, or drop.
+struct Scene3dAudioScopeGuard(Option<Box<dyn crate::audio::Scene3dAudioScope>>);
+
+impl Scene3dAudioScopeGuard {
+    fn poll(&mut self) {
+        if let Some(scope) = self.0.as_mut() {
+            scope.poll();
+        }
+    }
+
+    fn dispose(&mut self) {
+        if let Some(mut scope) = self.0.take() {
+            scope.dispose();
+        }
+    }
+}
+
+impl Drop for Scene3dAudioScopeGuard {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
 /// Live Luau VM state owned by one `<scene3d>` entry.
 pub(super) struct Scene3dVmState {
     vm: Vm,
+    audio_scope: Scene3dAudioScopeGuard,
     step_counter: Rc<Cell<u64>>,
     step_budget: Rc<Cell<u64>>,
     self_table: Table,
@@ -377,6 +402,7 @@ impl Scene3dVmState {
         world: Rc<RefCell<Scene3dWorld>>,
         step_budget: Rc<Cell<u64>>,
         deterministic_seed: Option<u64>,
+        audio_installer: Option<&Rc<dyn crate::audio::ExternalAudioProcessorInstaller>>,
     ) -> Result<Self, ScriptError> {
         let mut limits = hardened_luau_limits();
         if let Some(seed) = deterministic_seed {
@@ -420,6 +446,10 @@ impl Scene3dVmState {
 
         let mts = build_metatables(&mut vm, &world)?;
         install_globals(&mut vm)?;
+        let audio_scope = match audio_installer {
+            Some(installer) => Scene3dAudioScopeGuard(Some(installer.install_on_scene3d_vm(&mut vm)?)),
+            None => Scene3dAudioScopeGuard(None),
+        };
         let camera_table = build_camera_table(&mut vm)?;
         let scene_table = build_scene_table(&mut vm, &camera_table)?;
 
@@ -481,6 +511,7 @@ impl Scene3dVmState {
 
         Ok(Self {
             vm,
+            audio_scope,
             step_counter,
             step_budget,
             self_table,
@@ -502,6 +533,14 @@ impl Scene3dVmState {
 
     pub(super) fn has_resize(&self) -> bool {
         self.resize.is_some()
+    }
+
+    pub(super) fn poll_audio(&mut self) {
+        self.audio_scope.poll();
+    }
+
+    pub(super) fn dispose_audio(&mut self) {
+        self.audio_scope.dispose();
     }
 
     fn map_err(&self, err: nux_luau_vm::Error) -> ScriptError {
@@ -5640,6 +5679,7 @@ mod host_binding_tests {
             &slot_videos,
             Rc::clone(&world),
             Rc::new(Cell::new(1_000_000)),
+            None,
             None,
         )
         .expect("scene3d host binding test script must succeed");

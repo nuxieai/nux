@@ -301,6 +301,20 @@ pub trait ExternalScriptBackend {
         inst.set_context_size(width, height);
         Ok(inst)
     }
+
+    /// Optional per-player Luau audio processor installer shared with `<scene3d>`
+    /// and exposed to hosts via [`crate::player::EnginePlayer::audio_processor_mixer`].
+    #[cfg(feature = "scripting-luau")]
+    fn audio_processor_installer(
+        &self,
+    ) -> Option<Rc<dyn crate::audio::ExternalAudioProcessorInstaller>> {
+        None
+    }
+
+    /// Poll main-thread audio processor notifications, failure states, and
+    /// retired processor VM drops (called once per scene advance even when no
+    /// `<canvas>` script defines an `advance` callback).
+    fn poll_audio(&mut self) {}
 }
 
 struct ScriptAsset {
@@ -2111,7 +2125,12 @@ impl ScriptTable {
     /// Zero cost when `scripts.is_empty()`.
     pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> ScriptAdvanceStats {
         self.release_sleeping_captures(tree);
-        if self.scripts.is_empty() || self.external_backend.is_none() {
+        if let Some(backend) = self.external_backend.as_mut() {
+            backend.poll_audio();
+        } else {
+            return ScriptAdvanceStats::default();
+        }
+        if self.scripts.is_empty() {
             return ScriptAdvanceStats::default();
         }
         let mut stats = ScriptAdvanceStats::default();

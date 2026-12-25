@@ -5514,7 +5514,7 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                     return true;
                 }
             }
-            if let Some(crate::checked::Canvas { script: _, shaders: _, inputs, events, has_haptics: _ }) = canvas {
+            if let Some(crate::checked::Canvas { script: _, shaders: _, audio_processors: _, inputs, events, has_haptics: _ }) = canvas {
                 for input in meter.each(inputs) {
                     if let crate::checked::CanvasInputValue::Value(shown) = &input.value
                         && shown_uses_device_supports_haptics(shown, device_shape, meter)
@@ -5605,6 +5605,7 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                     materials: _,
                     images: _,
                     audio: _,
+                    audio_processors: _,
                     paused,
                     time_scale,
                     environment,

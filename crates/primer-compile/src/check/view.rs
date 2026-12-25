@@ -3573,6 +3573,7 @@ impl<'a> Checker<'a> {
             Canvas {
                 script: loaded.script,
                 shaders: Arc::clone(&loaded.analysis.unique_shaders),
+                audio_processors: loaded.audio_processors,
                 inputs: canvas_inputs,
                 events,
                 has_haptics: loaded.analysis.has_haptics,
@@ -3707,6 +3708,7 @@ impl<'a> Checker<'a> {
                 materials: Arc::clone(&loaded.cached.materials),
                 images: loaded.cached.images.clone(),
                 audio: Arc::clone(&loaded.cached.audio),
+                audio_processors: Arc::clone(&loaded.cached.audio_processors),
                 has_haptics: loaded.cached.analysis.has_haptics,
             })
         });
@@ -4822,18 +4824,19 @@ impl<'a> Checker<'a> {
             self.shown_paths.insert(path.clone());
             self.shown_bytes = together;
         }
-        let analysis = self.analyze_script(script_file)?;
+        let cached = self.analyze_script(script_file)?;
         Some(CanvasLoaded {
             script: path.clone(),
-            analysis,
+            analysis: Rc::clone(&cached.analysis),
+            audio_processors: Arc::clone(&cached.audio_processors),
         })
     }
 
     /// Analyzes a `.luau` script file once, reporting its script-level problems
-    /// and checking every literal `context:shader("...")` file reference on the
-    /// script's own lines. Shares the result via `Rc` across all referencing
-    /// canvases.
-    fn analyze_script(&mut self, script_file: usize) -> Option<Rc<crate::luau::ScriptAnalysis>> {
+    /// and checking every literal `context:shader("...")` and
+    /// `Audio.start("...")` file reference on the script's own lines. Shares
+    /// the result via `Rc` across all referencing canvases.
+    fn analyze_script(&mut self, script_file: usize) -> Option<Rc<CachedCanvasScript>> {
         if let Some(cached) = self.analyzed_scripts.get(&script_file) {
             return cached.as_ref().map(Rc::clone);
         }
@@ -4877,6 +4880,10 @@ impl<'a> Checker<'a> {
                 }
                 crate::luau::ScriptProblem::ComputedShader { span } => {
                     let message = "this `context:shader(...)` call does not pass a plain quoted shader path".to_owned();
+                    self.refuse(script_file, *span, ids::CANVAS_SHADER_PATH, message, ids::CANVAS_SHADER_PATH.remedy());
+                }
+                crate::luau::ScriptProblem::ComputedAudioProcessor { span } => {
+                    let message = "this `Audio.start(...)` call does not pass a plain quoted `.luau` audio processor path".to_owned();
                     self.refuse(script_file, *span, ids::CANVAS_SHADER_PATH, message, ids::CANVAS_SHADER_PATH.remedy());
                 }
                 crate::luau::ScriptProblem::ComputedEmit { span } => {
@@ -4952,12 +4959,137 @@ impl<'a> Checker<'a> {
                 self.shown_bytes = together;
             }
         }
+        let audio_processors = self.validate_audio_processors(script_file, &analysis.audio_processors);
         if self.meter.out() {
             return None;
         }
-        let shared = Rc::new(analysis);
+        let shared = Rc::new(CachedCanvasScript {
+            analysis: Rc::new(analysis),
+            audio_processors,
+        });
         self.analyzed_scripts.insert(script_file, Some(Rc::clone(&shared)));
         Some(shared)
+    }
+
+    /// Validates static `Audio.start("...")` processor scripts and their
+    /// transitive static `require("...")` `.luau` helper modules, emitting
+    /// unique script paths in post-order (dependencies before dependents) so
+    /// hosts register helpers before processors.
+    fn validate_audio_processors(
+        &mut self,
+        caller_file: usize,
+        calls: &[crate::luau::AssetCall],
+    ) -> Arc<[String]> {
+        if calls.is_empty() {
+            return Arc::from([]);
+        }
+        let mut visiting: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut emitted: Vec<String> = Vec::new();
+        for call in self.meter.each(calls) {
+            self.resolve_audio_processor_script(
+                caller_file,
+                call.span,
+                &call.path,
+                &mut visiting,
+                &mut visited,
+                &mut emitted,
+            );
+            if self.meter.out() {
+                return Arc::from([]);
+            }
+        }
+        Arc::from(emitted)
+    }
+
+    fn resolve_audio_processor_script(
+        &mut self,
+        caller_file: usize,
+        span: Span,
+        path: &str,
+        visiting: &mut Vec<String>,
+        visited: &mut HashSet<String>,
+        emitted: &mut Vec<String>,
+    ) {
+        self.meter.charge(1);
+        if self.meter.out() {
+            return;
+        }
+        if visited.contains(path) || visiting.iter().any(|p| p == path) {
+            return;
+        }
+        let Some(&proc_file) = self.script_files.get(path) else {
+            let rows = self.assets;
+            self.meter.charge(path.len().saturating_mul(usize::try_from(usize::BITS.saturating_sub(rows.len().leading_zeros())).unwrap_or(usize::MAX)));
+            let found = rows.partition_point(|row| row.path < path);
+            if rows.get(found).is_some_and(|row| row.path == path) {
+                let message = format!("`{path}` is not a `.luau` script file");
+                self.refuse(caller_file, span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                return;
+            }
+            let said = format!("no `.luau` script file in the folder is `{path}`");
+            let pick = self.pick(path, |visit| {
+                for info in &self.files { // unmetered: each charged by the visit
+                    if info.script {
+                        visit(info.path, What::Word("a `.luau` script in the folder"));
+                    }
+                }
+            });
+            let fix = ids::ASSET_MISSING.remedy();
+            match pick {
+                Pick::One(name, _) => {
+                    let write = words::quoted(name).map(|text| Edit { at: span, text });
+                    let message = format!("{said}; `{name}` is a script in the folder");
+                    self.raise(Raised { write, ..Raised::new(caller_file, span, ids::ASSET_MISSING, message, fix) });
+                }
+                Pick::Many(one, two, count) => {
+                    let message = match count.saturating_sub(2) {
+                        0 => format!("{said}; `{one}` and `{two}` are each spelled near it"),
+                        more => format!("{said}; `{one}`, `{two}` and {more} more are each spelled near it"),
+                    };
+                    self.refuse(caller_file, span, ids::ASSET_MISSING, message, fix);
+                }
+                Pick::Nothing => self.refuse(caller_file, span, ids::ASSET_MISSING, said, fix),
+            }
+            return;
+        };
+        let Some(info) = self.files.get(proc_file) else { return };
+        if info.unread {
+            return;
+        }
+        let proc_bytes = u64::try_from(info.text.len()).unwrap_or(u64::MAX);
+        let proc_text = info.text;
+        if !self.count_shown_asset_bytes(caller_file, span, path, proc_bytes) {
+            return;
+        }
+        visiting.push(path.to_owned());
+        let (requires, computed_requires) = crate::luau::read_audio_processor_requires(proc_text, self.meter);
+        if self.meter.out() {
+            visiting.pop();
+            return;
+        }
+        for req_span in computed_requires {
+            let message = "this `require(...)` call in an audio processor does not pass a plain quoted `.luau` script path".to_owned();
+            self.refuse(proc_file, req_span, ids::CANVAS_SHADER_PATH, message, ids::CANVAS_SHADER_PATH.remedy());
+        }
+        for req in self.meter.each(&requires) {
+            self.resolve_audio_processor_script(
+                proc_file,
+                req.span,
+                &req.path,
+                visiting,
+                visited,
+                emitted,
+            );
+            if self.meter.out() {
+                visiting.pop();
+                return;
+            }
+        }
+        visiting.pop();
+        if visited.insert(path.to_owned()) {
+            emitted.push(path.to_owned());
+        }
     }
 
     /// Checks one input attribute written on a `canvas` against its declared
@@ -5490,6 +5622,10 @@ impl<'a> Checker<'a> {
                     let message = format!("this `scene:{kind}(...)` call does not pass a plain quoted asset path");
                     self.refuse(script_file, *span, ids::SCENE3D_ASSET_PATH, message, ids::SCENE3D_ASSET_PATH.remedy());
                 }
+                crate::luau::Scene3dProblem::ComputedAudioProcessor { span } => {
+                    let message = "this `Audio.start(...)` call does not pass a plain quoted `.luau` audio processor path".to_owned();
+                    self.refuse(script_file, *span, ids::SCENE3D_ASSET_PATH, message, ids::SCENE3D_ASSET_PATH.remedy());
+                }
                 crate::luau::Scene3dProblem::ComputedEmit { span } => {
                     let message = "this `scene:emit(...)` call does not pass a plain quoted event name".to_owned();
                     self.refuse(script_file, *span, ids::SCENE3D_EVENT_NAME, message, ids::SCENE3D_EVENT_NAME.remedy());
@@ -5632,6 +5768,7 @@ impl<'a> Checker<'a> {
             }
         }
 
+        let audio_processors = self.validate_audio_processors(script_file, &analysis.audio_processors);
         if self.meter.out() {
             return None;
         }
@@ -5641,6 +5778,7 @@ impl<'a> Checker<'a> {
             materials: materials.into(),
             images,
             audio: audio.into(),
+            audio_processors,
         });
         self.analyzed_scene3d_scripts.insert(script_file, Some(Rc::clone(&shared)));
         Some(shared)
@@ -9157,11 +9295,19 @@ fn goes_on(role: &str) -> String {
     }
 }
 
+/// Cached analysis and validated audio processor script dependencies for one
+/// `canvas` `.luau` script file.
+pub(super) struct CachedCanvasScript {
+    analysis: Rc<crate::luau::ScriptAnalysis>,
+    audio_processors: Arc<[String]>,
+}
+
 /// The loaded script analysis for one `canvas` element, sharing the cached
 /// [`ScriptAnalysis`] by `Rc`.
 struct CanvasLoaded {
     script: String,
     analysis: Rc<crate::luau::ScriptAnalysis>,
+    audio_processors: Arc<[String]>,
 }
 
 /// Cached analysis and validated static asset lists for one `scene3d` `.luau`
@@ -9172,6 +9318,7 @@ pub(super) struct CachedScene3dScript {
     materials: Arc<[String]>,
     images: Vec<Picture>,
     audio: Arc<[String]>,
+    audio_processors: Arc<[String]>,
 }
 
 /// The loaded script analysis for one `scene3d` element.

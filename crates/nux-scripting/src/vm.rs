@@ -44,13 +44,20 @@ mod upstream_scripting_gpu_target;
 mod upstream_scripting_module_bound_test;
 
 mod lua_artboards;
+pub(crate) mod lua_audio_processors;
 mod lua_mat2d;
 mod lua_paint;
 mod lua_path;
 mod lua_renderer;
 mod lua_renderer_library;
 pub(crate) mod lua_video;
+pub(crate) mod luau_audio_processor_engine;
+pub(crate) mod luau_audio_shared;
 mod non_finite;
+pub use luau_audio_processor_engine::{
+    AudioProcessorMixer, ProcessorFormat as AudioProcessorFormat,
+    ProcessorHandle as AudioProcessorHandle,
+};
 use nux_kernels::engine_now_micros;
 mod resource_limits;
 pub(crate) mod userdata_tags;
@@ -1150,6 +1157,9 @@ mod lifecycle_tests {
         vm.lua
             .load(
                 r#"
+                assert(table.isfrozen(Audio), "Audio must be frozen")
+                assert(table.isfrozen(Audio.Region), "Audio.Region subtable must be frozen")
+                assert(not pcall(function() Audio.Region.create = function() end end))
                 assert(table.isfrozen(Vector), "Vector must be frozen")
                 assert(not pcall(function() Vector.xy = function() end end))
                 local v = Vector.xy(1, 2)
@@ -1203,6 +1213,11 @@ mod lifecycle_tests {
             "unsigned payload must be rejected when RequireVerified is active"
         );
         assert!(
+            vm.register_audio_processor_module("raw_audio", &bytecode)
+                .is_err(),
+            "raw unsigned audio processor bytecode must be rejected when RequireVerified is active"
+        );
+        assert!(
             vm.load_script_asset_payload("bad_sig", &bad_signed_payload)
                 .is_err(),
             "bad signature must be rejected when RequireVerified is active"
@@ -1245,6 +1260,10 @@ mod lifecycle_tests {
             !batch[0].completed && batch[0].error.is_some(),
             "register_script_assets must reject raw unverified bytecode when RequireVerified is active"
         );
+        assert!(
+            lua_audio_processors::module_bytecode(vm_ctor.lua(), "batch_unsigned").is_none(),
+            "rejected batch script must not be retained for audio processors"
+        );
 
         let bad_sig = [0xCDu8; crate::envelope::SIGNATURE_SIZE];
         let bad_batch = vm_ctor.register_signed_script_assets(&[SignedScriptAssetRegistration {
@@ -1283,6 +1302,11 @@ mod lifecycle_tests {
             signed_batch[0].completed && signed_batch[0].error.is_none(),
             "signed utility module must register under RequireVerified: {:?}",
             signed_batch[0].error
+        );
+        assert_eq!(
+            lua_audio_processors::module_bytecode(vm_ctor.lua(), "batch_signed_util").as_deref(),
+            Some(bytecode.as_slice()),
+            "verified utility module must be retained for audio processors"
         );
         assert!(
             signed_batch[1].completed
@@ -1334,6 +1358,55 @@ mod lifecycle_tests {
         assert!(
             !cached_bad_batch[0].completed && cached_bad_batch[0].error.is_some(),
             "register_signed_script_assets must reject forged resubmission of a cached name under RequireVerified"
+        );
+
+        // Isolated audio-processor payload registration must verify signatures
+        // under RequireVerified without executing top-level code on the main VM.
+        let main_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let main_ran_hook = Arc::clone(&main_ran);
+        vm_ctor.lua().globals().set(
+            "mark_main_executed",
+            vm_ctor.lua().create_function(move |_, ()| {
+                main_ran_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })?,
+        )?;
+        let isolated_bytecode = crate::luau::compile(b"mark_main_executed(); return {}")?;
+        let mut isolated_unsigned = vec![0u8];
+        isolated_unsigned.extend_from_slice(&isolated_bytecode);
+        let mut isolated_bad = vec![0x80u8];
+        isolated_bad.extend_from_slice(&bad_sig);
+        isolated_bad.extend_from_slice(&isolated_bytecode);
+        let mut isolated_signed = vec![0x80u8];
+        isolated_signed.extend_from_slice(&expected_sig);
+        isolated_signed.extend_from_slice(&isolated_bytecode);
+
+        assert!(
+            vm_ctor
+                .register_audio_processor_payload("iso_unsigned", &isolated_unsigned)
+                .is_err(),
+            "register_audio_processor_payload must reject unsigned payloads under RequireVerified"
+        );
+        assert!(
+            vm_ctor
+                .register_audio_processor_payload("iso_bad", &isolated_bad)
+                .is_err(),
+            "register_audio_processor_payload must reject forged signatures under RequireVerified"
+        );
+        vm_ctor.register_audio_processor_payload("iso_signed", &isolated_signed)?;
+        assert_eq!(
+            lua_audio_processors::module_bytecode(vm_ctor.lua(), "iso_signed").as_deref(),
+            Some(isolated_bytecode.as_slice()),
+            "verified isolated audio payload must be stored for processor VMs"
+        );
+        assert!(
+            !main_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "register_audio_processor_payload must not execute module code on the main VM"
+        );
+        vm_ctor.register_module("iso_main_control", &isolated_signed)?;
+        assert!(
+            main_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "control check: ordinary register_module runs top-level code on the main VM"
         );
 
         // Oversized payloads must be rejected by `max_bytecode_bytes` before
@@ -1441,6 +1514,9 @@ mod lifecycle_tests {
             ("image", |vm| {
                 lua_image_decode::install(&vm.lua);
                 Ok(())
+            }),
+            ("audio", |vm| {
+                lua_audio_processors::install_audio_global(&vm.lua)
             }),
             ("property", |vm| {
                 view_model::install_property_binding_support(&vm.lua)
@@ -1747,7 +1823,7 @@ impl LuaScriptInstance {
             resource_limits: resource_limits::ResourceLimitTracker::default(),
             gpu_canvas_context: None,
             logging: LoggingScriptingContext::default(),
-            property_listener_owner: ScriptedPropertyListenerOwner,
+            property_listener_owner: ScriptedPropertyListenerOwner::default(),
             pointer_modifiers: 0,
         }
     }
@@ -1867,6 +1943,7 @@ impl LuaScriptInstance {
         if let Some(table) = &self.table {
             let lua = table.lua();
             nested = script_running(&lua);
+            lua_audio_processors::poll(&lua);
         }
         self.reset_execution_budget_if_outer(nested);
     }
@@ -2110,6 +2187,9 @@ impl LuaScriptInstance {
     }
 
     fn release_failed_user_init(&mut self) {
+        // Processor playback must stop immediately when this attempt fails,
+        // even when upstream property cleanup is retained until object disposal.
+        self.property_listener_owner.audio_processors.dispose();
         // tryUserInit releases self/context and detaches the VM, but leaves
         // tracked properties on the actual ScriptedObject until its teardown.
         let owner = std::mem::take(&mut self.property_listener_owner);
@@ -2322,6 +2402,12 @@ impl LuaScriptInstance {
 impl Default for ScriptVm {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for ScriptVm {
+    fn drop(&mut self) {
+        lua_audio_processors::shutdown(&self.lua);
     }
 }
 
@@ -2738,11 +2824,13 @@ impl ScriptVm {
     /// Boot a VM with the Luau standard libraries open.
     pub fn new() -> Self {
         let lua = Lua::new();
+        lua_audio_processors::set_memory_limit(&lua, SCRIPT_VM_MEMORY_LIMIT_BYTES);
         let view_model_frame_context = ScriptViewModelFrameContext::default();
         lua.set_app_data(view_model_frame_context.clone());
         let pixel_ratio = ScriptPixelRatio(Rc::new(Cell::new(1.0)));
         lua.set_app_data(pixel_ratio.clone());
         let _ = lua.with_vm(|vm| {
+            vm.set_app_data(view_model_frame_context.clone());
             vm.set_app_data(pixel_ratio.clone());
             Ok(())
         });
@@ -2902,6 +2990,7 @@ impl ScriptVm {
         limits.validate()?;
         let mut vm = Self::new();
         vm.lua.set_memory_limit(limits.max_memory_bytes())?;
+        lua_audio_processors::set_memory_limit(&vm.lua, limits.max_memory_bytes());
         host_memory_budget::HostMemoryBudget::install(&vm.lua, limits.max_host_memory_bytes())?;
         let budget = ScriptExecutionBudget {
             remaining: Rc::new(Cell::new(limits.max_interrupts_per_callback())),
@@ -2930,6 +3019,7 @@ impl ScriptVm {
         if !nested {
             self.module_execution_timing.budget_exceeded.set(false);
         }
+        lua_audio_processors::poll(&self.lua);
         if nested {
             return;
         }
@@ -3273,6 +3363,7 @@ impl ScriptVm {
         lua_promise::install_promise_globals(&self.lua)?;
         lua_image_decode::install(&self.lua);
         self.image_decode_absent.set(false);
+        lua_audio_processors::install_audio_global(&self.lua)?;
         view_model::install_property_binding_support(&self.lua)?;
 
         // Apply the host's initial sequence before sandboxing or importing scripts.
@@ -3295,6 +3386,91 @@ impl ScriptVm {
         view_model::install_data_global(&self.lua, &self.view_models)?;
         self.rive_globals_installed.set(true);
         Ok(())
+    }
+
+    /// Return the real-time-safe host-pull [`AudioProcessorMixer`] bound to this VM.
+    pub fn audio_processor_mixer(&self) -> Arc<AudioProcessorMixer> {
+        lua_audio_processors::mixer_for_lua(&self.lua)
+    }
+
+    /// Bind an explicit [`AudioProcessorMixer`] (e.g. a per-player mixer shared
+    /// with `<scene3d>`) to this VM.
+    pub fn set_audio_processor_mixer(&self, mixer: Arc<AudioProcessorMixer>) {
+        lua_audio_processors::set_mixer_for_lua(&self.lua, mixer);
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn enter_audio_mixer_scope(
+        &self,
+        mixer: Arc<AudioProcessorMixer>,
+    ) -> lua_audio_processors::AudioMixerScope {
+        lua_audio_processors::AudioMixerScope::enter(&self.lua, mixer)
+    }
+
+    /// Poll and deliver audio processor logs/failures on the main thread.
+    pub fn poll_audio_processors(&self) -> bool {
+        lua_audio_processors::poll(&self.lua)
+    }
+
+    /// Set the host's block deadline multiplier for subsequently started audio
+    /// processors. Defaults to two; zero disables block deadlines. Offline mode always uses zero.
+    pub fn set_audio_processor_hard_blocks(&self, blocks: u32) {
+        lua_audio_processors::set_hard_blocks(&self.lua, blocks);
+    }
+
+    /// Configure the process-wide offline processor mode. Values of zero are
+    /// clamped to one. Both enabling and disabling reset the offline clock.
+    pub fn set_audio_render_offline(enabled: bool, format: AudioProcessorFormat) {
+        luau_audio_processor_engine::set_render_offline(enabled, format);
+    }
+
+    pub fn audio_render_offline() -> bool {
+        luau_audio_processor_engine::render_offline()
+    }
+
+    /// Publish the frame reached after the host has pulled every offline lane.
+    pub fn set_audio_offline_frame(frame: u64) {
+        luau_audio_processor_engine::set_offline_frame(frame);
+    }
+
+    /// Return (frame, sample rate) only while process-wide offline rendering is enabled.
+    pub fn audio_offline_clock() -> Option<(u64, u32)> {
+        luau_audio_processor_engine::offline_clock()
+    }
+
+    /// Snapshot owned audio lanes for host inspection and offline rendering.
+    pub fn audio_processors(&self) -> Vec<AudioProcessorHandle> {
+        lua_audio_processors::processors(&self.lua)
+    }
+
+    /// Register a precompiled module for isolated audio-processor execution.
+    /// No code executes here and no main-VM values cross into the processor VM.
+    pub fn register_audio_processor_module(&self, name: &str, bytecode: &[u8]) -> Result<()> {
+        self.install_rive_globals()?;
+        self.require_unsigned_bytecode_allowed("audio module", name)?;
+        validate_luau_bytecode(bytecode).map_err(|error| {
+            Error::runtime(format!(
+                "audio module '{name}': malformed Luau bytecode: {error}"
+            ))
+        })?;
+        self.modules_admitted.set(true);
+        lua_audio_processors::register_module(&self.lua, name, Arc::from(bytecode))
+    }
+
+    /// Register a raw `ScriptAsset` signed-content payload for isolated
+    /// audio-processor execution without executing it on the main VM.
+    pub fn register_audio_processor_payload(&self, name: &str, payload: &[u8]) -> Result<()> {
+        self.install_rive_globals()?;
+        let envelope = SignedContent::parse(payload)
+            .map_err(|error| Error::runtime(format!("audio module '{name}': {error}")))?;
+        self.verify_module_trust_policy(name, envelope.content, envelope.signature)?;
+        validate_luau_bytecode(envelope.content).map_err(|error| {
+            Error::runtime(format!(
+                "audio module '{name}': malformed Luau bytecode: {error}"
+            ))
+        })?;
+        self.modules_admitted.set(true);
+        lua_audio_processors::register_module(&self.lua, name, Arc::from(envelope.content))
     }
 
     #[cfg(all(test, feature = "compiler"))]
@@ -3620,7 +3796,11 @@ impl ScriptVm {
         let chunk = self.load_script_asset_payload(name, payload)?;
         self.reset_execution_budget();
         let result = self.execute_module(name, chunk)?;
-        self.cache_registered_module(name, result)
+        let result = self.cache_registered_module(name, result)?;
+        let envelope = SignedContent::parse(payload)
+            .map_err(|error| Error::runtime(format!("ScriptAsset '{name}': {error}")))?;
+        lua_audio_processors::register_module(&self.lua, name, Arc::from(envelope.content))?;
+        Ok(result)
     }
 
     fn cache_registered_module(&self, name: &str, result: Value) -> Result<Value> {
@@ -3838,12 +4018,15 @@ impl RuntimeScriptingVm for ScriptVm {
 
     fn clear_cached_module(&self, name: &str) -> Option<Box<dyn std::any::Any>> {
         let value = self.set_registered_module(name, Value::Nil).ok()?;
-        Some(Box::new(value))
+        let processor_bytecode = lua_audio_processors::replace_module(&self.lua, name, None);
+        Some(Box::new((value, processor_bytecode)))
     }
 
     fn restore_cached_module(&self, name: &str, previous: Box<dyn std::any::Any>) {
-        if let Ok(previous) = previous.downcast::<Value>() {
-            let _ = self.set_registered_module(name, *previous);
+        if let Ok(previous) = previous.downcast::<(Value, Option<Arc<[u8]>>)>() {
+            let (value, processor_bytecode) = *previous;
+            let _ = self.set_registered_module(name, value);
+            let _ = lua_audio_processors::replace_module(&self.lua, name, processor_bytecode);
         }
     }
 
@@ -3933,16 +4116,20 @@ impl RuntimeScriptingVm for ScriptVm {
     }
 
     fn has_pending_async_work(&self) -> bool {
+        if lua_audio_processors::has_pending_work(&self.lua) {
+            return true;
+        }
         self.image_decode_registry()
             .is_some_and(|registry| lua_image_decode::registry_has_pending_work(registry))
     }
 
     fn poll_async_work(&self) -> std::result::Result<bool, ScriptError> {
+        let audio = lua_audio_processors::poll(&self.lua);
         let Some(registry) = self.image_decode_registry().cloned() else {
-            return Ok(false);
+            return Ok(audio);
         };
         match lua_image_decode::poll_registry_completed(&self.lua, registry, usize::MAX) {
-            Ok(settled) => Ok(settled),
+            Ok(settled) => Ok(settled || audio),
             Err(error) => {
                 self.logging.log_error(&error);
                 Err(self.script_error(error))
@@ -3956,11 +4143,12 @@ impl RuntimeScriptingVm for ScriptVm {
     }
 
     fn poll_next_async_work(&self) -> std::result::Result<bool, ScriptError> {
+        let audio = lua_audio_processors::poll(&self.lua);
         let Some(registry) = self.image_decode_registry().cloned() else {
-            return Ok(false);
+            return Ok(audio);
         };
         match lua_image_decode::poll_registry_completed(&self.lua, registry, 1) {
-            Ok(settled) => Ok(settled),
+            Ok(settled) => Ok(settled || audio),
             Err(error) => {
                 self.logging.log_error(&error);
                 Err(self.script_error(error))
