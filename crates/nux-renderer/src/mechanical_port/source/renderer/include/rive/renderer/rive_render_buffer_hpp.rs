@@ -395,9 +395,14 @@ impl nux_render_api::RenderBuffer for RiveRenderBufferHandle {
             let back_idx =
                 unsafe { (&*self.source.get().cast::<RiveRenderBuffer>()).backBufferIdx() };
             if let Ok(back_idx) = usize::try_from(back_idx) {
+                let execution_anchor = self
+                    .execution_domain
+                    .as_ref()
+                    .map(|domain| &domain._domain_guard);
                 crate::native_metal::sync_mutable_render_buffer_slot(
                     back_idx,
                     &mut self.metal_slot_sync,
+                    execution_anchor,
                 );
             }
         }

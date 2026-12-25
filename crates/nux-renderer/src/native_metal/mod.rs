@@ -874,7 +874,7 @@ pub(crate) struct MetalRenderBufferSlotSync {
     tracker: Option<Arc<mechanical_render_context::InFlightTracker>>,
     last_mapped_back: Option<usize>,
     slot_ever_mapped: [bool; 3],
-    slot_fence_epoch: [u64; 3],
+    slot_fence_flush_serial: [u64; 3],
 }
 
 impl MetalRenderBufferSlotSync {
@@ -883,38 +883,73 @@ impl MetalRenderBufferSlotSync {
     }
 }
 
-/// Synchronizes a mutable `RiveRenderBufferHandle` slot against committed
-/// Metal render submissions before CPU `map_mut` overwrites a recycled slot.
-/// Accesses the shared `InFlightTracker` directly so synchronization is never
-/// bypassed when `MechanicalRenderContext` is actively borrowed (e.g. inside
-/// `NativeMetalFactory::with_ore_context`).
+/// Synchronizes a mutable `RiveRenderBufferHandle` slot against both committed
+/// Metal render submissions and any uncommitted coalesced `SharedFrameCommandBuffer`
+/// before CPU `map_mut` overwrites a recycled slot.
+///
+/// Tracks per-flush monotonic `flush_serial` (rather than per-command-buffer
+/// `submission_epoch`) so:
+/// 1. Multi-flush coalesced frames never under-fence a retired slot across
+///    3-deep pipelined frames;
+/// 2. Intra-frame wrap-around (mapping a slot already bound on the current
+///    uncommitted `shared_cb`) splits and commits `shared_cb` first and waits
+///    for it to complete before returning a writable slice;
+/// 3. Single-flush frames preserve exact 3-deep overlap without false stalls.
 pub(crate) fn sync_mutable_render_buffer_slot(
     back_idx: usize,
     sync: &mut MetalRenderBufferSlotSync,
+    execution_anchor: Option<&Rc<dyn Any>>,
 ) {
-    if back_idx >= sync.slot_fence_epoch.len() {
+    if back_idx >= sync.slot_fence_flush_serial.len() {
         return;
     }
     let Some(tracker) = sync.tracker.as_ref() else {
         return;
     };
-    let current_epoch = tracker.current_submission_epoch();
+    let (encoded_flush_serial, mut committed_flush_serial) = tracker.flush_serial_snapshot();
     if sync.last_mapped_back.is_some_and(|prev| prev != back_idx) {
-        // `frontBufferIdx()` advanced `back_idx` on the submission that
-        // switched `front` away from `retired_slot = (back_idx + 1) % 3`, so
-        // every submission that could have read `retired_slot` has epoch
-        // `<= current_epoch - 1`.
-        let retired_slot = (back_idx + 1) % 3;
-        if sync.slot_ever_mapped[retired_slot] {
-            sync.slot_fence_epoch[retired_slot] = current_epoch.saturating_sub(1);
+        // `frontBufferIdx()` advanced `back_idx` on some flush
+        // `F_switch <= encoded_flush_serial` that switched `front` away from
+        // `retired_slot = (back_idx + 1) % 3` to `prev`. Every flush that could
+        // have read `retired_slot` strictly preceded `F_switch`, so its serial
+        // is `<= encoded_flush_serial - 1`.
+        let retired_slot = back_idx.wrapping_add(1) % 3;
+        if sync.slot_ever_mapped.get(retired_slot).copied().unwrap_or(false) {
+            if let Some(fence) = sync.slot_fence_flush_serial.get_mut(retired_slot) {
+                *fence = encoded_flush_serial.saturating_sub(1);
+            }
         }
     }
     sync.last_mapped_back = Some(back_idx);
-    sync.slot_ever_mapped[back_idx] = true;
-    let required_epoch = sync.slot_fence_epoch[back_idx];
-    if required_epoch != 0 {
-        tracker.wait_until_submission_completed(required_epoch);
+    if let Some(mapped) = sync.slot_ever_mapped.get_mut(back_idx) {
+        *mapped = true;
     }
+    let required_serial = sync
+        .slot_fence_flush_serial
+        .get(back_idx)
+        .copied()
+        .unwrap_or(0);
+    if required_serial == 0 {
+        return;
+    }
+    if required_serial > committed_flush_serial {
+        // The slot we are about to overwrite is bound on the current
+        // uncommitted `SharedFrameCommandBuffer`: commit it now so it enters
+        // `in_flight` and can be waited on below.
+        if let Some(mechanical) = execution_anchor.and_then(|anchor| {
+            anchor.downcast_ref::<RefCell<mechanical_render_context::MechanicalRenderContext>>()
+        }) {
+            if let Ok(mut mechanical) = mechanical.try_borrow_mut() {
+                let _ = mechanical.commit_shared_cb_mid_frame();
+                committed_flush_serial = tracker.flush_serial_snapshot().1;
+            }
+        }
+        debug_assert!(
+            required_serial <= committed_flush_serial,
+            "mutable RenderBuffer slot {back_idx} wrapped onto an uncommitted batch that could not be split"
+        );
+    }
+    tracker.wait_until_flush_serial_completed(required_serial);
 }
 
 /// Project the exact renderer-owned image through ORE's typed Metal bridge.

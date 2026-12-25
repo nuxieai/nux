@@ -170,6 +170,7 @@ impl MetalSubmissionCompletion {
 
 struct InFlightEntry {
     serial: u64,
+    committed: bool,
     serial_completed: bool,
     fully_retired: bool,
 }
@@ -237,8 +238,37 @@ impl FramePipeliningState {
         self.lock_inner().max_in_flight
     }
 
+    fn committed_fifo_occupancy(inner: &FramePipeliningInner) -> usize {
+        // Count committed entries from the oldest *unretired* committed entry
+        // onward: preserves strict contiguous FIFO bounding for out-of-order
+        // committed completions while never allowing an uncommitted external CB
+        // at the front to pin an already-retired committed frame.
+        let mut seen_unretired_committed = false;
+        let mut count = 0_usize;
+        for entry in &inner.in_flight {
+            if !entry.committed {
+                continue;
+            }
+            if !entry.fully_retired {
+                seen_unretired_committed = true;
+            }
+            if seen_unretired_committed {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
     pub(crate) fn in_flight_count(&self) -> usize {
-        self.lock_inner().in_flight.len()
+        Self::committed_fifo_occupancy(&self.lock_inner())
+    }
+
+    pub(crate) fn pending_external_count(&self) -> usize {
+        self.lock_inner()
+            .in_flight
+            .iter()
+            .filter(|entry| !entry.committed && !entry.fully_retired)
+            .count()
     }
 
     pub(crate) fn peak_in_flight(&self) -> usize {
@@ -249,10 +279,11 @@ impl FramePipeliningState {
         self.lock_inner().retired_serial
     }
 
-    /// Blocks only when `max_in_flight` committed frames are still unretired.
+    /// Blocks only when `max_in_flight` committed frames occupy the contiguous
+    /// FIFO ring. Never counts or blocks on an uncommitted external CB.
     pub(crate) fn wait_for_slot(&self) {
         let mut inner = self.lock_inner();
-        while inner.in_flight.len() >= inner.max_in_flight {
+        while Self::committed_fifo_occupancy(&inner) >= inner.max_in_flight {
             inner = self
                 .completed_cv
                 .wait(inner)
@@ -275,7 +306,7 @@ impl FramePipeliningState {
     }
 
     /// Blocks while any committed in-flight frame using `texture_id` has not
-    /// yet retired. Never blocks on an uncommitted current-frame use.
+    /// yet retired. Never blocks on an uncommitted external/current-frame use.
     pub(crate) fn wait_for_texture_in_flight_use(&self, texture_id: usize) {
         if texture_id == 0 {
             return;
@@ -286,8 +317,8 @@ impl FramePipeliningState {
         };
         while inner
             .in_flight
-            .front()
-            .is_some_and(|oldest| oldest.serial <= target_serial)
+            .iter()
+            .any(|entry| entry.committed && !entry.fully_retired && entry.serial <= target_serial)
         {
             inner = self
                 .completed_cv
@@ -328,8 +359,8 @@ impl FramePipeliningState {
         let mut inner = self.lock_inner();
         while inner
             .in_flight
-            .front()
-            .is_some_and(|oldest| oldest.serial <= target_serial)
+            .iter()
+            .any(|entry| entry.committed && !entry.fully_retired && entry.serial <= target_serial)
         {
             inner = self
                 .completed_cv
@@ -341,20 +372,36 @@ impl FramePipeliningState {
     /// Records a frame serial right before its command buffer is committed and
     /// returns a drop-safe guard that retires the slot after product completion
     /// (or on abnormal block drop so waiters never deadlock).
+    #[cfg(test)]
     pub(crate) fn record_submitted(
         self: &Arc<Self>,
         serial: u64,
         on_abnormal_drop: Option<Box<dyn FnOnce() + Send>>,
     ) -> InFlightCompletionGuard {
+        self.record_submitted_with_state(serial, true, on_abnormal_drop)
+    }
+
+    /// Same as `record_submitted`, allowing external shared command buffers to
+    /// be tracked as uncommitted (`committed == false`) until the caller
+    /// commits them via `mark_serial_committed`.
+    pub(crate) fn record_submitted_with_state(
+        self: &Arc<Self>,
+        serial: u64,
+        committed: bool,
+        on_abnormal_drop: Option<Box<dyn FnOnce() + Send>>,
+    ) -> InFlightCompletionGuard {
         let mut inner = self.lock_inner();
         inner.in_flight.push_back(InFlightEntry {
             serial,
+            committed,
             serial_completed: false,
             fully_retired: false,
         });
-        let len = inner.in_flight.len();
-        if len > inner.peak_in_flight {
-            inner.peak_in_flight = len;
+        if committed {
+            let committed_len = Self::committed_fifo_occupancy(&inner);
+            if committed_len > inner.peak_in_flight {
+                inner.peak_in_flight = committed_len;
+            }
         }
         drop(inner);
         InFlightCompletionGuard {
@@ -363,6 +410,17 @@ impl FramePipeliningState {
             serial_published: false,
             retired: false,
             on_abnormal_drop,
+        }
+    }
+
+    pub(crate) fn mark_serial_committed(&self, serial: u64) {
+        let mut inner = self.lock_inner();
+        if let Some(entry) = inner.in_flight.iter_mut().find(|e| e.serial == serial) {
+            entry.committed = true;
+            let committed_len = Self::committed_fifo_occupancy(&inner);
+            if committed_len > inner.peak_in_flight {
+                inner.peak_in_flight = committed_len;
+            }
         }
     }
 
@@ -406,9 +464,11 @@ impl FramePipeliningState {
     /// slots, `completedSerial`, and `retired_serial` advance together.
     pub(crate) fn retire(&self, serial: u64) {
         let mut inner = self.lock_inner();
+        let mut was_committed = false;
         if let Some(entry) = inner.in_flight.iter_mut().find(|e| e.serial == serial) {
             entry.serial_completed = true;
             entry.fully_retired = true;
+            was_committed = entry.committed;
         }
         let mut popped_any = false;
         while inner
@@ -436,8 +496,25 @@ impl FramePipeliningState {
             }
         }
         self.publish_completed_serial(safe_serial);
-        if popped_any || inner.in_flight.is_empty() {
+        if popped_any || was_committed || inner.in_flight.is_empty() {
             self.completed_cv.notify_all();
+        }
+    }
+
+    /// Waits strictly for every *committed* in-flight submission to retire.
+    /// Never blocks on uncommitted external command buffers still owned by the
+    /// caller.
+    pub(crate) fn wait_until_committed_drained(&self) {
+        let mut inner = self.lock_inner();
+        while inner
+            .in_flight
+            .iter()
+            .any(|entry| entry.committed && !entry.fully_retired)
+        {
+            inner = self
+                .completed_cv
+                .wait(inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
@@ -552,6 +629,7 @@ pub struct ContextMetal {
     // with completion blocks.
     pub(crate) m_pipelining: ManuallyDrop<Arc<FramePipeliningState>>,
     pub(crate) m_inFlightCommands: ManuallyDrop<VecDeque<(u64, RetainedMetalCommandBuffer)>>,
+    pub(crate) m_pendingExternalCommands: ManuallyDrop<VecDeque<(u64, RetainedMetalCommandBuffer)>>,
     pub(crate) m_lastSubmission: ManuallyDrop<Option<MetalSubmissionCompletion>>,
     pub(crate) m_external_command_buffer: bool,
 }
@@ -572,10 +650,10 @@ impl DerefMut for ContextMetal {
 
 impl Drop for ContextMetal {
     fn drop(&mut self) {
-        // Drain any committed in-flight command buffers before tearing down
-        // the Metal queue/device so GPU completion handlers retire cleanly
-        // without deadlocking on an uncommitted `m_mtlCommandBuffer`.
-        self.drain_committed_in_flight();
+        // Drain every committed in-flight command buffer AND force-commit any
+        // orphaned uncommitted external command buffers before tearing down the
+        // Metal queue/device so GPU completion handlers always retire cleanly.
+        self.drain_all_on_drop();
         unsafe {
             // The authored `~ContextMetal()` body nils these three ARC owners
             // before C++ begins automatic reverse member destruction.
@@ -594,6 +672,7 @@ impl Drop for ContextMetal {
             // the exact source aggregate, then tear that aggregate down in
             // reverse.
             ManuallyDrop::drop(&mut self.m_lastSubmission);
+            ManuallyDrop::drop(&mut self.m_pendingExternalCommands);
             ManuallyDrop::drop(&mut self.m_inFlightCommands);
             ManuallyDrop::drop(&mut self.m_pipelining);
             #[cfg(test)]
@@ -690,6 +769,40 @@ impl ContextMetal {
         self.m_pipelining.in_flight_count()
     }
 
+    /// Number of finalized external command-buffer frames awaiting caller commit.
+    pub fn pending_external_frames(&self) -> usize {
+        self.m_pipelining.pending_external_count()
+    }
+
+    /// Returns true if an active ORE frame is currently recording onto a
+    /// caller-owned external command buffer.
+    pub fn is_recording_external_command_buffer(&self) -> bool {
+        self.m_external_command_buffer && self.m_mtlCommandBuffer.is_some()
+    }
+
+    /// Promotes any finalized external command buffers that have now been
+    /// committed by the caller into the committed in-flight set so `waitForGPU`,
+    /// `wait_for_slot`, and `TextureMetal::waitForInFlightReads` fence on them.
+    pub fn notify_external_command_buffers_committed(&mut self) {
+        self.promote_committed_external_commands();
+    }
+
+    pub(crate) fn promote_committed_external_commands(&mut self) {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        {
+            let mut still_pending = VecDeque::new();
+            while let Some((serial, cb)) = self.m_pendingExternalCommands.pop_front() {
+                if cb.status() != MTLCommandBufferStatus::NotEnqueued {
+                    self.m_pipelining.mark_serial_committed(serial);
+                    self.m_inFlightCommands.push_back((serial, cb));
+                } else {
+                    still_pending.push_back((serial, cb));
+                }
+            }
+            *self.m_pendingExternalCommands = still_pending;
+        }
+    }
+
     /// Peak concurrent in-flight frame count observed on this context.
     pub fn peak_in_flight_frames(&self) -> usize {
         self.m_pipelining.peak_in_flight()
@@ -720,6 +833,7 @@ impl ContextMetal {
     }
 
     pub(crate) fn prune_retired_commands(&mut self) {
+        self.promote_committed_external_commands();
         // Prune only after `retire()` has published the product completion
         // result, so `waitForGPU()` / `Drop` never skip a command whose handler
         // published `completedSerial` but has not finished publishing `result()`.
@@ -731,19 +845,23 @@ impl ContextMetal {
         {
             self.m_inFlightCommands.pop_front();
         }
+        while self
+            .m_pendingExternalCommands
+            .front()
+            .is_some_and(|(serial, _)| *serial <= retired)
+        {
+            self.m_pendingExternalCommands.pop_front();
+        }
     }
 
+    /// Drains strictly *committed* in-flight command buffers. Never commits
+    /// uncommitted external command buffers still owned by the caller (e.g., a
+    /// live `SharedFrameCommandBuffer` still recording offscreen canvases).
     pub(crate) fn drain_committed_in_flight(&mut self) {
+        self.promote_committed_external_commands();
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         {
             while let Some((_serial, command_buffer)) = self.m_inFlightCommands.pop_front() {
-                // If an external command buffer was finalized via
-                // `end_frame_external()` but drained/dropped before the caller
-                // committed it, commit it here so ORE's completion handler runs
-                // and `wait_until_drained()` can never deadlock.
-                if command_buffer.status() == MTLCommandBufferStatus::NotEnqueued {
-                    command_buffer.commit();
-                }
                 if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
                     command_buffer.waitUntilCompleted();
                 }
@@ -752,6 +870,30 @@ impl ContextMetal {
         #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
         {
             self.m_inFlightCommands.clear();
+        }
+        self.m_pipelining.wait_until_committed_drained();
+    }
+
+    /// Teardown-only drain used by `Drop`: drains committed frames and
+    /// force-commits any orphaned `NotEnqueued` external command buffers so
+    /// completion handlers retire cleanly without deadlocking.
+    pub(crate) fn drain_all_on_drop(&mut self) {
+        self.drain_committed_in_flight();
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        {
+            while let Some((serial, command_buffer)) = self.m_pendingExternalCommands.pop_front() {
+                if command_buffer.status() == MTLCommandBufferStatus::NotEnqueued {
+                    command_buffer.commit();
+                }
+                self.m_pipelining.mark_serial_committed(serial);
+                if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
+                    command_buffer.waitUntilCompleted();
+                }
+            }
+        }
+        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+        {
+            self.m_pendingExternalCommands.clear();
         }
         self.m_pipelining.wait_until_drained();
     }
@@ -801,6 +943,7 @@ impl ContextMetal {
             m_inFlightCommands: ManuallyDrop::new(VecDeque::with_capacity(
                 max_in_flight_frames.max(1),
             )),
+            m_pendingExternalCommands: ManuallyDrop::new(VecDeque::new()),
             m_lastSubmission: ManuallyDrop::new(None),
             m_external_command_buffer: false,
         }

@@ -3150,10 +3150,21 @@ pub mod source_execution {
             map_size_in_bytes: usize,
             allocate: &mut dyn FnMut(usize) -> Option<OwnedMetalHandle>,
         ) -> *mut core::ffi::c_void {
-            let (buffer_idx, map_size) = self.base.beginMapAt(slot as i32, map_size_in_bytes);
-            if !self.ensure_slot(buffer_idx as usize, allocate) {
+            // Allocate/validate the backing BEFORE calling `beginMapAt` so an
+            // OOM / allocation failure cannot leave `BufferRing::isMapped()`
+            // stuck true (P2 #6).
+            if !self.ensure_slot(slot, allocate) {
                 return core::ptr::null_mut();
             }
+            let slot_valid = self
+                .buffers
+                .get(slot)
+                .and_then(|entry| entry.as_ref())
+                .is_some_and(|owned| owned.handle() != Handle::NIL);
+            if !slot_valid {
+                return core::ptr::null_mut();
+            }
+            let (buffer_idx, map_size) = self.base.beginMapAt(slot as i32, map_size_in_bytes);
             self.map(buffer_idx as usize, map_size).cast()
         }
     }
@@ -4152,6 +4163,7 @@ pub mod source_execution {
         m_baseRingCursor: i32,
         m_blockingRingCursor: usize,
         m_uncommittedRingMask: u32,
+        m_armed_ring_lock_for_current_flush: Option<usize>,
     }
 
     impl Drop for RenderContextMetal {
@@ -4350,6 +4362,7 @@ pub mod source_execution {
                 m_baseRingCursor: 0,
                 m_blockingRingCursor: 1,
                 m_uncommittedRingMask: 0,
+                m_armed_ring_lock_for_current_flush: None,
             };
             let source_device = (&*this.m_gpu).handle();
             for (sampler_index, &(wrap_x, wrap_y, filter)) in
@@ -4928,6 +4941,10 @@ pub mod source_execution {
             TextureMetal::adopt(owner, width, height)
         }
         pub fn prepare_to_flush(&mut self) {
+            debug_assert!(
+                self.m_uncommittedRingMask.count_ones() < METAL_BUFFER_RING_SIZE as u32,
+                "m_uncommittedRingMask cannot mask every Metal flush-ring slot"
+            );
             // Prefer the 3 eager base slots in upstream round-robin order so
             // single-flush frames never allocate overflow slots; expand lazily
             // into slots `3..METAL_BUFFER_RING_SIZE` when multi-`PushIsolation`
@@ -4946,6 +4963,7 @@ pub mod source_execution {
                 {
                     self.m_baseRingCursor = candidate as i32;
                     self.m_bufferRingIdx = ManuallyDrop::new(candidate as i32);
+                    self.m_armed_ring_lock_for_current_flush = Some(candidate);
                     return;
                 }
             }
@@ -4957,6 +4975,7 @@ pub mod source_execution {
                         .is_some_and(|slot| slot.mutex.try_lock())
                 {
                     self.m_bufferRingIdx = ManuallyDrop::new(candidate as i32);
+                    self.m_armed_ring_lock_for_current_flush = Some(candidate);
                     return;
                 }
             }
@@ -4980,6 +4999,7 @@ pub mod source_execution {
                 // Source std::mutex::lock blocks until the previous command's
                 // completion callback unlocks this independent ring slot.
                 state.mutex.lock();
+                self.m_armed_ring_lock_for_current_flush = Some(target);
             }
         }
 
@@ -4993,17 +5013,18 @@ pub mod source_execution {
 
         /// Rust-unwind safety adapter for the raw source flush seam.
         ///
-        /// The pinned code cannot unwind between `prepareToFlush()` and
-        /// `postFlush()`, but a Rust host/executor can. In that case no Metal
-        /// completion owns this slot yet, so the adapter must restore the
-        /// exact selected ring before the pinned context may be destroyed.
-        /// `try_lock` also covers an unwind before `prepareToFlush`: it
-        /// acquires the available slot and the following unlock is neutral.
-        pub(crate) fn abort_unarmed_flush_after_unwind(&self) {
-            let ring = *self.m_bufferRingIdx as usize;
-            let state = &(&*self.m_bufferRingLocks)[ring];
-            let _was_available = state.mutex.try_lock();
-            unsafe { state.mutex.unlock() };
+        /// Unlocks strictly the slot locked by *this* flush's `prepare_to_flush`
+        /// if `post_flush` has not yet transferred ownership to Metal's
+        /// completion handler. If a flush unwound *before* `prepare_to_flush`,
+        /// `m_armed_ring_lock_for_current_flush` is `None` so any prior canvas's
+        /// armed ring lock on a shared command buffer is never double-unlocked.
+        pub(crate) fn abort_unarmed_flush_after_unwind(&mut self) {
+            if let Some(ring) = self.m_armed_ring_lock_for_current_flush.take() {
+                if let Some(state) = self.m_bufferRingLocks.get(ring) {
+                    debug_assert!(!state.mutex.try_lock());
+                    unsafe { state.mutex.unlock() };
+                }
+            }
         }
         fn replace_texture(
             destination: &mut Option<OwnedMetalHandle>,
@@ -7956,7 +7977,10 @@ pub mod source_execution {
             if command_owner.is_some() {
                 metal.owner_event("RC-CB-POST-STRONG", OwnerEventPhase::CreateClone, command);
             }
-            let ring = *self.m_bufferRingIdx as usize;
+            let ring = self
+                .m_armed_ring_lock_for_current_flush
+                .take()
+                .unwrap_or(*self.m_bufferRingIdx as usize);
             let state = BufferRingLockPtr(&(&*self.m_bufferRingLocks)[ring] as *const _);
             let completion_for_handler = completion.clone();
             let completion_block = metal.completion_block_identity(command);
@@ -9019,6 +9043,71 @@ mod source_owner_regressions {
         unsafe { context.post_flush(&mut metal, cmd, None) };
         metal.run_next_completed_handler();
         context.set_uncommitted_ring_mask(0);
+    }
+
+    #[test]
+    fn abort_unarmed_flush_never_unlocks_prior_canvas_armed_ring_lock() {
+        let _owner_guard = owner_stream_test_guard();
+        let mut metal = RecordingMetal::default();
+        let device = metal.device_handle();
+        let mut context = RenderContextMetal::new(&mut metal, device, ContextOptions::default());
+
+        // Canvas 1 locks a slot and arms its completion handler on a shared CB.
+        context.prepare_to_flush();
+        let canvas1_ring = context.current_ring_idx();
+        let shared_cmd = Handle::new(300, MetalObjectKind::CommandBuffer);
+        unsafe { context.post_flush(&mut metal, shared_cmd, None) };
+        assert!(
+            !context.current_ring_is_available_for_test(),
+            "Canvas 1 ring lock must remain held until Metal completion fires"
+        );
+
+        // Canvas 2 unwinds BEFORE calling `prepare_to_flush`: aborting Canvas 2
+        // must NOT touch Canvas 1's armed ring lock!
+        context.abort_unarmed_flush_after_unwind();
+        assert_eq!(context.current_ring_idx(), canvas1_ring);
+        assert!(
+            !context.current_ring_is_available_for_test(),
+            "pre-prepareToFlush unwind must never unlock Canvas 1's armed ring lock"
+        );
+
+        // Now Metal completes the shared CB -> Canvas 1's handler unlocks cleanly (no double-unlock!).
+        metal.run_next_completed_handler();
+        assert!(context.current_ring_is_available_for_test());
+
+        // Conversely, an unwind BETWEEN `prepare_to_flush` and `post_flush`
+        // MUST unlock that flush's exact slot.
+        context.prepare_to_flush();
+        assert!(!context.current_ring_is_available_for_test());
+        context.abort_unarmed_flush_after_unwind();
+        assert!(context.current_ring_is_available_for_test());
+    }
+
+    #[test]
+    fn map_metal_slot_oom_does_not_poison_is_mapped_state() {
+        use super::source_execution::BufferRingMetal;
+        use crate::mechanical_port::source::renderer::include::rive::renderer::buffer_ring_hpp::BufferRingContract;
+
+        let _owner_guard = owner_stream_test_guard();
+        let mut metal = RecordingMetal::default();
+        let device = metal.device_handle();
+        let mut ring =
+            BufferRingMetal::make(&mut metal, device, 256).expect("base 3-slot Metal buffer ring");
+
+        // Simulating OOM on lazy overflow slot 4 must return null and leave `isMapped() == false`.
+        let ptr = ring.map_metal_slot(4, 64, &mut |_cap| None);
+        assert!(ptr.is_null());
+        assert!(
+            !ring.bufferRing().isMapped(),
+            "OOM during lazy slot allocation must not poison BufferRing::isMapped()"
+        );
+        assert_eq!(ring.allocated_slot_count(), 3);
+
+        // Subsequent valid map on base slot 0 must still succeed cleanly without tripping `!isMapped()`.
+        let _ = ring.map_metal_slot(0, 64, &mut |_cap| None);
+        assert!(ring.bufferRing().isMapped());
+        ring.unmapAndSubmitBuffer();
+        assert!(!ring.bufferRing().isMapped());
     }
 
     #[test]
