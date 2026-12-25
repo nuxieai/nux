@@ -1055,9 +1055,11 @@ pub(crate) fn compiled_with_libraries_and_runner(
                 Outcome::Refused(refused)
             } else {
                 // Capture compiler-evaluated `nuxie/media` steps (retaining real
-                // `media.lock`-resolved metadata), unresolved steps, and missing
-                // drawn video posters from the resolved-media compile before
-                // re-compiling the stand-in build used for deterministic `.test.pr` runs.
+                // `media.lock`-resolved metadata), `media_summary`, unresolved steps,
+                // and missing drawn video posters from the resolved-media compile
+                // before re-compiling the stand-in build used for deterministic
+                // `.test.pr` runs.
+                let media_summary = built.media_summary.clone();
                 let media_steps: Vec<primer_compile::MediaStep> = built
                     .media_steps
                     .iter()
@@ -1152,7 +1154,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             missing_media,
                             media_steps,
                         };
-                        Outcome::Tested(tested, built.warnings, built.media_summary, report)
+                        Outcome::Tested(tested, built.warnings, media_summary, report)
                     }
                 }
             }
@@ -1706,6 +1708,32 @@ component Page
         let strict_text = String::from_utf8(strict_out).unwrap();
         assert_ne!(strict_code, CLEAN, "unresolved model3d must fail --strict-media");
         assert!(strict_text.contains("model3d"), "strict-media report should name model3d:\n{strict_text}");
+
+        let mut json_out = Vec::new();
+        let json_code = run(
+            &[dir.as_os_str().to_os_string(), OsString::from("--json")],
+            &mut json_out,
+        );
+        let json_text = String::from_utf8(json_out).unwrap();
+        assert_eq!(json_code, CLEAN, "stand-in model3d --json must pass:\n{json_text}");
+        let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        let steps = parsed["media_steps"].as_array().expect("model3d media_steps array");
+        assert_eq!(steps.len(), 1, "{json_text}");
+        assert_eq!(steps[0]["key"].as_str(), Some("hero/mesh"));
+        assert_eq!(steps[0]["resource"].as_str(), Some("hero"));
+        assert_eq!(steps[0]["step"].as_str(), Some("mesh"));
+        assert_eq!(steps[0]["kind"].as_str(), Some("model3d"));
+        assert_eq!(steps[0]["file"].as_str(), Some("media.pr"));
+        assert_eq!(steps[0]["line"].as_u64(), Some(4));
+        assert_eq!(steps[0]["model"].as_str(), Some("tripo3d/h3.1/text-to-3d"));
+        assert_eq!(steps[0]["prompt"].as_str(), Some("brass compass"));
+        assert!(steps[0]["chosen"].is_null());
+        assert_eq!(steps[0]["address"].as_str(), Some("media/hero/mesh.glb"));
+        assert!(steps[0]["poster"].is_null());
+        assert_eq!(steps[0]["width"].as_u64(), Some(0));
+        assert_eq!(steps[0]["height"].as_u64(), Some(0));
+        assert_eq!(steps[0]["bytes"].as_u64(), Some(0));
+        assert_eq!(steps[0]["seconds"].as_f64(), Some(0.0));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -337,26 +337,23 @@ fn json_opt_string(value: Option<&str>) -> String {
     }
 }
 
+fn write_settings_object(out: &mut String, fields: &BTreeMap<String, MediaSetting>) {
+    out.push('{');
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_string(key));
+        out.push(':');
+        value.write_json(out);
+    }
+    out.push('}');
+}
+
 fn write_media_step_json(out: &mut String, step: &MediaStep) {
-    let mut settings_json = String::new();
-    MediaSetting::Object(step.settings.clone()).write_json(&mut settings_json);
-    let mut seconds_json = String::new();
-    MediaSetting::Number(step.seconds).write_json(&mut seconds_json);
-    let references: Vec<String> = step
-        .references
-        .iter()
-        .map(|reference| {
-            format!(
-                "{{\"field\":{},\"from_step\":{},\"from_revision\":{}}}",
-                json_string(&reference.field),
-                json_string(&reference.from_step),
-                json_string(&reference.from_revision),
-            )
-        })
-        .collect();
     let _ = write!(
         out,
-        "{{\"key\":{},\"resource\":{},\"step\":{},\"kind\":{},\"file\":{},\"line\":{},\"model\":{},\"prompt\":{},\"settings\":{settings_json},\"references\":[{}],\"recipe\":{},\"revision\":{},\"chosen\":{},\"address\":{},\"width\":{},\"height\":{},\"bytes\":{},\"poster\":{},\"poster_width\":{},\"poster_height\":{},\"poster_bytes\":{},\"seconds\":{seconds_json}}}",
+        "{{\"key\":{},\"resource\":{},\"step\":{},\"kind\":{},\"file\":{},\"line\":{},\"model\":{},\"prompt\":{},\"settings\":",
         json_string(&step.key),
         json_string(&step.resource),
         json_opt_string(step.step.as_deref()),
@@ -365,7 +362,24 @@ fn write_media_step_json(out: &mut String, step: &MediaStep) {
         step.line,
         json_string(&step.model),
         json_opt_string(step.prompt.as_deref()),
-        references.join(","),
+    );
+    write_settings_object(out, &step.settings);
+    out.push_str(",\"references\":[");
+    for (index, reference) in step.references.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"field\":{},\"from_step\":{},\"from_revision\":{}}}",
+            json_string(&reference.field),
+            json_string(&reference.from_step),
+            json_string(&reference.from_revision),
+        );
+    }
+    let _ = write!(
+        out,
+        "],\"recipe\":{},\"revision\":{},\"chosen\":{},\"address\":{},\"width\":{},\"height\":{},\"bytes\":{},\"poster\":{},\"poster_width\":{},\"poster_height\":{},\"poster_bytes\":{},\"seconds\":",
         json_string(&step.recipe),
         json_string(&step.revision),
         json_opt_string(step.chosen.as_deref()),
@@ -378,6 +392,8 @@ fn write_media_step_json(out: &mut String, step: &MediaStep) {
         step.poster_height,
         step.poster_bytes,
     );
+    MediaSetting::Number(step.seconds).write_json(out);
+    out.push('}');
 }
 
 fn json_value(value: &TestedValue) -> Option<String> {
@@ -399,7 +415,12 @@ fn place(at: &Written) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+    use std::collections::BTreeMap;
+
     use primer_compile::warnings::Warnings;
+    use primer_compile::{MediaKind, MediaReference, MediaSetting, MediaStep};
     use primer_folder::{NeedsScreen, Tested};
 
     use super::{ReportOptions, json, text};
@@ -442,5 +463,183 @@ test \"reads feed\" passes; 2 steps need a screen (scroll, line 10; flick, line 
         assert!(j.contains(
             "\"name\":\"reads feed\",\"kind\":\"component\",\"failure\":null,\"needs_screen\":[{\"step\":\"scroll\",\"line\":10},{\"step\":\"flick\",\"line\":12}]"
         ));
+    }
+
+    #[test]
+    fn media_steps_json_handles_escaping_nested_settings_non_finite_floats_and_model3d() {
+        let mut nested = BTreeMap::new();
+        nested.insert("flag".to_owned(), MediaSetting::Bool(true));
+        nested.insert("empty".to_owned(), MediaSetting::Null);
+        nested.insert("frac".to_owned(), MediaSetting::Number(2.75));
+        nested.insert("neg_zero".to_owned(), MediaSetting::Number(-0.0));
+        nested.insert("whole".to_owned(), MediaSetting::Number(42.0));
+
+        let mut settings = BTreeMap::new();
+        settings.insert(
+            "escaped_text".to_owned(),
+            MediaSetting::Text("quote \" slash \\ line\ntab\tctrl\x07\x1f".to_owned()),
+        );
+        settings.insert("key\"with\\ctrl\x01".to_owned(), MediaSetting::Text("ok".to_owned()));
+        settings.insert("nested".to_owned(), MediaSetting::Object(nested));
+        settings.insert(
+            "list".to_owned(),
+            MediaSetting::List(vec![
+                MediaSetting::Number(f64::NAN),
+                MediaSetting::Number(f64::INFINITY),
+                MediaSetting::Number(f64::NEG_INFINITY),
+                MediaSetting::Bool(false),
+                MediaSetting::Text("item".to_owned()),
+            ]),
+        );
+
+        let escaped_prompt = "prompt \"quoted\" \\ path\nline2\tbell\x07us\x1f";
+        let escaped_file = "dir/\"quoted\"\\media\t\x08.pr";
+
+        let picture_step = MediaStep {
+            kind: MediaKind::Picture,
+            key: "hero/blend".to_owned(),
+            resource: "hero".to_owned(),
+            step: Some("blend".to_owned()),
+            call: "hero()".to_owned(),
+            file: escaped_file.to_owned(),
+            line: 14,
+            model: "xai/grok-imagine-image-2.0".to_owned(),
+            prompt: Some(escaped_prompt.to_owned()),
+            settings,
+            references: vec![
+                MediaReference {
+                    field: "first".to_owned(),
+                    from_step: "hero/a".to_owned(),
+                    from_revision: "1".repeat(64),
+                },
+                MediaReference {
+                    field: "second".to_owned(),
+                    from_step: "hero/b".to_owned(),
+                    from_revision: "2".repeat(64),
+                },
+            ],
+            recipe: "a".repeat(64),
+            revision: "b".repeat(64),
+            address: ".nuxie/media/abcd.png".to_owned(),
+            poster: None,
+            poster_width: 0,
+            poster_height: 0,
+            poster_bytes: 0,
+            width: 1024,
+            height: 768,
+            seconds: -0.0,
+            chosen: Some(format!("sha256:{}", "c".repeat(64))),
+            bytes: 12345,
+        };
+
+        let model3d_step = MediaStep {
+            kind: MediaKind::Model3d,
+            key: "mesh".to_owned(),
+            resource: "mesh".to_owned(),
+            step: None,
+            call: "model3d(...)".to_owned(),
+            file: "main.pr".to_owned(),
+            line: 5,
+            model: "tripo3d/h3.1/text-to-3d".to_owned(),
+            prompt: None,
+            settings: BTreeMap::new(),
+            references: Vec::new(),
+            recipe: "d".repeat(64),
+            revision: "e".repeat(64),
+            address: "media/mesh.glb".to_owned(),
+            poster: None,
+            poster_width: 0,
+            poster_height: 0,
+            poster_bytes: 0,
+            width: 0,
+            height: 0,
+            seconds: f64::NAN,
+            chosen: None,
+            bytes: 0,
+        };
+
+        let inf_video_step = MediaStep {
+            kind: MediaKind::Video,
+            key: "clip_inf".to_owned(),
+            resource: "clip_inf".to_owned(),
+            step: None,
+            call: "video(...)".to_owned(),
+            file: "main.pr".to_owned(),
+            line: 6,
+            model: "veo-3.1-fast".to_owned(),
+            prompt: None,
+            settings: BTreeMap::new(),
+            references: Vec::new(),
+            recipe: "f".repeat(64),
+            revision: "0".repeat(64),
+            address: "media/clip_inf.mp4".to_owned(),
+            poster: Some("media/clip_inf.poster.jpg".to_owned()),
+            poster_width: 0,
+            poster_height: 0,
+            poster_bytes: 0,
+            width: 0,
+            height: 0,
+            seconds: f64::INFINITY,
+            chosen: None,
+            bytes: 0,
+        };
+
+        let neg_inf_video_step = MediaStep {
+            seconds: f64::NEG_INFINITY,
+            key: "clip_neg_inf".to_owned(),
+            resource: "clip_neg_inf".to_owned(),
+            ..inf_video_step.clone()
+        };
+
+        let options = ReportOptions {
+            media_steps: vec![picture_step, model3d_step, inf_video_step, neg_inf_video_step],
+            ..ReportOptions::default()
+        };
+        let raw = json(&[], &Warnings::default(), &[], &options);
+        assert!(raw.contains("\"neg_zero\":0"), "negative zero in settings must normalize to 0:\n{raw}");
+        assert!(raw.contains("\"seconds\":0}"), "negative zero in seconds must normalize to 0:\n{raw}");
+        assert!(!raw.contains(":-0"), "negative zero must never serialize as -0:\n{raw}");
+
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        let steps = parsed["media_steps"].as_array().expect("media_steps array");
+        assert_eq!(steps.len(), 4);
+
+        assert_eq!(steps[0]["kind"].as_str(), Some("picture"));
+        assert_eq!(steps[0]["file"].as_str(), Some(escaped_file));
+        assert_eq!(steps[0]["prompt"].as_str(), Some(escaped_prompt));
+        assert_eq!(
+            steps[0]["settings"],
+            serde_json::json!({
+                "escaped_text": "quote \" slash \\ line\ntab\tctrl\x07\x1f",
+                "key\"with\\ctrl\x01": "ok",
+                "list": [null, null, null, false, "item"],
+                "nested": {
+                    "empty": null,
+                    "flag": true,
+                    "frac": 2.75,
+                    "neg_zero": 0,
+                    "whole": 42
+                }
+            })
+        );
+        assert_eq!(
+            steps[0]["references"],
+            serde_json::json!([
+                { "field": "first", "from_step": "hero/a", "from_revision": "1".repeat(64) },
+                { "field": "second", "from_step": "hero/b", "from_revision": "2".repeat(64) }
+            ])
+        );
+        assert_eq!(steps[0]["seconds"], serde_json::json!(0));
+
+        assert_eq!(steps[1]["kind"].as_str(), Some("model3d"));
+        assert!(steps[1]["step"].is_null());
+        assert!(steps[1]["prompt"].is_null());
+        assert!(steps[1]["seconds"].is_null());
+
+        assert_eq!(steps[2]["kind"].as_str(), Some("video"));
+        assert!(steps[2]["seconds"].is_null());
+
+        assert_eq!(steps[3]["kind"].as_str(), Some("video"));
+        assert!(steps[3]["seconds"].is_null());
     }
 }
