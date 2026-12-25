@@ -217,6 +217,9 @@ fn collect_pass_directive_lines(source: &str, meter: &Meter) -> Vec<usize> {
                     i = i.saturating_add(2);
                 } else if b == b'*' && next == b'/' {
                     block_depth = block_depth.saturating_sub(1);
+                    if block_depth == 0 {
+                        code_buf.push(' ');
+                    }
                     i = i.saturating_add(2);
                 } else {
                     i = i.saturating_add(1);
@@ -254,11 +257,12 @@ fn collect_pass_directive_lines(source: &str, meter: &Meter) -> Vec<usize> {
                 let d = doc_text.trim_start();
                 if let Some(rest) = d.strip_prefix("@pass")
                     && rest.bytes().next().is_some_and(|b| b.is_ascii_whitespace())
+                    && !rest.trim().is_empty()
                 {
                     lines.push(idx.saturating_add(1));
                 }
             }
-            if line_declares_struct_inputs(code_trimmed) {
+            if line_declares_struct_inputs(code_trimmed, meter) {
                 in_inputs = true;
                 for ch in code_trimmed.chars() {
                     if ch == '{' {
@@ -287,20 +291,41 @@ fn collect_pass_directive_lines(source: &str, meter: &Meter) -> Vec<usize> {
     lines
 }
 
-fn line_declares_struct_inputs(code_trimmed: &str) -> bool {
-    let Some(after_struct) = code_trimmed.strip_prefix("struct") else {
-        return false;
-    };
-    if !after_struct.bytes().next().is_some_and(|b| b.is_ascii_whitespace()) {
-        return false;
+fn line_declares_struct_inputs(code: &str, meter: &Meter) -> bool {
+    let bytes = code.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = code.get(search_from..).and_then(|s| s.find("struct")) {
+        meter.charge(1);
+        if meter.out() {
+            return false;
+        }
+        let pos = search_from.saturating_add(rel);
+        let before_ok = pos == 0
+            || bytes
+                .get(pos.saturating_sub(1))
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        let after_kw_pos = pos.saturating_add("struct".len());
+        search_from = after_kw_pos;
+        if !before_ok {
+            continue;
+        }
+        let Some(after_kw) = code.get(after_kw_pos..) else {
+            break;
+        };
+        if !after_kw.bytes().next().is_some_and(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let after_name_start = after_kw.trim_start();
+        if let Some(after_name) = after_name_start.strip_prefix("Inputs")
+            && after_name
+                .bytes()
+                .next()
+                .is_none_or(|b| b.is_ascii_whitespace() || b == b'{')
+        {
+            return true;
+        }
     }
-    let after_name = after_struct.trim_start();
-    let Some(rest) = after_name.strip_prefix("Inputs") else {
-        return false;
-    };
-    rest.bytes()
-        .next()
-        .is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_')
+    false
 }
 
 fn lex<'a>(source: &'a str, meter: &Meter) -> Vec<Tok<'a>> {
@@ -4105,6 +4130,7 @@ mod tests {
         clippy::indexing_slicing
     )]
 
+    use super::{Meter, collect_pass_directive_lines};
     use crate::wgsl::{WgslProblem, analyze};
 
     fn alpha_problems(wgsl: &str) -> Vec<(String, String)> {
@@ -4434,6 +4460,110 @@ fn fs_disabled(in: NuxVert) -> @location(0) vec4<f32> {
             "mid-line block-commented @pass must not bypass real final pass: {found_commented:?}"
         );
         assert_eq!(found_commented[0].0, "fs_develop");
+    }
+
+    #[test]
+    fn pass_directive_scanner_handles_nested_comments_inline_comments_struct_inputs_and_eof() {
+        let meter = Meter::new(100_000);
+
+        // 1. Nested `/* /* */ */` block comments must ignore commented-out `@pass` directives
+        //    and keep scanning real directives after the outer `*/` closes.
+        let nested_comments = r#"
+/* outer /* inner
+/// @pass fake_inside_nested
+*/
+/// @pass still_inside_outer
+*/
+/// @pass plate
+@fragment
+fn fs_plate(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.uv, 0.0, in.uv.x);
+}
+
+/// @pass develop reads=plate
+@fragment
+fn fs_develop(in: NuxVert) -> @location(0) vec4<f32> {
+    let rgb = vec3<f32>(0.9, 0.4, 0.2);
+    let a = smoothstep(0.1, 0.9, in.uv.x);
+    return vec4<f32>(rgb, a);
+}
+"#;
+        assert_eq!(collect_pass_directive_lines(nested_comments, &meter).len(), 2);
+        let found_nested = alpha_problems(nested_comments);
+        assert_eq!(found_nested.len(), 1, "{found_nested:?}");
+        assert_eq!(found_nested[0].0, "fs_develop");
+
+        // 2. `// /*` line comment must NOT open a block comment; the next line's `/// @pass`
+        //    and an inline `/* */ /// @pass` on the same line must both be recognized.
+        let line_comment_and_inline = r#"
+// /* not a block comment opener
+/// @pass plate
+@fragment
+fn fs_plate(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.uv, 0.0, in.uv.x);
+}
+
+/* leading block comment */ /// @pass develop reads=plate
+@fragment
+fn fs_develop(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.uv, 0.5, 1.0);
+}
+"#;
+        assert_eq!(collect_pass_directive_lines(line_comment_and_inline, &meter).len(), 2);
+        assert!(
+            alpha_problems(line_comment_and_inline).is_empty(),
+            "both passes must be recognized so fs_plate is skipped: {:?}",
+            alpha_problems(line_comment_and_inline)
+        );
+
+        // 3. `struct/*c*/Inputs {` (and preceded on the same line by another decl) must still
+        //    enter `struct Inputs` mode so doc comments inside `struct Inputs` are never treated
+        //    as `@pass` directives, and bare `/// @pass   ` with no name is ignored.
+        let struct_comment_inputs = r#"
+const X: f32 = 1.0; struct/*c*/Inputs {
+    /// @pass not_a_real_pass
+    /// default=0.5 range=0..1
+    amount: f32,
+}
+
+/// @pass   
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let a = smoothstep(0.1, 0.9, in.uv.x);
+    return vec4<f32>(vec3<f32>(1.0, 0.5, 0.2), a);
+}
+"#;
+        assert!(
+            collect_pass_directive_lines(struct_comment_inputs, &meter).is_empty(),
+            "struct/*c*/Inputs doc and nameless @pass must not count as pass directives"
+        );
+        let found_struct = alpha_problems(struct_comment_inputs);
+        assert_eq!(found_struct.len(), 1, "{found_struct:?}");
+        assert_eq!(found_struct[0].0, "fs_main");
+
+        // 4. Unterminated `/*` block comment at EOF must never panic or treat trailing
+        //    commented `@pass` text as an active pass directive.
+        let unterminated = r#"
+/// @pass plate
+@fragment
+fn fs_plate(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.uv, 0.0, in.uv.x);
+}
+
+/// @pass develop reads=plate
+@fragment
+fn fs_develop(in: NuxVert) -> @location(0) vec4<f32> {
+    let a = smoothstep(0.1, 0.9, in.uv.x);
+    return vec4<f32>(vec3<f32>(0.8, 0.3, 0.1), a);
+}
+
+/* unterminated block comment
+/// @pass trailing_commented_pass reads=develop
+"#;
+        assert_eq!(collect_pass_directive_lines(unterminated, &meter).len(), 2);
+        let found_unterminated = alpha_problems(unterminated);
+        assert_eq!(found_unterminated.len(), 1, "{found_unterminated:?}");
+        assert_eq!(found_unterminated[0].0, "fs_develop");
     }
 
     #[test]

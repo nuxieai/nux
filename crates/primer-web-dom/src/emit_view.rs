@@ -1808,8 +1808,9 @@ fn emit_wasm_canvas_island(
 
     // Collect attached shader-effect / shader-paint assets and unnamed Luau-only
     // scene dependency assets (`scene:model`, `scene:material`, `scene:image`)
-    // into the web manifest even when no named input entry exists for them.
-    for obj in objects {
+    // into the web manifest even when no named input entry exists for them (or
+    // when two attached shaders share an input name).
+    for (pos, obj) in objects.iter().enumerate() {
         let consts = object_constants(tables, obj);
         match obj.kind {
             keys::TYPE_SHADER_EFFECT if target_obj.kind != keys::TYPE_SHADER_EFFECT => {
@@ -1849,12 +1850,34 @@ fn emit_wasm_canvas_island(
                 }
             }
             keys::TYPE_SHADER_INPUT_IMAGE => {
-                if let Some(asset) = find_asset(tables, consts, keys::PROP_SHADER_INPUT_IMAGE_ASSET_ID) {
+                if idx
+                    .target_bindings
+                    .contains_key(&(el_id, pos as u32, keys::PROP_SHADER_INPUT_IMAGE_ASSET_ID))
+                {
+                    for asset in &tables.assets {
+                        if let SceneAsset::Picture { path, .. } = asset
+                            && !path.is_empty()
+                        {
+                            collector.assets.insert(path.clone());
+                        }
+                    }
+                } else if let Some(asset) = find_asset(tables, consts, keys::PROP_SHADER_INPUT_IMAGE_ASSET_ID) {
                     collector.assets.insert(asset.to_owned());
                 }
             }
             keys::TYPE_SHADER_INPUT_VIDEO => {
-                if let Some(asset) = find_asset(tables, consts, keys::PROP_SHADER_INPUT_VIDEO_ASSET_ID) {
+                if idx
+                    .target_bindings
+                    .contains_key(&(el_id, pos as u32, keys::PROP_SHADER_INPUT_VIDEO_ASSET_ID))
+                {
+                    for asset in &tables.assets {
+                        if let SceneAsset::Video { path, .. } = asset
+                            && !path.is_empty()
+                        {
+                            collector.assets.insert(path.clone());
+                        }
+                    }
+                } else if let Some(asset) = find_asset(tables, consts, keys::PROP_SHADER_INPUT_VIDEO_ASSET_ID) {
                     collector.assets.insert(asset.to_owned());
                 }
             }
@@ -1923,15 +1946,7 @@ fn emit_wasm_canvas_island(
                         seen_inputs.insert(name.to_owned());
                         input_entries.push(format!("{}: () => ({expr})", js_string(name)));
                     }
-                    for asset in &tables.assets {
-                        if let SceneAsset::Picture { path, .. } = asset
-                            && !path.is_empty()
-                        {
-                            collector.assets.insert(path.clone());
-                        }
-                    }
                 } else if let Some(asset) = find_asset(tables, consts, keys::PROP_SHADER_INPUT_IMAGE_ASSET_ID) {
-                    collector.assets.insert(asset.to_owned());
                     seen_inputs.insert(name.to_owned());
                     input_entries.push(format!("{}: () => {}", js_string(name), js_string(asset)));
                 }
@@ -1947,15 +1962,7 @@ fn emit_wasm_canvas_island(
                         seen_inputs.insert(name.to_owned());
                         input_entries.push(format!("{}: () => ({expr})", js_string(name)));
                     }
-                    for asset in &tables.assets {
-                        if let SceneAsset::Video { path, .. } = asset
-                            && !path.is_empty()
-                        {
-                            collector.assets.insert(path.clone());
-                        }
-                    }
                 } else if let Some(asset) = find_asset(tables, consts, keys::PROP_SHADER_INPUT_VIDEO_ASSET_ID) {
-                    collector.assets.insert(asset.to_owned());
                     seen_inputs.insert(name.to_owned());
                     input_entries.push(format!("{}: () => {}", js_string(name), js_string(asset)));
                 }

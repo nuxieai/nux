@@ -6506,24 +6506,71 @@ impl<'a> Checker<'a> {
     /// Resolves a declarative shader texture binding to publish-time media
     /// pictures (or folder pictures), also allowing preview-only `""` empty
     /// placeholder arguments on components whose production callers supply
-    /// valid publish-time media pictures. Returns `(candidates, dynamic_needed)`.
+    /// valid publish-time media pictures.
+    ///
+    /// Returns `(candidates_with_in_prod, dynamic_needed)` where each candidate
+    /// carries `in_prod: bool` so production assets are checked against
+    /// production `MAX_ASSETS_BYTES` while preview-only folder assets remain
+    /// registered in `scene.assets` for editor previews without charging
+    /// production budgets.
     pub(in crate::check) fn resolve_shader_media_images(
         &self,
         component: usize,
         expr: &Expr,
-    ) -> Option<(Vec<ResolvedPictureCandidate>, bool)> {
-        if let Some(candidates) = self.resolve_media_images(component, expr) {
-            return Some((candidates, false));
-        }
-        if self.preview_files.is_empty() || !self.media_prod_reachable_components.contains(&component) {
+    ) -> Option<(Vec<(ResolvedPictureCandidate, bool)>, bool)> {
+        if self.media_steps.is_empty() && self.folder_pictures.is_empty() {
             return None;
         }
         let file = self.components.get(component).map_or(0, |info| info.file);
         let all = self.eval_media_candidates_in(component, expr, file, false)?;
-        let _ = self.resolve_picture_candidates(all, true)?;
-        let prod = self.eval_media_candidates_in(component, expr, file, true)?;
-        let resolved = self.resolve_picture_candidates(prod, false)?;
-        Some((resolved, true))
+        let has_empty = self.meter.each(&all).any(|val| {
+            matches!(val, MediaValue::Text { value, media_step: None } if value.is_empty())
+        });
+        if self.meter.out() {
+            return None;
+        }
+        let in_prod_component = self.media_prod_reachable_components.contains(&component);
+        let has_previews = !self.preview_files.is_empty();
+        if has_empty && (!has_previews || !in_prod_component) {
+            return None;
+        }
+        let all_resolved = self.resolve_picture_candidates(all, has_empty)?;
+        if has_previews && in_prod_component {
+            let prod = self.eval_media_candidates_in(component, expr, file, true)?;
+            let prod_resolved = self.resolve_picture_candidates(prod, false)?;
+            let prod_keys: HashSet<(&'static str, usize, Option<&str>)> = self
+                .meter
+                .each(&prod_resolved)
+                .map(|c| match c {
+                    ResolvedPictureCandidate::MediaStep(idx) => ("m", *idx, None),
+                    ResolvedPictureCandidate::VideoPosterStep(idx) => ("p", *idx, None),
+                    ResolvedPictureCandidate::FolderAsset { path, .. } => ("f", 0, Some(path.as_str())),
+                })
+                .collect();
+            if self.meter.out() {
+                return None;
+            }
+            let mut annotated = Vec::with_capacity(all_resolved.len());
+            for candidate in all_resolved {
+                if !self.meter.charge(1) {
+                    return None;
+                }
+                let key = match &candidate {
+                    ResolvedPictureCandidate::MediaStep(idx) => ("m", *idx, None),
+                    ResolvedPictureCandidate::VideoPosterStep(idx) => ("p", *idx, None),
+                    ResolvedPictureCandidate::FolderAsset { path, .. } => ("f", 0, Some(path.as_str())),
+                };
+                let is_prod = prod_keys.contains(&key);
+                annotated.push((candidate, is_prod));
+            }
+            return Some((annotated, has_empty));
+        }
+        let annotated: Vec<_> = self
+            .meter
+            .each(all_resolved)
+            .map(|candidate| (candidate, in_prod_component))
+            .collect();
+        (!self.meter.out()).then_some((annotated, false))
     }
 
     fn resolve_video_candidates(
@@ -6596,24 +6643,69 @@ impl<'a> Checker<'a> {
     /// Resolves a declarative shader texture binding to publish-time media
     /// videos (or folder videos), also allowing preview-only `""` empty
     /// placeholder arguments on components whose production callers supply
-    /// valid publish-time media videos. Returns `(candidates, dynamic_needed)`.
+    /// valid publish-time media videos.
+    ///
+    /// Returns `(candidates_with_in_prod, dynamic_needed)` where each candidate
+    /// carries `in_prod: bool` so production assets are checked against
+    /// production `MAX_ASSETS_BYTES` while preview-only folder assets remain
+    /// registered in `scene.assets` for editor previews without charging
+    /// production budgets.
     pub(in crate::check) fn resolve_shader_media_videos(
         &self,
         component: usize,
         expr: &Expr,
-    ) -> Option<(Vec<ResolvedVideoCandidate>, bool)> {
-        if let Some(candidates) = self.resolve_media_videos(component, expr) {
-            return Some((candidates, false));
-        }
-        if self.preview_files.is_empty() || !self.media_prod_reachable_components.contains(&component) {
+    ) -> Option<(Vec<(ResolvedVideoCandidate, bool)>, bool)> {
+        if self.media_steps.is_empty() && self.folder_videos.is_empty() {
             return None;
         }
         let file = self.components.get(component).map_or(0, |info| info.file);
         let all = self.eval_media_candidates_in(component, expr, file, false)?;
-        let _ = self.resolve_video_candidates(all, true)?;
-        let prod = self.eval_media_candidates_in(component, expr, file, true)?;
-        let resolved = self.resolve_video_candidates(prod, false)?;
-        Some((resolved, true))
+        let has_empty = self.meter.each(&all).any(|val| {
+            matches!(val, MediaValue::Text { value, media_step: None } if value.is_empty())
+        });
+        if self.meter.out() {
+            return None;
+        }
+        let in_prod_component = self.media_prod_reachable_components.contains(&component);
+        let has_previews = !self.preview_files.is_empty();
+        if has_empty && (!has_previews || !in_prod_component) {
+            return None;
+        }
+        let all_resolved = self.resolve_video_candidates(all, has_empty)?;
+        if has_previews && in_prod_component {
+            let prod = self.eval_media_candidates_in(component, expr, file, true)?;
+            let prod_resolved = self.resolve_video_candidates(prod, false)?;
+            let prod_keys: HashSet<(&'static str, usize, Option<&str>)> = self
+                .meter
+                .each(&prod_resolved)
+                .map(|c| match c {
+                    ResolvedVideoCandidate::MediaStep(idx) => ("m", *idx, None),
+                    ResolvedVideoCandidate::FolderAsset { path, .. } => ("f", 0, Some(path.as_str())),
+                })
+                .collect();
+            if self.meter.out() {
+                return None;
+            }
+            let mut annotated = Vec::with_capacity(all_resolved.len());
+            for candidate in all_resolved {
+                if !self.meter.charge(1) {
+                    return None;
+                }
+                let key = match &candidate {
+                    ResolvedVideoCandidate::MediaStep(idx) => ("m", *idx, None),
+                    ResolvedVideoCandidate::FolderAsset { path, .. } => ("f", 0, Some(path.as_str())),
+                };
+                let is_prod = prod_keys.contains(&key);
+                annotated.push((candidate, is_prod));
+            }
+            return Some((annotated, has_empty));
+        }
+        let annotated: Vec<_> = self
+            .meter
+            .each(all_resolved)
+            .map(|candidate| (candidate, in_prod_component))
+            .collect();
+        (!self.meter.out()).then_some((annotated, false))
     }
 
     /// Resolves a checked `model3d <expr>` or `scene3d` `Input<Model3d>`

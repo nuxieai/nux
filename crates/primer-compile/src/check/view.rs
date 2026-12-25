@@ -6120,13 +6120,13 @@ impl<'a> Checker<'a> {
                         }
                         if let Some((candidates, dynamic_needed)) = self.resolve_shader_media_images(component, &checked) {
                             let mut resolved: Vec<Picture> = Vec::new();
-                            for candidate in self.meter.each(candidates) {
+                            for (candidate, in_prod) in self.meter.each(candidates) {
                                 let (path, width, height) = match candidate {
                                     super::media::ResolvedPictureCandidate::MediaStep(step_idx) => {
                                         let Some(step) = self.media_steps.get(step_idx).cloned() else {
                                             return None;
                                         };
-                                        if step.chosen.is_some() {
+                                        if in_prod && step.chosen.is_some() {
                                             self.check_picture_limits(file, value.span, &step.address, step.width, step.height, step.bytes)?
                                         } else {
                                             (step.address, step.width, step.height)
@@ -6137,7 +6137,7 @@ impl<'a> Checker<'a> {
                                             return None;
                                         };
                                         let poster_path = step.poster?;
-                                        if step.chosen.is_some() && step.poster_bytes > 0 {
+                                        if in_prod && step.chosen.is_some() && step.poster_bytes > 0 {
                                             self.check_picture_limits(
                                                 file,
                                                 value.span,
@@ -6151,7 +6151,11 @@ impl<'a> Checker<'a> {
                                         }
                                     }
                                     super::media::ResolvedPictureCandidate::FolderAsset { path, width, height, bytes } => {
-                                        self.check_picture_limits(file, value.span, &path, width, height, bytes)?
+                                        if in_prod {
+                                            self.check_picture_limits(file, value.span, &path, width, height, bytes)?
+                                        } else {
+                                            (path, width, height)
+                                        }
                                     }
                                 };
                                 resolved.push(Picture { path, width, height, fit: ImageFit::Fill });
@@ -6176,20 +6180,24 @@ impl<'a> Checker<'a> {
                         }
                         if let Some((candidates, dynamic_needed)) = self.resolve_shader_media_videos(component, &checked) {
                             let mut resolved: Vec<VideoAsset> = Vec::new();
-                            for candidate in self.meter.each(candidates) {
+                            for (candidate, in_prod) in self.meter.each(candidates) {
                                 let (path, width, height) = match candidate {
                                     super::media::ResolvedVideoCandidate::MediaStep(step_idx) => {
                                         let Some(step) = self.media_steps.get(step_idx).cloned() else {
                                             return None;
                                         };
-                                        if step.chosen.is_some() {
+                                        if in_prod && step.chosen.is_some() {
                                             self.check_video_limits(file, value.span, &step.address, step.width, step.height, step.bytes)?
                                         } else {
                                             (step.address, step.width, step.height)
                                         }
                                     }
                                     super::media::ResolvedVideoCandidate::FolderAsset { path, width, height, bytes } => {
-                                        self.check_video_limits(file, value.span, &path, width, height, bytes)?
+                                        if in_prod {
+                                            self.check_video_limits(file, value.span, &path, width, height, bytes)?
+                                        } else {
+                                            (path, width, height)
+                                        }
                                     }
                                 };
                                 resolved.push(VideoAsset { path, width, height });
