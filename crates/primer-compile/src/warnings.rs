@@ -30,6 +30,7 @@ mod exit_animation_placement;
 mod keyframes_off_frame;
 mod keyframes_quantize_alone;
 mod media_empty;
+pub(crate) mod media_unused_resource;
 mod move_nothing_flies;
 mod move_transfer_breaks;
 mod svg_group_opacity;
@@ -40,8 +41,11 @@ mod system_ui_shared;
 mod take_unused;
 mod target_web_only;
 mod text_ellipsis_wraps;
+pub(crate) mod unused_component;
 mod web_checkout_slot_missing;
 mod web_product_missing_web_id;
+
+pub use unused_component::{SvgMetrics, UnusedComponent};
 
 /// The word an author reads for a warning, `()` for one and `(plural)`
 /// for many, as a literal a `concat!` can take: what [`WORD`] and the
@@ -152,7 +156,7 @@ impl Warnings {
 
 // A kind is admitted only if every program it fires on has an edit that is right for what the author meant. A warning cannot be silenced, so one that fires on a program the author meant as written is a bug in the kind.
 /// Every kind of warning, in the order their finders run ([`FINDERS`]).
-pub const ALL: &[Kind] = &[move_nothing_flies::KIND, move_transfer_breaks::KIND, svg_group_opacity::KIND, keyframes_off_frame::KIND, keyframes_quantize_alone::KIND, take_unused::KIND, text_ellipsis_wraps::KIND, exit_animation_placement::KIND, media_empty::KIND, web_product_missing_web_id::KIND, web_checkout_slot_missing::KIND, system_fake_permission_alert::KIND, system_fake_os_sheet::KIND, system_fake_keyboard::KIND, target_web_only::KIND];
+pub const ALL: &[Kind] = &[move_nothing_flies::KIND, move_transfer_breaks::KIND, svg_group_opacity::KIND, keyframes_off_frame::KIND, keyframes_quantize_alone::KIND, take_unused::KIND, text_ellipsis_wraps::KIND, exit_animation_placement::KIND, media_empty::KIND, media_unused_resource::KIND, unused_component::KIND, web_product_missing_web_id::KIND, web_checkout_slot_missing::KIND, system_fake_permission_alert::KIND, system_fake_os_sheet::KIND, system_fake_keyboard::KIND, target_web_only::KIND];
 
 /// The kind with this id.
 pub fn kind_of(id: &str) -> Option<Kind> {
@@ -173,7 +177,7 @@ type Finder = fn(&Checked, &Tables, &Meter) -> Vec<Warned>;
 /// (`tests/warnings.rs`, and `nux-cli`'s tests of `nux check` and
 /// `nux explain`), and every loop of it charges the meter as the
 /// emitter's do.
-const FINDERS: &[Finder] = &[move_nothing_flies::find, move_transfer_breaks::find, svg_group_opacity::find, keyframes_off_frame::find, keyframes_quantize_alone::find, take_unused::find, text_ellipsis_wraps::find, exit_animation_placement::find, media_empty::find, web_product_missing_web_id::find, web_checkout_slot_missing::find, system_fake_permission_alert::find, system_fake_os_sheet::find, system_fake_keyboard::find, target_web_only::find];
+const FINDERS: &[Finder] = &[move_nothing_flies::find, move_transfer_breaks::find, svg_group_opacity::find, keyframes_off_frame::find, keyframes_quantize_alone::find, take_unused::find, text_ellipsis_wraps::find, exit_animation_placement::find, media_empty::find, media_unused_resource::find, unused_component::find, web_product_missing_web_id::find, web_checkout_slot_missing::find, system_fake_permission_alert::find, system_fake_os_sheet::find, system_fake_keyboard::find, target_web_only::find];
 
 /// A warning as it is found, its file and the files of its other places
 /// named by position, as a refusal is ([`crate::refusals::Raised`]). A
@@ -256,13 +260,14 @@ pub(crate) fn listed<'p, 't>(found: Vec<Warned>, path: impl Fn(usize) -> &'p str
         }
     }
     // b. The first [`MAX_WARNINGS`], sorted; the rest counted. Keep `media.empty`
-    //    ahead of other kinds when selecting past `MAX_WARNINGS` so Publish does
-    //    not lose empty-media warnings behind 20 layout warnings.
+    //    and `media.unused_resource` ahead of other kinds when selecting past
+    //    `MAX_WARNINGS` so Publish and `--strict-media` never lose media warnings
+    //    behind 20 layout warnings.
     let more = kept.len().saturating_sub(MAX_WARNINGS);
     if kept.len() > MAX_WARNINGS {
         let by_priority = |one: &(&'p str, Warned), other: &(&'p str, Warned)| {
-            let p_one = one.1.kind.id != media_empty::KIND.id;
-            let p_other = other.1.kind.id != media_empty::KIND.id;
+            let p_one = one.1.kind.id != media_empty::KIND.id && one.1.kind.id != media_unused_resource::KIND.id;
+            let p_other = other.1.kind.id != media_empty::KIND.id && other.1.kind.id != media_unused_resource::KIND.id;
             p_one.cmp(&p_other).then_with(|| by_order(one, other))
         };
         kept.select_nth_unstable_by(MAX_WARNINGS, by_priority);

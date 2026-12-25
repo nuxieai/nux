@@ -79,8 +79,8 @@ use primer_compile::syntax::Span;
 use primer_compile::warnings::Warnings;
 use primer_compile::{
     Asset, AssetKind, CheckOptions, CompiledRecording, CompiledTest, Drawing, ExternalPackages,
-    Header, MediaStep, MediaSummaryRow, ResolvedMedia, TestKind, check_in_with_media,
-    check_with_options, emit_for_host, emit_preview,
+    Header, MediaStep, MediaSummaryRow, ResolvedMedia, SvgMetrics, TestKind, UnusedComponent,
+    UnusedMediaResource, check_in_with_media, check_with_options, emit_for_host, emit_preview,
 };
 use primer_plan::{BytesError, Place, Plan, SceneNames, encode_plan};
 use sha2::{Digest, Sha256};
@@ -1015,6 +1015,12 @@ pub struct Built {
     pub map: Map,
     /// Publish-time media steps discovered by compiling the folder.
     pub media_steps: Vec<MediaStep>,
+    /// Uncapped unused publish-time `nuxie/media` steps.
+    pub unused_media_resources: Vec<UnusedMediaResource>,
+    /// Uncapped unreferenced non-root components.
+    pub unused_components: Vec<UnusedComponent>,
+    /// Live vs dead inline `svg` counts and source byte totals.
+    pub svg_metrics: SvgMetrics,
     /// Summary rows for `nux check`'s media list.
     pub media_summary: Vec<MediaSummaryRow>,
     /// Compiled recordings beside (never inside) the shipped plan.
@@ -1423,6 +1429,9 @@ fn finish_compile(
         names: host.names,
         map: host.map,
         media_steps: host.media_steps,
+        unused_media_resources: host.unused_media_resources,
+        unused_components: host.unused_components,
+        svg_metrics: host.svg_metrics,
         media_summary: host.media_summary,
         recordings: host.recordings,
         loaded: (host.plan, host.server),

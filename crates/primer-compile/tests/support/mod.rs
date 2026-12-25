@@ -552,6 +552,7 @@ impl Walk<'_> {
             span: _,
             name,
             root: _,
+            explicitly_exported: _,
             transferable: _,
             props,
             states,
@@ -957,7 +958,7 @@ impl Walk<'_> {
     }
 
     fn element(&mut self, at: &str, component: &ComponentDecl, element: &ElementDecl) {
-        let ElementDecl { span: _, tag, id, shared_element, content, attributes, class: _, disabled, press, swiperight, swipeleft, swipeup: _, swipedown: _, swipe_mode: _, swipe_threshold: _, drag_cross_axis: _, scroll_axis: _, input, toggle: _, slider: _, select: _, option: _, progress: _, appearance: _, scheme: _, status_bar, home_bar, picture: _, picture_placeholder: _, picture_choices: _, runtime_picture, video: _, canvas, symbol: _, svg: _, face: _, face_from: _, animation: _, enter_animation: _, exit_animation: _, animationend, animationcue, transitionend: _, scroll_timeline: _, drag_timeline: _, part: _, roles: _, run: _, joins: _, exit_joins: _, graphics_keys: _, children, tags: _, shader: _, shader_effects: _, shader_paint: _, model3d: _, scene3d, app: _ } = element;
+        let ElementDecl { span: _, tag, id, shared_element, content, attributes, class: _, disabled, press, swiperight, swipeleft, swipeup: _, swipedown: _, swipe_mode: _, swipe_threshold: _, drag_cross_axis: _, scroll_axis: _, input, toggle: _, slider: _, select: _, option: _, progress: _, appearance: _, scheme: _, status_bar, home_bar, picture: _, picture_placeholder: _, picture_choices: _, runtime_picture, video: _, canvas, symbol: _, svg: _, face: _, face_from: _, animation: _, enter_animation: _, exit_animation: _, animationend, animationcue, transitionend: _, scroll_timeline: _, drag_timeline: _, part: _, roles: _, run: _, joins: _, exit_joins: _, graphics_keys: _, children, tags: _, shader: _, shader_effects: _, shader_paint: _, model3d: _, scene3d, app: _, scroll: _ } = element;
         if let Some(shared) = shared_element {
             self.shown(at, shared);
         }

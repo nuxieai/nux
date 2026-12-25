@@ -295,6 +295,9 @@ pub struct ComponentDecl {
     pub name: Name,
     /// Whether it is the program.
     pub root: bool,
+    /// Whether this component was explicitly marked with `export component` or
+    /// re-exported via `export use`.
+    pub explicitly_exported: bool,
     /// Where it is marked `transferable`, when it is: one living instance
     /// of it flies between two of its uses a `move` row pairs
     /// ([`crate::emit::moves`]). A page's mark is refused

@@ -39,6 +39,18 @@ const MAX_EVAL_DEPTH: usize = 32;
 /// or `for`-loop item list before falling back to `Dynamic` (UNIV-8020).
 const MAX_PROP_CANDIDATES: usize = 64;
 
+/// Which kind of media sink in `check/view.rs` is resolving an expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::check) enum ViewMediaAccept {
+    Image,
+    Video,
+    Model3d,
+}
+
+type MediaExprSite<'e> = (usize, &'e Expr, Vec<&'e Expr>);
+type CallerPropExprs<'e> = HashMap<(usize, usize), Vec<MediaExprSite<'e>>>;
+type ActionArgExprs<'e> = HashMap<(usize, usize, usize), Vec<MediaExprSite<'e>>>;
+
 /// One static picture candidate resolved by [`Checker::resolve_media_images`]:
 /// either a discovered publish-time [`MediaStep`] (`Picture` or `Video.poster`)
 /// or a picture file present in the Experience folder's `assets`.
@@ -753,7 +765,7 @@ impl<'a> Checker<'a> {
                                 }
                             }
                             Err(EvalError::Runtime { .. } | EvalError::Unsupported { .. }) => {
-                                self.media_steps.truncate(before_steps);
+                                self.truncate_media_steps(before_steps);
                                 if self.meter.out() {
                                     return;
                                 }
@@ -775,7 +787,7 @@ impl<'a> Checker<'a> {
                                 | EvalError::FiniteRowItem { .. }
                                 | EvalError::UnreachableBranch,
                             ) => {
-                                self.media_steps.truncate(before_steps);
+                                self.truncate_media_steps(before_steps);
                                 if self.meter.out() {
                                     return;
                                 }
@@ -825,14 +837,14 @@ impl<'a> Checker<'a> {
                                 }
                             }
                             Err(EvalError::Runtime { name, ty, at, file }) => {
-                                self.media_steps.truncate(before_steps);
+                                self.truncate_media_steps(before_steps);
                                 if self.meter.out() {
                                     return;
                                 }
                                 self.refuse_media_runtime(file, at, &name, ty.as_ref());
                             }
                             Err(EvalError::Unsupported { name, at, file }) => {
-                                self.media_steps.truncate(before_steps);
+                                self.truncate_media_steps(before_steps);
                                 if !self.meter.out() && self.refusals.len() == before_refusals {
                                     self.refuse_media_unsupported(file, at, &name);
                                 }
@@ -846,7 +858,7 @@ impl<'a> Checker<'a> {
                                 | EvalError::FiniteRowItem { .. }
                                 | EvalError::UnreachableBranch,
                             ) => {
-                                self.media_steps.truncate(before_steps);
+                                self.truncate_media_steps(before_steps);
                                 if self.meter.out() {
                                     return;
                                 }
@@ -1128,12 +1140,12 @@ impl<'a> Checker<'a> {
                         return Ok(MediaAsset::Constant(value));
                     }
                     Err(EvalError::FiniteSelector { selector }) => {
-                        self.media_steps.truncate(before_steps);
+                        self.truncate_media_steps(before_steps);
                         selectors.push(selector);
                         continue;
                     }
                     Err(other) => {
-                        self.media_steps.truncate(before_steps);
+                        self.truncate_media_steps(before_steps);
                         return Err(other);
                     }
                 }
@@ -1142,12 +1154,12 @@ impl<'a> Checker<'a> {
             let mut domains: Vec<Vec<(String, MediaValue)>> = Vec::with_capacity(selectors.len());
             for selector in &selectors {
                 if !self.meter.charge(1) {
-                    self.media_steps.truncate(before_steps);
+                    self.truncate_media_steps(before_steps);
                     return Err(EvalError::Refused);
                 }
                 let domain = self.finite_domain(selector.finite_ty())?;
                 if domain.is_empty() {
-                    self.media_steps.truncate(before_steps);
+                    self.truncate_media_steps(before_steps);
                     return Err(EvalError::Refused);
                 }
                 domains.push(domain);
@@ -1159,7 +1171,7 @@ impl<'a> Checker<'a> {
 
             loop {
                 if !self.meter.charge(selectors.len().max(1)) {
-                    self.media_steps.truncate(before_steps);
+                    self.truncate_media_steps(before_steps);
                     return Err(EvalError::Refused);
                 }
                 let mut case_env = self.clone_media_env(base_env, false)?;
@@ -1167,7 +1179,7 @@ impl<'a> Checker<'a> {
                 let mut segments: Vec<&str> = Vec::with_capacity(selectors.len());
                 for ((&selector, domain), &idx) in selectors.iter().zip(domains.iter()).zip(indices.iter()) {
                     let Some((seg, val)) = domain.get(idx) else {
-                        self.media_steps.truncate(before_steps);
+                        self.truncate_media_steps(before_steps);
                         return Err(EvalError::Refused);
                     };
                     let val_copy = self.clone_media_value(val)?;
@@ -1179,7 +1191,7 @@ impl<'a> Checker<'a> {
 
                 let suffix = segments.join("/");
                 if !self.meter.charge(key_prefix.len().saturating_add(suffix.len()).max(1)) {
-                    self.media_steps.truncate(before_steps);
+                    self.truncate_media_steps(before_steps);
                     return Err(EvalError::Refused);
                 }
                 let case_prefix = if self.is_media_maker(ext) {
@@ -1206,7 +1218,7 @@ impl<'a> Checker<'a> {
                         cases.push(MediaCase { values: combo_values, result });
                     }
                     Err(EvalError::FiniteSelector { selector }) => {
-                        self.media_steps.truncate(before_steps);
+                        self.truncate_media_steps(before_steps);
                         if selectors.contains(&selector) {
                             return Err(EvalError::Refused);
                         }
@@ -1214,7 +1226,7 @@ impl<'a> Checker<'a> {
                         break;
                     }
                     Err(other) => {
-                        self.media_steps.truncate(before_steps);
+                        self.truncate_media_steps(before_steps);
                         return Err(other);
                     }
                 }
@@ -1223,7 +1235,7 @@ impl<'a> Checker<'a> {
                 let mut advanced = false;
                 for pos in (0..indices.len()).rev() {
                     if !self.meter.charge(1) {
-                        self.media_steps.truncate(before_steps);
+                        self.truncate_media_steps(before_steps);
                         return Err(EvalError::Refused);
                     }
                     let limit = domains.get(pos).map_or(0, Vec::len);
@@ -1243,7 +1255,7 @@ impl<'a> Checker<'a> {
             }
 
             if self.meter.out() {
-                self.media_steps.truncate(before_steps);
+                self.truncate_media_steps(before_steps);
                 return Err(EvalError::Refused);
             }
 
@@ -1691,31 +1703,35 @@ impl<'a> Checker<'a> {
             Some(p) => Some(self.clone_media_text(p)?),
             None => None,
         };
-        self.media_steps.push(MediaStep {
-            kind,
-            key: key.to_owned(),
-            resource: resource_name.to_owned(),
-            step: let_name.map(str::to_owned),
-            call: call_text.to_owned(),
-            file,
-            line: call_span.start.line,
-            model,
-            prompt,
-            settings,
-            references,
-            recipe,
-            revision,
-            address: step_address,
-            poster: step_poster,
-            poster_width,
-            poster_height,
-            poster_bytes,
-            width,
-            height,
-            seconds,
-            chosen,
-            bytes,
-        });
+        self.push_media_step(
+            MediaStep {
+                kind,
+                key: key.to_owned(),
+                resource: resource_name.to_owned(),
+                step: let_name.map(str::to_owned),
+                call: call_text.to_owned(),
+                file,
+                line: call_span.start.line,
+                model,
+                prompt,
+                settings,
+                references,
+                recipe,
+                revision,
+                address: step_address,
+                poster: step_poster,
+                poster_width,
+                poster_height,
+                poster_bytes,
+                width,
+                height,
+                seconds,
+                chosen,
+                bytes,
+            },
+            file_idx,
+            call_span,
+        );
 
         Ok(build_record(address, poster, width, height, seconds, step_index))
     }
@@ -6708,6 +6724,7 @@ impl<'a> Checker<'a> {
         (!self.meter.out()).then_some((annotated, false))
     }
 
+
     /// Resolves a checked `model3d <expr>` or `scene3d` `Input<Model3d>`
     /// expression in `component` to every distinct discovered publish-time
     /// [`MediaStep`] (`MediaKind::Model3d`) or folder `.glb` asset it can
@@ -6759,6 +6776,1258 @@ impl<'a> Checker<'a> {
             }
         }
         (!resolved.is_empty()).then_some(resolved)
+    }
+
+    fn push_media_step(&mut self, step: MediaStep, file_idx: usize, call_span: Span) {
+        self.media_steps.push(step);
+        self.media_step_places.push((crate::checked::FileId(file_idx), call_span));
+    }
+
+    fn truncate_media_steps(&mut self, len: usize) {
+        self.media_steps.truncate(len);
+        self.media_step_places.truncate(len);
+    }
+
+    /// Records every publish-time [`MediaStep`] index reachable from a statically
+    /// resolved view media expression (`image`, `video`, `video poster=`,
+    /// `model3d`, `canvas` `Input<Image>`, `scene3d` `Input<Image>`/`Input<Model3d>`),
+    /// without deduplicating across distinct steps that share a content-addressed blob.
+    pub(in crate::check) fn record_view_media_expr(
+        &mut self,
+        component: usize,
+        expr: &Expr,
+        accept: ViewMediaAccept,
+    ) {
+        if self.media_steps.is_empty() {
+            return;
+        }
+        let file = self.components.get(component).map_or(0, |info| info.file);
+        let candidates = self
+            .eval_media_candidates_in(component, expr, file, true)
+            .or_else(|| self.eval_media_candidates_in(component, expr, file, false));
+        let Some(candidates) = candidates else {
+            return;
+        };
+        let entry = self.view_resolved_media_steps.entry(component).or_default();
+        for val in candidates {
+            if !self.meter.charge(1) {
+                return;
+            }
+            let MediaValue::Text { value, media_step: Some(step_idx) } = val else {
+                continue;
+            };
+            let Some(step) = self.media_steps.get(step_idx) else {
+                continue;
+            };
+            let accepted = match accept {
+                ViewMediaAccept::Image => {
+                    step.kind == MediaKind::Picture
+                        || (step.kind == MediaKind::Video && step.poster.as_deref() == Some(value.as_str()))
+                }
+                ViewMediaAccept::Video => step.kind == MediaKind::Video && step.address == value,
+                ViewMediaAccept::Model3d => step.kind == MediaKind::Model3d && step.address == value,
+            };
+            if accepted {
+                entry.insert(step_idx);
+            }
+        }
+    }
+
+    /// Computes [`Self::used_media_steps`] after [`Self::views`] finishes: every
+    /// publish-time [`MediaStep`] directly consumed by a production-reachable
+    /// view/shader/canvas/scene3d (statically or via runtime expressions) plus
+    /// every upstream step transitively referenced through `references=`.
+    pub(super) fn collect_used_media_steps(&mut self) {
+        if self.media_steps.is_empty() {
+            return;
+        }
+        // 1. Find every component reachable in production from `self.root`.
+        let mut prod_reachable: BTreeSet<usize> = BTreeSet::new();
+        let mut comp_work: Vec<usize> = Vec::new();
+        if self.root < self.components.len() && prod_reachable.insert(self.root) {
+            comp_work.push(self.root);
+        }
+        while let Some(comp_idx) = comp_work.pop() {
+            if !self.meter.charge(1) {
+                return;
+            }
+            let Some(info) = self.components.get(comp_idx) else {
+                continue;
+            };
+            if let Some(router) = &info.router {
+                for route in &router.routes {
+                    if !self.meter.charge(1) {
+                        return;
+                    }
+                    if prod_reachable.insert(route.component.0) {
+                        comp_work.push(route.component.0);
+                    }
+                }
+            }
+            let mut node_work: Vec<&crate::checked::ViewNode> = info.view.iter().rev().collect();
+            while let Some(node) = node_work.pop() {
+                if !self.meter.charge(1) {
+                    return;
+                }
+                match node {
+                    crate::checked::ViewNode::Element(el) => {
+                        if let Some(canvas) = &el.canvas {
+                            for input in &canvas.inputs {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                if let crate::checked::CanvasInputValue::Component(id) = input.value
+                                    && prod_reachable.insert(id.0)
+                                {
+                                    comp_work.push(id.0);
+                                }
+                            }
+                        }
+                        for child in el.children.iter().rev() {
+                            node_work.push(child);
+                        }
+                    }
+                    crate::checked::ViewNode::Use(used) => {
+                        if prod_reachable.insert(used.component.0) {
+                            comp_work.push(used.component.0);
+                        }
+                        for child in used.children.iter().rev() {
+                            node_work.push(child);
+                        }
+                    }
+                    crate::checked::ViewNode::For(row) => {
+                        if row.inline {
+                            for child in row.body.iter().rev() {
+                                node_work.push(child);
+                            }
+                        } else {
+                            if prod_reachable.insert(row.row.component.0) {
+                                comp_work.push(row.row.component.0);
+                            }
+                            for child in row.row.children.iter().rev() {
+                                node_work.push(child);
+                            }
+                        }
+                    }
+                    crate::checked::ViewNode::If { then, otherwise, .. } => {
+                        if let Some(other) = otherwise {
+                            node_work.push(other);
+                        }
+                        node_work.push(then);
+                    }
+                    crate::checked::ViewNode::Match { cases, .. } => {
+                        for case in cases.iter().rev() {
+                            node_work.push(&case.shows);
+                        }
+                    }
+                    crate::checked::ViewNode::Children { .. } => {}
+                }
+            }
+        }
+
+        // 2. Merge statically resolved view media steps from production-reachable components.
+        let mut used: BTreeSet<usize> = BTreeSet::new();
+        for &comp_idx in &prod_reachable {
+            if !self.meter.charge(1) {
+                return;
+            }
+            if let Some(steps) = self.view_resolved_media_steps.get(&comp_idx) {
+                for &step_idx in steps {
+                    if !self.meter.charge(1) {
+                        return;
+                    }
+                    used.insert(step_idx);
+                }
+            }
+        }
+
+        // 3. Collect literal shader/canvas/scene3d asset paths, production
+        //    caller prop/action argument mappings, and runtime media sinks.
+        let mut literal_paths: HashSet<&str> = HashSet::new();
+        let mut caller_prop_exprs: CallerPropExprs<'_> = HashMap::new();
+        let mut action_arg_exprs: ActionArgExprs<'_> = HashMap::new();
+        let mut runtime_sinks: Vec<MediaExprSite<'_>> = Vec::new();
+
+        for &comp_idx in &prod_reachable {
+            if !self.meter.charge(1) {
+                return;
+            }
+            let Some(info) = self.components.get(comp_idx) else {
+                continue;
+            };
+            if let Some(router) = &info.router {
+                for route in &router.routes {
+                    if !self.meter.charge(1) {
+                        return;
+                    }
+                    for (prop_idx, fill) in route.fills.iter().enumerate() {
+                        if !self.meter.charge(1) {
+                            return;
+                        }
+                        match fill {
+                            crate::checked::Fill::Value(expr) => {
+                                caller_prop_exprs
+                                    .entry((route.component.0, prop_idx))
+                                    .or_default()
+                                    .push((comp_idx, expr, Vec::new()));
+                            }
+                            crate::checked::Fill::Action { action, leading, .. } => {
+                                for (arg_idx, expr) in leading.iter().enumerate() {
+                                    if !self.meter.charge(1) {
+                                        return;
+                                    }
+                                    action_arg_exprs
+                                        .entry((comp_idx, *action, arg_idx))
+                                        .or_default()
+                                        .push((comp_idx, expr, Vec::new()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for action in &info.actions {
+                if !self.meter.charge(1) {
+                    return;
+                }
+                let mut step_work: Vec<&Step> = action.steps.iter().collect();
+                while let Some(step) = step_work.pop() {
+                    if !self.meter.charge(1) {
+                        return;
+                    }
+                    match step {
+                        Step::Action { action: target_action, arguments, .. } => {
+                            for (arg_idx, expr) in arguments.iter().enumerate() {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                action_arg_exprs
+                                    .entry((comp_idx, *target_action, arg_idx))
+                                    .or_default()
+                                    .push((comp_idx, expr, Vec::new()));
+                            }
+                        }
+                        Step::If { then, otherwise, .. } => {
+                            for s in then {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                step_work.push(s);
+                            }
+                            if let Some(other) = otherwise {
+                                for s in other {
+                                    if !self.meter.charge(1) {
+                                        return;
+                                    }
+                                    step_work.push(s);
+                                }
+                            }
+                        }
+                        Step::Match { cases, .. } => {
+                            for case in cases {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                for s in &case.steps {
+                                    if !self.meter.charge(1) {
+                                        return;
+                                    }
+                                    step_work.push(s);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.scan_checked_view_for_media_sinks(
+                comp_idx,
+                &info.view,
+                &mut literal_paths,
+                &mut caller_prop_exprs,
+                &mut action_arg_exprs,
+                &mut runtime_sinks,
+            );
+        }
+
+        if !literal_paths.is_empty() {
+            for (step_idx, step) in self.media_steps.iter().enumerate() {
+                if !self.meter.charge(1) {
+                    return;
+                }
+                if literal_paths.contains(step.address.as_str())
+                    || step.poster.as_deref().is_some_and(|p| literal_paths.contains(p))
+                {
+                    used.insert(step_idx);
+                }
+            }
+        }
+
+        // Map root mutations -> send server body indices that may populate them.
+        let mut mutation_bodies: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut body_by_extern: HashMap<usize, usize> = HashMap::new();
+        for (body_idx, body) in self.bodies.iter().enumerate() {
+            if !self.meter.charge(1) {
+                return;
+            }
+            if let StepsOf::Extern(ext) = body.of {
+                body_by_extern.insert(ext.0, body_idx);
+            }
+        }
+        if let Some(root_info) = self.components.get(self.root) {
+            for action in &root_info.actions {
+                if !self.meter.charge(1) {
+                    return;
+                }
+                let mut step_work: Vec<&Step> = action.steps.iter().collect();
+                while let Some(step) = step_work.pop() {
+                    if !self.meter.charge(1) {
+                        return;
+                    }
+                    match step {
+                        Step::SendInto { mutation, ext, .. } => {
+                            if let Some(&body_idx) = body_by_extern.get(&ext.0) {
+                                let list = mutation_bodies.entry(*mutation).or_default();
+                                if !list.contains(&body_idx) {
+                                    list.push(body_idx);
+                                }
+                            }
+                        }
+                        Step::If { then, otherwise, .. } => {
+                            for s in then {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                step_work.push(s);
+                            }
+                            if let Some(other) = otherwise {
+                                for s in other {
+                                    if !self.meter.charge(1) {
+                                        return;
+                                    }
+                                    step_work.push(s);
+                                }
+                            }
+                        }
+                        Step::Match { cases, .. } => {
+                            for case in cases {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                for s in &case.steps {
+                                    if !self.meter.charge(1) {
+                                        return;
+                                    }
+                                    step_work.push(s);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        for (comp_idx, sink_expr, for_lists) in runtime_sinks {
+            if !self.meter.charge(1) {
+                return;
+            }
+            self.collect_checked_expr_media_steps(
+                comp_idx,
+                sink_expr,
+                for_lists,
+                &caller_prop_exprs,
+                &action_arg_exprs,
+                &mutation_bodies,
+                &mut used,
+            );
+        }
+
+        // 4. Transitive closure backward along upstream `references=` edges.
+        let mut key_to_idx: HashMap<&str, usize> = HashMap::new();
+        for (idx, step) in self.media_steps.iter().enumerate() {
+            if !self.meter.charge(1) {
+                return;
+            }
+            key_to_idx.insert(step.key.as_str(), idx);
+        }
+        let mut ref_work: Vec<usize> = used.iter().copied().collect();
+        while let Some(step_idx) = ref_work.pop() {
+            if !self.meter.charge(1) {
+                return;
+            }
+            let Some(step) = self.media_steps.get(step_idx) else {
+                continue;
+            };
+            for reference in &step.references {
+                if !self.meter.charge(1) {
+                    return;
+                }
+                if let Some(&upstream_idx) = key_to_idx.get(reference.from_step.as_str())
+                    && used.insert(upstream_idx)
+                {
+                    ref_work.push(upstream_idx);
+                }
+            }
+        }
+
+        self.used_media_steps = used;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_checked_view_for_media_sinks<'b>(
+        &'b self,
+        comp_idx: usize,
+        nodes: &'b [crate::checked::ViewNode],
+        literal_paths: &mut HashSet<&'b str>,
+        caller_prop_exprs: &mut CallerPropExprs<'b>,
+        action_arg_exprs: &mut ActionArgExprs<'b>,
+        runtime_sinks: &mut Vec<MediaExprSite<'b>>,
+    ) {
+        enum ScanItem<'b> {
+            Node(&'b crate::checked::ViewNode),
+            PopFor,
+        }
+        let mut work: Vec<ScanItem<'b>> = self.meter.each(nodes.iter().rev()).map(ScanItem::Node).collect();
+        let mut for_lists: Vec<&'b Expr> = Vec::new();
+        while let Some(item) = work.pop() {
+            if !self.meter.charge(1) {
+                return;
+            }
+            let node = match item {
+                ScanItem::PopFor => {
+                    for_lists.pop();
+                    continue;
+                }
+                ScanItem::Node(node) => node,
+            };
+            match node {
+                crate::checked::ViewNode::Element(el) => {
+                    if let Some(rt) = &el.runtime_picture {
+                        runtime_sinks.push((comp_idx, &rt.expr, for_lists.clone()));
+                    }
+                    if let Some(video) = &el.video {
+                        if let crate::checked::VideoSource::Runtime(expr) = &video.source {
+                            runtime_sinks.push((comp_idx, expr, for_lists.clone()));
+                        }
+                        if let Some(crate::checked::VideoPoster::Runtime(expr)) = &video.poster {
+                            runtime_sinks.push((comp_idx, expr, for_lists.clone()));
+                        }
+                    }
+                    let shader_input_groups = el
+                        .shader
+                        .as_ref()
+                        .map(|s| s.inputs.as_slice())
+                        .into_iter()
+                        // unmetered: lazy iterator consumed through `self.meter.each` below
+                        .chain(el.shader_effects.iter().map(|e| e.inputs.as_slice()))
+                        .chain(el.shader_paint.as_ref().map(|p| p.inputs.as_slice()));
+                    for inputs in self.meter.each(shader_input_groups) {
+                        for input in inputs {
+                            if !self.meter.charge(1) {
+                                return;
+                            }
+                            match &input.value {
+                                crate::checked::ShaderInputValue::Image(pic) => {
+                                    literal_paths.insert(pic.path.as_str());
+                                }
+                                crate::checked::ShaderInputValue::ImageChoices(expr, pics) => {
+                                    runtime_sinks.push((comp_idx, expr, for_lists.clone()));
+                                    for pic in pics {
+                                        if !self.meter.charge(1) {
+                                            return;
+                                        }
+                                        literal_paths.insert(pic.path.as_str());
+                                    }
+                                }
+                                crate::checked::ShaderInputValue::Video(vid) => {
+                                    literal_paths.insert(vid.path.as_str());
+                                }
+                                crate::checked::ShaderInputValue::VideoChoices(expr, vids) => {
+                                    runtime_sinks.push((comp_idx, expr, for_lists.clone()));
+                                    for vid in vids {
+                                        if !self.meter.charge(1) {
+                                            return;
+                                        }
+                                        literal_paths.insert(vid.path.as_str());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(canvas) = &el.canvas {
+                        for input in &canvas.inputs {
+                            if !self.meter.charge(1) {
+                                return;
+                            }
+                            if let crate::checked::CanvasInputValue::Video(vid) = &input.value {
+                                literal_paths.insert(vid.path.as_str());
+                            }
+                        }
+                    }
+                    if let Some(scene3d) = &el.scene3d {
+                        for input in &scene3d.inputs {
+                            if !self.meter.charge(1) {
+                                return;
+                            }
+                            if let crate::checked::Scene3dInputValue::Video(vid) = &input.value {
+                                literal_paths.insert(vid.path.as_str());
+                            }
+                        }
+                    }
+                    for press in [
+                        el.press.as_ref(),
+                        el.swiperight.as_ref(),
+                        el.swipeleft.as_ref(),
+                        el.swipeup.as_ref(),
+                        el.swipedown.as_ref(),
+                        el.animationend.as_ref(),
+                        el.animationcue.as_ref(),
+                        el.transitionend.as_ref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if !self.meter.charge(1) {
+                            return;
+                        }
+                        if let crate::checked::Press::Action { action, arguments, .. } = press {
+                            for (arg_idx, expr) in arguments.iter().enumerate() {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                action_arg_exprs
+                                    .entry((comp_idx, *action, arg_idx))
+                                    .or_default()
+                                    .push((comp_idx, expr, for_lists.clone()));
+                            }
+                        }
+                    }
+                    for child in self.meter.each(el.children.iter().rev()) {
+                        work.push(ScanItem::Node(child));
+                    }
+                }
+                crate::checked::ViewNode::Use(used) => {
+                    for (prop_idx, fill) in used.fills.iter().enumerate() {
+                        if !self.meter.charge(1) {
+                            return;
+                        }
+                        match fill {
+                            crate::checked::Fill::Value(expr) => {
+                                caller_prop_exprs
+                                    .entry((used.component.0, prop_idx))
+                                    .or_default()
+                                    .push((comp_idx, expr, for_lists.clone()));
+                            }
+                            crate::checked::Fill::Action { action, leading, .. } => {
+                                for (arg_idx, expr) in leading.iter().enumerate() {
+                                    if !self.meter.charge(1) {
+                                        return;
+                                    }
+                                    action_arg_exprs
+                                        .entry((comp_idx, *action, arg_idx))
+                                        .or_default()
+                                        .push((comp_idx, expr, for_lists.clone()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    for child in self.meter.each(used.children.iter().rev()) {
+                        work.push(ScanItem::Node(child));
+                    }
+                }
+                crate::checked::ViewNode::For(row) => {
+                    for_lists.push(&row.list);
+                    work.push(ScanItem::PopFor);
+                    if row.inline {
+                        for child in self.meter.each(row.body.iter().rev()) {
+                            work.push(ScanItem::Node(child));
+                        }
+                    } else {
+                        for (prop_idx, fill) in row.row.fills.iter().enumerate() {
+                            if !self.meter.charge(1) {
+                                return;
+                            }
+                            match fill {
+                                crate::checked::Fill::Value(expr) => {
+                                    caller_prop_exprs
+                                        .entry((row.row.component.0, prop_idx))
+                                        .or_default()
+                                        .push((comp_idx, expr, for_lists.clone()));
+                                }
+                                crate::checked::Fill::Action { action, leading, .. } => {
+                                    for (arg_idx, expr) in leading.iter().enumerate() {
+                                        if !self.meter.charge(1) {
+                                            return;
+                                        }
+                                        action_arg_exprs
+                                            .entry((comp_idx, *action, arg_idx))
+                                            .or_default()
+                                            .push((comp_idx, expr, for_lists.clone()));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        for child in self.meter.each(row.row.children.iter().rev()) {
+                            work.push(ScanItem::Node(child));
+                        }
+                    }
+                }
+                crate::checked::ViewNode::If { then, otherwise, .. } => {
+                    if let Some(other) = otherwise {
+                        work.push(ScanItem::Node(other.as_ref()));
+                    }
+                    work.push(ScanItem::Node(then.as_ref()));
+                }
+                crate::checked::ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases.iter().rev()) {
+                        work.push(ScanItem::Node(case.shows.as_ref()));
+                    }
+                }
+                crate::checked::ViewNode::Children { .. } => {}
+            }
+        }
+    }
+
+    fn collect_media_value_steps(
+        &self,
+        val: &MediaValue,
+        proj: &[(usize, usize)],
+        depth: usize,
+        found: &mut BTreeSet<usize>,
+    ) {
+        if depth > MAX_EMIT_DEPTH || !self.meter.charge(1) {
+            return;
+        }
+        match val {
+            MediaValue::Text { media_step: Some(step_idx), .. } if proj.is_empty() => {
+                found.insert(*step_idx);
+            }
+            MediaValue::Record { shape, fields } => {
+                if let Some((&(proj_shape, field_idx), rest)) = proj.split_last() {
+                    if proj_shape == shape.0
+                        && let Some(field) = fields.get(field_idx)
+                    {
+                        self.collect_media_value_steps(field, rest, depth.saturating_add(1), found);
+                    }
+                } else {
+                    for field in fields {
+                        self.collect_media_value_steps(field, &[], depth.saturating_add(1), found);
+                    }
+                }
+            }
+            MediaValue::List(items) => {
+                for item in items {
+                    self.collect_media_value_steps(item, proj, depth.saturating_add(1), found);
+                }
+            }
+            MediaValue::Some(inner) => {
+                self.collect_media_value_steps(inner, proj, depth.saturating_add(1), found);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_media_asset_steps(
+        &self,
+        asset: &MediaAsset,
+        proj: &[(usize, usize)],
+        found: &mut BTreeSet<usize>,
+    ) {
+        match asset {
+            MediaAsset::Constant(val) => self.collect_media_value_steps(val, proj, 0, found),
+            MediaAsset::Table { cases, .. } => {
+                for case in cases {
+                    if !self.meter.charge(1) {
+                        return;
+                    }
+                    self.collect_media_value_steps(&case.result, proj, 0, found);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_checked_expr_media_steps<'b>(
+        &'b self,
+        component: usize,
+        expr: &'b Expr,
+        for_lists: Vec<&'b Expr>,
+        caller_prop_exprs: &CallerPropExprs<'b>,
+        action_arg_exprs: &ActionArgExprs<'b>,
+        mutation_bodies: &HashMap<usize, Vec<usize>>,
+        found: &mut BTreeSet<usize>,
+    ) {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum TraceOrigin {
+            View,
+            Action(usize),
+            SendBody(usize),
+            Function(usize),
+        }
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum Visited {
+            Expr(usize, TraceOrigin, usize, Vec<(usize, usize)>),
+            Prop(usize, usize, Vec<(usize, usize)>),
+            State(usize, usize, Vec<(usize, usize)>),
+            Derive(usize, usize, Vec<(usize, usize)>),
+            Fact(usize, Vec<(usize, usize)>),
+            Matched(usize, Vec<(usize, usize)>),
+            Mutation(usize, Vec<(usize, usize)>),
+            ActionLet(usize, usize, usize, Vec<(usize, usize)>),
+            SendLet(usize, usize, Vec<(usize, usize)>),
+            ActionParam(usize, usize, usize, Vec<(usize, usize)>),
+        }
+        type FnArgBinding<'e> = (usize, TraceOrigin, &'e Expr, Vec<&'e Expr>);
+        type LocalMatchedBinding<'e> = (usize, TraceOrigin, &'e Expr, Vec<&'e Expr>, Vec<FnArgBinding<'e>>);
+        struct WorkItem<'e> {
+            comp: usize,
+            origin: TraceOrigin,
+            expr: &'e Expr,
+            proj: Vec<(usize, usize)>,
+            for_lists: Vec<&'e Expr>,
+            fn_args: Vec<FnArgBinding<'e>>,
+        }
+
+        let mut visited: HashSet<Visited> = HashSet::new();
+        let mut local_matched: HashMap<usize, LocalMatchedBinding<'b>> = HashMap::new();
+        let mut work: Vec<WorkItem<'b>> = vec![WorkItem {
+            comp: component,
+            origin: TraceOrigin::View,
+            expr,
+            proj: Vec::new(),
+            for_lists,
+            fn_args: Vec::new(),
+        }];
+
+        while let Some(item) = work.pop() {
+            if !self.meter.charge(1) {
+                return;
+            }
+            let WorkItem { comp: cur_comp, origin, expr: cur_expr, mut proj, for_lists: cur_for_lists, fn_args } = item;
+            if fn_args.is_empty()
+                && !visited.insert(Visited::Expr(
+                    cur_comp,
+                    origin,
+                    cur_expr as *const Expr as usize,
+                    proj.clone(),
+                ))
+            {
+                continue;
+            }
+            match &cur_expr.kind {
+                ExprKind::Read(Read::Asked(read_idx)) => {
+                    if let Some(asset) = self
+                        .components
+                        .get(self.root)
+                        .and_then(|info| info.reads.get(*read_idx))
+                        .and_then(|read| read.media_asset.as_ref())
+                    {
+                        self.collect_media_asset_steps(asset, &proj, found);
+                    }
+                }
+                ExprKind::Read(Read::Prop(prop_idx)) => {
+                    if visited.insert(Visited::Prop(cur_comp, *prop_idx, proj.clone()))
+                        && let Some(callers) = caller_prop_exprs.get(&(cur_comp, *prop_idx))
+                    {
+                        for (caller_comp, fill_expr, caller_lists) in callers {
+                            work.push(WorkItem {
+                                comp: *caller_comp,
+                                origin: TraceOrigin::View,
+                                expr: fill_expr,
+                                proj: proj.clone(),
+                                for_lists: caller_lists.clone(),
+                                fn_args: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                ExprKind::Read(Read::State(state_idx)) => {
+                    if visited.insert(Visited::State(cur_comp, *state_idx, proj.clone()))
+                        && let Some(info) = self.components.get(cur_comp)
+                    {
+                        if let Some(Some(start)) = info.state_values.get(*state_idx) {
+                            work.push(WorkItem {
+                                comp: cur_comp,
+                                origin: TraceOrigin::View,
+                                expr: start,
+                                proj: proj.clone(),
+                                for_lists: Vec::new(),
+                                fn_args: Vec::new(),
+                            });
+                        }
+                        for (action_idx, action) in info.actions.iter().enumerate() {
+                            if !self.meter.charge(1) {
+                                return;
+                            }
+                            let mut step_work: Vec<&Step> = action.steps.iter().collect();
+                            while let Some(step) = step_work.pop() {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                match step {
+                                    Step::Assign { state, value, .. } if *state == *state_idx => {
+                                        work.push(WorkItem {
+                                            comp: cur_comp,
+                                            origin: TraceOrigin::Action(action_idx),
+                                            expr: value,
+                                            proj: proj.clone(),
+                                            for_lists: Vec::new(),
+                                            fn_args: Vec::new(),
+                                        });
+                                    }
+                                    Step::If { then, otherwise, .. } => {
+                                        for s in then {
+                                            step_work.push(s);
+                                        }
+                                        if let Some(other) = otherwise {
+                                            for s in other {
+                                                step_work.push(s);
+                                            }
+                                        }
+                                    }
+                                    Step::Match { cases, .. } => {
+                                        for case in cases {
+                                            for s in &case.steps {
+                                                step_work.push(s);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                ExprKind::Read(Read::Derive(derive_idx)) => {
+                    if visited.insert(Visited::Derive(cur_comp, *derive_idx, proj.clone()))
+                        && let Some(Some(val)) = self
+                            .components
+                            .get(cur_comp)
+                            .and_then(|info| info.derive_values.get(*derive_idx))
+                    {
+                        work.push(WorkItem {
+                            comp: cur_comp,
+                            origin: TraceOrigin::View,
+                            expr: val,
+                            proj,
+                            for_lists: Vec::new(),
+                            fn_args: Vec::new(),
+                        });
+                    }
+                }
+                ExprKind::Read(Read::Fact(fact_id)) => {
+                    if visited.insert(Visited::Fact(fact_id.0, proj.clone()))
+                        && let Some(Some(val)) = self.facts.get(fact_id.0).map(|info| &info.value)
+                    {
+                        work.push(WorkItem {
+                            comp: self.root,
+                            origin: TraceOrigin::View,
+                            expr: val,
+                            proj,
+                            for_lists: Vec::new(),
+                            fn_args: Vec::new(),
+                        });
+                    }
+                }
+                ExprKind::Read(Read::Matched(case_id)) => {
+                    if visited.insert(Visited::Matched(*case_id, proj.clone())) {
+                        if let Some((m_comp, m_origin, m_expr, m_lists, m_fn_args)) = local_matched.get(case_id) {
+                            work.push(WorkItem {
+                                comp: *m_comp,
+                                origin: *m_origin,
+                                expr: m_expr,
+                                proj,
+                                for_lists: m_lists.clone(),
+                                fn_args: m_fn_args.clone(),
+                            });
+                        } else if let Some(Some(subject)) = self.matched.get(*case_id) {
+                            work.push(WorkItem {
+                                comp: cur_comp,
+                                origin,
+                                expr: subject,
+                                proj,
+                                for_lists: cur_for_lists,
+                                fn_args,
+                            });
+                        }
+                    }
+                }
+                ExprKind::Read(Read::Mutation(mut_idx)) => {
+                    if visited.insert(Visited::Mutation(*mut_idx, proj.clone()))
+                        && let Some(body_indices) = mutation_bodies.get(mut_idx)
+                    {
+                        for &body_idx in body_indices {
+                            if let Some(checked) = self.bodies.get(body_idx).and_then(|b| b.checked.as_deref())
+                                && let Some(answer) = &checked.answer
+                            {
+                                work.push(WorkItem {
+                                    comp: self.root,
+                                    origin: TraceOrigin::SendBody(body_idx),
+                                    expr: answer,
+                                    proj: proj.clone(),
+                                    for_lists: Vec::new(),
+                                    fn_args: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+                ExprKind::Read(Read::Let(local_idx)) => match origin {
+                    TraceOrigin::Action(action_idx) => {
+                        if visited.insert(Visited::ActionLet(cur_comp, action_idx, *local_idx, proj.clone()))
+                            && let Some(action) = self
+                                .components
+                                .get(cur_comp)
+                                .and_then(|info| info.actions.get(action_idx))
+                        {
+                            let mut step_work: Vec<&Step> = action.steps.iter().collect();
+                            while let Some(step) = step_work.pop() {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                match step {
+                                    Step::Let { local, value, .. } if *local == *local_idx => {
+                                        work.push(WorkItem {
+                                            comp: cur_comp,
+                                            origin,
+                                            expr: value,
+                                            proj: proj.clone(),
+                                            for_lists: Vec::new(),
+                                            fn_args: Vec::new(),
+                                        });
+                                    }
+                                    Step::If { then, otherwise, .. } => {
+                                        for s in then {
+                                            step_work.push(s);
+                                        }
+                                        if let Some(other) = otherwise {
+                                            for s in other {
+                                                step_work.push(s);
+                                            }
+                                        }
+                                    }
+                                    Step::Match { cases, .. } => {
+                                        for case in cases {
+                                            for s in &case.steps {
+                                                step_work.push(s);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    TraceOrigin::SendBody(body_idx) => {
+                        if visited.insert(Visited::SendLet(body_idx, *local_idx, proj.clone()))
+                            && let Some(checked) = self.bodies.get(body_idx).and_then(|b| b.checked.as_deref())
+                        {
+                            let mut runtime_mutations: Vec<usize> = Vec::new();
+                            for (mut_idx, waits) in checked.awaited.iter().enumerate() {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                if waits.local != *local_idx {
+                                    continue;
+                                }
+                                if let Some(asset) = &waits.media_asset {
+                                    self.collect_media_asset_steps(asset, &proj, found);
+                                } else {
+                                    runtime_mutations.push(mut_idx);
+                                }
+                            }
+                            let mut step_work: Vec<&Step> = checked.steps.iter().collect();
+                            while let Some(step) = step_work.pop() {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                match step {
+                                    Step::Let { local, value, .. } if *local == *local_idx => {
+                                        work.push(WorkItem {
+                                            comp: self.root,
+                                            origin,
+                                            expr: value,
+                                            proj: proj.clone(),
+                                            for_lists: Vec::new(),
+                                            fn_args: Vec::new(),
+                                        });
+                                    }
+                                    Step::SendInto { mutation, arguments, .. }
+                                        if runtime_mutations.contains(mutation) =>
+                                    {
+                                        for arg in arguments {
+                                            work.push(WorkItem {
+                                                comp: self.root,
+                                                origin,
+                                                expr: &arg.value,
+                                                proj: Vec::new(),
+                                                for_lists: Vec::new(),
+                                                fn_args: Vec::new(),
+                                            });
+                                        }
+                                    }
+                                    Step::If { then, otherwise, .. } => {
+                                        for s in then {
+                                            step_work.push(s);
+                                        }
+                                        if let Some(other) = otherwise {
+                                            for s in other {
+                                                step_work.push(s);
+                                            }
+                                        }
+                                    }
+                                    Step::Match { cases, .. } => {
+                                        for case in cases {
+                                            for s in &case.steps {
+                                                step_work.push(s);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    TraceOrigin::View | TraceOrigin::Function(_) => {}
+                },
+                ExprKind::Read(Read::Parameter(param_idx)) => match origin {
+                    TraceOrigin::View => {
+                        if param_idx % 2 == 0
+                            && let Some(&list_expr) = cur_for_lists.get(*param_idx / 2)
+                        {
+                            work.push(WorkItem {
+                                comp: cur_comp,
+                                origin: TraceOrigin::View,
+                                expr: list_expr,
+                                proj,
+                                for_lists: cur_for_lists,
+                                fn_args: Vec::new(),
+                            });
+                        }
+                    }
+                    TraceOrigin::Action(action_idx) => {
+                        if visited.insert(Visited::ActionParam(cur_comp, action_idx, *param_idx, proj.clone()))
+                            && let Some(args) = action_arg_exprs.get(&(cur_comp, action_idx, *param_idx))
+                        {
+                            for (caller_comp, arg_expr, caller_lists) in args {
+                                work.push(WorkItem {
+                                    comp: *caller_comp,
+                                    origin: TraceOrigin::View,
+                                    expr: arg_expr,
+                                    proj: proj.clone(),
+                                    for_lists: caller_lists.clone(),
+                                    fn_args: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    TraceOrigin::Function(_) => {
+                        if let Some((arg_comp, arg_origin, arg_expr, arg_lists)) = fn_args.get(*param_idx) {
+                            work.push(WorkItem {
+                                comp: *arg_comp,
+                                origin: *arg_origin,
+                                expr: arg_expr,
+                                proj,
+                                for_lists: arg_lists.clone(),
+                                fn_args: Vec::new(),
+                            });
+                        }
+                    }
+                    TraceOrigin::SendBody(_) => {}
+                },
+                ExprKind::Field { of, field } => {
+                    if let Field::Shape { shape, index } = field
+                        && proj.len() < MAX_EMIT_DEPTH
+                    {
+                        proj.push((shape.0, *index));
+                        work.push(WorkItem {
+                            comp: cur_comp,
+                            origin,
+                            expr: of,
+                            proj,
+                            for_lists: cur_for_lists,
+                            fn_args,
+                        });
+                    }
+                }
+                ExprKind::Call(Call::Shape { shape, fields }) => {
+                    if let Some((proj_shape, field_idx)) = proj.pop() {
+                        if proj_shape == shape.0
+                            && let Some(field) = fields.get(field_idx)
+                        {
+                            work.push(WorkItem {
+                                comp: cur_comp,
+                                origin,
+                                expr: field,
+                                proj,
+                                for_lists: cur_for_lists,
+                                fn_args,
+                            });
+                        }
+                    } else {
+                        for field in fields {
+                            work.push(WorkItem {
+                                comp: cur_comp,
+                                origin,
+                                expr: field,
+                                proj: Vec::new(),
+                                for_lists: cur_for_lists.clone(),
+                                fn_args: fn_args.clone(),
+                            });
+                        }
+                    }
+                }
+                ExprKind::Call(Call::Function { function, arguments }) => {
+                    if let Some(Some(body)) = self.functions.get(function.0).map(|f| &f.body)
+                        && fn_args.is_empty()
+                    {
+                        let mut bound: Vec<FnArgBinding<'b>> = Vec::with_capacity(arguments.len());
+                        for arg in arguments {
+                            bound.push((cur_comp, origin, &arg.value, cur_for_lists.clone()));
+                        }
+                        work.push(WorkItem {
+                            comp: cur_comp,
+                            origin: TraceOrigin::Function(function.0),
+                            expr: body,
+                            proj,
+                            for_lists: Vec::new(),
+                            fn_args: bound,
+                        });
+                    } else {
+                        for arg in arguments {
+                            work.push(WorkItem {
+                                comp: cur_comp,
+                                origin,
+                                expr: &arg.value,
+                                proj: Vec::new(),
+                                for_lists: cur_for_lists.clone(),
+                                fn_args: fn_args.clone(),
+                            });
+                        }
+                    }
+                }
+                ExprKind::Call(Call::BuiltinMap { list, item_id, body }) => {
+                    local_matched.insert(
+                        *item_id,
+                        (cur_comp, origin, list.as_ref(), cur_for_lists.clone(), fn_args.clone()),
+                    );
+                    work.push(WorkItem {
+                        comp: cur_comp,
+                        origin,
+                        expr: body,
+                        proj,
+                        for_lists: cur_for_lists,
+                        fn_args,
+                    });
+                }
+                ExprKind::Call(Call::BuiltinFilter { list, .. } | Call::BuiltinSortBy { list, .. }) => {
+                    work.push(WorkItem {
+                        comp: cur_comp,
+                        origin,
+                        expr: list,
+                        proj,
+                        for_lists: cur_for_lists,
+                        fn_args,
+                    });
+                }
+                ExprKind::List(items) => {
+                    for item_expr in items {
+                        work.push(WorkItem {
+                            comp: cur_comp,
+                            origin,
+                            expr: item_expr,
+                            proj: proj.clone(),
+                            for_lists: cur_for_lists.clone(),
+                            fn_args: fn_args.clone(),
+                        });
+                    }
+                }
+                ExprKind::Unwrap(of) | ExprKind::As(of) | ExprKind::Index { of, .. } => {
+                    work.push(WorkItem {
+                        comp: cur_comp,
+                        origin,
+                        expr: of,
+                        proj,
+                        for_lists: cur_for_lists,
+                        fn_args,
+                    });
+                }
+                ExprKind::If { then, otherwise, .. } => {
+                    work.push(WorkItem {
+                        comp: cur_comp,
+                        origin,
+                        expr: then,
+                        proj: proj.clone(),
+                        for_lists: cur_for_lists.clone(),
+                        fn_args: fn_args.clone(),
+                    });
+                    work.push(WorkItem {
+                        comp: cur_comp,
+                        origin,
+                        expr: otherwise,
+                        proj,
+                        for_lists: cur_for_lists,
+                        fn_args,
+                    });
+                }
+                ExprKind::Match { value, cases } => {
+                    for case in cases {
+                        if let Some(id) = case.declares {
+                            local_matched.insert(
+                                id,
+                                (cur_comp, origin, value.as_ref(), cur_for_lists.clone(), fn_args.clone()),
+                            );
+                        }
+                        work.push(WorkItem {
+                            comp: cur_comp,
+                            origin,
+                            expr: &case.value,
+                            proj: proj.clone(),
+                            for_lists: cur_for_lists.clone(),
+                            fn_args: fn_args.clone(),
+                        });
+                    }
+                }
+                ExprKind::Binary { operator: Operator::Otherwise, left, right } => {
+                    work.push(WorkItem {
+                        comp: cur_comp,
+                        origin,
+                        expr: left,
+                        proj: proj.clone(),
+                        for_lists: cur_for_lists.clone(),
+                        fn_args: fn_args.clone(),
+                    });
+                    work.push(WorkItem {
+                        comp: cur_comp,
+                        origin,
+                        expr: right,
+                        proj,
+                        for_lists: cur_for_lists,
+                        fn_args,
+                    });
+                }
+                ExprKind::Template(parts) => {
+                    for part in parts {
+                        if let Part::Value(v) = part {
+                            work.push(WorkItem {
+                                comp: cur_comp,
+                                origin,
+                                expr: v,
+                                proj: Vec::new(),
+                                for_lists: cur_for_lists.clone(),
+                                fn_args: fn_args.clone(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     fn eval_binary(&self, op: Operator, lhs: MediaValue, rhs: MediaValue, file: usize, span: Span) -> Result<MediaValue, EvalError> {
         match op {

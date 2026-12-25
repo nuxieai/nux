@@ -200,6 +200,23 @@ pub struct MediaSummaryRow {
     pub pictures: usize,
 }
 
+/// One publish-time `nuxie/media` step that is declared in the Experience but
+/// never referenced by any reachable production view, shader, canvas, or 3D
+/// scene (nor transitively referenced via `references=` by one that is).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusedMediaResource {
+    pub kind: MediaKind,
+    /// Stable key within the Experience (`<resource>` or `<resource>/<let>`).
+    pub key: String,
+    /// Root resource name or `send server` name that owns this step.
+    pub resource: String,
+    /// Local `let` name inside a chain, or `None` for a direct resource read.
+    pub step: Option<String>,
+    /// File path (without `.pr`, matching `MediaStep::file`) and 1-based line.
+    pub file: String,
+    pub line: u32,
+}
+
 /// A compile-time evaluated Nux value produced by publish-time media evaluation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaValue {

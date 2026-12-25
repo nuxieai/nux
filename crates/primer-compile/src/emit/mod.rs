@@ -578,6 +578,14 @@ pub struct ForHost {
     pub map: crate::map::Map,
     /// Publish-time media steps discovered by compiling the folder.
     pub media_steps: Vec<crate::media::MediaStep>,
+    /// Uncapped unused publish-time `nuxie/media` steps (never referenced by any
+    /// reachable production view, shader, canvas, or 3D scene).
+    pub unused_media_resources: Vec<crate::media::UnusedMediaResource>,
+    /// Uncapped unreferenced non-root components (never mounted by any reachable
+    /// route, component view, `canvas` input, or `preview` block).
+    pub unused_components: Vec<crate::UnusedComponent>,
+    /// Live vs dead inline `svg` counts and source byte totals across Experience components.
+    pub svg_metrics: crate::SvgMetrics,
     /// Summary rows for `nux check`'s media list.
     pub media_summary: Vec<crate::media::MediaSummaryRow>,
     /// Compiled recordings beside (never inside) the shipped plan.
@@ -748,6 +756,9 @@ fn emit_all(program: &Checked, files: &[(&str, &str)], header: &Header<'_>, with
         .collect();
     let recordings = recording::emit_recordings(program, header, &tests, &meter, with_scene)?;
     let warnings = warnings::of(program, plan.tables(), files);
+    let diag_meter = Meter::new(meter::budget(program.bytes));
+    let unused_media_resources = warnings::media_unused_resource::unused_media_resources(program, &diag_meter);
+    let (unused_components, svg_metrics) = warnings::unused_component::analyze_components(program, files, &diag_meter);
     let lowering = with_scene.then(|| {
         std::sync::Arc::new(crate::lowering::Snapshot::new(
             lowered_program.clone(),
@@ -765,6 +776,9 @@ fn emit_all(program: &Checked, files: &[(&str, &str)], header: &Header<'_>, with
         warnings,
         map,
         media_steps: program.media_steps.clone(),
+        unused_media_resources,
+        unused_components,
+        svg_metrics,
         media_summary: program.media_summary.clone(),
         recordings,
         lowering,
@@ -4637,6 +4651,8 @@ fn covered(program: &Checked) {
         call_tests: _,   // the server program's tests (`steps::call_tests`)
         matched: _,      // what a view's case name reads, worked out at the start of each body that reads it (`Emit::hoisted`)
         media_steps: _,  // returned on `ForHost` for `primer-folder` and the authority
+        media_step_places: _, // source spans for `warnings::media_unused_resource`
+        used_media_steps: _, // used publish-time media steps for `warnings::media_unused_resource`
         media_summary: _, // returned on `ForHost` for `nux check`
         media_only_steps: _, // omitted from the server program (`steps::server`)
         runtime_folder_pictures: _, // listed in `scene.assets` by `emit/scene.rs` when `has_runtime_picture`
@@ -4661,6 +4677,7 @@ fn covered(program: &Checked) {
             span: _,
             name: _, // `other_components`; the root is the record
             root: _,
+            explicitly_exported: _, // exempts explicitly exported components from `warnings::unused_component`
             transferable: _, // the pairs a `move` row carries (`moves::carry`)
             slot: _,         // checked when a use passes children (`check::view`)
             slot_fill: _,    // lowered synthetic slot component (`emit::slots`)
@@ -6064,7 +6081,7 @@ fn steps_reach_haptic(steps: &[Step], comp_actions: &[bool], comp_props: &[bool]
 mod tests {
     /// The emitter's sources, each up to its tests, and the warnings',
     /// found where the emitter finishes a plan.
-    const SOURCES: [(&str, &str); 20] = [
+    const SOURCES: [(&str, &str); 22] = [
         ("mod.rs", include_str!("mod.rs")),
         ("bound.rs", include_str!("bound.rs")),
         ("look.rs", include_str!("look.rs")),
@@ -6085,6 +6102,8 @@ mod tests {
         ("../warnings/move_transfer_breaks.rs", include_str!("../warnings/move_transfer_breaks.rs")),
         ("../warnings/svg_group_opacity.rs", include_str!("../warnings/svg_group_opacity.rs")),
         ("../warnings/text_ellipsis_wraps.rs", include_str!("../warnings/text_ellipsis_wraps.rs")),
+        ("../warnings/media_unused_resource.rs", include_str!("../warnings/media_unused_resource.rs")),
+        ("../warnings/unused_component.rs", include_str!("../warnings/unused_component.rs")),
     ];
 
     /// What starts a loop, or walks or allocates by a count that may not be
