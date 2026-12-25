@@ -97,6 +97,7 @@ fn carried_within_limits(tests: &[CompiledTest]) {
                 | Act::SwipeElement { .. }
                 | Act::Flick { .. }
                 | Act::Scroll { .. }
+                | Act::ScrollTo { .. }
                 | Act::Drag { .. }
                 | Act::PullSheet { .. }
                 | Act::Back
@@ -220,6 +221,7 @@ fn shown(plan: &Plan, act: &Act) -> String {
         }
         Act::Flick { element, direction } => format!("flick {} {}", element_shown(plan, element), direction.word()),
         Act::Scroll { element, x, y } => format!("scroll {} by {x} {y}", element_shown(plan, element)),
+        Act::ScrollTo { element, target } => format!("scroll {} to {target}", element_shown(plan, element)),
         Act::Drag { element, x, y } => format!("drag {} by {x} {y}", element_shown(plan, element)),
         Act::PullSheet { x, y } => format!("pull sheet by {x} {y}"),
         Act::Back => "back".to_string(),

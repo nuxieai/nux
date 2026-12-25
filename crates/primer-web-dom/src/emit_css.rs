@@ -45,7 +45,7 @@ pub fn packaged_font_family(path: &str, asset_sha256: Option<&str>) -> String {
 /// Collects deduplicated static classes and `@keyframes` rules for a plan.
 #[derive(Default)]
 pub struct CssEmitter {
-    class_map: BTreeMap<(String, String, String, String, Option<&'static str>, bool), String>,
+    class_map: BTreeMap<(String, String, String, String, String, Option<&'static str>, bool), String>,
     rules: Vec<String>,
     keyframes: Vec<String>,
     asset_digests: BTreeMap<String, String>,
@@ -94,12 +94,20 @@ impl CssEmitter {
                 None
             }
         };
-        let (base_decls, hover_decls, active_decls, focus_decls, has_packaged_font, has_backdrop_filter) =
-            extract_element_css(tables, objects, bindings, &self.asset_digests);
+        let (
+            base_decls,
+            hover_decls,
+            active_decls,
+            focus_decls,
+            snap_child_decls,
+            has_packaged_font,
+            has_backdrop_filter,
+        ) = extract_element_css(tables, objects, bindings, &self.asset_digests);
         if base_decls.is_empty()
             && hover_decls.is_empty()
             && active_decls.is_empty()
             && focus_decls.is_empty()
+            && snap_child_decls.is_empty()
             && overlay_hide.is_none()
             && !has_backdrop_filter
         {
@@ -110,6 +118,7 @@ impl CssEmitter {
             hover_decls.clone(),
             active_decls.clone(),
             focus_decls.clone(),
+            snap_child_decls.clone(),
             overlay_hide,
             has_backdrop_filter,
         );
@@ -131,6 +140,8 @@ impl CssEmitter {
                 active_decls.as_bytes(),
                 &[0u8],
                 focus_decls.as_bytes(),
+                &[0u8],
+                snap_child_decls.as_bytes(),
                 &[0u8],
                 overlay_hide.unwrap_or("").as_bytes(),
                 &[u8::from(has_backdrop_filter)],
@@ -167,6 +178,12 @@ impl CssEmitter {
         }
         if !focus_decls.is_empty() {
             let _ = writeln!(rule, "{selector}:focus-visible {{ {focus_decls} }}");
+        }
+        if !snap_child_decls.is_empty() {
+            let _ = writeln!(
+                rule,
+                "{selector} > :not(:only-child), {selector} > :only-child > * {{ {snap_child_decls} }}"
+            );
         }
         if has_backdrop_filter {
             let _ = writeln!(
@@ -309,11 +326,12 @@ fn extract_element_css(
     objects: &[ElementObjectRow],
     bindings: &[BindingId],
     asset_digests: &BTreeMap<String, String>,
-) -> (String, String, String, String, bool, bool) {
+) -> (String, String, String, String, String, bool, bool) {
     let mut base: Vec<String> = Vec::new();
     let mut hover: Vec<String> = Vec::new();
     let mut active: Vec<String> = Vec::new();
     let mut focus_visible: Vec<String> = Vec::new();
+    let mut snap_child: Vec<String> = Vec::new();
     let mut transitions: Vec<String> = Vec::new();
     let mut resting_opacity: f32 = 1.0;
     let mut has_packaged_font = false;
@@ -382,6 +400,22 @@ fn extract_element_css(
             }
             keys::TYPE_LAYOUT_COMPONENT_STYLE => {
                 extract_corner_radii(consts, &mut base);
+            }
+            keys::TYPE_SCROLL_CONSTRAINT => {
+                let snap_mode = find_uint(consts, keys::PROP_SCROLL_SNAP_MODE).unwrap_or(0);
+                if snap_mode != keys::SCROLL_SNAP_NONE {
+                    let dir = find_uint(consts, keys::PROP_DRAG_DIRECTION).unwrap_or(1);
+                    let axis = if dir == 0 { "x" } else { "y" };
+                    base.push(format!("scroll-snap-type: {axis} mandatory;"));
+                    let align = match find_uint(consts, keys::PROP_SCROLL_SNAP_ALIGN).unwrap_or(0) {
+                        keys::SCROLL_SNAP_ALIGN_CENTER => "center",
+                        _ => "start",
+                    };
+                    snap_child.push(format!("scroll-snap-align: {align};"));
+                    if snap_mode == keys::SCROLL_SNAP_PAGE {
+                        snap_child.push("scroll-snap-stop: always;".to_owned());
+                    }
+                }
             }
             keys::TYPE_SOLID_COLOR => {
                 if let Some(color) = find_color(consts, keys::PROP_SOLID_COLOR_VALUE) {
@@ -602,6 +636,7 @@ fn extract_element_css(
         join_dedup_decls(&hover),
         join_dedup_decls(&active),
         join_dedup_decls(&focus_visible),
+        join_dedup_decls(&snap_child),
         has_packaged_font,
         has_backdrop_filter,
     )

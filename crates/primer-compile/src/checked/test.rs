@@ -229,6 +229,9 @@ pub enum TestDoes {
     Flick { element: TestElement, direction: SwipeDirection },
     /// `scroll "<id>" by <x> <y>`: scrolls a `scroll` element by points.
     Scroll { element: TestElement, x: f64, y: f64 },
+    /// `scroll "<id>" to <target>`: scrolls a `scroll` element to a 0-based
+    /// snap index (when snapped) or offset in points.
+    ScrollTo { element: TestElement, target: f64 },
     /// `drag "<id>" by <x> <y>`: drags an element along its drag timeline.
     Drag { element: TestElement, x: f64, y: f64 },
     /// `pull sheet by <x> <y>`: pulls the sheet on top by points.
@@ -431,6 +434,9 @@ pub struct ElementOn {
     pub has_swipedown: bool,
     /// Whether the element declares `-primer-drag-timeline=`.
     pub has_drag_timeline: bool,
+    /// On a `scroll`, its scroll axis and snap mode.
+    pub scroll_axis: super::ScrollAxis,
+    pub scroll_snap: super::ScrollSnap,
 }
 
 /// One side of a view's `if`, or one case of a view's `match`, an element

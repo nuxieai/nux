@@ -2054,6 +2054,7 @@ impl<'p> Emit<'p> {
             || element.slider.as_ref().and_then(|s| s.change.as_ref()).is_some_and(check_press)
             || element.select.as_ref().and_then(|s| s.change.as_ref()).is_some_and(check_press)
             || element.input.as_ref().and_then(|i| i.change.as_ref()).is_some_and(check_press)
+            || element.scroll.as_ref().and_then(|s| s.change.as_ref()).is_some_and(check_press)
     }
 
     /// Whether `checked` carries screen-level `move` flight keys.
@@ -4611,6 +4612,7 @@ fn covered_tests(tests: &[TestDecl]) {
                 | TestDoes::SwipeElement { element: _, direction: _, share: _ }
                 | TestDoes::Flick { element: _, direction: _ }
                 | TestDoes::Scroll { element: _, x: _, y: _ }
+                | TestDoes::ScrollTo { element: _, target: _ }
                 | TestDoes::Drag { element: _, x: _, y: _ }
                 | TestDoes::PullSheet { x: _, y: _ }
                 | TestDoes::Back
@@ -4705,6 +4707,7 @@ fn covered_element(element: &ElementDecl) {
         swipeup,
         swipedown,
         scroll_axis: _,
+        scroll,
         input,
         toggle,
         slider,
@@ -4827,6 +4830,11 @@ fn covered_element(element: &ElementDecl) {
     if let Some(crate::checked::OptionDecl { value, label }) = option {
         let (Content::Fixed(_) | Content::Bound(_)) = value;
         let (Content::Fixed(_) | Content::Bound(_)) = label;
+    }
+    if let Some(crate::checked::ScrollControlDecl { snap: _, snap_align: _, index, change, scroll_to }) = scroll {
+        if let Some(Content::Fixed(_) | Content::Bound(_)) = index {}
+        if let Some(Content::Fixed(_) | Content::Bound(_)) = scroll_to {}
+        if let Some(Press::Action { span: _, action: _, arguments: _ } | Press::Prop { span: _, prop: _, arguments: _ }) = change {}
     }
     if let Some(crate::checked::ProgressDecl { value, max }) = progress {
         let (Content::Fixed(_) | Content::Bound(_)) = value;
@@ -5187,6 +5195,7 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                 swipeup,
                 swipedown,
                 scroll_axis: _,
+                scroll,
                 input,
                 toggle,
                 slider,
@@ -5267,6 +5276,13 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                     || placeholder.as_ref().is_some_and(|c| content_uses_device_supports_haptics(c, device_shape, meter))
                     || change.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
                     || submit.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter)))
+            {
+                return true;
+            }
+            if let Some(crate::checked::ScrollControlDecl { snap: _, snap_align: _, index, change, scroll_to }) = scroll
+                && (index.as_ref().is_some_and(|c| content_uses_device_supports_haptics(c, device_shape, meter))
+                    || scroll_to.as_ref().is_some_and(|c| content_uses_device_supports_haptics(c, device_shape, meter))
+                    || change.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter)))
             {
                 return true;
             }

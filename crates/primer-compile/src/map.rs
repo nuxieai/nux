@@ -1902,7 +1902,7 @@ fn take_step_kind(does: &syn::Does) -> &'static str {
         syn::Does::Select { .. } => "select",
         syn::Does::Swipe | syn::Does::SwipeBack | syn::Does::SwipeElement { .. } => "swipe",
         syn::Does::Flick { .. } => "flick",
-        syn::Does::Scroll { .. } => "scroll",
+        syn::Does::Scroll { .. } | syn::Does::ScrollTo { .. } => "scroll",
         syn::Does::Drag { .. } => "drag",
         syn::Does::PullSheet { .. } => "pull",
         syn::Does::Back => "back",

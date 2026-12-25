@@ -162,6 +162,18 @@ pub const ADDITIVE: &str = "additive";
 /// On a `scroll`: which axis/axes scroll (`"y"`, `"x"`, or `"both"`).
 pub const SCROLL_AXIS: &str = "axis";
 
+/// On a `scroll`: snap mode (`"none"`, `"page"`, or `"item"`).
+pub const SCROLL_SNAP: &str = primer_plan::property::words::SCROLL_SNAP;
+
+/// On a snapped `scroll`: stop alignment (`"start"` or `"center"`).
+pub const SCROLL_SNAP_ALIGN: &str = primer_plan::property::words::SCROLL_SNAP_ALIGN;
+
+/// On a snapped `scroll`: controlled 0-based snap index expression.
+pub const SCROLL_INDEX: &str = primer_plan::property::words::SCROLL_INDEX;
+
+/// On a `scroll`: programmatic scroll offset expression in points.
+pub const SCROLL_TO: &str = primer_plan::property::words::SCROLL_TO;
+
 /// `scroll-timeline="--plans y"`: on a `scroll`, names a timeline and
 /// axis that other animations in the same component can follow.
 pub const SCROLL_TIMELINE: &str = "scroll-timeline";

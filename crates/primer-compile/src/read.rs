@@ -4858,10 +4858,15 @@ fn test_step_read(line: &Line) -> Read<TestStep> {
         Some(StepWord::Scroll) => {
             cursor.expect_word(words::SCROLL)?;
             let id = cursor.quoted_name("a `scroll` element's `id` in quotes")?;
-            cursor.expect_word(words::BY)?;
-            let (x, _) = cursor.signed_number(SYNTAX_EXPECTED, "a horizontal distance in points, such as `0`")?;
-            let (y, _) = cursor.signed_number(SYNTAX_EXPECTED, "a vertical distance in points, such as `-240`")?;
-            Does::Scroll { id, x, y }
+            if cursor.eat_word(words::TO) {
+                let (target, _) = cursor.signed_number(SYNTAX_EXPECTED, "a 0-based snap index or scroll offset, such as `2`")?;
+                Does::ScrollTo { id, target }
+            } else {
+                cursor.expect_word(words::BY)?;
+                let (x, _) = cursor.signed_number(SYNTAX_EXPECTED, "a horizontal distance in points, such as `0`")?;
+                let (y, _) = cursor.signed_number(SYNTAX_EXPECTED, "a vertical distance in points, such as `-240`")?;
+                Does::Scroll { id, x, y }
+            }
         }
         Some(StepWord::Drag) => {
             cursor.expect_word(words::DRAG)?;

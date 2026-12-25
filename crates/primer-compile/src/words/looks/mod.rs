@@ -65,7 +65,11 @@ pub mod public {
     pub use super::motion::Reduced;
     pub use super::motion::SCALE;
     pub use super::motion::SCROLL_AXIS;
+    pub use super::motion::SCROLL_INDEX;
+    pub use super::motion::SCROLL_SNAP;
+    pub use super::motion::SCROLL_SNAP_ALIGN;
     pub use super::motion::SCROLL_TIMELINE;
+    pub use super::motion::SCROLL_TO;
     pub use super::motion::SHARED_ELEMENT;
     pub use super::motion::SPEED;
     pub use super::motion::SPRING;

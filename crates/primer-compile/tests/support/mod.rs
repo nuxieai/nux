@@ -748,6 +748,7 @@ impl Walk<'_> {
             | TestDoes::SwipeElement { element, .. }
             | TestDoes::Flick { element, .. }
             | TestDoes::Scroll { element, .. }
+            | TestDoes::ScrollTo { element, .. }
             | TestDoes::Drag { element, .. }
             | TestDoes::Type(element, _)
             | TestDoes::Slide(element, _)

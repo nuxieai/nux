@@ -638,6 +638,7 @@ fn expected_text(plan: &Plan, act: Option<&Act>) -> String {
             | Act::SwipeElement { element, .. }
             | Act::Flick { element, .. }
             | Act::Scroll { element, .. }
+            | Act::ScrollTo { element, .. }
             | Act::Drag { element, .. }
             | Act::Type { element, .. }
             | Act::Slide { element, .. }
@@ -919,6 +920,9 @@ struct StandaloneSession<'a> {
     asks: Vec<(nux_machine::CallId, ExternId)>,
     step_seq: usize,
     last_step_declined: Option<Vec<String>>,
+    /// Tracks the latest 0-based snap index for uncontrolled snapped `<scroll>`
+    /// containers (when `index=` is not bound) during deterministic test runs.
+    scroll_snap_indices: Vec<((Instance, Vec<Step>, ObjectId), u32)>,
 }
 
 impl<'a> StandaloneSession<'a> {
@@ -959,6 +963,7 @@ impl<'a> StandaloneSession<'a> {
             asks: Vec::new(),
             step_seq: 0,
             last_step_declined: None,
+            scroll_snap_indices: Vec::new(),
         })
     }
 
@@ -1972,6 +1977,75 @@ impl<'a> StandaloneSession<'a> {
         )
     }
 
+    fn scroll_snap_to(
+        &mut self,
+        instance: Instance,
+        path: Vec<Step>,
+        component: ComponentId,
+        object: ObjectId,
+        target_idx: u32,
+    ) -> Result<(), Vec<String>> {
+        let name = self.names.name(component, object).unwrap_or("?").to_owned();
+        if let Some((_, slot)) = self
+            .scroll_snap_indices
+            .iter_mut()
+            .find(|((inst, p, obj), _)| *inst == instance && *p == path && *obj == object)
+        {
+            *slot = target_idx;
+        } else {
+            self.scroll_snap_indices
+                .push(((instance, path.clone(), object), target_idx));
+        }
+        let t = self.plan.tables();
+        let has_change = t
+            .handlers
+            .iter()
+            .any(|h| h.component == component && h.object == object && t.string(h.event) == Some(CHANGE));
+        if !has_change {
+            return Ok(());
+        }
+        self.tapped(
+            instance,
+            component,
+            path,
+            object,
+            &name,
+            CHANGE,
+            vec![Value::Number(Number::saturate(f64::from(target_idx)))],
+        )
+    }
+
+    fn scroll_snap_swipe(
+        &mut self,
+        instance: Instance,
+        path: Vec<Step>,
+        component: ComponentId,
+        object: ObjectId,
+        direction: SwipeDirection,
+    ) -> Result<(), Vec<String>> {
+        let current = match self.written_binding_in(
+            instance,
+            &path,
+            component,
+            object,
+            primer_plan::property::words::SCROLL_INDEX,
+        ) {
+            Some(Value::Number(v)) if v.get().is_finite() => v.get().max(0.0).round() as u32,
+            _ => self
+                .scroll_snap_indices
+                .iter()
+                .find_map(|((inst, p, obj), idx)| {
+                    (*inst == instance && *p == path && *obj == object).then_some(*idx)
+                })
+                .unwrap_or(0),
+        };
+        let next = match direction {
+            SwipeDirection::Left | SwipeDirection::Up => current.saturating_add(1),
+            SwipeDirection::Right | SwipeDirection::Down => current.saturating_sub(1),
+        };
+        self.scroll_snap_to(instance, path, component, object, next)
+    }
+
     fn select_in(
         &mut self,
         instance: Instance,
@@ -2590,6 +2664,7 @@ fn element_of(act: &Act) -> Option<&Element> {
         | Act::TapTwice(element)
         | Act::Press(element)
         | Act::SwipeElement { element, .. }
+        | Act::ScrollTo { element, .. }
         | Act::Type { element, .. }
         | Act::Slide { element, .. }
         | Act::Select { element, .. }
@@ -2600,9 +2675,58 @@ fn element_of(act: &Act) -> Option<&Element> {
     }
 }
 
+fn scroll_snap_info(plan: &Plan, component: ComponentId, object: ObjectId) -> Option<(u32, u32)> {
+    let t = plan.tables();
+    let element_id = t.elements.iter().enumerate().find_map(|(idx, el)| {
+        if el.component != component {
+            return None;
+        }
+        let id = primer_plan::ElementId(u32::try_from(idx).ok()?);
+        let objs = t.element_objects_of(id)?;
+        objs.first().is_some_and(|o| o.object == Some(object)).then_some(id)
+    })?;
+    let row = t.elements.get(element_id.index())?;
+    let objs = t.element_objects_of(element_id)?;
+    for (pos, obj) in (0u32..).zip(objs) {
+        if obj.kind != 521 {
+            continue;
+        }
+        let row_num = row.objects.start.saturating_add(pos);
+        let mut snap_mode = 0u32;
+        let mut direction = 1u32;
+        if let Some(constants) = t.constants_of(row_num) {
+            for c in constants {
+                match (c.property, &c.value) {
+                    (
+                        primer_plan::property::app_keys::PROP_SCROLL_SNAP_MODE,
+                        primer_plan::EngineValue::Unsigned(v),
+                    ) => {
+                        snap_mode = *v;
+                    }
+                    (722, primer_plan::EngineValue::Unsigned(d)) => {
+                        direction = *d;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if snap_mode != primer_plan::property::app_keys::SCROLL_SNAP_NONE {
+            return Some((snap_mode, direction));
+        }
+    }
+    None
+}
+
 fn needs_screen_step(session: &StandaloneSession<'_>, act: &Act) -> Option<&'static str> {
     match act {
         Act::Scroll { .. } => Some("scroll"),
+        Act::ScrollTo { element, .. } => {
+            let is_snapped = session
+                .there(element)
+                .ok()
+                .is_some_and(|(on, _)| scroll_snap_info(session.plan, on.view, on.object).is_some());
+            if is_snapped { None } else { Some("scroll") }
+        }
         Act::Flick { .. } => Some("flick"),
         Act::Drag { .. } => Some("drag"),
         Act::PullSheet { .. } => Some("pull sheet"),
@@ -2619,12 +2743,12 @@ fn needs_screen_step(session: &StandaloneSession<'_>, act: &Act) -> Option<&'sta
                 _ => "swipedown",
             };
             let t = session.plan.tables();
-            let has_handler = session.there(element).ok().is_some_and(|(on, _)| {
+            let handled_or_snapped = session.there(element).ok().is_some_and(|(on, _)| {
                 t.handlers.iter().any(|h| {
                     h.component == on.view && h.object == on.object && t.string(h.event) == Some(event)
-                })
+                }) || scroll_snap_info(session.plan, on.view, on.object).is_some()
             });
-            if has_handler { None } else { Some("swipe") }
+            if handled_or_snapped { None } else { Some("swipe") }
         }
         _ => None,
     }
@@ -3142,6 +3266,7 @@ fn run_one(
                     | Act::TapTwice(_)
                     | Act::Press(_)
                     | Act::SwipeElement { .. }
+                    | Act::ScrollTo { .. }
                     | Act::Type { .. }
                     | Act::Slide { .. }
                     | Act::Select { .. },
@@ -3377,11 +3502,39 @@ fn run_one(
                 match session.there(element) {
                     Ok((on, instance)) => {
                         let path = path_of(on);
-                        session.tapped(instance, on.view, path, on.object, &element.id, event, Vec::new())
+                        let t = session.plan.tables();
+                        let has_swipe_handler = t.handlers.iter().any(|h| {
+                            h.component == on.view
+                                && h.object == on.object
+                                && t.string(h.event) == Some(event)
+                        });
+                        if !has_swipe_handler
+                            && scroll_snap_info(session.plan, on.view, on.object).is_some()
+                        {
+                            session.scroll_snap_swipe(instance, path, on.view, on.object, *direction)
+                        } else {
+                            session.tapped(instance, on.view, path, on.object, &element.id, event, Vec::new())
+                        }
                     }
                     Err(err) => Err(err),
                 }
             }
+            Act::ScrollTo { element, target } => match session.there(element) {
+                Ok((on, instance)) => {
+                    if scroll_snap_info(session.plan, on.view, on.object).is_some() {
+                        let path = path_of(on);
+                        let idx = if target.is_finite() {
+                            target.max(0.0).round() as u32
+                        } else {
+                            0
+                        };
+                        session.scroll_snap_to(instance, path, on.view, on.object, idx)
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(err) => Err(err),
+            },
             Act::Type { element, typed } => match session.there(element) {
                 Ok((on, instance)) => {
                     let path = path_of(on);

@@ -514,6 +514,7 @@ fn charge_act(act: &Act, meter: &Meter) -> bool {
         | Act::SwipeElement { element: el, .. }
         | Act::Flick { element: el, .. }
         | Act::Scroll { element: el, .. }
+        | Act::ScrollTo { element: el, .. }
         | Act::Drag { element: el, .. }
         | Act::ExpectHas(el)
         | Act::ExpectMissing(el) => meter.charge(el.id.len()),
@@ -606,6 +607,7 @@ fn lower_step_timing(act: &Act, timing: Option<StepTiming>) -> TakeStepTiming {
         | Act::SwipeElement { .. }
         | Act::Flick { .. }
         | Act::Scroll { .. }
+        | Act::ScrollTo { .. }
         | Act::Drag { .. }
         | Act::PullSheet { .. }
         | Act::Back => {
@@ -659,6 +661,7 @@ fn lower_act(act: &Act) -> TakeAction {
         }
         Act::Flick { element, direction } => TakeAction::Flick { id: element.id.clone(), direction: lower_direction(*direction) },
         Act::Scroll { element, x, y } => TakeAction::Scroll { id: element.id.clone(), x: *x, y: *y },
+        Act::ScrollTo { element, target } => TakeAction::ScrollTo { id: element.id.clone(), target: *target },
         Act::Drag { element, x, y } => TakeAction::Drag { id: element.id.clone(), x: *x, y: *y },
         Act::PullSheet { x, y } => TakeAction::PullSheet { x: *x, y: *y },
         Act::Back => TakeAction::Back,

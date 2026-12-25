@@ -4194,6 +4194,47 @@ fn slide_lookup(
     Ok(EventKind::Scene { instance, path, heard: Heard::Handler(handler), values: vec![Value::Number(number)] })
 }
 
+/// Route a snapped `<scroll>` index change (`index`, 0-based) on an empty
+/// command-built surface directly to its `change(number)` handler.
+pub fn surface_scroll_snap_heard(
+    plan: &Plan,
+    view: &View,
+    root_component: ComponentId,
+    instance: Instance,
+    report: &PressReport<'_>,
+    index: u32,
+) -> Result<EventKind, Uncarried> {
+    if !report.path.is_empty() {
+        return Err(Uncarried::Path);
+    }
+    let PressTarget::Created(created_id) = report.target else {
+        return Err(Uncarried::NoHandler { listener_target: 0, event: words::CHANGE.to_owned() });
+    };
+    scroll_snap_lookup(plan, view, root_component, instance, &[], created_id, index)
+}
+
+fn scroll_snap_lookup(
+    plan: &Plan,
+    view: &View,
+    root_component: ComponentId,
+    instance: Instance,
+    artboard_steps: &[Step],
+    created_id: u64,
+    index: u32,
+) -> Result<EventKind, Uncarried> {
+    let Some((path, component, object)) =
+        find_created_object_or_element(plan, view, root_component, instance, artboard_steps, created_id)
+    else {
+        return Err(Uncarried::NoHandler { listener_target: 0, event: words::CHANGE.to_owned() });
+    };
+    let t = plan.tables();
+    let handler = find_handler(t, component, object, words::CHANGE)
+        .ok_or_else(|| Uncarried::NoHandler { listener_target: 0, event: words::CHANGE.to_owned() })?;
+    let number = Number::new(f64::from(index))
+        .ok_or_else(|| Uncarried::NoHandler { listener_target: 0, event: words::CHANGE.to_owned() })?;
+    Ok(EventKind::Scene { instance, path, heard: Heard::Handler(handler), values: vec![Value::Number(number)] })
+}
+
 /// Route a field report (`change` or `submit`) on a command-created `input`
 /// element directly on an empty command-built surface (zero `.riv` scene bytes,
 /// no `PageAddress`, empty `path`).
@@ -4925,6 +4966,17 @@ fn find_created_field_in(
 /// `InstanceView` beneath `artboard_steps` (the machine path of the artboard
 /// the engine reported the press from), returning its full machine path,
 /// owning component, and plan `ObjectId`.
+fn find_created_object_or_element(
+    plan: &Plan,
+    view: &View,
+    root_component: ComponentId,
+    instance: Instance,
+    artboard_steps: &[Step],
+    created_id: u64,
+) -> Option<(Vec<Step>, ComponentId, ObjectId)> {
+    find_created_object_inner(plan, view, root_component, instance, artboard_steps, created_id, true)
+}
+
 fn find_created_object(
     plan: &Plan,
     view: &View,
@@ -4933,10 +4985,22 @@ fn find_created_object(
     artboard_steps: &[Step],
     created_id: u64,
 ) -> Option<(Vec<Step>, ComponentId, ObjectId)> {
+    find_created_object_inner(plan, view, root_component, instance, artboard_steps, created_id, false)
+}
+
+fn find_created_object_inner(
+    plan: &Plan,
+    view: &View,
+    root_component: ComponentId,
+    instance: Instance,
+    artboard_steps: &[Step],
+    created_id: u64,
+    fallback_element_root: bool,
+) -> Option<(Vec<Step>, ComponentId, ObjectId)> {
     let instance_view = view.instances.iter().find(|one| one.instance == instance)?;
     if artboard_steps.is_empty()
         && let Some(state) = instance_view.state.as_ref()
-        && let Some(object) = created_object_in_state(plan, root_component, state, created_id)
+        && let Some(object) = created_object_in_state(plan, root_component, state, created_id, fallback_element_root)
     {
         return Some((Vec::new(), root_component, object));
     }
@@ -4982,7 +5046,7 @@ fn find_created_object(
         };
         path.push(nested.step.clone());
         if path.starts_with(artboard_steps)
-            && let Some(object) = created_object_in_state(plan, component, &nested.state, created_id)
+            && let Some(object) = created_object_in_state(plan, component, &nested.state, created_id, fallback_element_root)
         {
             return Some((path, component, object));
         }
@@ -4993,7 +5057,13 @@ fn find_created_object(
 
 /// Resolves `created_id` within one component instance's live created
 /// content (`state.made_with` and each showing created arm in `state.made`).
-fn created_object_in_state(plan: &Plan, component: ComponentId, state: &ComponentView, created_id: u64) -> Option<ObjectId> {
+fn created_object_in_state(
+    plan: &Plan,
+    component: ComponentId,
+    state: &ComponentView,
+    created_id: u64,
+    fallback_element_root: bool,
+) -> Option<ObjectId> {
     let t = plan.tables();
     if let Some(base) = state.made_with
         && let Some(offset) = created_id.checked_sub(base)
@@ -5007,7 +5077,10 @@ fn created_object_in_state(plan: &Plan, component: ComponentId, state: &Componen
                 && pos < len
             {
                 let pos = usize::try_from(pos).ok()?;
-                return objects.get(pos)?.object;
+                return objects
+                    .get(pos)?
+                    .object
+                    .or_else(|| fallback_element_root.then(|| objects.first().and_then(|o| o.object)).flatten());
             }
         }
     }
@@ -5036,7 +5109,10 @@ fn created_object_in_state(plan: &Plan, component: ComponentId, state: &Componen
                 && pos < len
             {
                 let pos = usize::try_from(pos).ok()?;
-                return objects.get(pos)?.object;
+                return objects
+                    .get(pos)?
+                    .object
+                    .or_else(|| fallback_element_root.then(|| objects.first().and_then(|o| o.object)).flatten());
             }
         }
     }
@@ -6335,6 +6411,9 @@ impl Fields {
         let (true, [text]) = (t.string(row.event) == Some(words::CHANGE), values.as_slice()) else {
             return true;
         };
+        if !matches!(text, Value::Text(_)) {
+            return true;
+        }
         let most = match island_row(t, row.component, row.object) {
             Ok(island) if island.control_kind != IslandRow::CONTROL_INPUT => return true,
             Ok(island) => Some(island.maxlength),

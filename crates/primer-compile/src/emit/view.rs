@@ -529,6 +529,14 @@ fn worked<'e>(meter: &Meter, tokens: &[TokenDecl], element: &'e ElementDecl, inh
             worked.push((primer_plan::property::words::CONTROL_DISABLED, Worked::Content(disabled)));
         }
     }
+    if let Some(scroll) = &element.scroll {
+        if let Some(index) = &scroll.index {
+            worked.push((primer_plan::property::words::SCROLL_INDEX, Worked::Content(index.expr())));
+        }
+        if let Some(scroll_to) = &scroll.scroll_to {
+            worked.push((primer_plan::property::words::SCROLL_TO, Worked::Content(scroll_to.expr())));
+        }
+    }
     if let Some(toggle) = &element.toggle {
         worked.push((primer_plan::property::words::CONTROL_CHECKED, Worked::Content(toggle.checked.expr())));
         worked.push((primer_plan::property::words::CONTROL_TOGGLE_JUSTIFY, Worked::ToggleJustify(toggle.checked.expr())));
@@ -1566,12 +1574,14 @@ impl<'p> Emit<'p> {
             let toggle = one.element.toggle.as_ref();
             let slider = one.element.slider.as_ref();
             let select = one.element.select.as_ref();
+            let scroll = one.element.scroll.as_ref();
             let video = one.element.video.as_ref();
             let control_change = input
                 .and_then(|input| input.change.as_ref())
                 .or_else(|| toggle.and_then(|toggle| toggle.change.as_ref()))
                 .or_else(|| slider.and_then(|slider| slider.change.as_ref()))
-                .or_else(|| select.and_then(|select| select.change.as_ref()));
+                .or_else(|| select.and_then(|select| select.change.as_ref()))
+                .or_else(|| scroll.and_then(|scroll| scroll.change.as_ref()));
             let heard = [
                 (words::TAP_EVENT, one.element.press.as_ref()),
                 (words::SWIPERIGHT, one.element.swiperight.as_ref()),
@@ -2606,6 +2616,7 @@ impl<'p> Emit<'p> {
             || element.slider.is_some()
             || element.select.is_some()
             || element.option.is_some()
+            || element.scroll.as_ref().is_some_and(|s| s.change.is_some() || s.index.is_some() || s.scroll_to.is_some())
             || element.is_platform_island()
             || element.video.as_ref().is_some_and(crate::checked::Video::has_handlers)
             || element.canvas.as_ref().is_some_and(crate::checked::Canvas::has_handlers)

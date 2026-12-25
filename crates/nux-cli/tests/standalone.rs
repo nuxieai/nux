@@ -1815,3 +1815,113 @@ component Stage
     assert_eq!(poster_entry["sha256"].as_str(), Some(poster_hash.as_str()));
     assert!(build_both.join(format!("sha256/{poster_hash}")).is_file());
 }
+
+#[test]
+fn nux_check_drives_snapped_carousel_and_date_wheel_deterministically() {
+    let dir = TempDir::new("snapped_scroll_check");
+    dir.write(
+        "main.pr",
+        "\
+routes nav
+  tour \"/\"
+
+event client opened()
+
+component App
+  on opened
+    show
+  action show
+    nav = push(nav, path(\"tour\"))
+  view
+    for e in stack(nav) key=e.id
+      Tour()  presentation=\"cover\"
+
+component Tour
+  state page = 0
+  state month = 0
+  state page_changes = 0
+  state month_changes = 0
+
+  action set_page(next: number)
+    page = next
+    page_changes = page_changes + 1
+
+  action set_month(next: number)
+    month = next
+    month_changes = month_changes + 1
+
+  action jump_last
+    page = 2
+
+  view
+    column height=\"100%\"
+      scroll id=\"pages\" axis=\"x\" snap=\"page\" index=page change=set_page height=220
+        row height=\"100%\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Slide 0\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Slide 1\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Slide 2\"
+      scroll id=\"monthWheel\" axis=\"y\" snap=\"item\" snap-align=\"center\" index=month change=set_month height=166
+        column padding=\"67 0\"
+          box height=32
+            text \"Jan\"
+          box height=32
+            text \"Feb\"
+          box height=32
+            text \"Mar\"
+          box height=32
+            text \"Apr\"
+          box height=32
+            text \"May\"
+          box height=32
+            text \"Jun\"
+          box height=32
+            text \"Jul\"
+          box height=32
+            text \"Aug\"
+      text `p=${page} m=${month} pc=${page_changes} mc=${month_changes}` id=\"status\"
+      button id=\"jump\" press=jump_last
+        text \"Jump\"
+",
+    );
+    dir.write(
+        "main.test.pr",
+        "\
+test \"carousel and date wheel drive deterministically\"
+  event opened
+  expect text \"status\" == \"p=0 m=0 pc=0 mc=0\"
+  swipe \"pages\" left
+  expect text \"status\" == \"p=1 m=0 pc=1 mc=0\"
+  swipe \"pages\" right
+  expect text \"status\" == \"p=0 m=0 pc=2 mc=0\"
+  tap \"jump\"
+  expect text \"status\" == \"p=2 m=0 pc=2 mc=0\"
+  swipe \"monthWheel\" up
+  expect text \"status\" == \"p=2 m=1 pc=2 mc=1\"
+  scroll \"monthWheel\" to 7
+  expect text \"status\" == \"p=2 m=7 pc=2 mc=2\"
+  swipe \"monthWheel\" down
+  expect text \"status\" == \"p=2 m=6 pc=2 mc=3\"
+",
+    );
+    let folder = dir.path.to_str().unwrap();
+    let (code, out) = call(&["check", folder, "--json"]);
+    assert_eq!(code, CLEAN, "nux check failed:\n{out}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let tests = parsed["tests"].as_array().expect("tests array");
+    assert_eq!(tests.len(), 1);
+    assert!(tests[0]["failure"].is_null(), "test failed: {out}");
+    assert_eq!(
+        tests[0]["needs_screen"].as_array().map(|a| a.len()).unwrap_or(0),
+        0,
+        "snapped swipe and scroll-to steps must run without needs_screen: {out}"
+    );
+
+    // Verify `nux explain` answers every new attribute word cleanly.
+    for word in ["snap", "snap-align", "index", "scroll-to", "axis"] {
+        let (ec, eout) = call(&["explain", word, "--json"]);
+        assert_eq!(ec, CLEAN, "nux explain {word} failed:\n{eout}");
+    }
+}

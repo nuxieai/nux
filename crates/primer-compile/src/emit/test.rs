@@ -261,6 +261,9 @@ pub enum Act {
     Flick { element: Element, direction: SwipeDirection },
     /// Scrolls a `scroll` element by `(x, y)` points (needs a screen).
     Scroll { element: Element, x: f64, y: f64 },
+    /// Scrolls a `scroll` element to a 0-based snap index (when snapped) or
+    /// offset in points.
+    ScrollTo { element: Element, target: f64 },
     /// Drags an element with `-primer-drag-timeline=` by `(x, y)` points
     /// (needs a screen).
     Drag { element: Element, x: f64, y: f64 },
@@ -858,6 +861,7 @@ impl<'p> Emit<'p> {
             }
             TestDoes::Flick { element, direction } => Act::Flick { element: self.test_element(element)?, direction: *direction },
             TestDoes::Scroll { element, x, y } => Act::Scroll { element: self.test_element(element)?, x: *x, y: *y },
+            TestDoes::ScrollTo { element, target } => Act::ScrollTo { element: self.test_element(element)?, target: *target },
             TestDoes::Drag { element, x, y } => Act::Drag { element: self.test_element(element)?, x: *x, y: *y },
             TestDoes::PullSheet { x, y } => Act::PullSheet { x: *x, y: *y },
             TestDoes::Back => Act::Back,
@@ -1893,6 +1897,7 @@ impl<'p> Emit<'p> {
             | Act::SwipeElement { .. }
             | Act::Flick { .. }
             | Act::Scroll { .. }
+            | Act::ScrollTo { .. }
             | Act::Drag { .. }
             | Act::PullSheet { .. }
             | Act::Back

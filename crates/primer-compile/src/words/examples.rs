@@ -3004,6 +3004,57 @@ component Pro
     drawings: &[],
 };
 
+/// A controlled snapped pager and programmatic jump list: `snap`, `snap-align`,
+/// `index`, `change` and `scroll-to`.
+pub(super) const MOTION_SCROLL_SNAP: Program = Program {
+    files: &[File {
+        path: "main.pr",
+        text: "\
+routes nav
+  tour \"/\"
+
+event client opened()
+
+component App
+  on opened
+    show
+
+  action show
+    nav = push(nav, path(\"tour\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Tour()  presentation=\"cover\"
+
+component Tour
+  state page = 0
+  state list_y = 0
+
+  action set_page(next: number)
+    page = next
+
+  action jump_top
+    list_y = 0
+
+  view
+    column height=\"100%\"
+      scroll id=\"pages\" axis=\"x\" snap=\"page\" snap-align=\"center\" index=page change=set_page height=200
+        row height=\"100%\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"One\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Two\"
+      scroll id=\"feed\" flex=1 scroll-to=list_y
+        column
+          button id=\"top\" press=jump_top
+            text \"Top\"
+",
+    }],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};
+
 /// A paywall whose header shrinks as the plans scroll: `scroll-timeline`,
 /// `animation-timeline` and `animation-range`.
 pub(super) const MOTION_SCROLL: Program = Program {

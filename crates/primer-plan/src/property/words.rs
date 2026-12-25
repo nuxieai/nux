@@ -55,6 +55,14 @@ pub const VIDEO_EVENTS: &[&str] = &[
 ];
 /// `value=name`: the text an `input` shows, and the key its binding writes.
 pub const VALUE: &str = "value";
+/// `snap="page" | "item" | "none"`: snap behavior on a `scroll`.
+pub const SCROLL_SNAP: &str = "snap";
+/// `snap-align="start" | "center"`: alignment of snap stops on a `scroll`.
+pub const SCROLL_SNAP_ALIGN: &str = "snap-align";
+/// `index=page`: controlled 0-based snap index on a snapped `scroll`.
+pub const SCROLL_INDEX: &str = "index";
+/// `scroll-to=offset`: programmatic scroll offset in points on a `scroll`.
+pub const SCROLL_TO: &str = "scroll-to";
 /// Control live-state binding keys (read by `nux-scene-driver`,
 /// `nux-machine-session`, and `nux-machine-harness` from
 /// `ComponentView::written`).

@@ -1001,6 +1001,11 @@ fn write_action(w: &mut Writer, action: &TakeAction) -> Result<(), RecordingErro
             w.u8(36);
             Ok(())
         }
+        TakeAction::ScrollTo { id, target } => {
+            w.u8(37);
+            w.text("id", id, MOST)?;
+            write_f64(w, *target)
+        }
     }
 }
 
@@ -1074,6 +1079,7 @@ fn read_action(r: &mut Reader<'_>) -> Result<TakeAction, RecordingError> {
         34 => TakeAction::ExpectText { id: r.text("id", MOST)?, words: r.text("words", MOST)? },
         35 => TakeAction::OnDevice { device: r.u8()? },
         36 => TakeAction::ExpectMachineOnly,
+        37 => TakeAction::ScrollTo { id: r.text("id", MOST)?, target: read_f64(r)? },
         found => return Err(RecordingError::UnknownTag { table: "TakeAction", found }),
     })
 }
@@ -1166,6 +1172,12 @@ mod tests {
                             ext: ExternId(0),
                             reply: TakeReplyParts::Written(Plain::Fields(vec![("ok".to_owned(), Plain::Number(Number::new(1.0).unwrap()))])),
                         },
+                    },
+                    TakeStep {
+                        index: 3,
+                        span: (7, 3),
+                        timing: TakeStepTiming::default(),
+                        action: TakeAction::ScrollTo { id: "wheel".to_owned(), target: 5.0 },
                     },
                 ],
             }],

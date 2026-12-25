@@ -105,6 +105,7 @@ pub const PROP_TRANSFORM_ROTATION: u16 = 15;
 pub const PROP_TRANSFORM_SCALE_X: u16 = 16;
 pub const PROP_TRANSFORM_SCALE_Y: u16 = 17;
 pub const PROP_OPACITY: u16 = 18;
+pub const PROP_DRAG_DIRECTION: u16 = 722;
 pub const PROP_VERTEX_X: u16 = 24;
 pub const PROP_VERTEX_Y: u16 = 25;
 pub const PROP_POINTS_IS_CLOSED: u16 = 32;

@@ -170,6 +170,9 @@ pub enum TakeAction {
     Flick { id: String, direction: TakeSwipeDirection },
     /// Scroll the `scroll` element with authored `id` by `(x, y)` points.
     Scroll { id: String, x: f64, y: f64 },
+    /// Scroll the `scroll` element with authored `id` to a 0-based snap index
+    /// (for snapped scrolls) or offset in points (for non-snapped scrolls).
+    ScrollTo { id: String, target: f64 },
     /// Drag the element with authored `id` by `(x, y)` points.
     Drag { id: String, x: f64, y: f64 },
     /// Pull the top sheet by `(x, y)` points.

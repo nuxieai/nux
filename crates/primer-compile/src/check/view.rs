@@ -2188,6 +2188,13 @@ impl<'a> Checker<'a> {
         let mut swipeup = None;
         let mut swipedown = None;
         let mut scroll_axis = out::ScrollAxis::Y;
+        let mut scroll_snap = out::ScrollSnap::None;
+        let mut scroll_snap_span: Option<Span> = None;
+        let mut scroll_snap_align = out::ScrollSnapAlign::Start;
+        let mut scroll_snap_align_span: Option<Span> = None;
+        let mut scroll_index_at: Option<&'a syn::Attribute> = None;
+        let mut scroll_to_at: Option<&'a syn::Attribute> = None;
+        let mut scroll_change_span: Option<Span> = None;
         let mut class = None;
         let mut class_at = None;
         let mut scheme = None;
@@ -2303,10 +2310,50 @@ impl<'a> Checker<'a> {
                         self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
                     }
                 }
-            } else if name == primer_plan::property::words::CHANGE && (input || toggle || slider || select) {
+            } else if name == words::SCROLL_SNAP && tag == "scroll" {
+                scroll_snap_span = Some(attribute.name.span);
+                match &attribute.value.kind {
+                    syn::ExprKind::Text(snap_text) => match snap_text.as_str() {
+                        "none" => scroll_snap = out::ScrollSnap::None,
+                        "page" => scroll_snap = out::ScrollSnap::Page,
+                        "item" => scroll_snap = out::ScrollSnap::Item,
+                        other => {
+                            let message = format!("`{other}` is not a scroll snap mode: write `\"none\"`, `\"page\"`, or `\"item\"`");
+                            self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                        }
+                    },
+                    _ => {
+                        let message = format!("`{}=` on a `scroll` takes `\"none\"`, `\"page\"`, or `\"item\"`", words::SCROLL_SNAP);
+                        self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                    }
+                }
+            } else if name == words::SCROLL_SNAP_ALIGN && tag == "scroll" {
+                scroll_snap_align_span = Some(attribute.name.span);
+                match &attribute.value.kind {
+                    syn::ExprKind::Text(align_text) => match align_text.as_str() {
+                        "start" => scroll_snap_align = out::ScrollSnapAlign::Start,
+                        "center" => scroll_snap_align = out::ScrollSnapAlign::Center,
+                        other => {
+                            let message = format!("`{other}` is not a scroll snap alignment: write `\"start\"` or `\"center\"`");
+                            self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                        }
+                    },
+                    _ => {
+                        let message = format!("`{}=` on a `scroll` takes `\"start\"` or `\"center\"`", words::SCROLL_SNAP_ALIGN);
+                        self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                    }
+                }
+            } else if name == words::SCROLL_INDEX && tag == "scroll" {
+                scroll_index_at = Some(attribute);
+            } else if name == words::SCROLL_TO && tag == "scroll" {
+                scroll_to_at = Some(attribute);
+            } else if name == primer_plan::property::words::CHANGE && (input || toggle || slider || select || tag == "scroll") {
+                if tag == "scroll" {
+                    scroll_change_span = Some(attribute.name.span);
+                }
                 let change_kind = if toggle {
                     ChangeKind::Bool
-                } else if slider {
+                } else if slider || tag == "scroll" {
                     ChangeKind::Number
                 } else {
                     ChangeKind::Text
@@ -3149,6 +3196,72 @@ impl<'a> Checker<'a> {
         } else {
             None
         };
+        let scroll_decl = if tag == "scroll" {
+            let mut scroll_ok = true;
+            if scroll_snap != out::ScrollSnap::None && scroll_axis == out::ScrollAxis::Both {
+                let at = scroll_snap_span.unwrap_or(element.tag.span);
+                let message = format!("`{}=` on a `scroll` works with `axis=\"x\"` or `axis=\"y\"`, not `axis=\"both\"`", words::SCROLL_SNAP);
+                self.refuse(file, at, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                scroll_ok = false;
+            }
+            if let Some(at) = scroll_snap_align_span
+                && scroll_snap == out::ScrollSnap::None
+            {
+                let message = format!("`{}=` on a `scroll` requires `{}=\"page\"` or `{}=\"item\"`", words::SCROLL_SNAP_ALIGN, words::SCROLL_SNAP, words::SCROLL_SNAP);
+                self.refuse(file, at, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                scroll_ok = false;
+            }
+            if let Some(attr) = scroll_index_at
+                && scroll_snap == out::ScrollSnap::None
+            {
+                let message = format!("`{}=` on a `scroll` requires `{}=\"page\"` or `{}=\"item\"`", words::SCROLL_INDEX, words::SCROLL_SNAP, words::SCROLL_SNAP);
+                self.refuse(file, attr.name.span, ids::CONTROL_VALUE, message, ids::CONTROL_VALUE.remedy());
+                scroll_ok = false;
+            }
+            if let Some(at) = scroll_change_span
+                && scroll_snap == out::ScrollSnap::None
+            {
+                let message = format!("`{}=` on a `scroll` requires `{}=\"page\"` or `{}=\"item\"`", primer_plan::property::words::CHANGE, words::SCROLL_SNAP, words::SCROLL_SNAP);
+                self.refuse(file, at, ids::VIEW_EVENT, message, ids::VIEW_EVENT.remedy());
+                scroll_ok = false;
+            }
+            if scroll_index_at.is_some()
+                && let Some(attr) = scroll_to_at
+            {
+                let message = format!("a `scroll` takes `{}=` or `{}=`, not both", words::SCROLL_INDEX, words::SCROLL_TO);
+                self.refuse(file, attr.name.span, ids::CONTROL_VALUE, message, ids::CONTROL_VALUE.remedy());
+                scroll_ok = false;
+            }
+            if let Some(attr) = scroll_to_at
+                && scroll_axis == out::ScrollAxis::Both
+            {
+                let message = format!("`{}=` on a `scroll` works with `axis=\"x\"` or `axis=\"y\"`, not `axis=\"both\"`", words::SCROLL_TO);
+                self.refuse(file, attr.name.span, ids::CONTROL_VALUE, message, ids::CONTROL_VALUE.remedy());
+                scroll_ok = false;
+            }
+            let scroll_index = match scroll_index_at {
+                Some(attr) => self.control_number(component, file, attr.name.span, tag, words::SCROLL_INDEX, Some(attr), true),
+                None => None,
+            };
+            let scroll_to = match scroll_to_at {
+                Some(attr) => self.control_number(component, file, attr.name.span, tag, words::SCROLL_TO, Some(attr), true),
+                None => None,
+            };
+            let scroll_change = change.take();
+            let has_any = scroll_snap != out::ScrollSnap::None
+                || scroll_index.is_some()
+                || scroll_change.is_some()
+                || scroll_to.is_some();
+            (scroll_ok && has_any).then(|| out::ScrollControlDecl {
+                snap: scroll_snap,
+                snap_align: scroll_snap_align,
+                index: scroll_index,
+                change: scroll_change,
+                scroll_to,
+            })
+        } else {
+            None
+        };
         let slider_decl = if slider {
             if !has_non_blank_label {
                 let message = format!("this `{tag}` has no `{}=`: a screen reader has nothing to say for it", words::LABEL);
@@ -3508,6 +3621,7 @@ impl<'a> Checker<'a> {
             swipeup,
             swipedown,
             scroll_axis,
+            scroll: scroll_decl,
             input: input_decl,
             toggle: toggle_decl,
             slider: slider_decl,
