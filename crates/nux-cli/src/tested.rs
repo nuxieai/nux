@@ -29,7 +29,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use primer_compile::{
-    MediaKind, MediaSetting, MediaStep, MediaSummaryRow, format_media_summary, json_string,
+    MediaKind, MediaSetting, MediaStep, MediaSummaryRow, SvgMetrics, UnusedComponent,
+    UnusedMediaResource, format_media_summary, json_string,
 };
 use primer_compile::warnings::{self, Warnings};
 use primer_folder::{Tested, TestedValue, Written};
@@ -57,10 +58,17 @@ pub(crate) struct ReportOptions {
     pub(crate) total_tests: usize,
     /// When `true` (`nux test`), prints per-test status lines (`ok` / `FAIL`).
     pub(crate) list_tests: bool,
-    /// When `true` (`--strict-media`), missing generated media fails `nux check`.
+    /// When `true` (`--strict-media`), missing or unused generated media fails `nux check`.
     pub(crate) strict_media: bool,
     /// Unresolved `nuxie/media` steps observed during the resolved-media compile.
     pub(crate) missing_media: Vec<MissingMedia>,
+    /// Uncapped unused `nuxie/media` steps (never referenced by any reachable view,
+    /// shader, canvas, or 3D scene), with `file` resolved to include `.pr`.
+    pub(crate) unused_media_resources: Vec<UnusedMediaResource>,
+    /// Uncapped unreferenced non-root components, with `file` resolved to include `.pr`.
+    pub(crate) unused_components: Vec<UnusedComponent>,
+    /// Live vs dead inline `svg` counts and source byte totals across Experience components.
+    pub(crate) svg_metrics: SvgMetrics,
     /// Publish-time `nuxie/media` steps captured from the resolved-media compile
     /// (with `file` resolved to include `.pr` when present in the folder).
     pub(crate) media_steps: Vec<MediaStep>,
@@ -164,6 +172,18 @@ pub(crate) fn text(
                 out,
                 "missing media: `{}` ({}:{}) has no resolved {} in `.nuxie/media/`.",
                 item.key, item.file, item.line, item.kind
+            );
+        }
+    }
+    if options.strict_media && !options.unused_media_resources.is_empty() {
+        for item in &options.unused_media_resources {
+            let _ = writeln!(
+                out,
+                "unused media: `{}` ({}:{}) is declared in `nuxie/media` ({}) but never referenced by any reachable view, shader, canvas, or 3D scene.",
+                item.key,
+                item.file,
+                item.line,
+                media_kind_name(item.kind),
             );
         }
     }
@@ -320,8 +340,58 @@ pub(crate) fn json(
     } else {
         String::new()
     };
+    let unused_media_field = if options.strict_media || !options.unused_media_resources.is_empty() {
+        let items: Vec<String> = options
+            .unused_media_resources
+            .iter()
+            .map(|item| {
+                format!(
+                    "{{\"key\":{},\"resource\":{},\"step\":{},\"kind\":{},\"file\":{},\"line\":{}}}",
+                    json_string(&item.key),
+                    json_string(&item.resource),
+                    json_opt_string(item.step.as_deref()),
+                    json_string(media_kind_name(item.kind)),
+                    json_string(&item.file),
+                    item.line,
+                )
+            })
+            .collect();
+        format!(",\"unused_media_resources\":[{}]", items.join(","))
+    } else {
+        String::new()
+    };
+    let unused_components_field = if options.unused_components.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = options
+            .unused_components
+            .iter()
+            .map(|item| {
+                format!(
+                    "{{\"name\":{},\"file\":{},\"line\":{},\"svg_count\":{},\"svg_bytes\":{}}}",
+                    json_string(&item.name),
+                    json_string(&item.file),
+                    item.line,
+                    item.svg_count,
+                    item.svg_bytes,
+                )
+            })
+            .collect();
+        format!(",\"unused_components\":[{}]", items.join(","))
+    };
+    let svg_metrics_field = if options.svg_metrics.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ",\"svg_metrics\":{{\"live_count\":{},\"live_bytes\":{},\"dead_count\":{},\"dead_bytes\":{}}}",
+            options.svg_metrics.live_count,
+            options.svg_metrics.live_bytes,
+            options.svg_metrics.dead_count,
+            options.svg_metrics.dead_bytes,
+        )
+    };
     format!(
-        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}{media_steps_field}{missing_media_field}{filter_fields}}}\n",
+        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}{media_steps_field}{missing_media_field}{unused_media_field}{unused_components_field}{svg_metrics_field}{filter_fields}}}\n",
         json_string(warnings::FIELD),
         warnings.json(),
         json_string(warnings::MORE_FIELD),

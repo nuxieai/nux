@@ -1925,3 +1925,364 @@ test \"carousel and date wheel drive deterministically\"
         assert_eq!(ec, CLEAN, "nux explain {word} failed:\n{eout}");
     }
 }
+
+#[test]
+fn check_strict_media_fails_on_unwired_media_resources_and_passes_when_wired() {
+    let png_bytes = |width: u32, height: u32, tag: u8| -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(13u32.to_be_bytes());
+        bytes.extend(b"IHDR");
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0]);
+        bytes.extend([tag; 16]);
+        bytes
+    };
+
+    let dir = TempDir::new("unused-media-strict");
+    dir.write("nux.toml", "[app]\nplatform = \"nuxie\"\n");
+    dir.write(
+        "media.pr",
+        r#"use picture, Picture from "nuxie/media"
+
+shape Roll
+  frame_a: Picture
+  frame_b: Picture
+
+source server develop_roll(): Roll
+  let frame_a = picture(model="nano-banana-2", prompt="35mm sunlit beach")
+  let frame_b = picture(model="nano-banana-2", prompt="35mm neon arcade")
+  Roll(frame_a=frame_a, frame_b=frame_b)
+"#,
+    );
+    // Start with `roll` declared and resolved in `media.lock`, yet NEVER wired into UI.
+    dir.write(
+        "main.pr",
+        r#"use develop_roll from "media"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource roll = develop_roll()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  view
+    column id="home"
+      text "No media wired yet"
+"#,
+    );
+    dir.write(
+        "main.test.pr",
+        r#"test "opens home"
+  event opened
+  expect route home
+"#,
+    );
+
+    let folder = dir.path.to_str().unwrap();
+
+    // Resolve both steps in `media.lock` so `missing_media` is empty!
+    let (code0, out0) = call(&["check", folder, "--json"]);
+    assert_eq!(code0, CLEAN, "initial plain check should pass with warnings:\n{out0}");
+    let initial: serde_json::Value = serde_json::from_str(&out0).unwrap();
+    let steps = initial["media_steps"].as_array().expect("media_steps");
+    assert_eq!(steps.len(), 2, "expected 2 media steps: {out0}");
+
+    let mut entries = serde_json::Map::new();
+    for (idx, step) in steps.iter().enumerate() {
+        let recipe = step["recipe"].as_str().unwrap();
+        let bytes = png_bytes(128, 128, (idx as u8) + 1);
+        let hash = nux_bundle_verify::sha256_hex(&bytes);
+        let rel = format!(".nuxie/media/{hash}.png");
+        let full = dir.path.join(&rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, &bytes).unwrap();
+        let chosen = format!("sha256:{hash}");
+        entries.insert(
+            recipe.to_owned(),
+            serde_json::json!({
+                "chosen": chosen,
+                "made": [chosen],
+                "contentType": "image/png",
+            }),
+        );
+    }
+    dir.write(
+        "media.lock",
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "nuxie.media-lock.v1",
+            "entries": entries,
+        }))
+        .unwrap(),
+    );
+
+    // 1. Plain `nux check --json` passes (exit 0) but emits `media.unused_resource`
+    //    warnings AND populates `unused_media_resources` with both steps.
+    let (plain_code, plain_json) = call(&["check", folder, "--json"]);
+    assert_eq!(plain_code, CLEAN, "plain check should exit 0 with warnings:\n{plain_json}");
+    let plain: serde_json::Value = serde_json::from_str(&plain_json).unwrap();
+    let plain_warnings = plain["warnings"].as_array().expect("warnings");
+    assert_eq!(
+        plain_warnings.iter().filter(|w| w["id"] == "media.unused_resource").count(),
+        2,
+        "expected 2 media.unused_resource warnings: {plain_json}"
+    );
+    let unused_plain = plain["unused_media_resources"].as_array().expect("unused_media_resources");
+    assert_eq!(unused_plain.len(), 2, "expected 2 unused_media_resources: {plain_json}");
+    assert_eq!(unused_plain[0]["file"], "media.pr");
+    assert_eq!(unused_plain[0]["resource"], "roll");
+
+    // 2. `nux check --strict-media --json` MUST FAIL (exit 1) even though `missing_media` is empty!
+    let (strict_code, strict_json) = call(&["check", folder, "--strict-media", "--json"]);
+    assert_eq!(strict_code, REFUSED, "unwired resolved media must fail --strict-media:\n{strict_json}");
+    let strict: serde_json::Value = serde_json::from_str(&strict_json).unwrap();
+    assert_eq!(strict["missing_media"].as_array().unwrap().len(), 0, "all blobs resolved: {strict_json}");
+    assert_eq!(strict["unused_media_resources"].as_array().unwrap().len(), 2, "both unused: {strict_json}");
+
+    let (strict_text_code, strict_text) = call(&["check", folder, "--strict-media"]);
+    assert_eq!(strict_text_code, REFUSED, "text --strict-media must fail:\n{strict_text}");
+    assert!(strict_text.contains("unused media:"), "expected `unused media:` summary in text output:\n{strict_text}");
+
+    // 3. Wire both media pictures into `Home` -> 0 warnings and `--strict-media` PASSES (exit 0)!
+    dir.write(
+        "main.pr",
+        r#"use develop_roll, Roll from "media"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource roll = develop_roll()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home(roll=roll)
+
+component Home
+  props
+    roll: Roll
+
+  view
+    column id="home"
+      image roll.frame_a.address width=128 height=128
+      image roll.frame_b.address width=128 height=128
+"#,
+    );
+    let (wired_code, wired_json) = call(&["check", folder, "--strict-media", "--json"]);
+    assert_eq!(wired_code, CLEAN, "wired resolved media must pass --strict-media:\n{wired_json}");
+    let wired: serde_json::Value = serde_json::from_str(&wired_json).unwrap();
+    assert_eq!(wired["warnings"].as_array().unwrap().len(), 0, "expected 0 warnings: {wired_json}");
+    assert_eq!(wired["missing_media"].as_array().unwrap().len(), 0, "{wired_json}");
+    assert_eq!(wired["unused_media_resources"].as_array().unwrap().len(), 0, "{wired_json}");
+
+    // 4. Uncapped reporting past MAX_WARNINGS (20): 24 unwired media steps
+    //    (matching Wave 1 `dispo`) cap `warnings` at 20 with `more_warnings == 4`,
+    //    while `unused_media_resources` exposes all 24 and `--strict-media` fails.
+    let mut fields = String::new();
+    let mut lets = String::new();
+    let mut args = String::new();
+    for i in 0..24 {
+        fields.push_str(&format!("  f{i}: Picture\n"));
+        lets.push_str(&format!("  let f{i} = picture(model=\"nano-banana-2\", prompt=\"frame {i}\")\n"));
+        if i > 0 {
+            args.push_str(", ");
+        }
+        args.push_str(&format!("f{i}=f{i}"));
+    }
+    let dir24 = TempDir::new("unused-media-24");
+    dir24.write("nux.toml", "[app]\nplatform = \"nuxie\"\n");
+    dir24.write(
+        "media.pr",
+        &format!(
+            "use picture, Picture from \"nuxie/media\"\n\nshape BigRoll\n{fields}\nsource server develop_big(): BigRoll\n{lets}  BigRoll({args})\n"
+        ),
+    );
+    dir24.write(
+        "main.pr",
+        r#"use develop_big from "media"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource roll = develop_big()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  view
+    text "Unwired"
+"#,
+    );
+    let folder24 = dir24.path.to_str().unwrap();
+    let (c24_init, out24_init) = call(&["check", folder24, "--json"]);
+    assert_eq!(c24_init, CLEAN, "{out24_init}");
+    let v24_init: serde_json::Value = serde_json::from_str(&out24_init).unwrap();
+    let steps24 = v24_init["media_steps"].as_array().unwrap();
+    assert_eq!(steps24.len(), 24);
+    let mut entries24 = serde_json::Map::new();
+    for (idx, step) in steps24.iter().enumerate() {
+        let recipe = step["recipe"].as_str().unwrap();
+        let bytes = png_bytes(64, 64, (idx as u8) + 10);
+        let hash = nux_bundle_verify::sha256_hex(&bytes);
+        let rel = format!(".nuxie/media/{hash}.png");
+        let full = dir24.path.join(&rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, &bytes).unwrap();
+        let chosen = format!("sha256:{hash}");
+        entries24.insert(
+            recipe.to_owned(),
+            serde_json::json!({
+                "chosen": chosen,
+                "made": [chosen],
+                "contentType": "image/png",
+            }),
+        );
+    }
+    dir24.write(
+        "media.lock",
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "nuxie.media-lock.v1",
+            "entries": entries24,
+        }))
+        .unwrap(),
+    );
+    let (c24_strict, out24_strict) = call(&["check", folder24, "--strict-media", "--json"]);
+    assert_eq!(c24_strict, REFUSED, "24 unwired resolved blobs must fail --strict-media:\n{out24_strict}");
+    let v24_strict: serde_json::Value = serde_json::from_str(&out24_strict).unwrap();
+    assert_eq!(v24_strict["missing_media"].as_array().unwrap().len(), 0);
+    assert_eq!(v24_strict["unused_media_resources"].as_array().unwrap().len(), 24);
+    assert_eq!(v24_strict["warnings"].as_array().unwrap().len(), 20);
+    assert_eq!(v24_strict["more_warnings"].as_u64(), Some(4));
+
+    // 5. `nux explain media.unused_resource` works in both text and JSON.
+    let (et_code, et_out) = call(&["explain", "media.unused_resource"]);
+    assert_eq!(et_code, CLEAN, "nux explain media.unused_resource text failed:\n{et_out}");
+    assert!(et_out.contains("media.unused_resource"));
+    let (ej_code, ej_out) = call(&["explain", "media.unused_resource", "--json"]);
+    assert_eq!(ej_code, CLEAN, "nux explain media.unused_resource --json failed:\n{ej_out}");
+    let ej: serde_json::Value = serde_json::from_str(&ej_out).unwrap();
+    assert_eq!(ej["answers"][0]["kind"], "warning");
+    assert_eq!(ej["answers"][0]["id"], "media.unused_resource");
+}
+
+#[test]
+fn check_unused_component_warning_and_live_vs_dead_svg_metrics() {
+    let dir = TempDir::new("unused-component-svg");
+    dir.write("nux.toml", "[app]\nplatform = \"nuxie\"\n");
+    dir.write(
+        "widgets.pr",
+        r#"export component ExportedCard
+  view
+    text "Public component"
+
+component LeftoverSvgFallback
+  view
+    svg width=100 height=100 viewBox="0 0 100 100"
+      path d="M10 10 L90 90 M90 10 L10 90" stroke=#ff5500 stroke-width=4 fill="none"
+"#,
+    );
+    dir.write(
+        "main.pr",
+        r#"use ExportedCard from "widgets"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  view
+    column id="home"
+      MountedCalligraphy()
+
+component MountedCalligraphy
+  view
+    svg width=300 height=120 viewBox="0 0 300 120"
+      path d="M12 90 C60 12, 120 12, 180 90 S260 110, 290 40" stroke=#f0e6d2 stroke-width=3 fill="none"
+"#,
+    );
+    dir.write(
+        "main.test.pr",
+        r#"test "mounts calligraphy"
+  event opened
+  expect route home
+"#,
+    );
+
+    let folder = dir.path.to_str().unwrap();
+    let (code, out) = call(&["check", folder, "--json"]);
+    assert_eq!(code, CLEAN, "unused.component is a warning, not a refusal:\n{out}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+    let warnings = parsed["warnings"].as_array().expect("warnings");
+    let uc_warnings: Vec<_> = warnings.iter().filter(|w| w["id"] == "unused.component").collect();
+    assert_eq!(uc_warnings.len(), 1, "only LeftoverSvgFallback should warn (NOT MountedCalligraphy or ExportedCard): {out}");
+    assert_eq!(uc_warnings[0]["file"], "widgets");
+
+    let unused_components = parsed["unused_components"].as_array().expect("unused_components");
+    assert_eq!(unused_components.len(), 1, "{out}");
+    assert_eq!(unused_components[0]["name"], "LeftoverSvgFallback");
+    assert_eq!(unused_components[0]["file"], "widgets.pr");
+    assert_eq!(unused_components[0]["svg_count"], 1);
+    let dead_svg_bytes = unused_components[0]["svg_bytes"].as_u64().unwrap();
+    assert!(dead_svg_bytes > 50, "{out}");
+
+    let svg_metrics = &parsed["svg_metrics"];
+    assert_eq!(svg_metrics["live_count"], 1, "{out}");
+    assert!(svg_metrics["live_bytes"].as_u64().unwrap() > 80, "{out}");
+    assert_eq!(svg_metrics["dead_count"], 1, "{out}");
+    assert_eq!(svg_metrics["dead_bytes"], dead_svg_bytes, "{out}");
+
+    // Verify `nux explain unused.component` works in text & JSON.
+    let (et_code, et_out) = call(&["explain", "unused.component"]);
+    assert_eq!(et_code, CLEAN, "nux explain unused.component failed:\n{et_out}");
+    assert!(et_out.contains("unused.component"));
+    let (ej_code, ej_out) = call(&["explain", "unused.component", "--json"]);
+    assert_eq!(ej_code, CLEAN, "nux explain unused.component --json failed:\n{ej_out}");
+    let ej: serde_json::Value = serde_json::from_str(&ej_out).unwrap();
+    assert_eq!(ej["answers"][0]["kind"], "warning");
+    assert_eq!(ej["answers"][0]["id"], "unused.component");
+}

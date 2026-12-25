@@ -772,6 +772,9 @@ fn check_once(
     if !meter.out() {
         checker.views();
     }
+    if !meter.out() {
+        checker.collect_used_media_steps();
+    }
     checker.in_non_production = true;
     if !meter.out() {
         checker.previews();
@@ -959,6 +962,7 @@ fn empty_starter_checked(
         span: Span::default(),
         name: syn::Name { text: String::new(), span: Span::default() },
         root: true,
+        explicitly_exported: false,
         transferable: None,
         slot: None,
         slot_fill: None,
@@ -1007,6 +1011,8 @@ fn empty_starter_checked(
         people: Vec::new(),
         matched: Vec::new(),
         media_steps: Vec::new(),
+        media_step_places: Vec::new(),
+        used_media_steps: std::collections::BTreeSet::new(),
         media_summary: Vec::new(),
         media_only_steps: Vec::new(),
         runtime_folder_pictures: Vec::new(),
@@ -2350,6 +2356,7 @@ struct ComponentInfo<'a> {
     file: usize,
     syntax: &'a syn::Component,
     root: bool,
+    explicitly_exported: bool,
     members: HashMap<&'a str, Member>,
     /// The names of its members whose lines the reader refused, where no
     /// member it read is named so ([`syn::Broken`]).
@@ -2729,6 +2736,15 @@ pub(crate) struct Checker<'a> {
     resolved_media: &'a [crate::ResolvedMedia<'a>],
     /// Publish-time media steps discovered during [`Self::media_assets`].
     media_steps: Vec<crate::media::MediaStep>,
+    /// Source `(file, span)` for each entry in [`Self::media_steps`], 1:1.
+    media_step_places: Vec<(FileId, Span)>,
+    /// Statically resolved `MediaStep` indices observed per component during
+    /// [`Self::views`], filtered to production-reachable components in
+    /// [`Self::collect_used_media_steps`].
+    view_resolved_media_steps: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>>,
+    /// Indices into [`Self::media_steps`] transitively referenced by reachable
+    /// production views, shaders, canvases, or 3D scenes.
+    used_media_steps: std::collections::BTreeSet<usize>,
     /// Summary rows for `nux check`'s media list.
     media_summary: Vec<crate::media::MediaSummaryRow>,
     /// `source server` bodies used only at publish time for media assets.
@@ -3217,6 +3233,9 @@ impl<'a> Checker<'a> {
             drawings: &[],
             resolved_media: &[],
             media_steps: Vec::new(),
+            media_step_places: Vec::new(),
+            view_resolved_media_steps: std::collections::BTreeMap::new(),
+            used_media_steps: std::collections::BTreeSet::new(),
             media_summary: Vec::new(),
             media_only_steps: Vec::new(),
             media_props: std::collections::BTreeMap::new(),
@@ -3492,7 +3511,8 @@ impl<'a> Checker<'a> {
                     syn::Declaration::Component(component) => {
                         let root = file == root_file && !root_found;
                         root_found = root_found || root;
-                        let id = self.declare_component(file, component, root);
+                        let explicitly_exported = source.file.is_declaration_exported(decl_idx);
+                        let id = self.declare_component(file, component, root, explicitly_exported);
                         if root {
                             self.root = id;
                         }
@@ -3927,13 +3947,14 @@ impl<'a> Checker<'a> {
         Some((text, starts))
     }
 
-    fn declare_component(&mut self, file: usize, component: &'a syn::Component, root: bool) -> usize {
+    fn declare_component(&mut self, file: usize, component: &'a syn::Component, root: bool, explicitly_exported: bool) -> usize {
         let id = self.components.len();
         let recording = !root && self.writes_recording_device(component);
         let mut info = ComponentInfo {
             file,
             syntax: component,
             root,
+            explicitly_exported,
             members: HashMap::new(),
             broken: HashSet::new(),
             lost: false,
@@ -4652,6 +4673,11 @@ impl<'a> Checker<'a> {
                     }
                     if used.exported {
                         file_exports.entry(local.text.as_str()).or_insert(Exported::Item(item));
+                        if let Item::Component(comp_id) = item
+                            && let Some(comp) = self.components.get_mut(comp_id)
+                        {
+                            comp.explicitly_exported = true;
+                        }
                     }
                 }
             }
@@ -7418,6 +7444,8 @@ impl<'a> Checker<'a> {
             people: self.people,
             matched: self.matched,
             media_steps: self.media_steps,
+            media_step_places: self.media_step_places,
+            used_media_steps: self.used_media_steps,
             media_summary: self.media_summary,
             media_only_steps: self.media_only_steps,
             runtime_folder_pictures: self.runtime_folder_pictures,
@@ -7758,6 +7786,7 @@ fn assemble_component(meter: &Meter, info: ComponentInfo<'_>) -> out::ComponentD
         span: info.syntax.span,
         name: info.syntax.name.clone(),
         root: info.root,
+        explicitly_exported: info.explicitly_exported,
         transferable: info.syntax.transferable,
         slot: info.slot,
         slot_fill: None,

@@ -73,7 +73,8 @@ pub(crate) const USAGE: &str = concat!(
       beside them, for an image to show, and media.lock resolves any chosen
       generated media present under .nuxie/media/. Pass --strict-media to
       fail when any nuxie/media step lacks resolved local media under
-      .nuxie/media/. Symbolic links are not followed. The root is the file
+      .nuxie/media/ or is declared without being referenced by any reachable
+      view, shader, canvas, or 3D scene. Symbolic links are not followed. The root is the file
       --root names, by its path in the folder without .pr, or main. External
       Primer `[lib]` packages configured in nux.toml `[dependencies]`
       or passed via repeatable `--lib <pkg>=<dir>` resolve `<pkg>` and
@@ -87,7 +88,7 @@ pub(crate) const USAGE: &str = concat!(
       printed with its fix, and the exit code is the same with it or
       without.
       Exits 0 when the program compiles and its tests pass, 1 when it is
-      refused, a test fails, --strict-media finds unresolved media, or
+      refused, a test fails, --strict-media finds unresolved or unused media, or
       --filter matches no test, and 2 when the command itself is wrong.
 "
 );
@@ -592,7 +593,9 @@ impl Checked {
             Outcome::Tested(tested, _, _, options) => {
                 if options.filter.is_some() && tested.is_empty() {
                     false
-                } else if options.strict_media && !options.missing_media.is_empty() {
+                } else if options.strict_media
+                    && (!options.missing_media.is_empty() || !options.unused_media_resources.is_empty())
+                {
                     false
                 } else {
                     primer_folder::passed(tested)
@@ -634,6 +637,9 @@ impl Checked {
                 if options.strict_media {
                     for missing in &options.missing_media {
                         items.push(Pointed { file: missing.file.clone(), line: missing.line });
+                    }
+                    for unused in &options.unused_media_resources {
+                        items.push(Pointed { file: unused.file.clone(), line: unused.line });
                     }
                 }
                 items
@@ -1069,6 +1075,25 @@ pub(crate) fn compiled_with_libraries_and_runner(
                         step
                     })
                     .collect();
+                let unused_media_resources: Vec<primer_compile::UnusedMediaResource> = built
+                    .unused_media_resources
+                    .iter()
+                    .cloned()
+                    .map(|mut item| {
+                        item.file = resolve_source_file(&files, &item.file);
+                        item
+                    })
+                    .collect();
+                let unused_components: Vec<primer_compile::UnusedComponent> = built
+                    .unused_components
+                    .iter()
+                    .cloned()
+                    .map(|mut item| {
+                        item.file = resolve_source_file(&files, &item.file);
+                        item
+                    })
+                    .collect();
+                let svg_metrics = built.svg_metrics;
                 let missing_media: Vec<tested::MissingMedia> = if strict_media {
                     let mut missing: Vec<tested::MissingMedia> = media_steps
                         .iter()
@@ -1152,6 +1177,9 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             list_tests,
                             strict_media,
                             missing_media,
+                            unused_media_resources,
+                            unused_components,
+                            svg_metrics,
                             media_steps,
                         };
                         Outcome::Tested(tested, built.warnings, media_summary, report)

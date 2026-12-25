@@ -74,8 +74,9 @@ pub use luau::{LuauScriptInspection, inspect as inspect_luau};
 pub use drawing::Drawing;
 pub use media::{
     MEDIA_RUNTIME_INPUT_ID, MEDIA_STANDIN_PREFIX, MediaKind, MediaReference, MediaSetting, MediaStep, MediaSummaryRow, MediaValue, MediaWhen, ResolvedMedia,
-    ResolvedPoster, model3d_recipe, picture_recipe, picture_revision, video_recipe,
+    ResolvedPoster, UnusedMediaResource, model3d_recipe, picture_recipe, picture_revision, video_recipe,
 };
+pub use warnings::{SvgMetrics, UnusedComponent};
 
 /// One file of the Experience's folder that is not a source file, as
 /// whoever runs the compiler hands it in beside the source files: its

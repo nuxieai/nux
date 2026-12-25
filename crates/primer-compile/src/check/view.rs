@@ -4240,6 +4240,7 @@ impl<'a> Checker<'a> {
                     return None;
                 }
                 if let Some(candidates) = self.resolve_media_images(component, &checked) {
+                    self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Image);
                     let mut resolved: Vec<(String, u32, u32)> = Vec::new();
                     for candidate in self.meter.each(candidates) {
                         let one = match candidate {
@@ -4427,6 +4428,7 @@ impl<'a> Checker<'a> {
                     return None;
                 }
                 if let Some(candidates) = self.resolve_media_videos(component, &checked) {
+                    self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Video);
                     let mut resolved: Vec<VideoAsset> = Vec::new();
                     for candidate in self.meter.each(candidates) {
                         let (path, width, height) = match candidate {
@@ -4521,6 +4523,7 @@ impl<'a> Checker<'a> {
                     return None;
                 }
                 if let Some(candidates) = self.resolve_media_images(component, &checked) {
+                    self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Image);
                     let mut resolved: Vec<Picture> = Vec::new();
                     for candidate in self.meter.each(candidates) {
                         let (path, width, height) = match candidate {
@@ -5003,6 +5006,7 @@ impl<'a> Checker<'a> {
                         return None;
                     }
                     if let Some(candidates) = self.resolve_media_images(component, &checked) {
+                        self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Image);
                         let mut resolved: Vec<(String, u32, u32)> = Vec::new();
                         for candidate in self.meter.each(candidates) {
                             let one = match candidate {
@@ -5685,6 +5689,7 @@ impl<'a> Checker<'a> {
                         return None;
                     }
                     if let Some(candidates) = self.resolve_media_images(component, &checked) {
+                        self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Image);
                         let mut resolved: Vec<(String, u32, u32)> = Vec::new();
                         for candidate in self.meter.each(candidates) {
                             let one = match candidate {
@@ -5809,6 +5814,7 @@ impl<'a> Checker<'a> {
                         return None;
                     }
                     if let Some(candidates) = self.resolve_media_model3d(component, &checked) {
+                        self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Model3d);
                         let mut resolved: Vec<String> = Vec::new();
                         for candidate in self.meter.each(candidates) {
                             let path = match candidate {
@@ -6381,6 +6387,7 @@ impl<'a> Checker<'a> {
                             return None;
                         }
                         if let Some((candidates, dynamic_needed)) = self.resolve_shader_media_images(component, &checked) {
+                            self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Image);
                             let mut resolved: Vec<Picture> = Vec::new();
                             for (candidate, in_prod) in self.meter.each(candidates) {
                                 let (path, width, height) = match candidate {
@@ -6441,6 +6448,7 @@ impl<'a> Checker<'a> {
                             };
                         }
                         if let Some((candidates, dynamic_needed)) = self.resolve_shader_media_videos(component, &checked) {
+                            self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Video);
                             let mut resolved: Vec<VideoAsset> = Vec::new();
                             for (candidate, in_prod) in self.meter.each(candidates) {
                                 let (path, width, height) = match candidate {
@@ -6892,6 +6900,7 @@ impl<'a> Checker<'a> {
                     return None;
                 }
                 if let Some(candidates) = self.resolve_media_model3d(component, &checked) {
+                    self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Model3d);
                     let mut resolved: Vec<String> = Vec::new();
                     for candidate in self.meter.each(candidates) {
                         let path = match candidate {

@@ -949,8 +949,9 @@ component UnusedDraft
             ("media.empty", 25, "Home passes no file to Card's image.", 1),
             ("media.empty", 26, "Home passes no file to Player's video.", 1),
             ("media.empty", 29, "Home passes no file to Card's image.", 1),
+            ("unused.component", 53, "`UnusedDraft` is never mounted by any reachable route, component, or preview.", 0),
         ],
-        "expected direct + prop + slotted-for warnings and NO warning for unreachable UnusedDraft: {warned:#?}"
+        "expected direct + prop + slotted-for media.empty warnings, unused.component on UnusedDraft, and NO media.empty warning inside UnusedDraft: {warned:#?}"
     );
 
     // 2. Properly guarded `if photo != ""` and `else` of `if photo == ""` are quiet,
@@ -1841,4 +1842,348 @@ component Home
             .is_some_and(|s| s.starts_with("box-shadow=")),
         "expected single warning on inline box-shadow=, got: {inh_web:#?}"
     );
+}
+
+/// `media.unused_resource` detects declared publish-time `"nuxie/media"` steps
+/// that no production-reachable view, shader, canvas, or 3D scene consumes
+/// (directly, via runtime expressions, or transitively via `references=`).
+#[test]
+fn media_unused_resource_detects_unwired_and_tracks_chains_runtime_and_dead_views() {
+    let compile = |files: &[(&str, &str)]| {
+        let program = check_in(files, &[], &[], "main").unwrap_or_else(|refused| panic!("{}", refused.text(files)));
+        let built = primer_compile::emit_for_host(&program, files, &HEADER)
+            .unwrap_or_else(|refused| panic!("{}", refused.text(files)));
+        let warnings = built.warnings.clone();
+        (built, warnings)
+    };
+
+    // 1. Fully wired direct `picture`, upstream `references=` chain where only
+    //    the downstream picture is rendered, and runtime state/action/loop usage
+    //    all produce zero warnings and zero `unused_media_resources`.
+    let media_pr = r#"use picture, Picture from "nuxie/media"
+
+shape RefUrls
+  image_urls: string[]
+
+shape Deck
+  card_a: Picture
+  card_b: Picture
+
+source server build_chain(): Picture
+  let base = picture(model="nano-banana-2", prompt="rough pencil sketch of a lantern")
+  let final_shot = picture(model="nano-banana-2/edit", prompt="painted glowing lantern", references=RefUrls(image_urls=[base.address]))
+  final_shot
+
+source server build_deck(): Deck
+  let a = picture(model="nano-banana-2", prompt="amber glass prism")
+  let b = picture(model="nano-banana-2", prompt="cobalt glass prism")
+  Deck(card_a=a, card_b=b)
+"#;
+    let wired_main = r#"use picture from "nuxie/media"
+use build_chain, build_deck, Deck from "media"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  resource hero = picture(model="nano-banana-2", prompt="sunlit alpine ridge")
+  resource lantern = build_chain()
+  resource deck = build_deck()
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  action leave
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Home(hero=hero.address, lantern=lantern.address, deck=deck, close=leave)
+
+component Home
+  props
+    hero: string
+    lantern: string
+    deck: Deck
+    close: action
+
+  state active: string = ""
+
+  action pick(url: string)
+    active = url
+
+  view
+    column
+      image hero width=200 height=120
+      image lantern width=200 height=120
+      for item in [deck.card_a.address, deck.card_b.address] key=item
+        button label="Pick" press=pick(item)
+          image item width=80 height=80
+      if active != ""
+        image active width=120 height=120
+      button press=close
+        text "Close"
+"#;
+    let (built_wired, warn_wired) = compile(&[("main.pr", wired_main), ("media.pr", media_pr)]);
+    assert_eq!(warn_wired, Warnings::default(), "wired media must emit 0 warnings: {warn_wired:#?}");
+    assert!(
+        built_wired.unused_media_resources.is_empty(),
+        "wired media must have empty unused_media_resources: {:#?}",
+        built_wired.unused_media_resources
+    );
+
+    // 2. Partial shape usage (`deck.card_a` used, `deck.card_b` unused),
+    //    completely unwired direct resource (`orphan`), and a resource used ONLY
+    //    by an unreachable dead component (`ghost` in `DeadPreviewOnly`):
+    //    all 3 must be reported in `unused_media_resources` and `warnings`.
+    let unwired_main = r#"use picture from "nuxie/media"
+use build_deck, Deck from "media"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  resource orphan = picture(model="nano-banana-2", prompt="never rendered banner")
+  resource ghost = picture(model="nano-banana-2", prompt="only rendered in dead component")
+  resource deck = build_deck()
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  action leave
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Home(deck=deck, close=leave)
+
+component Home
+  props
+    deck: Deck
+    close: action
+
+  view
+    column
+      image deck.card_a.address width=120 height=120
+      button press=close
+        text "Close"
+
+component DeadOnly
+  props
+    art: string
+
+  view
+    image art width=120 height=120
+"#;
+    let (built_unwired, warn_unwired) = compile(&[("main.pr", unwired_main), ("media.pr", media_pr)]);
+    let unused_keys: Vec<(&str, Option<&str>, &str)> = built_unwired
+        .unused_media_resources
+        .iter()
+        .map(|u| (u.resource.as_str(), u.step.as_deref(), u.file.as_str()))
+        .collect();
+    assert_eq!(
+        unused_keys,
+        vec![
+            ("orphan", None, "main"),
+            ("ghost", None, "main"),
+            ("deck", Some("b"), "media"),
+        ],
+        "expected orphan, ghost, and deck.b to be reported unused: {:#?}",
+        built_unwired.unused_media_resources
+    );
+    let media_warnings: Vec<&Warning> = warn_unwired
+        .warnings
+        .iter()
+        .filter(|w| w.id == "media.unused_resource")
+        .collect();
+    assert_eq!(media_warnings.len(), 3, "expected 3 media.unused_resource warnings: {warn_unwired:#?}");
+    // Step inside `source server` (`deck/b` in `media.pr`) points its `also`
+    // location to `resource deck = build_deck()` in `main.pr`.
+    let deck_warning = media_warnings.iter().find(|w| w.file == "media").expect("media.pr warning");
+    assert_eq!(deck_warning.also.len(), 1, "expected `also` pointing to resource decl: {deck_warning:#?}");
+    assert_eq!(deck_warning.also[0].file, "main");
+}
+
+/// `unused.component` flags dead components and separates live vs dead inline
+/// SVG counts/bytes without ever flagging large reachable SVGs or legitimately
+/// reachable/exported/preview/recording components.
+#[test]
+fn unused_component_detects_dead_components_and_tracks_live_vs_dead_svg_metrics() {
+    let compile = |files: &[(&str, &str)]| {
+        let program = check_in(files, &[], &[], "main").unwrap_or_else(|refused| panic!("{}", refused.text(files)));
+        let built = primer_compile::emit_for_host(&program, files, &HEADER)
+            .unwrap_or_else(|refused| panic!("{}", refused.text(files)));
+        let warnings = built.warnings.clone();
+        (built, warnings)
+    };
+
+    let exported_pr = r#"export component PublicWidget
+  view
+    text "Exported widget"
+
+component InternalDeadSvg
+  view
+    svg width=64 height=64 viewBox="0 0 64 64"
+      path d="M4 32 L60 32" stroke=#ffffff stroke-width=2 fill="none"
+"#;
+    let plain_pr = r#"component ReExportedWidget
+  view
+    text "Re-exported widget"
+"#;
+    let reexport_pr = r#"export use ReExportedWidget from "plain"
+"#;
+    let main_pr = r#"use PublicWidget from "exported"
+use ReExportedWidget from "reexport"
+
+routes nav
+  home "/"
+  detail "/detail"
+
+event client started()
+
+component App
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  action open_detail
+    nav = push(nav, path("detail"))
+
+  action leave
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(go=open_detail, close=leave)
+      if e.name == "detail"
+        Detail(close=leave)
+
+component Home
+  props
+    go: action
+    close: action
+
+  state expanded = false
+  state rows: string[] = ["one", "two"]
+
+  view
+    column
+      LiveCalligraphy()
+      SlotFrame()
+        SlottedChild()
+      if expanded
+        BranchChild()
+      for r in rows key=r
+        RowItem(label=r)
+      button press=go
+        text "Detail"
+      button press=close
+        text "Close"
+
+component Detail
+  props
+    close: action
+
+  view
+    column
+      button press=close
+        text "Done"
+
+component LiveCalligraphy
+  view
+    svg width=240 height=120 viewBox="0 0 240 120"
+      path d="M10 80 C40 10, 65 10, 95 80 S150 150, 180 80" stroke=#f5e6d3 stroke-width=3 fill="none"
+      path d="M20 96 C60 40, 120 40, 220 96" stroke=#f5e6d3 stroke-width=2 fill="none"
+
+component SlotFrame
+  slot
+  view
+    column
+      children
+
+component SlottedChild
+  view
+    text "In slot"
+
+component BranchChild
+  view
+    text "In branch"
+
+component RowItem
+  props
+    label: string
+  view
+    text label
+
+component PreviewOnlyCard
+  view
+    text "Shown by preview"
+
+component LegacyFallbackSvg
+  view
+    svg width=80 height=80 viewBox="0 0 80 80"
+      circle cx=40 cy=40 r=32 fill=#334455
+
+component DeadPlainHelper
+  view
+    text "Unreferenced"
+
+preview "Card Preview"
+  PreviewOnlyCard()
+"#;
+
+    let (built, warnings) = compile(&[
+        ("main.pr", main_pr),
+        ("exported.pr", exported_pr),
+        ("plain.pr", plain_pr),
+        ("reexport.pr", reexport_pr),
+    ]);
+
+    // Only `InternalDeadSvg`, `LegacyFallbackSvg`, and `DeadPlainHelper` are dead.
+    // `LiveCalligraphy`, `SlotFrame`, `SlottedChild`, `BranchChild`, `RowItem`,
+    // `Detail`, `PreviewOnlyCard`, `PublicWidget`, and `ReExportedWidget` must ALL be quiet!
+    let dead_names: Vec<(&str, &str, usize, bool)> = built
+        .unused_components
+        .iter()
+        .map(|c| (c.file.as_str(), c.name.as_str(), c.svg_count, c.svg_bytes > 0))
+        .collect();
+    assert_eq!(
+        dead_names,
+        vec![
+            ("exported", "InternalDeadSvg", 1, true),
+            ("main", "LegacyFallbackSvg", 1, true),
+            ("main", "DeadPlainHelper", 0, false),
+        ],
+        "unexpected unused_components: {:#?}",
+        built.unused_components
+    );
+
+    let unused_warnings: Vec<(&str, &str)> = warnings
+        .warnings
+        .iter()
+        .filter(|w| w.id == "unused.component")
+        .map(|w| (w.file.as_str(), w.message.as_str()))
+        .collect();
+    assert_eq!(unused_warnings.len(), 3, "expected 3 unused.component warnings: {warnings:#?}");
+
+    // Live vs dead SVG metrics must cleanly separate `LiveCalligraphy` from the two dead SVG components.
+    assert_eq!(built.svg_metrics.live_count, 1, "{:?}", built.svg_metrics);
+    assert!(built.svg_metrics.live_bytes > 100, "live SVG bytes should cover LiveCalligraphy: {:?}", built.svg_metrics);
+    assert_eq!(built.svg_metrics.dead_count, 2, "{:?}", built.svg_metrics);
+    let expected_dead_bytes: usize = built.unused_components.iter().map(|c| c.svg_bytes).sum();
+    assert_eq!(built.svg_metrics.dead_bytes, expected_dead_bytes, "{:?}", built.svg_metrics);
+    assert!(built.svg_metrics.dead_bytes > 50, "{:?}", built.svg_metrics);
 }
