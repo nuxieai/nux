@@ -3,13 +3,24 @@
 //! The source forward-declared pointers retain the same context/canvas identity
 //! through closure-scoped Rust owners, without importing a concrete backend.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
 
 use crate::{ColorInt, GUARANTEED_TEXTURE_SIZE, RenderCanvas, RenderImage, Renderer};
 
 pub type OreContextHandle = Rc<RefCell<dyn nux_ore_metal::context::ContextApi>>;
+pub type WeakOreContextHandle = Weak<RefCell<dyn nux_ore_metal::context::ContextApi>>;
 pub type RenderCanvasHandle = Rc<RefCell<Box<dyn RenderCanvas>>>;
 pub type DeferredCanvasHostHandle = Rc<RefCell<dyn DeferredCanvasHost>>;
+
+/// Returns `true` when `weak` still points to the live `ore` context instance,
+/// preventing raw-pointer ABA hazards after an old context is dropped.
+#[inline]
+pub fn weak_ore_matches(weak: &WeakOreContextHandle, ore: &OreContextHandle) -> bool {
+    weak.upgrade().is_some_and(|prev| Rc::ptr_eq(&prev, ore))
+}
 
 /// Keep the typed canvas owner behind the lower ORE forward-declaration seam.
 pub fn canvas_texture_info(

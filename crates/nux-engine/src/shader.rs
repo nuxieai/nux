@@ -8,6 +8,7 @@
 //! Zero Luau scripting VM, zero `wgpu`, zero idle cost when `reads.uses_time == false`.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use nux_kernels::math::mat2d::Mat2D;
@@ -15,10 +16,11 @@ use nux_render_api::shader_asset::{RSTB_MAGIC, RstbIndex};
 use nux_render_api::{
     BlendMode, ColorInt, Factory, GpuCanvasShaderProvenance, ImageSampler,
     MAX_SHADER_AGGREGATE_TARGET_BYTES as RENDER_MAX_SHADER_AGGREGATE_TARGET_BYTES,
-    Mat2D as RenderMat2D, NuxFrameUniforms, PaintGlyphMeta, PaintVertex, RenderCanvasHandle,
-    RenderImage, Renderer, ShaderGeometryKind, ShaderHookDrawGeometry, ShaderHookGpuCache,
-    ShaderHookKind, ShaderHookPassParams, ShaderHookSurfaceState, ShaderHookTextureBinding,
-    ShaderInterface, ShaderUniformValue, estimate_multipass_target_bytes, geometry_from_params,
+    Mat2D as RenderMat2D, NuxFrameUniforms, OreContextHandle, PaintGlyphMeta, PaintVertex,
+    RenderCanvasHandle, RenderImage, Renderer, ShaderGeometryKind, ShaderHookDrawGeometry,
+    ShaderHookGpuCache, ShaderHookKind, ShaderHookPassParams, ShaderHookSurfaceState,
+    ShaderHookTextureBinding, ShaderInterface, ShaderUniformValue, WeakOreContextHandle,
+    estimate_multipass_target_bytes, geometry_from_params, weak_ore_matches,
 };
 
 use crate::compact_map::{
@@ -176,9 +178,8 @@ pub struct ShaderPassEntry {
     pub has_feedback: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CachedShaderRender {
-    ore_context_ptr: usize,
+    ore_context: WeakOreContextHandle,
     asset_id: u32,
     pixel_w: u32,
     pixel_h: u32,
@@ -196,6 +197,32 @@ pub(crate) struct CachedShaderRender {
     depth: bool,
     inputs_ubo: Vec<u8>,
     texture_identities: Vec<(u8, usize, u32, u32)>,
+    /// Strong handles keeping all bound user textures alive while cached so they
+    /// cannot be deleted or pointer-ABA reused across frames.
+    _retained_images: Vec<Rc<dyn RenderImage>>,
+}
+
+impl CachedShaderRender {
+    fn matches(&self, ore: &OreContextHandle, other: &Self) -> bool {
+        weak_ore_matches(&self.ore_context, ore)
+            && self.asset_id == other.asset_id
+            && self.pixel_w == other.pixel_w
+            && self.pixel_h == other.pixel_h
+            && self.size_bits == other.size_bits
+            && self.dpi_bits == other.dpi_bits
+            && self.time_bits == other.time_bits
+            && self.dt_bits == other.dt_bits
+            && self.pointer_bits == other.pointer_bits
+            && self.pointer_down_bits == other.pointer_down_bits
+            && self.scroll_bits == other.scroll_bits
+            && self.safe_area_bits == other.safe_area_bits
+            && self.geom_tag == other.geom_tag
+            && self.geom_a == other.geom_a
+            && self.geom_b == other.geom_b
+            && self.depth == other.depth
+            && self.inputs_ubo == other.inputs_ubo
+            && self.texture_identities == other.texture_identities
+    }
 }
 
 pub struct ShaderEntry {
@@ -261,7 +288,7 @@ pub struct ShaderTable {
     node_to_shader: CompactFastU64U32Map<NodeIdx, ShaderId>,
     gpu_cache: ShaderHookGpuCache,
     prewarmed_assets: CompactFastU64HashSet<u32>,
-    last_prewarm_ore_ptr: usize,
+    last_prewarm_ore: Option<WeakOreContextHandle>,
     pixel_ratio: f32,
     pub(crate) flush_ore_before_draw: bool,
 }
@@ -288,15 +315,15 @@ impl ShaderTable {
             node_to_shader: CompactFastU64U32Map::new(),
             gpu_cache: ShaderHookGpuCache::new(),
             prewarmed_assets: CompactFastU64HashSet::new(),
-            last_prewarm_ore_ptr: 0,
+            last_prewarm_ore: None,
             pixel_ratio: 1.0,
             flush_ore_before_draw: false,
         }
     }
 
-    /// Pre-compiles ORE pipelines for any registered shader assets not yet warmed
-    /// on the active GPU context, eliminating mid-animation pipeline compilation
-    /// hitches when offscreen/deferred screens mount new shaders.
+    /// Pre-compiles ORE pipelines for live referenced non-`Material3d` shader
+    /// assets not yet warmed on the active GPU context, eliminating mid-animation
+    /// pipeline compilation hitches when deferred screens mount new shaders.
     pub fn prewarm_registered_assets(&mut self, factory: &mut dyn Factory) {
         if self.assets.is_empty() {
             return;
@@ -304,24 +331,61 @@ impl ShaderTable {
         let Some(ore) = factory.ore() else {
             return;
         };
-        let ore_ptr = std::rc::Rc::as_ptr(&ore).cast::<()>() as usize;
-        if ore_ptr != self.last_prewarm_ore_ptr {
+        let same_ore = self
+            .last_prewarm_ore
+            .as_ref()
+            .is_some_and(|w| weak_ore_matches(w, &ore));
+        if !same_ore {
+            self.gpu_cache.clear();
             self.prewarmed_assets.clear();
-            self.last_prewarm_ore_ptr = ore_ptr;
+            self.last_prewarm_ore = Some(Rc::downgrade(&ore));
         }
-        if self.prewarmed_assets.len() >= self.assets.len() {
-            return;
+        let mut unwarmed: Vec<(u32, bool)> = Vec::new();
+        for s in &self.shaders {
+            if !s.alive {
+                continue;
+            }
+            let Some(aid) = s.asset_id else {
+                continue;
+            };
+            if self.prewarmed_assets.contains(&aid) {
+                continue;
+            }
+            if self
+                .assets
+                .get(&aid)
+                .is_none_or(|a| a.interface.hook_kind == ShaderHookKind::Material3d)
+            {
+                continue;
+            }
+            if let Some((_, d)) = unwarmed.iter_mut().find(|(id, _)| *id == aid) {
+                *d |= s.depth;
+            } else {
+                unwarmed.push((aid, s.depth));
+            }
         }
-        let unwarmed: Vec<u32> = self
-            .assets
-            .keys()
-            .filter(|aid| !self.prewarmed_assets.contains(aid))
-            .collect();
-        for asset_id in unwarmed {
-            let depth = self
-                .shaders
-                .iter()
-                .any(|s| s.alive && s.asset_id == Some(asset_id) && s.depth);
+        for p in &self.passes {
+            if !p.alive {
+                continue;
+            }
+            let Some(aid) = p.asset_id else {
+                continue;
+            };
+            if self.prewarmed_assets.contains(&aid) {
+                continue;
+            }
+            if self
+                .assets
+                .get(&aid)
+                .is_none_or(|a| a.interface.hook_kind == ShaderHookKind::Material3d)
+            {
+                continue;
+            }
+            if !unwarmed.iter().any(|(id, _)| *id == aid) {
+                unwarmed.push((aid, false));
+            }
+        }
+        for (asset_id, depth) in unwarmed {
             if let Some(asset) = self.assets.get(&asset_id) {
                 self.gpu_cache.prewarm_asset(
                     factory,
@@ -2328,17 +2392,14 @@ impl ShaderTable {
                 } else {
                     layer_canvas
                 };
-                let ore_ptr = factory
-                    .ore()
-                    .map(|ore| std::rc::Rc::as_ptr(&ore).cast::<()>() as usize);
-                let can_cache_static = ore_ptr.is_some()
+                let ore_opt = factory.ore();
+                let can_cache_static = ore_opt.is_some()
                     && pass_layer.is_none()
                     && paint_vertices.is_none()
                     && !is_stateful_feedback
                     && !has_video_input
                     && scissor_rect.is_none();
-                let candidate_key = if let (true, Some(ore_context_ptr)) =
-                    (can_cache_static, ore_ptr)
+                let candidate_key = if let (true, Some(ore)) = (can_cache_static, ore_opt.as_ref())
                 {
                     let (geom_tag, geom_a, geom_b) = match effective_geometry {
                         ShaderHookDrawGeometry::Quad => (0u8, 0, 0),
@@ -2364,8 +2425,12 @@ impl ShaderTable {
                             )
                         })
                         .collect();
+                    let retained_images: Vec<Rc<dyn RenderImage>> = user_textures
+                        .iter()
+                        .map(|t| t.image.retain_image())
+                        .collect();
                     Some(CachedShaderRender {
-                        ore_context_ptr,
+                        ore_context: Rc::downgrade(ore),
                         asset_id,
                         pixel_w,
                         pixel_h,
@@ -2388,6 +2453,7 @@ impl ShaderTable {
                         depth: role == ShaderNodeRole::Surface && depth_enabled,
                         inputs_ubo: inputs_ubo.clone(),
                         texture_identities,
+                        _retained_images: retained_images,
                     })
                 } else {
                     None
@@ -2395,12 +2461,19 @@ impl ShaderTable {
 
                 // Fast path: reuse retained static GPU canvas without re-running the ORE
                 // shader pass when neither inputs, frame uniforms, dimensions, nor textures
-                // changed since the previous render.
+                // changed since the previous render AND the backing target has settled to
+                // exact `(pixel_w, pixel_h)` (allowing oversized post-resize targets to
+                // run `execute_pass` and shrink back to exact dimensions after 4 frames).
                 if !entry_dirty
+                    && let Some(ref ore) = ore_opt
                     && let Some(ref key) = candidate_key
                     && let Some(entry) = self.shaders.get(id.as_usize())
-                    && entry.last_cached_render.as_ref() == Some(key)
+                    && entry
+                        .last_cached_render
+                        .as_ref()
+                        .is_some_and(|cached| cached.matches(ore, key))
                     && entry.surface_state.active_dimensions() == Some((pixel_w, pixel_h))
+                    && entry.surface_state.backing_dimensions() == Some((pixel_w, pixel_h))
                     && let Some(canvas) = entry.surface_state.current_canvas()
                 {
                     factory.ensure_canvas_backing(canvas);
@@ -2596,20 +2669,17 @@ impl ShaderTable {
             let img = canvas.borrow().render_image();
             let (actual_w_u32, actual_h_u32) =
                 active_dims.unwrap_or_else(|| (img.width(), img.height()));
-            let actual_w = actual_w_u32.max(1) as f32;
-            let actual_h = actual_h_u32.max(1) as f32;
-            let scale_x = width / actual_w;
-            let scale_y = height / actual_h;
-            let xform = world * Mat2D::from_scale(scale_x, scale_y);
-            renderer.save();
-            renderer.transform(RenderMat2D(*xform.values()));
-            renderer.draw_image(
-                Some(img.as_ref()),
-                ImageSampler::LINEAR_CLAMP,
-                BlendMode::SrcOver,
+            crate::draw_order::draw_subrect_image(
+                factory,
+                renderer,
+                img.as_ref(),
+                actual_w_u32,
+                actual_h_u32,
+                width,
+                height,
+                world,
                 effective_opacity,
             );
-            renderer.restore();
             return true;
         }
         false
@@ -2795,5 +2865,262 @@ mod tests {
 
         // Truncated or malformed sliced envelopes fail closed.
         assert!(table.register_shader_asset(4, "fx/bad.wgsl", apple[..10].to_vec()).is_err());
+    }
+
+    #[test]
+    fn prewarm_skips_material3d_and_unreferenced_assets_and_resets_on_ore_switch() {
+        use nux_ore_metal::context::{Context, ContextApi, FrameDescriptor};
+        use nux_ore_metal::gpu_resource::AnyResourceHandle;
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc,
+            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use nux_render_api::{
+            ColorInt, FillRule, NullFactory, RenderBuffer, RenderBufferFlags, RenderBufferType,
+            RenderPath, RenderShader,
+        };
+        use std::cell::RefCell;
+        use std::ffi::c_void;
+
+        struct StubOre(Context);
+        impl ContextApi for StubOre {
+            fn contextBase(&self) -> &Context {
+                &self.0
+            }
+            fn features(&self) -> Features {
+                self.0.features()
+            }
+            fn lastError(&self) -> String {
+                self.0.lastError()
+            }
+            fn clearLastError(&self) {
+                self.0.clearLastError();
+            }
+            fn setLastError(&self, message: &str) {
+                self.0.setLastError(message);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makePipeline(
+                &mut self,
+                _: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> nux_ore_metal::context::ShaderTarget {
+                nux_ore_metal::context::ShaderTarget::wgsl
+            }
+        }
+
+        struct OreFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for OreFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                sz: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, sz)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                raw: nux_render_api::RawPath,
+                rule: FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(raw, rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+        }
+
+        let build_envelope = |hook_kind: ShaderHookKind| -> Vec<u8> {
+            let iface = ShaderInterface {
+                hook_kind,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags::default(),
+            };
+            let nxif = encode_shader_interface(&iface).unwrap_or_default();
+            let variants: &[(u8, &[u8])] = &[
+                (WGSL_SOURCE_TARGET, b"wgsl"),
+                (WGSL_BINDING_MAP_TARGET, b"{}"),
+            ];
+            let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, nxif.as_slice())];
+            let mut out = vec![0u8];
+            out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+            out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+            out.push(variants.len() as u8);
+            out.push(sections.len() as u8);
+            let mut offset = 0u32;
+            for &(target, blob) in variants {
+                out.push(target);
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                offset = offset.saturating_add(blob.len() as u32);
+            }
+            for &(tag, payload) in sections {
+                out.push(tag);
+                out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                out.extend_from_slice(payload);
+            }
+            for &(_, blob) in variants {
+                out.extend_from_slice(blob);
+            }
+            out
+        };
+
+        let mut table = ShaderTable::new();
+        assert!(
+            table
+                .register_shader_asset(1, "live_surface.wgsl", build_envelope(ShaderHookKind::Surface))
+                .is_ok()
+        );
+        assert!(
+            table
+                .register_shader_asset(2, "unused_surface.wgsl", build_envelope(ShaderHookKind::Surface))
+                .is_ok()
+        );
+        assert!(
+            table
+                .register_shader_asset(3, "mat3d.wgsl", build_envelope(ShaderHookKind::Material3d))
+                .is_ok()
+        );
+
+        // Reference asset 1 (Surface) and asset 3 (Material3d) from live shaders; leave asset 2 unreferenced.
+        let s1 = table.alloc_shader(NodeIdx(1), NodeIdx::NONE, ShaderNodeRole::Surface);
+        table.set_shader_property(s1, PROP_SHADER_DRAWABLE_ASSET_ID, BorrowedValue::Unsigned(1));
+        let s3 = table.alloc_shader(NodeIdx(3), NodeIdx::NONE, ShaderNodeRole::Surface);
+        table.set_shader_property(s3, PROP_SHADER_DRAWABLE_ASSET_ID, BorrowedValue::Unsigned(3));
+
+        let ore1: OreContextHandle = Rc::new(RefCell::new(StubOre(
+            nux_ore_metal::new_context_backend_base(Features::default(), None),
+        )));
+        let mut fac1 = OreFactory {
+            inner: NullFactory,
+            ore: Rc::clone(&ore1),
+        };
+        table.prewarm_registered_assets(&mut fac1);
+        assert!(
+            table.prewarmed_assets.contains(&1),
+            "live referenced Surface asset must be prewarmed"
+        );
+        assert!(
+            !table.prewarmed_assets.contains(&2),
+            "unreferenced asset must NOT be prewarmed"
+        );
+        assert!(
+            !table.prewarmed_assets.contains(&3),
+            "Material3d asset must NOT be prewarmed as 2D hook"
+        );
+
+        // Switching OreContext clears prewarmed set & gpu_cache and tracks the new context.
+        let ore2: OreContextHandle = Rc::new(RefCell::new(StubOre(
+            nux_ore_metal::new_context_backend_base(Features::default(), None),
+        )));
+        let mut fac2 = OreFactory {
+            inner: NullFactory,
+            ore: Rc::clone(&ore2),
+        };
+        table.retire_shader(s1);
+        table.prewarm_registered_assets(&mut fac2);
+        assert!(
+            !table.prewarmed_assets.contains(&1),
+            "OreContext switch must reset prewarmed_assets"
+        );
+        assert!(
+            table
+                .last_prewarm_ore
+                .as_ref()
+                .is_some_and(|w| weak_ore_matches(w, &ore2))
+        );
     }
 }

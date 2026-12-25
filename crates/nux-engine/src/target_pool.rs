@@ -237,10 +237,14 @@ impl OffscreenTargetPool {
             };
             let bw = align64(width.saturating_add(64)).min(max_dim.max(width));
             let bh = align64(height.saturating_add(64)).min(max_dim.max(height));
+            let in_use_bytes = self
+                .in_use
+                .iter()
+                .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
             let bucket_bytes = u64::from(bw)
                 .checked_mul(u64::from(bh))
                 .and_then(|px| px.checked_mul(4));
-            if bucket_bytes.is_some_and(|b| b <= self.max_bytes) {
+            if bucket_bytes.is_some_and(|b| in_use_bytes.saturating_add(b) <= self.max_bytes) {
                 (bw, bh)
             } else {
                 (width, height)
@@ -249,8 +253,14 @@ impl OffscreenTargetPool {
             (width, height)
         };
 
-        let handle = self.acquire(host, alloc_w, alloc_h)?;
-        Some((handle, alloc_w, alloc_h))
+        if let Some(handle) = self.acquire(host, alloc_w, alloc_h) {
+            return Some((handle, alloc_w, alloc_h));
+        }
+        if alloc_w != width || alloc_h != height {
+            let handle = self.acquire(host, width, height)?;
+            return Some((handle, width, height));
+        }
+        None
     }
 
     /// Releases all pooled canvases (called on `Sleep` or scene reset).
@@ -483,6 +493,89 @@ mod tests {
             assert_eq!((w3, h3), (400, 384));
             assert_eq!(host.allocations, 3);
             drop(c3);
+        }
+    }
+
+    #[test]
+    fn acquire_for_isolation_falls_back_to_exact_when_headroom_exceeds_budget_or_host_limit() {
+        // Budget fits one active 100x100 (40 KB) + one exact 120x100 (48 KB) = 88 KB,
+        // but NOT an active 100x100 + bucketed 192x192 (147 KB).
+        let mut pool = OffscreenTargetPool::with_max_bytes(90_000);
+        let mut host = CountingHost { allocations: 0 };
+
+        // Frame 1: seed available 100x100 target.
+        pool.begin_frame();
+        let seed = pool.acquire_for_isolation(&mut host, 100, 100, 4096);
+        assert!(seed.is_some());
+        drop(seed);
+
+        // Frame 2: lease a 100x100 active target (40 KB in_use) AND trigger upward growth
+        // for a second target (120x100 = 48 KB). Bucketed headroom would overflow budget
+        // against `in_use_bytes`, so it must fall back cleanly to exact (120, 100).
+        pool.begin_frame();
+        let seed2 = pool.acquire(&mut host, 100, 100);
+        assert!(seed2.is_some());
+        // Add a smaller available entry so `is_growing` triggers while `seed2` is in_use.
+        let mut pool2 = OffscreenTargetPool::with_max_bytes(100_000);
+        let mut host2 = CountingHost { allocations: 0 };
+        pool2.begin_frame();
+        let s_a = pool2.acquire(&mut host2, 100, 100);
+        let s_b = pool2.acquire(&mut host2, 100, 100);
+        assert!(s_a.is_some() && s_b.is_some());
+        drop(s_a);
+        drop(s_b);
+        pool2.begin_frame();
+        let active = pool2.acquire(&mut host2, 100, 100);
+        assert!(active.is_some());
+        // Remaining budget after active 40 KB is 60 KB: exact 120x100 (48 KB) fits,
+        // while bucketed 192x192 (147 KB) does not.
+        let grown = pool2.acquire_for_isolation(&mut host2, 120, 100, 4096);
+        assert!(grown.is_some(), "exact fallback must succeed within budget");
+        if let Some((_c, w, h)) = grown {
+            assert_eq!((w, h), (120, 100));
+        }
+        drop(active);
+
+        // Host allocation failure on oversized bucketed target falls back to exact dimensions.
+        struct CappedHost {
+            max_w: u32,
+        }
+        impl DeferredCanvasHost for CappedHost {
+            fn make_content_canvas(&mut self, width: u32, height: u32) -> Option<RenderCanvasHandle> {
+                if width > self.max_w {
+                    return None;
+                }
+                Some(Rc::new(RefCell::new(Box::new(StubCanvas {
+                    w: width,
+                    h: height,
+                }))))
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _canvas: RenderCanvasHandle,
+                _clear_color: u32,
+            ) -> Option<Box<dyn Renderer>> {
+                None
+            }
+            fn end_canvas_content(&mut self, _canvas: &RenderCanvasHandle) {}
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+        }
+        let mut cap_pool = OffscreenTargetPool::new();
+        let mut cap_host = CappedHost { max_w: 130 };
+        cap_pool.begin_frame();
+        let init = cap_pool.acquire_for_isolation(&mut cap_host, 100, 100, 4096);
+        assert!(init.is_some());
+        drop(init);
+        cap_pool.begin_frame();
+        let fallback = cap_pool.acquire_for_isolation(&mut cap_host, 120, 100, 4096);
+        assert!(fallback.is_some(), "host refusal of bucketed size must fall back to exact");
+        if let Some((_c, w, h)) = fallback {
+            assert_eq!((w, h), (120, 100));
         }
     }
 }

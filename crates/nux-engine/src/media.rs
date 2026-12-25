@@ -193,6 +193,12 @@ impl MediaTable {
         self.images.get(id.as_usize()).filter(|img| img.alive)
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn image_mut(&mut self, id: ImageId) -> Option<&mut ImageEntry> {
+        self.images.get_mut(id.as_usize()).filter(|img| img.alive)
+    }
+
     #[inline]
     pub fn asset(&self, asset_id: u32) -> Option<&Rc<dyn RenderImage>> {
         self.assets.get(&asset_id)

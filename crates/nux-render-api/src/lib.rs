@@ -71,7 +71,7 @@ pub use nxif::{
 };
 pub use routing::{
     DeferredCanvasHost, DeferredCanvasHostHandle, OreContextHandle, RenderCanvasHandle,
-    canvas_texture_info, canvas_texture_owner,
+    WeakOreContextHandle, canvas_texture_info, canvas_texture_owner, weak_ore_matches,
 };
 pub use scene3d_runner::{
     MAX_SCENE3D_AGGREGATE_GPU_BYTES, MAX_SCENE3D_DRAWS_PER_FRAME, MAX_SCENE3D_TARGET_DIMENSION,
