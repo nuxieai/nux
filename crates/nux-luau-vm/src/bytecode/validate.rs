@@ -577,6 +577,28 @@ fn proto_may_return_table(code: &[u32], num_params: u8) -> bool {
             | op::JUMPXEQKB
             | op::JUMPXEQKN
             | op::JUMPXEQKS => {}
+            op::NAMECALL | op::NAMECALLUDATA => {
+                set_bit(&mut non_closure_written, a);
+                set_bit(&mut non_closure_written, a.saturating_add(1));
+            }
+            op::FORNPREP
+            | op::FORNLOOP
+            | op::FORGPREP
+            | op::FORGPREP_INEXT
+            | op::FORGPREP_NEXT => {
+                for reg in a..=a.saturating_add(2) {
+                    set_bit(&mut non_closure_written, reg);
+                }
+            }
+            op::FORGLOOP => {
+                let nvars = code
+                    .get(pc.saturating_add(1))
+                    .map_or(u8::MAX, |aux| (*aux & 0xff) as u8);
+                let end = a.saturating_add(2).saturating_add(nvars);
+                for reg in a..=end {
+                    set_bit(&mut non_closure_written, reg);
+                }
+            }
             op::GETVARARGS => {
                 let b = insn_b(insn);
                 let end = if b == 0 {
