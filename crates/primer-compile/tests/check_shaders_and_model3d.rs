@@ -2165,3 +2165,230 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         "expected reactive VideoAsset binding targeting ShaderInputVideoBase::assetIdPropertyKey"
     );
 }
+
+#[test]
+fn keyframes_animate_shader_model3d_and_scene3d_inputs_directly_and_by_heading() {
+    const ORB_LUAU: &str = r##"
+type Inputs = {
+    tilt: Input<number>,
+    accent: Input<Color>,
+    enabled: Input<boolean>,
+}
+type Events = {}
+
+return function(scene: Scene3D<Inputs, Events>)
+    return {
+        tilt = 0,
+        accent = "#38bdf8",
+        enabled = true,
+    }
+end
+"##;
+
+    // 1. Direct flat keyframes driven by `-primer-drag-timeline` and `scroll-timeline`,
+    //    auto-emitting missing ShaderInput* / ScriptInput* slots + co-authored CSS box keys,
+    //    PLUS joined headings from a parent container targeting `<model3d>`, `<shader>`, and `<scene3d>`.
+    let main = r##"use shader, model3d, scene3d from "nux/graphics"
+
+keyframes shader_scrub
+  0% speed=0.2 tint=#2288cc offset="0.0, 0.0" time-scale=0.5 opacity=0.4
+  100% speed=2.4 tint=#ff6600 offset="1.0, 0.5" time-scale=2.0 opacity=1
+
+keyframes model_scrub
+  0% yaw=-25 pitch=-10 distance=3.0 fov=30 animation-time=0 scale=0.9
+  100% yaw=25 pitch=12 distance=2.2 fov=42 animation-time=1.5 scale=1.05
+
+keyframes scene_scrub
+  0% tilt=-15 accent=#112233 exposure=0.8 opacity=0.5
+  100% tilt=30 accent=#ffaa00 exposure=1.6 opacity=1
+
+keyframes choreo
+  "hero_model"
+    0% yaw=-15
+    100% yaw=15
+  "hero_shader"
+    0% speed=0.5
+    100% speed=2.0
+  "hero_scene"
+    0% tilt=0
+    100% tilt=1
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  state n = 0
+  action done
+    n = n + 1
+  view
+    column width=320 height=640
+      box id="dragger" width=300 height=80 swiperight=done -primer-drag-timeline="--swipe x"
+        text "Drag"
+      scroll id="scroller" width=320 height=200 scroll-timeline="--page y"
+        column width=320 height=500
+          shader "shaders/aurora.wgsl" id="sh_direct" width=240 height=120 art="assets/hero.png" animation="shader_scrub linear" animation-timeline="--swipe"
+          model3d "assets/trophy.glb" id="m_direct" width=200 height=200 animation="model_scrub linear" animation-timeline="--page"
+          scene3d "scripts/orb.luau" id="s_direct" width=200 height=200 animation="scene_scrub linear" animation-timeline="--swipe"
+          column id="group" width=300 height=200 animation="choreo linear" animation-timeline="--swipe"
+            model3d "assets/trophy.glb" id="hero_model" width=100 height=100
+            shader "shaders/aurora.wgsl" id="hero_shader" width=100 height=100 art="assets/hero.png"
+            scene3d "scripts/orb.luau" id="hero_scene" width=100 height=100
+"##;
+
+    let files = [
+        ("main.pr", main),
+        ("shaders/aurora.wgsl", AURORA_WGSL),
+        ("scripts/orb.luau", ORB_LUAU),
+    ];
+
+    let (plan, _, _) = compile_with_scene_in(&files, ASSETS, &[], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("graphics keyframes must compile cleanly:\n{}", r.text(&files)));
+
+    let t = plan.tables();
+    let type_names: Vec<&str> = t
+        .element_objects
+        .iter()
+        .filter_map(|o| type_symbol_for_key(o.kind))
+        .collect();
+    // Auto-emitted ShaderInputFloatBase, ShaderInputColorBase, ShaderInputVec2Base and
+    // ScriptInputNumberBase, ScriptInputColorBase must exist even though none were written on the tags!
+    for expected in [
+        "ShaderDrawableBase",
+        "ShaderInputFloatBase",
+        "ShaderInputColorBase",
+        "ShaderInputVec2Base",
+        "Model3dBase",
+        "Scene3dBase",
+        "ScriptInputNumberBase",
+        "ScriptInputColorBase",
+    ] {
+        assert!(
+            type_names.contains(&expected),
+            "expected auto-emitted or explicit `{expected}` in element_objects: {type_names:?}"
+        );
+    }
+
+    // Verify KeyedProperty records target the expected shader/model3d/scene3d property keys!
+    let mut keyed_prop_symbols: Vec<&str> = Vec::new();
+    for (idx, part) in t.follow_parts.iter().enumerate() {
+        if type_symbol_for_key(part.kind) == Some("KeyedPropertyBase")
+            && let Some(consts) = t.follow_constants_of(primer_plan::FollowPartId(idx as u32))
+        {
+            for c in consts {
+                if property_symbol_for_key(c.property) == Some("KeyedPropertyBase::propertyKeyPropertyKey")
+                    && let EngineValue::Unsigned(target_key) = c.value
+                    && let Some(sym) = property_symbol_for_key(target_key as u16)
+                {
+                    keyed_prop_symbols.push(sym);
+                }
+            }
+        }
+    }
+    for expected_sym in [
+        "ShaderInputFloatBase::valuePropertyKey",
+        "ShaderInputColorBase::colorValuePropertyKey",
+        "ShaderInputVec2Base::xPropertyKey",
+        "ShaderInputVec2Base::yPropertyKey",
+        "ShaderDrawableBase::timeScalePropertyKey",
+        "Model3dBase::yawPropertyKey",
+        "Model3dBase::pitchPropertyKey",
+        "Model3dBase::distancePropertyKey",
+        "Model3dBase::fovPropertyKey",
+        "Model3dBase::animationTimePropertyKey",
+        "Scene3dBase::exposurePropertyKey",
+        "CustomPropertyNumberBase::propertyValuePropertyKey",
+        "CustomPropertyColorBase::propertyValuePropertyKey",
+        "TransformComponentBase::scaleXPropertyKey",
+        "WorldTransformComponentBase::opacityPropertyKey",
+    ] {
+        assert!(
+            keyed_prop_symbols.contains(&expected_sym),
+            "expected KeyedProperty for `{expected_sym}`, got: {keyed_prop_symbols:?}"
+        );
+    }
+
+    // 2. Refusals: bool uniform, texture uniform, out-of-range float, unknown model3d prop, bool scene3d input.
+    let bad_cases = [
+        (
+            "bool shader uniform",
+            "keyframes bad\n  0% active=0\n  100% active=1",
+            r#"shader "shaders/aurora.wgsl" width=100 height=100 art="assets/hero.png" animation="bad 1s""#,
+            "keyframes.property",
+        ),
+        (
+            "texture shader input",
+            "keyframes bad\n  0% art=0\n  100% art=1",
+            r#"shader "shaders/aurora.wgsl" width=100 height=100 art="assets/hero.png" animation="bad 1s""#,
+            "keyframes.property",
+        ),
+        (
+            "out-of-range shader float uniform",
+            "keyframes bad\n  0% speed=0\n  100% speed=5",
+            r#"shader "shaders/aurora.wgsl" width=100 height=100 art="assets/hero.png" animation="bad 1s""#,
+            "keyframes.value",
+        ),
+        (
+            "unknown model3d property",
+            "keyframes bad\n  0% bogus=0\n  100% bogus=1",
+            r#"model3d "assets/trophy.glb" width=100 height=100 animation="bad 1s""#,
+            "keyframes.property",
+        ),
+        (
+            "non-numeric scene3d bool input",
+            "keyframes bad\n  0% enabled=0\n  100% enabled=1",
+            r#"scene3d "scripts/orb.luau" width=100 height=100 animation="bad 1s""#,
+            "keyframes.property",
+        ),
+    ];
+
+    for (label, kf, tag_line, expected_id) in bad_cases {
+        let src = format!(
+            r#"use shader, model3d, scene3d from "nux/graphics"
+
+{kf}
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  view
+    column width=320 height=480
+      {tag_line}
+"#
+        );
+        let bad_files = [
+            ("main.pr", src.as_str()),
+            ("shaders/aurora.wgsl", AURORA_WGSL),
+            ("scripts/orb.luau", ORB_LUAU),
+        ];
+        let err = check_in(&bad_files, ASSETS, &[], "main")
+            .expect_err(&format!("{label} must be refused"));
+        assert!(
+            err.refusals.iter().any(|r| r.id == expected_id),
+            "{label}: expected refusal `{expected_id}`, got: {:?}",
+            err.refusals.iter().map(|r| (&r.id, &r.message)).collect::<Vec<_>>()
+        );
+    }
+}

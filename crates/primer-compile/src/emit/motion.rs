@@ -61,13 +61,13 @@ use crate::emit::animation_graph::{
 use rive_compiler_svg::stored_f32 as stored;
 
 use super::{
-    Board, Drawn, OriginNodes, PartRecords, PendingFollow, PendingFollowPart, PendingFollowRef, PendingMotion, PendingMotionPart, PendingMotionTarget, Texted, Viewed, element, property,
+    Board, Drawn, GraphicsDrawn, OriginNodes, PartRecords, PendingFollow, PendingFollowPart, PendingFollowRef, PendingMotion, PendingMotionPart, PendingMotionTarget, Texted, Viewed, element, property,
 };
 use crate::emit::bound;
 use crate::check::meter::Meter;
 use crate::checked::{
-    LAST_FRAME, Animation, AnimatorDecl, Curve, DashPattern, ElementDecl, FollowAxis, FollowRangeUnit, FrameDecl, KeyValue, Keyed, KeyedOrigin, KeyedPaint, KeyframesDecl, Mark, MoveFrom,
-    OriginKey, ShapeDash, ShapePaint, Svg, SvgMoved, SvgPart, SymbolContour, SymbolVertex, TagDecl, TagJoin, TagValue, ViewNode, alpha, faded,
+    LAST_FRAME, Animation, AnimatorDecl, Curve, DashPattern, ElementDecl, FollowAxis, FollowRangeUnit, FrameDecl, GraphicsKeyJoin, GraphicsKeyTarget, GraphicsKeyValue, KeyValue, Keyed, KeyedOrigin, KeyedPaint, KeyframesDecl, Mark, MoveFrom,
+    OriginKey, Scene3dInputKind, ShaderInputKind, ShapeDash, ShapePaint, Svg, SvgMoved, SvgPart, SymbolContour, SymbolVertex, TagDecl, TagJoin, TagValue, ViewNode, alpha, faded,
 };
 use crate::syntax::Span;
 use crate::words;
@@ -658,6 +658,23 @@ fn tag_engine_default(engine: &str, property: &str) -> f64 {
     }
 }
 
+/// Engine initial value for an unset numeric property on `Model3dBase`
+/// (matching `nux_engine::model3d::Model3dEntry`).
+fn model3d_engine_default(symbol: &str) -> f64 {
+    match symbol {
+        "Model3dBase::distancePropertyKey" => 2.5,
+        "Model3dBase::fovPropertyKey" => 35.0,
+        "Model3dBase::exposurePropertyKey" => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// Packs a WGSL `[r, g, b, a]` color default (`0.0..=1.0`) into `0xAARRGGBB`.
+pub(super) fn pack_wgsl_color_default(rgba: [f32; 4]) -> u32 {
+    let to_u8 = |v: f32| -> u32 { (v.clamp(0.0, 1.0) * 255.0).round() as u32 };
+    (to_u8(rgba[3]) << 24) | (to_u8(rgba[0]) << 16) | (to_u8(rgba[1]) << 8) | to_u8(rgba[2])
+}
+
 /// `values`, the keys of a record of `kind`, each with the curve to the
 /// next: a cubic segment of a number whose curve passes a bound of the
 /// kind's range is cut there, and held at the bound while it is past it
@@ -754,7 +771,16 @@ impl<'p> Emit<'p> {
     /// out (`animation.ends_bound`).
     pub(in crate::emit) fn motion_refusals(&mut self, element: &'p ElementDecl, above: Option<&'p ElementDecl>, placed_by_use: bool, inherits: Inherits<'_>, cx: &Cx<'p>) {
         for animation in self.m().each(element.keying()) {
-            self.motion_refused(element, animation, above, placed_by_use, inherits, cx);
+            if let Some(gjoin) = element.graphics_keys.iter().find(|j| j.own && j.animation.clock == animation.clock) { // unmetered: few graphics joins per element
+                self.motion_refused_frames(element, animation, &gjoin.box_frames, above, placed_by_use, inherits, cx);
+            } else {
+                self.motion_refused(element, animation, above, placed_by_use, inherits, cx);
+            }
+        }
+        for gjoin in self.m().each(&element.graphics_keys) {
+            if !gjoin.own {
+                self.motion_refused_frames(element, &gjoin.animation, &gjoin.box_frames, above, placed_by_use, inherits, cx);
+            }
         }
     }
 
@@ -763,6 +789,21 @@ impl<'p> Emit<'p> {
     /// it, which is refused at the `animation=` of the element that plays
     /// it.
     fn motion_refused(&mut self, element: &'p ElementDecl, animation: &'p Animation, above: Option<&'p ElementDecl>, placed_by_use: bool, inherits: Inherits<'_>, cx: &Cx<'p>) {
+        let Some(block) = self.program.keyframes.get(animation.keyframes) else { return };
+        self.motion_refused_frames(element, animation, animation.keyed(block), above, placed_by_use, inherits, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn motion_refused_frames(
+        &mut self,
+        element: &'p ElementDecl,
+        animation: &'p Animation,
+        keyed_frames: &'p [FrameDecl],
+        above: Option<&'p ElementDecl>,
+        placed_by_use: bool,
+        inherits: Inherits<'_>,
+        cx: &Cx<'p>,
+    ) {
         let program = self.program;
         let Some(block) = program.keyframes.get(animation.keyframes) else { return };
         let meter = self.m();
@@ -774,7 +815,7 @@ impl<'p> Emit<'p> {
         };
         // The heading its frames are under, when they are under one.
         let heading = animation.heading.and_then(|at| block.headings.get(at)).map(|heading| heading.id.text.as_str());
-        for (keyed, first, last) in meter.each(keyed(meter, animation.keyed(block))) {
+        for (keyed, first, last) in meter.each(keyed(meter, keyed_frames)) {
             // An `svg`'s paints are its drawing's, refused with its parts'
             // ([`Self::part_refusals`]).
             if words::PART_PAINT_KEYED.contains(&keyed) {
@@ -827,7 +868,7 @@ impl<'p> Emit<'p> {
                 // out, counts as points (UNIV-7840).
                 let mut units: Vec<bool> = Vec::new();
                 let mut worked = false;
-                for frame in meter.each(animation.keyed(block)) {
+                for frame in meter.each(keyed_frames) {
                     for key in meter.each(&frame.keys).filter(|key| key.property == keyed) {
                         match &key.value {
                             KeyValue::Look(Keyed::Written(shown)) => units.extend(look::written_out(meter, &program.tokens, property, tag, shown, inherits).as_ref().and_then(unit)),
@@ -902,6 +943,7 @@ impl<'p> Emit<'p> {
         viewed: &Viewed<'p>,
         element: &'p ElementDecl,
         drawn: Drawn,
+        graphics: &GraphicsDrawn,
         runs: &[Texted],
         object: Option<ObjectId>,
         inherits: Inherits<'_>,
@@ -918,16 +960,637 @@ impl<'p> Emit<'p> {
                 return Err(self.fault("an animation of no `keyframes` block"));
             };
             let cue = self.cued(element, animation, block, object)?;
-            self.animated_one(board, keys, viewed, element, animation, drawn, runs, ended, cue, inherits, worked)?;
+            self.animated_one(board, keys, viewed, element, animation, drawn, graphics, runs, ended, cue, inherits, worked)?;
         }
         if let Some(animation) = &element.enter_animation {
-            self.animated_one(board, keys, viewed, element, animation, drawn, runs, None, None, inherits, worked)?;
+            self.animated_one(board, keys, viewed, element, animation, drawn, graphics, runs, None, None, inherits, worked)?;
         }
         // Each animation it joins, on the clock of the element that plays
         // it ([`Self::motions`]): its end and its cue are that element's.
         for animation in self.m().each(&element.joins) {
-            self.animated_one(board, keys, viewed, element, animation, drawn, runs, None, None, inherits, worked)?;
+            self.animated_one(board, keys, viewed, element, animation, drawn, graphics, runs, None, None, inherits, worked)?;
         }
+        Ok(())
+    }
+
+    /// Joined-heading animations on `<shader>`, `<model3d>`, or `<scene3d>`
+    /// elements placed in the scene file (`!join.own && !join.animation.exit`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn graphics_joins_animated(
+        &mut self,
+        board: &mut Board<'p>,
+        keys: &Keys,
+        viewed: &Viewed<'p>,
+        element: &'p ElementDecl,
+        drawn: Drawn,
+        graphics: &GraphicsDrawn,
+        runs: &[Texted],
+        inherits: Inherits<'_>,
+        worked: &[Target],
+    ) -> Gen {
+        for join in self.m().each(&element.graphics_keys) {
+            if join.own || join.animation.exit {
+                continue;
+            }
+            let Some(block) = self.program.keyframes.get(join.animation.keyframes) else {
+                return Err(self.fault("a graphics animation of no `keyframes` block"));
+            };
+            let frames = join.animation.frames(block);
+            let duration = frames.duration;
+            self.veil_keyed(board, viewed, element, &join.animation, drawn, inherits, false)?;
+            let lookup = |_: &Meter, object: Aimed, key: u16| match object {
+                Aimed::Record(local_id) => board.holds(local_id, key).cloned(),
+                Aimed::StyleOf(at) => board.style_holds(at, key).cloned(),
+                Aimed::Made { .. } => None,
+            };
+            let Some(mut tracks) = self.animation_tracks_from(
+                keys,
+                viewed,
+                element,
+                &join.animation,
+                block,
+                &join.box_frames,
+                duration,
+                drawn,
+                runs,
+                inherits,
+                worked,
+                &lookup,
+            )? else {
+                return Ok(());
+            };
+            let gfx_tracks = self.graphics_join_tracks(keys, viewed, element, join, graphics, inherits, &lookup)?;
+            tracks.extend(gfx_tracks);
+            if tracks.is_empty() {
+                continue;
+            }
+            board.motions.push(Motion {
+                clock: join.animation.clock,
+                joined: true,
+                authored_block: None,
+                duration,
+                delay: frames.delay,
+                infinite: join.animation.infinite,
+                alternate: join.animation.alternate,
+                work: frames.work,
+                fps: frames.fps,
+                speed: frames.speed,
+                quantize: block.quantize,
+                tracks,
+                haptics: Vec::new(),
+                haptic_owner: None,
+                ends: None,
+                cue: None,
+                state: join.animation.state,
+                follow: None,
+                made_arm: None,
+                made_player: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Joined-heading animations on command-made `<shader>`, `<model3d>`, or
+    /// `<scene3d>` elements (`!join.own && !join.animation.exit`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn graphics_joins_animated_made(
+        &mut self,
+        board: &mut Board<'p>,
+        keys: &Keys,
+        viewed: &Viewed<'p>,
+        element: &'p ElementDecl,
+        made: usize,
+        base: u32,
+        description: &element::Description<'p>,
+        drawn: Drawn,
+        graphics: &GraphicsDrawn,
+        runs: &[Texted],
+        inherits: Inherits<'_>,
+        worked: &[Target],
+    ) -> Gen {
+        let position_of = |object: Aimed| -> Option<usize> {
+            match object {
+                Aimed::Record(local_id) => usize::try_from(local_id.checked_sub(base)?).ok(),
+                Aimed::StyleOf(at) => {
+                    let box_pos = usize::try_from(at.checked_sub(base)?).ok()?;
+                    description.style_of(box_pos)
+                }
+                Aimed::Made { position, .. } => usize::try_from(position).ok(),
+            }
+        };
+        for join in self.m().each(&element.graphics_keys) {
+            if join.own || join.animation.exit {
+                continue;
+            }
+            let Some(block) = self.program.keyframes.get(join.animation.keyframes) else {
+                return Err(self.fault("a graphics animation of no `keyframes` block"));
+            };
+            let frames = join.animation.frames(block);
+            let duration = frames.duration;
+            self.veil_keyed(board, viewed, element, &join.animation, drawn, inherits, false)?;
+            let lookup = |meter: &Meter, object: Aimed, key: u16| {
+                let pos = position_of(object)?;
+                description.holds(meter, pos, key).cloned()
+            };
+            let Some(mut raw_tracks) = self.animation_tracks_from(
+                keys,
+                viewed,
+                element,
+                &join.animation,
+                block,
+                &join.box_frames,
+                duration,
+                drawn,
+                runs,
+                inherits,
+                worked,
+                &lookup,
+            )? else {
+                return Ok(());
+            };
+            let gfx_tracks = self.graphics_join_tracks(keys, viewed, element, join, graphics, inherits, &lookup)?;
+            raw_tracks.extend(gfx_tracks);
+            if raw_tracks.is_empty() {
+                continue;
+            }
+            let mut tracks = Vec::with_capacity(raw_tracks.len());
+            for mut track in self.m().each(raw_tracks) {
+                let Some(pos) = position_of(track.object).and_then(|pos| u32::try_from(pos).ok()) else {
+                    return Err(self.fault("a graphics animation keying an object outside its made element"));
+                };
+                track.object = Aimed::Made { made, position: pos };
+                tracks.push(track);
+            }
+            board.motions.push(Motion {
+                clock: join.animation.clock,
+                joined: true,
+                authored_block: None,
+                duration,
+                delay: frames.delay,
+                infinite: join.animation.infinite,
+                alternate: join.animation.alternate,
+                work: frames.work,
+                fps: frames.fps,
+                speed: frames.speed,
+                quantize: block.quantize,
+                tracks,
+                haptics: Vec::new(),
+                haptic_owner: None,
+                ends: None,
+                cue: None,
+                state: join.animation.state,
+                follow: None,
+                made_arm: None,
+                made_player: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Exit-animation joins on command-made `<shader>`, `<model3d>`, or `<scene3d>` elements.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn graphics_joins_exit_made(
+        &mut self,
+        board: &mut Board<'p>,
+        keys: &Keys,
+        viewed: &Viewed<'p>,
+        element: &'p ElementDecl,
+        drawn: Drawn,
+        graphics: &GraphicsDrawn,
+        description: &element::Description<'p>,
+        base: u32,
+        inherits: Inherits<'_>,
+        worked: &[Target],
+        exit_joined: &mut Vec<(usize, Vec<MadeExitTrack>)>,
+    ) -> Gen {
+        for join in self.m().each(&element.graphics_keys) {
+            if join.own || !join.animation.exit {
+                continue;
+            }
+            self.veil_keyed(board, viewed, element, &join.animation, drawn, inherits, true)?;
+            let tracks = self.made_exit_tracks_for(
+                keys,
+                viewed,
+                element,
+                &join.animation,
+                Some(join),
+                drawn,
+                graphics,
+                description,
+                base,
+                None,
+                None,
+                inherits,
+                worked,
+            )?;
+            if !tracks.is_empty() {
+                exit_joined.push((join.animation.clock, tracks));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn graphics_join_tracks(
+        &mut self,
+        keys: &Keys,
+        viewed: &Viewed<'p>,
+        element: &'p ElementDecl,
+        join: &'p GraphicsKeyJoin,
+        graphics: &GraphicsDrawn,
+        inherits: Inherits<'_>,
+        lookup: &impl Fn(&Meter, Aimed, u16) -> Option<V>,
+    ) -> Result<Vec<Track<'p>>, Stop> {
+        if join.frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(block) = self.program.keyframes.get(join.animation.keyframes) else {
+            return Err(self.fault("a graphics animation of no `keyframes` block"));
+        };
+        let meter = self.m();
+        let frames = join.animation.frames(block);
+        let duration = frames.duration;
+        let end = block.length().unwrap_or(100.0);
+        // Distinct keyed attributes in authored order with their earliest/latest `at`.
+        let mut keyed_attrs: Vec<(&'p str, &'p GraphicsKeyTarget, f64, f64)> = Vec::new();
+        for frame in meter.each(&join.frames) {
+            for key in meter.each(&frame.keys) {
+                self.meter.charge(keyed_attrs.len().saturating_add(1));
+                if let Some(entry) = keyed_attrs.iter_mut().find(|(attr, _, _, _)| *attr == key.attribute.as_str()) { // unmetered: charged above
+                    entry.2 = entry.2.min(frame.at);
+                    entry.3 = entry.3.max(frame.at);
+                } else {
+                    keyed_attrs.push((key.attribute.as_str(), &key.target, frame.at, frame.at));
+                }
+            }
+        }
+        let mut tracks = Vec::with_capacity(keyed_attrs.len());
+        for (attr_name, target, first, last) in self.m().each(keyed_attrs) {
+            match target {
+                GraphicsKeyTarget::Model3d(symbol) => {
+                    let Some(local_id) = graphics.model3d else {
+                        return Err(self.fault("a `model3d` animation with no `Model3dBase` record"));
+                    };
+                    let property_key = keys.get(symbol);
+                    let resting_default = model3d_engine_default(symbol);
+                    self.push_graphics_number_track(
+                        element,
+                        join,
+                        block,
+                        duration,
+                        end,
+                        attr_name,
+                        first,
+                        last,
+                        Aimed::Record(local_id),
+                        property_key,
+                        resting_default,
+                        None,
+                        lookup,
+                        &mut tracks,
+                    )?;
+                }
+                GraphicsKeyTarget::ShaderDrawable(symbol) => {
+                    let Some(local_id) = graphics.shader else {
+                        return Err(self.fault("a `shader` animation with no `ShaderDrawableBase` record"));
+                    };
+                    let property_key = keys.get(symbol);
+                    self.push_graphics_number_track(
+                        element,
+                        join,
+                        block,
+                        duration,
+                        end,
+                        attr_name,
+                        first,
+                        last,
+                        Aimed::Record(local_id),
+                        property_key,
+                        1.0,
+                        None,
+                        lookup,
+                        &mut tracks,
+                    )?;
+                }
+                GraphicsKeyTarget::Scene3d(symbol) => {
+                    let Some(local_id) = graphics.scene3d else {
+                        return Err(self.fault("a `scene3d` animation with no `Scene3dBase` record"));
+                    };
+                    let property_key = keys.get(symbol);
+                    self.push_graphics_number_track(
+                        element,
+                        join,
+                        block,
+                        duration,
+                        end,
+                        attr_name,
+                        first,
+                        last,
+                        Aimed::Record(local_id),
+                        property_key,
+                        1.0,
+                        None,
+                        lookup,
+                        &mut tracks,
+                    )?;
+                }
+                GraphicsKeyTarget::ShaderInput { name, kind, default } => {
+                    let Some(&(input_node, _)) = graphics.shader_inputs.get(name.as_str()) else {
+                        return Err(self.fault("a `shader` input animation with no `ShaderInput*` record"));
+                    };
+                    match kind {
+                        ShaderInputKind::Float => {
+                            let property_key = keys.get("ShaderInputFloatBase::valuePropertyKey");
+                            let resting_default = default.map_or(0.0, |d| f64::from(d[0]));
+                            self.push_graphics_number_track(
+                                element,
+                                join,
+                                block,
+                                duration,
+                                end,
+                                attr_name,
+                                first,
+                                last,
+                                Aimed::Record(input_node),
+                                property_key,
+                                resting_default,
+                                None,
+                                lookup,
+                                &mut tracks,
+                            )?;
+                        }
+                        ShaderInputKind::Int | ShaderInputKind::Uint => {
+                            let property_key = keys.get("ShaderInputIntBase::valuePropertyKey");
+                            let resting_default = default.map_or(0.0, |d| f64::from(d[0]));
+                            self.push_graphics_number_track(
+                                element,
+                                join,
+                                block,
+                                duration,
+                                end,
+                                attr_name,
+                                first,
+                                last,
+                                Aimed::Record(input_node),
+                                property_key,
+                                resting_default,
+                                None,
+                                lookup,
+                                &mut tracks,
+                            )?;
+                        }
+                        ShaderInputKind::Color => {
+                            let property_key = keys.get("ShaderInputColorBase::colorValuePropertyKey");
+                            let resting_default = V::Color(default.map_or(0, pack_wgsl_color_default));
+                            self.push_graphics_color_track(
+                                viewed,
+                                element,
+                                join,
+                                block,
+                                duration,
+                                end,
+                                attr_name,
+                                first,
+                                last,
+                                Aimed::Record(input_node),
+                                property_key,
+                                resting_default,
+                                inherits,
+                                lookup,
+                                &mut tracks,
+                            )?;
+                        }
+                        ShaderInputKind::Vec2 | ShaderInputKind::Vec3 | ShaderInputKind::Vec4 => {
+                            let symbols: &[&str] = match kind {
+                                ShaderInputKind::Vec2 => &[
+                                    "ShaderInputVec2Base::xPropertyKey",
+                                    "ShaderInputVec2Base::yPropertyKey",
+                                ],
+                                ShaderInputKind::Vec3 => &[
+                                    "ShaderInputVec3Base::xPropertyKey",
+                                    "ShaderInputVec3Base::yPropertyKey",
+                                    "ShaderInputVec3Base::zPropertyKey",
+                                ],
+                                _ => &[
+                                    "ShaderInputVec4Base::xPropertyKey",
+                                    "ShaderInputVec4Base::yPropertyKey",
+                                    "ShaderInputVec4Base::zPropertyKey",
+                                    "ShaderInputVec4Base::wPropertyKey",
+                                ],
+                            };
+                            for (comp_idx, &symbol) in symbols.iter().enumerate() { // unmetered: at most 4 components
+                                let property_key = keys.get(symbol);
+                                let resting_default = default.and_then(|d| d.get(comp_idx).copied()).map_or(0.0, f64::from);
+                                self.push_graphics_number_track(
+                                    element,
+                                    join,
+                                    block,
+                                    duration,
+                                    end,
+                                    attr_name,
+                                    first,
+                                    last,
+                                    Aimed::Record(input_node),
+                                    property_key,
+                                    resting_default,
+                                    Some(comp_idx),
+                                    lookup,
+                                    &mut tracks,
+                                )?;
+                            }
+                        }
+                        ShaderInputKind::Bool | ShaderInputKind::Image | ShaderInputKind::Video => {}
+                    }
+                }
+                GraphicsKeyTarget::Scene3dInput { name, kind } => {
+                    let Some(&(input_node, _)) = graphics.scene3d_inputs.get(name.as_str()) else {
+                        return Err(self.fault("a `scene3d` input animation with no `ScriptInput*` record"));
+                    };
+                    match kind {
+                        Scene3dInputKind::Number => {
+                            let property_key = keys.get("CustomPropertyNumberBase::propertyValuePropertyKey");
+                            self.push_graphics_number_track(
+                                element,
+                                join,
+                                block,
+                                duration,
+                                end,
+                                attr_name,
+                                first,
+                                last,
+                                Aimed::Record(input_node),
+                                property_key,
+                                0.0,
+                                None,
+                                lookup,
+                                &mut tracks,
+                            )?;
+                        }
+                        Scene3dInputKind::Color => {
+                            let property_key = keys.get("CustomPropertyColorBase::propertyValuePropertyKey");
+                            self.push_graphics_color_track(
+                                viewed,
+                                element,
+                                join,
+                                block,
+                                duration,
+                                end,
+                                attr_name,
+                                first,
+                                last,
+                                Aimed::Record(input_node),
+                                property_key,
+                                V::Color(0),
+                                inherits,
+                                lookup,
+                                &mut tracks,
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(tracks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_graphics_number_track(
+        &mut self,
+        element: &'p ElementDecl,
+        join: &'p GraphicsKeyJoin,
+        block: &'p KeyframesDecl,
+        duration: f32,
+        end: f64,
+        attr_name: &'p str,
+        first: f64,
+        last: f64,
+        aimed: Aimed,
+        property_key: u16,
+        resting_default: f64,
+        vec_component: Option<usize>,
+        lookup: &impl Fn(&Meter, Aimed, u16) -> Option<V>,
+        tracks: &mut Vec<Track<'p>>,
+    ) -> Gen {
+        let meter = self.m();
+        let resting = match lookup(meter, aimed, property_key) {
+            Some(V::Double(v)) => f64::from(v),
+            _ => resting_default,
+        };
+        let mut written: Vec<(f32, f64, Curve)> = Vec::new();
+        for frame in meter.each(&join.frames) {
+            for key in meter.each(&frame.keys) {
+                if key.attribute != attr_name {
+                    continue;
+                }
+                let val = match (&key.value, vec_component) {
+                    (GraphicsKeyValue::Number(n), None) => *n,
+                    (GraphicsKeyValue::Vec(vals), Some(idx)) => vals.get(idx).map_or(resting_default, |&v| f64::from(v)),
+                    _ => continue,
+                };
+                written.push((join.animation.key(block, frame.at), val, frame.curve.unwrap_or(join.animation.curve)));
+            }
+        }
+        if written.is_empty() {
+            return Ok(());
+        }
+        if first > 0.0 {
+            written.insert(0, (0.0, resting, join.animation.curve));
+        }
+        if last < end {
+            written.push((duration, resting, Curve::Linear));
+        }
+        let mut deduped: Vec<(f32, V, Curve)> = Vec::with_capacity(written.len());
+        for (at, value, curve) in meter.each(written) {
+            let stored_val = V::Double(stored(value));
+            if let Some(prev) = deduped.last_mut()
+                && (prev.0 - at).abs() <= f32::EPSILON
+            {
+                *prev = (at, stored_val, curve);
+            } else {
+                deduped.push((at, stored_val, curve));
+            }
+        }
+        let keys = meter.each(deduped).map(|(at, val, curve)| (at, val, interpolation(curve))).collect();
+        let own = (join.animation.puts_back() || join.animation.exit).then_some(V::Double(stored(resting)));
+        tracks.push(Track { element, object: aimed, key: property_key, keys, own });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_graphics_color_track(
+        &mut self,
+        viewed: &Viewed<'p>,
+        element: &'p ElementDecl,
+        join: &'p GraphicsKeyJoin,
+        block: &'p KeyframesDecl,
+        duration: f32,
+        end: f64,
+        attr_name: &'p str,
+        first: f64,
+        last: f64,
+        aimed: Aimed,
+        property_key: u16,
+        resting_default: V,
+        inherits: Inherits<'_>,
+        lookup: &impl Fn(&Meter, Aimed, u16) -> Option<V>,
+        tracks: &mut Vec<Track<'p>>,
+    ) -> Gen {
+        let program = self.program;
+        let meter = self.m();
+        let Some(color_prop) = look::property(words::COLOR_PROPERTY) else {
+            return Err(self.fault("the look does not hold `color`"));
+        };
+        let resting = lookup(meter, aimed, property_key).unwrap_or(resting_default);
+        let mut written: Vec<(f32, Option<V>, Curve)> = Vec::new();
+        for frame in meter.each(&join.frames) {
+            for key in meter.each(&frame.keys) {
+                if key.attribute != attr_name {
+                    continue;
+                }
+                let GraphicsKeyValue::Color(keyed) = &key.value else { continue };
+                let value = match keyed {
+                    Keyed::Written(shown) => look::written_out(meter, &program.tokens, color_prop, element.tag.text.as_str(), shown, inherits),
+                    Keyed::Worked(expr) => self.frame_values.get(&(join.animation.keyframes, expr.span)).cloned(),
+                };
+                let Some(value) = value else {
+                    if self.stopped() {
+                        return Ok(());
+                    }
+                    return Err(self.fault("a graphics color frame value that is not worked out"));
+                };
+                let held_v = self.held(viewed, join.animation.span, attr_name, ValueKind::Color, &value)?;
+                written.push((join.animation.key(block, frame.at), Some(held_v), frame.curve.unwrap_or(join.animation.curve)));
+            }
+        }
+        if written.is_empty() {
+            return Ok(());
+        }
+        if first > 0.0 {
+            written.insert(0, (0.0, None, join.animation.curve));
+        }
+        if last < end {
+            written.push((duration, None, Curve::Linear));
+        }
+        let mut deduped: Vec<(f32, V, Curve)> = Vec::with_capacity(written.len());
+        for (at, value, curve) in meter.each(written) {
+            let held_v = value.unwrap_or_else(|| resting.clone());
+            if let Some(prev) = deduped.last_mut()
+                && (prev.0 - at).abs() <= f32::EPSILON
+            {
+                *prev = (at, held_v, curve);
+            } else {
+                deduped.push((at, held_v, curve));
+            }
+        }
+        let own = (join.animation.puts_back() || join.animation.exit).then_some(resting);
+        tracks.push(Track {
+            element,
+            object: aimed,
+            key: property_key,
+            keys: bounded(meter, ValueKind::Color, deduped),
+            own,
+        });
         Ok(())
     }
 
@@ -1146,6 +1809,7 @@ impl<'p> Emit<'p> {
         element: &'p ElementDecl,
         animation: &'p Animation,
         drawn: Drawn,
+        graphics: &GraphicsDrawn,
         runs: &[Texted],
         ended: Option<(String, Option<u32>)>,
         cue: Option<Cued>,
@@ -1161,13 +1825,20 @@ impl<'p> Emit<'p> {
         let frames = animation.frames(block);
         let duration = frames.duration;
         self.veil_keyed(board, viewed, element, animation, drawn, inherits, false)?;
-        let Some(tracks) = self.animation_tracks(keys, viewed, element, animation, block, duration, drawn, runs, inherits, worked, |_, object, key| match object {
+        let gjoin = element.graphics_keys.iter().find(|j| j.own && j.animation.clock == animation.clock); // unmetered: few graphics joins per element
+        let keyed_frames = gjoin.map_or_else(|| animation.keyed(block), |j| j.box_frames.as_slice());
+        let lookup = |_: &Meter, object: Aimed, key: u16| match object {
             Aimed::Record(local_id) => board.holds(local_id, key).cloned(),
             Aimed::StyleOf(at) => board.style_holds(at, key).cloned(),
             Aimed::Made { .. } => None,
-        })? else {
+        };
+        let Some(mut tracks) = self.animation_tracks_from(keys, viewed, element, animation, block, keyed_frames, duration, drawn, runs, inherits, worked, &lookup)? else {
             return Ok(());
         };
+        if let Some(gjoin) = gjoin {
+            let gfx_tracks = self.graphics_join_tracks(keys, viewed, element, gjoin, graphics, inherits, &lookup)?;
+            tracks.extend(gfx_tracks);
+        }
         // One it joins, not its own: its tracks play on the clock of the
         // element that plays it.
         let is_own = element.animation.as_ref().is_some_and(|own| core::ptr::eq(own, animation))
@@ -1224,6 +1895,7 @@ impl<'p> Emit<'p> {
         base: u32,
         description: &element::Description<'p>,
         drawn: Drawn,
+        graphics: &GraphicsDrawn,
         runs: &[Texted],
         object: Option<ObjectId>,
         inherits: Inherits<'_>,
@@ -1240,13 +1912,13 @@ impl<'p> Emit<'p> {
                 return Err(self.fault("an animation of no `keyframes` block"));
             };
             let cue = self.cued(element, animation, block, object)?;
-            self.animated_made_one(board, keys, viewed, element, animation, made, arm, base, description, drawn, runs, ended, cue, inherits, worked)?;
+            self.animated_made_one(board, keys, viewed, element, animation, made, arm, base, description, drawn, graphics, runs, ended, cue, inherits, worked)?;
         }
         if let Some(animation) = &element.enter_animation {
-            self.animated_made_one(board, keys, viewed, element, animation, made, arm, base, description, drawn, runs, None, None, inherits, worked)?;
+            self.animated_made_one(board, keys, viewed, element, animation, made, arm, base, description, drawn, graphics, runs, None, None, inherits, worked)?;
         }
         for animation in self.m().each(&element.joins) {
-            self.animated_made_one(board, keys, viewed, element, animation, made, arm, base, description, drawn, runs, None, None, inherits, worked)?;
+            self.animated_made_one(board, keys, viewed, element, animation, made, arm, base, description, drawn, graphics, runs, None, None, inherits, worked)?;
         }
         Ok(())
     }
@@ -1264,6 +1936,7 @@ impl<'p> Emit<'p> {
         base: u32,
         description: &element::Description<'p>,
         drawn: Drawn,
+        graphics: &GraphicsDrawn,
         runs: &[Texted],
         ended: Option<(String, Option<u32>)>,
         cue: Option<Cued>,
@@ -1287,12 +1960,19 @@ impl<'p> Emit<'p> {
                 Aimed::Made { position, .. } => usize::try_from(position).ok(),
             }
         };
-        let Some(raw_tracks) = self.animation_tracks(keys, viewed, element, animation, block, duration, drawn, runs, inherits, worked, |meter, object, key| {
+        let gjoin = element.graphics_keys.iter().find(|j| j.own && j.animation.clock == animation.clock); // unmetered: few graphics joins per element
+        let keyed_frames = gjoin.map_or_else(|| animation.keyed(block), |j| j.box_frames.as_slice());
+        let lookup = |meter: &Meter, object: Aimed, key: u16| {
             let pos = position_of(object)?;
             description.holds(meter, pos, key).cloned()
-        })? else {
+        };
+        let Some(mut raw_tracks) = self.animation_tracks_from(keys, viewed, element, animation, block, keyed_frames, duration, drawn, runs, inherits, worked, &lookup)? else {
             return Ok(());
         };
+        if let Some(gjoin) = gjoin {
+            let gfx_tracks = self.graphics_join_tracks(keys, viewed, element, gjoin, graphics, inherits, &lookup)?;
+            raw_tracks.extend(gfx_tracks);
+        }
         let mut tracks = Vec::with_capacity(raw_tracks.len());
         for mut track in self.m().each(raw_tracks) {
             let Some(pos) = position_of(track.object).and_then(|pos| u32::try_from(pos).ok()) else {
@@ -1345,26 +2025,27 @@ impl<'p> Emit<'p> {
     /// resting value through `lookup`. Returns `Ok(None)` when compilation
     /// has already stopped on a refusal.
     #[allow(clippy::too_many_arguments)]
-    fn animation_tracks(
+    fn animation_tracks_from(
         &mut self,
         keys: &Keys,
         viewed: &Viewed<'p>,
         element: &'p ElementDecl,
         animation: &'p Animation,
         block: &'p KeyframesDecl,
+        keyed_frames: &'p [FrameDecl],
         duration: f32,
         drawn: Drawn,
         runs: &[Texted],
         inherits: Inherits<'_>,
         worked: &[Target],
-        lookup: impl Fn(&Meter, Aimed, u16) -> Option<V>,
+        lookup: &impl Fn(&Meter, Aimed, u16) -> Option<V>,
     ) -> Result<Option<Vec<Track<'p>>>, Stop> {
         let program = self.program;
         let meter = self.m();
         let tag = element.tag.text.as_str();
         let end = block.length().unwrap_or(100.0);
         let mut tracks = Vec::new();
-        for (name, first, last) in self.m().each(keyed(meter, animation.keyed(block))) {
+        for (name, first, last) in self.m().each(keyed(meter, keyed_frames)) {
             // An `svg`'s paints are its drawing's ([`Self::parts_animated`]).
             if words::PART_PAINT_KEYED.contains(&name) {
                 continue;
@@ -1380,7 +2061,7 @@ impl<'p> Emit<'p> {
             // Its keys as written, at their frames; `None` for a frame
             // the block leaves to the element's resting value.
             let mut written: Vec<(f32, Option<Value>, Curve)> = Vec::new();
-            for one in meter.each(animation.keyed(block)) {
+            for one in meter.each(keyed_frames) {
                 for key in meter.each(&one.keys).filter(|key| key.property == name) {
                     let value = match &key.value {
                         KeyValue::Look(Keyed::Written(shown)) => look::written_out(meter, &program.tokens, property, tag, shown, inherits),
@@ -2175,8 +2856,13 @@ impl<'p> Emit<'p> {
         };
         let meter = self.m();
         let heading = animation.heading_of(block);
+        let keyed_frames = element
+            .graphics_keys
+            .iter()
+            .find(|j| j.animation.clock == animation.clock) // unmetered: few graphics joins per element
+            .map_or_else(|| animation.keyed(block), |j| j.box_frames.as_slice());
         let mut keys = Vec::new();
-        for one in meter.each(animation.keyed(block)) {
+        for one in meter.each(keyed_frames) {
             for key in meter.each(&one.keys).filter(|key| key.property == words::VISIBILITY) {
                 let value = match &key.value {
                     KeyValue::Look(Keyed::Written(shown)) => look::property(words::VISIBILITY).and_then(|property| look::written_out(meter, &program.tokens, property, element.tag.text.as_str(), shown, inherits)),
@@ -4676,6 +5362,7 @@ impl<'p> Emit<'p> {
         viewed: &Viewed<'p>,
         element: &'p ElementDecl,
         drawn: Drawn,
+        graphics: &GraphicsDrawn,
         description: &element::Description<'p>,
         base: u32,
         parted: Option<&PartRecords>,
@@ -4690,7 +5377,8 @@ impl<'p> Emit<'p> {
                 };
                 self.veil_keyed(board, viewed, element, animation, drawn, inherits, true)?;
                 let frames = animation.frames(block);
-                let tracks = self.made_exit_tracks(keys, viewed, element, animation, drawn, description, base, parted, current, inherits, worked)?;
+                let gjoin = element.graphics_keys.iter().find(|j| j.own && j.animation.clock == animation.clock); // unmetered: few graphics joins per element
+                let tracks = self.made_exit_tracks_for(keys, viewed, element, animation, gjoin, drawn, graphics, description, base, parted, current, inherits, worked)?;
                 let haptics = haptic_beats(self.m(), animation, block);
                 let haptic_owner_position = (!haptics.is_empty()).then(|| drawn.at.checked_sub(base)).flatten();
                 Some(MadeExitMotion {
@@ -4711,7 +5399,7 @@ impl<'p> Emit<'p> {
         let mut joined = Vec::new();
         for animation in self.m().each(&element.exit_joins) {
             self.veil_keyed(board, viewed, element, animation, drawn, inherits, true)?;
-            let tracks = self.made_exit_tracks(keys, viewed, element, animation, drawn, description, base, parted, current, inherits, worked)?;
+            let tracks = self.made_exit_tracks_for(keys, viewed, element, animation, None, drawn, graphics, description, base, parted, current, inherits, worked)?;
             if !tracks.is_empty() {
                 joined.push((animation.clock, tracks));
             }
@@ -4720,13 +5408,15 @@ impl<'p> Emit<'p> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn made_exit_tracks(
+    fn made_exit_tracks_for(
         &mut self,
         keys: &Keys,
         viewed: &Viewed<'p>,
         element: &'p ElementDecl,
         animation: &'p Animation,
+        gjoin: Option<&'p GraphicsKeyJoin>,
         drawn: Drawn,
+        graphics: &GraphicsDrawn,
         description: &element::Description<'p>,
         base: u32,
         parted: Option<&PartRecords>,
@@ -4744,6 +5434,7 @@ impl<'p> Emit<'p> {
         let frames = animation.frames(block);
         let duration = frames.duration;
         let has_delay = frames.delay > 0.0;
+        let keyed_frames = gjoin.map_or_else(|| animation.keyed(block), |j| j.box_frames.as_slice());
         let style_pos = |box_local: u32| -> Option<u32> {
             let box_pos = usize::try_from(box_local.checked_sub(base)?).ok()?;
             let styles = description.objects.get(description.styles..)?;
@@ -4758,7 +5449,7 @@ impl<'p> Emit<'p> {
             })
         };
         let mut tracks = Vec::new();
-        for (name, first, last) in self.m().each(keyed(meter, animation.keyed(block))) {
+        for (name, first, last) in self.m().each(keyed(meter, keyed_frames)) {
             if name == words::VISIBILITY {
                 continue;
             }
@@ -4766,7 +5457,7 @@ impl<'p> Emit<'p> {
                 let (Some(svg), Some(records)) = (&element.svg, parted) else { continue };
                 let Some(paint) = meter.each(&svg.keyed).find(|paint| paint.property == name) else { continue };
                 let mut written: Vec<(f32, Option<&'p KeyValue>, Curve)> = Vec::new();
-                for one in meter.each(animation.keyed(block)) {
+                for one in meter.each(keyed_frames) {
                     for key in meter.each(&one.keys).filter(|key| key.property == name) {
                         written.push((animation.key(block, one.at), Some(&key.value), one.curve.unwrap_or(animation.curve)));
                     }
@@ -4916,7 +5607,7 @@ impl<'p> Emit<'p> {
                 return Err(self.fault("a keyed property the look does not hold"));
             };
             let mut written: Vec<(f32, Option<Value>, Curve)> = Vec::new();
-            for one in meter.each(animation.keyed(block)) {
+            for one in meter.each(keyed_frames) {
                 for key in meter.each(&one.keys).filter(|key| key.property == name) {
                     let value = match &key.value {
                         KeyValue::Look(Keyed::Written(shown)) => look::written_out(meter, &program.tokens, property, tag, shown, inherits),
@@ -5004,6 +5695,36 @@ impl<'p> Emit<'p> {
                         resting,
                     });
                 }
+            }
+        }
+        if let Some(gjoin) = gjoin {
+            let lookup = |meter: &Meter, object: Aimed, key: u16| {
+                let pos = match object {
+                    Aimed::Record(local_id) => usize::try_from(local_id.checked_sub(base)?).ok()?,
+                    Aimed::StyleOf(at) => {
+                        let box_pos = usize::try_from(at.checked_sub(base)?).ok()?;
+                        description.style_of(box_pos)?
+                    }
+                    Aimed::Made { position, .. } => usize::try_from(position).ok()?,
+                };
+                description.holds(meter, pos, key).cloned()
+            };
+            let gfx_tracks = self.graphics_join_tracks(keys, viewed, element, gjoin, graphics, inherits, &lookup)?;
+            for track in self.m().each(gfx_tracks) {
+                let pos = match track.object {
+                    Aimed::Record(local_id) => local_id.checked_sub(base),
+                    Aimed::Made { position, .. } => Some(position),
+                    Aimed::StyleOf(_) => None,
+                };
+                let Some(position) = pos else {
+                    return Err(self.fault("a graphics exit animation keying an object outside its made element"));
+                };
+                tracks.push(MadeExitTrack {
+                    position,
+                    key: track.key,
+                    keys: track.keys,
+                    resting: track.own,
+                });
             }
         }
         Ok(tracks)

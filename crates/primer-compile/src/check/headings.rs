@@ -315,7 +315,17 @@ impl<'a> Checker<'a> {
     /// Each heading of each block a component's element plays, resolved:
     /// joined to the element or host tag it names, or refused at the player.
     pub(super) fn headings(&mut self) {
-        if self.keyframes.iter().all(|info| info.checked.as_ref().is_none_or(|block| block.headings.is_empty())) { // unmetered: each block once, charged as it was checked
+        let has_headings = self.keyframes.iter().any(|info| info.checked.as_ref().is_some_and(|block| !block.headings.is_empty())); // unmetered: each block once, charged as it was checked
+        if !has_headings {
+            let remaining_flat = std::mem::take(&mut self.deferred_flat_blocks);
+            let resolved_gfx_flat = std::mem::take(&mut self.resolved_graphics_flat);
+            if !self.read_refused {
+                for kf_idx in self.meter.each(remaining_flat) {
+                    if !resolved_gfx_flat.contains(&kf_idx) {
+                        self.resolve_deferred_flat_block(kf_idx);
+                    }
+                }
+            }
             return;
         }
         let mut resolved_host: HashSet<(usize, usize)> = HashSet::new();
@@ -391,10 +401,20 @@ impl<'a> Checker<'a> {
         // reader refused a line, leave unresolved headings quiet: that line may
         // have held the `use` or component playing this block on a host tag.
         let remaining = std::mem::take(&mut self.deferred_headings);
+        let resolved_gfx_headings = std::mem::take(&mut self.resolved_graphics_headings);
         if !self.read_refused {
             for (kf_idx, h_idx) in self.meter.each(remaining) {
-                if !resolved_host.contains(&(kf_idx, h_idx)) {
+                if !resolved_host.contains(&(kf_idx, h_idx)) && !resolved_gfx_headings.contains(&(kf_idx, h_idx)) {
                     self.resolve_deferred_element_heading(kf_idx, h_idx);
+                }
+            }
+        }
+        let remaining_flat = std::mem::take(&mut self.deferred_flat_blocks);
+        let resolved_gfx_flat = std::mem::take(&mut self.resolved_graphics_flat);
+        if !self.read_refused {
+            for kf_idx in self.meter.each(remaining_flat) {
+                if !resolved_gfx_flat.contains(&kf_idx) {
+                    self.resolve_deferred_flat_block(kf_idx);
                 }
             }
         }
@@ -725,6 +745,29 @@ impl<'a> Checker<'a> {
             let quoted = format!("{}{id}{}", words::QUOTE, words::QUOTE);
             let (kind, message, fix) = match resolved {
                 Resolved::Joins(at) => {
+                    if let Some((el_span, el_id, existing)) = self
+                        .components
+                        .get(component)
+                        .and_then(|info| element_at(&info.view, &at))
+                        .map(|el| (el.span, el.id.as_ref().map(|i| i.text.clone()), el.graphics_keys.clone()))
+                        && let Some(contract) = self.graphics_contracts.get(&el_span).cloned()
+                    {
+                        resolved_host.insert(pair);
+                        let joined_anim = Animation { heading: Some(index), ..player.animation.clone() };
+                        if let Some(join) = self.check_graphics_animation(
+                            file,
+                            el_span,
+                            el_id.as_deref(),
+                            &contract,
+                            &joined_anim,
+                            false,
+                            &existing,
+                        ) && let Some(element) = self.components.get_mut(component).and_then(|info| element_at_mut(&mut info.view, &at))
+                        {
+                            element.graphics_keys.push(join);
+                        }
+                        continue;
+                    }
                     if !self.undefer_heading(player.animation.keyframes, index) {
                         continue;
                     }

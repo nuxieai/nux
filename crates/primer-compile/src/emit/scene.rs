@@ -948,6 +948,18 @@ enum DrawnBorder {
     Sides([Option<(u32, u32)>; 4]),
 }
 
+/// Engine record local IDs emitted for `<shader>`, `<model3d>`, and `<scene3d>`
+/// graphics nodes and their child input slots, used when binding `keyframes`
+/// tracks in [`Emit::graphics_join_tracks`].
+#[derive(Debug, Default)]
+pub(super) struct GraphicsDrawn {
+    pub(super) model3d: Option<u32>,
+    pub(super) shader: Option<u32>,
+    pub(super) shader_inputs: HashMap<String, (u32, crate::checked::ShaderInputKind)>,
+    pub(super) scene3d: Option<u32>,
+    pub(super) scene3d_inputs: HashMap<String, (u32, crate::checked::Scene3dInputKind)>,
+}
+
 /// The records of one element that its look lands in, by their local ids.
 #[derive(Debug, Clone, Copy)]
 struct Drawn {
@@ -6331,16 +6343,24 @@ impl<'p> Emit<'p> {
             } else {
                 (look::DRAG_AXIS_X, element.swiperight.is_some(), element.swipeleft.is_some())
             };
-            let drag = writing.push(
-                keys.get("DragSourceBase"),
-                vec![
-                    property(parent_id, V::Uint(at)),
-                    property(keys.get("DragSourceBase::axisPropertyKey"), V::Uint(axis)),
-                    property(keys.get("DragSourceBase::armedPositivePropertyKey"), V::Bool(armed_pos)),
-                    property(keys.get("DragSourceBase::armedNegativePropertyKey"), V::Bool(armed_neg)),
-                    property(keys.get("DragSourceBase::travelPropertyKey"), V::Double(look::SWIPE_TRAVEL)),
-                ],
-            );
+            let travel = element.swipe_threshold.unwrap_or(look::SWIPE_TRAVEL);
+            let mut drag_props = vec![
+                property(parent_id, V::Uint(at)),
+                property(keys.get("DragSourceBase::axisPropertyKey"), V::Uint(axis)),
+                property(keys.get("DragSourceBase::armedPositivePropertyKey"), V::Bool(armed_pos)),
+                property(keys.get("DragSourceBase::armedNegativePropertyKey"), V::Bool(armed_neg)),
+                property(keys.get("DragSourceBase::travelPropertyKey"), V::Double(travel)),
+            ];
+            if element.swipe_mode == crate::checked::SwipeMode::Throw {
+                drag_props.push(property(keys.get("DragSourceBase::modePropertyKey"), V::Uint(1)));
+            }
+            if let Some(threshold) = element.swipe_threshold {
+                drag_props.push(property(keys.get("DragSourceBase::thresholdPropertyKey"), V::Double(threshold)));
+            }
+            if let Some(cross_axis) = element.drag_cross_axis {
+                drag_props.push(property(keys.get("DragSourceBase::crossAxisPropertyKey"), V::Double(cross_axis)));
+            }
+            let drag = writing.push(keys.get("DragSourceBase"), drag_props);
             if made_at.is_none() {
                 board.follow_sources.insert(element.span, drag);
             }
@@ -6778,6 +6798,7 @@ impl<'p> Emit<'p> {
                 }
             }
         }
+        let mut graphics_drawn = GraphicsDrawn::default();
         // Declarative `shader` surface (`ShaderDrawable` + `ShaderInput*`).
         if let Some(shader) = &element.shader {
             let drawable_name = element.scene_name();
@@ -6803,6 +6824,7 @@ impl<'p> Emit<'p> {
                 props.push(property(keys.get("ShaderDrawableBase::hasFeedbackPropertyKey"), V::Bool(true)));
             }
             let drawable = writing.push(keys.get("ShaderDrawableBase"), props);
+            graphics_drawn.shader = Some(drawable);
             writing.drew_shader(drawable, &shader.path);
             for (attr_key, opt, prop_name, vkind) in [
                 (words::PAUSED, &shader.paused, "ShaderDrawableBase::pausedPropertyKey", ValueKind::Bool),
@@ -6819,7 +6841,75 @@ impl<'p> Emit<'p> {
                     }
                 }
             }
-            self.emit_shader_inputs(&mut writing, keys, parent_id, drawable, &shader.inputs, inherits, &mut canvas_bound);
+            self.emit_shader_inputs(&mut writing, keys, parent_id, drawable, &shader.inputs, inherits, &mut canvas_bound, Some(&mut graphics_drawn.shader_inputs));
+            // Auto-emit missing `ShaderInput*` child records for uniforms keyed
+            // solely in `keyframes` (without a static attribute on `<shader>`).
+            let name_key = keys.get("ComponentBase::namePropertyKey");
+            for join in self.m().each(&element.graphics_keys) {
+                for frame in self.m().each(&join.frames) {
+                    for key in self.m().each(&frame.keys) {
+                        let crate::checked::GraphicsKeyTarget::ShaderInput { name, kind, default } = &key.target else {
+                            continue;
+                        };
+                        if graphics_drawn.shader_inputs.contains_key(name.as_str()) {
+                            continue;
+                        }
+                        let mut input_props = vec![
+                            property(parent_id, V::Uint(drawable)),
+                            property(name_key, V::String(name.clone())),
+                        ];
+                        let type_key = match kind {
+                            crate::checked::ShaderInputKind::Float => {
+                                if let Some(d) = default {
+                                    input_props.push(property(keys.get("ShaderInputFloatBase::valuePropertyKey"), V::Double(d[0])));
+                                }
+                                keys.get("ShaderInputFloatBase")
+                            }
+                            crate::checked::ShaderInputKind::Int | crate::checked::ShaderInputKind::Uint => {
+                                if let Some(d) = default {
+                                    input_props.push(property(keys.get("ShaderInputIntBase::valuePropertyKey"), V::Double(d[0])));
+                                }
+                                keys.get("ShaderInputIntBase")
+                            }
+                            crate::checked::ShaderInputKind::Color => {
+                                if let Some(d) = default {
+                                    input_props.push(property(keys.get("ShaderInputColorBase::colorValuePropertyKey"), V::Color(motion::pack_wgsl_color_default(*d))));
+                                }
+                                keys.get("ShaderInputColorBase")
+                            }
+                            crate::checked::ShaderInputKind::Vec2 => {
+                                if let Some(d) = default {
+                                    input_props.push(property(keys.get("ShaderInputVec2Base::xPropertyKey"), V::Double(d[0])));
+                                    input_props.push(property(keys.get("ShaderInputVec2Base::yPropertyKey"), V::Double(d[1])));
+                                }
+                                keys.get("ShaderInputVec2Base")
+                            }
+                            crate::checked::ShaderInputKind::Vec3 => {
+                                if let Some(d) = default {
+                                    input_props.push(property(keys.get("ShaderInputVec3Base::xPropertyKey"), V::Double(d[0])));
+                                    input_props.push(property(keys.get("ShaderInputVec3Base::yPropertyKey"), V::Double(d[1])));
+                                    input_props.push(property(keys.get("ShaderInputVec3Base::zPropertyKey"), V::Double(d[2])));
+                                }
+                                keys.get("ShaderInputVec3Base")
+                            }
+                            crate::checked::ShaderInputKind::Vec4 => {
+                                if let Some(d) = default {
+                                    input_props.push(property(keys.get("ShaderInputVec4Base::xPropertyKey"), V::Double(d[0])));
+                                    input_props.push(property(keys.get("ShaderInputVec4Base::yPropertyKey"), V::Double(d[1])));
+                                    input_props.push(property(keys.get("ShaderInputVec4Base::zPropertyKey"), V::Double(d[2])));
+                                    input_props.push(property(keys.get("ShaderInputVec4Base::wPropertyKey"), V::Double(d[3])));
+                                }
+                                keys.get("ShaderInputVec4Base")
+                            }
+                            crate::checked::ShaderInputKind::Bool
+                            | crate::checked::ShaderInputKind::Image
+                            | crate::checked::ShaderInputKind::Video => continue,
+                        };
+                        let input_node = writing.push(type_key, input_props);
+                        graphics_drawn.shader_inputs.insert(name.clone(), (input_node, *kind));
+                    }
+                }
+            }
         }
         // Declarative `shader-effect` subtree post-passes (`ShaderEffect` + `ShaderInput*`).
         for effect in self.m().each(&element.shader_effects) {
@@ -6851,7 +6941,7 @@ impl<'p> Emit<'p> {
                     }
                 }
             }
-            self.emit_shader_inputs(&mut writing, keys, parent_id, node, &effect.inputs, inherits, &mut canvas_bound);
+            self.emit_shader_inputs(&mut writing, keys, parent_id, node, &effect.inputs, inherits, &mut canvas_bound, None);
         }
         // Native `model3d` (`Model3d`).
         if let Some(model) = &element.model3d {
@@ -6868,6 +6958,7 @@ impl<'p> Emit<'p> {
                 props.push(property(keys.get("Model3dBase::toneMappingPropertyKey"), V::Uint(model.tone_mapping)));
             }
             let node = writing.push(keys.get("Model3dBase"), props);
+            graphics_drawn.model3d = Some(node);
             writing.drew_model3d(node, &model.path);
             for (attr_key, opt, prop_name, vkind) in [
                 (words::MODEL3D_YAW, &model.yaw, "Model3dBase::yawPropertyKey", ValueKind::Number),
@@ -6915,6 +7006,7 @@ impl<'p> Emit<'p> {
                 props.push(property(keys.get("Scene3dBase::reduceMotionPolicyPropertyKey"), V::Uint(scene3d.reduce_motion)));
             }
             let node = writing.push(keys.get("Scene3dBase"), props);
+            graphics_drawn.scene3d = Some(node);
             writing.drew_scene3d(node, scene3d);
             if matches!(scene3d.environment, Some(crate::checked::Scene3dEnvironment::Bound(_))) {
                 canvas_bound.push((
@@ -7038,12 +7130,41 @@ impl<'p> Emit<'p> {
                             input_props.push(property(prop_key, record_value(value)));
                         }
                         let input_node = writing.push(keys.get(type_key_name), input_props);
+                        graphics_drawn.scene3d_inputs.insert(input.name.text.clone(), (input_node, input.kind));
                         if fixed.is_none() {
                             canvas_bound.push((
                                 input.name.text.as_str(),
                                 vec![(Target { local_id: input_node, property: prop_key, kind: value_kind }, false)],
                             ));
                         }
+                    }
+                }
+            }
+            // Auto-emit missing `ScriptInput*` child records for `scene3d`
+            // inputs keyed solely in `keyframes`.
+            let name_key = keys.get("ComponentBase::namePropertyKey");
+            for join in self.m().each(&element.graphics_keys) {
+                for frame in self.m().each(&join.frames) {
+                    for key in self.m().each(&frame.keys) {
+                        let crate::checked::GraphicsKeyTarget::Scene3dInput { name, kind } = &key.target else {
+                            continue;
+                        };
+                        if graphics_drawn.scene3d_inputs.contains_key(name.as_str()) {
+                            continue;
+                        }
+                        let type_key = match kind {
+                            crate::checked::Scene3dInputKind::Number => keys.get("ScriptInputNumberBase"),
+                            crate::checked::Scene3dInputKind::Color => keys.get("ScriptInputColorBase"),
+                            _ => continue,
+                        };
+                        let input_node = writing.push(
+                            type_key,
+                            vec![
+                                property(parent_id, V::Uint(node)),
+                                property(name_key, V::String(name.clone())),
+                            ],
+                        );
+                        graphics_drawn.scene3d_inputs.insert(name.clone(), (input_node, *kind));
                     }
                 }
             }
@@ -7213,7 +7334,7 @@ impl<'p> Emit<'p> {
                         }
                     }
                 }
-                self.emit_shader_inputs(&mut writing, keys, parent_id, node, &paint.inputs, inherits, &mut canvas_bound);
+                self.emit_shader_inputs(&mut writing, keys, parent_id, node, &paint.inputs, inherits, &mut canvas_bound, None);
             }
         }
         let mut records = None;
@@ -7454,7 +7575,10 @@ impl<'p> Emit<'p> {
                 board.made_follow_sources.insert(element.span, (made_idx, u32::try_from(position).unwrap_or(u32::MAX)));
             }
             let arm = self.made_arm(board, made_at);
-            self.animated_made(board, keys, viewed, element, made_idx, arm, base, &description, drawn, &paragraph_runs, object, inherits, &worked)?;
+            self.animated_made(board, keys, viewed, element, made_idx, arm, base, &description, drawn, &graphics_drawn, &paragraph_runs, object, inherits, &worked)?;
+            if !element.graphics_keys.is_empty() {
+                self.graphics_joins_animated_made(board, keys, viewed, element, made_idx, base, &description, drawn, &graphics_drawn, &paragraph_runs, inherits, &worked)?;
+            }
             if !tagged.is_empty() {
                 self.tags_animated_made(board, element, &tagged, made_idx, base)?;
             }
@@ -7463,7 +7587,10 @@ impl<'p> Emit<'p> {
             } else {
                 Vec::new()
             };
-            let (exit_motion, mut exit_joined) = self.made_exit(board, keys, viewed, element, drawn, &description, base, parted.as_ref(), current, inherits, &worked)?;
+            let (exit_motion, mut exit_joined) = self.made_exit(board, keys, viewed, element, drawn, &graphics_drawn, &description, base, parted.as_ref(), current, inherits, &worked)?;
+            if !element.graphics_keys.is_empty() {
+                self.graphics_joins_exit_made(board, keys, viewed, element, drawn, &graphics_drawn, &description, base, inherits, &worked, &mut exit_joined)?;
+            }
             if !tagged.is_empty() {
                 self.tags_exit_made(element, &tagged, base, &mut exit_joined)?;
             }
@@ -7500,7 +7627,10 @@ impl<'p> Emit<'p> {
         let placed = self.written_element(board, keys, parent, description)?;
 
         // Its animation, written once the artboard's records are.
-        self.animated(board, keys, viewed, element, drawn, &paragraph_runs, object, inherits, &worked)?;
+        self.animated(board, keys, viewed, element, drawn, &graphics_drawn, &paragraph_runs, object, inherits, &worked)?;
+        if !element.graphics_keys.is_empty() {
+            self.graphics_joins_animated(board, keys, viewed, element, drawn, &graphics_drawn, &paragraph_runs, inherits, &worked)?;
+        }
         if !tagged.is_empty() {
             self.tags_animated(board, element, &tagged)?;
         }
@@ -9429,6 +9559,7 @@ impl<'p> Emit<'p> {
         inputs: &'p [crate::checked::ShaderInput],
         inherits: look::Inherits<'_>,
         bound_out: &mut Vec<(&'p str, Vec<(Target, bool)>)>,
+        mut recorded: Option<&mut HashMap<String, (u32, crate::checked::ShaderInputKind)>>,
     ) {
         let name_key = keys.get("ComponentBase::namePropertyKey");
         for input in self.m().each(inputs) {
@@ -9506,7 +9637,7 @@ impl<'p> Emit<'p> {
                         property(parent_id, V::Uint(shader_node)),
                         property(name_key, V::String(input.name.text.clone())),
                     ];
-                    match input.kind {
+                    let input_node = match input.kind {
                         crate::checked::ShaderInputKind::Vec2 => {
                             if let Some(&x) = vals.first() {
                                 props.push(property(keys.get("ShaderInputVec2Base::xPropertyKey"), V::Double(x)));
@@ -9514,7 +9645,7 @@ impl<'p> Emit<'p> {
                             if let Some(&y) = vals.get(1) {
                                 props.push(property(keys.get("ShaderInputVec2Base::yPropertyKey"), V::Double(y)));
                             }
-                            writing.push(keys.get("ShaderInputVec2Base"), props);
+                            writing.push(keys.get("ShaderInputVec2Base"), props)
                         }
                         crate::checked::ShaderInputKind::Vec3 => {
                             if let Some(&x) = vals.first() {
@@ -9526,7 +9657,7 @@ impl<'p> Emit<'p> {
                             if let Some(&z) = vals.get(2) {
                                 props.push(property(keys.get("ShaderInputVec3Base::zPropertyKey"), V::Double(z)));
                             }
-                            writing.push(keys.get("ShaderInputVec3Base"), props);
+                            writing.push(keys.get("ShaderInputVec3Base"), props)
                         }
                         _ => {
                             if let Some(&x) = vals.first() {
@@ -9541,8 +9672,11 @@ impl<'p> Emit<'p> {
                             if let Some(&w) = vals.get(3) {
                                 props.push(property(keys.get("ShaderInputVec4Base::wPropertyKey"), V::Double(w)));
                             }
-                            writing.push(keys.get("ShaderInputVec4Base"), props);
+                            writing.push(keys.get("ShaderInputVec4Base"), props)
                         }
+                    };
+                    if let Some(map) = recorded.as_deref_mut() {
+                        map.insert(input.name.text.clone(), (input_node, input.kind));
                     }
                 }
                 crate::checked::ShaderInputValue::Value(_) => {
@@ -9587,6 +9721,9 @@ impl<'p> Emit<'p> {
                         props.push(property(prop_key, record_value(value)));
                     }
                     let input_node = writing.push(keys.get(type_key_name), props);
+                    if let Some(map) = recorded.as_deref_mut() {
+                        map.insert(input.name.text.clone(), (input_node, input.kind));
+                    }
                     if fixed.is_none() {
                         self.push_bound(
                             bound_out,

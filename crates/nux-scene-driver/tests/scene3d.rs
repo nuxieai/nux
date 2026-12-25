@@ -729,3 +729,236 @@ end
         "built-in `tap` must still be rejected by surface_script_event_heard, got {tap_res:?}"
     );
 }
+
+#[test]
+fn drag_timeline_scrubs_shader_model3d_and_scene3d_inputs_end_to_end() {
+    const SCRUB_WGSL: &str = r#"
+struct Inputs {
+    /// default=0.0 range=0..1
+    progress: f32,
+    /// color default=#000000
+    tint: vec4<f32>,
+};
+
+@group(1) @binding(0) var<uniform> input: Inputs;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(input.tint.rgb * input.progress, 1.0);
+}
+"#;
+
+    const SCRUB_LUAU: &str = r#"
+type Inputs = {
+    progress: Input<number>,
+}
+type Events = {}
+
+return function(scene: Scene3D<Inputs, Events>)
+    local cube = scene:spawn(Mesh3D.box(1, 1, 1), { tag = "hero" })
+    return {
+        progress = 0.0,
+        update = function(self: Inputs)
+            cube:setPosition(vector.create(self.progress * 10.0, 0, 0))
+        end,
+    }
+end
+"#;
+
+    const SCRUB_PR: &str = r##"use shader, model3d, scene3d from "nux/graphics"
+
+keyframes shader_drag
+  0% progress=0 tint=#000000
+  100% progress=1 tint=#ff8040
+
+keyframes model_drag
+  0% yaw=-20 pitch=-10
+  100% yaw=20 pitch=10
+
+keyframes scene_drag
+  0% progress=0 exposure=1
+  100% progress=1 exposure=2
+
+routes nav
+  stage "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("stage"))
+  view
+    for e in stack(nav) key=e.id
+      Stage()
+
+component Stage
+  state count = 0
+  action done
+    count = count + 1
+  view
+    column width=320 height=480 gap=8
+      box id="card" width=240 height=60 swiperight=done -primer-drag-timeline="--swipe x"
+        text "Drag"
+      shader "shaders/scrub.wgsl" id="fx" width=120 height=80 animation="shader_drag linear" animation-timeline="--swipe"
+      model3d "assets/trophy.glb" id="trophy" width=120 height=80 animation="model_drag linear" animation-timeline="--swipe"
+      scene3d "scripts/scrub.luau" id="arena" width=120 height=80 animation="scene_drag linear" animation-timeline="--swipe"
+"##;
+
+    let assets = [Asset {
+        path: "assets/trophy.glb",
+        kind: AssetKind::Model3d,
+        bytes: 1024,
+    }];
+    let files = [
+        ("main.pr", SCRUB_PR),
+        ("shaders/scrub.wgsl", SCRUB_WGSL),
+        ("scripts/scrub.luau", SCRUB_LUAU),
+    ];
+
+    let (plan, names, compiled_scene) = compile_with_scene_in(&files, &assets, &[], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("compile failed:\n{}", r.text(&files)));
+
+    let mut file = EngineFile::new_empty(320.0, 480.0).expect("new_empty");
+    for asset in &compiled_scene.assets {
+        match asset {
+            SceneAsset::Script { path } => {
+                let src = files.iter().find(|(p, _)| *p == path).expect("script source").1;
+                let bc = compile_script_asset(src).expect("compile luau");
+                file.register_script(path.as_str(), bc);
+            }
+            SceneAsset::Shader { path } => {
+                let src = files.iter().find(|(p, _)| *p == path).expect("shader source").1;
+                let compiled = compile_hook_shader_asset(src, ShaderHookKind::Surface, ShaderGeometryKind::Quad)
+                    .expect("compile wgsl");
+                file.register_shader(path.as_str(), compiled);
+            }
+            _ => {}
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    let mut player = file.instantiate(0).expect("instantiate");
+    player.set_driver(Some(Box::new(TestDriver { state: Rc::clone(&state) })));
+
+    // Initial frame at drag = 0.
+    player
+        .step(&EngineStepInput { dt: 0.016, ..EngineStepInput::default() })
+        .expect("step 0");
+
+    let card_bounds = common::bounds_by_name(&player.scene, "card").expect("card bounds");
+    let cx = card_bounds[0] + card_bounds[2] * 0.5;
+    let cy = card_bounds[1] + card_bounds[3] * 0.5;
+
+    let read_graphics = |player: &nux::engine::EnginePlayer| -> (f32, u32, f32, f32, f32, f32) {
+        let mut progress_f = f32::NAN;
+        let mut tint_c = 0u32;
+        let mut yaw = f32::NAN;
+        let mut pitch = f32::NAN;
+        let mut s3d_exposure = f32::NAN;
+        let mut cube_x = f32::NAN;
+        for raw in 0..player.scene.tree.slot_count() {
+            let idx = NodeIdx(raw as u32);
+            if !player.scene.tree.is_idx_alive(idx) {
+                continue;
+            }
+            match player.scene.tree.kind(idx) {
+                NodeKind::ShaderInput => {
+                    if let Some(slot) = player.scene.shaders.input_slot(player.scene.tree.payload(idx)) {
+                        match (&slot.name[..], &slot.value) {
+                            ("progress", nux::engine::shader::ShaderInputSlotValue::Float(v)) => progress_f = *v,
+                            ("tint", nux::engine::shader::ShaderInputSlotValue::Color(c)) => tint_c = *c,
+                            _ => {}
+                        }
+                    }
+                }
+                NodeKind::Model3d => {
+                    if let Some(m) = player.scene.models.model(nux::engine::Model3dId(player.scene.tree.payload(idx))) {
+                        yaw = m.yaw;
+                        pitch = m.pitch;
+                    }
+                }
+                NodeKind::Scene3d => {
+                    if let Some(entry) = player.scene.scene3d.entry(Scene3dId(player.scene.tree.payload(idx))) {
+                        let w = entry.world.borrow();
+                        s3d_exposure = w.exposure;
+                        if let Some(pos) = w.local_pos.first() {
+                            cube_x = pos[0];
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (progress_f, tint_c, yaw, pitch, s3d_exposure, cube_x)
+    };
+
+    // At rest (progress = 0): shader progress=0, model3d yaw=-20/pitch=-10, scene3d exposure=1 & cube_x=0.
+    let (p0, c0, yaw0, pitch0, exp0, cx0) = read_graphics(&player);
+    assert!((p0 - 0.0).abs() < 0.02, "rest shader progress ~0, got {p0}");
+    assert_eq!(c0 & 0x00FF_FFFF, 0x000000, "rest shader tint #000000, got {c0:#010x}");
+    assert!((yaw0 - (-20.0)).abs() < 0.5, "rest model3d yaw ~-20, got {yaw0}");
+    assert!((pitch0 - (-10.0)).abs() < 0.5, "rest model3d pitch ~-10, got {pitch0}");
+    assert!((exp0 - 1.0).abs() < 0.05, "rest scene3d exposure ~1.0, got {exp0}");
+    assert!((cx0 - 0.0).abs() < 0.05, "rest scene3d cube_x ~0.0, got {cx0}");
+
+    // Drag halfway (+32pt of 64pt travel -> progress = 0.5):
+    player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            pointer_events: vec![EnginePointerEvent::Down {
+                x: cx,
+                y: cy,
+                pointer_id: 1,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("down");
+    player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            pointer_events: vec![EnginePointerEvent::Move {
+                x: cx + 32.0,
+                y: cy,
+                pointer_id: 1,
+                dt: 0.05,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("move 32");
+
+    let (p50, c50, yaw50, pitch50, exp50, cx50) = read_graphics(&player);
+    assert!((p50 - 0.5).abs() < 0.03, "at +32pt shader progress ~0.5, got {p50}");
+    let r50 = (c50 >> 16) & 0xFF;
+    let g50 = (c50 >> 8) & 0xFF;
+    assert!((120..=135).contains(&r50) && (58..=70).contains(&g50), "at +32pt shader tint ~midway to #ff8040, got {c50:#010x}");
+    assert!(yaw50.abs() < 1.0, "at +32pt model3d yaw ~0, got {yaw50}");
+    assert!(pitch50.abs() < 1.0, "at +32pt model3d pitch ~0, got {pitch50}");
+    assert!((exp50 - 1.5).abs() < 0.05, "at +32pt scene3d exposure ~1.5, got {exp50}");
+    assert!((cx50 - 5.0).abs() < 0.25, "at +32pt scene3d cube_x ~5.0 (via ScriptInputNumber), got {cx50}");
+
+    // Lift below threshold -> springs back to 0 in lockstep!
+    player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            pointer_events: vec![EnginePointerEvent::Up {
+                x: cx + 32.0,
+                y: cy,
+                pointer_id: 1,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("up");
+    for _ in 0..45 {
+        player
+            .step(&EngineStepInput { dt: 0.016, ..EngineStepInput::default() })
+            .expect("spring step");
+    }
+    let (p_end, _, yaw_end, pitch_end, exp_end, cx_end) = read_graphics(&player);
+    assert!(p_end.abs() < 0.02, "sprang back shader progress ~0, got {p_end}");
+    assert!((yaw_end - (-20.0)).abs() < 0.5, "sprang back model3d yaw ~-20, got {yaw_end}");
+    assert!((pitch_end - (-10.0)).abs() < 0.5, "sprang back model3d pitch ~-10, got {pitch_end}");
+    assert!((exp_end - 1.0).abs() < 0.05, "sprang back scene3d exposure ~1.0, got {exp_end}");
+    assert!(cx_end.abs() < 0.1, "sprang back scene3d cube_x ~0.0, got {cx_end}");
+}

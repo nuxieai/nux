@@ -2187,6 +2187,12 @@ impl<'a> Checker<'a> {
         let mut swipeleft = None;
         let mut swipeup = None;
         let mut swipedown = None;
+        let mut swipe_mode = out::SwipeMode::Tug;
+        let mut swipe_mode_span: Option<Span> = None;
+        let mut swipe_threshold: Option<f32> = None;
+        let mut swipe_threshold_span: Option<Span> = None;
+        let mut drag_cross_axis: Option<f32> = None;
+        let mut drag_cross_axis_span: Option<Span> = None;
         let mut scroll_axis = out::ScrollAxis::Y;
         let mut scroll_snap = out::ScrollSnap::None;
         let mut scroll_snap_span: Option<Span> = None;
@@ -2294,6 +2300,44 @@ impl<'a> Checker<'a> {
                 swipeup = self.press(component, &attribute.value);
             } else if name == words::SWIPEDOWN {
                 swipedown = self.press(component, &attribute.value);
+            } else if name == words::SWIPE_MODE {
+                swipe_mode_span = Some(attribute.name.span);
+                match &attribute.value.kind {
+                    syn::ExprKind::Text(mode_text) => match mode_text.as_str() {
+                        "tug" => swipe_mode = out::SwipeMode::Tug,
+                        "throw" => swipe_mode = out::SwipeMode::Throw,
+                        other => {
+                            let message = format!("`{other}` is not a swipe mode: write `\"tug\"` or `\"throw\"`");
+                            self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                        }
+                    },
+                    _ => {
+                        let message = format!("`{}=` takes quoted text `\"tug\"` or `\"throw\"`", words::SWIPE_MODE);
+                        self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                    }
+                }
+            } else if name == words::SWIPE_THRESHOLD {
+                swipe_threshold_span = Some(attribute.name.span);
+                match &attribute.value.kind {
+                    syn::ExprKind::Number(n) if n.is_finite() && *n > 0.0 => {
+                        swipe_threshold = Some(*n as f32);
+                    }
+                    _ => {
+                        let message = format!("`{}=` takes a positive number of points, such as `{}=110`", words::SWIPE_THRESHOLD, words::SWIPE_THRESHOLD);
+                        self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                    }
+                }
+            } else if name == words::DRAG_CROSS_AXIS {
+                drag_cross_axis_span = Some(attribute.name.span);
+                match &attribute.value.kind {
+                    syn::ExprKind::Number(n) if n.is_finite() && (0.0..=1.0).contains(n) => {
+                        drag_cross_axis = Some(*n as f32);
+                    }
+                    _ => {
+                        let message = format!("`{}=` takes a number from `0` to `1`, such as `{}=0.35`", words::DRAG_CROSS_AXIS, words::DRAG_CROSS_AXIS);
+                        self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                    }
+                }
             } else if name == words::SCROLL_AXIS && tag == "scroll" {
                 match &attribute.value.kind {
                     syn::ExprKind::Text(axis_text) => match axis_text.as_str() {
@@ -2875,6 +2919,24 @@ impl<'a> Checker<'a> {
             self.refuse(file, element.tag.span, ids::VIEW_EVENT, message, ids::VIEW_EVENT.remedy());
         }
         let draggable = tag != "scroll" && !input && !toggle && !slider && !select && !option && !progress && (has_swipe_x || has_swipe_y);
+        for (attr_name, attr_span) in [
+            (words::SWIPE_MODE, swipe_mode_span),
+            (words::SWIPE_THRESHOLD, swipe_threshold_span),
+            (words::DRAG_CROSS_AXIS, drag_cross_axis_span),
+        ] {
+            if let Some(span) = attr_span
+                && !draggable
+            {
+                let message = format!(
+                    "`{attr_name}=` goes on an element with `{}=`, `{}=`, `{}=`, or `{}=`, and this `{tag}` has none",
+                    words::SWIPERIGHT,
+                    words::SWIPELEFT,
+                    words::SWIPEUP,
+                    words::SWIPEDOWN,
+                );
+                self.refuse(file, span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+            }
+        }
         let pressable = !is_run && (given.contains_key(words::PRESS) || tag == words::BUTTON || tag == "scroll" || input || toggle || slider || select || draggable);
         if let Some(choice) = class.as_ref()
             && !pressable
@@ -2979,15 +3041,90 @@ impl<'a> Checker<'a> {
             }),
             _ => None,
         };
+        let graphics_contract = if let Some(loaded) = shader_loaded.as_ref() {
+            Some(super::GraphicsContract::Shader {
+                path: loaded.path.clone(),
+                analysis: Rc::clone(&loaded.analysis),
+            })
+        } else if model3d_path.is_some() {
+            Some(super::GraphicsContract::Model3d)
+        } else {
+            scene3d_loaded.as_ref().map(|loaded| super::GraphicsContract::Scene3d {
+                script: loaded.script.clone(),
+                analysis: Rc::clone(&loaded.cached.analysis),
+            })
+        };
+        let is_graphics = graphics_contract.is_some();
+        if let Some(contract) = graphics_contract.as_ref() {
+            self.graphics_contracts.insert(element.span, contract.clone());
+        }
+        let mut graphics_keys: Vec<out::GraphicsKeyJoin> = Vec::new();
         let animation = animation_at
-            .and_then(|attribute| self.animation(file, attribute, tag, id.as_ref().map(|id| id.text.as_str()), followed, follow))
-            .filter(|animation| self.animation_fits(file, animation, tag, keyed_as));
+            .and_then(|attribute| self.animation_for(file, attribute, tag, id.as_ref().map(|id| id.text.as_str()), followed, follow, is_graphics))
+            .filter(|animation| {
+                if let Some(contract) = graphics_contract.as_ref() {
+                    if let Some(join) = self.check_graphics_animation(
+                        file,
+                        element.span,
+                        id.as_ref().map(|i| i.text.as_str()),
+                        contract,
+                        animation,
+                        true,
+                        &graphics_keys,
+                    ) {
+                        graphics_keys.push(join);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    self.animation_fits(file, animation, tag, keyed_as)
+                }
+            });
         let enter_animation = enter_animation_at
-            .and_then(|attribute| self.enter_animation(file, attribute, tag, id.as_ref().map(|id| id.text.as_str())))
-            .filter(|animation| self.animation_fits(file, animation, tag, keyed_as));
+            .and_then(|attribute| self.enter_animation(file, attribute, tag, id.as_ref().map(|id| id.text.as_str()), is_graphics))
+            .filter(|animation| {
+                if let Some(contract) = graphics_contract.as_ref() {
+                    if let Some(join) = self.check_graphics_animation(
+                        file,
+                        element.span,
+                        id.as_ref().map(|i| i.text.as_str()),
+                        contract,
+                        animation,
+                        true,
+                        &graphics_keys,
+                    ) {
+                        graphics_keys.push(join);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    self.animation_fits(file, animation, tag, keyed_as)
+                }
+            });
         let exit_animation = exit_animation_at
-            .and_then(|attribute| self.exit_animation(file, attribute, tag, id.as_ref().map(|id| id.text.as_str())))
-            .filter(|animation| self.animation_fits(file, animation, tag, keyed_as));
+            .and_then(|attribute| self.exit_animation(file, attribute, tag, id.as_ref().map(|id| id.text.as_str()), is_graphics))
+            .filter(|animation| {
+                if let Some(contract) = graphics_contract.as_ref() {
+                    if let Some(join) = self.check_graphics_animation(
+                        file,
+                        element.span,
+                        id.as_ref().map(|i| i.text.as_str()),
+                        contract,
+                        animation,
+                        true,
+                        &graphics_keys,
+                    ) {
+                        graphics_keys.push(join);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    self.animation_fits(file, animation, tag, keyed_as)
+                }
+            });
         let animationend = animationend.and_then(|(at, ends)| self.animation_ended(file, at, ends?, animation_at.is_some(), followed, animation.as_ref()));
         let animationcue = animationcue.and_then(|(at, cued)| self.animation_cued(file, at, cued?, animation_at.is_some(), followed, animation.as_ref()));
         let has_transition = self.meter.each(&attributes).any(|a| a.name.text == words::TRANSITION);
@@ -3046,7 +3183,11 @@ impl<'a> Checker<'a> {
         // Its box, from its `width` and `height` as placed, its style's
         // among them, and the drawing's shape.
         let sized = drawing.and_then(|drawing| self.symbol_sized(file, element, drawing, &attributes));
-        let keyed = animation.as_ref().map(|animation| self.keyed_properties(animation)).unwrap_or_default();
+        let keyed = if drawing_read.is_some() {
+            animation.as_ref().map(|animation| self.keyed_properties(animation)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let svg = drawing_read.and_then(|read| self.svg_decl(file, element, read, &attributes, (animation.as_ref(), &keyed)));
         if let Some(first) = element.children.first().filter(|_| image) {
             let message = format!("this `{tag}` holds `{}` beneath it, and an `{tag}` holds nothing: it shows its picture", node_word(first).1);
@@ -3620,6 +3761,9 @@ impl<'a> Checker<'a> {
             swipeleft,
             swipeup,
             swipedown,
+            swipe_mode,
+            swipe_threshold,
+            drag_cross_axis,
             scroll_axis,
             scroll: scroll_decl,
             input: input_decl,
@@ -3660,6 +3804,7 @@ impl<'a> Checker<'a> {
             run: is_run,
             joins: Vec::new(),
             exit_joins: Vec::new(),
+            graphics_keys,
             children: Vec::new(),
             tags: Vec::new(),
             app,
@@ -9215,6 +9360,30 @@ impl<'a> Checker<'a> {
                                             words::TRANSITION,
                                         ),
                                     ));
+                                }
+                            }
+                        }
+                        // Co-authored CSS box keys on graphics animations (`<shader>`, `<model3d>`, `<scene3d>`).
+                        for gjoin in self.meter.each(&element.graphics_keys) {
+                            if gjoin.animation.exit {
+                                continue;
+                            }
+                            for frame in self.meter.each(&gjoin.box_frames) {
+                                for key in self.meter.each(&frame.keys) {
+                                    let prop = &key.property;
+                                    if let Some(&(trans_span, _)) = self.meter.each(&trans_props).find(|&&(_, tp)| motion_props_overlap(tp, prop.as_str()))
+                                        && reported_join_props.insert(prop.clone())
+                                    {
+                                        let writer = if gjoin.animation.state.is_some() { words::ANIMATOR } else { words::ANIMATION };
+                                        issues.push((
+                                            file,
+                                            if gjoin.own { gjoin.animation.span } else { trans_span },
+                                            format!(
+                                                "`{prop}` is driven by both `{}=` and `{writer}` on this element: a property has one motion writer",
+                                                words::TRANSITION,
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                         }

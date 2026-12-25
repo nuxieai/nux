@@ -12,10 +12,10 @@ use crate::id::{BoxId, DragId, NodeIdx, ScrollId, TextId, TextInputId};
 use crate::layout::LayoutTable;
 use crate::nxcb::BorrowedValue;
 use crate::scroll::{
-    DEFAULT_EDGE_POP_INSET, IOS_SINGLE_AXIS_ANGLE_TAN, ImpulseVelocityTracker, LIFT_STILL_S,
-    PresentationDragPhase, PresentationDragReport, SWIPE_PAST_RESISTANCE, ScrollPlatform,
-    ScrollTable, SwipeReport, TransitionDragConfig, TransitionDragMode, VelocityEstimator,
-    held_displacement, rubberband_displacement,
+    DEFAULT_EDGE_POP_INSET, DragAnim, DragReleasePending, IOS_SINGLE_AXIS_ANGLE_TAN,
+    ImpulseVelocityTracker, LIFT_STILL_S, PresentationDragPhase, PresentationDragReport,
+    SWIPE_PAST_RESISTANCE, ScrollPlatform, ScrollTable, SwipeReport, TransitionDragConfig,
+    TransitionDragMode, VelocityEstimator, rubberband_displacement,
 };
 use crate::semantics::SemanticsTable;
 use crate::shader::ShaderTable;
@@ -1104,10 +1104,22 @@ impl InputTable {
             && let Some(d) = scrolls.drag_mut(did)
         {
             d.active = false;
-            d.raw_delta = 0.0;
-            d.presented = 0.0;
-            d.offset_x = 0.0;
-            d.offset_y = 0.0;
+            if d.is_drag_source {
+                if d.offset_x != 0.0 || d.offset_y != 0.0 {
+                    d.pending_release = Some(DragReleasePending {
+                        committed_dir: None,
+                        vx_raw: 0.0,
+                        vy_raw: 0.0,
+                    });
+                } else {
+                    d.reset_live_state();
+                }
+            } else {
+                d.raw_delta = 0.0;
+                d.presented = 0.0;
+                d.offset_x = 0.0;
+                d.offset_y = 0.0;
+            }
         }
         self.drag_started = false;
         self.pressed_node = None;
@@ -1350,6 +1362,7 @@ impl InputTable {
         // Latch ancestor chain of interactive scroll containers (innermost -> outermost),
         // nearest drag source, and nearest enabled presentation drag constraint.
         let mut caught_moving_scroll = false;
+        let mut caught_moving_drag = false;
         if let Some(hit_node) = hit {
             let mut cursor = hit_node;
             while cursor.is_some() {
@@ -1370,12 +1383,39 @@ impl InputTable {
                 }
                 if self.active_drag.is_none()
                     && let Some(did) = scrolls.drag_for_node(cursor)
+                    && !scrolls
+                        .drag(did)
+                        .is_some_and(|d| d.is_drag_source && d.is_flying_off())
                 {
                     self.active_drag = Some(did);
                     if let Some(d) = scrolls.drag_mut(did) {
-                        d.active = true;
-                        d.raw_delta = 0.0;
-                        d.presented = 0.0;
+                        if d.is_drag_source {
+                            let was_animating = d.is_animating();
+                            if was_animating {
+                                d.anim = DragAnim::None;
+                                d.caught_in_flight = true;
+                                caught_moving_drag = true;
+                                d.raw_delta = d.raw_from_presented(d.presented);
+                                d.catch_raw_delta = d.raw_delta;
+                                d.catch_cross_offset = d.cross_offset();
+                            } else {
+                                d.caught_in_flight = false;
+                                d.catch_raw_delta = 0.0;
+                                d.catch_cross_offset = 0.0;
+                                d.raw_delta = 0.0;
+                                d.presented = 0.0;
+                            }
+                            d.pending_release = None;
+                            d.vel_estimator.reset();
+                            d.impulse_tracker.reset();
+                            d.vel_samples = 0;
+                            d.moved_this_frame = false;
+                            d.active = true;
+                        } else {
+                            d.active = true;
+                            d.raw_delta = 0.0;
+                            d.presented = 0.0;
+                        }
                     }
                 }
                 if self.candidate_presentation_drag.is_none()
@@ -1421,8 +1461,8 @@ impl InputTable {
                 cursor = tree.parent(cursor);
             }
         }
-        // Catching a coasting scroll stops its inertia without pressing content underneath.
-        if caught_moving_scroll {
+        // Catching a coasting scroll or springing drag stops motion without pressing content underneath.
+        if caught_moving_scroll || caught_moving_drag {
             self.press_origin = None;
             self.pressed_node = None;
         }
@@ -1709,7 +1749,11 @@ impl InputTable {
             .and_then(|did| scrolls.drag(did))
             .map_or((false, false), |d| {
                 if d.is_drag_source {
-                    (d.axis == 1, d.axis == 0)
+                    if d.axis == 1 {
+                        (d.accepts_drag_start(total_dx), false)
+                    } else {
+                        (false, d.accepts_drag_start(total_dy))
+                    }
                 } else {
                     (d.direction.allows_x(), d.direction.allows_y())
                 }
@@ -1902,10 +1946,22 @@ impl InputTable {
                             && let Some(d) = scrolls.drag_mut(did)
                         {
                             d.active = false;
-                            d.raw_delta = 0.0;
-                            d.presented = 0.0;
-                            d.offset_x = 0.0;
-                            d.offset_y = 0.0;
+                            if d.is_drag_source {
+                                if d.offset_x != 0.0 || d.offset_y != 0.0 {
+                                    d.pending_release = Some(DragReleasePending {
+                                        committed_dir: None,
+                                        vx_raw: 0.0,
+                                        vy_raw: 0.0,
+                                    });
+                                } else {
+                                    d.reset_live_state();
+                                }
+                            } else {
+                                d.raw_delta = 0.0;
+                                d.presented = 0.0;
+                                d.offset_x = 0.0;
+                                d.offset_y = 0.0;
+                            }
                         }
                         self.drag_started = false;
                         self.candidate_presentation_drag = None;
@@ -2016,15 +2072,46 @@ impl InputTable {
         if !self.scroll_drag_started
             && let Some(did) = self.active_drag
         {
-            let drag_info = scrolls
-                .drag(did)
-                .map(|d| (d.is_drag_source, d.axis, d.direction));
-            if let Some((is_drag_source, d_axis, d_dir)) = drag_info {
+            let drag_info = scrolls.drag(did).map(|d| {
+                let axis_signed = if d.axis == 1 { total_dx } else { total_dy };
+                (
+                    d.is_drag_source,
+                    d.axis,
+                    d.direction,
+                    d.accepts_drag_start(axis_signed),
+                )
+            });
+            if let Some((is_drag_source, d_axis, d_dir, accepts_start)) = drag_info {
                 if is_drag_source {
+                    if let Some(d) = scrolls.drag_mut(did)
+                        && dt > 0.0
+                    {
+                        let _ = d.vel_estimator.record_drag_update(
+                            f64::from(dx),
+                            f64::from(dy),
+                            f64::from(dt),
+                        );
+                        d.impulse_tracker.record_sample(
+                            f64::from(dx),
+                            f64::from(dy),
+                            f64::from(dt),
+                        );
+                        d.moved_this_frame = true;
+                        if dx.abs() > 1e-6 || dy.abs() > 1e-6 {
+                            d.vel_samples = d.vel_samples.saturating_add(1);
+                        }
+                    }
                     let axis_delta = if d_axis == 1 { dx } else { dy };
+                    let cross_delta = if d_axis == 1 { dy } else { dx };
                     let axis_total = if d_axis == 1 { abs_dx } else { abs_dy };
                     let cross_total = if d_axis == 1 { abs_dy } else { abs_dx };
-                    if self.drag_started || (axis_total >= 4.0 && axis_total >= cross_total) {
+                    if axis_total >= 10.0 || cross_total >= 10.0 {
+                        self.pressed_node = None;
+                        self.press_origin = None;
+                    }
+                    if self.drag_started
+                        || (axis_total >= 4.0 && axis_total >= cross_total && accepts_start)
+                    {
                         let was_started = self.drag_started;
                         self.drag_started = true;
                         if !was_started {
@@ -2042,16 +2129,23 @@ impl InputTable {
                             self.press_origin = None;
                         }
                         if let Some(d) = scrolls.drag_mut(did) {
-                            if !was_started {
-                                d.raw_delta = if d.axis == 1 { total_dx } else { total_dy };
+                            let cross_factor = d.effective_cross_axis();
+                            let cross_val = if !was_started {
+                                let axis_signed = if d.axis == 1 { total_dx } else { total_dy };
+                                let cross_signed = if d.axis == 1 { total_dy } else { total_dx };
+                                d.raw_delta = d.catch_raw_delta + axis_signed;
+                                d.catch_cross_offset + cross_signed * cross_factor
                             } else {
                                 d.raw_delta += axis_delta;
-                            }
-                            d.presented = held_displacement(d.raw_delta);
+                                d.cross_offset() + cross_delta * cross_factor
+                            };
+                            d.presented = d.presented_from_raw(d.raw_delta);
                             if d.axis == 1 {
                                 d.offset_x = d.presented;
+                                d.offset_y = cross_val;
                             } else {
                                 d.offset_y = d.presented;
+                                d.offset_x = cross_val;
                             }
                         }
                     }
@@ -2394,13 +2488,18 @@ impl InputTable {
         if let Some(did) = self.active_drag.take()
             && let Some(d) = scrolls.drag_mut(did)
         {
-            swipe = d.evaluate_swipe_on_release();
             d.active = false;
             if d.is_drag_source {
-                d.raw_delta = 0.0;
-                d.presented = 0.0;
-                d.offset_x = 0.0;
-                d.offset_y = 0.0;
+                let (vx_raw, vy_raw) = d.release_velocity(platform, release_idle_dt);
+                let v_axis_raw = if d.axis == 1 { vx_raw } else { vy_raw } as f32;
+                if self.drag_started {
+                    swipe = d.evaluate_swipe_on_release_with_velocity(v_axis_raw);
+                }
+                d.pending_release = Some(DragReleasePending {
+                    committed_dir: swipe.map(|s| s.direction),
+                    vx_raw,
+                    vy_raw,
+                });
             }
         }
         self.pressed_node = None;
@@ -2476,10 +2575,18 @@ impl InputTable {
             && let Some(d) = scrolls.drag_mut(did)
         {
             d.active = false;
-            d.raw_delta = 0.0;
-            d.presented = 0.0;
-            d.offset_x = 0.0;
-            d.offset_y = 0.0;
+            if d.is_drag_source {
+                d.pending_release = Some(DragReleasePending {
+                    committed_dir: None,
+                    vx_raw: 0.0,
+                    vy_raw: 0.0,
+                });
+            } else {
+                d.raw_delta = 0.0;
+                d.presented = 0.0;
+                d.offset_x = 0.0;
+                d.offset_y = 0.0;
+            }
         }
         let cancelled_presentation = if self.presentation_drag_active {
             self.candidate_presentation_drag

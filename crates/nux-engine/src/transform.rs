@@ -23,6 +23,10 @@ pub struct TransformTable {
     pub height: Vec<f32>,
     pub layout_x: Vec<f32>,
     pub layout_y: Vec<f32>,
+    /// Dedicated additive drag offset applied by `DragSource` without
+    /// clobbering authored/bound/transitioned `x`/`y` (`translate=`).
+    pub drag_x: Vec<f32>,
+    pub drag_y: Vec<f32>,
     pub opacity: Vec<f32>,
     pub local: Vec<Mat2D>,
     pub world: Vec<Mat2D>,
@@ -56,6 +60,8 @@ impl TransformTable {
             height: Vec::new(),
             layout_x: Vec::new(),
             layout_y: Vec::new(),
+            drag_x: Vec::new(),
+            drag_y: Vec::new(),
             opacity: Vec::new(),
             local: Vec::new(),
             world: Vec::new(),
@@ -81,6 +87,8 @@ impl TransformTable {
         self.height.reserve(additional);
         self.layout_x.reserve(additional);
         self.layout_y.reserve(additional);
+        self.drag_x.reserve(additional);
+        self.drag_y.reserve(additional);
         self.opacity.reserve(additional);
         self.local.reserve(additional);
         self.world.reserve(additional);
@@ -108,6 +116,8 @@ impl TransformTable {
             self.height.push(0.0);
             self.layout_x.push(0.0);
             self.layout_y.push(0.0);
+            self.drag_x.push(0.0);
+            self.drag_y.push(0.0);
             self.opacity.push(1.0);
             self.local.push(Mat2D::default());
             self.world.push(Mat2D::default());
@@ -126,6 +136,8 @@ impl TransformTable {
             self.height.resize(new_len, 0.0);
             self.layout_x.resize(new_len, 0.0);
             self.layout_y.resize(new_len, 0.0);
+            self.drag_x.resize(new_len, 0.0);
+            self.drag_y.resize(new_len, 0.0);
             self.opacity.resize(new_len, 1.0);
             self.local.resize(new_len, Mat2D::default());
             self.world.resize(new_len, Mat2D::default());
@@ -163,6 +175,12 @@ impl TransformTable {
                 *v = 0.0;
             }
             if let Some(v) = self.layout_y.get_mut(i) {
+                *v = 0.0;
+            }
+            if let Some(v) = self.drag_x.get_mut(i) {
+                *v = 0.0;
+            }
+            if let Some(v) = self.drag_y.get_mut(i) {
                 *v = 0.0;
             }
             if let Some(v) = self.opacity.get_mut(i) {
@@ -280,13 +298,46 @@ impl TransformTable {
         false
     }
 
-    /// Returns `true` when `idx` carries a non-identity authored transform
+    /// Set the additive drag offset `(dx, dy)` for `idx` without touching
+    /// authored `x`/`y`. Returns `true` when either component changed.
+    #[inline]
+    pub fn set_drag_offset(&mut self, idx: NodeIdx, dx: f32, dy: f32) -> bool {
+        let i = idx.as_usize();
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
+        let mut changed = false;
+        if let Some(slot) = self.drag_x.get_mut(i)
+            && slot.to_bits() != dx.to_bits()
+        {
+            *slot = dx;
+            changed = true;
+        }
+        if let Some(slot) = self.drag_y.get_mut(i)
+            && slot.to_bits() != dy.to_bits()
+        {
+            *slot = dy;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Read the additive drag offset `(drag_x, drag_y)` for `idx`.
+    #[inline]
+    pub fn drag_offset(&self, idx: NodeIdx) -> (f32, f32) {
+        let i = idx.as_usize();
+        (
+            self.drag_x.get(i).copied().unwrap_or(0.0),
+            self.drag_y.get(i).copied().unwrap_or(0.0),
+        )
+    }
+
+    /// Returns `true` when `idx` carries a non-identity authored or drag transform
     /// (`translate`, `rotate`, or `scale`) distinct from layout placement.
     #[inline]
     pub fn has_non_identity_transform(&self, idx: NodeIdx) -> bool {
         let i = idx.as_usize();
-        let x = self.x.get(i).copied().unwrap_or(0.0);
-        let y = self.y.get(i).copied().unwrap_or(0.0);
+        let x = self.x.get(i).copied().unwrap_or(0.0) + self.drag_x.get(i).copied().unwrap_or(0.0);
+        let y = self.y.get(i).copied().unwrap_or(0.0) + self.drag_y.get(i).copied().unwrap_or(0.0);
         let r = self.rotation.get(i).copied().unwrap_or(0.0);
         let sx = self.scale_x.get(i).copied().unwrap_or(1.0);
         let sy = self.scale_y.get(i).copied().unwrap_or(1.0);
@@ -353,8 +404,8 @@ impl TransformTable {
                 continue;
             }
             if local_dirty {
-                let x = self.x[i];
-                let y = self.y[i];
+                let x = self.x[i] + self.drag_x[i];
+                let y = self.y[i] + self.drag_y[i];
                 let rotation = self.rotation[i];
                 let scale_x = self.scale_x[i];
                 let scale_y = self.scale_y[i];

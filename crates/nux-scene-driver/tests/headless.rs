@@ -14425,3 +14425,114 @@ component Page
         assert_same(step, &default, &inline);
     }
 }
+
+/// 85b. `swipe-mode="throw"`, `swipe-threshold=100`, `drag-cross-axis=0.35`:
+///      tracks 1:1 past 64pt with cross-axis tracking, respects custom threshold
+///      and spring-back below threshold, and continues flying off-screen on commit!
+#[test]
+fn swipe_throw_mode_tracks_unbounded_with_cross_axis_and_flies_off_end_to_end() {
+    const THROW_MAIN: &str = r##"
+keyframes fade
+  0% opacity=0.2
+  100% opacity=1
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home  presentation="cover"
+
+component Home
+  state accepted = 0
+
+  action accept
+    accepted = accepted + 1
+
+  view
+    column width="100%" height="100%" padding=24 gap=16
+      box id="backdrop" width=200 height=40 background-color=#111111 animation="fade linear" animation-timeline="--throw" animation-range="0 100"
+        text `${accepted}` id="count"
+      box id="card" width=240 height=80 background-color=#2f7d63 swiperight=accept swipe-mode="throw" swipe-threshold=100 drag-cross-axis=0.35 -primer-drag-timeline="--throw x"
+        text "Throw me"
+"##;
+    let mut played = Played::of(&[("main.pr", THROW_MAIN)], "opened", FONT);
+    played.step(FRAME, Vec::new());
+
+    let start = played.world("card");
+    let cx = start[0] + start[2] / 2.0;
+    let cy = start[1] + start[3] / 2.0;
+    let mut t = 0.0_f32;
+    let ptr = |kind, x, y, t| Pointer { kind, x, y, pointer_id: 1, timestamp_seconds: t };
+
+    // 1. Drag +80pt right (above default 64pt, BELOW custom swipe-threshold=100!)
+    //    and +40pt down -> verify 1:1 horizontal tracking (+80pt) AND 0.35x cross-axis (+14pt).
+    played.step(FRAME, vec![ptr(PointerKind::Down, cx, cy, t)]);
+    t += 0.1;
+    played.step(FRAME, vec![ptr(PointerKind::Move, cx + 80.0, cy + 40.0, t)]);
+    let moved_80 = played.world("card");
+    assert!(
+        (moved_80[0] - (start[0] + 80.0)).abs() < 1.5,
+        "throw mode must track 1:1 past 64pt without rubber-band wall: start_x={} moved_x={}",
+        start[0],
+        moved_80[0]
+    );
+    assert!(
+        (moved_80[1] - (start[1] + 14.0)).abs() < 1.5,
+        "drag-cross-axis=0.35 must track +14pt vertically for +40pt dy: start_y={} moved_y={}",
+        start[1],
+        moved_80[1]
+    );
+    // Lift slowly at +80pt (< 100pt threshold): must NOT commit, and must spring back to rest.
+    t += 0.1;
+    let lift_80 = played.step(FRAME, vec![ptr(PointerKind::Up, cx + 80.0, cy + 40.0, t)]);
+    assert!(lift_80.swipes.is_empty(), "lift at +80pt below 100pt threshold must not commit");
+    assert_eq!(played.text("count"), "0");
+    for _ in 0..45 {
+        played.step(FRAME, Vec::new());
+    }
+    let rest = played.world("card");
+    assert!((rest[0] - start[0]).abs() < 1.0, "card must spring back to start x after cancelled throw");
+    assert!((rest[1] - start[1]).abs() < 1.0, "card must spring back to start y after cancelled throw");
+
+    // 2. Drag +130pt right across multiple frames (past 100pt threshold) and lift:
+    //    commits once AND continues flying off-screen beyond +130pt!
+    t += 0.1;
+    played.step(FRAME, vec![ptr(PointerKind::Down, cx, cy, t)]);
+    t += 0.016;
+    played.step(FRAME, vec![ptr(PointerKind::Move, cx + 65.0, cy, t)]);
+    t += 0.016;
+    played.step(FRAME, vec![ptr(PointerKind::Move, cx + 130.0, cy, t)]);
+    let held_130 = played.world("card");
+    assert!(
+        (held_130[0] - (start[0] + 130.0)).abs() < 1.5,
+        "throw mode must track 1:1 at +130pt: start_x={} held_x={}",
+        start[0],
+        held_130[0]
+    );
+    t += 0.016;
+    let lift_130 = played.step(FRAME, vec![ptr(PointerKind::Up, cx + 130.0, cy, t)]);
+    assert_eq!(lift_130.swipes.len(), 1, "lift past 100pt threshold must commit");
+    assert_eq!(lift_130.swipes[0].direction, EngineSwipeDirection::Right);
+    assert_eq!(played.text("count"), "1");
+
+    // Step 3 frames into fly-off and assert the card actually flew FURTHER right than +130pt!
+    let mut peak_dx = 0.0_f32;
+    for _ in 0..8 {
+        played.step(FRAME, Vec::new());
+        peak_dx = peak_dx.max(played.world("card")[0] - start[0]);
+    }
+    assert!(
+        peak_dx > 180.0,
+        "throw mode commit must fly off-screen past lift point (+130pt): peak_dx={peak_dx}"
+    );
+}

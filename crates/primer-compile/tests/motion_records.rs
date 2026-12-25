@@ -6350,3 +6350,52 @@ component Home
         "haptic `Failure` must still appear in Map::haptics"
     );
 }
+
+#[test]
+fn swipe_mode_throw_threshold_and_cross_axis_emit_drag_source_properties() {
+    let make_page = |swipe_attrs: &str| {
+        format!(
+            "keyframes tilt\n  0% opacity=0.4\n  100% opacity=1\n\ncomponent Page\n  props\n    close: action\n  state count = 0\n  action accept\n    count = count + 1\n  action skip\n    count = count - 1\n  view\n    column height=\"100%\"\n      box id=\"card\" {swipe_attrs}\n        text \"Card\"\n      button press=close\n        text \"Close\"\n"
+        )
+    };
+
+    // 1. Throw mode with custom threshold and cross-axis tracking.
+    let throw_src = make_page(
+        "swiperight=accept swipeleft=skip swipe-mode=\"throw\" swipe-threshold=110 drag-cross-axis=0.45 -primer-drag-timeline=\"--swipe x\"",
+    );
+    let r = Board::of(&scene(&throw_src));
+    let drags = r.of_type("DragSourceBase");
+    assert_eq!(drags.len(), 1, "one DragSource record");
+    let drag = drags[0];
+    assert_eq!(r.number(drag, "mode"), Some(1.0), "throw mode -> 1");
+    assert_eq!(r.number(drag, "threshold"), Some(110.0), "custom swipe-threshold emitted");
+    assert_eq!(r.number(drag, "travel"), Some(110.0), "travel matches swipe-threshold");
+    assert_eq!(r.number(drag, "crossAxis"), Some(f64::from(0.45_f32)), "drag-cross-axis emitted");
+
+    // 2. Default tug mode with custom threshold only.
+    let tug_src = make_page("swiperight=accept swipe-mode=\"tug\" swipe-threshold=90");
+    let r2 = Board::of(&scene(&tug_src));
+    let drag2 = r2.of_type("DragSourceBase")[0];
+    assert_eq!(r2.number(drag2, "mode"), None, "default tug mode omits explicit mode property");
+    assert_eq!(r2.number(drag2, "threshold"), Some(90.0), "custom threshold emitted");
+    assert_eq!(r2.number(drag2, "travel"), Some(90.0), "travel matches threshold");
+    assert_eq!(r2.number(drag2, "crossAxis"), None, "omitted cross-axis uses runtime default");
+
+    // 3. Refusals: invalid values and writing swipe attributes without swipe handlers.
+    for (label, attrs) in [
+        ("swipe-mode without swipe handler", "swipe-mode=\"throw\""),
+        ("swipe-threshold without swipe handler", "swipe-threshold=100"),
+        ("drag-cross-axis without swipe handler", "drag-cross-axis=0.3"),
+        ("invalid swipe-mode word", "swiperight=accept swipe-mode=\"fling\""),
+        ("zero swipe-threshold", "swiperight=accept swipe-threshold=0"),
+        ("negative swipe-threshold", "swiperight=accept swipe-threshold=-12"),
+        ("drag-cross-axis above 1", "swiperight=accept drag-cross-axis=1.5"),
+        ("negative drag-cross-axis", "swiperight=accept drag-cross-axis=-0.1"),
+    ] {
+        let bad = make_page(attrs);
+        let files = [("main.pr", MAIN), ("page.pr", bad.as_str())];
+        let err = primer_compile::check(&files, "main")
+            .expect_err(&format!("{label} must be refused"));
+        assert!(!err.refusals.is_empty(), "{label} produced no refusals");
+    }
+}

@@ -612,6 +612,25 @@ pub(crate) fn validate_property_value(
             };
         }
     }
+    if tk == crate::scroll::TYPE_DRAG_SOURCE {
+        if property == crate::scroll::PROP_DRAG_SOURCE_MODE {
+            return if matches!(value, BorrowedValue::Unsigned(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if matches!(
+            property,
+            crate::scroll::PROP_DRAG_SOURCE_THRESHOLD | crate::scroll::PROP_DRAG_SOURCE_CROSS_AXIS
+        ) {
+            return if matches!(value, BorrowedValue::Number(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+    }
     if matches!(tk, 1 | TYPE_LAYOUT_COMPONENT) {
         if matches!(
             property,
@@ -2182,6 +2201,12 @@ impl Scene {
                 self.tree
                     .mark_dirty(NodeIdx::ROOT, DirtyBits::WORLD_TRANSFORM);
             }
+            if self
+                .scrolls
+                .snap_reducible_drags(&mut self.tree, &mut self.transforms)
+            {
+                self.revision = self.revision.saturating_add(1);
+            }
         }
     }
 
@@ -3421,6 +3446,36 @@ impl Scene {
                             _ => None,
                         }
                     }
+                    NodeKind::Scene3d => {
+                        let e = self.scene3d.entry(Scene3dId(self.tree.payload(idx)))?;
+                        match property {
+                            crate::scene3d::PROP_SCENE3D_TIME_SCALE => {
+                                Some(OwnedPropertyValue::Number(e.time_scale))
+                            }
+                            crate::scene3d::PROP_SCENE3D_EXPOSURE => {
+                                Some(OwnedPropertyValue::Number(e.world.borrow().exposure))
+                            }
+                            crate::scene3d::PROP_SCENE3D_RESOLUTION_SCALE => {
+                                Some(OwnedPropertyValue::Number(e.resolution_scale))
+                            }
+                            _ => None,
+                        }
+                    }
+                    NodeKind::ScriptInput if property == crate::script::PROP_CUSTOM_NUMBER_VALUE => {
+                        let slot_id = self.tree.payload(idx);
+                        let parent = self.tree.parent(idx);
+                        let val = if parent.is_some() && self.tree.kind(parent) == NodeKind::Scene3d {
+                            self.scene3d.input_slot_value(slot_id)
+                        } else {
+                            self.scripts.input_slot_value(slot_id)
+                        };
+                        match val {
+                            Some(ScriptInputValue::Number(v)) => {
+                                Some(OwnedPropertyValue::Number(*v as f32))
+                            }
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 }
             }
@@ -4142,6 +4197,17 @@ impl Scene {
             outcome.presentation_drag = Some(pd);
             self.pending_presentation_drags.push(pd);
         }
+        if self.scrolls.has_pending_drag_releases()
+            && self.scrolls.begin_pending_drag_releases(
+                &mut self.tree,
+                &self.layout,
+                &mut self.transforms,
+                &self.motions,
+                self.reduce_motion,
+            )
+        {
+            self.revision = self.revision.saturating_add(1);
+        }
         outcome
     }
 
@@ -4438,6 +4504,17 @@ impl Scene {
             self.pending_presentation_drags.push(pd);
         }
         self.drain_scroll_snaps_into_pending();
+        if self.scrolls.has_pending_drag_releases()
+            && self.scrolls.begin_pending_drag_releases(
+                &mut self.tree,
+                &self.layout,
+                &mut self.transforms,
+                &self.motions,
+                self.reduce_motion,
+            )
+        {
+            self.revision = self.revision.saturating_add(1);
+        }
         self.scene3d.clear_pointer_history(pointer_id);
         self.scripts.clear_pointer_history(pointer_id);
         outcome
@@ -4461,6 +4538,17 @@ impl Scene {
             pd.object = self.object_ref_for_node(pd.node);
             outcome.presentation_drag = Some(pd);
             self.pending_presentation_drags.push(pd);
+        }
+        if self.scrolls.has_pending_drag_releases()
+            && self.scrolls.begin_pending_drag_releases(
+                &mut self.tree,
+                &self.layout,
+                &mut self.transforms,
+                &self.motions,
+                self.reduce_motion,
+            )
+        {
+            self.revision = self.revision.saturating_add(1);
         }
         outcome
     }
@@ -4511,6 +4599,17 @@ impl Scene {
             pd.object = self.object_ref_for_node(pd.node);
             outcome.presentation_drag = Some(pd);
             self.pending_presentation_drags.push(pd);
+        }
+        if self.scrolls.has_pending_drag_releases()
+            && self.scrolls.begin_pending_drag_releases(
+                &mut self.tree,
+                &self.layout,
+                &mut self.transforms,
+                &self.motions,
+                self.reduce_motion,
+            )
+        {
+            self.revision = self.revision.saturating_add(1);
         }
         outcome
     }
@@ -7002,6 +7101,17 @@ impl Scene {
         let mut scroll =
             self.scrolls
                 .sync_and_advance(dt, &mut self.tree, &self.layout, &mut self.transforms);
+        if scroll.offsets_applied > 0 {
+            let drag_owners: Vec<NodeIdx> = self.scrolls.live_drag_source_owners().collect();
+            for owner in drag_owners {
+                if self.tree.is_idx_alive(owner)
+                    && self.tree.kind(owner) == NodeKind::Box
+                    && owner != NodeIdx::ROOT
+                {
+                    self.sync_box_stacking_ctx(owner, BoxId(self.tree.payload(owner)));
+                }
+            }
+        }
         let video = self.videos.advance(dt, &self.tree);
         self.instantiate_pending_canvas_scripts_with_layout();
         self.scripts.sync_interactive_flags(&mut self.tree);
@@ -9512,7 +9622,15 @@ impl Scene {
                     self.scrolls.retire_physics_node(r_idx);
                 }
                 NodeKind::DraggableConstraint => {
-                    self.scrolls.retire_drag(DragId(self.tree.payload(r_idx)));
+                    if let Some(owner) = self.scrolls.retire_drag(DragId(self.tree.payload(r_idx)))
+                        && self.tree.is_idx_alive(owner)
+                        && self.transforms.set_drag_offset(owner, 0.0, 0.0)
+                    {
+                        self.tree.mark_dirty(owner, DirtyBits::LOCAL_TRANSFORM);
+                        if r_idx == idx {
+                            resync_parent_ctx = true;
+                        }
+                    }
                 }
                 NodeKind::TextInput => {
                     self.input
@@ -19474,13 +19592,22 @@ mod tests {
         assert_eq!(rep1.presses[0].object, Some(ObjectRef::Id(1)));
         assert!(rep1.swipes.is_empty());
 
-        // 2. Drag +40pt (< 64pt threshold) and lift -> no swipe, no press.
+        // 2. Drag +40pt (< 64pt threshold) and lift -> no swipe, no press; springs back across frames.
         scene.pointer_down(50.0, 50.0);
         scene.pointer_move(90.0, 50.0, 0.016);
+        let during = scene.step(0.016);
+        assert!(during.swipes.is_empty());
+        assert!((scene.transforms.world(box_idx)[4] - 40.0).abs() < 1e-3);
         scene.pointer_up(90.0, 50.0);
         let rep2 = scene.step(0.016);
         assert!(rep2.presses.is_empty());
         assert!(rep2.swipes.is_empty());
+        assert!(rep2.owes_time, "spring-back should owe frames after lift");
+        // Settle spring-back back to rest before next gesture.
+        for _ in 0..40 {
+            scene.step(0.016);
+        }
+        assert!(scene.transforms.world(box_idx)[4].abs() < 1e-2);
 
         // 3. Drag +84pt (>= 64pt on armed +X side): presented = 64 + 0.2*(84-64) = 68.0 -> Right swipe!
         scene.pointer_down(50.0, 50.0);
@@ -19491,6 +19618,9 @@ mod tests {
         assert_eq!(rep3.swipes[0].node, box_idx);
         assert_eq!(rep3.swipes[0].direction, SwipeDirection::Right);
         assert!((rep3.swipes[0].displacement - 68.0).abs() < 1e-3);
+        for _ in 0..40 {
+            scene.step(0.016);
+        }
 
         // 4. Drag -80pt on UNARMED -X side -> no swipe.
         scene.pointer_down(150.0, 50.0);
@@ -19498,6 +19628,289 @@ mod tests {
         scene.pointer_up(70.0, 50.0);
         let rep4 = scene.step(0.016);
         assert!(rep4.swipes.is_empty());
+    }
+
+    #[test]
+    fn drag_source_live_additive_transform_spring_back_recatch_fling_and_reduce_motion() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_FOLLOW_AXIS, PROP_FOLLOW_RANGE_END,
+            PROP_FOLLOW_RANGE_START, PROP_FOLLOW_RANGE_UNIT, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME,
+            PROP_KEYFRAME_INTERP_TYPE, TYPE_ANIMATION_FOLLOW, TYPE_KEYED_OBJECT,
+            TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::scroll::{
+            PROP_DRAG_SOURCE_ARMED_NEG, PROP_DRAG_SOURCE_ARMED_POS, PROP_DRAG_SOURCE_AXIS,
+            PROP_DRAG_SOURCE_TRAVEL, SwipeDirection, TYPE_DRAG_SOURCE,
+        };
+
+        let mut scene = Scene::with_size(400.0, 300.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            // Authored `translate=(25, 10)` that MUST NOT be clobbered by DragSource!
+            .set_number(ObjectRef::Id(1), PROP_NODE_X, 25.0)
+            .set_number(ObjectRef::Id(1), PROP_NODE_Y, 10.0)
+            .create(3, TYPE_DRAG_SOURCE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_SOURCE_AXIS, 1)
+            .set_bool(ObjectRef::Id(3), PROP_DRAG_SOURCE_ARMED_POS, true)
+            .set_bool(ObjectRef::Id(3), PROP_DRAG_SOURCE_ARMED_NEG, true)
+            .set_number(ObjectRef::Id(3), PROP_DRAG_SOURCE_TRAVEL, 64.0)
+            // Follower box whose opacity follows DragSource `0..64` -> `0.2..1.0`.
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 50.0)
+            .create(20, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_DURATION, 60)
+            .create(21, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), PROP_FOLLOW_AXIS, 1)
+            .set_unsigned(ObjectRef::Id(21), PROP_FOLLOW_RANGE_UNIT, 0)
+            .set_number(ObjectRef::Id(21), PROP_FOLLOW_RANGE_START, 0.0)
+            .set_number(ObjectRef::Id(21), PROP_FOLLOW_RANGE_END, 64.0)
+            .create(22, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(22), PROP_KEYED_OBJECT_ID, 0)
+            .create(23, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(23), PROP_KEYED_PROPERTY_KEY, u32::from(PROP_OPACITY))
+            .create(24, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(23)), None)
+            .set_unsigned(ObjectRef::Id(24), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(24), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(24), PROP_KEYFRAME_DOUBLE_VALUE, 0.2)
+            .create(25, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(23)), None)
+            .set_unsigned(ObjectRef::Id(25), PROP_KEYFRAME_FRAME, 60)
+            .set_unsigned(ObjectRef::Id(25), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(25), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .play_follow(
+                30,
+                Some(ObjectRef::Id(3)),
+                ObjectRef::Id(20),
+                &[Some(ObjectRef::Id(10))],
+            );
+        scene.apply_command_buffer(&b.finish()).expect("scene");
+        let _ = scene.step(0.0);
+
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
+        let follower_idx = scene.resolve_ref(ObjectRef::Id(10)).expect("follower");
+
+        // 1. Live additive drag composes cleanly with authored translate=(25, 10).
+        assert!((scene.transforms.world(box_idx)[4] - 25.0).abs() < 1e-3);
+        let down1 = scene.pointer_down(100.0, 50.0);
+        let move1 = scene.pointer_move(132.0, 50.0, 0.016);
+        let _ = scene.step(0.016);
+        assert!(
+            (scene.transforms.x[box_idx.as_usize()] - 25.0).abs() < 1e-3,
+            "authored translate.x must NEVER be clobbered"
+        );
+        assert!(
+            (scene.transforms.drag_offset(box_idx).0 - 32.0).abs() < 1e-3,
+            "drag_x should equal +32pt (got {:?}, down={:?}, move={:?}, world={:?})",
+            scene.transforms.drag_offset(box_idx),
+            down1,
+            move1,
+            scene.transforms.world(box_idx),
+        );
+        assert!(
+            (scene.transforms.world(box_idx)[4] - 57.0).abs() < 1e-3,
+            "world.x should equal authored 25 + drag 32 = 57"
+        );
+        assert!(
+            (scene.transforms.effective_opacity(follower_idx) - 0.6).abs() < 0.02,
+            "follower opacity at +32/64 should be 0.6"
+        );
+
+        // 2. Lift -> analytical IVP spring-back animates both card & follower in lockstep.
+        scene.pointer_up(132.0, 50.0);
+        let r1 = scene.step(0.016);
+        assert!(r1.owes_time, "spring-back owes time");
+        let mid_x = scene.transforms.drag_offset(box_idx).0;
+        let mid_op = scene.transforms.effective_opacity(follower_idx);
+        assert!(mid_x > 1.0 && mid_x < 32.0, "card mid-spring-back: {mid_x}");
+        let expected_op = 0.2 + 0.8 * (mid_x / 64.0).clamp(0.0, 1.0);
+        assert!(
+            (mid_op - expected_op).abs() < 0.02,
+            "follower springs back in lockstep: got {mid_op}, expected {expected_op}"
+        );
+
+        // 3. Mid-flight re-catch past rubber-band knee: zero visual jump!
+        // First settle, then drag past 64pt knee (+104pt raw -> 64 + 0.2*40 = 72pt presented),
+        // release for 1 frame so it is still past 64pt, re-catch and drag +10pt more.
+        for _ in 0..40 {
+            scene.step(0.016);
+        }
+        assert!(scene.transforms.drag_offset(box_idx).0.abs() < 1e-3);
+        scene.pointer_down(100.0, 50.0);
+        scene.pointer_move(204.0, 50.0, 0.016);
+        let _ = scene.step(0.016);
+        assert!((scene.transforms.drag_offset(box_idx).0 - 72.0).abs() < 1e-3);
+        scene.pointer_up(204.0, 50.0);
+        let _ = scene.step(0.008); // still past 64pt knee!
+        let before_catch = scene.transforms.drag_offset(box_idx).0;
+        assert!(before_catch > 64.0, "still past knee before re-catch: {before_catch}");
+        let catch_x = 100.0 + before_catch;
+        scene.pointer_down(catch_x, 50.0);
+        let _ = scene.step(0.016);
+        assert!(
+            (scene.transforms.drag_offset(box_idx).0 - before_catch).abs() < 1e-3,
+            "re-catching mid-flight must freeze without jumping"
+        );
+        // Dragging +10pt raw further past the knee adds 0.2 * 10 = +2.0pt smoothly!
+        scene.pointer_move(catch_x + 10.0, 50.0, 0.016);
+        let _ = scene.step(0.016);
+        assert!(
+            (scene.transforms.drag_offset(box_idx).0 - (before_catch + 2.0)).abs() < 0.1,
+            "continuing past knee after re-catch must invert resistance cleanly: got {}, expected {}",
+            scene.transforms.drag_offset(box_idx).0,
+            before_catch + 2.0
+        );
+        scene.pointer_up(catch_x + 10.0, 50.0);
+        for _ in 0..45 {
+            scene.step(0.016);
+        }
+        assert!(scene.transforms.drag_offset(box_idx).0.abs() < 1e-2);
+
+        // 4. Velocity fling commit: brisk flick (+15pt then +15pt in 16ms each -> ~937 pt/s)
+        // commits Right even though raw_delta = 30pt < 64pt!
+        scene.pointer_down(100.0, 50.0);
+        scene.pointer_move(115.0, 50.0, 0.016);
+        scene.pointer_move(130.0, 50.0, 0.016);
+        scene.pointer_up(130.0, 50.0);
+        let fling_rep = scene.step(0.016);
+        assert_eq!(fling_rep.swipes.len(), 1, "brisk flick < 64pt must commit via velocity");
+        assert_eq!(fling_rep.swipes[0].direction, SwipeDirection::Right);
+        // Velocity-seeded spring-back: positive release velocity should briefly carry momentum
+        // forward past 30pt on a short step before reversing toward 0!
+        // Let's verify on a clean non-committed forward flick (below fling threshold ~300pt/s).
+        for _ in 0..45 {
+            scene.step(0.016);
+        }
+        scene.pointer_down(100.0, 50.0);
+        scene.pointer_move(105.0, 50.0, 0.016);
+        scene.pointer_move(110.0, 50.0, 0.016); // +10pt at ~312 pt/s (< 450 fling)
+        let _ = scene.step(0.016);
+        scene.pointer_up(110.0, 50.0);
+        let _ = scene.step(0.008);
+        assert!(
+            scene.transforms.drag_offset(box_idx).0 > 10.0,
+            "velocity-seeded IVP spring must preserve forward release momentum briefly: {}",
+            scene.transforms.drag_offset(box_idx).0
+        );
+        for _ in 0..45 {
+            scene.step(0.016);
+        }
+
+        // 5. Pull-back cancel: drag past 64pt (+102pt), then pull back across 3 frames (-12pt each
+        // in 16ms -> -750 pt/s) while still at +66pt (>= 64pt) -> must NOT commit!
+        scene.pointer_down(100.0, 50.0);
+        scene.pointer_move(151.0, 50.0, 0.016);
+        scene.pointer_move(202.0, 50.0, 0.016);
+        scene.pointer_move(190.0, 50.0, 0.016);
+        scene.pointer_move(178.0, 50.0, 0.016);
+        scene.pointer_move(166.0, 50.0, 0.016);
+        scene.pointer_up(166.0, 50.0);
+        let pullback_rep = scene.step(0.016);
+        assert!(
+            pullback_rep.swipes.is_empty(),
+            "strong pull-back >= 150pt/s must cancel distance commit"
+        );
+        for _ in 0..45 {
+            scene.step(0.016);
+        }
+
+        // 6. Reduce Motion lands spring-back immediately with zero owes_time.
+        scene.set_reduce_motion(true);
+        scene.pointer_down(100.0, 50.0);
+        scene.pointer_move(135.0, 50.0, 0.016);
+        let _ = scene.step(0.016);
+        assert!((scene.transforms.drag_offset(box_idx).0 - 35.0).abs() < 1e-3);
+        scene.pointer_up(135.0, 50.0);
+        let rm_rep = scene.step(0.016);
+        assert!(!rm_rep.owes_time, "reduce_motion must settle spring-back immediately");
+        assert!(scene.transforms.drag_offset(box_idx).0.abs() < 1e-3);
+        assert!((scene.transforms.world(box_idx)[4] - 25.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn drag_source_throw_mode_unbounded_cross_axis_and_velocity_fly_off() {
+        use crate::scroll::{
+            PROP_DRAG_SOURCE_ARMED_NEG, PROP_DRAG_SOURCE_ARMED_POS, PROP_DRAG_SOURCE_AXIS,
+            PROP_DRAG_SOURCE_CROSS_AXIS, PROP_DRAG_SOURCE_MODE, PROP_DRAG_SOURCE_THRESHOLD,
+            PROP_DRAG_SOURCE_TRAVEL, SwipeDirection, TYPE_DRAG_SOURCE,
+        };
+
+        let mut scene = Scene::with_size(400.0, 700.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 280.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 360.0)
+            .create(3, TYPE_DRAG_SOURCE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_SOURCE_AXIS, 1)
+            .set_bool(ObjectRef::Id(3), PROP_DRAG_SOURCE_ARMED_POS, true)
+            .set_bool(ObjectRef::Id(3), PROP_DRAG_SOURCE_ARMED_NEG, true)
+            .set_number(ObjectRef::Id(3), PROP_DRAG_SOURCE_TRAVEL, 110.0)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_SOURCE_MODE, 1) // Throw
+            .set_number(ObjectRef::Id(3), PROP_DRAG_SOURCE_THRESHOLD, 110.0)
+            .set_number(ObjectRef::Id(3), PROP_DRAG_SOURCE_CROSS_AXIS, 0.35);
+        scene.apply_command_buffer(&b.finish()).expect("throw card");
+        let _ = scene.step(0.0);
+
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
+
+        // 1. Unbounded 1:1 tracking past 64pt AND cross-axis tracking at 0.35x.
+        scene.pointer_down(140.0, 200.0);
+        scene.pointer_move(230.0, 240.0, 0.016); // +90pt X (< 110 threshold!), +40pt Y -> +14pt cross
+        let _ = scene.step(0.016);
+        let (dx, dy) = scene.transforms.drag_offset(box_idx);
+        assert!((dx - 90.0).abs() < 1e-3, "throw mode is 1:1 past 64pt: {dx}");
+        assert!((dy - 14.0).abs() < 1e-3, "cross-axis tracks at 0.35x: {dy}");
+
+        // Release at +90pt (< 110pt custom threshold, single move so v=0) -> no commit, springs back!
+        scene.pointer_up(230.0, 240.0);
+        let cancel_rep = scene.step(0.016);
+        assert!(cancel_rep.swipes.is_empty(), "90pt < 110pt custom threshold must not commit");
+        assert!(cancel_rep.owes_time, "cancelled throw card springs back");
+        for _ in 0..45 {
+            scene.step(0.016);
+        }
+        let (rx, ry) = scene.transforms.drag_offset(box_idx);
+        assert!(rx.abs() < 1e-2 && ry.abs() < 1e-2, "both axes spring back to rest: ({rx}, {ry})");
+
+        // 2. Drag +150pt (>= 110pt threshold) and release -> commits Right & flies off-screen along velocity!
+        scene.pointer_down(140.0, 200.0);
+        scene.pointer_move(210.0, 210.0, 0.016);
+        scene.pointer_move(290.0, 220.0, 0.016); // +150pt X, moving fast right
+        let _ = scene.step(0.016);
+        assert!((scene.transforms.drag_offset(box_idx).0 - 150.0).abs() < 1e-3);
+        scene.pointer_up(290.0, 220.0);
+        let commit_rep = scene.step(0.032);
+        assert_eq!(commit_rep.swipes.len(), 1);
+        assert_eq!(commit_rep.swipes[0].direction, SwipeDirection::Right);
+        assert!(commit_rep.owes_time, "committed throw card flies off across frames");
+        let mid_fly = scene.transforms.drag_offset(box_idx).0;
+        assert!(
+            mid_fly > 180.0,
+            "throw fly-off must continue outward past 150pt release point: {mid_fly}"
+        );
+
+        // Once fly-off completes on a non-leaving mounted card, it settles cleanly back to (0, 0).
+        for _ in 0..30 {
+            scene.step(0.016);
+        }
+        assert!(scene.transforms.drag_offset(box_idx).0.abs() < 1e-3);
     }
 
     #[test]

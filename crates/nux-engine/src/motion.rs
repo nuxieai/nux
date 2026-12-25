@@ -1637,6 +1637,29 @@ impl MotionTable {
                 .contains_key(&Self::prop_spec_key(target, property))
     }
 
+    /// Look up the highest-priority live `PropertyTransition` spec and its resolved
+    /// interpolator watching `(target, property)`, without starting a transition.
+    pub fn lookup_property_transition(
+        &self,
+        target: NodeIdx,
+        property: u16,
+    ) -> Option<(&PropertyTransitionSpec, Option<InterpolatorDef>)> {
+        if property == 0 || self.prop_spec_index.is_empty() {
+            return None;
+        }
+        let spec_id = self
+            .prop_spec_index
+            .get(&Self::prop_spec_key(target, property))?
+            .iter()
+            .copied()
+            .max()?;
+        let spec = self.prop_specs.get(spec_id as usize).filter(|s| s.alive)?;
+        let interp = spec
+            .interp_idx
+            .and_then(|i| self.interpolators.get(i as usize).copied());
+        Some((spec, interp))
+    }
+
     pub fn retire_property_transition(&mut self, id: u32) {
         let retired = if let Some(spec) = self.prop_specs.get_mut(id as usize)
             && spec.alive

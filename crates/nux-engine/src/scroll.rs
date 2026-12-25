@@ -11,6 +11,10 @@ use nux_kernels::math::mat2d::Mat2D;
 
 use crate::id::{BoxId, DragId, NodeIdx, ObjectRef, ScrollId};
 use crate::layout::LayoutTable;
+use crate::motion::{
+    InterpolatorDef, MotionTable, spring_eval_ivp, spring_ivp_rest_time, spring_params_from_bounce,
+    spring_params_from_physics,
+};
 use crate::nxcb::BorrowedValue;
 use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
@@ -69,11 +73,40 @@ pub const PROP_DRAG_SOURCE_AXIS: u16 = 60044;
 pub const PROP_DRAG_SOURCE_ARMED_POS: u16 = 60045;
 pub const PROP_DRAG_SOURCE_ARMED_NEG: u16 = 60046;
 pub const PROP_DRAG_SOURCE_TRAVEL: u16 = 60047;
+/// Drag behavior mode on `DragSource` (`0` = tug/rubber-band, `1` = throw).
+pub const PROP_DRAG_SOURCE_MODE: u16 = 60057;
+/// Custom swipe commit threshold in points on `DragSource` (`0` = default 64pt).
+pub const PROP_DRAG_SOURCE_THRESHOLD: u16 = 60058;
+/// Cross-axis finger tracking multiplier in `0..=1` on `DragSource`.
+pub const PROP_DRAG_SOURCE_CROSS_AXIS: u16 = 60059;
 
 /// Distance in points at which `DragSource` resistance begins and lift commits a swipe.
 pub const SWIPE_THRESHOLD_POINTS: f32 = 64.0;
 /// Fraction of finger movement applied past `SWIPE_THRESHOLD_POINTS`.
 pub const SWIPE_PAST_RESISTANCE: f32 = 0.2;
+/// Minimum release velocity in `pt/s` along the drag axis to commit a swipe via velocity fling.
+pub const SWIPE_FLING_MIN_VELOCITY_PT_S: f32 = 450.0;
+/// Lookahead duration in seconds used to project release velocity for swipe fling commits.
+pub const SWIPE_FLING_PROJECTION_S: f32 = 0.15;
+/// Reverse velocity in `pt/s` strong enough to cancel a distance-threshold commit on lift.
+pub const SWIPE_PULLBACK_CANCEL_VELOCITY_PT_S: f32 = 150.0;
+/// Default cross-axis finger tracking multiplier in `DragMode::Throw`.
+pub const DEFAULT_THROW_CROSS_AXIS: f32 = 0.35;
+/// Default analytical IVP spring duration (seconds) when no `PropertyTransition` is attached.
+const DEFAULT_DRAG_SPRING_DURATION_S: f64 = 0.32;
+/// Default analytical IVP spring bounce when no `PropertyTransition` is attached.
+const DEFAULT_DRAG_SPRING_BOUNCE: f64 = 0.12;
+/// Minimum outward velocity (`pt/s`) for committed `DragMode::Throw` fly-off.
+const MIN_FLY_OFF_SPEED_PT_S: f64 = 1200.0;
+/// Velocity clamp (`pt/s`) for spring-back IVP injection.
+const MAX_SPRING_BACK_VELOCITY_PT_S: f64 = 4000.0;
+/// Velocity clamp (`pt/s`) for throw fly-off continuation.
+const MAX_FLY_OFF_VELOCITY_PT_S: f64 = 6000.0;
+/// Presented displacement threshold (points) for catching a box mid-spring-back.
+const DRAG_CATCH_RETURN_THRESHOLD_PT: f32 = 0.5;
+/// `NodeBase::xPropertyKey` (`13`) and `NodeBase::yPropertyKey` (`14`).
+const PROP_NODE_X_KEY: u16 = 13;
+const PROP_NODE_Y_KEY: u16 = 14;
 /// Stillness window in seconds before pointer lift that zeros release velocity
 /// (matches Android `VelocityTracker` 40 ms assume-stopped horizon).
 pub const LIFT_STILL_S: f32 = 0.04;
@@ -1468,11 +1501,55 @@ pub struct SwipeReport {
     pub displacement: f32,
 }
 
+/// Drag behavior mode for `DragSource` (type 60007).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DragMode {
+    /// Default tug mode: 1:1 up to threshold, `0.2x` rubber-band past threshold,
+    /// springs back to rest on lift.
+    #[default]
+    Tug = 0,
+    /// Card-throw mode: 1:1 unbounded finger tracking with gentle cross-axis
+    /// freedom and velocity-continued fly-off on commit.
+    Throw = 1,
+}
+
+impl DragMode {
+    #[inline]
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Throw,
+            _ => Self::Tug,
+        }
+    }
+}
+
 /// Presented displacement for raw finger delta `delta` along a `DragSource` axis:
 /// 1:1 up to 64 points, then 0.2x past 64 points.
 #[inline]
 pub fn held_displacement(delta: f32) -> f32 {
-    rubberband_displacement(0.0, delta, SWIPE_THRESHOLD_POINTS, SWIPE_PAST_RESISTANCE)
+    held_displacement_with_threshold(delta, SWIPE_THRESHOLD_POINTS)
+}
+
+/// Presented displacement for raw finger delta `delta` with custom resistance
+/// knee `threshold`: 1:1 up to `threshold`, then `0.2x` past `threshold`.
+#[inline]
+pub fn held_displacement_with_threshold(delta: f32, threshold: f32) -> f32 {
+    rubberband_displacement(0.0, delta, threshold, SWIPE_PAST_RESISTANCE)
+}
+
+/// Invert [`held_displacement_with_threshold`] so catching a moving element
+/// mid-spring-back continues smoothly from its live presented displacement
+/// without jumping, even past `threshold`.
+#[inline]
+pub fn invert_held_displacement_with_threshold(presented: f32, threshold: f32) -> f32 {
+    let k = threshold.max(0.0);
+    let mag = presented.abs();
+    if mag <= k {
+        presented
+    } else {
+        presented.signum() * (k + (mag - k) / SWIPE_PAST_RESISTANCE)
+    }
 }
 
 /// Inverse-resistance rubberband displacement when re-catching a moving element
@@ -2684,6 +2761,53 @@ impl ScrollEntry {
     }
 }
 
+/// Post-release animation running on a `DragSource`.
+#[derive(Clone, Copy, Debug)]
+pub enum DragAnim {
+    None,
+    /// Analytical 3-regime IVP damped harmonic oscillator spring-back to `(0, 0)`
+    /// seeded with actual release velocity.
+    SpringBackIvp {
+        omega0: f64,
+        zeta: f64,
+        x0: f64,
+        vx0: f64,
+        y0: f64,
+        vy0: f64,
+        elapsed: f64,
+        rest_time: f64,
+        reducible: bool,
+    },
+    /// Authored non-spring `PropertyTransition` curve returning to `(0, 0)`.
+    SpringBackTimed {
+        start_x: f32,
+        start_y: f32,
+        elapsed: f32,
+        duration: f32,
+        interp: Option<InterpolatorDef>,
+        reducible: bool,
+    },
+    /// Velocity-continued off-screen fly-off for a committed `DragMode::Throw` swipe.
+    FlyOff {
+        start_x: f64,
+        start_y: f64,
+        vx: f64,
+        vy: f64,
+        elapsed: f64,
+        duration: f64,
+    },
+}
+
+/// Pending release queued by `InputTable::pointer_up`/`pointer_cancel` so `Scene`
+/// can resolve `PropertyTransition` specs, viewport extents, and `reduce_motion`
+/// immediately after pointer lift.
+#[derive(Clone, Copy, Debug)]
+pub struct DragReleasePending {
+    pub committed_dir: Option<SwipeDirection>,
+    pub vx_raw: f64,
+    pub vy_raw: f64,
+}
+
 pub struct DragEntry {
     pub alive: bool,
     pub node: NodeIdx,
@@ -2698,43 +2822,216 @@ pub struct DragEntry {
     pub axis: u8,
     pub armed_positive: bool,
     pub armed_negative: bool,
+    pub mode: DragMode,
+    /// Custom commit threshold in points (`<= 0` uses `SWIPE_THRESHOLD_POINTS`).
+    pub threshold: f32,
+    /// Cross-axis tracking multiplier in `0..=1` (used when `cross_axis_explicit` is true).
+    pub cross_axis: f32,
+    pub cross_axis_explicit: bool,
     pub raw_delta: f32,
     pub presented: f32,
+    /// Inverted raw delta captured when catching a moving box mid-spring-back.
+    pub catch_raw_delta: f32,
+    /// Cross-axis offset captured when catching a moving box mid-spring-back.
+    pub catch_cross_offset: f32,
+    pub caught_in_flight: bool,
+    pub vel_estimator: VelocityEstimator,
+    pub impulse_tracker: ImpulseVelocityTracker,
+    pub vel_samples: u32,
+    pub moved_this_frame: bool,
+    pub anim: DragAnim,
+    pub pending_release: Option<DragReleasePending>,
 }
 
 impl DragEntry {
-    /// Evaluate whether releasing this `DragSource` commits a 64pt swipe.
+    /// Effective swipe commit threshold in points (default `64.0`).
+    #[inline]
+    pub fn effective_threshold(&self) -> f32 {
+        if self.threshold.is_finite() && self.threshold > 0.0 {
+            self.threshold
+        } else {
+            SWIPE_THRESHOLD_POINTS
+        }
+    }
+
+    /// Effective cross-axis tracking multiplier in `0..=1`: `0.0` in `Tug` mode
+    /// and `0.35` in `Throw` mode unless explicitly overridden.
+    #[inline]
+    pub fn effective_cross_axis(&self) -> f32 {
+        if self.cross_axis_explicit {
+            self.cross_axis.clamp(0.0, 1.0)
+        } else if self.mode == DragMode::Throw {
+            DEFAULT_THROW_CROSS_AXIS
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether a post-release spring-back or fly-off animation is currently running.
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        !matches!(self.anim, DragAnim::None)
+    }
+
+    /// Whether a committed `Throw` fly-off is currently in progress.
+    #[inline]
+    pub fn is_flying_off(&self) -> bool {
+        matches!(self.anim, DragAnim::FlyOff { .. })
+    }
+
+    /// Whether initial movement `axis_delta` along this source's axis should
+    /// engage a drag: either toward an armed direction or returning toward rest
+    /// from an already-displaced armed side.
+    #[inline]
+    pub fn accepts_drag_start(&self, axis_delta: f32) -> bool {
+        if !self.is_drag_source {
+            return true;
+        }
+        let toward_pos = axis_delta > 0.0;
+        let toward_neg = axis_delta < 0.0;
+        let pos_ok = self.armed_positive
+            && (toward_pos || (self.presented > DRAG_CATCH_RETURN_THRESHOLD_PT && toward_neg));
+        let neg_ok = self.armed_negative
+            && (toward_neg || (self.presented < -DRAG_CATCH_RETURN_THRESHOLD_PT && toward_pos));
+        pos_ok || neg_ok
+    }
+
+    /// Map a raw finger displacement along the drag axis to visual presented displacement.
+    #[inline]
+    pub fn presented_from_raw(&self, raw_delta: f32) -> f32 {
+        let on_unarmed =
+            (raw_delta > 0.0 && !self.armed_positive) || (raw_delta < 0.0 && !self.armed_negative);
+        if on_unarmed {
+            return raw_delta * SWIPE_PAST_RESISTANCE;
+        }
+        match self.mode {
+            DragMode::Tug => held_displacement_with_threshold(raw_delta, self.effective_threshold()),
+            DragMode::Throw => raw_delta,
+        }
+    }
+
+    /// Invert [`Self::presented_from_raw`] so catching a box mid-spring-back
+    /// continues seamlessly without jumping.
+    #[inline]
+    pub fn raw_from_presented(&self, presented: f32) -> f32 {
+        let on_unarmed =
+            (presented > 0.0 && !self.armed_positive) || (presented < 0.0 && !self.armed_negative);
+        if on_unarmed {
+            return presented / SWIPE_PAST_RESISTANCE;
+        }
+        match self.mode {
+            DragMode::Tug => {
+                invert_held_displacement_with_threshold(presented, self.effective_threshold())
+            }
+            DragMode::Throw => presented,
+        }
+    }
+
+    /// Current cross-axis visual offset (`offset_y` on X axis, `offset_x` on Y axis).
+    #[inline]
+    pub fn cross_offset(&self) -> f32 {
+        if self.axis == 1 {
+            self.offset_y
+        } else {
+            self.offset_x
+        }
+    }
+
+    /// Compute raw release velocity `(vx_pt_s, vy_pt_s)` in points/second using
+    /// the active platform's velocity tracker. Requires at least two movement
+    /// samples so synthetic single-step jumps never synthesize spurious flings.
+    pub fn release_velocity(&self, platform: ScrollPlatform, release_idle_dt: f32) -> (f64, f64) {
+        if self.vel_samples < 2 {
+            return (0.0, 0.0);
+        }
+        let idle = f64::from(release_idle_dt.max(0.0));
+        if platform == ScrollPlatform::Android {
+            self.impulse_tracker.release_velocity(idle)
+        } else {
+            let (vx_ms, vy_ms, _) = self.vel_estimator.release_velocity(false, idle);
+            (vx_ms * 1000.0, vy_ms * 1000.0)
+        }
+    }
+
+    /// Evaluate whether releasing this `DragSource` commits a swipe given zero release velocity.
     pub fn evaluate_swipe_on_release(&self) -> Option<SwipeReport> {
+        self.evaluate_swipe_on_release_with_velocity(0.0)
+    }
+
+    /// Evaluate whether releasing this `DragSource` commits a swipe using distance
+    /// threshold (guarded against strong pullback) or velocity fling projection.
+    pub fn evaluate_swipe_on_release_with_velocity(&self, v_axis_pt_s: f32) -> Option<SwipeReport> {
         if !self.is_drag_source {
             return None;
         }
-        if self.raw_delta >= SWIPE_THRESHOLD_POINTS && self.armed_positive {
-            let direction = if self.axis == 1 {
-                SwipeDirection::Right
-            } else {
-                SwipeDirection::Down
-            };
-            return Some(SwipeReport {
-                node: self.owner_node,
-                object: None,
-                direction,
-                displacement: self.presented,
-            });
+        let threshold = self.effective_threshold();
+        let v = if v_axis_pt_s.is_finite() {
+            v_axis_pt_s
+        } else {
+            0.0
+        };
+        let projected = self.raw_delta + v * SWIPE_FLING_PROJECTION_S;
+
+        if self.armed_positive {
+            let distance_commit =
+                self.raw_delta >= threshold && v > -SWIPE_PULLBACK_CANCEL_VELOCITY_PT_S;
+            let fling_commit = self.raw_delta >= 0.0
+                && v >= SWIPE_FLING_MIN_VELOCITY_PT_S
+                && projected >= threshold;
+            if distance_commit || fling_commit {
+                let direction = if self.axis == 1 {
+                    SwipeDirection::Right
+                } else {
+                    SwipeDirection::Down
+                };
+                return Some(SwipeReport {
+                    node: self.owner_node,
+                    object: None,
+                    direction,
+                    displacement: self.presented,
+                });
+            }
         }
-        if self.raw_delta <= -SWIPE_THRESHOLD_POINTS && self.armed_negative {
-            let direction = if self.axis == 1 {
-                SwipeDirection::Left
-            } else {
-                SwipeDirection::Up
-            };
-            return Some(SwipeReport {
-                node: self.owner_node,
-                object: None,
-                direction,
-                displacement: self.presented,
-            });
+        if self.armed_negative {
+            let distance_commit =
+                self.raw_delta <= -threshold && v < SWIPE_PULLBACK_CANCEL_VELOCITY_PT_S;
+            let fling_commit = self.raw_delta <= 0.0
+                && v <= -SWIPE_FLING_MIN_VELOCITY_PT_S
+                && projected <= -threshold;
+            if distance_commit || fling_commit {
+                let direction = if self.axis == 1 {
+                    SwipeDirection::Left
+                } else {
+                    SwipeDirection::Up
+                };
+                return Some(SwipeReport {
+                    node: self.owner_node,
+                    object: None,
+                    direction,
+                    displacement: self.presented,
+                });
+            }
         }
         None
+    }
+
+    /// Clear live drag offsets and any running spring-back/fly-off animation.
+    #[inline]
+    pub fn reset_live_state(&mut self) {
+        self.active = false;
+        self.offset_x = 0.0;
+        self.offset_y = 0.0;
+        self.raw_delta = 0.0;
+        self.presented = 0.0;
+        self.catch_raw_delta = 0.0;
+        self.catch_cross_offset = 0.0;
+        self.caught_in_flight = false;
+        self.vel_estimator.reset();
+        self.impulse_tracker.reset();
+        self.vel_samples = 0;
+        self.moved_this_frame = false;
+        self.anim = DragAnim::None;
+        self.pending_release = None;
     }
 }
 
@@ -2994,8 +3291,21 @@ impl ScrollTable {
             axis: 0,
             armed_positive: false,
             armed_negative: false,
+            mode: DragMode::Tug,
+            threshold: 0.0,
+            cross_axis: 0.0,
+            cross_axis_explicit: false,
             raw_delta: 0.0,
             presented: 0.0,
+            catch_raw_delta: 0.0,
+            catch_cross_offset: 0.0,
+            caught_in_flight: false,
+            vel_estimator: VelocityEstimator::default(),
+            impulse_tracker: ImpulseVelocityTracker::new(),
+            vel_samples: 0,
+            moved_this_frame: false,
+            anim: DragAnim::None,
+            pending_release: None,
         };
         let id = if let Some(reused) = self.free_drags.pop() {
             if let Some(entry) = self.drags.get_mut(reused.as_usize()) {
@@ -3464,14 +3774,347 @@ impl ScrollTable {
         }
     }
 
-    pub fn retire_drag(&mut self, id: DragId) {
+    /// Retire a drag entry and return its former `owner_node` (when `is_drag_source`)
+    /// so the caller can clear any held additive drag offset on `TransformTable`.
+    pub fn retire_drag(&mut self, id: DragId) -> Option<NodeIdx> {
         if let Some(entry) = self.drags.get_mut(id.as_usize())
             && entry.alive
         {
+            let owner = entry.is_drag_source.then_some(entry.owner_node);
             entry.alive = false;
+            entry.reset_live_state();
             self.node_to_drag.remove(&entry.owner_node);
             self.free_drags.push(id);
+            return owner;
         }
+        None
+    }
+
+    /// Whether any live `DragSource` has a pending release waiting to start
+    /// spring-back or fly-off.
+    #[inline]
+    pub fn has_pending_drag_releases(&self) -> bool {
+        self.drags
+            .iter()
+            .any(|d| d.alive && d.is_drag_source && d.pending_release.is_some())
+    }
+
+    /// Start spring-back or fly-off animations for all `DragSource` entries
+    /// released on pointer lift/cancel. Returns `true` if any transform drag
+    /// offset changed immediately (e.g. under `reduce_motion`).
+    pub fn begin_pending_drag_releases(
+        &mut self,
+        tree: &mut TreeTable,
+        layout: &LayoutTable,
+        transforms: &mut TransformTable,
+        motions: &MotionTable,
+        reduce_motion: bool,
+    ) -> bool {
+        let mut immediate_change = false;
+        let root_w = transforms.width.first().copied().unwrap_or(0.0);
+        let root_h = transforms.height.first().copied().unwrap_or(0.0);
+        for d in &mut self.drags {
+            if !d.alive || !d.is_drag_source {
+                continue;
+            }
+            let Some(rel) = d.pending_release.take() else {
+                continue;
+            };
+            d.caught_in_flight = false;
+            d.catch_raw_delta = 0.0;
+            d.catch_cross_offset = 0.0;
+            d.vel_estimator.reset();
+            d.impulse_tracker.reset();
+            d.vel_samples = 0;
+            d.moved_this_frame = false;
+
+            if !tree.is_idx_alive(d.owner_node) {
+                d.reset_live_state();
+                continue;
+            }
+
+            // Committed `DragMode::Throw`: launch velocity-continued fly-off off-screen.
+            if let Some(dir) = rel.committed_dir
+                && d.mode == DragMode::Throw
+            {
+                if reduce_motion {
+                    d.offset_x = 0.0;
+                    d.offset_y = 0.0;
+                    d.presented = 0.0;
+                    d.raw_delta = 0.0;
+                    d.anim = DragAnim::None;
+                    if transforms.set_drag_offset(d.owner_node, 0.0, 0.0) {
+                        tree.mark_dirty(d.owner_node, DirtyBits::LOCAL_TRANSFORM);
+                        immediate_change = true;
+                    }
+                    continue;
+                }
+                let sign = match dir {
+                    SwipeDirection::Right | SwipeDirection::Down => 1.0_f64,
+                    SwipeDirection::Left | SwipeDirection::Up => -1.0_f64,
+                };
+                let (vp_ext, card_ext) = if d.axis == 1 {
+                    let vw = if root_w > 1.0 { f64::from(root_w) } else { 400.0 };
+                    let cw = if tree.kind(d.owner_node).is_layout_box() {
+                        f64::from(layout.solved_rect(BoxId(tree.payload(d.owner_node))).width)
+                    } else {
+                        200.0
+                    };
+                    (vw, cw)
+                } else {
+                    let vh = if root_h > 1.0 { f64::from(root_h) } else { 800.0 };
+                    let ch = if tree.kind(d.owner_node).is_layout_box() {
+                        f64::from(layout.solved_rect(BoxId(tree.payload(d.owner_node))).height)
+                    } else {
+                        200.0
+                    };
+                    (vh, ch)
+                };
+                let start_axis = f64::from(if d.axis == 1 { d.offset_x } else { d.offset_y });
+                let offscreen_dist =
+                    (vp_ext + card_ext * 0.5).max(start_axis.abs() + 240.0);
+                let target_axis = sign * offscreen_dist;
+                let dist_rem = (target_axis - start_axis).abs().max(1.0);
+                let cross_factor = f64::from(d.effective_cross_axis());
+                let (vx_raw, vy_raw) = (
+                    rel.vx_raw.clamp(-MAX_FLY_OFF_VELOCITY_PT_S, MAX_FLY_OFF_VELOCITY_PT_S),
+                    rel.vy_raw.clamp(-MAX_FLY_OFF_VELOCITY_PT_S, MAX_FLY_OFF_VELOCITY_PT_S),
+                );
+                let (vx, vy, v_axis_mag) = if d.axis == 1 {
+                    let v_primary = if sign > 0.0 {
+                        vx_raw.max(MIN_FLY_OFF_SPEED_PT_S)
+                    } else {
+                        vx_raw.min(-MIN_FLY_OFF_SPEED_PT_S)
+                    };
+                    let v_cross = vy_raw * cross_factor;
+                    (v_primary, v_cross, v_primary.abs())
+                } else {
+                    let v_primary = if sign > 0.0 {
+                        vy_raw.max(MIN_FLY_OFF_SPEED_PT_S)
+                    } else {
+                        vy_raw.min(-MIN_FLY_OFF_SPEED_PT_S)
+                    };
+                    let v_cross = vx_raw * cross_factor;
+                    (v_cross, v_primary, v_primary.abs())
+                };
+                let duration = (dist_rem / v_axis_mag.max(MIN_FLY_OFF_SPEED_PT_S)).clamp(0.08, 0.40);
+                d.anim = DragAnim::FlyOff {
+                    start_x: f64::from(d.offset_x),
+                    start_y: f64::from(d.offset_y),
+                    vx,
+                    vy,
+                    elapsed: 0.0,
+                    duration,
+                };
+                continue;
+            }
+
+            // Non-committed release (or committed `Tug` release): spring back to `(0, 0)`.
+            if d.offset_x.abs() < 1e-3 && d.offset_y.abs() < 1e-3 {
+                d.offset_x = 0.0;
+                d.offset_y = 0.0;
+                d.presented = 0.0;
+                d.raw_delta = 0.0;
+                d.anim = DragAnim::None;
+                if transforms.set_drag_offset(d.owner_node, 0.0, 0.0) {
+                    tree.mark_dirty(d.owner_node, DirtyBits::LOCAL_TRANSFORM);
+                    immediate_change = true;
+                }
+                continue;
+            }
+
+            let axis_prop = if d.axis == 1 {
+                PROP_NODE_X_KEY
+            } else {
+                PROP_NODE_Y_KEY
+            };
+            let authored = motions.lookup_property_transition(d.owner_node, axis_prop);
+            let reducible = authored.is_none_or(|(spec, _)| spec.reducible);
+            if reduce_motion && reducible {
+                d.offset_x = 0.0;
+                d.offset_y = 0.0;
+                d.presented = 0.0;
+                d.raw_delta = 0.0;
+                d.anim = DragAnim::None;
+                if transforms.set_drag_offset(d.owner_node, 0.0, 0.0) {
+                    tree.mark_dirty(d.owner_node, DirtyBits::LOCAL_TRANSFORM);
+                    immediate_change = true;
+                }
+                continue;
+            }
+
+            // Compute visual release velocity along both axes, accounting for
+            // rubber-band resistance slope when past threshold in `Tug` mode.
+            let past_knee = d.mode == DragMode::Tug
+                && d.raw_delta.abs() > d.effective_threshold();
+            let primary_slope = if past_knee {
+                f64::from(SWIPE_PAST_RESISTANCE)
+            } else {
+                1.0
+            };
+            let cross_factor = f64::from(d.effective_cross_axis());
+            let (vx0, vy0) = if d.axis == 1 {
+                (
+                    (rel.vx_raw * primary_slope)
+                        .clamp(-MAX_SPRING_BACK_VELOCITY_PT_S, MAX_SPRING_BACK_VELOCITY_PT_S),
+                    (rel.vy_raw * cross_factor)
+                        .clamp(-MAX_SPRING_BACK_VELOCITY_PT_S, MAX_SPRING_BACK_VELOCITY_PT_S),
+                )
+            } else {
+                (
+                    (rel.vx_raw * cross_factor)
+                        .clamp(-MAX_SPRING_BACK_VELOCITY_PT_S, MAX_SPRING_BACK_VELOCITY_PT_S),
+                    (rel.vy_raw * primary_slope)
+                        .clamp(-MAX_SPRING_BACK_VELOCITY_PT_S, MAX_SPRING_BACK_VELOCITY_PT_S),
+                )
+            };
+
+            let x0 = f64::from(d.offset_x);
+            let y0 = f64::from(d.offset_y);
+            match authored {
+                Some((
+                    spec,
+                    Some(InterpolatorDef::Spring {
+                        bounce,
+                        stiffness,
+                        damping,
+                        mass,
+                    }),
+                )) => {
+                    let (w, z) = if stiffness > 0.0 {
+                        spring_params_from_physics(stiffness, damping, mass)
+                    } else {
+                        spring_params_from_bounce(f64::from(spec.duration.max(1e-4)), f64::from(bounce))
+                    };
+                    let rest_x = spring_ivp_rest_time(w, z, x0, vx0);
+                    let rest_y = spring_ivp_rest_time(w, z, y0, vy0);
+                    let rest_time = rest_x.max(rest_y);
+                    if rest_time <= 1e-4 {
+                        d.offset_x = 0.0;
+                        d.offset_y = 0.0;
+                        d.presented = 0.0;
+                        d.raw_delta = 0.0;
+                        d.anim = DragAnim::None;
+                        if transforms.set_drag_offset(d.owner_node, 0.0, 0.0) {
+                            tree.mark_dirty(d.owner_node, DirtyBits::LOCAL_TRANSFORM);
+                            immediate_change = true;
+                        }
+                    } else {
+                        d.anim = DragAnim::SpringBackIvp {
+                            omega0: w,
+                            zeta: z,
+                            x0,
+                            vx0,
+                            y0,
+                            vy0,
+                            elapsed: 0.0,
+                            rest_time,
+                            reducible,
+                        };
+                    }
+                }
+                Some((spec, interp)) => {
+                    let duration = spec.duration.max(0.0);
+                    if duration <= 0.0 {
+                        d.offset_x = 0.0;
+                        d.offset_y = 0.0;
+                        d.presented = 0.0;
+                        d.raw_delta = 0.0;
+                        d.anim = DragAnim::None;
+                        if transforms.set_drag_offset(d.owner_node, 0.0, 0.0) {
+                            tree.mark_dirty(d.owner_node, DirtyBits::LOCAL_TRANSFORM);
+                            immediate_change = true;
+                        }
+                    } else {
+                        d.anim = DragAnim::SpringBackTimed {
+                            start_x: d.offset_x,
+                            start_y: d.offset_y,
+                            elapsed: 0.0,
+                            duration,
+                            interp,
+                            reducible,
+                        };
+                    }
+                }
+                None => {
+                    // No authored `transition="translate ..."`: use crisp analytical IVP spring.
+                    let (w, z) = spring_params_from_bounce(
+                        DEFAULT_DRAG_SPRING_DURATION_S,
+                        DEFAULT_DRAG_SPRING_BOUNCE,
+                    );
+                    let rest_x = spring_ivp_rest_time(w, z, x0, vx0);
+                    let rest_y = spring_ivp_rest_time(w, z, y0, vy0);
+                    let rest_time = rest_x.max(rest_y);
+                    if rest_time <= 1e-4 {
+                        d.offset_x = 0.0;
+                        d.offset_y = 0.0;
+                        d.presented = 0.0;
+                        d.raw_delta = 0.0;
+                        d.anim = DragAnim::None;
+                        if transforms.set_drag_offset(d.owner_node, 0.0, 0.0) {
+                            tree.mark_dirty(d.owner_node, DirtyBits::LOCAL_TRANSFORM);
+                            immediate_change = true;
+                        }
+                    } else {
+                        d.anim = DragAnim::SpringBackIvp {
+                            omega0: w,
+                            zeta: z,
+                            x0,
+                            vx0,
+                            y0,
+                            vy0,
+                            elapsed: 0.0,
+                            rest_time,
+                            reducible: true,
+                        };
+                    }
+                }
+            }
+        }
+        immediate_change
+    }
+
+    /// Land any reducible running `DragSource` spring-back/fly-off immediately
+    /// when Reduce Motion is enabled. Returns `true` if any drag snapped.
+    pub fn snap_reducible_drags(
+        &mut self,
+        tree: &mut TreeTable,
+        transforms: &mut TransformTable,
+    ) -> bool {
+        let mut snapped = false;
+        for d in &mut self.drags {
+            if !d.alive || !d.is_drag_source {
+                continue;
+            }
+            let reducible = match d.anim {
+                DragAnim::None => false,
+                DragAnim::SpringBackIvp { reducible, .. }
+                | DragAnim::SpringBackTimed { reducible, .. } => reducible,
+                DragAnim::FlyOff { .. } => true,
+            };
+            if reducible {
+                d.offset_x = 0.0;
+                d.offset_y = 0.0;
+                d.presented = 0.0;
+                d.raw_delta = 0.0;
+                d.anim = DragAnim::None;
+                if tree.is_idx_alive(d.owner_node)
+                    && transforms.set_drag_offset(d.owner_node, 0.0, 0.0)
+                {
+                    tree.mark_dirty(d.owner_node, DirtyBits::LOCAL_TRANSFORM);
+                }
+                snapped = true;
+            }
+        }
+        snapped
+    }
+
+    /// Iterate owner nodes of all live `DragSource` entries (for stacking context sync).
+    pub fn live_drag_source_owners(&self) -> impl Iterator<Item = NodeIdx> + '_ {
+        self.drags
+            .iter()
+            .filter(|d| d.alive && d.is_drag_source)
+            .map(|d| d.owner_node)
     }
 
     pub fn set_scroll_property(
@@ -3745,6 +4388,21 @@ impl ScrollTable {
                 entry.armed_negative = b;
                 true
             }
+            (PROP_DRAG_SOURCE_MODE, BorrowedValue::Unsigned(v)) => {
+                entry.mode = DragMode::from_u32(v);
+                true
+            }
+            (PROP_DRAG_SOURCE_THRESHOLD, BorrowedValue::Number(v)) => {
+                entry.threshold = if v.is_finite() && v > 0.0 { v } else { 0.0 };
+                true
+            }
+            (PROP_DRAG_SOURCE_CROSS_AXIS, BorrowedValue::Number(v)) => {
+                if v.is_finite() {
+                    entry.cross_axis = v.clamp(0.0, 1.0);
+                    entry.cross_axis_explicit = true;
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -3846,7 +4504,7 @@ impl ScrollTable {
     ) -> ScrollAdvanceStats {
         let dt_pos = dt.max(0.0);
         self.clock_s += f64::from(dt_pos);
-        if self.scrolls.is_empty() {
+        if self.scrolls.is_empty() && self.drags.is_empty() {
             return ScrollAdvanceStats::default();
         }
         let mut stats = ScrollAdvanceStats::default();
@@ -4711,6 +5369,146 @@ impl ScrollTable {
                 && s.is_moving()
             {
                 stats.owes_time = true;
+            }
+        }
+
+        // Advance `DragSource` spring-back / throw fly-off animations and apply
+        // live additive `(drag_x, drag_y)` offsets to `TransformTable` without
+        // clobbering authored `translate=`.
+        let dt_f64 = f64::from(dt_pos);
+        for d in &mut self.drags {
+            if !d.alive || !d.is_drag_source || !tree.is_idx_alive(d.owner_node) {
+                continue;
+            }
+            let hidden = tree.any_in_ancestry_has_flag(
+                d.owner_node,
+                NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
+            );
+            if hidden {
+                if d.active || d.is_animating() || d.offset_x != 0.0 || d.offset_y != 0.0 {
+                    d.reset_live_state();
+                    if transforms.set_drag_offset(d.owner_node, 0.0, 0.0) {
+                        tree.mark_dirty(d.owner_node, DirtyBits::LOCAL_TRANSFORM);
+                        stats.offsets_applied = stats.offsets_applied.saturating_add(1);
+                    }
+                }
+                continue;
+            }
+            if d.active {
+                if !d.moved_this_frame && dt_pos > 0.0 {
+                    d.vel_estimator.record_idle_frame(dt_f64);
+                    d.impulse_tracker.record_idle_frame(dt_f64);
+                }
+                d.moved_this_frame = false;
+            } else {
+                match &mut d.anim {
+                    DragAnim::None => {}
+                    DragAnim::SpringBackIvp {
+                        omega0,
+                        zeta,
+                        x0,
+                        vx0,
+                        y0,
+                        vy0,
+                        elapsed,
+                        rest_time,
+                        ..
+                    } => {
+                        *elapsed += dt_f64;
+                        if *elapsed >= *rest_time {
+                            d.offset_x = 0.0;
+                            d.offset_y = 0.0;
+                            d.presented = 0.0;
+                            d.raw_delta = 0.0;
+                            d.anim = DragAnim::None;
+                        } else {
+                            let (nx, _) = spring_eval_ivp(*omega0, *zeta, *x0, *vx0, *elapsed);
+                            let (ny, _) = spring_eval_ivp(*omega0, *zeta, *y0, *vy0, *elapsed);
+                            d.offset_x = nx as f32;
+                            d.offset_y = ny as f32;
+                            d.presented = if d.axis == 1 { d.offset_x } else { d.offset_y };
+                            d.raw_delta = d.raw_from_presented(d.presented);
+                            stats.owes_time = true;
+                        }
+                    }
+                    DragAnim::SpringBackTimed {
+                        start_x,
+                        start_y,
+                        elapsed,
+                        duration,
+                        interp,
+                        ..
+                    } => {
+                        *elapsed += dt_pos;
+                        if *elapsed >= *duration || *duration <= 0.0 {
+                            d.offset_x = 0.0;
+                            d.offset_y = 0.0;
+                            d.presented = 0.0;
+                            d.raw_delta = 0.0;
+                            d.anim = DragAnim::None;
+                        } else {
+                            let factor = (*elapsed / *duration).clamp(0.0, 1.0);
+                            let progress = match interp {
+                                Some(i) => i.evaluate(factor, *duration),
+                                None => factor,
+                            };
+                            let rem = 1.0 - progress;
+                            d.offset_x = *start_x * rem;
+                            d.offset_y = *start_y * rem;
+                            d.presented = if d.axis == 1 { d.offset_x } else { d.offset_y };
+                            d.raw_delta = d.raw_from_presented(d.presented);
+                            stats.owes_time = true;
+                        }
+                    }
+                    DragAnim::FlyOff {
+                        start_x,
+                        start_y,
+                        vx,
+                        vy,
+                        elapsed,
+                        duration,
+                    } => {
+                        *elapsed += dt_f64;
+                        let dur = (*duration).max(1e-4);
+                        if *elapsed >= dur {
+                            let leaving =
+                                tree.any_in_ancestry_has_flag(d.owner_node, NodeFlags::LEAVING);
+                            if leaving {
+                                let t = dur;
+                                let nx = *start_x + *vx * t;
+                                let ny = *start_y + *vy * t * 0.7;
+                                d.offset_x = nx as f32;
+                                d.offset_y = ny as f32;
+                                d.presented = if d.axis == 1 { d.offset_x } else { d.offset_y };
+                                d.raw_delta = d.presented;
+                            } else {
+                                d.offset_x = 0.0;
+                                d.offset_y = 0.0;
+                                d.presented = 0.0;
+                                d.raw_delta = 0.0;
+                            }
+                            d.anim = DragAnim::None;
+                        } else {
+                            let t = *elapsed;
+                            let u = (t / dur).clamp(0.0, 1.0);
+                            let (nx, ny) = if d.axis == 1 {
+                                (*start_x + *vx * t, *start_y + *vy * t * (1.0 - 0.3 * u))
+                            } else {
+                                (*start_x + *vx * t * (1.0 - 0.3 * u), *start_y + *vy * t)
+                            };
+                            d.offset_x = nx as f32;
+                            d.offset_y = ny as f32;
+                            d.presented = if d.axis == 1 { d.offset_x } else { d.offset_y };
+                            d.raw_delta = d.presented;
+                            stats.owes_time = true;
+                        }
+                    }
+                }
+            }
+
+            if transforms.set_drag_offset(d.owner_node, d.offset_x, d.offset_y) {
+                tree.mark_dirty(d.owner_node, DirtyBits::LOCAL_TRANSFORM);
+                stats.offsets_applied = stats.offsets_applied.saturating_add(1);
             }
         }
         stats

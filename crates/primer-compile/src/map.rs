@@ -2259,6 +2259,9 @@ fn is_builtin_shader_attr(tag: &str, name: &str) -> bool {
                     | words::SWIPELEFT
                     | words::SWIPEUP
                     | words::SWIPEDOWN
+                    | words::SWIPE_MODE
+                    | words::SWIPE_THRESHOLD
+                    | words::DRAG_CROSS_AXIS
                     | words::APPEARANCE
                     | words::CLASS
                     | words::DISABLED

@@ -327,11 +327,11 @@ impl<'a> Checker<'a> {
         if self.keyframes.is_empty() {
             return;
         }
-        let host_tag_components = self.collect_host_tag_headings();
+        let (host_tag_components, deferred_flat_blocks) = self.collect_host_tag_headings();
         for index in self.meter.each(0..self.keyframes.len()) {
             let Some(info) = self.keyframes.get(index) else { continue };
             let (file, syntax) = (info.file, info.syntax);
-            let checked = self.keyframes_block(index, file, syntax, &host_tag_components);
+            let checked = self.keyframes_block(index, file, syntax, &host_tag_components, &deferred_flat_blocks);
             if let Some(info) = self.keyframes.get_mut(index) {
                 info.checked = checked;
             }
@@ -339,15 +339,25 @@ impl<'a> Checker<'a> {
     }
 
     /// For each component whose view contains at least one host-read library
-    /// tag with a literal `id="..."`, collects the set of declared `keyframes`
-    /// block names referenced by that component's elements or `animator`
-    /// together with the host-tag `id`s in that component. Only headings whose
-    /// `(block, id)` matches one of these components (or any heading when the
-    /// reader refused a line) defer key checking until target resolution.
-    fn collect_host_tag_headings(&self) -> Vec<(HashSet<&'a str>, HashSet<&'a str>)> {
+    /// tag, keyable engine tag, or graphics tag (`shader`, `model3d`,
+    /// `scene3d`) with a literal `id="..."`, collects the set of declared
+    /// `keyframes` block names referenced by that component's elements or
+    /// `animator` together with those target `id`s. Also collects any flat
+    /// `keyframes` block names referenced directly by a `<shader>`, `<model3d>`,
+    /// or `<scene3d>` element so their frame keys are deferred until graphics
+    /// contracts are checked.
+    #[allow(clippy::type_complexity)]
+    fn collect_host_tag_headings(&self) -> (Vec<(HashSet<&'a str>, HashSet<&'a str>)>, HashSet<&'a str>) {
         let mut scoped: Vec<(HashSet<&'a str>, HashSet<&'a str>)> = Vec::new();
-        if !self.tags.iter().any(super::tags::TagInfo::has_keyable) { // unmetered: tags declared by shipped libraries
-            return scoped;
+        let mut deferred_flat: HashSet<&'a str> = HashSet::new();
+        let has_deferred_tag = (0..self.tags.len()).any(|idx| { // unmetered: tags declared by shipped libraries
+            self.tags.get(idx).is_some_and(super::tags::TagInfo::has_keyable)
+                || self.is_shader_tag(idx)
+                || self.is_model3d_tag(idx)
+                || self.is_scene3d_tag(idx)
+        });
+        if !has_deferred_tag {
+            return (scoped, deferred_flat);
         }
         let record_blocks = |comp_file: usize, written: &'a str, blocks: &mut HashSet<&'a str>, has_blocks: &mut bool| {
             for part in parts(written, Span::default(), false) { // unmetered: charged as the attribute text was read
@@ -375,19 +385,34 @@ impl<'a> Checker<'a> {
                         if el.tag.text == words::SVG {
                             continue;
                         }
-                        if let Some(declared) = self.library_tag_of(component, el)
-                            && self.tags.get(declared).is_some_and(super::tags::TagInfo::has_keyable)
-                        {
-                            for attr in self.meter.each(&el.attributes) {
-                                if attr.name.text == words::ID
-                                    && let syn::ExprKind::Text(id) = &attr.value.kind
-                                {
-                                    ids.insert(id.as_str());
-                                    has_ids = true;
+                        if let Some(declared) = self.library_tag_of(component, el) {
+                            let is_graphics = self.is_shader_tag(declared)
+                                || self.is_model3d_tag(declared)
+                                || self.is_scene3d_tag(declared);
+                            let is_keyable = self.tags.get(declared).is_some_and(super::tags::TagInfo::has_keyable);
+                            if is_keyable || is_graphics {
+                                for attr in self.meter.each(&el.attributes) {
+                                    if attr.name.text == words::ID
+                                        && let syn::ExprKind::Text(id) = &attr.value.kind
+                                    {
+                                        ids.insert(id.as_str());
+                                        has_ids = true;
+                                    } else if is_graphics
+                                        && matches!(attr.name.text.as_str(), words::ANIMATION | words::ENTER_ANIMATION | words::EXIT_ANIMATION)
+                                        && let syn::ExprKind::Text(written) = &attr.value.kind
+                                    {
+                                        self.meter.charge(written.len());
+                                        record_blocks(info.file, written.as_str(), &mut blocks, &mut has_blocks);
+                                        for part in parts(written.as_str(), Span::default(), false) { // unmetered: charged above
+                                            if self.visible_keyframes_id(info.file, part.text).is_some() {
+                                                deferred_flat.insert(part.text);
+                                            }
+                                        }
+                                    }
                                 }
+                                stack.extend(el.children.iter()); // unmetered: charged as popped above
+                                continue;
                             }
-                            stack.extend(el.children.iter()); // unmetered: charged as popped above
-                            continue;
                         }
                         for attr in self.meter.each(&el.attributes) {
                             if matches!(attr.name.text.as_str(), words::ANIMATION | words::ENTER_ANIMATION | words::EXIT_ANIMATION)
@@ -444,7 +469,7 @@ impl<'a> Checker<'a> {
                 scoped.push((blocks, ids));
             }
         }
-        scoped
+        (scoped, deferred_flat)
     }
 
     /// One block: its frames, their keys and its work area. `None` when
@@ -455,6 +480,7 @@ impl<'a> Checker<'a> {
         file: usize,
         syntax: &'a syn::Keyframes,
         host_tag_components: &[(HashSet<&'a str>, HashSet<&'a str>)],
+        deferred_flat_blocks: &HashSet<&'a str>,
     ) -> Option<KeyframesDecl> {
         let before = self.refusals.len();
         // Its first frame read, under a heading, bare `haptic`, or flat, says
@@ -483,7 +509,9 @@ impl<'a> Checker<'a> {
         // Its cue, the frame's head it is written on, and where its name
         // is: one in the block, under a heading or not.
         let mut cue: Option<(Cue, Span, Span)> = None;
-        let frames = self.frames_of(file, syntax, &syntax.frames, timed, None, false, &mut cue);
+        let block_name = syntax.name.text.as_str();
+        let defer_flat = !syntax.frames.is_empty() && (self.read_refused || deferred_flat_blocks.contains(block_name));
+        let frames = self.frames_of(file, syntax, &syntax.frames, timed, None, defer_flat, &mut cue);
         let mut headings: Vec<HeadingDecl> = Vec::new();
         let mut deferred_here: Vec<usize> = Vec::new();
         for heading in self.meter.each(&syntax.headings) {
@@ -535,6 +563,9 @@ impl<'a> Checker<'a> {
         }
         if syntax.broken || haptic_broken || self.refusals.len() > before {
             return None;
+        }
+        if defer_flat {
+            self.deferred_flat_blocks.push(block_index);
         }
         for heading_index in self.meter.each(deferred_here) {
             self.deferred_headings.push((block_index, heading_index));
@@ -1008,6 +1039,577 @@ impl<'a> Checker<'a> {
             self.visibility_in_range(file, heading, timed);
         }
         self.refusals.len() == before
+    }
+
+    /// Resolves a flat `keyframes` block whose frame keys were deferred for a
+    /// `<shader>`, `<model3d>`, or `<scene3d>` element before any plain box
+    /// element or SVG part inspects its frames.
+    pub(super) fn undefer_flat_block(&mut self, block: usize) -> bool {
+        if let Some(at) = self.deferred_flat_blocks.iter().position(|&entry| entry == block) { // unmetered: few deferred flat blocks, charged when deferred
+            self.deferred_flat_blocks.remove(at);
+            if !self.resolve_deferred_flat_block(block) {
+                self.deferred_flat_failed.insert(block);
+                return false;
+            }
+            return true;
+        }
+        !self.deferred_flat_failed.contains(&block)
+    }
+
+    /// Resolves a flat `keyframes` block whose keys were deferred during
+    /// `keyframes_blocks` as an ordinary element block.
+    pub(super) fn resolve_deferred_flat_block(&mut self, keyframes_idx: usize) -> bool {
+        let Some((file, syntax, timed)) = self.keyframes.get(keyframes_idx).and_then(|info| {
+            let block = info.checked.as_ref()?;
+            Some((info.file, info.syntax, block.timed))
+        }) else {
+            return true;
+        };
+        let before = self.refusals.len();
+        let mut cue = None;
+        let frames = self.frames_of(file, syntax, &syntax.frames, timed, None, false, &mut cue);
+        if let Some(block) = self.keyframes.get_mut(keyframes_idx).and_then(|info| info.checked.as_mut()) {
+            block.frames = frames;
+        }
+        self.refusals.len() == before
+    }
+
+    /// Checks a `keyframes` animation (own flat/headed animation or joined
+    /// heading) against a `<shader>`, `<model3d>`, or `<scene3d>` contract.
+    /// Separates graphics-specific keys (`frames`) from co-authored CSS box
+    /// keys (`box_frames`), validates value types and ranges, and checks
+    /// overlap against earlier joins on the same element.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_graphics_animation(
+        &mut self,
+        comp_file: usize,
+        element_span: Span,
+        element_id: Option<&str>,
+        contract: &super::GraphicsContract,
+        animation: &Animation,
+        own: bool,
+        existing: &[out::GraphicsKeyJoin],
+    ) -> Option<out::GraphicsKeyJoin> {
+        let (block_file, syntax, block_name, timed, heading_span, heading_decl) = self
+            .keyframes
+            .get(animation.keyframes)
+            .and_then(|info| {
+                let block = info.checked.as_ref()?;
+                let (h_span, h_decl) = match animation.heading {
+                    Some(h_idx) => {
+                        let h = block.headings.get(h_idx)?;
+                        (Some(h.span), Some(h.clone()))
+                    }
+                    None => (None, None),
+                };
+                Some((info.file, info.syntax, block.name.text.clone(), block.timed, h_span, h_decl))
+            })?;
+        if let Some(h_idx) = animation.heading {
+            self.resolved_graphics_headings.insert((animation.keyframes, h_idx));
+        } else {
+            self.resolved_graphics_flat.insert(animation.keyframes);
+        }
+        let written_frames: &'a [syn::Frame] = match heading_span {
+            Some(h_span) => {
+                let written_heading = self.meter.each(&syntax.headings).find(|h| h.span == h_span)?;
+                &written_heading.frames
+            }
+            None => &syntax.frames,
+        };
+        let before = self.refusals.len();
+        let mut graphics_frames: Vec<out::GraphicsFrame> = Vec::new();
+        let mut box_frames: Vec<FrameDecl> = Vec::new();
+        let mut keyed_names: Vec<String> = Vec::new();
+        for written_frame in self.meter.each(written_frames) {
+            let at = match (written_frame.at, timed) {
+                (syn::FrameAt::Time(t), true) => t,
+                (syn::FrameAt::Percent(p), false) => p,
+                _ => continue,
+            };
+            let mut curve = None;
+            let mut g_keys: Vec<out::GraphicsKey> = Vec::new();
+            let mut b_keys: Vec<KeyDecl> = Vec::new();
+            for attribute in self.meter.each(&written_frame.attributes) {
+                let name = attribute.name.text.as_str();
+                if name == words::CUE {
+                    continue;
+                }
+                if name == words::TIMING_FUNCTION {
+                    curve = self.curve_value(block_file, &attribute.value);
+                    continue;
+                }
+                match self.check_graphics_key(block_file, comp_file, element_span, element_id, &block_name, contract, attribute) {
+                    GraphicsKeyMatch::Matched(Some(key)) => {
+                        if !self.meter.each(&keyed_names).any(|existing_name| existing_name == name) {
+                            keyed_names.push(name.to_string());
+                        }
+                        g_keys.push(*key);
+                    }
+                    GraphicsKeyMatch::Matched(None) => {}
+                    GraphicsKeyMatch::NotGraphics => {
+                        if words::KEYED.contains(&name) && !words::PART_PAINT_KEYED.contains(&name) && name != words::PATH_DATA {
+                            if !self.meter.each(&keyed_names).any(|existing_name| existing_name == name) {
+                                keyed_names.push(name.to_string());
+                            }
+                            if name == words::BORDER_RADIUS {
+                                if let Some(value) = self.key_value(block_file, name, &attribute.value) {
+                                    for (corner, longhand) in (0u8..).zip(words::BORDER_RADIUS_CORNERS) { // unmetered: four corners
+                                        let part = match &value {
+                                            Keyed::Written(shown) => match self.side_of(shown, corner) {
+                                                Some(part) => Keyed::Written(part),
+                                                None => continue,
+                                            },
+                                            Keyed::Worked(expr) => Keyed::Worked(expr.clone()),
+                                        };
+                                        self.meter.charge(longhand.len());
+                                        b_keys.retain(|placed: &KeyDecl| placed.property != longhand); // unmetered: one frame's keys
+                                        b_keys.push(KeyDecl { span: attribute.span, property: longhand.to_string(), value: KeyValue::Look(part) });
+                                    }
+                                }
+                            } else if let Some(value) = self.key_value(block_file, name, &attribute.value).map(KeyValue::Look) {
+                                if words::BORDER_RADIUS_CORNERS.contains(&name) { // unmetered: four corners
+                                    b_keys.retain(|placed: &KeyDecl| placed.property != name); // unmetered: one frame's keys
+                                }
+                                b_keys.push(KeyDecl { span: attribute.span, property: name.to_string(), value });
+                            }
+                        } else {
+                            self.refuse_graphics_keyable_attribute(block_file, comp_file, element_span, element_id, &block_name, contract, &attribute.name);
+                        }
+                    }
+                }
+            }
+            if !g_keys.is_empty() {
+                graphics_frames.push(out::GraphicsFrame { span: written_frame.span, at, curve, keys: g_keys });
+            }
+            if !b_keys.is_empty() {
+                box_frames.push(FrameDecl { span: written_frame.span, at, curve, keys: b_keys });
+            }
+        }
+        // Expand mixed border shorthand + side longhand in co-authored box frames.
+        for (shorthand, sides) in [("border-width", words::BORDER_WIDTH_SIDES), ("border-color", words::BORDER_COLOR_SIDES)] { // unmetered: two groups
+            let has_shorthand = box_frames.iter().any(|frame| frame.keys.iter().any(|key| key.property == shorthand)); // unmetered: charged above
+            let has_side = box_frames.iter().any(|frame| frame.keys.iter().any(|key| sides.contains(&key.property.as_str()))); // unmetered: charged above
+            if !has_shorthand || !has_side {
+                continue;
+            }
+            for frame in self.meter.each(box_frames.iter_mut()) {
+                let mut expanded: Vec<KeyDecl> = Vec::new();
+                for key in self.meter.each(std::mem::take(&mut frame.keys)) {
+                    if key.property == shorthand {
+                        for longhand in sides { // unmetered: four sides
+                            self.meter.charge(longhand.len());
+                            expanded.retain(|placed| placed.property != longhand); // unmetered: one frame's keys
+                            expanded.push(KeyDecl { span: key.span, property: longhand.to_string(), value: key.value.clone() });
+                        }
+                    } else {
+                        if sides.contains(&key.property.as_str()) { // unmetered: four sides
+                            expanded.retain(|placed| placed.property != key.property); // unmetered: one frame's keys
+                        }
+                        expanded.push(key);
+                    }
+                }
+                frame.keys = expanded;
+            }
+        }
+        self.meter.charge(graphics_frames.len().saturating_add(box_frames.len()));
+        graphics_frames.sort_by(|a, b| a.at.total_cmp(&b.at)); // unmetered: charged above
+        box_frames.sort_by(|a, b| a.at.total_cmp(&b.at)); // unmetered: charged above
+        if let Some(mut heading) = heading_decl {
+            heading.frames = box_frames.clone();
+            self.visibility_in_range(block_file, &heading, timed);
+        }
+        if self.refusals.len() > before {
+            return None;
+        }
+        // Check overlap against earlier joins on this graphics element.
+        let animated = |anim: &Animation| anim.state.is_some();
+        for earlier in self.meter.each(existing) {
+            if earlier.animation.exit != animation.exit {
+                continue;
+            }
+            if animated(&earlier.animation) && animated(animation) {
+                continue;
+            }
+            let earlier_prop = earlier
+                .frames
+                .iter()
+                .flat_map(|f| f.keys.iter().map(|k| k.attribute.as_str()))
+                .chain(earlier.box_frames.iter().flat_map(|f| f.keys.iter().map(|k| k.property.as_str())))
+                .find(|&prop| { // unmetered: few keyed properties per join
+                    keyed_names.iter().any(|cur| {
+                        cur == prop
+                            || words::longhands(cur).is_some_and(|sides| sides.contains(&prop))
+                            || words::longhands(prop).is_some_and(|sides| sides.contains(&cur.as_str()))
+                    })
+                });
+            if let Some(prop) = earlier_prop {
+                let first_block = self
+                    .keyframes
+                    .get(earlier.animation.keyframes)
+                    .and_then(|k| k.checked.as_ref())
+                    .map_or(String::new(), |b| b.name.text.clone());
+                let target_desc = match element_id {
+                    Some(id) => format!("`\"{id}\"`"),
+                    None => format!("this `{}`", graphics_contract_tag(contract)),
+                };
+                let message = if first_block == block_name {
+                    format!("`{prop}` of {target_desc} is keyed twice because `{block_name}` is already played on this element")
+                } else {
+                    format!("`{prop}` of {target_desc} is keyed twice: by `{first_block}` and by `{block_name}`")
+                };
+                self.meter.charge(message.len());
+                self.refuse(comp_file, animation.span, ids::KEYFRAMES_HEADING_OVERLAP, message, ids::KEYFRAMES_HEADING_OVERLAP.remedy());
+                return None;
+            }
+        }
+        Some(out::GraphicsKeyJoin {
+            own,
+            animation: animation.clone(),
+            frames: graphics_frames,
+            box_frames,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_graphics_key(
+        &mut self,
+        block_file: usize,
+        comp_file: usize,
+        element_span: Span,
+        element_id: Option<&str>,
+        block_name: &str,
+        contract: &super::GraphicsContract,
+        attribute: &'a syn::Attribute,
+    ) -> GraphicsKeyMatch {
+        let name = attribute.name.text.as_str();
+        match contract {
+            super::GraphicsContract::Model3d => {
+                let symbol = match name {
+                    words::MODEL3D_YAW => "Model3dBase::yawPropertyKey",
+                    words::MODEL3D_PITCH => "Model3dBase::pitchPropertyKey",
+                    words::MODEL3D_DISTANCE => "Model3dBase::distancePropertyKey",
+                    words::MODEL3D_FOV => "Model3dBase::fovPropertyKey",
+                    words::MODEL3D_EXPOSURE => "Model3dBase::exposurePropertyKey",
+                    words::MODEL3D_AUTO_ROTATE => "Model3dBase::autoRotateSpeedPropertyKey",
+                    words::MODEL3D_CLIP_TIME | "animation-time" => "Model3dBase::animationTimePropertyKey",
+                    _ => return GraphicsKeyMatch::NotGraphics,
+                };
+                let Some(number) = self.graphics_key_number(block_file, name, &attribute.value) else {
+                    return GraphicsKeyMatch::Matched(None);
+                };
+                GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
+                    span: attribute.span,
+                    attribute: name.to_string(),
+                    target: out::GraphicsKeyTarget::Model3d(symbol),
+                    value: out::GraphicsKeyValue::Number(number),
+                })))
+            }
+            super::GraphicsContract::Shader { path, analysis } => {
+                if name == words::SHADER_TIME_SCALE {
+                    let Some(number) = self.graphics_key_number(block_file, name, &attribute.value) else {
+                        return GraphicsKeyMatch::Matched(None);
+                    };
+                    return GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
+                        span: attribute.span,
+                        attribute: name.to_string(),
+                        target: out::GraphicsKeyTarget::ShaderDrawable("ShaderDrawableBase::timeScalePropertyKey"),
+                        value: out::GraphicsKeyValue::Number(number),
+                    })));
+                }
+                if name == words::SHADER_RESOLUTION_SCALE {
+                    let Some(number) = self.graphics_key_number(block_file, name, &attribute.value) else {
+                        return GraphicsKeyMatch::Matched(None);
+                    };
+                    return GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
+                        span: attribute.span,
+                        attribute: name.to_string(),
+                        target: out::GraphicsKeyTarget::ShaderDrawable("ShaderDrawableBase::resolutionScalePropertyKey"),
+                        value: out::GraphicsKeyValue::Number(number),
+                    })));
+                }
+                if let Some(field) = analysis.input_by_name(name) {
+                    return match field.kind {
+                        crate::wgsl::WgslInputKind::F32
+                        | crate::wgsl::WgslInputKind::I32
+                        | crate::wgsl::WgslInputKind::U32 => {
+                            let Some(number) = self.graphics_key_number(block_file, name, &attribute.value) else {
+                                return GraphicsKeyMatch::Matched(None);
+                            };
+                            if field.kind == crate::wgsl::WgslInputKind::U32 && (number < 0.0 || number > f64::from(u32::MAX)) {
+                                let message = format!("`{name}` is a `u32` uniform (`0..{}`), and `{number}` is outside that range", u32::MAX);
+                                self.refuse(block_file, attribute.value.span, ids::KEYFRAMES_VALUE, message, ids::KEYFRAMES_VALUE.remedy());
+                                return GraphicsKeyMatch::Matched(None);
+                            }
+                            if field.kind == crate::wgsl::WgslInputKind::I32 && (number < f64::from(i32::MIN) || number > f64::from(i32::MAX)) {
+                                let message = format!("`{name}` is an `i32` uniform (`{}..{}`), and `{number}` is outside that range", i32::MIN, i32::MAX);
+                                self.refuse(block_file, attribute.value.span, ids::KEYFRAMES_VALUE, message, ids::KEYFRAMES_VALUE.remedy());
+                                return GraphicsKeyMatch::Matched(None);
+                            }
+                            if let Some((lo, hi)) = field.range {
+                                let outside = match field.kind {
+                                    crate::wgsl::WgslInputKind::F32 => {
+                                        let n32 = number as f32;
+                                        !n32.is_finite() || n32 < lo || n32 > hi
+                                    }
+                                    _ => number < f64::from(lo) || number > f64::from(hi),
+                                };
+                                if outside {
+                                    let message = format!("`{name}` takes a number in `{lo}..{hi}`, and `{number}` is outside that range");
+                                    self.refuse(block_file, attribute.value.span, ids::KEYFRAMES_VALUE, message, ids::KEYFRAMES_VALUE.remedy());
+                                    return GraphicsKeyMatch::Matched(None);
+                                }
+                            }
+                            let kind = match field.kind {
+                                crate::wgsl::WgslInputKind::F32 => out::ShaderInputKind::Float,
+                                crate::wgsl::WgslInputKind::U32 => out::ShaderInputKind::Uint,
+                                _ => out::ShaderInputKind::Int,
+                            };
+                            GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
+                                span: attribute.span,
+                                attribute: name.to_string(),
+                                target: out::GraphicsKeyTarget::ShaderInput {
+                                    name: field.name.clone(),
+                                    kind,
+                                    default: field.default,
+                                },
+                                value: out::GraphicsKeyValue::Number(number),
+                            })))
+                        }
+                        crate::wgsl::WgslInputKind::Color => {
+                            let Some(color) = self.key_value(block_file, words::COLOR_PROPERTY, &attribute.value) else {
+                                return GraphicsKeyMatch::Matched(None);
+                            };
+                            GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
+                                span: attribute.span,
+                                attribute: name.to_string(),
+                                target: out::GraphicsKeyTarget::ShaderInput {
+                                    name: field.name.clone(),
+                                    kind: out::ShaderInputKind::Color,
+                                    default: field.default,
+                                },
+                                value: out::GraphicsKeyValue::Color(color),
+                            })))
+                        }
+                        crate::wgsl::WgslInputKind::Vec2
+                        | crate::wgsl::WgslInputKind::Vec3
+                        | crate::wgsl::WgslInputKind::Vec4 => {
+                            let count = field.kind.component_count();
+                            let Some(vals) = self.graphics_key_vec(block_file, name, count, &attribute.value) else {
+                                return GraphicsKeyMatch::Matched(None);
+                            };
+                            let kind = match field.kind {
+                                crate::wgsl::WgslInputKind::Vec2 => out::ShaderInputKind::Vec2,
+                                crate::wgsl::WgslInputKind::Vec3 => out::ShaderInputKind::Vec3,
+                                _ => out::ShaderInputKind::Vec4,
+                            };
+                            GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
+                                span: attribute.span,
+                                attribute: name.to_string(),
+                                target: out::GraphicsKeyTarget::ShaderInput {
+                                    name: field.name.clone(),
+                                    kind,
+                                    default: field.default,
+                                },
+                                value: out::GraphicsKeyValue::Vec(vals),
+                            })))
+                        }
+                        crate::wgsl::WgslInputKind::Bool => {
+                            let also = vec![Seen {
+                                file: comp_file,
+                                at: element_span,
+                                note: format!("shader `{path}` is used here"),
+                            }];
+                            let message = format!("`{name}` on `{path}` is a `bool` uniform, which cannot be keyed in `{block_name}`: only numeric, vector, and color uniforms can be animated in `keyframes`");
+                            self.meter.charge(message.len());
+                            self.raise(Raised { also, ..Raised::new(block_file, attribute.name.span, ids::KEYFRAMES_PROPERTY, message, ids::KEYFRAMES_PROPERTY.remedy()) });
+                            GraphicsKeyMatch::Matched(None)
+                        }
+                    };
+                }
+                if analysis.textures.iter().any(|t| t.name == name) {
+                    let also = vec![Seen {
+                        file: comp_file,
+                        at: element_span,
+                        note: format!("shader `{path}` is used here"),
+                    }];
+                    let message = format!("`{name}` on `{path}` is a texture input, which cannot be keyed in `{block_name}`: only numeric, vector, and color uniforms can be animated in `keyframes`");
+                    self.meter.charge(message.len());
+                    self.raise(Raised { also, ..Raised::new(block_file, attribute.name.span, ids::KEYFRAMES_PROPERTY, message, ids::KEYFRAMES_PROPERTY.remedy()) });
+                    return GraphicsKeyMatch::Matched(None);
+                }
+                let _ = element_id;
+                GraphicsKeyMatch::NotGraphics
+            }
+            super::GraphicsContract::Scene3d { script, analysis } => {
+                if name == words::SHADER_TIME_SCALE {
+                    let Some(number) = self.graphics_key_number(block_file, name, &attribute.value) else {
+                        return GraphicsKeyMatch::Matched(None);
+                    };
+                    return GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
+                        span: attribute.span,
+                        attribute: name.to_string(),
+                        target: out::GraphicsKeyTarget::Scene3d("Scene3dBase::timeScalePropertyKey"),
+                        value: out::GraphicsKeyValue::Number(number),
+                    })));
+                }
+                if name == words::MODEL3D_EXPOSURE {
+                    let Some(number) = self.graphics_key_number(block_file, name, &attribute.value) else {
+                        return GraphicsKeyMatch::Matched(None);
+                    };
+                    return GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
+                        span: attribute.span,
+                        attribute: name.to_string(),
+                        target: out::GraphicsKeyTarget::Scene3d("Scene3dBase::exposurePropertyKey"),
+                        value: out::GraphicsKeyValue::Number(number),
+                    })));
+                }
+                if name == words::SHADER_RESOLUTION_SCALE {
+                    let Some(number) = self.graphics_key_number(block_file, name, &attribute.value) else {
+                        return GraphicsKeyMatch::Matched(None);
+                    };
+                    return GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
+                        span: attribute.span,
+                        attribute: name.to_string(),
+                        target: out::GraphicsKeyTarget::Scene3d("Scene3dBase::resolutionScalePropertyKey"),
+                        value: out::GraphicsKeyValue::Number(number),
+                    })));
+                }
+                if let Some(decl) = analysis.inputs.iter().find(|input| input.name == name) {
+                    return match decl.kind {
+                        out::Scene3dInputKind::Number => {
+                            let Some(number) = self.graphics_key_number(block_file, name, &attribute.value) else {
+                                return GraphicsKeyMatch::Matched(None);
+                            };
+                            GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
+                                span: attribute.span,
+                                attribute: name.to_string(),
+                                target: out::GraphicsKeyTarget::Scene3dInput {
+                                    name: decl.name.clone(),
+                                    kind: out::Scene3dInputKind::Number,
+                                },
+                                value: out::GraphicsKeyValue::Number(number),
+                            })))
+                        }
+                        out::Scene3dInputKind::Color => {
+                            let Some(color) = self.key_value(block_file, words::COLOR_PROPERTY, &attribute.value) else {
+                                return GraphicsKeyMatch::Matched(None);
+                            };
+                            GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
+                                span: attribute.span,
+                                attribute: name.to_string(),
+                                target: out::GraphicsKeyTarget::Scene3dInput {
+                                    name: decl.name.clone(),
+                                    kind: out::Scene3dInputKind::Color,
+                                },
+                                value: out::GraphicsKeyValue::Color(color),
+                            })))
+                        }
+                        _ => {
+                            let also = vec![Seen {
+                                file: comp_file,
+                                at: element_span,
+                                note: format!("`scene3d` `{script}` is used here"),
+                            }];
+                            let message = format!("`{name}` on `{script}` cannot be keyed in `{block_name}`: only numeric (`Input<number>`) and color (`Input<Color>`) `scene3d` inputs can be animated in `keyframes`");
+                            self.meter.charge(message.len());
+                            self.raise(Raised { also, ..Raised::new(block_file, attribute.name.span, ids::KEYFRAMES_PROPERTY, message, ids::KEYFRAMES_PROPERTY.remedy()) });
+                            GraphicsKeyMatch::Matched(None)
+                        }
+                    };
+                }
+                GraphicsKeyMatch::NotGraphics
+            }
+        }
+    }
+
+    fn graphics_key_number(&mut self, file: usize, name: &str, value: &syn::Expr) -> Option<f64> {
+        let number = match &value.kind {
+            syn::ExprKind::Number(n) => Some(*n),
+            syn::ExprKind::Negative(inner) => match inner.kind {
+                syn::ExprKind::Number(n) => Some(-n),
+                _ => None,
+            },
+            _ => None,
+        };
+        match number {
+            Some(n) if n.is_finite() => Some(n),
+            _ => {
+                let message = format!("`{name}` in a keyframe takes a finite number written out, such as `{name}=0.5`");
+                self.meter.charge(message.len());
+                self.refuse(file, value.span, ids::KEYFRAMES_VALUE, message, ids::KEYFRAMES_VALUE.remedy());
+                None
+            }
+        }
+    }
+
+    fn graphics_key_vec(&mut self, file: usize, name: &str, count: usize, value: &syn::Expr) -> Option<Vec<f32>> {
+        if let syn::ExprKind::Text(text) = &value.kind {
+            let mut out = Vec::new();
+            for part in self.meter.each(text.split(|c: char| c == ',' || c.is_ascii_whitespace())) {
+                if part.is_empty() {
+                    continue;
+                }
+                let Ok(v) = part.parse::<f32>() else {
+                    let message = format!("`{name}` takes {count} numbers (as `\"0.5, 1.0\"`), and `{part}` is not a number");
+                    self.meter.charge(message.len());
+                    self.refuse(file, value.span, ids::KEYFRAMES_VALUE, message, ids::KEYFRAMES_VALUE.remedy());
+                    return None;
+                };
+                if !v.is_finite() {
+                    let message = format!("`{name}` takes finite numbers");
+                    self.refuse(file, value.span, ids::KEYFRAMES_VALUE, message, ids::KEYFRAMES_VALUE.remedy());
+                    return None;
+                }
+                out.push(v);
+            }
+            if out.len() == count {
+                return Some(out);
+            }
+            let message = format!("`{name}` takes {count} numbers, found {}", out.len());
+            self.meter.charge(message.len());
+            self.refuse(file, value.span, ids::KEYFRAMES_VALUE, message, ids::KEYFRAMES_VALUE.remedy());
+            return None;
+        }
+        let message = format!("`{name}` takes {count} comma-separated numbers in quotes, e.g. `{name}=\"0.5, 1.0\"`");
+        self.meter.charge(message.len());
+        self.refuse(file, value.span, ids::KEYFRAMES_VALUE, message, ids::KEYFRAMES_VALUE.remedy());
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refuse_graphics_keyable_attribute(
+        &mut self,
+        block_file: usize,
+        comp_file: usize,
+        element_span: Span,
+        element_id: Option<&str>,
+        block_name: &str,
+        contract: &super::GraphicsContract,
+        attr_name: &syn::Name,
+    ) {
+        let name = attr_name.text.as_str();
+        let tag = graphics_contract_tag(contract);
+        let note = match element_id {
+            Some(id) => format!("`\"{id}\"` is a `{tag}` here"),
+            None => format!("this `{tag}` plays `{block_name}` here"),
+        };
+        let also = vec![Seen { file: comp_file, at: element_span, note }];
+        let message = match contract {
+            super::GraphicsContract::Model3d => format!(
+                "`{name}` is not a keyable property on `{tag}`: a `{tag}` frame keys `yaw`, `pitch`, `distance`, `fov`, `exposure`, `auto-rotate`, `clip-time`, `animation-time`, or a box look property"
+            ),
+            super::GraphicsContract::Shader { path, .. } => format!(
+                "`{name}` is not a keyable property or uniform of `{path}`: a `{tag}` frame keys a numeric/vector/color uniform of `struct Inputs`, `time-scale`, `resolution-scale`, or a box look property"
+            ),
+            super::GraphicsContract::Scene3d { script, .. } => format!(
+                "`{name}` is not a keyable property or input of `{script}`: a `{tag}` frame keys an `Input<number>` or `Input<Color>` of `Inputs`, `time-scale`, `exposure`, `resolution-scale`, or a box look property"
+            ),
+        };
+        self.meter.charge(message.len());
+        self.raise(Raised {
+            also,
+            ..Raised::new(block_file, attr_name.span, ids::KEYFRAMES_PROPERTY, message, ids::KEYFRAMES_PROPERTY.remedy())
+        });
     }
 
     /// `fps=` and `quantize=` on a block's line: the frame rate, a whole
@@ -2278,6 +2880,7 @@ impl<'a> Checker<'a> {
     }
 
     fn resolve_element_follow(&mut self, file: usize, element: &mut out::ElementDecl, declared: &HashMap<String, (Span, Span, FollowAxis, f32)>) {
+        let mut dropped_own_clock: Option<usize> = None;
         if let Some(animation) = &mut element.animation
             && let Some(follow) = &mut animation.follow
         {
@@ -2289,6 +2892,7 @@ impl<'a> Checker<'a> {
                         words::ANIMATION_RANGE
                     );
                     self.refuse(file, follow.span, ids::ANIMATION_RANGE_VALUE, message, ids::ANIMATION_RANGE_VALUE.remedy());
+                    dropped_own_clock = Some(animation.clock);
                     element.animation = None;
                 } else {
                     follow.axis = if follow.name == words::PRESENTATION_COVER_TIMELINE {
@@ -2312,8 +2916,22 @@ impl<'a> Checker<'a> {
                     None => {
                         let message = format!("no `scroll` or swipeable element in this component declares `{}` or `{}` named `{}`", words::SCROLL_TIMELINE, words::DRAG_TIMELINE, follow.name);
                         self.refuse(file, follow.span, ids::ANIMATION_TIMELINE_UNKNOWN, message, ids::ANIMATION_TIMELINE_UNKNOWN.remedy());
+                        dropped_own_clock = Some(animation.clock);
                         element.animation = None;
                     }
+                }
+            }
+        }
+        if let Some(dropped_clock) = dropped_own_clock {
+            element.graphics_keys.retain(|join| !(join.own && join.animation.clock == dropped_clock));
+        }
+        if let Some(own_anim) = element.animation.as_ref()
+            && let Some(resolved_follow) = own_anim.follow.as_ref()
+        {
+            let own_clock = own_anim.clock;
+            for join in self.meter.each(element.graphics_keys.iter_mut()) {
+                if join.own && join.animation.clock == own_clock {
+                    join.animation.follow = Some(resolved_follow.clone());
                 }
             }
         }
@@ -2348,19 +2966,24 @@ impl<'a> Checker<'a> {
     /// `infinite`, `alternate` and nonzero delays are refused, and an
     /// element under an `if` or `match` is allowed.
     pub(super) fn animation(&mut self, file: usize, attribute: &'a syn::Attribute, tag: &str, id: Option<&str>, followed: bool, follow: Option<Follow>) -> Option<Animation> {
-        self.animation_inner(file, attribute, tag, id, followed, follow, AnimationAttr::Normal)
+        self.animation_inner(file, attribute, tag, id, followed, follow, AnimationAttr::Normal, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn animation_for(&mut self, file: usize, attribute: &'a syn::Attribute, tag: &str, id: Option<&str>, followed: bool, follow: Option<Follow>, is_graphics: bool) -> Option<Animation> {
+        self.animation_inner(file, attribute, tag, id, followed, follow, AnimationAttr::Normal, is_graphics)
     }
 
     /// `-primer-exit-animation=` on the element `tag`: the one-shot form of CSS's
     /// `animation` shorthand played as the element leaves the view.
-    pub(super) fn exit_animation(&mut self, file: usize, attribute: &'a syn::Attribute, tag: &str, id: Option<&str>) -> Option<Animation> {
-        self.animation_inner(file, attribute, tag, id, false, None, AnimationAttr::Exit)
+    pub(super) fn exit_animation(&mut self, file: usize, attribute: &'a syn::Attribute, tag: &str, id: Option<&str>, is_graphics: bool) -> Option<Animation> {
+        self.animation_inner(file, attribute, tag, id, false, None, AnimationAttr::Exit, is_graphics)
     }
 
     /// `-primer-enter-animation=` on the element `tag`: one-shot animation played
     /// automatically on mount (allowed inside `if`/`match`/`for`).
-    pub(super) fn enter_animation(&mut self, file: usize, attribute: &'a syn::Attribute, tag: &str, id: Option<&str>) -> Option<Animation> {
-        self.animation_inner(file, attribute, tag, id, false, None, AnimationAttr::Enter)
+    pub(super) fn enter_animation(&mut self, file: usize, attribute: &'a syn::Attribute, tag: &str, id: Option<&str>, is_graphics: bool) -> Option<Animation> {
+        self.animation_inner(file, attribute, tag, id, false, None, AnimationAttr::Enter, is_graphics)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2373,6 +2996,7 @@ impl<'a> Checker<'a> {
         followed: bool,
         follow: Option<Follow>,
         attr_kind: AnimationAttr,
+        is_graphics: bool,
     ) -> Option<Animation> {
         let attr = match attr_kind {
             AnimationAttr::Normal => words::ANIMATION,
@@ -2542,14 +3166,20 @@ impl<'a> Checker<'a> {
         };
         let default = Curve::Cubic { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 };
         let heading = id.and_then(|id| self.keyframes.get(index).and_then(|info| info.checked.as_ref()).and_then(|block| block.heading(id)));
-        // Every caller of `animation` / `exit_animation` is a non-recording
-        // element or SVG part: undefer its own heading here so no consumer
-        // (`animation_fits`, `keyed_properties`, `svg_decl`, `svg_node`, or
-        // `part_joins`) can ever observe an empty deferred heading.
-        if let Some(own) = heading
-            && !self.undefer_heading(index, own)
-        {
-            return None;
+        // Every non-graphics caller of `animation` / `enter_animation` /
+        // `exit_animation` is a plain box element or SVG part: undefer its own
+        // heading or flat block here so no consumer (`animation_fits`,
+        // `keyed_properties`, `svg_decl`, `svg_node`, or `part_joins`) can ever
+        // observe empty deferred frames. Graphics elements (`shader`, `model3d`,
+        // `scene3d`) validate their frames against their graphics contract instead.
+        if !is_graphics {
+            if let Some(own) = heading {
+                if !self.undefer_heading(index, own) {
+                    return None;
+                }
+            } else if !self.undefer_flat_block(index) {
+                return None;
+            }
         }
         let clock = self.clocks;
         self.clocks = self.clocks.saturating_add(1);
@@ -3215,5 +3845,18 @@ fn haptic_pulse_number_literal(value: &syn::Expr) -> Option<f64> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+enum GraphicsKeyMatch {
+    Matched(Option<Box<out::GraphicsKey>>),
+    NotGraphics,
+}
+
+fn graphics_contract_tag(contract: &super::GraphicsContract) -> &'static str {
+    match contract {
+        super::GraphicsContract::Model3d => crate::library::MODEL3D,
+        super::GraphicsContract::Shader { .. } => crate::library::SHADER,
+        super::GraphicsContract::Scene3d { .. } => crate::library::SCENE3D,
     }
 }

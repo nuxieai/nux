@@ -183,6 +183,9 @@ impl<'a> Checker<'a> {
                         | words::SWIPELEFT
                         | words::SWIPEUP
                         | words::SWIPEDOWN
+                        | words::SWIPE_MODE
+                        | words::SWIPE_THRESHOLD
+                        | words::DRAG_CROSS_AXIS
                         | primer_plan::TAP_EVENT
                         | "keydown"
                 ) || ev_name.starts_with("data-")

@@ -74,10 +74,13 @@ pub mod public {
     pub use super::motion::SPEED;
     pub use super::motion::SPRING;
     pub use super::motion::STATE_ACTION;
+    pub use super::motion::DRAG_CROSS_AXIS;
     pub use super::motion::SWIPEDOWN;
     pub use super::motion::SWIPELEFT;
     pub use super::motion::SWIPERIGHT;
     pub use super::motion::SWIPEUP;
+    pub use super::motion::SWIPE_MODE;
+    pub use super::motion::SWIPE_THRESHOLD;
     pub use super::motion::TIMING_FUNCTION;
     pub use super::motion::TRANSITION;
     pub use super::motion::TRANSITIONEND;
