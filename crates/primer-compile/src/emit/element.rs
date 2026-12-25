@@ -77,8 +77,14 @@ pub(super) struct Description<'p> {
     pub(super) shader_paints: Vec<(usize, &'p str)>,
     /// `ShaderInputImage` nodes, by position and picture.
     pub(super) shader_images: Vec<(usize, &'p Picture)>,
+    /// Additional picture assets referenced by reactive finite-domain
+    /// `ShaderInputImage` texture bindings (registered in `scene.assets`).
+    pub(super) shader_image_choices: Vec<&'p Picture>,
     /// `ShaderInputVideo` nodes, by position and video.
     pub(super) shader_videos: Vec<(usize, &'p VideoAsset)>,
+    /// Additional video assets referenced by reactive finite-domain
+    /// `ShaderInputVideo` texture bindings (registered in `scene.assets`).
+    pub(super) shader_video_choices: Vec<&'p VideoAsset>,
     /// Native `Model3d` nodes, by position and `.glb` path.
     pub(super) models3d: Vec<(usize, &'p str)>,
     /// Native `Scene3d` nodes, by position and checked `Scene3d` data.
@@ -395,8 +401,12 @@ pub(super) struct Writing<'p> {
     shader_paints: Vec<(u32, &'p str)>,
     /// Each `ShaderInputImage`, by its local id, and the picture it binds.
     shader_images: Vec<(u32, &'p Picture)>,
+    /// Pictures referenced by reactive finite-domain `ShaderInputImage` inputs.
+    shader_image_choices: Vec<&'p Picture>,
     /// Each `ShaderInputVideo`, by its local id, and the video it binds.
     shader_videos: Vec<(u32, &'p VideoAsset)>,
+    /// Videos referenced by reactive finite-domain `ShaderInputVideo` inputs.
+    shader_video_choices: Vec<&'p VideoAsset>,
     /// Each `Model3d`, by its local id, and its `.glb` path.
     models3d: Vec<(u32, &'p str)>,
     /// Each `Scene3d`, by its local id, and its checked `Scene3d` data.
@@ -433,7 +443,9 @@ impl<'p> Writing<'p> {
             shader_effects: Vec::new(),
             shader_paints: Vec::new(),
             shader_images: Vec::new(),
+            shader_image_choices: Vec::new(),
             shader_videos: Vec::new(),
+            shader_video_choices: Vec::new(),
             models3d: Vec::new(),
             scenes3d: Vec::new(),
             script_models3d: Vec::new(),
@@ -533,8 +545,16 @@ impl<'p> Writing<'p> {
         self.shader_images.push((input, picture));
     }
 
+    pub(super) fn drew_shader_image_choice(&mut self, picture: &'p Picture) {
+        self.shader_image_choices.push(picture);
+    }
+
     pub(super) fn drew_shader_video(&mut self, input: u32, video: &'p VideoAsset) {
         self.shader_videos.push((input, video));
+    }
+
+    pub(super) fn drew_shader_video_choice(&mut self, video: &'p VideoAsset) {
+        self.shader_video_choices.push(video);
     }
 
     pub(super) fn drew_model3d(&mut self, drawable: u32, path: &'p str) {
@@ -751,7 +771,7 @@ impl<'p> Writing<'p> {
             }
             described.push(Binding { to, targets: aims });
         }
-        Ok((Description { objects, styles: count, faces, pictures, videos, canvases, canvas_images, canvas_videos, canvas_components, shaders, shader_effects, shader_paints, shader_images, shader_videos, models3d, scenes3d, script_models3d, script_materials3d, bindings: described }, written))
+        Ok((Description { objects, styles: count, faces, pictures, videos, canvases, canvas_images, canvas_videos, canvas_components, shaders, shader_effects, shader_paints, shader_images, shader_image_choices: self.shader_image_choices, shader_videos, shader_video_choices: self.shader_video_choices, models3d, scenes3d, script_models3d, script_materials3d, bindings: described }, written))
     }
 }
 

@@ -6431,16 +6431,11 @@ impl<'a> Checker<'a> {
     /// evaluate to at run time. Returns `None` if any branch evaluates to
     /// something other than a publish-time media picture address or a folder
     /// picture asset (so runtime `image <string>` handles it via Gap G3).
-    pub(in crate::check) fn resolve_media_images(
+    fn resolve_picture_candidates(
         &self,
-        component: usize,
-        expr: &Expr,
+        candidates: Vec<MediaValue>,
+        allow_empty: bool,
     ) -> Option<Vec<ResolvedPictureCandidate>> {
-        if self.media_steps.is_empty() && self.folder_pictures.is_empty() {
-            return None;
-        }
-        let file = self.components.get(component).map_or(0, |info| info.file);
-        let candidates = self.eval_media_candidates(component, expr, file)?;
         let mut resolved: Vec<ResolvedPictureCandidate> = Vec::new();
         let mut seen_addresses: HashSet<String> = HashSet::new();
         for val in candidates {
@@ -6469,6 +6464,9 @@ impl<'a> Checker<'a> {
                     }
                 }
                 MediaValue::Text { value, media_step: None } => {
+                    if allow_empty && value.is_empty() {
+                        continue;
+                    }
                     if !self.meter.charge(value.len().max(1)) {
                         return None;
                     }
@@ -6479,6 +6477,91 @@ impl<'a> Checker<'a> {
                     };
                     if seen_addresses.insert(value.clone()) {
                         resolved.push(ResolvedPictureCandidate::FolderAsset {
+                            path: value,
+                            width,
+                            height,
+                            bytes: asset.bytes,
+                        });
+                    }
+                }
+                _ => return None,
+            }
+        }
+        (!resolved.is_empty()).then_some(resolved)
+    }
+
+    pub(in crate::check) fn resolve_media_images(
+        &self,
+        component: usize,
+        expr: &Expr,
+    ) -> Option<Vec<ResolvedPictureCandidate>> {
+        if self.media_steps.is_empty() && self.folder_pictures.is_empty() {
+            return None;
+        }
+        let file = self.components.get(component).map_or(0, |info| info.file);
+        let candidates = self.eval_media_candidates(component, expr, file)?;
+        self.resolve_picture_candidates(candidates, false)
+    }
+
+    /// Resolves a declarative shader texture binding to publish-time media
+    /// pictures (or folder pictures), also allowing preview-only `""` empty
+    /// placeholder arguments on components whose production callers supply
+    /// valid publish-time media pictures. Returns `(candidates, dynamic_needed)`.
+    pub(in crate::check) fn resolve_shader_media_images(
+        &self,
+        component: usize,
+        expr: &Expr,
+    ) -> Option<(Vec<ResolvedPictureCandidate>, bool)> {
+        if let Some(candidates) = self.resolve_media_images(component, expr) {
+            return Some((candidates, false));
+        }
+        if self.preview_files.is_empty() || !self.media_prod_reachable_components.contains(&component) {
+            return None;
+        }
+        let file = self.components.get(component).map_or(0, |info| info.file);
+        let all = self.eval_media_candidates_in(component, expr, file, false)?;
+        let _ = self.resolve_picture_candidates(all, true)?;
+        let prod = self.eval_media_candidates_in(component, expr, file, true)?;
+        let resolved = self.resolve_picture_candidates(prod, false)?;
+        Some((resolved, true))
+    }
+
+    fn resolve_video_candidates(
+        &self,
+        candidates: Vec<MediaValue>,
+        allow_empty: bool,
+    ) -> Option<Vec<ResolvedVideoCandidate>> {
+        let mut resolved: Vec<ResolvedVideoCandidate> = Vec::new();
+        let mut seen_addresses: HashSet<String> = HashSet::new();
+        for val in candidates {
+            if !self.meter.charge(1) {
+                return None;
+            }
+            match val {
+                MediaValue::Text { value, media_step: Some(step_idx) } => {
+                    let step = self.media_steps.get(step_idx)?;
+                    if step.kind == MediaKind::Video && step.address == value {
+                        if seen_addresses.insert(step.address.clone()) {
+                            resolved.push(ResolvedVideoCandidate::MediaStep(step_idx));
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                MediaValue::Text { value, media_step: None } => {
+                    if allow_empty && value.is_empty() {
+                        continue;
+                    }
+                    if !self.meter.charge(value.len().max(1)) {
+                        return None;
+                    }
+                    let &idx = self.folder_videos.get(value.as_str())?;
+                    let asset = self.assets.get(idx)?;
+                    let crate::AssetKind::Video { width, height } = asset.kind else {
+                        return None;
+                    };
+                    if seen_addresses.insert(value.clone()) {
+                        resolved.push(ResolvedVideoCandidate::FolderAsset {
                             path: value,
                             width,
                             height,
@@ -6507,45 +6590,30 @@ impl<'a> Checker<'a> {
         }
         let file = self.components.get(component).map_or(0, |info| info.file);
         let candidates = self.eval_media_candidates(component, expr, file)?;
-        let mut resolved: Vec<ResolvedVideoCandidate> = Vec::new();
-        let mut seen_addresses: HashSet<String> = HashSet::new();
-        for val in candidates {
-            if !self.meter.charge(1) {
-                return None;
-            }
-            match val {
-                MediaValue::Text { value, media_step: Some(step_idx) } => {
-                    let step = self.media_steps.get(step_idx)?;
-                    if step.kind == MediaKind::Video && step.address == value {
-                        if seen_addresses.insert(step.address.clone()) {
-                            resolved.push(ResolvedVideoCandidate::MediaStep(step_idx));
-                        }
-                    } else {
-                        return None;
-                    }
-                }
-                MediaValue::Text { value, media_step: None } => {
-                    if !self.meter.charge(value.len().max(1)) {
-                        return None;
-                    }
-                    let &idx = self.folder_videos.get(value.as_str())?;
-                    let asset = self.assets.get(idx)?;
-                    let crate::AssetKind::Video { width, height } = asset.kind else {
-                        return None;
-                    };
-                    if seen_addresses.insert(value.clone()) {
-                        resolved.push(ResolvedVideoCandidate::FolderAsset {
-                            path: value,
-                            width,
-                            height,
-                            bytes: asset.bytes,
-                        });
-                    }
-                }
-                _ => return None,
-            }
+        self.resolve_video_candidates(candidates, false)
+    }
+
+    /// Resolves a declarative shader texture binding to publish-time media
+    /// videos (or folder videos), also allowing preview-only `""` empty
+    /// placeholder arguments on components whose production callers supply
+    /// valid publish-time media videos. Returns `(candidates, dynamic_needed)`.
+    pub(in crate::check) fn resolve_shader_media_videos(
+        &self,
+        component: usize,
+        expr: &Expr,
+    ) -> Option<(Vec<ResolvedVideoCandidate>, bool)> {
+        if let Some(candidates) = self.resolve_media_videos(component, expr) {
+            return Some((candidates, false));
         }
-        (!resolved.is_empty()).then_some(resolved)
+        if self.preview_files.is_empty() || !self.media_prod_reachable_components.contains(&component) {
+            return None;
+        }
+        let file = self.components.get(component).map_or(0, |info| info.file);
+        let all = self.eval_media_candidates_in(component, expr, file, false)?;
+        let _ = self.resolve_video_candidates(all, true)?;
+        let prod = self.eval_media_candidates_in(component, expr, file, true)?;
+        let resolved = self.resolve_video_candidates(prod, false)?;
+        Some((resolved, true))
     }
 
     /// Resolves a checked `model3d <expr>` or `scene3d` `Input<Model3d>`

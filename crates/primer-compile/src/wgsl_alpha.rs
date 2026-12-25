@@ -187,41 +187,120 @@ fn byte_span(source: &str, line_starts: &[usize], start: usize, end: usize) -> S
 }
 
 /// Collects 1-based line numbers of `/// @pass ...` doc directives outside
-/// block comments.
+/// block comments and `struct Inputs { ... }`, mirroring
+/// `scripted_resource_compiler::shader::hooks::parse_pass_directives`.
 fn collect_pass_directive_lines(source: &str, meter: &Meter) -> Vec<usize> {
     let mut lines = Vec::new();
     let mut block_depth = 0usize;
+    let mut in_inputs = false;
+    let mut inputs_brace_depth = 0usize;
     for (idx, raw_line) in source.lines().enumerate() {
         meter.charge(1);
         if meter.out() {
             return Vec::new();
         }
-        let trimmed = raw_line.trim();
-        if block_depth > 0 {
-            if trimmed.contains("/*") {
-                block_depth = block_depth.saturating_add(1);
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        let mut saw_code = false;
+        let mut code_buf = String::new();
+        let mut doc: Option<&str> = None;
+        while i < bytes.len() {
+            meter.charge(1);
+            if meter.out() {
+                return Vec::new();
             }
-            if trimmed.contains("*/") {
-                block_depth = block_depth.saturating_sub(1);
+            let b = bytes.get(i).copied().unwrap_or(0);
+            let next = bytes.get(i.saturating_add(1)).copied().unwrap_or(0);
+            if block_depth > 0 {
+                if b == b'/' && next == b'*' {
+                    block_depth = block_depth.saturating_add(1);
+                    i = i.saturating_add(2);
+                } else if b == b'*' && next == b'/' {
+                    block_depth = block_depth.saturating_sub(1);
+                    i = i.saturating_add(2);
+                } else {
+                    i = i.saturating_add(1);
+                }
+                continue;
             }
-            continue;
+            if b == b'/' && next == b'/' {
+                if !saw_code
+                    && bytes.get(i.saturating_add(2)).copied() == Some(b'/')
+                    && let Some(rest) = raw_line.get(i.saturating_add(3)..)
+                {
+                    doc = Some(rest);
+                }
+                break;
+            }
+            if b == b'/' && next == b'*' {
+                block_depth = 1;
+                i = i.saturating_add(2);
+                continue;
+            }
+            if !b.is_ascii_whitespace() {
+                saw_code = true;
+            }
+            if let Some(ch) = raw_line.get(i..).and_then(|s| s.chars().next()) {
+                code_buf.push(ch);
+                i = i.saturating_add(ch.len_utf8());
+            } else {
+                i = i.saturating_add(1);
+            }
         }
-        if trimmed.starts_with("/*") {
-            if !trimmed.contains("*/") {
-                block_depth = block_depth.saturating_add(1);
+
+        let code_trimmed = code_buf.trim();
+        if !in_inputs {
+            if let Some(doc_text) = doc {
+                let d = doc_text.trim_start();
+                if let Some(rest) = d.strip_prefix("@pass")
+                    && rest.bytes().next().is_some_and(|b| b.is_ascii_whitespace())
+                {
+                    lines.push(idx.saturating_add(1));
+                }
             }
-            continue;
-        }
-        if let Some(doc) = trimmed.strip_prefix("///") {
-            let doc = doc.trim_start();
-            if let Some(rest) = doc.strip_prefix("@pass")
-                && rest.bytes().next().is_some_and(|b| b.is_ascii_whitespace())
-            {
-                lines.push(idx.saturating_add(1));
+            if line_declares_struct_inputs(code_trimmed) {
+                in_inputs = true;
+                for ch in code_trimmed.chars() {
+                    if ch == '{' {
+                        inputs_brace_depth = inputs_brace_depth.saturating_add(1);
+                    } else if ch == '}' {
+                        inputs_brace_depth = inputs_brace_depth.saturating_sub(1);
+                    }
+                }
+                if inputs_brace_depth == 0 && code_trimmed.contains('}') {
+                    in_inputs = false;
+                }
+            }
+        } else {
+            for ch in code_trimmed.chars() {
+                if ch == '{' {
+                    inputs_brace_depth = inputs_brace_depth.saturating_add(1);
+                } else if ch == '}' {
+                    inputs_brace_depth = inputs_brace_depth.saturating_sub(1);
+                }
+            }
+            if inputs_brace_depth == 0 && code_trimmed.contains('}') {
+                in_inputs = false;
             }
         }
     }
     lines
+}
+
+fn line_declares_struct_inputs(code_trimmed: &str) -> bool {
+    let Some(after_struct) = code_trimmed.strip_prefix("struct") else {
+        return false;
+    };
+    if !after_struct.bytes().next().is_some_and(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let after_name = after_struct.trim_start();
+    let Some(rest) = after_name.strip_prefix("Inputs") else {
+        return false;
+    };
+    rest.bytes()
+        .next()
+        .is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_')
 }
 
 fn lex<'a>(source: &'a str, meter: &Meter) -> Vec<Tok<'a>> {
@@ -4275,6 +4354,86 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         let found = alpha_problems(bad_final_mp);
         assert_eq!(found.len(), 1, "expected final pass finding: {found:?}");
         assert_eq!(found[0].0, "fs_main");
+
+        // Five-pass depth-of-field pipeline (Velvia viewfinder pattern):
+        // intermediate offscreen passes pack CoC data into `.a`, while the final
+        // composited pass returns opaque `1.0` alpha -> 0 findings.
+        let five_pass_coc = r#"
+/// @pass ease scale=0.05 reads=ease.prev
+@fragment
+fn fs_ease(in: NuxVert) -> @location(0) vec4<f32> {
+    let was = textureSampleLevel(ease_prev, ease_prev_sampler, vec2<f32>(0.5), 0.0);
+    return vec4<f32>(mix(was.rgb, vec3<f32>(0.5), 0.1), 1.0);
+}
+
+/// @pass plate scale=0.5
+@fragment
+fn fs_plate(in: NuxVert) -> @location(0) vec4<f32> {
+    let c = vec3<f32>(in.uv, 0.25);
+    let calm = smoothstep(0.1, 0.9, in.uv.x);
+    return vec4<f32>(c, calm * 0.5 + 0.5);
+}
+
+/// @pass bokeh scale=0.5 reads=plate,ease
+@fragment
+fn fs_bokeh(in: NuxVert) -> @location(0) vec4<f32> {
+    let here = textureSampleLevel(plate, plate_sampler, in.uv, 0.0);
+    let spread = abs(here.a * 2.0 - 1.0);
+    return vec4<f32>(here.rgb, clamp(spread * 0.8, 0.0, 1.0));
+}
+
+/// @pass settle scale=0.5 reads=bokeh,ease
+@fragment
+fn fs_settle(in: NuxVert) -> @location(0) vec4<f32> {
+    let mid = textureSampleLevel(bokeh, bokeh_sampler, in.uv, 0.0);
+    return vec4<f32>(mid.rgb, mid.a);
+}
+
+/// @pass develop reads=settle,ease
+@fragment
+fn fs_develop(in: NuxVert) -> @location(0) vec4<f32> {
+    let soft = textureSampleLevel(settle, settle_sampler, in.uv, 0.0);
+    return vec4<f32>(clamp(soft.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+        assert!(
+            alpha_problems(five_pass_coc).is_empty(),
+            "intermediate CoC-packing passes must not trigger non-premultiplied alpha: {:?}",
+            alpha_problems(five_pass_coc)
+        );
+
+        // A mid-line block comment containing a commented-out `/// @pass` after
+        // the real final pass must NOT hide a non-premultiplied final pass.
+        let commented_trailing_pass = r#"
+/// @pass plate scale=0.5
+@fragment
+fn fs_plate(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.uv, 0.0, in.uv.x);
+}
+
+/// @pass develop reads=plate
+@fragment
+fn fs_develop(in: NuxVert) -> @location(0) vec4<f32> {
+    let rgb = vec3<f32>(0.9, 0.4, 0.2);
+    let a = smoothstep(0.1, 0.9, in.uv.x);
+    return vec4<f32>(rgb, a);
+}
+
+const UNUSED: f32 = 1.0; /*
+/// @pass disabled_pass reads=develop
+@fragment
+fn fs_disabled(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0);
+}
+*/
+"#;
+        let found_commented = alpha_problems(commented_trailing_pass);
+        assert_eq!(
+            found_commented.len(),
+            1,
+            "mid-line block-commented @pass must not bypass real final pass: {found_commented:?}"
+        );
+        assert_eq!(found_commented[0].0, "fs_develop");
     }
 
     #[test]

@@ -1326,3 +1326,262 @@ component Home
     assert_eq!(answer["warned"]["targets"], serde_json::json!(["ios:apple_app_store"]), "{explain_json}");
     assert_eq!(answer["quiet"]["targets"], serde_json::json!(["ios:apple_app_store"]), "{explain_json}");
 }
+
+#[test]
+fn check_strict_media_and_build_package_shader_nuxie_media_textures() {
+    let png_bytes = |width: u32, height: u32, tag: u8| -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(13u32.to_be_bytes());
+        bytes.extend(b"IHDR");
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0]);
+        bytes.extend([tag; 16]);
+        bytes
+    };
+
+    let dir = TempDir::new("shader-nuxie-media-build");
+    dir.write("nux.toml", "[app]\nplatform = \"nuxie\"\n");
+    dir.write(
+        "media.pr",
+        r#"use picture, Picture from "nuxie/media"
+
+shape FrameSource
+  image_urls: string[]
+
+shape Negative
+  still: Picture
+  depth: Picture
+
+source server harbor_negative(): Negative
+  let still = picture(model="fal-ai/nano-banana-pro", prompt="harbor quay")
+  let depth = picture(model="fal-ai/nano-banana-pro/edit", prompt="depth map", references=FrameSource(image_urls=[still.address]))
+  Negative(still=still, depth=depth)
+
+source server mood_tint(mood: enum<"day", "night">): Picture
+  let backdrop = picture(model="xai/grok-imagine-image-2.0", prompt=`${mood == "day" ? "bright day" : "quiet night"}`)
+  backdrop
+"#,
+    );
+    dir.write(
+        "shaders/viewfinder.wgsl",
+        r#"@group(1) @binding(1) var negative: texture_2d<f32>;
+@group(1) @binding(2) var depth: texture_2d<f32>;
+
+/// @pass plate scale=0.5
+@fragment
+fn fs_plate(in: NuxVert) -> @location(0) vec4<f32> {
+  let c = textureSampleLevel(negative, negative_sampler, in.uv, 0.0).rgb;
+  let z = textureSampleLevel(depth, depth_sampler, in.uv, 0.0).r;
+  let calm = sign(z - 0.5) * smoothstep(0.1, 0.9, abs(z - 0.5));
+  return vec4<f32>(c, calm * 0.5 + 0.5);
+}
+
+/// @pass develop reads=plate
+@fragment
+fn fs_develop(in: NuxVert) -> @location(0) vec4<f32> {
+  let soft = textureSampleLevel(plate, plate_sampler, in.uv, 0.0);
+  return vec4<f32>(clamp(soft.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#,
+    );
+    dir.write(
+        "shaders/sky.wgsl",
+        r#"@group(1) @binding(1) var backdrop: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+  return vec4<f32>(textureSample(backdrop, backdrop_sampler, in.uv).rgb, 1.0);
+}
+"#,
+    );
+    dir.write(
+        "viewfinder.pr",
+        r#"use shader from "nux/graphics"
+
+component Viewfinder
+  props
+    negative: string
+    depth: string
+    backdrop: string
+
+  view
+    column id="stage"
+      shader "shaders/viewfinder.wgsl" id="vf" width=320 height=320 negative=negative depth=depth
+      shader "shaders/sky.wgsl" id="sky" width=320 height=120 backdrop=backdrop
+"#,
+    );
+    dir.write(
+        "main.pr",
+        r#"use harbor_negative, mood_tint from "media"
+use Viewfinder from "viewfinder"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource negative = harbor_negative()
+  state mood: enum<"day", "night"> = "day"
+  resource sky = mood_tint(mood=mood)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Viewfinder(negative=negative.still.address, depth=negative.depth.address, backdrop=sky.address)
+"#,
+    );
+    dir.write(
+        "main.test.pr",
+        r#"test "opens viewfinder backed by nuxie/media shader textures"
+  event opened
+  expect route home
+  expect has "vf"
+  expect state negative.still.address == "media/negative/still"
+  expect state negative.depth.address == "media/negative/depth"
+  expect state sky.address == "media/sky/day/backdrop"
+"#,
+    );
+
+    let folder = dir.path.to_str().unwrap();
+
+    // 1. Unresolved: `nux check --json` passes with stand-ins and exposes all 4 media steps,
+    //    while `nux check --strict-media --json` fails cleanly listing all missing pictures.
+    let (code, check_unresolved) = call(&["check", folder, "--json"]);
+    assert_eq!(code, CLEAN, "stand-in check must pass:\n{check_unresolved}");
+    let parsed_unresolved: serde_json::Value = serde_json::from_str(&check_unresolved).unwrap();
+    let steps = parsed_unresolved["media_steps"].as_array().expect("media_steps");
+    assert_eq!(steps.len(), 4, "expected still, depth, day, night steps: {check_unresolved}");
+
+    let (strict_code, strict_unresolved) = call(&["check", folder, "--strict-media", "--json"]);
+    assert_eq!(strict_code, REFUSED, "unresolved shader media must fail --strict-media:\n{strict_unresolved}");
+    let parsed_strict: serde_json::Value = serde_json::from_str(&strict_unresolved).unwrap();
+    let missing = parsed_strict["missing_media"].as_array().expect("missing_media");
+    assert_eq!(missing.len(), 4, "expected 4 missing media steps: {strict_unresolved}");
+
+    // 2. Write verified blobs + `media.lock` for still -> depth + day + night.
+    let still_recipe = steps[0]["recipe"].as_str().unwrap().to_owned();
+    let day_recipe = steps[2]["recipe"].as_str().unwrap().to_owned();
+    let night_recipe = steps[3]["recipe"].as_str().unwrap().to_owned();
+
+    let still_bytes = png_bytes(256, 256, 0x11);
+    let depth_bytes = png_bytes(128, 128, 0x22);
+    let day_bytes = png_bytes(256, 128, 0x33);
+    let night_bytes = png_bytes(256, 128, 0x44);
+
+    let still_hash = nux_bundle_verify::sha256_hex(&still_bytes);
+    let depth_hash = nux_bundle_verify::sha256_hex(&depth_bytes);
+    let day_hash = nux_bundle_verify::sha256_hex(&day_bytes);
+    let night_hash = nux_bundle_verify::sha256_hex(&night_bytes);
+
+    let write_blob = |hash: &str, bytes: &[u8]| {
+        let rel = format!(".nuxie/media/{hash}.png");
+        let full = dir.path.join(&rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, bytes).unwrap();
+        (rel, format!("sha256:{hash}"))
+    };
+    let (still_rel, still_chosen) = write_blob(&still_hash, &still_bytes);
+    let (depth_rel, depth_chosen) = write_blob(&depth_hash, &depth_bytes);
+    let (day_rel, day_chosen) = write_blob(&day_hash, &day_bytes);
+    let (night_rel, night_chosen) = write_blob(&night_hash, &night_bytes);
+
+    // Resolve step 1 first to obtain step 2's resolved recipe hash.
+    dir.write(
+        "media.lock",
+        &serde_json::json!({
+            "schema": "nuxie.media-lock.v1",
+            "entries": {
+                &still_recipe: {
+                    "chosen": still_chosen,
+                    "made": [still_chosen],
+                    "contentType": "image/png"
+                }
+            }
+        })
+        .to_string(),
+    );
+    let (mid_code, mid_out) = call(&["check", folder, "--json"]);
+    assert_eq!(mid_code, CLEAN, "{mid_out}");
+    let parsed_mid: serde_json::Value = serde_json::from_str(&mid_out).unwrap();
+    let depth_recipe = parsed_mid["media_steps"][1]["recipe"].as_str().unwrap().to_owned();
+
+    dir.write(
+        "media.lock",
+        &serde_json::json!({
+            "schema": "nuxie.media-lock.v1",
+            "entries": {
+                &still_recipe: {
+                    "chosen": still_chosen,
+                    "made": [still_chosen],
+                    "contentType": "image/png"
+                },
+                &depth_recipe: {
+                    "chosen": depth_chosen,
+                    "made": [depth_chosen],
+                    "contentType": "image/png"
+                },
+                &day_recipe: {
+                    "chosen": day_chosen,
+                    "made": [day_chosen],
+                    "contentType": "image/png"
+                },
+                &night_recipe: {
+                    "chosen": night_chosen,
+                    "made": [night_chosen],
+                    "contentType": "image/png"
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    // 3. Resolved: `nux check --strict-media --json` passes with 0 refusals, 0 missing_media,
+    //    and all 4 steps resolved with real addresses and dimensions.
+    let (ok_code, check_resolved) = call(&["check", folder, "--strict-media", "--json"]);
+    assert_eq!(ok_code, CLEAN, "resolved shader media must pass --strict-media:\n{check_resolved}");
+    let parsed_ok: serde_json::Value = serde_json::from_str(&check_resolved).unwrap();
+    assert_eq!(parsed_ok["missing_media"], serde_json::json!([]));
+    let ok_steps = parsed_ok["media_steps"].as_array().unwrap();
+    assert_eq!(ok_steps[0]["address"].as_str(), Some(still_rel.as_str()));
+    assert_eq!(ok_steps[1]["address"].as_str(), Some(depth_rel.as_str()));
+    assert_eq!(ok_steps[2]["address"].as_str(), Some(day_rel.as_str()));
+    assert_eq!(ok_steps[3]["address"].as_str(), Some(night_rel.as_str()));
+
+    // 4. `nux build` packages all 4 `.nuxie/media/<sha256>.png` blobs into `manifest.json` + `sha256/*`.
+    let out_root = TempDir::new("shader-nuxie-media-out");
+    let build_out = out_root.path.join("pub");
+    let (build_code, build_stdout) = call(&[
+        "build",
+        folder,
+        build_out.to_str().unwrap(),
+        "--experience",
+        "shader-media",
+        "--json",
+    ]);
+    assert_eq!(build_code, CLEAN, "nux build failed:\n{build_stdout}");
+    let manifest_raw = fs::read_to_string(build_out.join("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    let assets = manifest["assets"].as_array().expect("manifest assets");
+    for (rel, hash) in [
+        (&still_rel, &still_hash),
+        (&depth_rel, &depth_hash),
+        (&day_rel, &day_hash),
+        (&night_rel, &night_hash),
+    ] {
+        let entry = assets
+            .iter()
+            .find(|a| a["path"].as_str() == Some(rel.as_str()))
+            .unwrap_or_else(|| panic!("expected `{rel}` in manifest.json: {manifest_raw}"));
+        assert_eq!(entry["kind"].as_str(), Some("picture"));
+        assert_eq!(entry["sha256"].as_str(), Some(hash.as_str()));
+        assert_eq!(entry["key"].as_str(), Some(format!("sha256/{hash}").as_str()));
+        assert!(build_out.join(format!("sha256/{hash}")).is_file());
+    }
+}

@@ -14,7 +14,7 @@ use core::fmt::Write as _;
 use primer_plan::{
     ArmId, ArmPropFill, BindingId, BindingRow, ComponentId, ComponentRow, ConstantRow, Does, ElementAt,
     ElementId, ElementObjectRow, ElementRow, EngineValue, Fill, HandlerId, HandlerRow, InputRow, IslandRow, ObjectId,
-    RegionId, RegionKind, RowId, Shows, SlotFill, Tables,
+    RegionId, RegionKind, RowId, SceneAsset, Shows, SlotFill, Tables,
     property::{semantics, words},
 };
 
@@ -1914,7 +1914,23 @@ fn emit_wasm_canvas_island(
                 None
             }
             keys::TYPE_SHADER_INPUT_IMAGE => {
-                if let Some(asset) = find_asset(tables, consts, keys::PROP_SHADER_INPUT_IMAGE_ASSET_ID) {
+                if let Some(&b_id) = idx
+                    .target_bindings
+                    .get(&(el_id, pos as u32, keys::PROP_SHADER_INPUT_IMAGE_ASSET_ID))
+                {
+                    if let Some(b) = tables.bindings.get(b_id.index()) {
+                        let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
+                        seen_inputs.insert(name.to_owned());
+                        input_entries.push(format!("{}: () => ({expr})", js_string(name)));
+                    }
+                    for asset in &tables.assets {
+                        if let SceneAsset::Picture { path, .. } = asset
+                            && !path.is_empty()
+                        {
+                            collector.assets.insert(path.clone());
+                        }
+                    }
+                } else if let Some(asset) = find_asset(tables, consts, keys::PROP_SHADER_INPUT_IMAGE_ASSET_ID) {
                     collector.assets.insert(asset.to_owned());
                     seen_inputs.insert(name.to_owned());
                     input_entries.push(format!("{}: () => {}", js_string(name), js_string(asset)));
@@ -1922,7 +1938,23 @@ fn emit_wasm_canvas_island(
                 None
             }
             keys::TYPE_SHADER_INPUT_VIDEO => {
-                if let Some(asset) = find_asset(tables, consts, keys::PROP_SHADER_INPUT_VIDEO_ASSET_ID) {
+                if let Some(&b_id) = idx
+                    .target_bindings
+                    .get(&(el_id, pos as u32, keys::PROP_SHADER_INPUT_VIDEO_ASSET_ID))
+                {
+                    if let Some(b) = tables.bindings.get(b_id.index()) {
+                        let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
+                        seen_inputs.insert(name.to_owned());
+                        input_entries.push(format!("{}: () => ({expr})", js_string(name)));
+                    }
+                    for asset in &tables.assets {
+                        if let SceneAsset::Video { path, .. } = asset
+                            && !path.is_empty()
+                        {
+                            collector.assets.insert(path.clone());
+                        }
+                    }
+                } else if let Some(asset) = find_asset(tables, consts, keys::PROP_SHADER_INPUT_VIDEO_ASSET_ID) {
                     collector.assets.insert(asset.to_owned());
                     seen_inputs.insert(name.to_owned());
                     input_entries.push(format!("{}: () => {}", js_string(name), js_string(asset)));
