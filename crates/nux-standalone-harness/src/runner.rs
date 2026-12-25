@@ -2043,6 +2043,9 @@ impl<'a> StandaloneSession<'a> {
             SwipeDirection::Left | SwipeDirection::Up => current.saturating_add(1),
             SwipeDirection::Right | SwipeDirection::Down => current.saturating_sub(1),
         };
+        if next == current {
+            return Ok(());
+        }
         self.scroll_snap_to(instance, path, component, object, next)
     }
 

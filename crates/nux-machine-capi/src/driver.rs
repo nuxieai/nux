@@ -169,6 +169,8 @@ pub struct NuxPlayerDriverRound {
 
 /// The engine's `TYPE_SCENE3D_EVENT_SLOT` core type key for outbound `<scene3d>` script events.
 const TYPE_SCENE3D_EVENT_SLOT: u32 = 63101;
+/// The engine's `TYPE_SCROLL_CONSTRAINT` core type key for snapped `<scroll>` index reports.
+const TYPE_SCROLL_CONSTRAINT: u32 = 521;
 /// Engine `NUX_PLAYER_EVENT_PROPERTY_KIND_*` discriminants.
 const EVENT_PROPERTY_KIND_NUMBER: u32 = 0;
 const EVENT_PROPERTY_KIND_BOOL: u32 = 1;
@@ -465,6 +467,11 @@ unsafe fn reports<'a>(round: *const NuxPlayerDriverRound) -> Option<(usize, Vec<
         } else {
             None
         };
+        let scroll_snap = if report.event_core_type == TYPE_SCROLL_CONSTRAINT {
+            Some(unsafe { read_scroll_snap_index(report) }?)
+        } else {
+            None
+        };
         heard.push(Reported {
             listener_target: report.has_listener_target.then_some(report.listener_target_local_id),
             created_id: report.has_created_target.then_some(report.created_target_id),
@@ -472,6 +479,7 @@ unsafe fn reports<'a>(round: *const NuxPlayerDriverRound) -> Option<(usize, Vec<
             path,
             text,
             script_event,
+            scroll_snap,
         });
     }
     Some((round.index, heard))
@@ -524,6 +532,48 @@ unsafe fn read_script_payload<'a>(report: &NuxPlayerDriverReport) -> Option<Repo
         };
     }
     Some(ReportedScriptPayload::None)
+}
+
+/// Reads the 0-based `"index"` property carried on a snapped `<scroll>` report
+/// (`event_core_type == 521`).
+///
+/// # Safety
+/// `report` must be a valid engine `NuxPlayerDriverReport` for the current round.
+unsafe fn read_scroll_snap_index(report: &NuxPlayerDriverReport) -> Option<u32> {
+    if report.property_count == 0
+        || report.properties.is_null()
+        || report.property_stride < size_of::<NuxPlayerEventPropertyView>()
+    {
+        return None;
+    }
+    for idx in 0..report.property_count {
+        let offset = idx.checked_mul(report.property_stride)?;
+        // SAFETY: the engine lays out `property_count` property views `property_stride` bytes apart.
+        let prop = unsafe {
+            &*report.properties.cast::<u8>().add(offset).cast::<NuxPlayerEventPropertyView>()
+        };
+        if usize::try_from(prop.struct_size).ok()? < size_of::<NuxPlayerEventPropertyView>() {
+            return None;
+        }
+        let prop_name = if prop.name.ptr.is_null() {
+            ""
+        } else {
+            // SAFETY: the engine's property name view is valid for the call.
+            let bytes = unsafe { core::slice::from_raw_parts(prop.name.ptr, prop.name.len) };
+            core::str::from_utf8(bytes).ok()?
+        };
+        if prop_name != "index" || prop.kind != EVENT_PROPERTY_KIND_NUMBER {
+            continue;
+        }
+        if prop.integer_value > 0 && prop.integer_value <= u64::from(u32::MAX) {
+            return u32::try_from(prop.integer_value).ok();
+        }
+        if prop.number_value.is_finite() && prop.number_value >= 0.0 {
+            return Some(prop.number_value.round().min(u32::MAX as f32) as u32);
+        }
+        return None;
+    }
+    None
 }
 
 /// The object a host hands back by its path and row keys, as the session

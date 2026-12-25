@@ -80,7 +80,7 @@ use nux_scene_driver::{
     find_handler, live_control_state, platform_control_at, resolve_surface_shared_pairs, row_key, select_menu_css_id_at, select_menu_for_press, sync_dynamic_select_displays_cached,
     surface_begin_flights_operations, surface_carried_path_root, surface_drop_flight_records_operations, surface_drop_operations_excluding_views, surface_end_flights_operations, surface_field_heard,
     surface_opacity_operations, surface_opacity_operations_excluding_views, surface_operations, surface_presentation_cover_progress_operations, surface_presentation_progress_operations, surface_presentation_source_id, surface_press_heard, surface_report_heard, surface_row_operations_with_roots, surface_row_root, surface_row_root_box_and_style_ids,
-    surface_row_root_opacities_compact, surface_script_event_heard, surface_scroll_snap_heard, surface_shared_elements, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_transition_drag_operations, surface_video_events_armed, surface_video_heard,
+    surface_row_root_opacities_compact, surface_script_event_heard, surface_scroll_snap_heard, surface_scroll_snap_writeback, surface_shared_elements, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_transition_drag_operations, surface_video_events_armed, surface_video_heard,
     VIDEO_TYPE_KEY, VideoEvent,
 };
 
@@ -1792,6 +1792,9 @@ pub struct Reported<'a> {
     pub path: Vec<Segment>,
     pub text: Option<&'a str>,
     pub script_event: Option<ReportedScriptPayload<'a>>,
+    /// Committed 0-based snapped `<scroll>` index when the report originates
+    /// from a `ScrollConstraint` (`event_core_type == 521`).
+    pub scroll_snap: Option<u32>,
 }
 
 impl<'a> Reported<'a> {
@@ -1807,6 +1810,7 @@ impl<'a> Reported<'a> {
                 path,
                 text: None,
                 script_event: None,
+                scroll_snap: None,
             },
             SwipeTarget::Created(id) => Self {
                 listener_target: None,
@@ -1815,6 +1819,7 @@ impl<'a> Reported<'a> {
                 path,
                 text: None,
                 script_event: None,
+                scroll_snap: None,
             },
         }
     }
@@ -1831,6 +1836,7 @@ impl<'a> Reported<'a> {
                 path,
                 text: None,
                 script_event: None,
+                scroll_snap: None,
             },
             PressTarget::Created(id) => Self {
                 listener_target: None,
@@ -1839,6 +1845,33 @@ impl<'a> Reported<'a> {
                 path,
                 text: None,
                 script_event: None,
+                scroll_snap: None,
+            },
+        }
+    }
+
+    /// A committed snapped `<scroll>` index change (`index`, 0-based) reported
+    /// by the engine on `target` along `path`, heard as the scroll's `change=`
+    /// handler in [`Session::round`].
+    pub fn scroll_snap(target: PressTarget, index: u32, path: Vec<Segment>) -> Self {
+        match target {
+            PressTarget::Loaded(local_id) => Self {
+                listener_target: Some(local_id as usize),
+                created_id: None,
+                event: Some(words::CHANGE),
+                path,
+                text: None,
+                script_event: None,
+                scroll_snap: Some(index),
+            },
+            PressTarget::Created(id) => Self {
+                listener_target: None,
+                created_id: Some(id),
+                event: Some(words::CHANGE),
+                path,
+                text: None,
+                script_event: None,
+                scroll_snap: Some(index),
             },
         }
     }
@@ -6405,6 +6438,25 @@ impl Session {
             }
             return Ok(());
         }
+        if let Some(index) = report.scroll_snap {
+            let target = if let Some(created_id) = report.created_id {
+                Some(PressTarget::Created(created_id))
+            } else if let Some(local_id) = report.listener_target
+                && let Ok(local_u32) = u32::try_from(local_id)
+            {
+                Some(PressTarget::Loaded(local_u32))
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                for instance in self.surface_active_rows(page.instance) {
+                    if matches!(self.heard_scroll_snap(instance.0, target, &report.path, index, self.now)?, Came::Stepped) {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
         if let Some(created_id) = report.created_id {
             for instance in self.surface_active_rows(page.instance) {
                 let came = if event == TAP_EVENT {
@@ -8018,16 +8070,45 @@ impl Session {
         else {
             return Ok(Came::Gone);
         };
-        let kind = match surface_scroll_snap_heard(&self.plan, &self.device.alive.view, component, Instance(instance), &report, index) {
-            Ok(kind) => kind,
-            Err(Uncarried::NoHandler { .. }) => return Ok(Came::Unheard),
+        let stepped = match surface_scroll_snap_heard(&self.plan, &self.device.alive.view, component, Instance(instance), &report, index) {
+            Ok(kind) => {
+                self.scene_report(kind, None, now)?;
+                true
+            }
+            Err(Uncarried::NoHandler { .. }) => false,
             Err(_) => {
                 self.fail(FaultCode::EngineFailed);
                 return Err(Status::Faulted);
             }
         };
-        self.scene_report(kind, None, now)?;
-        Ok(Came::Stepped)
+        // If Primer rejected or redirected `index=` (or this controlled `<scroll>`
+        // has `index=` without `change=`), emit an explicit `PROP_SCROLL_TARGET_INDEX`
+        // write-back so the engine springs back to Primer's authoritative index.
+        if let Some(write) =
+            surface_scroll_snap_writeback(&self.plan, &self.device.alive.view, component, Instance(instance), &report, index)
+        {
+            let writes = self.translate_writes_for_instance(instance, &[write]);
+            match surface_operations(&writes) {
+                Ok(operations) => {
+                    let count = operations.len();
+                    if let Some(list) = self.held.get_or_default(instance) {
+                        list.extend(operations);
+                    }
+                    if let Some(seqs) = self.surface_held_seq.get_or_default(instance) {
+                        for _ in 0..count {
+                            self.surface_seq = self.surface_seq.saturating_add(1);
+                            seqs.push(self.surface_seq);
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.fail(FaultCode::EngineFailed);
+                    return Err(Status::Faulted);
+                }
+            }
+            return Ok(Came::Stepped);
+        }
+        Ok(if stepped { Came::Stepped } else { Came::Unheard })
     }
 
     /// One committed swipe reported by the engine on a CSS `DragSource` of
@@ -13188,6 +13269,7 @@ component Detail
             path: Vec::new(),
             text: None,
             script_event: None,
+            scroll_snap: None,
         };
         session.round(home, true, &[motion_report], &mut |_| true).unwrap();
         assert_eq!(
@@ -15714,9 +15796,9 @@ component Detail
 
         // One round delivers Back press on Detail followed by Detail's animationend AND raw "animationend 1".
         let reports = [
-            Reported { listener_target: None, created_id: Some(back_id), event: Some(TAP_EVENT), path: Vec::new(), text: None, script_event: None },
-            Reported { listener_target: None, created_id: None, event: Some(&detail_end), path: Vec::new(), text: None, script_event: None },
-            Reported { listener_target: None, created_id: None, event: Some("animationend 1"), path: Vec::new(), text: None, script_event: None },
+            Reported { listener_target: None, created_id: Some(back_id), event: Some(TAP_EVENT), path: Vec::new(), text: None, script_event: None, scroll_snap: None },
+            Reported { listener_target: None, created_id: None, event: Some(&detail_end), path: Vec::new(), text: None, script_event: None, scroll_snap: None },
+            Reported { listener_target: None, created_id: None, event: Some("animationend 1"), path: Vec::new(), text: None, script_event: None, scroll_snap: None },
         ];
         session.round(home, true, &reports, &mut |_| true).unwrap();
         assert_eq!(session.presented_count(), 1, "Detail popped");
@@ -15735,6 +15817,7 @@ component Detail
             path: Vec::new(),
             text: None,
             script_event: None,
+            scroll_snap: None,
         }];
         session.round(home, true, &home_reports, &mut |_| true).unwrap();
         assert_eq!(
@@ -18388,6 +18471,7 @@ component Second
                 path: Vec::new(),
                 text: None,
                 script_event: None,
+                scroll_snap: None,
             };
             s.round(first, true, &[spurious], &mut |_| true).unwrap();
             assert_eq!(s.slot("landed"), Ok(SlotValue::Number(0.0)), "in-place `#f` flight must not fire route `moveend=`");

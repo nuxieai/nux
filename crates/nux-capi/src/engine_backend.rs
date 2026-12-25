@@ -405,6 +405,83 @@ impl Drop for EngineCDriver {
     }
 }
 
+pub(crate) fn build_driver_prop_storage(
+    events: &[EnginePlayerEvent],
+) -> Vec<Vec<NuxPlayerEventPropertyView>> {
+    const PAYLOAD_PROP_NAME: &[u8] = b"payload";
+    const SCROLL_INDEX_PROP_NAME: &[u8] = b"index";
+    let mut prop_storage: Vec<Vec<NuxPlayerEventPropertyView>> =
+        Vec::with_capacity(events.len());
+    for ev in events {
+        let props = match ev {
+            EnginePlayerEvent::ScriptEvent(sev) => match &sev.payload {
+                ScriptEventPayload::None => Vec::new(),
+                ScriptEventPayload::Number(n) => vec![NuxPlayerEventPropertyView {
+                    struct_size: u32::try_from(
+                        std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                    )
+                    .unwrap_or(u32::MAX),
+                    kind: NUX_PLAYER_EVENT_PROPERTY_KIND_NUMBER,
+                    name: NuxStringView {
+                        data: PAYLOAD_PROP_NAME.as_ptr().cast(),
+                        len: PAYLOAD_PROP_NAME.len(),
+                    },
+                    number_value: *n as f32,
+                    ..NuxPlayerEventPropertyView::default()
+                }],
+                ScriptEventPayload::Bool(b) => vec![NuxPlayerEventPropertyView {
+                    struct_size: u32::try_from(
+                        std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                    )
+                    .unwrap_or(u32::MAX),
+                    kind: NUX_PLAYER_EVENT_PROPERTY_KIND_BOOL,
+                    name: NuxStringView {
+                        data: PAYLOAD_PROP_NAME.as_ptr().cast(),
+                        len: PAYLOAD_PROP_NAME.len(),
+                    },
+                    bool_value: *b,
+                    ..NuxPlayerEventPropertyView::default()
+                }],
+                ScriptEventPayload::String(s) => vec![NuxPlayerEventPropertyView {
+                    struct_size: u32::try_from(
+                        std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                    )
+                    .unwrap_or(u32::MAX),
+                    kind: NUX_PLAYER_EVENT_PROPERTY_KIND_STRING,
+                    name: NuxStringView {
+                        data: PAYLOAD_PROP_NAME.as_ptr().cast(),
+                        len: PAYLOAD_PROP_NAME.len(),
+                    },
+                    string_value: NuxByteView {
+                        data: if s.is_empty() {
+                            ptr::null()
+                        } else {
+                            s.as_ptr()
+                        },
+                        len: s.len(),
+                    },
+                    ..NuxPlayerEventPropertyView::default()
+                }],
+            },
+            EnginePlayerEvent::ScrollSnap(snap) => vec![NuxPlayerEventPropertyView {
+                struct_size: u32::try_from(std::mem::size_of::<NuxPlayerEventPropertyView>())
+                    .unwrap_or(u32::MAX),
+                kind: NUX_PLAYER_EVENT_PROPERTY_KIND_NUMBER,
+                name: NuxStringView {
+                    data: SCROLL_INDEX_PROP_NAME.as_ptr().cast(),
+                    len: SCROLL_INDEX_PROP_NAME.len(),
+                },
+                number_value: snap.index as f32,
+                integer_value: u64::from(snap.index),
+                ..NuxPlayerEventPropertyView::default()
+            }],
+            _ => Vec::new(),
+        };
+        prop_storage.push(props);
+    }
+    prop_storage
+}
+
 /// Marshal engine round events into C-ABI [`NuxPlayerDriverReport`] views.
 ///
 /// Returned reports borrow directly from `events` and `prop_storage` (which
@@ -583,6 +660,59 @@ pub(crate) fn build_driver_reports(
                     created_target_id,
                 });
             }
+            EnginePlayerEvent::ScrollSnap(snap) => {
+                // Forward snapped `<scroll>` index commits through the player
+                // driver so `nux-machine` invokes `change(index)` in the same
+                // frame with zero C-ABI struct changes.
+                let (
+                    has_listener_target,
+                    listener_target_local_id,
+                    has_created_target,
+                    created_target_id,
+                ) = match snap.object {
+                    Some(EngineObjectRef::Loaded(local)) => (true, local as usize, false, 0),
+                    Some(EngineObjectRef::Id(cid)) => (false, 0, true, cid),
+                    None => continue,
+                };
+                let idx = reported_event_idx;
+                reported_event_idx = reported_event_idx.saturating_add(1);
+                reports.push(NuxPlayerDriverReport {
+                    struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
+                        .unwrap_or(u32::MAX),
+                    event_local_index: idx,
+                    event_core_type: u32::from(nux::engine::scroll::TYPE_SCROLL_CONSTRAINT),
+                    name: NuxStringView {
+                        data: CHANGE_EVENT_NAME.as_ptr().cast(),
+                        len: CHANGE_EVENT_NAME.len(),
+                    },
+                    url: NuxStringView::default(),
+                    target: NuxStringView::default(),
+                    seconds_delay: 0.0,
+                    has_source_artboard_global_id: false,
+                    source_artboard_global_id: 0,
+                    has_listener_target,
+                    listener_target_local_id,
+                    path: ptr::null(),
+                    path_len: 0,
+                    list_items: ptr::null(),
+                    list_item_count: 0,
+                    properties: if props.is_empty() {
+                        ptr::null()
+                    } else {
+                        props.as_ptr()
+                    },
+                    property_count: props.len(),
+                    property_stride: std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                    row_keys: ptr::null(),
+                    row_key_count: 0,
+                    has_field_text: false,
+                    field_text: NuxStringView::default(),
+                    has_motion_ended: false,
+                    motion_ended: 0,
+                    has_created_target,
+                    created_target_id,
+                });
+            }
             _ => {}
         }
     }
@@ -595,65 +725,7 @@ impl EngineDriver for EngineCDriver {
         round: EngineDriverRound<'_>,
         writer: &mut EngineWriter<'_>,
     ) -> Result<(), String> {
-        const PAYLOAD_PROP_NAME: &[u8] = b"payload";
-        let mut prop_storage: Vec<Vec<NuxPlayerEventPropertyView>> =
-            Vec::with_capacity(round.events.len());
-        for ev in round.events {
-            let props = match ev {
-                EnginePlayerEvent::ScriptEvent(sev) => match &sev.payload {
-                    ScriptEventPayload::None => Vec::new(),
-                    ScriptEventPayload::Number(n) => vec![NuxPlayerEventPropertyView {
-                        struct_size: u32::try_from(
-                            std::mem::size_of::<NuxPlayerEventPropertyView>(),
-                        )
-                        .unwrap_or(u32::MAX),
-                        kind: NUX_PLAYER_EVENT_PROPERTY_KIND_NUMBER,
-                        name: NuxStringView {
-                            data: PAYLOAD_PROP_NAME.as_ptr().cast(),
-                            len: PAYLOAD_PROP_NAME.len(),
-                        },
-                        number_value: *n as f32,
-                        ..NuxPlayerEventPropertyView::default()
-                    }],
-                    ScriptEventPayload::Bool(b) => vec![NuxPlayerEventPropertyView {
-                        struct_size: u32::try_from(
-                            std::mem::size_of::<NuxPlayerEventPropertyView>(),
-                        )
-                        .unwrap_or(u32::MAX),
-                        kind: NUX_PLAYER_EVENT_PROPERTY_KIND_BOOL,
-                        name: NuxStringView {
-                            data: PAYLOAD_PROP_NAME.as_ptr().cast(),
-                            len: PAYLOAD_PROP_NAME.len(),
-                        },
-                        bool_value: *b,
-                        ..NuxPlayerEventPropertyView::default()
-                    }],
-                    ScriptEventPayload::String(s) => vec![NuxPlayerEventPropertyView {
-                        struct_size: u32::try_from(
-                            std::mem::size_of::<NuxPlayerEventPropertyView>(),
-                        )
-                        .unwrap_or(u32::MAX),
-                        kind: NUX_PLAYER_EVENT_PROPERTY_KIND_STRING,
-                        name: NuxStringView {
-                            data: PAYLOAD_PROP_NAME.as_ptr().cast(),
-                            len: PAYLOAD_PROP_NAME.len(),
-                        },
-                        string_value: NuxByteView {
-                            data: if s.is_empty() {
-                                ptr::null()
-                            } else {
-                                s.as_ptr()
-                            },
-                            len: s.len(),
-                        },
-                        ..NuxPlayerEventPropertyView::default()
-                    }],
-                },
-                _ => Vec::new(),
-            };
-            prop_storage.push(props);
-        }
-
+        let prop_storage = build_driver_prop_storage(round.events);
         let reports = build_driver_reports(round.events, &prop_storage);
         let round_view = NuxPlayerDriverRound {
             struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverRound>())

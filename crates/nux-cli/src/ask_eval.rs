@@ -41,6 +41,7 @@ use primer_plan::{ComponentId, On, Place as PlanPlace, Plan, Value};
 use nux_scene_driver::{
     Operation, PressReport as DriverPressReport, PressTarget, Stacked, surface_operations,
     surface_press_heard, surface_script_event_heard, surface_scroll_snap_heard,
+    surface_scroll_snap_writeback,
 };
 use primer_plan::property::Written;
 use serde_json::{Map, Number, Value as JsonValue};
@@ -682,6 +683,7 @@ impl EngineDriver for PendingDriver {
                 && !state.ended
             {
                 for ev in round.events {
+                    let mut scroll_snap_ctx: Option<(u64, u32)> = None;
                     let matched_kind = match ev {
                         EnginePlayerEvent::ScriptEvent(sev) => {
                             let Some(EngineObjectRef::Id(created_id)) = sev.object else {
@@ -720,6 +722,7 @@ impl EngineDriver for PendingDriver {
                             let Some(EngineObjectRef::Id(created_id)) = snap.object else {
                                 continue;
                             };
+                            scroll_snap_ctx = Some((created_id, snap.index));
                             let report = DriverPressReport {
                                 target: PressTarget::Created(created_id),
                                 path: &[],
@@ -803,6 +806,31 @@ impl EngineDriver for PendingDriver {
                             let mut queue = self.action_haptics.borrow_mut();
                             for h in haptics {
                                 queue.push((time_ms, h));
+                            }
+                        }
+                    }
+                    if let Some((created_id, snap_idx)) = scroll_snap_ctx {
+                        let report = DriverPressReport {
+                            target: PressTarget::Created(created_id),
+                            path: &[],
+                        };
+                        let stack = state.record.stack();
+                        for on in stack.iter().rev() {
+                            let Some(comp) = on.component(self.plan.tables()) else {
+                                continue;
+                            };
+                            if let Some(write) = surface_scroll_snap_writeback(
+                                &self.plan,
+                                &state.view,
+                                comp,
+                                on.instance,
+                                &report,
+                                snap_idx,
+                            ) {
+                                if let Ok(wb_ops) = surface_operations(&[write]) {
+                                    routed_ops.extend(wb_ops);
+                                }
+                                break;
                             }
                         }
                     }

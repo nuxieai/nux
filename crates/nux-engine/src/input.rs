@@ -2460,7 +2460,11 @@ impl InputTable {
                 s.active_drag = false;
                 s.touch_holding = false;
                 s.stop_motion_on_touch_down();
-                s.resume_bounce_if_overscrolled();
+                if s.is_snapping_enabled() {
+                    s.pending_snap_after_cancel = true;
+                } else {
+                    s.resume_bounce_if_overscrolled();
+                }
             }
         }
         self.active_scroll = None;

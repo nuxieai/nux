@@ -1371,42 +1371,70 @@ fn push_scroll_control_props(
     let axis_key = if is_x { "left" } else { "top" };
     let client_prop = if is_x { "clientWidth" } else { "clientHeight" };
     let scroll_size_prop = if is_x { "scrollWidth" } else { "scrollHeight" };
-    let offset_prop = if is_x { "offsetLeft" } else { "offsetTop" };
-    let item_size_prop = if is_x { "offsetWidth" } else { "offsetHeight" };
+    let edge_prop = if is_x { "left" } else { "top" };
+    let rect_size_prop = if is_x { "width" } else { "height" };
 
     let mut body = String::new();
-    body.push_str("let _dragging = false, _reported = -1, _mounted = false, _timer = 0; ");
-    body.push_str("const _down = () => { _dragging = true; }; const _up = () => { _dragging = false; }; ");
-    body.push_str("el.addEventListener(\"pointerdown\", _down); el.addEventListener(\"pointerup\", _up); el.addEventListener(\"pointercancel\", _up); ");
-    body.push_str("const _items = () => { const ch = el.children; return (ch.length === 1 && ch[0].children && ch[0].children.length > 0) ? ch[0].children : ch; }; ");
+    body.push_str(
+        "let _dragging = false, _reported = -1, _mounted = false, _timer = 0, _raf = 0, _prog = false, _progTarget = 0, _progTimer = 0, _pendingIdx = null, _pendingScrollTo = null; ",
+    );
+    body.push_str(
+        "const _down = () => { _dragging = true; _prog = false; clearTimeout(_progTimer); }; ",
+    );
+    body.push_str("const _wheel = () => { _prog = false; clearTimeout(_progTimer); }; ");
+    body.push_str(
+        "const _items = () => { const ch = el.children; return (ch.length === 1 && ch[0].children && ch[0].children.length > 0) ? ch[0].children : ch; }; ",
+    );
     body.push_str(&format!(
-        "const _stopOf = (i) => {{ const max = Math.max(0, el.{scroll_size_prop} - el.{client_prop}); if ({is_page}) return Math.min(max, Math.max(0, i * el.{client_prop})); const items = _items(); if (!items.length) return 0; const item = items[Math.min(items.length - 1, Math.max(0, i))]; const raw = {is_center} ? (item.{offset_prop} + item.{item_size_prop} * 0.5 - el.{client_prop} * 0.5) : item.{offset_prop}; return Math.min(max, Math.max(0, raw)); }}; "
+        "const _stopOf = (i) => {{ const max = Math.max(0, el.{scroll_size_prop} - el.{client_prop}); if ({is_page}) return Math.min(max, Math.max(0, i * el.{client_prop})); const items = _items(); if (!items.length) return 0; const item = items[Math.min(items.length - 1, Math.max(0, i))]; const er = el.getBoundingClientRect(); const ir = item.getBoundingClientRect(); const start = ir.{edge_prop} - er.{edge_prop} + el.{scroll_prop}; const raw = {is_center} ? (start + ir.{rect_size_prop} * 0.5 - el.{client_prop} * 0.5) : start; return Math.min(max, Math.max(0, raw)); }}; "
     ));
     body.push_str(&format!(
         "const _indexOf = () => {{ const pos = el.{scroll_prop}; if ({is_page}) {{ const w = el.{client_prop}; return w > 0 ? Math.max(0, Math.round(pos / w)) : 0; }} const items = _items(); if (!items.length) return 0; let best = 0, bestD = Infinity; for (let i = 0; i < items.length; i++) {{ const d = Math.abs(_stopOf(i) - pos); if (d < bestD) {{ bestD = d; best = i; }} }} return best; }}; "
     ));
     body.push_str("const _rm = () => typeof window !== \"undefined\" && window.matchMedia?.(\"(prefers-reduced-motion: reduce)\")?.matches; ");
+    body.push_str(&format!(
+        "const _scrollToPos = (_t, _smooth) => {{ const _beh = (_smooth && !_rm()) ? \"smooth\" : \"auto\"; if (Math.abs(el.{scroll_prop} - _t) > 0.5) {{ _prog = true; _progTarget = _t; clearTimeout(_progTimer); _progTimer = setTimeout(() => {{ _prog = false; }}, _beh === \"smooth\" ? 600 : 80); }} if (typeof el.scrollTo === \"function\") el.scrollTo({{ {axis_key}: _t, behavior: _beh }}); else el.{scroll_prop} = _t; }}; "
+    ));
+    body.push_str(&format!(
+        "const _ready = () => el.isConnected && el.{client_prop} > 0 && ({is_page} || _items().length > 0); "
+    ));
+    body.push_str(
+        "const _applyPending = (_retries) => { _raf = 0; if (!_ready() && _retries > 0) { if (typeof requestAnimationFrame === \"function\") _raf = requestAnimationFrame(() => _applyPending(_retries - 1)); return; } if (_pendingIdx !== null) { const _idx = _pendingIdx; _pendingIdx = null; if (_idx !== _reported && !_dragging) { _reported = _idx; _scrollToPos(_stopOf(_idx), _mounted); } _mounted = true; } if (_pendingScrollTo !== null) { const _t = _pendingScrollTo; _pendingScrollTo = null; if (!_dragging) _scrollToPos(_t, _mounted); _mounted = true; } }; ",
+    );
+    body.push_str(
+        "const _scheduleInit = () => { if (_raf) return; if (typeof requestAnimationFrame === \"function\") _raf = requestAnimationFrame(() => _applyPending(2)); else _applyPending(0); }; ",
+    );
 
-    if let Some(idx_expr) = index_expr {
+    if let Some(ref idx_expr) = index_expr {
         body.push_str(&format!(
-            "{effect_sym}(() => {{ const _n = Number({idx_expr}); if (!Number.isFinite(_n)) return; const _idx = Math.max(0, Math.round(_n)); if (_idx === _reported || _dragging) {{ _mounted = true; return; }} _reported = _idx; const _t = _stopOf(_idx); const _beh = (_mounted && !_rm()) ? \"smooth\" : \"auto\"; if (typeof el.scrollTo === \"function\") el.scrollTo({{ {axis_key}: _t, behavior: _beh }}); else el.{scroll_prop} = _t; _mounted = true; }}); "
+            "{effect_sym}(() => {{ const _n = Number({idx_expr}); if (!Number.isFinite(_n)) return; const _idx = Math.max(0, Math.round(_n)); if (!_mounted && !_ready()) {{ _pendingIdx = _idx; _scheduleInit(); return; }} _pendingIdx = null; if (_idx === _reported || _dragging) {{ _mounted = true; return; }} _reported = _idx; _scrollToPos(_stopOf(_idx), _mounted); _mounted = true; }}); "
         ));
     }
-    if let Some(st_expr) = scroll_to_expr {
+    if let Some(ref st_expr) = scroll_to_expr {
         body.push_str(&format!(
-            "{effect_sym}(() => {{ const _v = Number({st_expr}); if (!Number.isFinite(_v) || _dragging) {{ _mounted = true; return; }} const _t = Math.max(0, _v); const _beh = (_mounted && !_rm()) ? \"smooth\" : \"auto\"; if (typeof el.scrollTo === \"function\") el.scrollTo({{ {axis_key}: _t, behavior: _beh }}); else el.{scroll_prop} = _t; _mounted = true; }}); "
+            "{effect_sym}(() => {{ const _v = Number({st_expr}); if (!Number.isFinite(_v)) return; const _t = Math.max(0, _v); if (!_mounted && (!el.isConnected || el.{client_prop} === 0)) {{ _pendingScrollTo = _t; _scheduleInit(); return; }} _pendingScrollTo = null; if (_dragging) {{ _mounted = true; return; }} _scrollToPos(_t, _mounted); _mounted = true; }}); "
         ));
     }
     if let Some(cb) = change_cb {
+        let reject_sync = if let Some(ref idx_expr) = index_expr {
+            format!(
+                " const _an = Number({idx_expr}); if (Number.isFinite(_an)) {{ const _auth = Math.max(0, Math.round(_an)); if (_auth !== _idx) {{ _reported = _auth; _scrollToPos(_stopOf(_auth), true); }} }}"
+            )
+        } else {
+            String::new()
+        };
         body.push_str(&format!(
-            "const _cb = {cb}; const _commit = () => {{ const _idx = _indexOf(); if (_idx !== _reported) {{ _reported = _idx; _cb(_idx); }} }}; const _onScroll = () => {{ clearTimeout(_timer); _timer = setTimeout(_commit, 120); }}; el.addEventListener(\"scrollend\", _commit); el.addEventListener(\"scroll\", _onScroll, {{ passive: true }}); "
+            "const _cb = {cb}; const _commit = (_fromEnd) => {{ clearTimeout(_timer); if (_dragging) return; if (_prog) {{ if (_fromEnd || Math.abs(el.{scroll_prop} - _progTarget) <= 1.5) {{ _prog = false; clearTimeout(_progTimer); }} return; }} const _idx = _indexOf(); if (_idx !== _reported) {{ _reported = _idx; _cb(_idx);{reject_sync} }} }}; const _onScrollEnd = () => _commit(true); const _onScroll = () => {{ clearTimeout(_timer); _timer = setTimeout(() => _commit(false), 120); }}; const _up = () => {{ if (!_dragging) return; _dragging = false; clearTimeout(_timer); _timer = setTimeout(() => _commit(false), 120); }}; el.addEventListener(\"pointerdown\", _down); el.addEventListener(\"wheel\", _wheel, {{ passive: true }}); if (typeof window !== \"undefined\") {{ window.addEventListener(\"pointerup\", _up); window.addEventListener(\"pointercancel\", _up); }} el.addEventListener(\"scrollend\", _onScrollEnd); el.addEventListener(\"scroll\", _onScroll, {{ passive: true }}); "
         ));
         body.push_str(&format!(
-            "{cleanup_sym}(() => {{ clearTimeout(_timer); el.removeEventListener(\"pointerdown\", _down); el.removeEventListener(\"pointerup\", _up); el.removeEventListener(\"pointercancel\", _up); el.removeEventListener(\"scrollend\", _commit); el.removeEventListener(\"scroll\", _onScroll); }});"
+            "{cleanup_sym}(() => {{ if (_raf && typeof cancelAnimationFrame === \"function\") cancelAnimationFrame(_raf); clearTimeout(_timer); clearTimeout(_progTimer); el.removeEventListener(\"pointerdown\", _down); el.removeEventListener(\"wheel\", _wheel); if (typeof window !== \"undefined\") {{ window.removeEventListener(\"pointerup\", _up); window.removeEventListener(\"pointercancel\", _up); }} el.removeEventListener(\"scrollend\", _onScrollEnd); el.removeEventListener(\"scroll\", _onScroll); }});"
         ));
     } else {
+        body.push_str(
+            "const _up = () => { _dragging = false; }; el.addEventListener(\"pointerdown\", _down); el.addEventListener(\"wheel\", _wheel, { passive: true }); if (typeof window !== \"undefined\") { window.addEventListener(\"pointerup\", _up); window.addEventListener(\"pointercancel\", _up); } ",
+        );
         body.push_str(&format!(
-            "{cleanup_sym}(() => {{ el.removeEventListener(\"pointerdown\", _down); el.removeEventListener(\"pointerup\", _up); el.removeEventListener(\"pointercancel\", _up); }});"
+            "{cleanup_sym}(() => {{ if (_raf && typeof cancelAnimationFrame === \"function\") cancelAnimationFrame(_raf); clearTimeout(_timer); clearTimeout(_progTimer); el.removeEventListener(\"pointerdown\", _down); el.removeEventListener(\"wheel\", _wheel); if (typeof window !== \"undefined\") {{ window.removeEventListener(\"pointerup\", _up); window.removeEventListener(\"pointercancel\", _up); }} }});"
         ));
     }
     props.push(format!("ref: (el) => {{ {body} }}"));

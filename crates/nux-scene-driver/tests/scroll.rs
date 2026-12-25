@@ -58,7 +58,7 @@ use nux_machine::{
 use primer_plan::{ComponentId, FactId, Number, On, Plan, ReadId, RowId, SceneNames, Value};
 use nux_scene_driver::{
     Operation, PressReport, PressTarget, surface_operations, surface_press_heard,
-    surface_scroll_snap_heard,
+    surface_scroll_snap_heard, surface_scroll_snap_writeback,
 };
 use primer_plan::SceneAsset;
 use nux::engine::{
@@ -498,6 +498,12 @@ impl Played {
             let comp = machine.top_component();
             if let Ok(kind) = surface_scroll_snap_heard(&machine.plan, &machine.view, comp, instance, &report, snap.index) {
                 machine.deliver(kind).expect("deliver scroll snap");
+                delivered = true;
+            }
+            if let Some(write) = surface_scroll_snap_writeback(&machine.plan, &machine.view, comp, instance, &report, snap.index)
+                && let Ok(ops) = surface_operations(&[write])
+            {
+                machine.pending.extend(ops);
                 delivered = true;
             }
         }
@@ -2595,4 +2601,61 @@ component Page
         (landed_y - 320.0).abs() < 0.5,
         "expected scroll-to to settle at y=320, got {landed_y}"
     );
+}
+
+#[test]
+fn snapped_scroll_rejected_change_springs_back_to_authoritative_index() {
+    let page_pr = "\
+component Page
+  state page = 0
+  state attempts = 0
+  state allowed = false
+
+  action try_page(next: number)
+    attempts = attempts + 1
+    if allowed
+      page = next
+
+  action unlock
+    allowed = true
+
+  view
+    column height=\"100%\"
+      scroll id=\"pages\" axis=\"x\" snap=\"page\" index=page change=try_page height=300
+        row height=\"100%\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Locked 0\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Locked 1\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Locked 2\"
+      text `page=${page} attempts=${attempts}` id=\"status\"
+      button id=\"unlock\" height=44 press=unlock
+        text \"Unlock\"
+";
+    let mut played = Played::page(page_pr);
+    let sid = played.scroll_for_viewport("pages").expect("pages scroll");
+    let center = played.middle("pages");
+
+    // Swipe left while locked -> `try_page(1)` runs but keeps `page = 0`.
+    // Controlled write-back MUST spring the scroller cleanly back to x=0!
+    played.drag((center.0 + 130.0, center.1), (center.0 - 130.0, center.1), 10, 8);
+    played.settle();
+    let after_reject_x = played.player.scene.scrolls.scroll(sid).unwrap().offset_x;
+    assert!(
+        after_reject_x.abs() < 0.5,
+        "rejected swipe must spring back to authoritative page 0 (x=0), got {after_reject_x}"
+    );
+    assert_eq!(played.text("status"), "page=0 attempts=1");
+
+    // Unlock and swipe again -> now commits cleanly to page 1 (x=390).
+    played.tap_in(played.world("unlock"));
+    played.drag((center.0 + 130.0, center.1), (center.0 - 130.0, center.1), 10, 8);
+    played.settle();
+    let after_accept_x = played.player.scene.scrolls.scroll(sid).unwrap().offset_x;
+    assert!(
+        (after_accept_x - 390.0).abs() < 0.5,
+        "unlocked swipe must advance to page 1 (x=390), got {after_accept_x}"
+    );
+    assert_eq!(played.text("status"), "page=1 attempts=2");
 }
