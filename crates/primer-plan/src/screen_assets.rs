@@ -122,7 +122,7 @@ impl Plan {
     /// - Duplicate asset-name buckets are consumed at most once (`remove`),
     ///   and each `Face` table is expanded at most once (`visited_faces`).
     /// - Dynamic `ImageAsset` / `VideoAsset` bindings mark all pictures/videos.
-    /// - Any reachable `Script` marks all shaders and audio clips.
+    /// - Any reachable `Script` marks all script, shader, and audio assets.
     pub fn scene_screen_assets_for_components(
         &self,
         components: &[ComponentId],

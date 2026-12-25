@@ -45,10 +45,11 @@ struct Entries {
 struct AudioHost {
     shared: Arc<Shared>,
     deadline: Option<AudioInstant>,
+    max_interrupts: Option<u64>,
+    interrupts: u64,
     expired: bool,
     initializing: bool,
     failure: Option<String>,
-    unresolved_dependency: bool,
     /// The two interrupt errors, rooted strings: raising one allocates
     /// nothing when the budget is spent.
     stop_error: Option<Root>,
@@ -71,6 +72,12 @@ impl nux_luau_vm::Host for AudioHost {
     fn interrupt(&mut self) -> Result<(), HostError> {
         if self.initializing && self.shared.cancelled.load(Ordering::Acquire) {
             return Err(rooted_error(self.stop_error, STOPPED_TEXT));
+        }
+        if let Some(limit) = self.max_interrupts {
+            self.interrupts = self.interrupts.saturating_add(1);
+            if self.interrupts > limit {
+                self.expired = true;
+            }
         }
         if self
             .deadline
@@ -178,7 +185,12 @@ fn deadline_in(duration: Duration) -> Option<AudioInstant> {
 
 fn copy_samples(out: &mut [f32], bytes: &[u8]) {
     for (sample, &chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *sample = f32::from_le_bytes(chunk);
+        let value = f32::from_le_bytes(chunk);
+        *sample = if !value.is_finite() || value.abs() < f32::MIN_POSITIVE {
+            0.0
+        } else {
+            value
+        };
     }
 }
 
@@ -209,10 +221,9 @@ pub(crate) enum ModuleProbeOutcome {
     AudioProcessor,
     /// Returned a plain utility table without `draw` (usable via `require`).
     UtilityTable,
-    /// Encountered an unresolved `require(...)` for a module not yet registered.
-    UnresolvedDependency,
-    /// Not a valid processor or utility module (threw an error, returned a non-table,
-    /// or returned a `<canvas>` table defining `draw`).
+    /// Not a valid processor or utility module (threw an error, exceeded the
+    /// interrupt/memory budget, returned a non-table, or returned a `<canvas>`
+    /// table defining `draw`).
     Rejected,
 }
 
@@ -225,16 +236,19 @@ pub(crate) fn probe_module_bytecode(
     name: &str,
     bytecode: &[u8],
     existing_modules: &BTreeMap<String, Arc<[u8]>>,
+    max_interrupts: u64,
+    max_memory_bytes: usize,
 ) -> ModuleProbeOutcome {
     let mut modules = existing_modules.clone();
     modules.insert(name.to_owned(), Arc::from(bytecode));
     let host = AudioHost {
         shared: Arc::new(Shared::new(STOPPED)),
-        deadline: deadline_in(Duration::from_millis(250)),
+        deadline: None,
+        max_interrupts: Some(max_interrupts.clamp(1, 250_000)),
+        interrupts: 0,
         expired: false,
         initializing: true,
         failure: None,
-        unresolved_dependency: false,
         stop_error: None,
         budget_error: None,
         modules,
@@ -249,7 +263,7 @@ pub(crate) fn probe_module_bytecode(
     let limits = Limits {
         max_calls: 10_000,
         max_reentry: 16,
-        max_memory_bytes: Some(8 * 1024 * 1024),
+        max_memory_bytes: Some(max_memory_bytes.min(8 * 1024 * 1024)),
         hash_seed: nux_kernels::host_entropy_seed(),
         ..Limits::default()
     };
@@ -291,7 +305,6 @@ pub(crate) fn probe_module_bytecode(
     });
     match outcome {
         Ok(kind) if !vm.memory_exhausted() && vm.host().failure.is_none() => kind,
-        Err(_) if vm.host().unresolved_dependency => ModuleProbeOutcome::UnresolvedDependency,
         _ => ModuleProbeOutcome::Rejected,
     }
 }
@@ -344,10 +357,11 @@ impl SafeProcessor {
         let host = AudioHost {
             shared,
             deadline: deadline_in(Duration::from_millis(1000)),
+            max_interrupts: None,
+            interrupts: 0,
             expired: false,
             initializing: true,
             failure: None,
-            unresolved_dependency: false,
             stop_error: None,
             budget_error: None,
             modules,
@@ -718,7 +732,6 @@ fn load_module(ctx: &mut HostedCtx<'_, AudioHost>, name: &str) -> Result<(), Hos
         return ctx.stack().push_root(root);
     }
     let Some(bytes) = ctx.host().modules.get(name).cloned() else {
-        ctx.host().unresolved_dependency = true;
         return Err(error(format!("unknown processor dependency {name}")));
     };
     if !ctx.host().loading.insert(name.into()) {
@@ -1078,22 +1091,37 @@ fn ring_receive_into(ctx: &mut PlainCtx<'_, AudioHost>) -> Result<usize, HostErr
         ctx.stack().push_boolean(false)?;
         return Ok(1);
     };
-    // Every key first, then each cleared.
-    let mut keys = Vec::new();
-    let mut stack = ctx.stack();
-    stack.push_nil()?;
-    while stack.next(2)? {
-        stack.pop(1)?;
-        keys.push(stack.root(-1)?);
+    if !matches!(value, SharedValue::Object(_) | SharedValue::Array(_)) {
+        return Err(error("receiveInto requires an object or array message"));
     }
-    for key in keys {
+    // Every key first, then each cleared. Release every rooted key even if a
+    // VM error aborts iteration or raw_set (e.g. frozen table or OOM).
+    let mut keys = Vec::new();
+    let collect_result: Result<(), HostError> = (|| {
         let mut stack = ctx.stack();
-        let cleared = stack
-            .push_root(key)
-            .and_then(|()| stack.push_nil())
-            .and_then(|()| stack.raw_set(2));
+        stack.push_nil()?;
+        while stack.next(2)? {
+            stack.pop(1)?;
+            keys.push(stack.root(-1)?);
+        }
+        Ok(())
+    })();
+    let mut clear_error = collect_result.err();
+    for key in keys {
+        if clear_error.is_none() {
+            let mut stack = ctx.stack();
+            if let Err(err) = stack
+                .push_root(key)
+                .and_then(|()| stack.push_nil())
+                .and_then(|()| stack.raw_set(2))
+            {
+                clear_error = Some(err);
+            }
+        }
         ctx.release_root(key);
-        cleared?;
+    }
+    if let Some(err) = clear_error {
+        return Err(err);
     }
     match value {
         SharedValue::Object(fields) => {

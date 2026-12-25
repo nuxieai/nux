@@ -1534,6 +1534,14 @@ impl Scene {
         self.register_or_stage_script_bytecode(asset_id, name.into(), bytecode, false);
     }
 
+    /// Immediately retire every live `<canvas>` script and `<scene3d>`
+    /// controller in this scene, stopping their Luau audio processors and
+    /// haptics without waiting for outer GC teardown.
+    pub fn dispose_scripts(&mut self) {
+        self.scripts.retire_all();
+        self.scene3d.retire_all();
+    }
+
     /// Stage compiled Luau script bytecode in both `ScriptTable` and
     /// `Scene3dTable` without eagerly instantiating drawables so callers can
     /// solve layout before pending scripts run.

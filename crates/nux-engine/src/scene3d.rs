@@ -173,6 +173,9 @@ pub struct Scene3dScriptModuleSummary {
     /// True iff the top-level main proto unconditionally indexes a
     /// Scene3D-exclusive global (`Quat` or `Mesh3D`) before any branch or call.
     pub main_requires_scene3d_at_load: bool,
+    /// True iff the main proto constructs a table (`NEWTABLE`/`DUPTABLE`) and
+    /// does not exclusively return a closure at its `RETURN` sites.
+    pub main_may_return_table: bool,
     /// Conservative upper bound on `Vm::load` heap bytes for the bytecode itself
     /// (excluding the interned chunk name).
     pub estimated_load_heap_bytes: usize,
@@ -3541,6 +3544,7 @@ impl Scene3dTable {
                 main_returns_pure_closure: summary.main_returns_pure_closure,
                 references_scene3d_globals: summary.references_scene3d_globals,
                 main_requires_scene3d_at_load: summary.main_requires_scene3d_at_load,
+                main_may_return_table: summary.main_may_return_table,
                 estimated_load_heap_bytes: summary.estimated_load_heap_bytes,
                 has_env_dependent_constants: summary.has_env_dependent_constants,
                 fits_hardened_vm_zero_boot: luau_bindings::summary_fits_hardened_vm_zero_boot(
@@ -4784,6 +4788,17 @@ impl Scene3dTable {
         }
         self.node_to_entry.remove(&node);
         self.free_entries.push(id);
+    }
+
+    /// Retire every live `<scene3d>` controller immediately, stopping its Luau
+    /// audio processors, host audio clips, and haptics.
+    pub fn retire_all(&mut self) {
+        let count = self.entries.len();
+        for idx in 0..count {
+            if let Ok(raw) = u32::try_from(idx) {
+                self.retire_scene3d(Scene3dId(raw));
+            }
+        }
     }
 
     pub fn entry(&self, id: Scene3dId) -> Option<&Scene3dEntry> {

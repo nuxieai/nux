@@ -3088,3 +3088,543 @@ fn engine_script_backend_stdlib_path_paint_artboard_input_and_awake_content_heig
     player.step(&EngineStepInput::default()).expect("step");
     assert_eq!(player.awake_content_height(), None);
 }
+
+#[test]
+fn engine_script_host_rejects_missing_require_and_caps_probe_interrupts_without_double_exec() {
+    use nux::engine::id::ObjectRef;
+    use nux::engine::scene::Scene;
+    use nux::ScriptExecutionLimits;
+    use std::time::{Duration, Instant};
+
+    let mut recording = PersistentFactory::new(RecordingFactory::new());
+    let ctx = recording.persistent_context().expect("persistent context");
+    let factory_cell: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(ctx)));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new_with_execution_limits(
+        ScriptExecutionLimits::new().with_max_interrupts_per_callback(2_000),
+    )));
+
+    // 1. Broken `require("missing"); return 42` MUST be rejected (no validation bypass!).
+    let broken_bc = compile_luau_envelope(br#"require("missing"); return 42"#);
+    assert!(
+        host.borrow_mut()
+            .register_script("broken.luau", &broken_bc, &mut recording)
+            .is_err(),
+        "script with unresolved require + scalar return must be rejected"
+    );
+
+    // 2. Hostile infinite-loop module MUST be rejected quickly via interrupt cap (not 250ms wall spin).
+    let hang_bc = compile_luau_envelope(br#"while true do end; return { process = function() end }"#);
+    let t0 = Instant::now();
+    assert!(
+        host.borrow_mut()
+            .register_script("hang_proc.luau", &hang_bc, &mut recording)
+            .is_err(),
+        "infinite-loop audio processor probe must be rejected"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(150),
+        "probe must fail via interrupt budget, not 250ms wall-clock spin (took {:?})",
+        t0.elapsed()
+    );
+
+    // 3. Pure utility module registered before `<canvas>` VM boots stays zero-boot,
+    //    AND is automatically replayed into `<canvas>` VM `_MODULES` when a `<canvas>`
+    //    script with top-level `require(...)` boots the VM once!
+    let util_bc = compile_luau_envelope(br#"return { gain = 0.42 }"#);
+    let fresh_host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    fresh_host
+        .borrow_mut()
+        .register_script("audio/util.luau", &util_bc, &mut recording)
+        .expect("utility table registers cleanly");
+    assert!(
+        !fresh_host.borrow().has_canvas_vm(),
+        "registering a pure utility table must not boot the <canvas> ScriptVm"
+    );
+
+    // Non-pure `<canvas>` factory doing top-level `require("audio/util.luau")` and
+    // incrementing a module-scope side-effect counter must execute ONCE (not twice!).
+    let canvas_bc = compile_luau_envelope(
+        br#"
+        local util = require("audio/util.luau")
+        local boot_count = 0
+        boot_count += 1
+        return function()
+            return {
+                val = util.gain + boot_count,
+                draw = function(self, _r) end,
+            }
+        end
+        "#,
+    );
+    fresh_host
+        .borrow_mut()
+        .register_script("scripts/consumer.luau", &canvas_bc, &mut recording)
+        .expect("canvas script requiring pre-boot utility table must register cleanly");
+    assert!(fresh_host.borrow().has_canvas_vm());
+
+    let mut scene = Scene::with_size(120.0, 80.0);
+    scene.scripts.set_external_backend(Box::new(EngineScriptBackend::new(
+        Rc::clone(&fresh_host),
+        Rc::clone(&factory_cell),
+    )));
+    scene.register_script_bytecode(1, "scripts/consumer.luau", canvas_bc);
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 1);
+    scene.apply_command_buffer(&b.finish()).expect("apply");
+    scene.advance(0.0);
+    let sid = nux::engine::id::ScriptId(
+        scene
+            .tree
+            .payload(scene.resolve_ref(ObjectRef::Id(2)).expect("script node")),
+    );
+    let val = scene
+        .scripts
+        .read_self_number(sid, "val")
+        .expect("val readable");
+    assert!((val - 1.42).abs() < 1e-6, "expected 1.42, got {val}");
+}
+
+#[test]
+fn nested_input_component_audio_processors_stop_immediately_on_parent_unmount_and_failed_init() {
+    use nux::engine::id::ObjectRef;
+    use nux::engine::script::{PROP_SCRIPT_INPUT_ARTBOARD_ID, TYPE_SCRIPT_INPUT_ARTBOARD};
+
+    let mut recording = PersistentFactory::new(RecordingFactory::new());
+    let ctx = recording.persistent_context().expect("persistent context");
+    let factory_cell: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(ctx)));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+
+    let proc_bc = compile_luau_envelope(
+        br#"
+        return {
+            process = function(self, out, n)
+                for i = 0, n * 2 - 1 do
+                    buffer.writef32(out, i * 4, 0.3)
+                end
+            end,
+        }
+        "#,
+    );
+    let child_canvas_bc = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                init = function(self)
+                    self.proc = Audio.start("audio/tone.luau")
+                    return true
+                end,
+                draw = function(self, _r) end,
+            }
+        end
+        "#,
+    );
+    let parent_ok_bc = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                card = late(),
+                init = function(self)
+                    -- Intentionally stash the instance in a local upvalue/self field
+                    -- to prove teardown stops child audio without waiting for Luau GC.
+                    self.inst = self.card:instance()
+                    return true
+                end,
+                draw = function(self, _r) end,
+            }
+        end
+        "#,
+    );
+    let parent_fail_bc = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                card = late(),
+                init = function(self)
+                    self.inst = self.card:instance()
+                    return false
+                end,
+                draw = function(self, _r) end,
+            }
+        end
+        "#,
+    );
+
+    {
+        let mut h = host.borrow_mut();
+        h.register_script("audio/tone.luau", &proc_bc, &mut recording)
+            .expect("register tone");
+        h.register_script("scripts/child.luau", &child_canvas_bc, &mut recording)
+            .expect("register child");
+        h.register_script("scripts/parent_ok.luau", &parent_ok_bc, &mut recording)
+            .expect("register parent_ok");
+        h.register_script("scripts/parent_fail.luau", &parent_fail_bc, &mut recording)
+            .expect("register parent_fail");
+    }
+
+    let mut file = EngineFile::new_empty(200.0, 120.0).expect("empty");
+    file.register_script("audio/tone.luau", proc_bc);
+    file.register_script("scripts/child.luau", child_canvas_bc);
+    file.register_script("scripts/parent_ok.luau", parent_ok_bc);
+    file.register_script("scripts/parent_fail.luau", parent_fail_bc);
+
+    let card_idx = file.add_empty_artboard("Card", 80.0, 60.0).expect("card");
+    let mut card_b = NxcbBuilder::new();
+    card_b
+        .create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_asset(
+            ObjectRef::Id(2),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "scripts/child.luau",
+        );
+    assert!(file.commit_artboard_batches(card_idx, vec![card_b.finish()]));
+
+    // Case A: Parent mounts nested component (starts 2 child lanes: template + `:instance()`),
+    // then parent sleeps/unmounts -> active lane count drops immediately to 0!
+    let backend = EngineScriptBackend::new(Rc::clone(&host), Rc::clone(&factory_cell));
+    let mixer = backend.audio_mixer();
+    mixer.set_offline(
+        true,
+        nux::AudioProcessorFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            max_frames: 256,
+        },
+    );
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(Box::new(backend)))
+        .expect("player");
+    let mut main_b = NxcbBuilder::new();
+    main_b
+        .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(11, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(10)), None)
+        .set_asset(
+            ObjectRef::Id(11),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "scripts/parent_ok.luau",
+        )
+        .create(
+            12,
+            TYPE_SCRIPT_INPUT_ARTBOARD,
+            Some(ObjectRef::Id(11)),
+            None,
+        )
+        .set_text(ObjectRef::Id(12), PROP_COMPONENT_NAME, "card")
+        .set_asset(ObjectRef::Id(12), PROP_SCRIPT_INPUT_ARTBOARD_ID, "Card");
+    player
+        .scene
+        .apply_command_buffer(&main_b.finish())
+        .expect("apply");
+    player.step(&EngineStepInput::default()).expect("step");
+    assert!(
+        mixer.active_lane_count() >= 1,
+        "nested child processor must be active while parent is mounted"
+    );
+    let mut pcm = vec![0.0f32; 64 * 2];
+    mixer.render_interleaved(&mut pcm, 64, 2, 48_000);
+    assert!(pcm.iter().any(|&s| s.abs() > 0.1));
+
+    // Unmount parent via drop_element -> child sub-scenes must dispose immediately without Luau GC!
+    let mut drop_b = NxcbBuilder::new();
+    drop_b.drop_element(ObjectRef::Id(10));
+    player
+        .scene
+        .apply_command_buffer(&drop_b.finish())
+        .expect("drop parent");
+    player.step(&EngineStepInput::default()).expect("step");
+    assert_eq!(
+        mixer.active_lane_count(),
+        0,
+        "nested Input<Component> audio processors must stop immediately on parent unmount"
+    );
+    pcm.fill(1.0);
+    mixer.render_interleaved(&mut pcm, 64, 2, 48_000);
+    assert!(pcm.iter().all(|&s| s == 0.0));
+
+    // Case B: Parent `init()` spawns `:instance()` and returns `false` -> child stops immediately!
+    let backend2 = EngineScriptBackend::new(Rc::clone(&host), Rc::clone(&factory_cell));
+    let mixer2 = backend2.audio_mixer();
+    let mut player2 = file
+        .instantiate_with_script_backend(0, Some(Box::new(backend2)))
+        .expect("player2");
+    let mut fail_b = NxcbBuilder::new();
+    fail_b
+        .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(21, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(20)), None)
+        .set_asset(
+            ObjectRef::Id(21),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "scripts/parent_fail.luau",
+        )
+        .create(
+            22,
+            TYPE_SCRIPT_INPUT_ARTBOARD,
+            Some(ObjectRef::Id(21)),
+            None,
+        )
+        .set_text(ObjectRef::Id(22), PROP_COMPONENT_NAME, "card")
+        .set_asset(ObjectRef::Id(22), PROP_SCRIPT_INPUT_ARTBOARD_ID, "Card");
+    player2
+        .scene
+        .apply_command_buffer(&fail_b.finish())
+        .expect("apply fail");
+    player2.step(&EngineStepInput::default()).expect("step fail");
+    assert_eq!(
+        mixer2.active_lane_count(),
+        0,
+        "nested Input<Component> audio processors must stop immediately when parent init() fails"
+    );
+}
+
+#[test]
+fn scene3d_nodes_share_player_audio_budget_and_lane_cap_and_survive_sibling_unmount() {
+    use nux::engine::id::ObjectRef;
+    use nux::engine::scene3d::{PROP_SCENE3D_SCRIPT_ASSET_ID, TYPE_SCENE3D};
+    use nux::ScriptExecutionLimits;
+
+    let mut recording = PersistentFactory::new(RecordingFactory::new());
+    let ctx = recording.persistent_context().expect("persistent context");
+    let factory_cell: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(ctx)));
+    // Tight 1 MiB memory limit -> shared audio budget is capped at 1 MiB across ALL <scene3d> nodes.
+    let host = Rc::new(RefCell::new(EngineScriptHost::new_with_execution_limits(
+        ScriptExecutionLimits::new().with_max_memory_bytes(1024 * 1024),
+    )));
+
+    let proc_bc = compile_luau_envelope(
+        br#"
+        return {
+            process = function(self, out, n)
+                for i = 0, n * 2 - 1 do
+                    buffer.writef32(out, i * 4, 0.01)
+                end
+            end,
+        }
+        "#,
+    );
+    // Node 1 allocates 700 KiB from the shared budget and starts 40 processors.
+    let s3d_one_bc = compile_luau_envelope(
+        br#"
+        return function(scene)
+            return {
+                init = function(self)
+                    self.big = Audio.Region.create(700 * 1024)
+                    self.procs = {}
+                    for i = 1, 40 do
+                        self.procs[i] = Audio.start("audio/pad.luau", { controls = false, meter = false })
+                    end
+                end,
+            }
+        end
+        "#,
+    );
+    // Node 2 verifies:
+    //  - allocating 500 KiB fails while Node 1 holds 700 KiB (shared 1 MiB budget!),
+    //  - starting 40 more processors stops at the player-wide 64-lane cap (only 24 succeed!),
+    //  - AFTER Node 1 unmounts, Node 2 can still allocate from the shared budget (not closed!).
+    let s3d_two_bc = compile_luau_envelope(
+        br#"
+        return function(scene)
+            return {
+                init = function(self)
+                    local ok_big = pcall(Audio.Region.create, 500 * 1024)
+                    assert(not ok_big, "second scene3d node must share first node's 1 MiB audio budget")
+                    self.procs = {}
+                    local started = 0
+                    for i = 1, 40 do
+                        local ok, h = pcall(Audio.start, "audio/pad.luau", { controls = false, meter = false })
+                        if not ok then break end
+                        started += 1
+                        self.procs[started] = h
+                    end
+                    assert(started == 24, "expected 24 lanes remaining under shared 64-lane cap, got " .. tostring(started))
+                end,
+                advance = function(self, dt)
+                    if dt > 0.5 then
+                        -- Invoked after Node 1 unmounts: shared budget must still be open and usable!
+                        self.after_ring = Audio.Ring.create(1024)
+                        assert(self.after_ring:send({ alive = true }))
+                    end
+                    return true
+                end,
+            }
+        end
+        "#,
+    );
+
+    {
+        let mut h = host.borrow_mut();
+        h.register_script("audio/pad.luau", &proc_bc, &mut recording)
+            .expect("register pad");
+        h.register_script("scripts/s3d_one.luau", &s3d_one_bc, &mut recording)
+            .expect("register s3d_one");
+        h.register_script("scripts/s3d_two.luau", &s3d_two_bc, &mut recording)
+            .expect("register s3d_two");
+    }
+
+    let mut file = EngineFile::new_empty(200.0, 120.0).expect("empty");
+    file.register_script("audio/pad.luau", proc_bc);
+    file.register_script("scripts/s3d_one.luau", s3d_one_bc);
+    file.register_script("scripts/s3d_two.luau", s3d_two_bc);
+
+    let backend = EngineScriptBackend::new(Rc::clone(&host), Rc::clone(&factory_cell));
+    let mixer = backend.audio_mixer();
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(Box::new(backend)))
+        .expect("player");
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+        .create(3, TYPE_SCENE3D, Some(ObjectRef::Id(2)), None)
+        .set_asset(
+            ObjectRef::Id(3),
+            PROP_SCENE3D_SCRIPT_ASSET_ID,
+            "scripts/s3d_one.luau",
+        )
+        .create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+        .create(5, TYPE_SCENE3D, Some(ObjectRef::Id(4)), None)
+        .set_asset(
+            ObjectRef::Id(5),
+            PROP_SCENE3D_SCRIPT_ASSET_ID,
+            "scripts/s3d_two.luau",
+        );
+    player
+        .scene
+        .apply_command_buffer(&b.finish())
+        .expect("apply scene3d pair");
+    player.step(&EngineStepInput::default()).expect("step 1");
+    let n1_idx = player.scene.resolve_ref(ObjectRef::Id(3)).expect("n1");
+    let n2_idx = player.scene.resolve_ref(ObjectRef::Id(5)).expect("n2");
+    let n1_err = player
+        .scene
+        .scene3d
+        .entry(nux::engine::id::Scene3dId(player.scene.tree.payload(n1_idx)))
+        .and_then(|e| e.last_error.clone());
+    let n2_err = player
+        .scene
+        .scene3d
+        .entry(nux::engine::id::Scene3dId(player.scene.tree.payload(n2_idx)))
+        .and_then(|e| e.last_error.clone());
+    assert_eq!(n1_err, None, "node 1 error");
+    assert_eq!(n2_err, None, "node 2 error");
+    assert_eq!(mixer.active_lane_count(), 64);
+
+    // Unmount Node 1's layout wrapper (ID 2): its 40 lanes stop,
+    // Node 2's 24 lanes remain active, and Node 2 can still allocate from the shared budget!
+    let mut drop_one = NxcbBuilder::new();
+    drop_one.drop_element(ObjectRef::Id(2));
+    player
+        .scene
+        .apply_command_buffer(&drop_one.finish())
+        .expect("drop node 1");
+    player
+        .step(&EngineStepInput {
+            dt: 1.0,
+            ..EngineStepInput::default()
+        })
+        .expect("step after node 1 unmount");
+    assert_eq!(mixer.active_lane_count(), 24);
+    let node2_idx = player
+        .scene
+        .resolve_ref(ObjectRef::Id(5))
+        .expect("node 2 exists");
+    let node2_sid = nux::engine::id::Scene3dId(player.scene.tree.payload(node2_idx));
+    assert_eq!(
+        player
+            .scene
+            .scene3d
+            .entry(node2_sid)
+            .and_then(|e| e.last_error.clone()),
+        None,
+        "sibling scene3d node must continue allocating from shared budget after node 1 unmounts"
+    );
+
+    drop(player);
+    assert_eq!(mixer.active_lane_count(), 0);
+}
+
+#[test]
+fn late_audio_processor_installer_register_module_syncs_into_already_booted_canvas_vm() {
+    use nux::engine::id::ObjectRef;
+    use nux::engine::script::ExternalScriptBackend;
+
+    let mut recording = PersistentFactory::new(RecordingFactory::new());
+    let ctx = recording.persistent_context().expect("persistent context");
+    let factory_cell: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(ctx)));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+
+    // Boot `<canvas>` VM BEFORE registering the late audio processor module.
+    let canvas_bc = compile_luau_envelope(
+        br#"
+        local _boot = tostring(1)
+        return function()
+            return {
+                init = function(self)
+                    self.h = Audio.start("audio/late.luau")
+                    return true
+                end,
+                draw = function(self, _r) end,
+            }
+        end
+        "#,
+    );
+    host.borrow_mut()
+        .register_script("scripts/late_user.luau", &canvas_bc, &mut recording)
+        .expect("register canvas");
+    assert!(host.borrow().has_canvas_vm());
+
+    let backend = EngineScriptBackend::new(Rc::clone(&host), Rc::clone(&factory_cell));
+    let mixer = backend.audio_mixer();
+    mixer.set_offline(
+        true,
+        nux::AudioProcessorFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            max_frames: 128,
+        },
+    );
+    // Register audio processor module ONLY through ExternalAudioProcessorInstaller AFTER canvas VM booted.
+    let installer = backend
+        .audio_processor_installer()
+        .expect("audio processor installer");
+    let late_proc_envelope = compile_luau_envelope(
+        br#"
+        return {
+            process = function(self, out, n)
+                for i = 0, n * 2 - 1 do
+                    buffer.writef32(out, i * 4, 0.35)
+                end
+            end,
+        }
+        "#,
+    );
+    installer.register_module("audio/late.luau", &late_proc_envelope[1..]);
+
+    let mut file = EngineFile::new_empty(100.0, 100.0).expect("empty");
+    file.register_script("scripts/late_user.luau", canvas_bc);
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(Box::new(backend)))
+        .expect("player");
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_asset(
+            ObjectRef::Id(2),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "scripts/late_user.luau",
+        );
+    player
+        .scene
+        .apply_command_buffer(&b.finish())
+        .expect("apply");
+    player.step(&EngineStepInput::default()).expect("step");
+    assert_eq!(mixer.active_lane_count(), 1);
+    let mut pcm = vec![0.0f32; 64 * 2];
+    mixer.render_interleaved(&mut pcm, 64, 2, 48_000);
+    assert!(
+        pcm.iter().all(|&s| (s - 0.35).abs() < 1e-6),
+        "already-booted canvas VM must see module registered via ExternalAudioProcessorInstaller"
+    );
+}

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use nux_luau_vm::{
     AnyUserData as VmUserData, Buffer as VmBuffer, Function as VmFunction, HostCtx, HostError,
-    LoanFamily, Table as VmTable, Value as VmValue, Vm,
+    LoanFamily, LuaString as VmString, Table as VmTable, Value as VmValue, Vm,
 };
 
 use super::luau_audio_processor_engine::{
@@ -240,23 +240,36 @@ fn live_owners_vm<L: LoanFamily>(vm: &Vm<L>) -> Vec<ProcessorOwner> {
         .unwrap_or_default()
 }
 
-fn live_processors_vm<L: LoanFamily>(vm: &Vm<L>, owner: &ProcessorOwner) -> usize {
-    let mut owners = live_owners_vm(vm);
-    if !owners
-        .iter()
-        .any(|tracked| Rc::ptr_eq(&tracked.0, &owner.0))
-    {
-        owners.push(owner.clone());
+fn count_live_processors(owners: &[ProcessorOwner], owner: &ProcessorOwner) -> usize {
+    let mut total = 0usize;
+    let mut saw_owner = false;
+    for tracked in owners {
+        if Rc::ptr_eq(&tracked.0, &owner.0) {
+            saw_owner = true;
+        }
+        let live = tracked.0.processors.try_borrow().map_or(0, |processors| {
+            processors
+                .iter()
+                .filter(|processor| matches!(processor.handle.state(), "starting" | "running"))
+                .count()
+        });
+        total = total.saturating_add(live);
     }
-    owners.iter().fold(0usize, |count, owner| {
+    if !saw_owner {
         let live = owner.0.processors.try_borrow().map_or(0, |processors| {
             processors
                 .iter()
                 .filter(|processor| matches!(processor.handle.state(), "starting" | "running"))
                 .count()
         });
-        count.saturating_add(live)
-    })
+        total = total.saturating_add(live);
+    }
+    total
+}
+
+fn live_processors_vm<L: LoanFamily>(vm: &Vm<L>, owner: &ProcessorOwner) -> usize {
+    let owners = live_owners_vm(vm);
+    count_live_processors(&owners, owner)
 }
 
 pub(super) fn processors(lua: &Lua) -> Vec<ProcessorHandle> {
@@ -424,6 +437,17 @@ pub(super) fn register_module(lua: &Lua, name: &str, bytecode: Arc<[u8]>) -> Res
     Ok(())
 }
 
+/// Bind an explicit shared processor-module map to this `<canvas>` VM so
+/// updates from `EngineScriptHost` / `EngineAudioProcessorInstaller` are
+/// visible immediately without copying or re-registering.
+#[cfg(feature = "engine")]
+pub(super) fn set_shared_modules(lua: &Lua, modules: Rc<RefCell<BTreeMap<String, Arc<[u8]>>>>) {
+    let _ = lua.with_vm(|vm| {
+        vm.set_app_data(ProcessorModules(modules));
+        Ok(())
+    });
+}
+
 /// Replace or remove a processor module's bytecode snapshot, returning any
 /// previous bytes stored under `name` so failed module updates can roll back.
 pub(super) fn replace_module(
@@ -474,7 +498,13 @@ pub(super) fn module_bytecode(lua: &Lua, name: &str) -> Option<Arc<[u8]>> {
     .flatten()
 }
 
-// ---- Generic tag installation & helpers over `nux_luau_vm::Vm<L>` -----------
+// ---- Thin generic boundary + non-generic AudioVm / AudioCtx core ------------
+//
+// `Vm<LuaLoan>` (`<canvas>`) and `Vm<NoLoan>` (`<scene3d>`) differ ONLY in
+// loan-aware callback dispatch (`region:tryExclusive`). All userdata ops,
+// `Audio.*` entrypoints, and `SharedValue` codecs compile ONCE against
+// `&mut dyn AudioVm` / `&mut dyn AudioCtx` to avoid ~1,500 lines of duplicated
+// monomorphized machine code in mobile binaries.
 
 struct AudioProcessorTagsInstalled;
 
@@ -483,6 +513,59 @@ const AUDIO_BLOB_METHODS_KEY: &str = "nuxie.audio_blob.methods";
 const AUDIO_REGION_METHODS_KEY: &str = "nuxie.audio_region.methods";
 
 type GenericHostFn<L> = fn(&mut HostCtx<'_, L>) -> std::result::Result<usize, HostError>;
+
+macro_rules! audio_trampolines {
+    ($($generic:ident => $non_generic:ident),* $(,)?) => {
+        $(
+            fn $generic<L: LoanFamily>(
+                ctx: &mut HostCtx<'_, L>,
+            ) -> std::result::Result<usize, HostError> {
+                $non_generic(ctx)
+            }
+        )*
+    };
+}
+
+audio_trampolines! {
+    processor_index => processor_index_impl,
+    processor_namecall => processor_namecall_impl,
+    processor_stop => processor_stop_impl,
+    processor_send => processor_send_impl,
+    processor_latest => processor_latest_impl,
+    ring_namecall => ring_namecall_impl,
+    ring_send => ring_send_impl,
+    ring_receive => ring_receive_impl,
+    ring_receive_into => ring_receive_into_impl,
+    snapshot_namecall => snapshot_namecall_impl,
+    snapshot_publish => snapshot_publish_impl,
+    snapshot_latest => snapshot_latest_impl,
+    audio_blob_index => audio_blob_index_impl,
+    audio_blob_namecall => audio_blob_namecall_impl,
+    audio_blob_read => audio_blob_read_impl,
+    audio_blob_to_buffer => audio_blob_to_buffer_impl,
+    region_view_namecall => region_view_namecall_impl,
+    region_view_read => region_view_read_impl,
+    region_view_write => region_view_write_impl,
+    region_view_get_u32 => region_view_get_u32_impl,
+    region_view_set_u32 => region_view_set_u32_impl,
+    region_index => region_index_impl,
+    region_namecall => region_namecall_impl,
+    region_atomic_load => region_atomic_load_impl,
+    region_atomic_store => region_atomic_store_impl,
+    region_atomic_add => region_atomic_add_impl,
+    region_atomic_cas => region_atomic_cas_impl,
+    region_try_exclusive => region_try_exclusive_impl,
+    audio_time => audio_time_impl,
+    audio_time_frame => audio_time_frame_impl,
+    audio_sample_rate => audio_sample_rate_impl,
+    audio_processor_sample_rate => audio_processor_sample_rate_impl,
+    audio_processor_channels => audio_processor_channels_impl,
+    audio_blob_from => audio_blob_from_impl,
+    audio_region_create => audio_region_create_impl,
+    audio_ring_create => audio_ring_create_impl,
+    audio_snapshot_create => audio_snapshot_create_impl,
+    audio_start => audio_start_impl,
+}
 
 fn create_guarded_fn<L: LoanFamily>(
     vm: &mut Vm<L>,
@@ -682,24 +765,467 @@ fn check_tagged_generic<L: LoanFamily, T: 'static>(
     }
 }
 
-fn push_cached_method_generic<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
+fn raise_vm_error_generic<L: LoanFamily>(vm: &mut Vm<L>, err: nux_luau_vm::Error) -> HostError {
+    if let Some(object) = vm.take_error_object() {
+        return HostError::from_value(object);
+    }
+    HostError::from(err)
+}
+
+enum AudioUd {
+    Processor(ScriptedProcessor),
+    Ring(ScriptedRing),
+    Snapshot(ScriptedSnapshot),
+    Blob(ScriptedBlob),
+    Region(ScriptedRegion),
+    RegionView(ScriptedRegionView),
+}
+
+enum SharedHandleUd {
+    Blob(Arc<SharedBlob>),
+    Region(Arc<SharedRegion>),
+    Ring(Arc<SharedRing>),
+    Snapshot(Arc<SharedSnapshot>),
+}
+
+trait AudioVm {
+    fn ensure_tags(&mut self) -> std::result::Result<(), HostError>;
+    fn create_audio_ud(&mut self, ud: AudioUd) -> std::result::Result<VmUserData, HostError>;
+    fn extract_shared_handle(
+        &self,
+        ud: &VmUserData,
+    ) -> std::result::Result<Option<SharedHandleUd>, HostError>;
+    fn create_table(&mut self) -> std::result::Result<VmTable, HostError>;
+    fn create_string(&mut self, bytes: &[u8]) -> std::result::Result<VmString, HostError>;
+    fn create_buffer(&mut self, len: usize) -> std::result::Result<VmBuffer, HostError>;
+    fn objlen(&self, value: &VmValue) -> std::result::Result<usize, HostError>;
+    fn string_bytes(&self, s: &VmString) -> std::result::Result<Vec<u8>, HostError>;
+    fn buffer_to_vec(&self, b: &VmBuffer) -> std::result::Result<Vec<u8>, HostError>;
+    fn buffer_read_with(
+        &self,
+        b: &VmBuffer,
+        f: &mut dyn FnMut(&[u8]) -> std::result::Result<(), HostError>,
+    ) -> std::result::Result<(), HostError>;
+    fn buffer_write_with(
+        &mut self,
+        b: &VmBuffer,
+        f: &mut dyn FnMut(&mut [u8]) -> std::result::Result<usize, HostError>,
+    ) -> std::result::Result<usize, HostError>;
+    fn table_to_pointer(&self, t: &VmTable) -> std::result::Result<u64, HostError>;
+    fn table_pairs(
+        &mut self,
+        t: &VmTable,
+    ) -> std::result::Result<Vec<(VmValue, VmValue)>, HostError>;
+    fn table_raw_get(
+        &mut self,
+        t: &VmTable,
+        key: VmValue,
+    ) -> std::result::Result<VmValue, HostError>;
+    fn table_raw_set_val(
+        &mut self,
+        t: &VmTable,
+        key: VmValue,
+        val: VmValue,
+    ) -> std::result::Result<(), HostError>;
+    fn table_raw_set_str(
+        &mut self,
+        t: &VmTable,
+        key: &str,
+        val: VmValue,
+    ) -> std::result::Result<(), HostError>;
+    fn table_raw_set_idx(
+        &mut self,
+        t: &VmTable,
+        index: usize,
+        val: VmValue,
+    ) -> std::result::Result<(), HostError>;
+    fn named_registry_value(&mut self, key: &str) -> std::result::Result<VmValue, HostError>;
+
+    fn shared_budget(&self) -> std::result::Result<Arc<SharedBudget>, HostError>;
+    fn active_mixer(&self) -> Arc<AudioProcessorMixer>;
+    fn current_owner(&self) -> Option<ProcessorOwner>;
+    fn live_processor_count(&self, owner: &ProcessorOwner) -> usize;
+    fn register_vm_owner(&mut self, owner: &ProcessorOwner) -> std::result::Result<(), HostError>;
+    fn processor_modules(&self) -> std::result::Result<BTreeMap<String, Arc<[u8]>>, HostError>;
+    fn hard_blocks(&self) -> u32;
+    fn memory_limit(&self) -> usize;
+    fn get_or_init_region_held(&mut self) -> std::result::Result<Rc<RegionHeld>, HostError>;
+}
+
+trait AudioCtx {
+    fn as_vm(&self) -> &dyn AudioVm;
+    fn as_vm_mut(&mut self) -> &mut dyn AudioVm;
+    fn ctx_top(&self) -> usize;
+    fn ctx_value(&mut self, index: isize) -> std::result::Result<VmValue, HostError>;
+    fn get_table(&mut self, index: isize) -> std::result::Result<VmTable, HostError>;
+    fn get_buffer(&mut self, index: isize) -> std::result::Result<VmBuffer, HostError>;
+    fn get_function(&mut self, index: isize) -> std::result::Result<VmFunction, HostError>;
+    fn ctx_namecall_method(&mut self) -> Option<Vec<u8>>;
+    fn ctx_type_error(&mut self, arg: usize, expected: &str) -> HostError;
+    fn push_value(&mut self, value: VmValue) -> std::result::Result<(), HostError>;
+    fn check_processor(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedProcessor>>, HostError>;
+    fn check_ring(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedRing>>, HostError>;
+    fn check_snapshot(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedSnapshot>>, HostError>;
+    fn check_blob(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedBlob>>, HostError>;
+    fn check_region(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedRegion>>, HostError>;
+    fn check_region_view(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedRegionView>>, HostError>;
+    fn call_callback_with_ud(
+        &mut self,
+        callback: VmFunction,
+        arg: VmUserData,
+    ) -> std::result::Result<(), HostError>;
+}
+
+impl<L: LoanFamily> AudioVm for Vm<L> {
+    fn ensure_tags(&mut self) -> std::result::Result<(), HostError> {
+        ensure_audio_processor_tags(self).map_err(HostError::from)
+    }
+
+    fn create_audio_ud(&mut self, ud: AudioUd) -> std::result::Result<VmUserData, HostError> {
+        match ud {
+            AudioUd::Processor(v) => create_tagged_generic(self, v, userdata_tags::AUDIO_PROCESSOR),
+            AudioUd::Ring(v) => create_tagged_generic(self, v, userdata_tags::AUDIO_RING),
+            AudioUd::Snapshot(v) => create_tagged_generic(self, v, userdata_tags::AUDIO_SNAPSHOT),
+            AudioUd::Blob(v) => create_tagged_generic(self, v, userdata_tags::AUDIO_BLOB),
+            AudioUd::Region(v) => create_tagged_generic(self, v, userdata_tags::AUDIO_REGION),
+            AudioUd::RegionView(v) => {
+                create_tagged_generic(self, v, userdata_tags::AUDIO_REGION_VIEW)
+            }
+        }
+    }
+
+    fn extract_shared_handle(
+        &self,
+        ud: &VmUserData,
+    ) -> std::result::Result<Option<SharedHandleUd>, HostError> {
+        if ud.is::<ScriptedBlob>(self)? {
+            let cell = ud.cell::<ScriptedBlob>(self)?;
+            return Ok(Some(SharedHandleUd::Blob(
+                borrow_tagged(&cell, "AudioBlob")?.0.clone(),
+            )));
+        }
+        if ud.is::<ScriptedRegion>(self)? {
+            let cell = ud.cell::<ScriptedRegion>(self)?;
+            return Ok(Some(SharedHandleUd::Region(
+                borrow_tagged(&cell, "AudioRegion")?.0.clone(),
+            )));
+        }
+        if ud.is::<ScriptedRing>(self)? {
+            let cell = ud.cell::<ScriptedRing>(self)?;
+            return Ok(Some(SharedHandleUd::Ring(
+                borrow_tagged(&cell, "AudioRing")?.0.clone(),
+            )));
+        }
+        if ud.is::<ScriptedSnapshot>(self)? {
+            let cell = ud.cell::<ScriptedSnapshot>(self)?;
+            return Ok(Some(SharedHandleUd::Snapshot(
+                borrow_tagged(&cell, "AudioSnapshot")?.0.clone(),
+            )));
+        }
+        Ok(None)
+    }
+
+    fn create_table(&mut self) -> std::result::Result<VmTable, HostError> {
+        Vm::create_table(self).map_err(HostError::from)
+    }
+
+    fn create_string(&mut self, bytes: &[u8]) -> std::result::Result<VmString, HostError> {
+        Vm::create_string(self, bytes).map_err(HostError::from)
+    }
+
+    fn create_buffer(&mut self, len: usize) -> std::result::Result<VmBuffer, HostError> {
+        Vm::create_buffer(self, len).map_err(HostError::from)
+    }
+
+    fn objlen(&self, value: &VmValue) -> std::result::Result<usize, HostError> {
+        Vm::objlen(self, value).map_err(HostError::from)
+    }
+
+    fn string_bytes(&self, s: &VmString) -> std::result::Result<Vec<u8>, HostError> {
+        s.as_bytes(self).map_err(HostError::from)
+    }
+
+    fn buffer_to_vec(&self, b: &VmBuffer) -> std::result::Result<Vec<u8>, HostError> {
+        b.to_vec(self).map_err(HostError::from)
+    }
+
+    fn buffer_read_with(
+        &self,
+        b: &VmBuffer,
+        f: &mut dyn FnMut(&[u8]) -> std::result::Result<(), HostError>,
+    ) -> std::result::Result<(), HostError> {
+        b.with_bytes(self, |bytes| f(bytes))?
+    }
+
+    fn buffer_write_with(
+        &mut self,
+        b: &VmBuffer,
+        f: &mut dyn FnMut(&mut [u8]) -> std::result::Result<usize, HostError>,
+    ) -> std::result::Result<usize, HostError> {
+        b.with_bytes_mut(self, |bytes| f(bytes))?
+    }
+
+    fn table_to_pointer(&self, t: &VmTable) -> std::result::Result<u64, HostError> {
+        t.to_pointer(self).map_err(HostError::from)
+    }
+
+    fn table_pairs(
+        &mut self,
+        t: &VmTable,
+    ) -> std::result::Result<Vec<(VmValue, VmValue)>, HostError> {
+        t.pairs::<VmValue, VmValue>(self).map_err(HostError::from)
+    }
+
+    fn table_raw_get(
+        &mut self,
+        t: &VmTable,
+        key: VmValue,
+    ) -> std::result::Result<VmValue, HostError> {
+        t.raw_get(self, key).map_err(HostError::from)
+    }
+
+    fn table_raw_set_val(
+        &mut self,
+        t: &VmTable,
+        key: VmValue,
+        val: VmValue,
+    ) -> std::result::Result<(), HostError> {
+        t.raw_set(self, key, val).map_err(HostError::from)
+    }
+
+    fn table_raw_set_str(
+        &mut self,
+        t: &VmTable,
+        key: &str,
+        val: VmValue,
+    ) -> std::result::Result<(), HostError> {
+        t.raw_set(self, key, val).map_err(HostError::from)
+    }
+
+    fn table_raw_set_idx(
+        &mut self,
+        t: &VmTable,
+        index: usize,
+        val: VmValue,
+    ) -> std::result::Result<(), HostError> {
+        t.raw_set(self, index as f64, val).map_err(HostError::from)
+    }
+
+    fn named_registry_value(&mut self, key: &str) -> std::result::Result<VmValue, HostError> {
+        Vm::named_registry_value(self, key).map_err(HostError::from)
+    }
+
+    fn shared_budget(&self) -> std::result::Result<Arc<SharedBudget>, HostError> {
+        self.app_data::<ProcessorSharedBudget>()
+            .map(|budget| Arc::clone(&budget.0))
+            .ok_or_else(|| HostError::new("shared audio budget is not installed"))
+    }
+
+    fn active_mixer(&self) -> Arc<AudioProcessorMixer> {
+        self.app_data::<ProcessorMixer>()
+            .map(|binding| binding.current())
+            .unwrap_or_else(|| Arc::new(AudioProcessorMixer::new()))
+    }
+
+    fn current_owner(&self) -> Option<ProcessorOwner> {
+        if let Some(frame_ctx) = self.app_data::<super::view_model::ScriptViewModelFrameContext>() {
+            return frame_ctx.audio_processor_owner();
+        }
+        self.app_data::<DedicatedProcessorOwner>()
+            .map(|dedicated| dedicated.0.clone())
+    }
+
+    fn live_processor_count(&self, owner: &ProcessorOwner) -> usize {
+        live_processors_vm(self, owner)
+    }
+
+    fn register_vm_owner(&mut self, owner: &ProcessorOwner) -> std::result::Result<(), HostError> {
+        if let Some(owners) = self.app_data::<VmOwners>() {
+            let mut tracked = crate::SafeRefCell::safe_borrow_mut_host(&owners.0)?;
+            tracked.retain(|entry| entry.0.strong_count() != 0);
+            if !tracked
+                .iter()
+                .any(|entry| entry.0.ptr_eq(&owner.downgrade().0))
+            {
+                tracked.push(owner.downgrade());
+            }
+        } else {
+            self.set_app_data(VmOwners(RefCell::new(vec![owner.downgrade()])));
+        }
+        Ok(())
+    }
+
+    fn processor_modules(&self) -> std::result::Result<BTreeMap<String, Arc<[u8]>>, HostError> {
+        match self.app_data::<ProcessorModules>() {
+            Some(modules) => Ok(crate::SafeRefCell::safe_borrow_host(&modules.0)?.clone()),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    fn hard_blocks(&self) -> u32 {
+        self.app_data::<ProcessorHardBlocks>()
+            .map_or(2, |policy| policy.0)
+    }
+
+    fn memory_limit(&self) -> usize {
+        self.app_data::<ProcessorMemoryLimit>()
+            .map_or(16 * 1024 * 1024, |limit| limit.0)
+    }
+
+    fn get_or_init_region_held(&mut self) -> std::result::Result<Rc<RegionHeld>, HostError> {
+        match self.app_data::<RegionHeld>() {
+            Some(held) => Ok(held),
+            None => {
+                self.set_app_data(RegionHeld(Cell::new(false)));
+                self.app_data::<RegionHeld>()
+                    .ok_or_else(|| HostError::new("failed to initialize region lock state"))
+            }
+        }
+    }
+}
+
+impl<L: LoanFamily> AudioCtx for HostCtx<'_, L> {
+    fn as_vm(&self) -> &dyn AudioVm {
+        &**self
+    }
+
+    fn as_vm_mut(&mut self) -> &mut dyn AudioVm {
+        &mut **self
+    }
+
+    fn ctx_top(&self) -> usize {
+        self.top()
+    }
+
+    fn ctx_value(&mut self, index: isize) -> std::result::Result<VmValue, HostError> {
+        self.value(index)
+    }
+
+    fn get_table(&mut self, index: isize) -> std::result::Result<VmTable, HostError> {
+        self.get::<VmTable>(index)
+    }
+
+    fn get_buffer(&mut self, index: isize) -> std::result::Result<VmBuffer, HostError> {
+        self.get::<VmBuffer>(index)
+    }
+
+    fn get_function(&mut self, index: isize) -> std::result::Result<VmFunction, HostError> {
+        self.get::<VmFunction>(index)
+    }
+
+    fn ctx_namecall_method(&mut self) -> Option<Vec<u8>> {
+        self.namecall_method()
+    }
+
+    fn ctx_type_error(&mut self, arg: usize, expected: &str) -> HostError {
+        self.type_error(arg, expected)
+    }
+
+    fn push_value(&mut self, value: VmValue) -> std::result::Result<(), HostError> {
+        self.push(value)
+    }
+
+    fn check_processor(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedProcessor>>, HostError> {
+        check_tagged_generic(self, n, userdata_tags::AUDIO_PROCESSOR, "AudioProcessor")
+    }
+
+    fn check_ring(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedRing>>, HostError> {
+        check_tagged_generic(self, n, userdata_tags::AUDIO_RING, "AudioRing")
+    }
+
+    fn check_snapshot(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedSnapshot>>, HostError> {
+        check_tagged_generic(self, n, userdata_tags::AUDIO_SNAPSHOT, "AudioSnapshot")
+    }
+
+    fn check_blob(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedBlob>>, HostError> {
+        check_tagged_generic(self, n, userdata_tags::AUDIO_BLOB, "AudioBlob")
+    }
+
+    fn check_region(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedRegion>>, HostError> {
+        check_tagged_generic(self, n, userdata_tags::AUDIO_REGION, "AudioRegion")
+    }
+
+    fn check_region_view(
+        &mut self,
+        n: usize,
+    ) -> std::result::Result<Rc<RefCell<ScriptedRegionView>>, HostError> {
+        check_tagged_generic(
+            self,
+            n,
+            userdata_tags::AUDIO_REGION_VIEW,
+            "AudioRegionView",
+        )
+    }
+
+    fn call_callback_with_ud(
+        &mut self,
+        callback: VmFunction,
+        arg: VmUserData,
+    ) -> std::result::Result<(), HostError> {
+        let (vm, loan) = self.vm_and_loan();
+        crate::luau::run_in_script_boundary(|| {
+            let res: std::result::Result<(), nux_luau_vm::Error> = match loan {
+                Some(loan) => callback.call_lent(vm, loan, arg),
+                None => callback.call(vm, arg),
+            };
+            res.map_err(|err| raise_vm_error_generic(vm, err))
+        })
+    }
+}
+
+// ---- Non-generic argument & dispatch helpers (compiled ONCE) ----------------
+
+fn push_cached_method(
+    ctx: &mut dyn AudioCtx,
     methods_key: &str,
     key: VmValue,
 ) -> std::result::Result<usize, HostError> {
     if matches!(key, VmValue::String(_))
-        && let Ok(VmValue::Table(table)) = ctx.named_registry_value(methods_key)
+        && let Ok(VmValue::Table(table)) = ctx.as_vm_mut().named_registry_value(methods_key)
     {
-        let method: VmValue = table.raw_get(ctx, key)?;
-        ctx.push(method)?;
+        let method = ctx.as_vm_mut().table_raw_get(&table, key)?;
+        ctx.push_value(method)?;
     } else {
-        ctx.push(VmValue::Nil)?;
+        ctx.push_value(VmValue::Nil)?;
     }
     Ok(1)
 }
 
-fn short_key_bytes_generic<L: LoanFamily>(
-    vm: &Vm<L>,
+fn short_key_bytes(
+    vm: &dyn AudioVm,
     key: &VmValue,
     max_len: usize,
 ) -> std::result::Result<Option<Vec<u8>>, HostError> {
@@ -710,17 +1236,14 @@ fn short_key_bytes_generic<L: LoanFamily>(
     if len > max_len {
         return Ok(None);
     }
-    Ok(Some(s.as_bytes(vm)?))
+    Ok(Some(vm.string_bytes(s)?))
 }
 
-fn get_usize_arg<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-    index: isize,
-) -> std::result::Result<usize, HostError> {
-    let value = match ctx.value(index)? {
+fn get_usize_arg(ctx: &mut dyn AudioCtx, index: isize) -> std::result::Result<usize, HostError> {
+    let value = match ctx.ctx_value(index)? {
         VmValue::Integer(v) => v as f64,
         VmValue::Number(v) => v,
-        _ => return Err(ctx.type_error(usize::try_from(index).unwrap_or(1), "number")),
+        _ => return Err(ctx.ctx_type_error(usize::try_from(index).unwrap_or(1), "number")),
     };
     if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > usize::MAX as f64 {
         return Err(HostError::new("offset out of range"));
@@ -728,14 +1251,11 @@ fn get_usize_arg<L: LoanFamily>(
     Ok(value as usize)
 }
 
-fn get_u32_arg<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-    index: isize,
-) -> std::result::Result<u32, HostError> {
-    let value = match ctx.value(index)? {
+fn get_u32_arg(ctx: &mut dyn AudioCtx, index: isize) -> std::result::Result<u32, HostError> {
+    let value = match ctx.ctx_value(index)? {
         VmValue::Integer(v) => v as f64,
         VmValue::Number(v) => v,
-        _ => return Err(ctx.type_error(usize::try_from(index).unwrap_or(1), "number")),
+        _ => return Err(ctx.ctx_type_error(usize::try_from(index).unwrap_or(1), "number")),
     };
     if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > u32::MAX as f64 {
         return Err(HostError::new("integer argument out of u32 range"));
@@ -743,14 +1263,11 @@ fn get_u32_arg<L: LoanFamily>(
     Ok(value as u32)
 }
 
-fn get_f64_arg<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-    index: isize,
-) -> std::result::Result<f64, HostError> {
-    match ctx.value(index)? {
+fn get_f64_arg(ctx: &mut dyn AudioCtx, index: isize) -> std::result::Result<f64, HostError> {
+    match ctx.ctx_value(index)? {
         VmValue::Integer(v) => Ok(v as f64),
         VmValue::Number(v) => Ok(v),
-        _ => Err(ctx.type_error(usize::try_from(index).unwrap_or(1), "number")),
+        _ => Err(ctx.ctx_type_error(usize::try_from(index).unwrap_or(1), "number")),
     }
 }
 
@@ -763,12 +1280,12 @@ fn check_arity_host(got: usize, min: usize, max: usize) -> std::result::Result<(
     Ok(())
 }
 
-fn byte_capacity_host<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
+fn byte_capacity_host(
+    ctx: &mut dyn AudioCtx,
     allow_empty: bool,
 ) -> std::result::Result<usize, HostError> {
-    check_arity_host(ctx.top(), 1, 1)?;
-    let capacity = match ctx.value(1)? {
+    check_arity_host(ctx.ctx_top(), 1, 1)?;
+    let capacity = match ctx.ctx_value(1)? {
         VmValue::Integer(value) => value as f64,
         VmValue::Number(value) => value,
         _ => return Err(HostError::new("shared byte capacity must be an integer")),
@@ -784,14 +1301,6 @@ fn byte_capacity_host<L: LoanFamily>(
     Ok(capacity as usize)
 }
 
-fn shared_budget_vm<L: LoanFamily>(
-    vm: &Vm<L>,
-) -> std::result::Result<Arc<SharedBudget>, HostError> {
-    vm.app_data::<ProcessorSharedBudget>()
-        .map(|budget| Arc::clone(&budget.0))
-        .ok_or_else(|| HostError::new("shared audio budget is not installed"))
-}
-
 // ---- AudioProcessor userdata -------------------------------------------------
 
 struct ScriptedProcessor {
@@ -800,38 +1309,27 @@ struct ScriptedProcessor {
     meter: Option<Arc<SharedSnapshot>>,
 }
 
-fn check_processor<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<Rc<RefCell<ScriptedProcessor>>, HostError> {
-    check_tagged_generic::<L, ScriptedProcessor>(
-        ctx,
-        1,
-        userdata_tags::AUDIO_PROCESSOR,
-        "AudioProcessor",
-    )
-}
-
-fn processor_index<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result<usize, HostError> {
-    let cell = check_processor(ctx)?;
-    let key = ctx.value(2)?;
-    let Some(key_bytes) = short_key_bytes_generic(ctx, &key, b"controls".len())? else {
-        return push_cached_method_generic(ctx, AUDIO_PROCESSOR_METHODS_KEY, key);
+fn processor_index_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_processor(1)?;
+    let key = ctx.ctx_value(2)?;
+    let Some(key_bytes) = short_key_bytes(ctx.as_vm(), &key, b"controls".len())? else {
+        return push_cached_method(ctx, AUDIO_PROCESSOR_METHODS_KEY, key);
     };
     match key_bytes.as_slice() {
         b"state" => {
             let state = borrow_tagged(&cell, "AudioProcessor")?.handle.state();
-            let s = ctx.create_string(state.as_bytes())?;
-            ctx.push(s)?;
+            let s = ctx.as_vm_mut().create_string(state.as_bytes())?;
+            ctx.push_value(VmValue::String(s))?;
             Ok(1)
         }
         b"failed" => {
             let err = borrow_tagged(&cell, "AudioProcessor")?.handle.error();
             match err {
                 Some(text) => {
-                    let s = ctx.create_string(text.as_bytes())?;
-                    ctx.push(s)?;
+                    let s = ctx.as_vm_mut().create_string(text.as_bytes())?;
+                    ctx.push_value(VmValue::String(s))?;
                 }
-                None => ctx.push(VmValue::Nil)?,
+                None => ctx.push_value(VmValue::Nil)?,
             }
             Ok(1)
         }
@@ -839,10 +1337,10 @@ fn processor_index<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Resu
             let ring = borrow_tagged(&cell, "AudioProcessor")?.controls.clone();
             match ring {
                 Some(ring) => {
-                    let ud = create_tagged_generic(ctx, ScriptedRing(ring), userdata_tags::AUDIO_RING)?;
-                    ctx.push(ud)?;
+                    let ud = ctx.as_vm_mut().create_audio_ud(AudioUd::Ring(ScriptedRing(ring)))?;
+                    ctx.push_value(VmValue::UserData(ud))?;
                 }
-                None => ctx.push(VmValue::Nil)?,
+                None => ctx.push_value(VmValue::Nil)?,
             }
             Ok(1)
         }
@@ -850,31 +1348,27 @@ fn processor_index<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Resu
             let snap = borrow_tagged(&cell, "AudioProcessor")?.meter.clone();
             match snap {
                 Some(snap) => {
-                    let ud = create_tagged_generic(
-                        ctx,
-                        ScriptedSnapshot(snap),
-                        userdata_tags::AUDIO_SNAPSHOT,
-                    )?;
-                    ctx.push(ud)?;
+                    let ud = ctx
+                        .as_vm_mut()
+                        .create_audio_ud(AudioUd::Snapshot(ScriptedSnapshot(snap)))?;
+                    ctx.push_value(VmValue::UserData(ud))?;
                 }
-                None => ctx.push(VmValue::Nil)?,
+                None => ctx.push_value(VmValue::Nil)?,
             }
             Ok(1)
         }
-        _ => push_cached_method_generic(ctx, AUDIO_PROCESSOR_METHODS_KEY, key),
+        _ => push_cached_method(ctx, AUDIO_PROCESSOR_METHODS_KEY, key),
     }
 }
 
-fn processor_namecall<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
+fn processor_namecall_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
     let method = ctx
-        .namecall_method()
+        .ctx_namecall_method()
         .ok_or_else(|| HostError::new("missing method name"))?;
     match method.as_slice() {
-        b"stop" => processor_stop(ctx),
-        b"send" => processor_send(ctx),
-        b"latest" => processor_latest(ctx),
+        b"stop" => processor_stop_impl(ctx),
+        b"send" => processor_send_impl(ctx),
+        b"latest" => processor_latest_impl(ctx),
         _ => Err(HostError::new(format!(
             "attempt to call missing method '{}' of AudioProcessor",
             String::from_utf8_lossy(&method)
@@ -882,42 +1376,49 @@ fn processor_namecall<L: LoanFamily>(
     }
 }
 
-fn processor_stop<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result<usize, HostError> {
-    let cell = check_processor(ctx)?;
-    check_arity_host(ctx.top().saturating_sub(1), 0, 0)?;
+fn processor_stop_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_processor(1)?;
+    check_arity_host(ctx.ctx_top().saturating_sub(1), 0, 0)?;
     borrow_tagged(&cell, "AudioProcessor")?.handle.stop();
     Ok(0)
 }
 
-fn processor_send<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result<usize, HostError> {
-    let cell = check_processor(ctx)?;
-    check_arity_host(ctx.top().saturating_sub(1), 1, 1)?;
-    let arg = ctx.value(2)?;
-    let shared = shared_value_vm(ctx, &arg)?;
-    let ring = borrow_tagged(&cell, "AudioProcessor")?
-        .controls
-        .clone()
-        .ok_or_else(|| HostError::new("audio processor has no controls ring"))?;
+fn processor_send_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_processor(1)?;
+    check_arity_host(ctx.ctx_top().saturating_sub(1), 1, 1)?;
+    let arg = ctx.ctx_value(2)?;
+    let shared = shared_value_dyn(ctx.as_vm_mut(), &arg)?;
+    let (state, ring) = {
+        let proc = borrow_tagged(&cell, "AudioProcessor")?;
+        let state = proc.handle.state();
+        let ring = proc
+            .controls
+            .clone()
+            .ok_or_else(|| HostError::new("audio processor has no controls ring"))?;
+        (state, ring)
+    };
+    if matches!(state, "stopped" | "failed") {
+        ctx.push_value(VmValue::Boolean(false))?;
+        return Ok(1);
+    }
     let sent = ring.send(shared).map_err(HostError::new)?;
-    ctx.push(sent)?;
+    ctx.push_value(VmValue::Boolean(sent))?;
     Ok(1)
 }
 
-fn processor_latest<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_processor(ctx)?;
-    check_arity_host(ctx.top().saturating_sub(1), 0, 0)?;
+fn processor_latest_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_processor(1)?;
+    check_arity_host(ctx.ctx_top().saturating_sub(1), 0, 0)?;
     let Some(snap) = borrow_tagged(&cell, "AudioProcessor")?.meter.clone() else {
-        ctx.push(VmValue::Nil)?;
+        ctx.push_value(VmValue::Nil)?;
         return Ok(1);
     };
     let Some((_seq, value)) = snap.try_latest().map_err(HostError::new)? else {
-        ctx.push(VmValue::Nil)?;
+        ctx.push_value(VmValue::Nil)?;
         return Ok(1);
     };
-    let converted = from_shared_vm(ctx, value)?;
-    ctx.push(converted)?;
+    let converted = from_shared_dyn(ctx.as_vm_mut(), value)?;
+    ctx.push_value(converted)?;
     Ok(1)
 }
 
@@ -925,20 +1426,14 @@ fn processor_latest<L: LoanFamily>(
 
 struct ScriptedRing(Arc<SharedRing>);
 
-fn check_ring<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<Rc<RefCell<ScriptedRing>>, HostError> {
-    check_tagged_generic::<L, ScriptedRing>(ctx, 1, userdata_tags::AUDIO_RING, "AudioRing")
-}
-
-fn ring_namecall<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result<usize, HostError> {
+fn ring_namecall_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
     let method = ctx
-        .namecall_method()
+        .ctx_namecall_method()
         .ok_or_else(|| HostError::new("missing method name"))?;
     match method.as_slice() {
-        b"send" => ring_send(ctx),
-        b"receive" => ring_receive(ctx),
-        b"receiveInto" => ring_receive_into(ctx),
+        b"send" => ring_send_impl(ctx),
+        b"receive" => ring_receive_impl(ctx),
+        b"receiveInto" => ring_receive_into_impl(ctx),
         _ => Err(HostError::new(format!(
             "attempt to call missing method '{}' of AudioRing",
             String::from_utf8_lossy(&method)
@@ -946,41 +1441,39 @@ fn ring_namecall<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result
     }
 }
 
-fn ring_send<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result<usize, HostError> {
-    let cell = check_ring(ctx)?;
-    check_arity_host(ctx.top().saturating_sub(1), 1, 1)?;
-    let arg = ctx.value(2)?;
-    let shared = shared_value_vm(ctx, &arg)?;
+fn ring_send_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_ring(1)?;
+    check_arity_host(ctx.ctx_top().saturating_sub(1), 1, 1)?;
+    let arg = ctx.ctx_value(2)?;
+    let shared = shared_value_dyn(ctx.as_vm_mut(), &arg)?;
     let ring = Arc::clone(&borrow_tagged(&cell, "AudioRing")?.0);
     let sent = ring.send(shared).map_err(HostError::new)?;
-    ctx.push(sent)?;
+    ctx.push_value(VmValue::Boolean(sent))?;
     Ok(1)
 }
 
-fn ring_receive<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result<usize, HostError> {
-    let cell = check_ring(ctx)?;
-    check_arity_host(ctx.top().saturating_sub(1), 0, 0)?;
+fn ring_receive_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_ring(1)?;
+    check_arity_host(ctx.ctx_top().saturating_sub(1), 0, 0)?;
     let ring = Arc::clone(&borrow_tagged(&cell, "AudioRing")?.0);
     let value = match ring.try_receive().map_err(HostError::new)? {
-        Some(value) => from_shared_vm(ctx, value)?,
+        Some(value) => from_shared_dyn(ctx.as_vm_mut(), value)?,
         None => VmValue::Nil,
     };
-    ctx.push(value)?;
+    ctx.push_value(value)?;
     Ok(1)
 }
 
-fn ring_receive_into<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_ring(ctx)?;
-    let target = ctx.get::<VmTable>(2)?;
+fn ring_receive_into_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_ring(1)?;
+    let target = ctx.get_table(2)?;
     let ring = Arc::clone(&borrow_tagged(&cell, "AudioRing")?.0);
     let Some(value) = ring.try_receive().map_err(HostError::new)? else {
-        ctx.push(false)?;
+        ctx.push_value(VmValue::Boolean(false))?;
         return Ok(1);
     };
-    fill_table_vm(ctx, &target, value)?;
-    ctx.push(true)?;
+    fill_table_dyn(ctx.as_vm_mut(), &target, value)?;
+    ctx.push_value(VmValue::Boolean(true))?;
     Ok(1)
 }
 
@@ -988,26 +1481,13 @@ fn ring_receive_into<L: LoanFamily>(
 
 struct ScriptedSnapshot(Arc<SharedSnapshot>);
 
-fn check_snapshot<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<Rc<RefCell<ScriptedSnapshot>>, HostError> {
-    check_tagged_generic::<L, ScriptedSnapshot>(
-        ctx,
-        1,
-        userdata_tags::AUDIO_SNAPSHOT,
-        "AudioSnapshot",
-    )
-}
-
-fn snapshot_namecall<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
+fn snapshot_namecall_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
     let method = ctx
-        .namecall_method()
+        .ctx_namecall_method()
         .ok_or_else(|| HostError::new("missing method name"))?;
     match method.as_slice() {
-        b"publish" => snapshot_publish(ctx),
-        b"latest" => snapshot_latest(ctx),
+        b"publish" => snapshot_publish_impl(ctx),
+        b"latest" => snapshot_latest_impl(ctx),
         _ => Err(HostError::new(format!(
             "attempt to call missing method '{}' of AudioSnapshot",
             String::from_utf8_lossy(&method)
@@ -1015,54 +1495,52 @@ fn snapshot_namecall<L: LoanFamily>(
     }
 }
 
-fn snapshot_publish<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_snapshot(ctx)?;
-    check_arity_host(ctx.top().saturating_sub(1), 1, 1)?;
-    let arg = ctx.value(2)?;
-    let shared = shared_value_vm(ctx, &arg)?;
+fn snapshot_publish_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_snapshot(1)?;
+    check_arity_host(ctx.ctx_top().saturating_sub(1), 1, 1)?;
+    let arg = ctx.ctx_value(2)?;
+    let shared = shared_value_dyn(ctx.as_vm_mut(), &arg)?;
     let snapshot = Arc::clone(&borrow_tagged(&cell, "AudioSnapshot")?.0);
     let published = snapshot.publish(shared).map_err(HostError::new)?;
-    ctx.push(published)?;
+    ctx.push_value(VmValue::Boolean(published))?;
     Ok(1)
 }
 
-fn snapshot_latest<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_snapshot(ctx)?;
-    check_arity_host(ctx.top().saturating_sub(1), 0, 0)?;
+fn snapshot_latest_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_snapshot(1)?;
+    check_arity_host(ctx.ctx_top().saturating_sub(1), 0, 0)?;
     let snapshot = Arc::clone(&borrow_tagged(&cell, "AudioSnapshot")?.0);
     let Some((sequence, value)) = snapshot.try_latest().map_err(HostError::new)? else {
-        ctx.push(VmValue::Nil)?;
+        ctx.push_value(VmValue::Nil)?;
         return Ok(1);
     };
-    let table = ctx.create_table()?;
-    table.raw_set(ctx, "sequence", sequence as f64)?;
-    let converted = from_shared_vm(ctx, value)?;
-    table.raw_set(ctx, "value", converted)?;
-    ctx.push(table)?;
+    let table = ctx.as_vm_mut().create_table()?;
+    ctx.as_vm_mut()
+        .table_raw_set_str(&table, "sequence", VmValue::Number(sequence as f64))?;
+    let converted = from_shared_dyn(ctx.as_vm_mut(), value)?;
+    ctx.as_vm_mut()
+        .table_raw_set_str(&table, "value", converted)?;
+    ctx.push_value(VmValue::Table(table))?;
     Ok(1)
 }
 
-fn fill_table_vm<L: LoanFamily>(
-    vm: &mut Vm<L>,
+fn fill_table_dyn(
+    vm: &mut dyn AudioVm,
     target: &VmTable,
     value: SharedValue,
 ) -> std::result::Result<(), HostError> {
-    let VmValue::Table(source) = from_shared_vm(vm, value)? else {
+    let VmValue::Table(source) = from_shared_dyn(vm, value)? else {
         return Err(HostError::new(
             "receiveInto requires a record or array message",
         ));
     };
-    let existing = target.pairs::<VmValue, VmValue>(vm)?;
+    let existing = vm.table_pairs(target)?;
     for (key, _) in existing {
-        target.raw_set(vm, key, VmValue::Nil)?;
+        vm.table_raw_set_val(target, key, VmValue::Nil)?;
     }
-    let entries = source.pairs::<VmValue, VmValue>(vm)?;
+    let entries = vm.table_pairs(&source)?;
     for (key, value) in entries {
-        target.raw_set(vm, key, value)?;
+        vm.table_raw_set_val(target, key, value)?;
     }
     Ok(())
 }
@@ -1071,39 +1549,29 @@ fn fill_table_vm<L: LoanFamily>(
 
 struct ScriptedBlob(Arc<SharedBlob>);
 
-fn check_audio_blob<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<Rc<RefCell<ScriptedBlob>>, HostError> {
-    check_tagged_generic::<L, ScriptedBlob>(ctx, 1, userdata_tags::AUDIO_BLOB, "AudioBlob")
-}
-
-fn audio_blob_index<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_audio_blob(ctx)?;
-    let key = ctx.value(2)?;
-    let Some(key_bytes) = short_key_bytes_generic(ctx, &key, b"size".len())? else {
-        return push_cached_method_generic(ctx, AUDIO_BLOB_METHODS_KEY, key);
+fn audio_blob_index_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_blob(1)?;
+    let key = ctx.ctx_value(2)?;
+    let Some(key_bytes) = short_key_bytes(ctx.as_vm(), &key, b"size".len())? else {
+        return push_cached_method(ctx, AUDIO_BLOB_METHODS_KEY, key);
     };
     match key_bytes.as_slice() {
         b"size" => {
             let size = borrow_tagged(&cell, "AudioBlob")?.0.size();
-            ctx.push(size as f64)?;
+            ctx.push_value(VmValue::Number(size as f64))?;
             Ok(1)
         }
-        _ => push_cached_method_generic(ctx, AUDIO_BLOB_METHODS_KEY, key),
+        _ => push_cached_method(ctx, AUDIO_BLOB_METHODS_KEY, key),
     }
 }
 
-fn audio_blob_namecall<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
+fn audio_blob_namecall_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
     let method = ctx
-        .namecall_method()
+        .ctx_namecall_method()
         .ok_or_else(|| HostError::new("missing method name"))?;
     match method.as_slice() {
-        b"read" => audio_blob_read(ctx),
-        b"toBuffer" => audio_blob_to_buffer(ctx),
+        b"read" => audio_blob_read_impl(ctx),
+        b"toBuffer" => audio_blob_to_buffer_impl(ctx),
         _ => Err(HostError::new(format!(
             "attempt to call missing method '{}' of AudioBlob",
             String::from_utf8_lossy(&method)
@@ -1111,28 +1579,26 @@ fn audio_blob_namecall<L: LoanFamily>(
     }
 }
 
-fn audio_blob_read<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_audio_blob(ctx)?;
+fn audio_blob_read_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_blob(1)?;
     let offset = get_usize_arg(ctx, 2)?;
-    let buffer = ctx.get::<VmBuffer>(3)?;
+    let buffer = ctx.get_buffer(3)?;
     let blob = Arc::clone(&borrow_tagged(&cell, "AudioBlob")?.0);
-    let count = buffer.with_bytes_mut(ctx, |bytes| blob.read(offset, bytes))?;
-    ctx.push(count as f64)?;
+    let count = ctx
+        .as_vm_mut()
+        .buffer_write_with(&buffer, &mut |bytes| Ok(blob.read(offset, bytes)))?;
+    ctx.push_value(VmValue::Number(count as f64))?;
     Ok(1)
 }
 
-fn audio_blob_to_buffer<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_audio_blob(ctx)?;
+fn audio_blob_to_buffer_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_blob(1)?;
     let blob = Arc::clone(&borrow_tagged(&cell, "AudioBlob")?.0);
-    let buffer = ctx.create_buffer(blob.size())?;
-    buffer.with_bytes_mut(ctx, |bytes| {
-        blob.read(0, bytes);
-    })?;
-    ctx.push(buffer)?;
+    let buffer = ctx.as_vm_mut().create_buffer(blob.size())?;
+    let _ = ctx
+        .as_vm_mut()
+        .buffer_write_with(&buffer, &mut |bytes| Ok(blob.read(0, bytes)))?;
+    ctx.push_value(VmValue::Buffer(buffer))?;
     Ok(1)
 }
 
@@ -1168,28 +1634,15 @@ impl Drop for ScopedRegionGuard {
 
 struct ScriptedRegionView(Rc<RefCell<Option<RegionGuard>>>);
 
-fn check_region_view<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<Rc<RefCell<ScriptedRegionView>>, HostError> {
-    check_tagged_generic::<L, ScriptedRegionView>(
-        ctx,
-        1,
-        userdata_tags::AUDIO_REGION_VIEW,
-        "AudioRegionView",
-    )
-}
-
-fn region_view_namecall<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
+fn region_view_namecall_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
     let method = ctx
-        .namecall_method()
+        .ctx_namecall_method()
         .ok_or_else(|| HostError::new("missing method name"))?;
     match method.as_slice() {
-        b"read" => region_view_read(ctx),
-        b"write" => region_view_write(ctx),
-        b"getU32" => region_view_get_u32(ctx),
-        b"setU32" => region_view_set_u32(ctx),
+        b"read" => region_view_read_impl(ctx),
+        b"write" => region_view_write_impl(ctx),
+        b"getU32" => region_view_get_u32_impl(ctx),
+        b"setU32" => region_view_set_u32_impl(ctx),
         _ => Err(HostError::new(format!(
             "attempt to call missing method '{}' of AudioRegionView",
             String::from_utf8_lossy(&method)
@@ -1197,44 +1650,39 @@ fn region_view_namecall<L: LoanFamily>(
     }
 }
 
-fn region_view_read<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_region_view(ctx)?;
+fn region_view_read_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_region_view(1)?;
     let offset = get_usize_arg(ctx, 2)?;
-    let buffer = ctx.get::<VmBuffer>(3)?;
+    let buffer = ctx.get_buffer(3)?;
     let scoped = Rc::clone(&borrow_tagged(&cell, "AudioRegionView")?.0);
     let guard = crate::SafeRefCell::safe_borrow_host(&*scoped)?;
     let guard = guard
         .as_ref()
         .ok_or_else(|| HostError::new("region view has expired"))?;
-    buffer
-        .with_bytes_mut(ctx, |bytes| guard.read(offset, bytes))?
-        .map_err(HostError::new)?;
+    let _ = ctx.as_vm_mut().buffer_write_with(&buffer, &mut |bytes| {
+        guard.read(offset, bytes).map_err(HostError::new)?;
+        Ok(0)
+    })?;
     Ok(0)
 }
 
-fn region_view_write<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_region_view(ctx)?;
+fn region_view_write_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_region_view(1)?;
     let offset = get_usize_arg(ctx, 2)?;
-    let buffer = ctx.get::<VmBuffer>(3)?;
+    let buffer = ctx.get_buffer(3)?;
     let scoped = Rc::clone(&borrow_tagged(&cell, "AudioRegionView")?.0);
     let guard = crate::SafeRefCell::safe_borrow_host(&*scoped)?;
     let guard = guard
         .as_ref()
         .ok_or_else(|| HostError::new("region view has expired"))?;
-    buffer
-        .with_bytes(ctx, |bytes| guard.write(offset, bytes))?
-        .map_err(HostError::new)?;
+    ctx.as_vm().buffer_read_with(&buffer, &mut |bytes| {
+        guard.write(offset, bytes).map_err(HostError::new)
+    })?;
     Ok(0)
 }
 
-fn region_view_get_u32<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_region_view(ctx)?;
+fn region_view_get_u32_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_region_view(1)?;
     let offset = get_usize_arg(ctx, 2)?;
     let scoped = Rc::clone(&borrow_tagged(&cell, "AudioRegionView")?.0);
     let mut bytes = [0; 4];
@@ -1246,14 +1694,12 @@ fn region_view_get_u32<L: LoanFamily>(
             .read(offset, &mut bytes)
             .map_err(HostError::new)?;
     }
-    ctx.push(f64::from(u32::from_le_bytes(bytes)))?;
+    ctx.push_value(VmValue::Number(f64::from(u32::from_le_bytes(bytes))))?;
     Ok(1)
 }
 
-fn region_view_set_u32<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_region_view(ctx)?;
+fn region_view_set_u32_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_region_view(1)?;
     let offset = get_usize_arg(ctx, 2)?;
     let value = get_u32_arg(ctx, 3)?;
     let scoped = Rc::clone(&borrow_tagged(&cell, "AudioRegionView")?.0);
@@ -1266,45 +1712,37 @@ fn region_view_set_u32<L: LoanFamily>(
     Ok(0)
 }
 
-fn check_region<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<Rc<RefCell<ScriptedRegion>>, HostError> {
-    check_tagged_generic::<L, ScriptedRegion>(ctx, 1, userdata_tags::AUDIO_REGION, "AudioRegion")
-}
-
-fn region_index<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result<usize, HostError> {
-    let cell = check_region(ctx)?;
-    let key = ctx.value(2)?;
-    let Some(key_bytes) = short_key_bytes_generic(ctx, &key, b"poisoned".len())? else {
-        return push_cached_method_generic(ctx, AUDIO_REGION_METHODS_KEY, key);
+fn region_index_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_region(1)?;
+    let key = ctx.ctx_value(2)?;
+    let Some(key_bytes) = short_key_bytes(ctx.as_vm(), &key, b"poisoned".len())? else {
+        return push_cached_method(ctx, AUDIO_REGION_METHODS_KEY, key);
     };
     match key_bytes.as_slice() {
         b"size" => {
             let size = borrow_tagged(&cell, "AudioRegion")?.0.size();
-            ctx.push(size as f64)?;
+            ctx.push_value(VmValue::Number(size as f64))?;
             Ok(1)
         }
         b"poisoned" => {
             let poisoned = borrow_tagged(&cell, "AudioRegion")?.0.poisoned();
-            ctx.push(poisoned)?;
+            ctx.push_value(VmValue::Boolean(poisoned))?;
             Ok(1)
         }
-        _ => push_cached_method_generic(ctx, AUDIO_REGION_METHODS_KEY, key),
+        _ => push_cached_method(ctx, AUDIO_REGION_METHODS_KEY, key),
     }
 }
 
-fn region_namecall<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
+fn region_namecall_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
     let method = ctx
-        .namecall_method()
+        .ctx_namecall_method()
         .ok_or_else(|| HostError::new("missing method name"))?;
     match method.as_slice() {
-        b"atomicLoad" => region_atomic_load(ctx),
-        b"atomicStore" => region_atomic_store(ctx),
-        b"atomicAdd" => region_atomic_add(ctx),
-        b"atomicCas" => region_atomic_cas(ctx),
-        b"tryExclusive" => region_try_exclusive(ctx),
+        b"atomicLoad" => region_atomic_load_impl(ctx),
+        b"atomicStore" => region_atomic_store_impl(ctx),
+        b"atomicAdd" => region_atomic_add_impl(ctx),
+        b"atomicCas" => region_atomic_cas_impl(ctx),
+        b"tryExclusive" => region_try_exclusive_impl(ctx),
         _ => Err(HostError::new(format!(
             "attempt to call missing method '{}' of AudioRegion",
             String::from_utf8_lossy(&method)
@@ -1312,51 +1750,43 @@ fn region_namecall<L: LoanFamily>(
     }
 }
 
-fn region_atomic_load<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_region(ctx)?;
+fn region_atomic_load_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_region(1)?;
     let offset = get_usize_arg(ctx, 2)?;
     let value = borrow_tagged(&cell, "AudioRegion")?
         .0
         .atomic_load(offset)
         .map_err(HostError::new)?;
-    ctx.push(f64::from(value))?;
+    ctx.push_value(VmValue::Number(f64::from(value)))?;
     Ok(1)
 }
 
-fn region_atomic_store<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_region(ctx)?;
+fn region_atomic_store_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_region(1)?;
     let offset = get_usize_arg(ctx, 2)?;
     let value = get_u32_arg(ctx, 3)?;
     let prev = borrow_tagged(&cell, "AudioRegion")?
         .0
         .atomic_store(offset, value)
         .map_err(HostError::new)?;
-    ctx.push(f64::from(prev))?;
+    ctx.push_value(VmValue::Number(f64::from(prev)))?;
     Ok(1)
 }
 
-fn region_atomic_add<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_region(ctx)?;
+fn region_atomic_add_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_region(1)?;
     let offset = get_usize_arg(ctx, 2)?;
     let value = get_u32_arg(ctx, 3)?;
     let prev = borrow_tagged(&cell, "AudioRegion")?
         .0
         .atomic_add(offset, value)
         .map_err(HostError::new)?;
-    ctx.push(f64::from(prev))?;
+    ctx.push_value(VmValue::Number(f64::from(prev)))?;
     Ok(1)
 }
 
-fn region_atomic_cas<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_region(ctx)?;
+fn region_atomic_cas_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_region(1)?;
     let offset = get_usize_arg(ctx, 2)?;
     let expected = get_u32_arg(ctx, 3)?;
     let desired = get_u32_arg(ctx, 4)?;
@@ -1364,22 +1794,13 @@ fn region_atomic_cas<L: LoanFamily>(
         .0
         .atomic_cas(offset, expected, desired)
         .map_err(HostError::new)?;
-    ctx.push(f64::from(prev))?;
+    ctx.push_value(VmValue::Number(f64::from(prev)))?;
     Ok(1)
 }
 
-fn raise_vm_error_generic<L: LoanFamily>(vm: &mut Vm<L>, err: nux_luau_vm::Error) -> HostError {
-    if let Some(object) = vm.take_error_object() {
-        return HostError::from_value(object);
-    }
-    HostError::from(err)
-}
-
-fn region_try_exclusive<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_region(ctx)?;
-    let callback = ctx.get::<VmFunction>(2)?;
+fn region_try_exclusive_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let cell = ctx.check_region(1)?;
+    let callback = ctx.get_function(2)?;
     let timeout = get_f64_arg(ctx, 3)?;
     if !timeout.is_finite() || timeout < 0.0 {
         return Err(HostError::new("invalid region timeout"));
@@ -1387,21 +1808,13 @@ fn region_try_exclusive<L: LoanFamily>(
     let duration = std::time::Duration::try_from_secs_f64(timeout)
         .map_err(|error| HostError::new(error.to_string()))?;
     let region = Arc::clone(&borrow_tagged(&cell, "AudioRegion")?.0);
-    let (vm, loan) = ctx.vm_and_loan();
-    let held = match vm.app_data::<RegionHeld>() {
-        Some(held) => held,
-        None => {
-            vm.set_app_data(RegionHeld(Cell::new(false)));
-            vm.app_data::<RegionHeld>()
-                .ok_or_else(|| HostError::new("failed to initialize region lock state"))?
-        }
-    };
+    let held = ctx.as_vm_mut().get_or_init_region_held()?;
     if held.0.replace(true) {
         return Err(HostError::new("nested region locking is forbidden"));
     }
     let _held_guard = RegionHeldGuard(held);
     let Some(guard) = region.try_lock(duration).map_err(HostError::new)? else {
-        ctx.push(false)?;
+        ctx.push_value(VmValue::Boolean(false))?;
         return Ok(1);
     };
     let scoped = Rc::new(RefCell::new(Some(guard)));
@@ -1409,130 +1822,101 @@ fn region_try_exclusive<L: LoanFamily>(
         scoped: Rc::clone(&scoped),
         poison_on_drop: false,
     };
-    ensure_audio_processor_tags(vm)?;
-    let view = create_tagged_generic(
-        vm,
-        ScriptedRegionView(scoped),
-        userdata_tags::AUDIO_REGION_VIEW,
-    )?;
+    let view = ctx
+        .as_vm_mut()
+        .create_audio_ud(AudioUd::RegionView(ScriptedRegionView(scoped)))?;
     scoped_guard.poison_on_drop = true;
-    let called: std::result::Result<(), HostError> = crate::luau::run_in_script_boundary(|| {
-        let res: std::result::Result<(), nux_luau_vm::Error> = match loan {
-            Some(loan) => callback.call_lent(vm, loan, view),
-            None => callback.call(vm, view),
-        };
-        res.map_err(|err| raise_vm_error_generic(vm, err))
-    });
+    let called = ctx.call_callback_with_ud(callback, view);
     if called.is_ok() {
         scoped_guard.poison_on_drop = false;
     }
     drop(scoped_guard);
     called?;
-    ctx.push(true)?;
+    ctx.push_value(VmValue::Boolean(true))?;
     Ok(1)
 }
 
-// ---- Audio global table functions (generic over `L: LoanFamily`) ------------
+// ---- Audio global table functions (compiled ONCE) ---------------------------
 
-fn active_mixer_vm<L: LoanFamily>(vm: &Vm<L>) -> Arc<AudioProcessorMixer> {
-    vm.app_data::<ProcessorMixer>()
-        .map(|binding| binding.current())
-        .unwrap_or_else(|| Arc::new(AudioProcessorMixer::new()))
-}
-
-fn audio_time<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result<usize, HostError> {
-    let (frame, rate) = active_mixer_vm(ctx).clock();
-    ctx.push(f64::from((frame as f64 / f64::from(rate)) as f32))?;
+fn audio_time_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let (frame, rate) = ctx.as_vm().active_mixer().clock();
+    ctx.push_value(VmValue::Number(frame as f64 / f64::from(rate)))?;
     Ok(1)
 }
 
-fn audio_time_frame<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
+fn audio_time_frame_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let (frame, _) = ctx.as_vm().active_mixer().clock();
+    ctx.push_value(VmValue::Number(frame as f64))?;
+    Ok(1)
+}
+
+fn audio_sample_rate_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let (_, rate) = ctx.as_vm().active_mixer().clock();
+    ctx.push_value(VmValue::Number(f64::from(rate)))?;
+    Ok(1)
+}
+
+fn audio_processor_sample_rate_impl(
+    ctx: &mut dyn AudioCtx,
 ) -> std::result::Result<usize, HostError> {
-    let (frame, _) = active_mixer_vm(ctx).clock();
-    ctx.push(frame as f64)?;
+    let format = ctx.as_vm().active_mixer().format();
+    ctx.push_value(VmValue::Number(f64::from(format.sample_rate)))?;
     Ok(1)
 }
 
-fn audio_sample_rate<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let (_, rate) = active_mixer_vm(ctx).clock();
-    ctx.push(f64::from(rate))?;
+fn audio_processor_channels_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let format = ctx.as_vm().active_mixer().format();
+    ctx.push_value(VmValue::Number(f64::from(format.channels)))?;
     Ok(1)
 }
 
-fn audio_processor_sample_rate<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let format = active_mixer_vm(ctx).format();
-    ctx.push(f64::from(format.sample_rate))?;
-    Ok(1)
-}
-
-fn audio_processor_channels<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    let format = active_mixer_vm(ctx).format();
-    ctx.push(f64::from(format.channels))?;
-    Ok(1)
-}
-
-fn audio_blob_from<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
-    check_arity_host(ctx.top(), 1, 1)?;
-    let arg = ctx.value(1)?;
+fn audio_blob_from_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    check_arity_host(ctx.ctx_top(), 1, 1)?;
+    let arg = ctx.ctx_value(1)?;
     let bytes = match arg {
-        VmValue::Buffer(buf) => buf.to_vec(ctx)?,
-        VmValue::String(s) => s.as_bytes(ctx)?,
+        VmValue::Buffer(buf) => ctx.as_vm().buffer_to_vec(&buf)?,
+        VmValue::String(s) => ctx.as_vm().string_bytes(&s)?,
         _ => return Err(HostError::new("Blob.from expects a buffer or string")),
     };
-    let budget = shared_budget_vm(ctx)?;
+    let budget = ctx.as_vm().shared_budget()?;
     let blob = SharedBlob::with_budget(&bytes, budget).map_err(HostError::new)?;
-    let ud = create_tagged_generic(ctx, ScriptedBlob(Arc::new(blob)), userdata_tags::AUDIO_BLOB)?;
-    ctx.push(ud)?;
+    let ud = ctx
+        .as_vm_mut()
+        .create_audio_ud(AudioUd::Blob(ScriptedBlob(Arc::new(blob))))?;
+    ctx.push_value(VmValue::UserData(ud))?;
     Ok(1)
 }
 
-fn audio_region_create<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
+fn audio_region_create_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
     let cap = byte_capacity_host(ctx, false)?;
-    let budget = shared_budget_vm(ctx)?;
+    let budget = ctx.as_vm().shared_budget()?;
     let region = SharedRegion::with_budget(cap, budget).map_err(HostError::new)?;
-    let ud = create_tagged_generic(
-        ctx,
-        ScriptedRegion(Arc::new(region)),
-        userdata_tags::AUDIO_REGION,
-    )?;
-    ctx.push(ud)?;
+    let ud = ctx
+        .as_vm_mut()
+        .create_audio_ud(AudioUd::Region(ScriptedRegion(Arc::new(region))))?;
+    ctx.push_value(VmValue::UserData(ud))?;
     Ok(1)
 }
 
-fn audio_ring_create<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
+fn audio_ring_create_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
     let cap = byte_capacity_host(ctx, false)?;
-    let budget = shared_budget_vm(ctx)?;
+    let budget = ctx.as_vm().shared_budget()?;
     let ring = SharedRing::with_budget(cap, budget).map_err(HostError::new)?;
-    let ud = create_tagged_generic(ctx, ScriptedRing(Arc::new(ring)), userdata_tags::AUDIO_RING)?;
-    ctx.push(ud)?;
+    let ud = ctx
+        .as_vm_mut()
+        .create_audio_ud(AudioUd::Ring(ScriptedRing(Arc::new(ring))))?;
+    ctx.push_value(VmValue::UserData(ud))?;
     Ok(1)
 }
 
-fn audio_snapshot_create<L: LoanFamily>(
-    ctx: &mut HostCtx<'_, L>,
-) -> std::result::Result<usize, HostError> {
+fn audio_snapshot_create_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
     let cap = byte_capacity_host(ctx, true)?;
-    let budget = shared_budget_vm(ctx)?;
+    let budget = ctx.as_vm().shared_budget()?;
     let snapshot = SharedSnapshot::with_budget(cap, budget).map_err(HostError::new)?;
-    let ud = create_tagged_generic(
-        ctx,
-        ScriptedSnapshot(Arc::new(snapshot)),
-        userdata_tags::AUDIO_SNAPSHOT,
-    )?;
-    ctx.push(ud)?;
+    let ud = ctx
+        .as_vm_mut()
+        .create_audio_ud(AudioUd::Snapshot(ScriptedSnapshot(Arc::new(snapshot))))?;
+    ctx.push_value(VmValue::UserData(ud))?;
     Ok(1)
 }
 
@@ -1581,19 +1965,11 @@ fn enrich_start_input(
     Ok((SharedValue::Object(map), controls, meter))
 }
 
-fn current_owner_vm<L: LoanFamily>(vm: &Vm<L>) -> Option<ProcessorOwner> {
-    if let Some(frame_ctx) = vm.app_data::<super::view_model::ScriptViewModelFrameContext>() {
-        return frame_ctx.audio_processor_owner();
-    }
-    vm.app_data::<DedicatedProcessorOwner>()
-        .map(|dedicated| dedicated.0.clone())
-}
-
-fn audio_start<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result<usize, HostError> {
-    let argc = ctx.top();
+fn audio_start_impl(ctx: &mut dyn AudioCtx) -> std::result::Result<usize, HostError> {
+    let argc = ctx.ctx_top();
     check_arity_host(argc, 1, 2)?;
-    let name = match ctx.value(1)? {
-        VmValue::String(s) => String::from_utf8(s.as_bytes(ctx)?)
+    let name = match ctx.ctx_value(1)? {
+        VmValue::String(s) => String::from_utf8(ctx.as_vm().string_bytes(&s)?)
             .map_err(|_| HostError::new("audio processor module name must be UTF-8"))?,
         _ => {
             return Err(HostError::new(
@@ -1602,38 +1978,33 @@ fn audio_start<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result<u
         }
     };
     let raw_arg = if argc >= 2 {
-        ctx.value(2)?
+        ctx.ctx_value(2)?
     } else {
         VmValue::Nil
     };
-    let parsed_input = shared_value_vm(ctx, &raw_arg)?;
-    let hard_blocks = ctx
-        .app_data::<ProcessorHardBlocks>()
-        .map_or(2, |policy| policy.0);
-    let owner = current_owner_vm(ctx).ok_or_else(|| {
+    let parsed_input = shared_value_dyn(ctx.as_vm_mut(), &raw_arg)?;
+    let hard_blocks = ctx.as_vm().hard_blocks();
+    let owner = ctx.as_vm().current_owner().ok_or_else(|| {
         HostError::new("start audio processors in a script instance init or owned callback")
     })?;
     owner.admit()?;
-    if live_processors_vm(ctx, &owner) >= MAX_LIVE_PROCESSORS {
+    let mixer = ctx.as_vm().active_mixer();
+    if ctx.as_vm().live_processor_count(&owner) >= MAX_LIVE_PROCESSORS
+        || mixer.active_lane_count() >= MAX_LIVE_PROCESSORS
+    {
         return Err(HostError::new(format!(
             "Audio.start: at most {MAX_LIVE_PROCESSORS} processors may run at once"
         )));
     }
-    let modules = match ctx.app_data::<ProcessorModules>() {
-        Some(modules) => crate::SafeRefCell::safe_borrow_host(&modules.0)?.clone(),
-        None => BTreeMap::new(),
-    };
+    let modules = ctx.as_vm().processor_modules()?;
     if !modules.contains_key(&name) {
         return Err(HostError::new(format!(
             "audio processor module '{name}' is not registered"
         )));
     }
-    let budget = shared_budget_vm(ctx)?;
+    let budget = ctx.as_vm().shared_budget()?;
     let (input, controls, meter) = enrich_start_input(parsed_input, &budget)?;
-    let mixer = active_mixer_vm(ctx);
-    let memory_limit = ctx
-        .app_data::<ProcessorMemoryLimit>()
-        .map_or(16 * 1024 * 1024, |limit| limit.0);
+    let memory_limit = ctx.as_vm().memory_limit();
     let processor = ProcessorHandle::start(mixer, name, modules, input, hard_blocks, memory_limit)
         .map_err(HostError::new)?;
     // Retain ownership before allocating the public handle: any subsequent
@@ -1645,28 +2016,15 @@ fn audio_start<L: LoanFamily>(ctx: &mut HostCtx<'_, L>) -> std::result::Result<u
             failure_reported: Cell::new(false),
         },
     ));
-    if let Some(owners) = ctx.app_data::<VmOwners>() {
-        let mut tracked = crate::SafeRefCell::safe_borrow_mut_host(&owners.0)?;
-        tracked.retain(|owner| owner.0.strong_count() != 0);
-        if !tracked
-            .iter()
-            .any(|tracked| tracked.0.ptr_eq(&owner.downgrade().0))
-        {
-            tracked.push(owner.downgrade());
-        }
-    } else {
-        ctx.set_app_data(VmOwners(RefCell::new(vec![owner.downgrade()])));
-    }
-    let ud = create_tagged_generic(
-        ctx,
-        ScriptedProcessor {
+    ctx.as_vm_mut().register_vm_owner(&owner)?;
+    let ud = ctx
+        .as_vm_mut()
+        .create_audio_ud(AudioUd::Processor(ScriptedProcessor {
             handle: processor,
             controls,
             meter,
-        },
-        userdata_tags::AUDIO_PROCESSOR,
-    )?;
-    ctx.push(ud)?;
+        }))?;
+    ctx.push_value(VmValue::UserData(ud))?;
     Ok(1)
 }
 
@@ -1740,37 +2098,36 @@ pub(super) fn install_audio_global(lua: &Lua) -> Result<()> {
 }
 
 /// Install the `Audio` global onto a `<scene3d>` `nux_luau_vm::Vm` (with
-/// `NoLoan`), sharing `modules` and `mixer` with the owning `EnginePlayer`.
-/// Returns `(owner, budget)` so `<scene3d>` teardown disposes every started
-/// processor and closes its shared budget immediately.
+/// `NoLoan`), sharing `modules`, `mixer`, and the player-wide `budget` with
+/// the owning `EnginePlayer`. Returns `owner` so `<scene3d>` teardown stops
+/// this node's processors immediately without closing sibling `<scene3d>`
+/// budgets.
 #[cfg(feature = "engine")]
 pub(crate) fn install_audio_global_for_scene3d(
     vm: &mut Vm<nux_luau_vm::NoLoan>,
     modules: Rc<RefCell<BTreeMap<String, Arc<[u8]>>>>,
     mixer: Arc<AudioProcessorMixer>,
+    budget: Arc<SharedBudget>,
     memory_limit: usize,
-) -> std::result::Result<(ProcessorOwner, Arc<SharedBudget>), nux_luau_vm::Error> {
-    let budget = Arc::new(SharedBudget::new(
-        memory_limit.min(super::luau_audio_shared::DEFAULT_SHARED_BUDGET),
-    ));
+) -> std::result::Result<ProcessorOwner, nux_luau_vm::Error> {
     let owner = ProcessorOwner::default();
-    vm.set_app_data(ProcessorSharedBudget(Arc::clone(&budget)));
+    vm.set_app_data(ProcessorSharedBudget(budget));
     vm.set_app_data(ProcessorMemoryLimit(memory_limit));
     vm.set_app_data(ProcessorModules(modules));
     vm.set_app_data(ProcessorMixer::new(mixer));
     vm.set_app_data(DedicatedProcessorOwner(owner.clone()));
     vm.set_app_data(VmOwners(RefCell::new(vec![owner.downgrade()])));
     install_audio_global_vm(vm)?;
-    Ok((owner, budget))
+    Ok(owner)
 }
 
-// ---- SharedValue conversion (generic over `L: LoanFamily`) ------------------
+// ---- SharedValue conversion (compiled ONCE) ---------------------------------
 
-fn shared_value_vm<L: LoanFamily>(
-    vm: &mut Vm<L>,
+fn shared_value_dyn(
+    vm: &mut dyn AudioVm,
     value: &VmValue,
 ) -> std::result::Result<SharedValue, HostError> {
-    to_shared_vm(
+    to_shared_dyn(
         vm,
         value,
         &mut Vec::new(),
@@ -1778,8 +2135,8 @@ fn shared_value_vm<L: LoanFamily>(
     )
 }
 
-fn to_shared_vm<L: LoanFamily>(
-    vm: &mut Vm<L>,
+fn to_shared_dyn(
+    vm: &mut dyn AudioVm,
     value: &VmValue,
     ancestors: &mut Vec<u64>,
     budget: &mut SharedValueBudget,
@@ -1789,7 +2146,7 @@ fn to_shared_vm<L: LoanFamily>(
         budget
             .value(shared_bytes_size(len))
             .map_err(HostError::new)?;
-        let bytes = value.as_bytes(vm)?;
+        let bytes = vm.string_bytes(value)?;
         return Ok(SharedValue::Bytes(bytes));
     }
     budget
@@ -1806,24 +2163,19 @@ fn to_shared_vm<L: LoanFamily>(
         VmValue::Boolean(value) => SharedValue::Boolean(*value),
         VmValue::Integer(value) => SharedValue::Number(*value as f64),
         VmValue::Number(value) => SharedValue::Number(if *value == 0.0 { 0.0 } else { *value }),
-        VmValue::UserData(ud) if ud.is::<ScriptedBlob>(vm)? => {
-            let cell = ud.cell::<ScriptedBlob>(vm)?;
-            SharedValue::Blob(borrow_tagged(&cell, "AudioBlob")?.0.clone())
-        }
-        VmValue::UserData(ud) if ud.is::<ScriptedRegion>(vm)? => {
-            let cell = ud.cell::<ScriptedRegion>(vm)?;
-            SharedValue::Region(borrow_tagged(&cell, "AudioRegion")?.0.clone())
-        }
-        VmValue::UserData(ud) if ud.is::<ScriptedRing>(vm)? => {
-            let cell = ud.cell::<ScriptedRing>(vm)?;
-            SharedValue::Ring(borrow_tagged(&cell, "AudioRing")?.0.clone())
-        }
-        VmValue::UserData(ud) if ud.is::<ScriptedSnapshot>(vm)? => {
-            let cell = ud.cell::<ScriptedSnapshot>(vm)?;
-            SharedValue::Snapshot(borrow_tagged(&cell, "AudioSnapshot")?.0.clone())
-        }
+        VmValue::UserData(ud) => match vm.extract_shared_handle(ud)? {
+            Some(SharedHandleUd::Blob(v)) => SharedValue::Blob(v),
+            Some(SharedHandleUd::Region(v)) => SharedValue::Region(v),
+            Some(SharedHandleUd::Ring(v)) => SharedValue::Ring(v),
+            Some(SharedHandleUd::Snapshot(v)) => SharedValue::Snapshot(v),
+            None => {
+                return Err(HostError::new(
+                    "audio data supports nil, booleans, numbers, strings, records and arrays",
+                ));
+            }
+        },
         VmValue::Table(table) => {
-            let pointer = table.to_pointer(vm)?;
+            let pointer = vm.table_to_pointer(table)?;
             if ancestors.contains(&pointer) {
                 return Err(HostError::new(
                     "audio messages cannot contain cyclic tables",
@@ -1837,14 +2189,14 @@ fn to_shared_vm<L: LoanFamily>(
             ancestors.push(pointer);
             let mut object = BTreeMap::new();
             let mut array = BTreeMap::new();
-            let pairs = table.pairs::<VmValue, VmValue>(vm)?;
+            let pairs = vm.table_pairs(table)?;
             for (key, value) in pairs {
-                let value = to_shared_vm(vm, &value, ancestors, budget)?;
+                let value = to_shared_dyn(vm, &value, ancestors, budget)?;
                 match key {
                     VmValue::String(key) => {
                         let len = vm.objlen(&VmValue::String(key.clone()))?;
                         budget.key(len).map_err(HostError::new)?;
-                        let key = key.as_bytes(vm)?;
+                        let key = vm.string_bytes(&key)?;
                         let key = String::from_utf8(key)
                             .map_err(|_| HostError::new("audio record keys must be UTF-8"))?;
                         object.insert(key, value);
@@ -1891,32 +2243,24 @@ fn to_shared_vm<L: LoanFamily>(
     })
 }
 
-fn from_shared_vm<L: LoanFamily>(
-    vm: &mut Vm<L>,
+fn from_shared_dyn(
+    vm: &mut dyn AudioVm,
     value: SharedValue,
 ) -> std::result::Result<VmValue, HostError> {
-    ensure_audio_processor_tags(vm)?;
+    vm.ensure_tags()?;
     Ok(match value {
-        SharedValue::Blob(value) => VmValue::UserData(create_tagged_generic(
-            vm,
-            ScriptedBlob(value),
-            userdata_tags::AUDIO_BLOB,
-        )?),
-        SharedValue::Region(value) => VmValue::UserData(create_tagged_generic(
-            vm,
-            ScriptedRegion(value),
-            userdata_tags::AUDIO_REGION,
-        )?),
-        SharedValue::Ring(value) => VmValue::UserData(create_tagged_generic(
-            vm,
-            ScriptedRing(value),
-            userdata_tags::AUDIO_RING,
-        )?),
-        SharedValue::Snapshot(value) => VmValue::UserData(create_tagged_generic(
-            vm,
-            ScriptedSnapshot(value),
-            userdata_tags::AUDIO_SNAPSHOT,
-        )?),
+        SharedValue::Blob(value) => {
+            VmValue::UserData(vm.create_audio_ud(AudioUd::Blob(ScriptedBlob(value)))?)
+        }
+        SharedValue::Region(value) => {
+            VmValue::UserData(vm.create_audio_ud(AudioUd::Region(ScriptedRegion(value)))?)
+        }
+        SharedValue::Ring(value) => {
+            VmValue::UserData(vm.create_audio_ud(AudioUd::Ring(ScriptedRing(value)))?)
+        }
+        SharedValue::Snapshot(value) => {
+            VmValue::UserData(vm.create_audio_ud(AudioUd::Snapshot(ScriptedSnapshot(value)))?)
+        }
         SharedValue::Nil => VmValue::Nil,
         SharedValue::Boolean(value) => VmValue::Boolean(value),
         SharedValue::Number(value) => VmValue::Number(value),
@@ -1924,16 +2268,16 @@ fn from_shared_vm<L: LoanFamily>(
         SharedValue::Array(values) => {
             let table = vm.create_table()?;
             for (index, value) in (1usize..).zip(values) {
-                let converted = from_shared_vm(vm, value)?;
-                table.raw_set(vm, index as f64, converted)?;
+                let converted = from_shared_dyn(vm, value)?;
+                vm.table_raw_set_idx(&table, index, converted)?;
             }
             VmValue::Table(table)
         }
         SharedValue::Object(values) => {
             let table = vm.create_table()?;
             for (key, value) in values {
-                let converted = from_shared_vm(vm, value)?;
-                table.raw_set(vm, key.as_str(), converted)?;
+                let converted = from_shared_dyn(vm, value)?;
+                vm.table_raw_set_str(&table, key.as_str(), converted)?;
             }
             VmValue::Table(table)
         }
@@ -1942,7 +2286,6 @@ fn from_shared_vm<L: LoanFamily>(
 
 #[cfg(all(test, feature = "compiler"))]
 mod tests {
-    use super::super::luau_audio_processor_engine::AUDIO_TEST_LOCK;
     use super::super::luau_audio_shared::{MAX_SHARED_BYTES, MAX_SHARED_NODES};
     use super::*;
     use crate::luau::Table;
@@ -2015,14 +2358,14 @@ mod tests {
             .unwrap();
         let raw_deep = lua.to_vm_value(&deep).unwrap();
         let err = lua
-            .with_vm(|vm| Ok(shared_value_vm(vm, &raw_deep).unwrap_err().to_string()))
+            .with_vm(|vm| Ok(shared_value_dyn(vm, &raw_deep).unwrap_err().to_string()))
             .unwrap();
         assert!(err.contains("nesting exceeds 64 tables"), "{err}");
 
         let err = lua
             .with_vm(|vm| {
                 let s = VmValue::String(vm.create_string(&[b'x'; 100])?);
-                Ok(to_shared_vm(
+                Ok(to_shared_dyn(
                     vm,
                     &s,
                     &mut Vec::new(),
@@ -2038,7 +2381,7 @@ mod tests {
         let raw_tbl = lua.to_vm_value(&tbl).unwrap();
         let err = lua
             .with_vm(|vm| {
-                Ok(to_shared_vm(
+                Ok(to_shared_dyn(
                     vm,
                     &raw_tbl,
                     &mut Vec::new(),
@@ -2113,7 +2456,6 @@ mod tests {
 
     #[test]
     fn authored_audio_uses_isolated_module_and_shared_channels() {
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         let mixer = vm.audio_processor_mixer();
         register(&vm, "tone", PROCESSOR);
@@ -2156,7 +2498,6 @@ mod tests {
 
     #[test]
     fn ergonomic_handle_sugar_drives_15_line_singing_bowl_without_manual_ring_boilerplate() {
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         let mixer = vm.audio_processor_mixer();
         // ~15-line singing-bowl processor using auto-injected `input.controls` and `input.meter`!
@@ -2235,7 +2576,6 @@ mod tests {
 
     #[test]
     fn ergonomic_sugar_respects_opt_out_and_caller_supplied_channels() {
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         register(
             &vm,
@@ -2288,7 +2628,6 @@ mod tests {
 
     #[test]
     fn authored_audio_uses_existing_script_asset_registration() {
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         let mixer = vm.audio_processor_mixer();
         let mut payload = vec![0]; // Existing unsigned ScriptAsset envelope.
@@ -2375,7 +2714,6 @@ mod tests {
 
     #[test]
     fn authored_audio_require_resolves_registered_bytes_in_processor_vm() {
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         let mixer = vm.audio_processor_mixer();
         register(&vm, "gain", "return {value=0.375}");
@@ -2404,7 +2742,6 @@ mod tests {
 
     #[test]
     fn authored_audio_logs_are_delivered_once_on_the_main_thread() {
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         let mixer = vm.audio_processor_mixer();
         let main_thread = std::thread::current().id();
@@ -2452,7 +2789,6 @@ mod tests {
     #[test]
     fn authored_audio_idle_initialization_failure_is_polled_once() {
         use crate::ScriptingVm;
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         let lines = Rc::new(RefCell::new(Vec::new()));
         let captured = lines.clone();
@@ -2512,7 +2848,6 @@ mod tests {
     #[test]
     fn authored_audio_new_start_preserves_retained_failed_processor_events() {
         use crate::ScriptingVm;
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         let mixer = vm.audio_processor_mixer();
         let lines = Rc::new(RefCell::new(Vec::new()));
@@ -2572,7 +2907,6 @@ mod tests {
 
     #[test]
     fn authored_audio_invalid_input_and_shared_backpressure_are_visible() {
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         register(&vm, "tone", PROCESSOR);
         let _owned = instance(
@@ -2606,7 +2940,6 @@ mod tests {
 
     #[test]
     fn authored_audio_caps_live_processors_per_vm() {
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         register(&vm, "tone", PROCESSOR);
         let _owned = instance(
@@ -2643,7 +2976,6 @@ mod tests {
 
     #[test]
     fn authored_audio_vm_teardown_stops_retained_instance_and_handle() {
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         let mixer = vm.audio_processor_mixer();
         register(&vm, "tone", PROCESSOR);
@@ -2676,7 +3008,6 @@ mod tests {
 
     #[test]
     fn authored_audio_failed_main_init_stops_its_started_processor() {
-        let _guard = AUDIO_TEST_LOCK.lock().unwrap();
         let vm = ScriptVm::new();
         register(&vm, "tone", PROCESSOR);
         vm.install_rive_globals().unwrap();
@@ -2821,5 +3152,108 @@ mod tests {
                 "{name} must normalize -0.0 to +0.0 (1 / x == +inf), got {inv}"
             );
         }
+    }
+
+    #[test]
+    fn stopped_handle_send_returns_false_and_audio_time_preserves_f64_precision() {
+        let vm = ScriptVm::new();
+        let mixer = vm.audio_processor_mixer();
+        register(
+            &vm,
+            "ping",
+            "return { process = function(self, out, n) end }",
+        );
+        let _owned = instance(
+            &vm,
+            r#"
+            return {init=function(self)
+                retained = Audio.start('ping', {})
+                assert(retained:send({ x = 1 }) == true)
+                retained:stop()
+                assert(retained.state == 'stopped')
+                assert(retained:send({ x = 2 }) == false)
+                return true
+            end}
+            "#,
+        );
+        // Set offline clock at frame 48_000_001 @ 48_000 Hz (> 2^24, where f32 rounds away +1 frame).
+        mixer.set_offline(
+            true,
+            crate::AudioProcessorFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                max_frames: 1024,
+            },
+        );
+        mixer.set_offline_frame(48_000_001);
+        let t: f64 = vm.lua().load("return Audio.time()").eval().unwrap();
+        let expected = 48_000_001.0f64 / 48_000.0f64;
+        assert!(
+            (t - expected).abs() < 1e-12 && t != 1000.0,
+            "Audio.time() must preserve f64 precision, got {t} vs expected {expected}"
+        );
+    }
+
+    #[test]
+    fn processor_receive_into_error_paths_release_gc_roots() {
+        let vm = ScriptVm::new();
+        let mixer = vm.audio_processor_mixer();
+        // Repeatedly trigger `receiveInto` on a frozen table (causes `raw_set` error
+        // mid-clear) and on a scalar message; if GC roots leaked, tight memory budget
+        // would eventually fail or corrupt the processor VM.
+        register(
+            &vm,
+            "root_check",
+            r#"
+            return {
+                init = function(self, _r, _m, _c, input)
+                    self.ring = input.controls
+                    self.frozen = table.freeze({ a = 1, b = 2, c = 3, d = 4 })
+                    self.mutable = { old = 99 }
+                    self.errors = 0
+                    self.ok_count = 0
+                end,
+                process = function(self, out, n)
+                    for _ = 1, 11 do
+                        local ok, _ = pcall(self.ring.receiveInto, self.ring, self.frozen)
+                        if not ok then self.errors += 1 end
+                    end
+                    if self.ring:receiveInto(self.mutable) then
+                        self.ok_count += 1
+                    end
+                    for i = 0, n * 2 - 1 do
+                        buffer.writef32(out, i * 4, self.ok_count > 0 and 0.25 or 0.0)
+                    end
+                end,
+            }
+            "#,
+        );
+        let _owned = instance(
+            &vm,
+            r#"
+            return {init=function(self)
+                retained = Audio.start('root_check', {})
+                return true
+            end}
+            "#,
+        );
+        wait_running(&vm);
+        let mut out = vec![0.0f32; 64 * 2];
+        for _ in 0..8 {
+            vm.lua()
+                .load(
+                    r#"
+                    for _ = 1, 10 do retained:send({ k = 1 }) end
+                    retained:send(42)
+                    retained:send({ good = true })
+                    "#,
+                )
+                .exec()
+                .unwrap();
+            mixer.render_interleaved(&mut out, 64, 2, 48_000);
+        }
+        let state: String = vm.lua().load("return retained.state").eval().unwrap();
+        assert_eq!(state, "running", "processor must stay healthy without GC root leak");
+        assert!(out.iter().all(|&s| (s - 0.25).abs() < 1e-6));
     }
 }

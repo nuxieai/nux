@@ -221,9 +221,12 @@ impl Drop for Scene3dAudioScopeGuard {
 }
 
 /// Live Luau VM state owned by one `<scene3d>` entry.
+///
+/// `audio_scope` is declared BEFORE `vm` so Rust's top-to-bottom field drop
+/// order stops and detaches all audio processors before tearing down the VM.
 pub(super) struct Scene3dVmState {
-    vm: Vm,
     audio_scope: Scene3dAudioScopeGuard,
+    vm: Vm,
     step_counter: Rc<Cell<u64>>,
     step_budget: Rc<Cell<u64>>,
     self_table: Table,
@@ -510,8 +513,8 @@ impl Scene3dVmState {
         }
 
         Ok(Self {
-            vm,
             audio_scope,
+            vm,
             step_counter,
             step_budget,
             self_table,

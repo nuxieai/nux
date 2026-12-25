@@ -37,7 +37,7 @@ js-host-seed = ["nux-kernels/js-host-seed"]
 apple-authored-msl = ["luau", "dep:sha2"]
 android-authored-wgsl = ["luau", "dep:sha2"]
 # `EngineScriptHost` / `EngineScriptBackend` adapter for `nux-engine`.
-engine = ["luau", "dep:nux-engine"]
+engine = ["luau", "dep:nux-engine", "nux-engine/scripting-luau"]
 # The scripting host on the safe VM behind the `crate::luau` facade. This is
 # what every other crate's feature graph selects.
 luau = ["luau-host", "dep:nux-luau-vm"]

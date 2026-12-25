@@ -21,7 +21,7 @@ path = "lib.rs"
 "js-host-seed" = ["nux-kernels/js-host-seed"]
 "apple-authored-msl" = ["luau", "dep:sha2"]
 "android-authored-wgsl" = ["luau", "dep:sha2"]
-"engine" = ["luau", "dep:nux-engine"]
+"engine" = ["luau", "dep:nux-engine", "nux-engine/scripting-luau"]
 "luau" = ["luau-host", "dep:nux-luau-vm"]
 "luau-host" = ["dep:nux-image-codec", "dep:nux-ore-metal"]
 

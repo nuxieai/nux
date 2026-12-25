@@ -63,7 +63,6 @@ impl nux_engine::ExternalAudioProcessorHost for AudioProcessorMixer {
 
 struct Scene3dAudioScopeImpl {
     owner: crate::vm::lua_audio_processors::ProcessorOwner,
-    budget: Arc<crate::vm::luau_audio_shared::SharedBudget>,
     mixer: Arc<AudioProcessorMixer>,
 }
 
@@ -75,7 +74,6 @@ impl nux_engine::Scene3dAudioScope for Scene3dAudioScopeImpl {
 
     fn dispose(&mut self) {
         self.owner.dispose();
-        self.budget.close();
         self.mixer.drain_retired();
     }
 }
@@ -83,6 +81,7 @@ impl nux_engine::Scene3dAudioScope for Scene3dAudioScopeImpl {
 struct EngineAudioProcessorInstaller {
     modules: Rc<RefCell<BTreeMap<String, Arc<[u8]>>>>,
     mixer: Arc<AudioProcessorMixer>,
+    shared_budget: Arc<crate::vm::luau_audio_shared::SharedBudget>,
     memory_limit: usize,
 }
 
@@ -100,16 +99,16 @@ impl nux_engine::ExternalAudioProcessorInstaller for EngineAudioProcessorInstall
         &self,
         vm: &mut nux_luau_vm::Vm,
     ) -> std::result::Result<Box<dyn nux_engine::Scene3dAudioScope>, nux_engine::ScriptError> {
-        let (owner, budget) = crate::vm::lua_audio_processors::install_audio_global_for_scene3d(
+        let owner = crate::vm::lua_audio_processors::install_audio_global_for_scene3d(
             vm,
             Rc::clone(&self.modules),
             Arc::clone(&self.mixer),
+            Arc::clone(&self.shared_budget),
             self.memory_limit,
         )
         .map_err(|e| nux_engine::ScriptError::VmInit(e.to_string()))?;
         Ok(Box::new(Scene3dAudioScopeImpl {
             owner,
-            budget,
             mixer: Arc::clone(&self.mixer),
         }))
     }
@@ -238,6 +237,9 @@ pub struct EngineScriptHost {
     shaders: StringSlotMap<(Vec<u8>, Option<GpuCanvasShaderProvenance>)>,
     programs: StringSlotMap<crate::vm::ScriptProgram>,
     pending_scripts: StringSlotMap<Vec<u8>>,
+    /// Signed envelopes of pure utility modules accepted before `<canvas>` VM
+    /// boot (in registration order) so `ensure_vm` replays them into `_MODULES`.
+    utility_module_envelopes: Vec<(String, Vec<u8>)>,
     audio_processor_modules: Rc<RefCell<BTreeMap<String, Arc<[u8]>>>>,
 }
 
@@ -267,21 +269,39 @@ impl EngineScriptHost {
             shaders: StringSlotMap::new(),
             programs: StringSlotMap::new(),
             pending_scripts: StringSlotMap::new(),
+            utility_module_envelopes: Vec::new(),
             audio_processor_modules: Rc::new(RefCell::new(BTreeMap::new())),
         }
     }
 
-    fn record_audio_processor_module(&self, name: &str, raw_bytecode: &[u8]) {
+    fn upsert_utility_module_envelope(&mut self, name: &str, bytes: Vec<u8>) {
+        self.utility_module_envelopes
+            .retain(|(existing, _)| existing != name);
+        self.utility_module_envelopes
+            .push((name.to_owned(), bytes));
+    }
+
+    fn remove_utility_module_envelope(&mut self, name: &str) {
+        self.utility_module_envelopes
+            .retain(|(existing, _)| existing != name);
+    }
+
+    fn record_audio_processor_module(
+        &self,
+        name: &str,
+        raw_bytecode: &[u8],
+    ) -> std::result::Result<(), ScriptError> {
         if name.is_empty() || raw_bytecode.is_empty() {
-            return;
+            return Ok(());
         }
         let arc: Arc<[u8]> = Arc::from(raw_bytecode);
-        if let Ok(mut map) = self.audio_processor_modules.try_borrow_mut() {
-            map.insert(name.to_owned(), Arc::clone(&arc));
-        }
-        if let Some(vm) = self.vm.as_ref() {
-            let _ = vm.register_audio_processor_module(name, &arc);
-        }
+        let mut map = self.audio_processor_modules.try_borrow_mut().map_err(|_| {
+            ScriptError::new(format!(
+                "failed to register audio processor module '{name}': module registry is mutably borrowed"
+            ))
+        })?;
+        map.insert(name.to_owned(), arc);
+        Ok(())
     }
 
     fn push_active_draw_context(
@@ -412,10 +432,13 @@ impl EngineScriptHost {
         for (shader_name, (shader_bytes, provenance)) in self.shaders.iter() {
             vm.upsert_gpu_canvas_shader_asset(shader_name, shader_bytes, provenance.clone())?;
         }
-        if let Ok(audio_modules) = self.audio_processor_modules.try_borrow() {
-            for (module_name, raw_bytecode) in audio_modules.iter() {
-                let _ = vm.register_audio_processor_module(module_name, raw_bytecode);
-            }
+        // Share the exact same `Rc<RefCell<BTreeMap>>` with `<scene3d>` and
+        // `EngineAudioProcessorInstaller` so any late `register_module` syncs
+        // automatically into an already-booted `<canvas>` `ScriptVm`.
+        vm.set_audio_processor_modules(Rc::clone(&self.audio_processor_modules));
+        for (module_name, envelope_bytes) in &self.utility_module_envelopes {
+            vm.register_module(module_name, envelope_bytes)
+                .map_err(|e| ScriptError::new(e.to_string()))?;
         }
         self.bound_render_context = Some(candidate);
         self.vm = Some(Rc::new(vm));
@@ -493,8 +516,9 @@ impl EngineScriptHost {
         if summary.main_returns_pure_closure && summary.fits_hardened_vm_zero_boot_for_name(name) {
             self.bound_render_context = Some(candidate_context);
             self.programs.remove(name);
+            self.remove_utility_module_envelope(name);
             self.pending_scripts.insert(name.to_owned(), bytes.to_vec());
-            self.record_audio_processor_module(name, raw_bytecode);
+            self.record_audio_processor_module(name, raw_bytecode)?;
             return Ok(());
         }
 
@@ -513,44 +537,62 @@ impl EngineScriptHost {
                 // Proven to fail in `<canvas>` `ScriptVm` (unconditional 3D global
                 // indexing at module load); do not enqueue for canvas compilation.
                 self.pending_scripts.remove(name);
-                self.record_audio_processor_module(name, raw_bytecode);
+                self.remove_utility_module_envelope(name);
+                self.record_audio_processor_module(name, raw_bytecode)?;
                 return Ok(());
             }
         }
 
         // 2b. Standalone audio processor modules (`{ process = fn, init = fn? }`
         //     without `draw`) and pure utility modules (`require`-able tables)
-        //     are validated in an isolated processor sandbox without booting
-        //     the `<canvas>` `ScriptVm`.
-        let audio_probe = {
-            let existing = self
-                .audio_processor_modules
-                .try_borrow()
-                .map(|m| m.clone())
-                .unwrap_or_default();
-            crate::vm::luau_audio_processor_engine::probe_module_bytecode(
-                name,
-                raw_bytecode,
-                &existing,
-            )
-        };
-        if matches!(
-            audio_probe,
-            crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::AudioProcessor
-                | crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::UtilityTable
-                | crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::UnresolvedDependency
-        ) {
-            self.bound_render_context = Some(candidate_context);
-            self.programs.remove(name);
-            self.pending_scripts.remove(name);
-            self.record_audio_processor_module(name, raw_bytecode);
-            return Ok(());
+        //     are validated in an isolated interrupt-bounded processor sandbox
+        //     BEFORE booting `<canvas>` `ScriptVm` only when the VM is not yet
+        //     booted and static bytecode inspection shows main may return a table.
+        //     Non-pure `<canvas>` factory closures skip this step and execute once.
+        let probe_interrupts = u64::from(self.execution_limits.max_interrupts_per_callback());
+        let probe_memory = self.execution_limits.max_memory_bytes();
+        let mut tried_audio_probe = false;
+        if self.vm.is_none() && summary.main_may_return_table {
+            tried_audio_probe = true;
+            let audio_probe = {
+                let existing = self
+                    .audio_processor_modules
+                    .try_borrow()
+                    .map(|m| m.clone())
+                    .unwrap_or_default();
+                crate::vm::luau_audio_processor_engine::probe_module_bytecode(
+                    name,
+                    raw_bytecode,
+                    &existing,
+                    probe_interrupts,
+                    probe_memory,
+                )
+            };
+            match audio_probe {
+                crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::AudioProcessor => {
+                    self.bound_render_context = Some(candidate_context);
+                    self.programs.remove(name);
+                    self.pending_scripts.remove(name);
+                    self.remove_utility_module_envelope(name);
+                    self.record_audio_processor_module(name, raw_bytecode)?;
+                    return Ok(());
+                }
+                crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::UtilityTable => {
+                    self.bound_render_context = Some(candidate_context);
+                    self.programs.remove(name);
+                    self.pending_scripts.remove(name);
+                    self.upsert_utility_module_envelope(name, bytes.to_vec());
+                    self.record_audio_processor_module(name, raw_bytecode)?;
+                    return Ok(());
+                }
+                crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::Rejected => {}
+            }
         }
 
         // 3. Non-trivial module scope (or fallback after Scene3D validation failed):
         //    register in `<canvas>` `ScriptVm`, falling back to Scene3D module
-        //    validation only for Scene3D handler tables (which return a table
-        //    without `draw` rather than a `<canvas>` factory function).
+        //    validation and isolated audio-processor/utility validation only for
+        //    non-`<canvas>` handler/processor/utility tables.
         self.ensure_vm(factory)?;
         let vm = self
             .vm
@@ -560,8 +602,9 @@ impl EngineScriptHost {
             Ok(program) => {
                 self.bound_render_context = Some(candidate_context);
                 self.pending_scripts.remove(name);
+                self.remove_utility_module_envelope(name);
                 self.programs.insert(name.to_owned(), program);
-                self.record_audio_processor_module(name, raw_bytecode);
+                self.record_audio_processor_module(name, raw_bytecode)?;
                 Ok(())
             }
             Err(err) => {
@@ -573,11 +616,50 @@ impl EngineScriptHost {
                     self.bound_render_context = Some(candidate_context);
                     self.programs.remove(name);
                     self.pending_scripts.remove(name);
-                    self.record_audio_processor_module(name, raw_bytecode);
-                    Ok(())
-                } else {
-                    Err(err)
+                    self.remove_utility_module_envelope(name);
+                    self.record_audio_processor_module(name, raw_bytecode)?;
+                    return Ok(());
                 }
+                if !tried_audio_probe && summary.main_may_return_table {
+                    let audio_probe = {
+                        let existing = self
+                            .audio_processor_modules
+                            .try_borrow()
+                            .map(|m| m.clone())
+                            .unwrap_or_default();
+                        crate::vm::luau_audio_processor_engine::probe_module_bytecode(
+                            name,
+                            raw_bytecode,
+                            &existing,
+                            probe_interrupts,
+                            probe_memory,
+                        )
+                    };
+                    match audio_probe {
+                        crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::AudioProcessor => {
+                            self.bound_render_context = Some(candidate_context);
+                            self.programs.remove(name);
+                            self.pending_scripts.remove(name);
+                            self.remove_utility_module_envelope(name);
+                            self.record_audio_processor_module(name, raw_bytecode)?;
+                            return Ok(());
+                        }
+                        crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::UtilityTable => {
+                            if let Some(vm) = self.vm.as_ref() {
+                                vm.register_module(name, bytes)
+                                    .map_err(|e| ScriptError::new(e.to_string()))?;
+                            }
+                            self.bound_render_context = Some(candidate_context);
+                            self.programs.remove(name);
+                            self.pending_scripts.remove(name);
+                            self.upsert_utility_module_envelope(name, bytes.to_vec());
+                            self.record_audio_processor_module(name, raw_bytecode)?;
+                            return Ok(());
+                        }
+                        crate::vm::luau_audio_processor_engine::ModuleProbeOutcome::Rejected => {}
+                    }
+                }
+                Err(err)
             }
         }
     }
@@ -595,6 +677,7 @@ pub struct EngineScriptBackend {
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
     audio_mixer: Arc<AudioProcessorMixer>,
+    audio_shared_budget: Arc<crate::vm::luau_audio_shared::SharedBudget>,
 }
 
 enum ActiveFactoryContext {
@@ -637,10 +720,30 @@ impl EngineScriptBackend {
         factory: Rc<RefCell<Box<dyn Factory>>>,
         audio_mixer: Arc<AudioProcessorMixer>,
     ) -> Self {
+        let budget_cap = host
+            .borrow()
+            .execution_limits
+            .max_memory_bytes()
+            .min(crate::vm::luau_audio_shared::DEFAULT_SHARED_BUDGET);
+        Self::new_with_audio_resources(
+            host,
+            factory,
+            audio_mixer,
+            Arc::new(crate::vm::luau_audio_shared::SharedBudget::new(budget_cap)),
+        )
+    }
+
+    fn new_with_audio_resources(
+        host: Rc<RefCell<EngineScriptHost>>,
+        factory: Rc<RefCell<Box<dyn Factory>>>,
+        audio_mixer: Arc<AudioProcessorMixer>,
+        audio_shared_budget: Arc<crate::vm::luau_audio_shared::SharedBudget>,
+    ) -> Self {
         Self {
             host,
             factory,
             audio_mixer,
+            audio_shared_budget,
         }
     }
 
@@ -664,6 +767,7 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
         Some(Rc::new(EngineAudioProcessorInstaller {
             modules,
             mixer: Arc::clone(&self.audio_mixer),
+            shared_budget: Arc::clone(&self.audio_shared_budget),
             memory_limit,
         }))
     }
@@ -766,8 +870,10 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
             audio_mixer: Arc::clone(&self.audio_mixer),
+            audio_shared_budget: Arc::clone(&self.audio_shared_budget),
             pixel_ratio,
             nested_haptics: Rc::new(RefCell::new(NestedArtboardHaptics::new())),
+            nested_subscenes: Rc::new(RefCell::new(Vec::new())),
         }))
     }
 }
@@ -1005,8 +1111,32 @@ struct EngineScriptInstanceAdapter {
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
     audio_mixer: Arc<AudioProcessorMixer>,
+    audio_shared_budget: Arc<crate::vm::luau_audio_shared::SharedBudget>,
     pixel_ratio: f32,
     nested_haptics: Rc<RefCell<NestedArtboardHaptics>>,
+    /// Weak registry of all `Input<Component>` nested sub-scenes spawned from
+    /// this instance (both template artboards and `:instance()` clones) so
+    /// unmount and failed `init()` stop child audio processors immediately
+    /// without waiting for Luau GC.
+    nested_subscenes: Rc<RefCell<Vec<std::rc::Weak<NestedArtboardInner>>>>,
+}
+
+fn dispose_nested_subscenes(subscenes: &Rc<RefCell<Vec<std::rc::Weak<NestedArtboardInner>>>>) {
+    let live: Vec<Rc<NestedArtboardInner>> = subscenes
+        .try_borrow_mut()
+        .map(|mut list| list.drain(..).filter_map(|w| w.upgrade()).collect())
+        .unwrap_or_default();
+    for inner in live {
+        if let Ok(mut scene) = inner.scene.try_borrow_mut() {
+            scene.dispose_scripts();
+        }
+    }
+}
+
+impl Drop for EngineScriptInstanceAdapter {
+    fn drop(&mut self) {
+        dispose_nested_subscenes(&self.nested_subscenes);
+    }
 }
 
 impl EngineScriptInstanceAdapter {
@@ -1097,9 +1227,11 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
                     Rc::clone(&self.host),
                     Rc::clone(&self.factory),
                     Arc::clone(&self.audio_mixer),
+                    Arc::clone(&self.audio_shared_budget),
                     init,
                     self.pixel_ratio,
                     Rc::clone(&self.nested_haptics),
+                    Rc::clone(&self.nested_subscenes),
                     false,
                 )),
             );
@@ -1137,7 +1269,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         // Release `self.factory` before invoking `init(self, context)` so scripts
         // calling `self.card:instance()` on a nested `Input<Component>` canvas do not
         // re-borrow `self.factory`.
-        match resolve_active_factory_context(&self.host, &self.factory)? {
+        let result = match resolve_active_factory_context(&self.host, &self.factory)? {
             ActiveFactoryContext::Persistent(mut ctx) => self
                 .inner
                 .call_init_with_factory(&mut host, &mut ctx)
@@ -1148,7 +1280,11 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
                     .call_init_with_factory(&mut host, factory.as_mut())
                     .map_err(map_engine_script_error)
             }
+        };
+        if !matches!(result, Ok(true)) {
+            dispose_nested_subscenes(&self.nested_subscenes);
         }
+        result
     }
 
     fn advance(&mut self, dt: f32) -> std::result::Result<bool, nux_engine::ScriptError> {
@@ -1548,8 +1684,10 @@ struct EngineScriptArtboard {
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
     audio_mixer: Arc<AudioProcessorMixer>,
+    audio_shared_budget: Arc<crate::vm::luau_audio_shared::SharedBudget>,
     scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
     inner: Rc<NestedArtboardInner>,
+    nested_subscenes: Rc<RefCell<Vec<std::rc::Weak<NestedArtboardInner>>>>,
     frame_origin: bool,
 }
 
@@ -1560,19 +1698,22 @@ impl EngineScriptArtboard {
         host: Rc<RefCell<EngineScriptHost>>,
         factory: Rc<RefCell<Box<dyn Factory>>>,
         audio_mixer: Arc<AudioProcessorMixer>,
+        audio_shared_budget: Arc<crate::vm::luau_audio_shared::SharedBudget>,
         scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
         pixel_ratio: f32,
         sink: Rc<RefCell<NestedArtboardHaptics>>,
+        nested_subscenes: Rc<RefCell<Vec<std::rc::Weak<NestedArtboardInner>>>>,
         emit_init_haptics: bool,
     ) -> Self {
         let scope_id = sink.borrow_mut().alloc_scope_id();
         let mut scene = nux_engine::Scene::with_size(template.width, template.height);
         scene.haptics.set_forward_all_stops(true);
         scene.set_pixel_ratio(pixel_ratio);
-        let backend = EngineScriptBackend::new_with_audio_mixer(
+        let backend = EngineScriptBackend::new_with_audio_resources(
             Rc::clone(&host),
             Rc::clone(&factory),
             Arc::clone(&audio_mixer),
+            Arc::clone(&audio_shared_budget),
         );
         if let Some(installer) = nux_engine::ExternalScriptBackend::audio_processor_installer(&backend)
         {
@@ -1596,17 +1737,24 @@ impl EngineScriptArtboard {
                 sink_guard.push_command(scope_id, command);
             }
         }
+        let inner = Rc::new(NestedArtboardInner {
+            scope_id,
+            scene: RefCell::new(scene),
+            sink,
+        });
+        if let Ok(mut list) = nested_subscenes.try_borrow_mut() {
+            list.retain(|weak| weak.strong_count() != 0);
+            list.push(Rc::downgrade(&inner));
+        }
         Self {
             template,
             host,
             factory,
             audio_mixer,
+            audio_shared_budget,
             scene_init,
-            inner: Rc::new(NestedArtboardInner {
-                scope_id,
-                scene: RefCell::new(scene),
-                sink,
-            }),
+            inner,
+            nested_subscenes,
             frame_origin: true,
         }
     }
@@ -1619,8 +1767,10 @@ impl crate::ScriptArtboard for EngineScriptArtboard {
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
             audio_mixer: Arc::clone(&self.audio_mixer),
+            audio_shared_budget: Arc::clone(&self.audio_shared_budget),
             scene_init: self.scene_init.clone(),
             inner: Rc::clone(&self.inner),
+            nested_subscenes: Rc::clone(&self.nested_subscenes),
             frame_origin: self.frame_origin,
         })
     }
@@ -1693,9 +1843,11 @@ impl crate::ScriptArtboard for EngineScriptArtboard {
             Rc::clone(&self.host),
             Rc::clone(&self.factory),
             Arc::clone(&self.audio_mixer),
+            Arc::clone(&self.audio_shared_budget),
             self.scene_init.clone(),
             dpr,
             Rc::clone(&self.inner.sink),
+            Rc::clone(&self.nested_subscenes),
             true,
         )))
     }
