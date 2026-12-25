@@ -2205,8 +2205,36 @@ impl Scene {
                 .scrolls
                 .snap_reducible_drags(&mut self.tree, &mut self.transforms)
             {
+                self.sync_live_drag_stacking_ctxs();
                 self.revision = self.revision.saturating_add(1);
             }
+        }
+    }
+
+    fn sync_live_drag_stacking_ctxs(&mut self) {
+        let drag_owners: Vec<NodeIdx> = self.scrolls.live_drag_source_owners().collect();
+        for owner in drag_owners {
+            if self.tree.is_idx_alive(owner)
+                && self.tree.kind(owner) == NodeKind::Box
+                && owner != NodeIdx::ROOT
+            {
+                self.sync_box_stacking_ctx(owner, BoxId(self.tree.payload(owner)));
+            }
+        }
+    }
+
+    fn flush_pending_drag_releases(&mut self) {
+        if self.scrolls.has_pending_drag_releases()
+            && self.scrolls.begin_pending_drag_releases(
+                &mut self.tree,
+                &self.layout,
+                &mut self.transforms,
+                &self.motions,
+                self.reduce_motion,
+            )
+        {
+            self.sync_live_drag_stacking_ctxs();
+            self.revision = self.revision.saturating_add(1);
         }
     }
 
@@ -4042,6 +4070,7 @@ impl Scene {
                 value,
             });
         }
+        self.flush_pending_drag_releases();
         outcome
     }
 
@@ -4197,17 +4226,7 @@ impl Scene {
             outcome.presentation_drag = Some(pd);
             self.pending_presentation_drags.push(pd);
         }
-        if self.scrolls.has_pending_drag_releases()
-            && self.scrolls.begin_pending_drag_releases(
-                &mut self.tree,
-                &self.layout,
-                &mut self.transforms,
-                &self.motions,
-                self.reduce_motion,
-            )
-        {
-            self.revision = self.revision.saturating_add(1);
-        }
+        self.flush_pending_drag_releases();
         outcome
     }
 
@@ -4504,17 +4523,7 @@ impl Scene {
             self.pending_presentation_drags.push(pd);
         }
         self.drain_scroll_snaps_into_pending();
-        if self.scrolls.has_pending_drag_releases()
-            && self.scrolls.begin_pending_drag_releases(
-                &mut self.tree,
-                &self.layout,
-                &mut self.transforms,
-                &self.motions,
-                self.reduce_motion,
-            )
-        {
-            self.revision = self.revision.saturating_add(1);
-        }
+        self.flush_pending_drag_releases();
         self.scene3d.clear_pointer_history(pointer_id);
         self.scripts.clear_pointer_history(pointer_id);
         outcome
@@ -4539,17 +4548,7 @@ impl Scene {
             outcome.presentation_drag = Some(pd);
             self.pending_presentation_drags.push(pd);
         }
-        if self.scrolls.has_pending_drag_releases()
-            && self.scrolls.begin_pending_drag_releases(
-                &mut self.tree,
-                &self.layout,
-                &mut self.transforms,
-                &self.motions,
-                self.reduce_motion,
-            )
-        {
-            self.revision = self.revision.saturating_add(1);
-        }
+        self.flush_pending_drag_releases();
         outcome
     }
 
@@ -4600,17 +4599,7 @@ impl Scene {
             outcome.presentation_drag = Some(pd);
             self.pending_presentation_drags.push(pd);
         }
-        if self.scrolls.has_pending_drag_releases()
-            && self.scrolls.begin_pending_drag_releases(
-                &mut self.tree,
-                &self.layout,
-                &mut self.transforms,
-                &self.motions,
-                self.reduce_motion,
-            )
-        {
-            self.revision = self.revision.saturating_add(1);
-        }
+        self.flush_pending_drag_releases();
         outcome
     }
 
@@ -7102,15 +7091,7 @@ impl Scene {
             self.scrolls
                 .sync_and_advance(dt, &mut self.tree, &self.layout, &mut self.transforms);
         if scroll.offsets_applied > 0 {
-            let drag_owners: Vec<NodeIdx> = self.scrolls.live_drag_source_owners().collect();
-            for owner in drag_owners {
-                if self.tree.is_idx_alive(owner)
-                    && self.tree.kind(owner) == NodeKind::Box
-                    && owner != NodeIdx::ROOT
-                {
-                    self.sync_box_stacking_ctx(owner, BoxId(self.tree.payload(owner)));
-                }
-            }
+            self.sync_live_drag_stacking_ctxs();
         }
         let video = self.videos.advance(dt, &self.tree);
         self.instantiate_pending_canvas_scripts_with_layout();
@@ -19911,6 +19892,250 @@ mod tests {
             scene.step(0.016);
         }
         assert!(scene.transforms.drag_offset(box_idx).0.abs() < 1e-3);
+    }
+
+    #[test]
+    fn drag_source_interrupt_inner_capture_and_lost_pointer_up_do_not_freeze_mid_air() {
+        use crate::model3d::{PROP_MODEL3D_ORBIT_ENABLED, TYPE_MODEL3D};
+        use crate::scroll::{
+            PROP_DRAG_SOURCE_ARMED_POS, PROP_DRAG_SOURCE_AXIS, PROP_DRAG_SOURCE_TRAVEL,
+        };
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        // Card (id 1, 240x140) with left handle area (0..120) and an inner orbitable Model3d box (id 5, 120..240).
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 240.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 140.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 0) // Row
+            .create(3, TYPE_DRAG_SOURCE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_SOURCE_AXIS, 1)
+            .set_bool(ObjectRef::Id(3), PROP_DRAG_SOURCE_ARMED_POS, true)
+            .set_number(ObjectRef::Id(3), PROP_DRAG_SOURCE_TRAVEL, 64.0)
+            .create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(5), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(5), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::HEIGHT_KIND + 1, 140.0)
+            .create(6, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), Some(ObjectRef::Id(4)))
+            .create(7, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(6)), None)
+            .set_unsigned(ObjectRef::Id(7), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(7), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(7), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(7), css_keys::HEIGHT_KIND + 1, 140.0)
+            .create(8, TYPE_MODEL3D, Some(ObjectRef::Id(6)), None)
+            .set_bool(ObjectRef::Id(8), PROP_MODEL3D_ORBIT_ENABLED, true);
+        scene.apply_command_buffer(&b.finish()).expect("scene");
+        scene.step(0.016);
+
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
+
+        // 1. Lost `pointer_up`: drag the card right to +40pt on the left handle, then send a new
+        //    `pointer_down` outside the card without an intervening `pointer_up` (triggers `release_active_gesture_flags`).
+        scene.pointer_down_with_id(20.0, 20.0, 1);
+        scene.step(0.016);
+        scene.pointer_move_with_id(60.0, 20.0, 0.016, 1);
+        scene.step(0.016);
+        assert!(
+            scene.transforms.drag_offset(box_idx).0 > 35.0,
+            "card must be displaced before lost pointer_up: {:?}",
+            scene.transforms.drag_offset(box_idx)
+        );
+        // Same pointer_id re-downs outside card without intervening pointer_up -> `release_active_gesture_flags`!
+        scene.pointer_down_with_id(350.0, 350.0, 1);
+        let rep = scene.step(0.016);
+        assert!(
+            rep.owes_time,
+            "lost pointer_up must queue spring-back instead of freezing mid-air"
+        );
+        for _ in 0..50 {
+            scene.step(0.016);
+        }
+        assert!(
+            scene.transforms.drag_offset(box_idx).0.abs() < 1e-2,
+            "card must return smoothly to rest after lost pointer_up: {:?}",
+            scene.transforms.drag_offset(box_idx)
+        );
+
+        // 2. Inner `<model3d orbit>` capture (`cancel_latched_scroll_and_drag_for_pointer`) while
+        //    the card is displaced mid-spring-back: must NOT freeze mid-air!
+        scene.pointer_down_with_id(10.0, 10.0, 3);
+        scene.step(0.016);
+        scene.pointer_move_with_id(58.0, 10.0, 0.016, 3);
+        scene.step(0.016);
+        let before_dx = scene.transforms.drag_offset(box_idx).0;
+        assert!(before_dx > 40.0);
+        // Pointer up triggers spring-back; tap the inner model3d on the right half while mid-flight!
+        scene.pointer_up_with_id(58.0, 10.0, 3);
+        scene.step(0.016);
+        let mid_dx = scene.transforms.drag_offset(box_idx).0;
+        assert!(mid_dx > 5.0, "card is still mid-spring-back: {mid_dx}");
+        // Orbitable Model3d (right half: 120..240 + mid_dx) claims the pointer on pointer_down -> calls cancel_latched_scroll_and_drag_for_pointer!
+        let down_outcome = scene.pointer_down_with_id(mid_dx + 160.0, 50.0, 4);
+        assert!(
+            down_outcome.orbit_active.is_some(),
+            "model3d orbit must claim the pointer over the displaced card"
+        );
+        let rep_after_orbit = scene.step(0.016);
+        assert!(
+            rep_after_orbit.owes_time,
+            "inner orbit capture must resume spring-back instead of freezing card mid-air"
+        );
+        for _ in 0..50 {
+            scene.step(0.016);
+        }
+        assert!(
+            scene.transforms.drag_offset(box_idx).0.abs() < 1e-2,
+            "card must return cleanly to rest after inner orbit capture: {:?}",
+            scene.transforms.drag_offset(box_idx)
+        );
+    }
+
+    #[test]
+    fn drag_source_vertical_leaving_throw_completes_without_snapback_and_clears_tall_viewport() {
+        use crate::scroll::{
+            PROP_DRAG_SOURCE_ARMED_NEG, PROP_DRAG_SOURCE_ARMED_POS, PROP_DRAG_SOURCE_AXIS,
+            PROP_DRAG_SOURCE_CROSS_AXIS, PROP_DRAG_SOURCE_MODE, PROP_DRAG_SOURCE_THRESHOLD,
+        };
+        // Tall tablet viewport (1600pt) with vertical Throw mode (`axis = 2`).
+        let mut scene = Scene::with_size(800.0, 1600.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(3, TYPE_DRAG_SOURCE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_SOURCE_AXIS, 2)
+            .set_bool(ObjectRef::Id(3), PROP_DRAG_SOURCE_ARMED_POS, true)
+            .set_bool(ObjectRef::Id(3), PROP_DRAG_SOURCE_ARMED_NEG, true)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_SOURCE_MODE, 1) // Throw
+            .set_number(ObjectRef::Id(3), PROP_DRAG_SOURCE_THRESHOLD, 100.0)
+            .set_number(ObjectRef::Id(3), PROP_DRAG_SOURCE_CROSS_AXIS, 0.35);
+        scene.apply_command_buffer(&b.finish()).expect("vertical throw");
+        scene.step(0.016);
+
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
+
+        // Drag down past threshold (+120pt) with a small horizontal drift (+40pt), then release slowly.
+        scene.pointer_down(150.0, 100.0);
+        scene.step(0.016);
+        scene.pointer_move(170.0, 160.0, 0.05);
+        scene.step(0.016);
+        scene.pointer_move(190.0, 220.0, 0.05);
+        scene.step(0.016);
+        scene.pointer_up(190.0, 220.0);
+        // Mark card as LEAVING (as exit animation / route teardown does after swipe commit).
+        if let Some(flags) = scene.tree.flags.get_mut(box_idx.as_usize()) {
+            flags.insert(NodeFlags::LEAVING);
+        }
+
+        let mut prev_y = scene.transforms.drag_offset(box_idx).1;
+        for _ in 0..40 {
+            let rep = scene.step(0.016);
+            let cur_y = scene.transforms.drag_offset(box_idx).1;
+            assert!(
+                cur_y >= prev_y - 1e-2,
+                "vertical leaving FlyOff must never snap backwards on completion: prev_y={prev_y} cur_y={cur_y}"
+            );
+            prev_y = cur_y;
+            if !rep.owes_time {
+                break;
+            }
+        }
+        // Viewport is 1600pt + half card height (100pt) = 1700pt: must clear off-screen within <= 0.40s!
+        let final_offset = scene.transforms.drag_offset(box_idx);
+        assert!(
+            final_offset.1 >= 1699.0,
+            "tall viewport throw FlyOff must clear offscreen_dist (1700pt), got y={}",
+            final_offset.1
+        );
+    }
+
+    #[test]
+    fn drag_source_ios_gentle_pullback_cancels_commit_and_sanitizes_nan_velocity() {
+        use crate::scroll::{
+            PROP_DRAG_SOURCE_ARMED_POS, PROP_DRAG_SOURCE_AXIS, PROP_DRAG_SOURCE_TRAVEL,
+        };
+        let mut scene = Scene::with_size(400.0, 300.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 240.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(3, TYPE_DRAG_SOURCE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_SOURCE_AXIS, 1)
+            .set_bool(ObjectRef::Id(3), PROP_DRAG_SOURCE_ARMED_POS, true)
+            .set_number(ObjectRef::Id(3), PROP_DRAG_SOURCE_TRAVEL, 64.0);
+        scene.apply_command_buffer(&b.finish()).expect("scene");
+        scene.step(0.016);
+
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
+        let did = scene.scrolls.drag_for_node(box_idx).expect("drag");
+
+        // 1. iOS/default platform: drag past 64pt (+82pt) then pull back gently at ~-200 pt/s
+        //    (-3.2pt per 16ms frame for 5 frames -> ends at +66pt >= 64pt, v ~ -200 pt/s).
+        //    Previously zeroed by `IOS_RELEASE_MIN_SPEED_PT_PER_MS_SQ` (< 250 pt/s); now preserved!
+        scene.pointer_down(100.0, 50.0);
+        scene.step(0.016);
+        scene.pointer_move(141.0, 50.0, 0.016);
+        scene.step(0.016);
+        scene.pointer_move(182.0, 50.0, 0.016);
+        scene.step(0.016);
+        for step_i in 1..=5 {
+            scene.pointer_move(182.0 - 3.2 * step_i as f32, 50.0, 0.016);
+            scene.step(0.016);
+        }
+        scene.pointer_up(166.0, 50.0);
+        let pullback_rep = scene.step(0.016);
+        assert!(
+            pullback_rep.swipes.is_empty(),
+            "gentle -200 pt/s pullback on iOS must cancel swipe commit even past 64pt: {:?}",
+            pullback_rep.swipes
+        );
+        for _ in 0..50 {
+            scene.step(0.016);
+        }
+
+        // 2. Non-finite (`NaN`) velocity in `DragReleasePending` must sanitize cleanly to 0.0
+        //    and settle `owes_time = false` instead of spinning forever.
+        {
+            let d = scene.scrolls.drag_mut(did).expect("drag");
+            d.offset_x = 40.0;
+            d.presented = 40.0;
+            d.raw_delta = 40.0;
+            d.pending_release = Some(crate::scroll::DragReleasePending {
+                committed_dir: None,
+                vx_raw: f64::NAN,
+                vy_raw: f64::INFINITY,
+            });
+        }
+        scene.scrolls.begin_pending_drag_releases(
+            &mut scene.tree,
+            &scene.layout,
+            &mut scene.transforms,
+            &scene.motions,
+            false,
+        );
+        let mut settled = false;
+        for _ in 0..80 {
+            let rep = scene.step(0.016);
+            let off = scene.transforms.drag_offset(box_idx);
+            assert!(off.0.is_finite() && off.1.is_finite(), "drag offset must stay finite: {off:?}");
+            if !rep.owes_time {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "NaN release velocity must not spin owes_time forever");
+        assert!(scene.transforms.drag_offset(box_idx).0.abs() < 1e-2);
     }
 
     #[test]

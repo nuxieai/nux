@@ -2319,7 +2319,10 @@ impl<'a> Checker<'a> {
             } else if name == words::SWIPE_THRESHOLD {
                 swipe_threshold_span = Some(attribute.name.span);
                 match &attribute.value.kind {
-                    syn::ExprKind::Number(n) if n.is_finite() && *n > 0.0 => {
+                    syn::ExprKind::Number(n) if {
+                        let v = *n as f32;
+                        n.is_finite() && v.is_finite() && v > 0.0
+                    } => {
                         swipe_threshold = Some(*n as f32);
                     }
                     _ => {
@@ -2919,11 +2922,11 @@ impl<'a> Checker<'a> {
             self.refuse(file, element.tag.span, ids::VIEW_EVENT, message, ids::VIEW_EVENT.remedy());
         }
         let draggable = tag != "scroll" && !input && !toggle && !slider && !select && !option && !progress && (has_swipe_x || has_swipe_y);
-        for (attr_name, attr_span) in [
+        for (attr_name, attr_span) in self.meter.each([
             (words::SWIPE_MODE, swipe_mode_span),
             (words::SWIPE_THRESHOLD, swipe_threshold_span),
             (words::DRAG_CROSS_AXIS, drag_cross_axis_span),
-        ] {
+        ]) {
             if let Some(span) = attr_span
                 && !draggable
             {
