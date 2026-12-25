@@ -156,6 +156,103 @@ impl OffscreenTargetPool {
         Some(handle)
     }
 
+    /// Leases an offscreen canvas covering at least `(width, height)` for
+    /// `PushIsolation` captures, eliminating per-frame reallocation thrashing
+    /// when translating/viewport-clamped bounds shift by 1-3px per frame:
+    ///
+    /// 1. Exact match in `available` -> immediate reuse.
+    /// 2. Smallest `available` canvas within `+128px` on each axis -> reuse
+    ///    with zero allocation (handles shrinking/jittering bounds).
+    /// 3. If an `available` canvas was just outgrown within `128px` (active
+    ///    upward resize), allocates a 64px-bucketed canvas (up to `max_dim`)
+    ///    so subsequent growth frames reuse it.
+    /// 4. Otherwise allocates exact `(width, height)` with zero wasted padding.
+    ///
+    /// Returns `(canvas, actual_width, actual_height)`.
+    pub fn acquire_for_isolation(
+        &mut self,
+        host: &mut dyn DeferredCanvasHost,
+        width: u32,
+        height: u32,
+        max_dim: u32,
+    ) -> Option<(RenderCanvasHandle, u32, u32)> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        // 1. Exact dimension hit.
+        if let Some(pos) = self.available.iter().position(|e| {
+            e.width == width && e.height == height && Rc::strong_count(&e.canvas) == 1
+        }) {
+            let mut entry = self.available.swap_remove(pos);
+            entry.last_used_frame = self.frame_counter;
+            let handle = Rc::clone(&entry.canvas);
+            let (ew, eh) = (entry.width, entry.height);
+            self.in_use.push(entry);
+            return Some((handle, ew, eh));
+        }
+
+        // 2. Reuse smallest available canvas that covers `(width, height)` within 128px slack.
+        const MAX_SLACK: u32 = 128;
+        let max_w = width.saturating_add(MAX_SLACK);
+        let max_h = height.saturating_add(MAX_SLACK);
+        if let Some(pos) = self
+            .available
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                Rc::strong_count(&e.canvas) == 1
+                    && e.width >= width
+                    && e.height >= height
+                    && e.width <= max_w
+                    && e.height <= max_h
+            })
+            .min_by_key(|(_, e)| e.bytes)
+            .map(|(i, _)| i)
+        {
+            let mut entry = self.available.swap_remove(pos);
+            entry.last_used_frame = self.frame_counter;
+            let handle = Rc::clone(&entry.canvas);
+            let (ew, eh) = (entry.width, entry.height);
+            self.in_use.push(entry);
+            return Some((handle, ew, eh));
+        }
+
+        // 3. Detect active upward resize from a recently-used slightly smaller canvas
+        //    and round up to 64px buckets (+64px headroom) so remaining animation frames hit.
+        let is_growing = self.available.iter().any(|e| {
+            Rc::strong_count(&e.canvas) == 1
+                && (e.width <= width && e.height <= height)
+                && (e.width < width || e.height < height)
+                && width.saturating_sub(e.width) <= MAX_SLACK
+                && height.saturating_sub(e.height) <= MAX_SLACK
+        });
+        let (alloc_w, alloc_h) = if is_growing {
+            let align64 = |v: u32| -> u32 {
+                let rem = v % 64;
+                if rem == 0 {
+                    v
+                } else {
+                    v.saturating_add(64u32.saturating_sub(rem))
+                }
+            };
+            let bw = align64(width.saturating_add(64)).min(max_dim.max(width));
+            let bh = align64(height.saturating_add(64)).min(max_dim.max(height));
+            let bucket_bytes = u64::from(bw)
+                .checked_mul(u64::from(bh))
+                .and_then(|px| px.checked_mul(4));
+            if bucket_bytes.is_some_and(|b| b <= self.max_bytes) {
+                (bw, bh)
+            } else {
+                (width, height)
+            }
+        } else {
+            (width, height)
+        };
+
+        let handle = self.acquire(host, alloc_w, alloc_h)?;
+        Some((handle, alloc_w, alloc_h))
+    }
+
     /// Releases all pooled canvases (called on `Sleep` or scene reset).
     pub fn clear(&mut self) {
         self.available.clear();
@@ -328,5 +425,64 @@ mod tests {
         }
         assert_eq!(pool.retained_count(), 0);
         assert_eq!(pool.total_bytes(), 0);
+    }
+
+    #[test]
+    fn acquire_for_isolation_preserves_exact_initial_size_reuses_slack_and_buckets_growth() {
+        let mut pool = OffscreenTargetPool::new();
+        let mut host = CountingHost { allocations: 0 };
+
+        // 1. Brand-new static isolation target allocates exact requested dimensions.
+        pool.begin_frame();
+        let r0 = pool.acquire_for_isolation(&mut host, 300, 150, 4096);
+        assert!(r0.is_some(), "initial isolation acquire should succeed");
+        if let Some((c0, w0, h0)) = r0 {
+            assert_eq!((w0, h0), (300, 150));
+            assert_eq!(host.allocations, 1);
+            drop(c0);
+        }
+
+        // 2. Shrinking bounds within +128px slack reuse existing backing with zero allocations.
+        pool.begin_frame();
+        let r1 = pool.acquire_for_isolation(&mut host, 290, 140, 4096);
+        assert!(r1.is_some(), "slack reuse acquire should succeed");
+        if let Some((c1, w1, h1)) = r1 {
+            assert_eq!((w1, h1), (300, 150));
+            assert_eq!(host.allocations, 1);
+            drop(c1);
+        }
+
+        // 3. Active upward growth from an available slightly smaller target allocates
+        //    a 64px-bucketed canvas (+64px headroom) so subsequent growth frames hit.
+        pool.begin_frame();
+        let r2 = pool.acquire_for_isolation(&mut host, 305, 155, 4096);
+        assert!(r2.is_some(), "growth bucket acquire should succeed");
+        if let Some((c2, w2, h2)) = r2 {
+            assert_eq!((w2, h2), (384, 256));
+            assert_eq!(host.allocations, 2);
+            drop(c2);
+        }
+
+        // 4. Subsequent growth steps up to (384, 256) reuse with zero allocations.
+        for (req_w, req_h) in [(320, 170), (350, 200), (384, 256)] {
+            pool.begin_frame();
+            let r = pool.acquire_for_isolation(&mut host, req_w, req_h, 4096);
+            assert!(r.is_some(), "bucketed reuse acquire should succeed");
+            if let Some((c, w, h)) = r {
+                assert_eq!((w, h), (384, 256));
+                assert_eq!(host.allocations, 2);
+                drop(c);
+            }
+        }
+
+        // 5. Growth clamped to `max_dim` never exceeds `max_dim`.
+        pool.begin_frame();
+        let r3 = pool.acquire_for_isolation(&mut host, 390, 260, 400);
+        assert!(r3.is_some(), "clamped growth acquire should succeed");
+        if let Some((c3, w3, h3)) = r3 {
+            assert_eq!((w3, h3), (400, 384));
+            assert_eq!(host.allocations, 3);
+            drop(c3);
+        }
     }
 }

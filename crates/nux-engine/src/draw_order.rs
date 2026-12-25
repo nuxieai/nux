@@ -2411,6 +2411,7 @@ pub struct DrawOrder {
     last_flight_signature: Vec<(NodeIdx, FlightSlot)>,
     target_pool: OffscreenTargetPool,
     pixel_ratio: f32,
+    allow_occlusion_culling: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2716,6 +2717,7 @@ impl DrawOrder {
             last_flight_signature: Vec::new(),
             target_pool: OffscreenTargetPool::new(),
             pixel_ratio: 1.0,
+            allow_occlusion_culling: false,
         }
     }
 
@@ -4749,6 +4751,7 @@ impl DrawOrder {
         factory: &mut dyn Factory,
     ) -> DrawStats {
         self.target_pool.begin_frame();
+        shaders.prewarm_registered_assets(factory);
         let ctxs_rebuilt = self.rebuild_dirty(tree, transforms, layout, flights, shaders, filters);
         let mut stats = DrawStats {
             ctxs_rebuilt,
@@ -4795,6 +4798,7 @@ impl DrawOrder {
                 );
             }
         }
+        self.allow_occlusion_culling = !needs_scene_tex && factory.ore().is_some();
         self.draw_ctx(
             StackingCtxId::ROOT,
             tree,
@@ -4817,6 +4821,7 @@ impl DrawOrder {
             &mut clip_stack,
             &mut stats,
         );
+        self.allow_occlusion_culling = false;
         if effect_stack.last().is_some_and(|c| {
             c.kind
                 == CaptureKind::BackdropRoot {
@@ -4882,6 +4887,7 @@ impl DrawOrder {
         resumed.transform(RenderMat2D(*backdrop.capture_xform.values()));
 
         self.target_pool.begin_frame();
+        shaders.prewarm_registered_assets(factory);
         let ctxs_rebuilt = self.rebuild_dirty(tree, transforms, layout, flights, shaders, filters);
         let mut stats = DrawStats {
             ctxs_rebuilt,
@@ -5254,7 +5260,27 @@ impl DrawOrder {
             .get(ctx_id.as_usize())
             .filter(|c| c.alive)
             .map_or(0, |c| c.items.len());
-        for i in 0..len {
+        let occluded_before = if self.allow_occlusion_culling
+            && len >= 2
+            && !effect_stack
+                .iter()
+                .any(|c| c.canvas.is_some() || c.world_opacity < 1.0 - (0.5 / 255.0))
+        {
+            find_ctx_full_viewport_occluder(
+                &self.ctxs,
+                ctx_id,
+                tree,
+                transforms,
+                layout,
+                shapes,
+                flights,
+            )
+        } else {
+            0
+        };
+        let mut root_bracket_depth = 0usize;
+        let mut i = 0usize;
+        while i < len {
             if effect_stack.first().is_some_and(|c| c.borrowed && c.resume_failed) {
                 break;
             }
@@ -5265,6 +5291,53 @@ impl DrawOrder {
             else {
                 break;
             };
+            if i < occluded_before {
+                match op {
+                    DrawOp::PushClipBox { .. } | DrawOp::PushShapeClip { .. }
+                        if root_bracket_depth == 0 =>
+                    {
+                        if let Some(pop_idx) = self
+                            .ctxs
+                            .get(ctx_id.as_usize())
+                            .and_then(|c| {
+                                find_occludable_clip_span_end(
+                                    &self.ctxs,
+                                    &c.items,
+                                    i,
+                                    occluded_before,
+                                    shaders,
+                                )
+                            })
+                        {
+                            i = pop_idx.saturating_add(1);
+                            continue;
+                        }
+                        root_bracket_depth = root_bracket_depth.saturating_add(1);
+                    }
+                    DrawOp::PushClipBox { .. }
+                    | DrawOp::PushShapeClip { .. }
+                    | DrawOp::PushIsolation { .. }
+                    | DrawOp::PushFilter { .. }
+                    | DrawOp::PushShaderEffect { .. }
+                    | DrawOp::PushBackdropRoot { .. } => {
+                        root_bracket_depth = root_bracket_depth.saturating_add(1);
+                    }
+                    DrawOp::PopClip
+                    | DrawOp::PopIsolation { .. }
+                    | DrawOp::PopFilter { .. }
+                    | DrawOp::PopShaderEffect { .. }
+                    | DrawOp::PopBackdropRoot { .. } => {
+                        root_bracket_depth = root_bracket_depth.saturating_sub(1);
+                    }
+                    _ if root_bracket_depth == 0
+                        && op_safe_to_occlude(&self.ctxs, op, shaders) =>
+                    {
+                        i = i.saturating_add(1);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             // Coalesce consecutive non-overlapping sibling `backdrop-filter` contexts
             // into one mid-canvas Backdrop Root split (`UNIV-5890`).
             if let DrawOp::ChildCtx(cid) = op
@@ -5329,6 +5402,7 @@ impl DrawOrder {
                 stats,
                 false,
             );
+            i = i.saturating_add(1);
         }
     }
 
@@ -5466,6 +5540,81 @@ impl DrawOrder {
         let target_w = req_w.max(1.0).min(max_dim as f32) as u32;
         let target_h = req_h.max(1.0).min(max_dim as f32) as u32;
         self.begin_offscreen_capture(host, w, h, world, target_w, target_h)
+    }
+
+    /// Acquires a pooled offscreen canvas for `PushIsolation` captures via
+    /// [`OffscreenTargetPool::acquire_for_isolation`]: exact-sized on static
+    /// allocations, slack-reused on shrinking bounds, and 64px-bucketed on
+    /// active upward growth so translating/viewport-clamped containers do not
+    /// reallocate GPU textures every frame.
+    ///
+    /// Preserves exact pixel density (`sx = exact_w / w`, `sy = exact_h / h`) and
+    /// clips the capture renderer to `[0..exact_w, 0..exact_h]` whenever the
+    /// reused canvas is larger than `(exact_w, exact_h)` so padding stays
+    /// transparent (`0x0000_0000`).
+    #[inline(never)]
+    fn begin_bucketed_isolation_capture(
+        &mut self,
+        host: DeferredCanvasHostHandle,
+        factory: &mut dyn Factory,
+        w: f32,
+        h: f32,
+        world: Mat2D,
+    ) -> Option<(OffscreenCaptureTarget, f32, f32)> {
+        let max_dim = host.borrow().max_canvas_dim().max(1);
+        let dpi = self.pixel_ratio.max(1.0);
+        let mut req_w = (w * dpi).ceil();
+        let mut req_h = (h * dpi).ceil();
+        let longest = req_w.max(req_h);
+        if longest > max_dim as f32 {
+            let fit = max_dim as f32 / longest;
+            req_w = (req_w * fit).floor();
+            req_h = (req_h * fit).floor();
+        }
+        let exact_w = req_w.max(1.0).min(max_dim as f32) as u32;
+        let exact_h = req_h.max(1.0).min(max_dim as f32) as u32;
+        let sx = exact_w as f32 / w;
+        let sy = exact_h as f32 / h;
+
+        let (canvas, target_w, target_h) = self.target_pool.acquire_for_isolation(
+            &mut *host.borrow_mut(),
+            exact_w,
+            exact_h,
+            max_dim,
+        )?;
+        let mut cap_renderer = host
+            .borrow_mut()
+            .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
+        if target_w > exact_w || target_h > exact_h {
+            let mut raw = RawPath::default();
+            raw.add_rect(
+                Aabb::new(0.0, 0.0, exact_w as f32, exact_h as f32),
+                nux_kernels::math::path_types::PathDirection::Clockwise,
+            );
+            let clip_rp = make_nonzero_render_path(factory, &raw);
+            cap_renderer.clip_path(clip_rp.as_ref());
+        }
+        let inv_world = RenderMat2D(*world.values())
+            .invert()
+            .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        let inv_mat = Mat2D::new(
+            inv_world.0[0],
+            inv_world.0[1],
+            inv_world.0[2],
+            inv_world.0[3],
+            inv_world.0[4],
+            inv_world.0[5],
+        );
+        #[allow(clippy::arithmetic_side_effects)]
+        let capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
+        cap_renderer.transform(RenderMat2D(*capture_xform.values()));
+        let logical_w = target_w as f32 / sx;
+        let logical_h = target_h as f32 / sy;
+        Some((
+            (host, canvas, cap_renderer, capture_xform, sx, sy),
+            logical_w,
+            logical_h,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5738,9 +5887,14 @@ impl DrawOrder {
                         w = (max_x - min_x).max(0.0);
                         h = (max_y - min_y).max(0.0);
                         world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
-                        if w > 0.0 && h > 0.0 {
-                            capture_target =
-                                self.begin_clamped_offscreen_capture(host, w, h, world);
+                        if w > 0.0
+                            && h > 0.0
+                            && let Some((cap, logical_w, logical_h)) =
+                                self.begin_bucketed_isolation_capture(host, factory, w, h, world)
+                        {
+                            capture_target = Some(cap);
+                            w = logical_w;
+                            h = logical_h;
                         }
                     }
                 }
@@ -7200,8 +7354,22 @@ impl DrawOrder {
                 }
                 let (w, h) = shader_node_dimensions(tree, layout, transforms, node);
                 let world = transforms.world(node);
-                if shaders.draw_shader(
-                    shader_id, w, h, world, opacity, None, media, videos, renderer, factory,
+                let visible_local_bounds = if !in_offscreen_capture && w > 0.0 && h > 0.0 {
+                    compute_shader_visible_local_bounds(transforms, world, w, h)
+                } else {
+                    None
+                };
+                if shaders.draw_shader_with_viewport_bounds(
+                    shader_id,
+                    w,
+                    h,
+                    world,
+                    opacity,
+                    visible_local_bounds,
+                    media,
+                    videos,
+                    renderer,
+                    factory,
                 ) {
                     stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
                 }
@@ -9180,10 +9348,11 @@ fn subtree_has_hosted_flight(
 }
 
 /// Returns `true` when `owner` requires an offscreen group-opacity target
-/// (`>= 2` visible painted primitives, no `fade_outside == 2` escape, and no
-/// ORE-dependent draws that would precede ORE execution on deferred replay).
-/// Single-primitive translucent nodes skip offscreen allocation because direct
-/// opacity multiplication is visually identical.
+/// (`>= 2` potentially overlapping visible painted primitives, no
+/// `fade_outside == 2` escape, and no ORE-dependent draws that would precede ORE
+/// execution on deferred replay). Single-primitive and pairwise-disjoint
+/// translucent subtrees skip offscreen allocation because direct SrcOver opacity
+/// multiplication is mathematically pixel-identical.
 #[allow(clippy::too_many_arguments)]
 fn subtree_needs_opacity_isolation(
     tree: &TreeTable,
@@ -9197,7 +9366,60 @@ fn subtree_needs_opacity_isolation(
     owner_is_full: bool,
     allow_nested_filters: bool,
 ) -> bool {
-    let mut painted = 0u32;
+    const MAX_DISJOINT_PRIMS: usize = 24;
+    let mut aabbs: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut has_overlap = false;
+
+    let push_world_aabb = |aabbs: &mut Vec<(f32, f32, f32, f32)>,
+                           has_overlap: &mut bool,
+                           world: Mat2D,
+                           local: (f32, f32, f32, f32),
+                           pad: f32| {
+        if *has_overlap {
+            return;
+        }
+        if aabbs.len() >= MAX_DISJOINT_PRIMS {
+            *has_overlap = true;
+            return;
+        }
+        let m = world.values();
+        let (lx0, ly0, lx1, ly1) = local;
+        if !lx0.is_finite()
+            || !ly0.is_finite()
+            || !lx1.is_finite()
+            || !ly1.is_finite()
+            || lx1 <= lx0
+            || ly1 <= ly0
+        {
+            *has_overlap = true;
+            return;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (lx, ly) in [(lx0, ly0), (lx1, ly0), (lx0, ly1), (lx1, ly1)] {
+            let px = m[0] * lx + m[2] * ly + m[4];
+            let py = m[1] * lx + m[3] * ly + m[5];
+            if !px.is_finite() || !py.is_finite() {
+                *has_overlap = true;
+                return;
+            }
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+        let b = (min_x - pad, min_y - pad, max_x + pad, max_y + pad);
+        for &prev in aabbs.iter() {
+            if b.0 < prev.2 && b.2 > prev.0 && b.1 < prev.3 && b.3 > prev.1 {
+                *has_overlap = true;
+                return;
+            }
+        }
+        aabbs.push(b);
+    };
+
     let mut stack = vec![owner];
     while let Some(node) = stack.pop() {
         let flags = tree.flags(node);
@@ -9241,9 +9463,15 @@ fn subtree_needs_opacity_isolation(
             }
             if tree.node_is_css_visible(node) {
                 let mut box_paint_count = 0u32;
+                let mut non_src_over = false;
                 for &pid in layout.box_paints(box_id) {
-                    if shapes.paint(pid).is_some_and(|p| p.visible) {
+                    if let Some(p) = shapes.paint(pid)
+                        && p.visible
+                    {
                         box_paint_count = box_paint_count.saturating_add(1);
+                        if p.blend_mode != BlendMode::SrcOver {
+                            non_src_over = true;
+                        }
                     }
                 }
                 if box_paint_count == 0
@@ -9255,13 +9483,25 @@ fn subtree_needs_opacity_isolation(
                 if layout.focus_ring_color(box_id).is_some() {
                     box_paint_count = box_paint_count.saturating_add(1);
                 }
-                if filters
+                let has_backdrop = filters
                     .active_backdrop_filter_for(node, tree, None)
-                    .is_some()
-                {
+                    .is_some();
+                if has_backdrop {
                     box_paint_count = box_paint_count.saturating_add(1);
                 }
-                painted = painted.saturating_add(box_paint_count);
+                let has_elem_filter = filters
+                    .active_element_filter_for(node, tree, None)
+                    .is_some();
+                if box_paint_count >= 2 || non_src_over || has_backdrop || has_elem_filter {
+                    has_overlap = true;
+                } else if box_paint_count == 1 && !has_overlap {
+                    let r = layout.solved_rect(box_id);
+                    let local = box_local_paint_bounds_with_shadows(
+                        tree, layout, shapes, node, r.width, r.height,
+                    );
+                    let world = box_effective_world(transforms, layout, node, box_id);
+                    push_world_aabb(&mut aabbs, &mut has_overlap, world, local, 0.5);
+                }
             }
         } else if kind == NodeKind::ShaderEffect {
             if shaders.is_effect_active(ShaderId(tree.payload(node))) {
@@ -9280,36 +9520,112 @@ fn subtree_needs_opacity_isolation(
                 NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout | NodeKind::TextInput => {
                     // Scripts and TextInput (selection + glyphs + caret) can emit
                     // multiple overlapping primitives in one draw.
-                    painted = painted.saturating_add(2);
+                    has_overlap = true;
                 }
                 NodeKind::Shape => {
-                    let shape_paints = shapes.shape(ShapeId(tree.payload(node))).map_or(0, |s| {
-                        s.paints
-                            .iter()
-                            .filter(|&&pid| shapes.paint(pid).is_some_and(|p| p.visible))
-                            .count() as u32
-                    });
-                    painted = painted.saturating_add(shape_paints);
+                    let shape_id = ShapeId(tree.payload(node));
+                    let (shape_paints, non_src_over) =
+                        shapes.shape(shape_id).map_or((0u32, false), |s| {
+                            let mut count = 0u32;
+                            let mut non_so = false;
+                            for &pid in &s.paints {
+                                if let Some(p) = shapes.paint(pid)
+                                    && p.visible
+                                {
+                                    count = count.saturating_add(1);
+                                    if p.blend_mode != BlendMode::SrcOver {
+                                        non_so = true;
+                                    }
+                                }
+                            }
+                            (count, non_so)
+                        });
+                    if shape_paints >= 2 || non_src_over {
+                        has_overlap = true;
+                    } else if shape_paints == 1 && !has_overlap {
+                        if let Some(local) = shape_local_paint_bounds(shapes, shape_id) {
+                            push_world_aabb(
+                                &mut aabbs,
+                                &mut has_overlap,
+                                transforms.world(node),
+                                local,
+                                0.5,
+                            );
+                        } else {
+                            has_overlap = true;
+                        }
+                    }
                 }
                 NodeKind::Text => {
-                    let max_style_paints = texts.text(TextId(tree.payload(node))).map_or(1, |t| {
-                        t.styles
-                            .iter()
-                            .filter_map(|&sid| texts.style(sid))
-                            .map(|st| {
-                                st.paints
-                                    .iter()
-                                    .filter(|&&pid| shapes.paint(pid).is_some_and(|p| p.visible))
-                                    .count() as u32
-                            })
-                            .max()
-                            .unwrap_or(1)
-                            .max(1)
-                    });
-                    painted = painted.saturating_add(max_style_paints);
+                    let tid = TextId(tree.payload(node));
+                    let (max_style_paints, non_src_over) =
+                        texts.text(tid).map_or((1u32, false), |t| {
+                            let mut max_p = 1u32;
+                            let mut non_so = false;
+                            for &sid in &t.styles {
+                                if let Some(st) = texts.style(sid) {
+                                    let mut p_cnt = 0u32;
+                                    for &pid in &st.paints {
+                                        if let Some(p) = shapes.paint(pid)
+                                            && p.visible
+                                        {
+                                            p_cnt = p_cnt.saturating_add(1);
+                                            if p.blend_mode != BlendMode::SrcOver {
+                                                non_so = true;
+                                            }
+                                        }
+                                    }
+                                    max_p = max_p.max(p_cnt);
+                                }
+                            }
+                            (max_p, non_so)
+                        });
+                    if max_style_paints >= 2 || non_src_over {
+                        has_overlap = true;
+                    } else if !has_overlap {
+                        let r = layout.leaf_solved_rect(node);
+                        let (tw, th) = if r.width > 0.0 && r.height > 0.0 {
+                            (r.width, r.height)
+                        } else if let Some(t) = texts.text(tid) {
+                            (t.width.max(0.0), t.height.max(0.0))
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        if tw > 0.0 && th > 0.0 {
+                            push_world_aabb(
+                                &mut aabbs,
+                                &mut has_overlap,
+                                transforms.world(node),
+                                (0.0, 0.0, tw, th),
+                                0.5,
+                            );
+                        } else {
+                            has_overlap = true;
+                        }
+                    }
                 }
-                NodeKind::Image | NodeKind::Video => {
-                    painted = painted.saturating_add(1);
+                NodeKind::Image | NodeKind::Video if !has_overlap => {
+                    let r = layout.leaf_solved_rect(node);
+                    let (iw, ih) = if r.width > 0.0 && r.height > 0.0 {
+                        (r.width, r.height)
+                    } else {
+                        let ni = node.as_usize();
+                        (
+                            transforms.width.get(ni).copied().unwrap_or(0.0),
+                            transforms.height.get(ni).copied().unwrap_or(0.0),
+                        )
+                    };
+                    if iw > 0.0 && ih > 0.0 {
+                        push_world_aabb(
+                            &mut aabbs,
+                            &mut has_overlap,
+                            transforms.world(node),
+                            (0.0, 0.0, iw, ih),
+                            0.5,
+                        );
+                    } else {
+                        has_overlap = true;
+                    }
                 }
                 _ => {}
             }
@@ -9320,7 +9636,397 @@ fn subtree_needs_opacity_isolation(
             ch = tree.next_sibling(ch);
         }
     }
-    painted >= 2
+    has_overlap
+}
+
+/// Projects the root viewport `[0..vw, 0..vh]` into a shader's local space and
+/// clamps to `[0..w, 0..h]`. Returns `None` when the root viewport is uninitialized
+/// (synthetic unit tests) or `world` is singular.
+fn compute_shader_visible_local_bounds(
+    transforms: &TransformTable,
+    world: Mat2D,
+    w: f32,
+    h: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let vw = transforms
+        .width
+        .get(NodeIdx::ROOT.as_usize())
+        .copied()
+        .unwrap_or(0.0);
+    let vh = transforms
+        .height
+        .get(NodeIdx::ROOT.as_usize())
+        .copied()
+        .unwrap_or(0.0);
+    if vw <= 0.0 || vh <= 0.0 {
+        return None;
+    }
+    let mut inv = Mat2D::default();
+    if !world.invert(&mut inv) {
+        return None;
+    }
+    let m = inv.values();
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (vx, vy) in [(0.0, 0.0), (vw, 0.0), (0.0, vh), (vw, vh)] {
+        let lx = m[0] * vx + m[2] * vy + m[4];
+        let ly = m[1] * vx + m[3] * vy + m[5];
+        if !lx.is_finite() || !ly.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(lx);
+        min_y = min_y.min(ly);
+        max_x = max_x.max(lx);
+        max_y = max_y.max(ly);
+    }
+    let cx0 = min_x.clamp(0.0, w);
+    let cy0 = min_y.clamp(0.0, h);
+    let cx1 = max_x.clamp(0.0, w);
+    let cy1 = max_y.clamp(0.0, h);
+    Some((cx0, cy0, cx1, cy1))
+}
+
+/// Returns `true` if `box_id` at `node` covers the entire root viewport
+/// `[0..vw, 0..vh]` as an axis-aligned rectangle with zero border-radius.
+fn box_covers_full_viewport_rect(
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    node: NodeIdx,
+    box_id: BoxId,
+    vw: f32,
+    vh: f32,
+) -> bool {
+    if !layout
+        .box_radii(box_id)
+        .iter()
+        .all(|r| r.x <= 0.0 || r.y <= 0.0)
+    {
+        return false;
+    }
+    let rect = layout.solved_rect(box_id);
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return false;
+    }
+    let world = box_effective_world(transforms, layout, node, box_id);
+    let m = world.values();
+    if m[1].abs() > 1e-5 || m[2].abs() > 1e-5 {
+        return false;
+    }
+    let x0 = m[4];
+    let x1 = m[0] * rect.width + m[4];
+    let y0 = m[5];
+    let y1 = m[3] * rect.height + m[5];
+    if !x0.is_finite() || !x1.is_finite() || !y0.is_finite() || !y1.is_finite() {
+        return false;
+    }
+    x0.min(x1) <= 0.0 && x0.max(x1) >= vw && y0.min(y1) <= 0.0 && y0.max(y1) >= vh
+}
+
+#[allow(clippy::too_many_arguments)]
+fn box_is_full_viewport_opaque_occluder(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    shapes: &ShapeTable,
+    flights: &FlightTable,
+    node: NodeIdx,
+    box_id: BoxId,
+    vw: f32,
+    vh: f32,
+) -> bool {
+    if !node_is_drawable(tree, node) {
+        return false;
+    }
+    let opacity =
+        effective_box_draw_opacity(tree, transforms, layout, flights, node, box_id, 1.0, None);
+    if opacity < 1.0 - (0.5 / 255.0) {
+        return false;
+    }
+    if !box_covers_full_viewport_rect(transforms, layout, node, box_id, vw, vh) {
+        return false;
+    }
+    if layout
+        .press_bg_color(box_id)
+        .is_some_and(|c| (c >> 24) < 0xFF)
+        || layout
+            .hover_bg_color(box_id)
+            .is_some_and(|c| (c >> 24) < 0xFF)
+    {
+        return false;
+    }
+    layout.box_paints(box_id).iter().any(|&pid| {
+        shapes.paint(pid).is_some_and(|p| {
+            p.visible
+                && matches!(p.kind, PaintKind::Fill { .. })
+                && p.gradient.is_none()
+                && p.feather.is_none()
+                && !p.has_box_border
+                && p.shadow_spread.abs() <= 1e-4
+                && p.blend_mode == BlendMode::SrcOver
+                && (p.color >> 24) == 0xFF
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ctx_contains_full_viewport_occluder(
+    ctxs: &[StackingCtx],
+    ctx_id: StackingCtxId,
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    shapes: &ShapeTable,
+    flights: &FlightTable,
+    vw: f32,
+    vh: f32,
+    depth: u8,
+) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let Some(ctx) = ctxs.get(ctx_id.as_usize()).filter(|c| c.alive) else {
+        return false;
+    };
+    let mut blocked_stack: Vec<bool> = Vec::new();
+    let mut blocked_count = 0usize;
+    for &op in &ctx.items {
+        match op {
+            DrawOp::PushIsolation { node } => {
+                let opaque = node_is_drawable(tree, node)
+                    && transforms.render_opacity(node) >= 1.0 - (0.5 / 255.0)
+                    && flights
+                        .render_override(node)
+                        .and_then(|o| o.opacity)
+                        .unwrap_or(1.0)
+                        >= 1.0 - (0.5 / 255.0);
+                let blocks = !opaque;
+                if blocks {
+                    blocked_count = blocked_count.saturating_add(1);
+                }
+                blocked_stack.push(blocks);
+            }
+            DrawOp::PushClipBox { node, box_id } => {
+                let covers = node_is_drawable(tree, node)
+                    && box_covers_full_viewport_rect(transforms, layout, node, box_id, vw, vh);
+                let blocks = !covers;
+                if blocks {
+                    blocked_count = blocked_count.saturating_add(1);
+                }
+                blocked_stack.push(blocks);
+            }
+            DrawOp::PushShapeClip { .. }
+            | DrawOp::PushFilter { .. }
+            | DrawOp::PushShaderEffect { .. }
+            | DrawOp::PushBackdropRoot { .. } => {
+                blocked_count = blocked_count.saturating_add(1);
+                blocked_stack.push(true);
+            }
+            DrawOp::PopClip
+            | DrawOp::PopIsolation { .. }
+            | DrawOp::PopFilter { .. }
+            | DrawOp::PopShaderEffect { .. }
+            | DrawOp::PopBackdropRoot { .. } => {
+                if let Some(was_blocked) = blocked_stack.pop()
+                    && was_blocked
+                {
+                    blocked_count = blocked_count.saturating_sub(1);
+                }
+            }
+            DrawOp::BoxPaint { node, box_id } if blocked_count == 0 => {
+                if box_is_full_viewport_opaque_occluder(
+                    tree, transforms, layout, shapes, flights, node, box_id, vw, vh,
+                ) {
+                    return true;
+                }
+            }
+            DrawOp::ChildCtx(child_id)
+                if blocked_count == 0
+                    && ctx_contains_full_viewport_occluder(
+                        ctxs,
+                        child_id,
+                        tree,
+                        transforms,
+                        layout,
+                        shapes,
+                        flights,
+                        vw,
+                        vh,
+                        depth.saturating_add(1),
+                    ) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Finds the latest top-level item index in `ctx_id` that is guaranteed to paint
+/// an opaque full-viewport rectangle covering `[0..vw, 0..vh]`. Sibling items
+/// strictly before this index (with no lifted flights, scripts, or feedback
+/// shaders) are completely occluded and skipped.
+fn find_ctx_full_viewport_occluder(
+    ctxs: &[StackingCtx],
+    ctx_id: StackingCtxId,
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    shapes: &ShapeTable,
+    flights: &FlightTable,
+) -> usize {
+    let vw = transforms
+        .width
+        .get(NodeIdx::ROOT.as_usize())
+        .copied()
+        .unwrap_or(0.0);
+    let vh = transforms
+        .height
+        .get(NodeIdx::ROOT.as_usize())
+        .copied()
+        .unwrap_or(0.0);
+    if vw <= 0.0 || vh <= 0.0 {
+        return 0;
+    }
+    let Some(ctx) = ctxs.get(ctx_id.as_usize()).filter(|c| c.alive) else {
+        return 0;
+    };
+    if ctx.items.len() < 2 {
+        return 0;
+    }
+    let mut bracket_depth = 0usize;
+    let mut best_idx = 0usize;
+    for (idx, &op) in ctx.items.iter().enumerate() {
+        match op {
+            DrawOp::PushClipBox { .. }
+            | DrawOp::PushShapeClip { .. }
+            | DrawOp::PushIsolation { .. }
+            | DrawOp::PushFilter { .. }
+            | DrawOp::PushShaderEffect { .. }
+            | DrawOp::PushBackdropRoot { .. } => {
+                bracket_depth = bracket_depth.saturating_add(1);
+            }
+            DrawOp::PopClip
+            | DrawOp::PopIsolation { .. }
+            | DrawOp::PopFilter { .. }
+            | DrawOp::PopShaderEffect { .. }
+            | DrawOp::PopBackdropRoot { .. } => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+            }
+            DrawOp::BoxPaint { node, box_id } if bracket_depth == 0 && idx > 0 => {
+                if box_is_full_viewport_opaque_occluder(
+                    tree, transforms, layout, shapes, flights, node, box_id, vw, vh,
+                ) {
+                    best_idx = idx;
+                }
+            }
+            DrawOp::ChildCtx(cid)
+                if bracket_depth == 0
+                    && idx > 0
+                    && ctx_contains_full_viewport_occluder(
+                        ctxs, cid, tree, transforms, layout, shapes, flights, vw, vh, 0,
+                    ) =>
+            {
+                best_idx = idx;
+            }
+            _ => {}
+        }
+    }
+    best_idx
+}
+
+fn ctx_safe_to_occlude(
+    ctxs: &[StackingCtx],
+    ctx_id: StackingCtxId,
+    shaders: &ShaderTable,
+    depth: u8,
+) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    let Some(ctx) = ctxs.get(ctx_id.as_usize()).filter(|c| c.alive) else {
+        return true;
+    };
+    for &op in &ctx.items {
+        match op {
+            DrawOp::LiftedFlight(_) | DrawOp::Scripted { .. } => return false,
+            DrawOp::Shader { shader_id, .. }
+            | DrawOp::PushShaderEffect { shader_id, .. }
+            | DrawOp::PopShaderEffect { shader_id, .. } => {
+                if shaders.shader_uses_feedback(shader_id) {
+                    return false;
+                }
+            }
+            DrawOp::ChildCtx(child_id)
+                if !ctx_safe_to_occlude(ctxs, child_id, shaders, depth.saturating_add(1)) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn op_safe_to_occlude(ctxs: &[StackingCtx], op: DrawOp, shaders: &ShaderTable) -> bool {
+    match op {
+        DrawOp::BoxPaint { .. }
+        | DrawOp::Shape { .. }
+        | DrawOp::Text { .. }
+        | DrawOp::TextInput { .. }
+        | DrawOp::Image { .. }
+        | DrawOp::Video { .. }
+        | DrawOp::Model3d { .. }
+        | DrawOp::Scene3d { .. } => true,
+        DrawOp::Shader { shader_id, .. } => !shaders.shader_uses_feedback(shader_id),
+        DrawOp::ChildCtx(cid) => ctx_safe_to_occlude(ctxs, cid, shaders, 0),
+        _ => false,
+    }
+}
+
+/// If `items[start]` is a `PushClipBox` / `PushShapeClip` whose matching `PopClip`
+/// occurs strictly before `occluded_before` and every op inside the clip span is
+/// safe to occlude (no lifted flights, scripts, feedback shaders, or offscreen
+/// effect brackets), returns the index of the matching `PopClip` so the entire
+/// clipped span can be skipped cleanly.
+fn find_occludable_clip_span_end(
+    ctxs: &[StackingCtx],
+    items: &[DrawOp],
+    start: usize,
+    occluded_before: usize,
+    shaders: &ShaderTable,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    let end = occluded_before.min(items.len());
+    for (idx, &op) in items.iter().enumerate().take(end).skip(start) {
+        match op {
+            DrawOp::PushClipBox { .. } | DrawOp::PushShapeClip { .. } => {
+                depth = depth.saturating_add(1);
+            }
+            DrawOp::PopClip => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            DrawOp::PushIsolation { .. }
+            | DrawOp::PopIsolation { .. }
+            | DrawOp::PushFilter { .. }
+            | DrawOp::PopFilter { .. }
+            | DrawOp::PushShaderEffect { .. }
+            | DrawOp::PopShaderEffect { .. }
+            | DrawOp::PushBackdropRoot { .. }
+            | DrawOp::PopBackdropRoot { .. } => return None,
+            _ => {
+                if !op_safe_to_occlude(ctxs, op, shaders) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Returns the world transform of a CSS box including any active `:active`
@@ -9826,4 +10532,100 @@ fn node_has_awake_box_filter(tree: &TreeTable, node: NodeIdx) -> bool {
 #[inline]
 fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+#[cfg(test)]
+mod perf_opt_tests {
+    use super::*;
+
+    #[test]
+    fn compute_shader_visible_local_bounds_clips_partial_and_offscreen() {
+        let mut transforms = TransformTable::default();
+        transforms.width = vec![440.0];
+        transforms.height = vec![956.0];
+
+        // Shader at x=31, y=30 with size 580x580 (overhangs right edge by 171pt).
+        let world = Mat2D::from_translate(31.0, 30.0);
+        let vis = compute_shader_visible_local_bounds(&transforms, world, 580.0, 580.0);
+        assert!(vis.is_some(), "expected valid visible bounds");
+        if let Some(vis) = vis {
+            assert!((vis.0 - 0.0).abs() < 1e-4);
+            assert!((vis.1 - 0.0).abs() < 1e-4);
+            assert!((vis.2 - 409.0).abs() < 1e-4);
+            assert!((vis.3 - 580.0).abs() < 1e-4);
+        }
+
+        // Shader completely off-screen right: empty clamped X span.
+        let off = compute_shader_visible_local_bounds(
+            &transforms,
+            Mat2D::from_translate(500.0, 10.0),
+            200.0,
+            200.0,
+        );
+        assert!(off.is_some(), "expected clamped empty bounds");
+        if let Some(off) = off {
+            assert!(off.2 <= off.0, "expected empty x range, got {off:?}");
+        }
+    }
+
+    #[test]
+    fn occludable_clip_span_skips_safe_spans_and_protects_flights_and_effects() {
+        let ctxs = Vec::new();
+        let shaders = ShaderTable::new();
+
+        // Safe clipped shader span strictly before occluder index 4.
+        let safe_ops = vec![
+            DrawOp::PushClipBox {
+                node: NodeIdx(1),
+                box_id: BoxId(1),
+            },
+            DrawOp::Shader {
+                node: NodeIdx(2),
+                shader_id: ShaderId(0),
+            },
+            DrawOp::PopClip,
+            DrawOp::BoxPaint {
+                node: NodeIdx(3),
+                box_id: BoxId(2),
+            },
+        ];
+        assert_eq!(
+            find_occludable_clip_span_end(&ctxs, &safe_ops, 0, 3, &shaders),
+            Some(2)
+        );
+        // Clip closing at or after occluder index must NOT be skipped.
+        assert_eq!(
+            find_occludable_clip_span_end(&ctxs, &safe_ops, 0, 2, &shaders),
+            None
+        );
+
+        // Clip containing a LiftedFlight must NEVER be occluded.
+        let with_flight = vec![
+            DrawOp::PushClipBox {
+                node: NodeIdx(1),
+                box_id: BoxId(1),
+            },
+            DrawOp::LiftedFlight(NodeIdx(5)),
+            DrawOp::PopClip,
+        ];
+        assert_eq!(
+            find_occludable_clip_span_end(&ctxs, &with_flight, 0, 3, &shaders),
+            None
+        );
+
+        // Clip containing PushIsolation must NOT be skipped as a clip span.
+        let with_iso = vec![
+            DrawOp::PushClipBox {
+                node: NodeIdx(1),
+                box_id: BoxId(1),
+            },
+            DrawOp::PushIsolation { node: NodeIdx(2) },
+            DrawOp::PopIsolation { node: NodeIdx(2) },
+            DrawOp::PopClip,
+        ];
+        assert_eq!(
+            find_occludable_clip_span_end(&ctxs, &with_iso, 0, 4, &shaders),
+            None
+        );
+    }
 }
