@@ -678,6 +678,20 @@ pub struct EngineScriptBackend {
     factory: Rc<RefCell<Box<dyn Factory>>>,
     audio_mixer: Arc<AudioProcessorMixer>,
     audio_shared_budget: Arc<crate::vm::luau_audio_shared::SharedBudget>,
+    /// True on the root player backend that owns `audio_mixer` and
+    /// `audio_shared_budget`; false on borrowed nested `Input<Component>`
+    /// sub-scene backends so dropping a nested sub-scene does not close
+    /// sibling `<scene3d>` budgets or stop sibling audio lanes.
+    owns_audio_shared_budget: bool,
+}
+
+impl Drop for EngineScriptBackend {
+    fn drop(&mut self) {
+        if self.owns_audio_shared_budget {
+            self.audio_mixer.stop_all();
+            self.audio_shared_budget.close();
+        }
+    }
 }
 
 enum ActiveFactoryContext {
@@ -730,6 +744,7 @@ impl EngineScriptBackend {
             factory,
             audio_mixer,
             Arc::new(crate::vm::luau_audio_shared::SharedBudget::new(budget_cap)),
+            true,
         )
     }
 
@@ -738,12 +753,14 @@ impl EngineScriptBackend {
         factory: Rc<RefCell<Box<dyn Factory>>>,
         audio_mixer: Arc<AudioProcessorMixer>,
         audio_shared_budget: Arc<crate::vm::luau_audio_shared::SharedBudget>,
+        owns_audio_shared_budget: bool,
     ) -> Self {
         Self {
             host,
             factory,
             audio_mixer,
             audio_shared_budget,
+            owns_audio_shared_budget,
         }
     }
 
@@ -1714,6 +1731,7 @@ impl EngineScriptArtboard {
             Rc::clone(&factory),
             Arc::clone(&audio_mixer),
             Arc::clone(&audio_shared_budget),
+            false,
         );
         if let Some(installer) = nux_engine::ExternalScriptBackend::audio_processor_installer(&backend)
         {
@@ -1880,5 +1898,114 @@ impl crate::ScriptArtboard for EngineScriptArtboard {
             .push_active_draw_context(factory.persistent_context());
         self.inner.scene.borrow_mut().draw(renderer, factory);
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "compiler"))]
+mod audio_budget_teardown_tests {
+    use super::*;
+    use nux_engine::ExternalScriptBackend;
+    use nux_render_api::{PersistentFactory, RecordingFactory};
+
+    #[test]
+    fn root_backend_drop_closes_shared_budget_and_breaks_scene3d_self_hold_cycles() {
+        let recording = PersistentFactory::new(RecordingFactory::new());
+        let ctx = recording.persistent_context().expect("persistent context");
+        let factory_cell: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(ctx)));
+        let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+
+        let backend = EngineScriptBackend::new(Rc::clone(&host), Rc::clone(&factory_cell));
+        let budget = Arc::clone(&backend.audio_shared_budget);
+        let mixer = backend.audio_mixer();
+
+        // A borrowed nested sub-scene backend MUST NOT close the shared budget when dropped.
+        let nested_backend = EngineScriptBackend::new_with_audio_resources(
+            Rc::clone(&host),
+            Rc::clone(&factory_cell),
+            Arc::clone(&mixer),
+            Arc::clone(&budget),
+            false,
+        );
+        drop(nested_backend);
+        assert!(
+            !budget.is_closed(),
+            "dropping a nested sub-scene backend must not close the player's shared budget"
+        );
+
+        let installer = backend
+            .audio_processor_installer()
+            .expect("audio processor installer");
+
+        // Scene3D VM #1 creates a Ring self-hold cycle (`r:send(r)`) and a Snapshot
+        // mutual-hold cycle (`s1 <-> s2`), then unmounts.
+        let mut vm1 = nux_luau_vm::Vm::new().expect("vm1");
+        let mut scope1 = installer
+            .install_on_scene3d_vm(&mut vm1)
+            .expect("install on vm1");
+        let cycle_bc = crate::luau::compile_raw(
+            br#"
+            local r = Audio.Ring.create(1024)
+            assert(r:send(r))
+            local s1 = Audio.Snapshot.create(1024)
+            local s2 = Audio.Snapshot.create(1024)
+            assert(s1:publish(s2))
+            assert(s2:publish(s1))
+            "#,
+        );
+        vm1.load(b"cycle", &cycle_bc)
+            .expect("load cycle")
+            .call::<_, ()>(&mut vm1, ())
+            .expect("exec cycle");
+
+        // Scene3D VM #2 shares the same budget and stays alive while VM #1 unmounts.
+        let mut vm2 = nux_luau_vm::Vm::new().expect("vm2");
+        let mut scope2 = installer
+            .install_on_scene3d_vm(&mut vm2)
+            .expect("install on vm2");
+
+        scope1.dispose();
+        drop(scope1);
+        drop(vm1);
+
+        // Self-hold cycles in VM #1 are still alive until player teardown, AND sibling VM #2's
+        // shared budget remains open and usable.
+        assert!(!budget.is_closed());
+        assert!(
+            budget.used_bytes() > 0 && budget.live_objects() > 0,
+            "self-hold cycles keep shared budget bytes live until player teardown"
+        );
+        let sibling_bc = crate::luau::compile_raw(
+            br#"
+            local ok_ring = Audio.Ring.create(512)
+            assert(ok_ring:send({ alive = true }))
+            "#,
+        );
+        vm2.load(b"sibling", &sibling_bc)
+            .expect("load sibling")
+            .call::<_, ()>(&mut vm2, ())
+            .expect("sibling must continue allocating from open shared budget");
+
+        // Tear down VM #2 and drop the root player backend -> shared budget closes,
+        // breaking every Ring/Snapshot self-hold cycle and releasing all bytes & objects!
+        scope2.dispose();
+        drop(scope2);
+        drop(vm2);
+        drop(installer);
+        drop(backend);
+
+        assert!(
+            budget.is_closed(),
+            "root EngineScriptBackend drop must close the player's shared audio budget"
+        );
+        assert_eq!(
+            budget.used_bytes(),
+            0,
+            "closing the shared budget on player teardown must break self-hold cycles and release all bytes"
+        );
+        assert_eq!(
+            budget.live_objects(),
+            0,
+            "closing the shared budget on player teardown must release all cyclic shared objects"
+        );
     }
 }

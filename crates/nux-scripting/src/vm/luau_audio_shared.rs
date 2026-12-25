@@ -97,8 +97,16 @@ impl SharedBudget {
             objects,
         })
     }
-    fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         lock(&self.state).closed
+    }
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> usize {
+        lock(&self.state).bytes
+    }
+    #[cfg(test)]
+    pub(crate) fn live_objects(&self) -> usize {
+        lock(&self.state).objects
     }
     fn register(&self, entry: SharedWeak) -> Result<(), String> {
         let mut state = lock(&self.state);
