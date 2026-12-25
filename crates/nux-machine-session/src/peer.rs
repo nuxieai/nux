@@ -36,7 +36,7 @@ use nux_scene_driver::{
     Fields, Operation, PressReport, PressTarget, SceneTarget, Segment, Stacked, SwipeDirection, SwipeReport, SwipeTarget,
     Uncarried, surface_drop_operations, surface_field_heard, surface_opacity_operations, surface_operations,
     surface_presentation_cover_progress_operations, surface_presentation_progress_operations, surface_presentation_source_id, surface_press_heard, surface_row_operations_with_roots,
-    surface_script_event_heard, surface_scroll_snap_heard, surface_sleep_operations, surface_slide_heard, surface_swipe_heard,
+    surface_script_event_heard, surface_scroll_snap_heard, surface_scroll_snap_writeback, surface_sleep_operations, surface_slide_heard, surface_swipe_heard,
 };
 
 use crate::input::{
@@ -1219,6 +1219,22 @@ pub(crate) fn peer_round(
             }
             continue;
         }
+        if let Some(index) = report.scroll_snap {
+            let target = if let Some(created_id) = report.created_id {
+                Some(PressTarget::Created(created_id))
+            } else if let Some(local_id) = report.listener_target
+                && let Ok(local_u32) = u32::try_from(local_id)
+            {
+                Some(PressTarget::Loaded(local_u32))
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                let _ = deliver_peer_scroll_snap(session, display, presentation, target, &report.path, index, now.0)?;
+                handled_report = true;
+            }
+            continue;
+        }
         if let Some(created_id) = report.created_id {
             match report.event {
                 Some(ev) if ev == primer_plan::TAP_EVENT => {
@@ -1464,6 +1480,7 @@ pub(crate) fn deliver_peer_scroll_snap(
         return Err(Status::UnknownInstance);
     };
     let mut kind = None;
+    let mut matched: Option<(Instance, ComponentId)> = None;
     for row_inst in rows {
         let Some(comp) = stack
             .iter()
@@ -1475,9 +1492,15 @@ pub(crate) fn deliver_peer_scroll_snap(
         match surface_scroll_snap_heard(&session.plan, &peer.view, comp, row_inst, &report, index) {
             Ok(k) => {
                 kind = Some(k);
+                matched = Some((row_inst, comp));
                 break;
             }
-            Err(Uncarried::NoHandler { .. }) => continue,
+            Err(Uncarried::NoHandler { .. }) => {
+                if surface_scroll_snap_writeback(&session.plan, &peer.view, comp, row_inst, &report, index).is_some() {
+                    matched = Some((row_inst, comp));
+                    break;
+                }
+            }
             Err(_) => {
                 session.fail_engine();
                 return Err(Status::Faulted);
@@ -1487,6 +1510,26 @@ pub(crate) fn deliver_peer_scroll_snap(
 
     if let Some(kind) = kind {
         session.scene_report_pub(kind, None, Moment(now))?;
+    }
+    if let Some((row_inst, comp)) = matched {
+        let is_empty_surface = session.is_empty_surface();
+        let writeback = session
+            .peers
+            .get(&display)
+            .and_then(|peer| surface_scroll_snap_writeback(&session.plan, &peer.view, comp, row_inst, &report, index));
+        if let Some(write) = writeback {
+            match surface_operations(&[write]) {
+                Ok(ops) => {
+                    if let Some(peer) = session.peers.get_mut(&display) {
+                        peer.push_ops(row_inst.0, ops, is_empty_surface);
+                    }
+                }
+                Err(_) => {
+                    session.fail_engine();
+                    return Err(Status::Faulted);
+                }
+            }
+        }
     }
     Ok(())
 }

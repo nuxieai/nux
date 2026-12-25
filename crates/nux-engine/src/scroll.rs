@@ -60,6 +60,9 @@ pub const SNAP_PAGE_FLICK_MIN_VEL_PTS_S: f64 = 300.0;
 const SNAP_SPRING_OMEGA0: f64 = 14.0;
 /// Critically damped ratio for snap IVP spring settle (zero ringing).
 const SNAP_SPRING_ZETA: f64 = 1.0;
+/// Idle debounce window (seconds) after the last mouse wheel / trackpad delta
+/// before latching a snapped `<scroll>` onto its nearest stop.
+const WHEEL_SNAP_IDLE_DELAY_S: f32 = 0.12;
 
 /// `DragSource` (60007) property keys.
 pub const PROP_DRAG_SOURCE_AXIS: u16 = 60044;
@@ -1670,6 +1673,10 @@ pub struct ScrollEntry {
     initial_layout_settled: bool,
     /// Monotonic counter bumped on each committed snap report or programmatic index sync.
     pub snap_write_generation: u64,
+    /// Set on pointer cancel so a snapped scroller never strands halfway between stops.
+    pub(crate) pending_snap_after_cancel: bool,
+    /// Remaining idle debounce window (seconds) after a wheel/trackpad scroll on a snapped scroller.
+    wheel_snap_idle_s: Option<f32>,
     last_release_vel_x_pts_s: f64,
     last_release_vel_y_pts_s: f64,
     pub reveal: Option<RevealAnim>,
@@ -1755,6 +1762,8 @@ impl ScrollEntry {
             last_authored_scroll_to: None,
             initial_layout_settled: false,
             snap_write_generation: 0,
+            pending_snap_after_cancel: false,
+            wheel_snap_idle_s: None,
             last_release_vel_x_pts_s: 0.0,
             last_release_vel_y_pts_s: 0.0,
             reveal: None,
@@ -1972,6 +1981,8 @@ impl ScrollEntry {
             || self.snap_target_y.is_some()
             || self.snap_spring_x.is_some()
             || self.snap_spring_y.is_some()
+            || self.pending_snap_after_cancel
+            || self.wheel_snap_idle_s.is_some()
             || self.has_active_android_edge()
     }
 
@@ -2024,6 +2035,32 @@ impl ScrollEntry {
         }
     }
 
+    #[inline]
+    pub fn clear_snap(&mut self) {
+        self.snap_target_x = None;
+        self.snap_target_y = None;
+        self.snap_spring_x = None;
+        self.snap_spring_y = None;
+        self.pending_snap_after_cancel = false;
+        self.wheel_snap_idle_s = None;
+    }
+
+    #[inline]
+    pub fn clear_snap_x(&mut self) {
+        self.snap_target_x = None;
+        self.snap_spring_x = None;
+        self.pending_snap_after_cancel = false;
+        self.wheel_snap_idle_s = None;
+    }
+
+    #[inline]
+    pub fn clear_snap_y(&mut self) {
+        self.snap_target_y = None;
+        self.snap_spring_y = None;
+        self.pending_snap_after_cancel = false;
+        self.wheel_snap_idle_s = None;
+    }
+
     /// Stop active inertia/reveal on touch down so the user catches a coasting scroll.
     pub fn stop_motion_on_touch_down(&mut self) {
         self.vel_ms_x = 0.0;
@@ -2034,10 +2071,7 @@ impl ScrollEntry {
         self.android_fling_y.abort();
         self.pending_android_vel_x = None;
         self.pending_android_vel_y = None;
-        self.snap_target_x = None;
-        self.snap_target_y = None;
-        self.snap_spring_x = None;
-        self.snap_spring_y = None;
+        self.clear_snap();
         self.last_release_vel_x_pts_s = 0.0;
         self.last_release_vel_y_pts_s = 0.0;
         self.clear_reveal();
@@ -2451,10 +2485,7 @@ impl ScrollEntry {
         allow_overscroll: bool,
         pixel_scale: f64,
     ) -> (f32, f32) {
-        self.snap_target_x = None;
-        self.snap_target_y = None;
-        self.snap_spring_x = None;
-        self.snap_spring_y = None;
+        self.clear_snap();
         self.clear_reveal();
         self.is_decelerating = false;
         self.android_fling_x.abort();
@@ -3187,6 +3218,25 @@ impl ScrollTable {
         self.latch_snap_target_inner(id, tree, layout, false);
     }
 
+    /// Latch snaps for any scrollers flagged by pointer cancellation so they
+    /// immediately launch their IVP settle spring and queue any `ScrollSnapReport`.
+    pub fn latch_pending_snaps(&mut self, tree: &TreeTable, layout: &LayoutTable) -> bool {
+        let mut ids: Vec<ScrollId> = Vec::new();
+        for (idx, s) in self.scrolls.iter_mut().enumerate() {
+            if s.alive && s.pending_snap_after_cancel {
+                s.pending_snap_after_cancel = false;
+                if s.is_snapping_enabled() {
+                    ids.push(ScrollId(idx as u32));
+                }
+            }
+        }
+        let any = !ids.is_empty();
+        for sid in ids {
+            self.latch_snap_after_catch(sid, tree, layout);
+        }
+        any
+    }
+
     fn latch_snap_target_inner(
         &mut self,
         id: ScrollId,
@@ -3462,6 +3512,7 @@ impl ScrollTable {
                 entry.offset_x = v;
                 entry.vel_ms_x = 0.0;
                 entry.velocity_x = 0.0;
+                entry.clear_snap_x();
                 entry.clear_reveal();
                 entry.android_fling_x.abort();
                 entry.pending_android_vel_x = None;
@@ -3476,6 +3527,7 @@ impl ScrollTable {
                 entry.offset_y = v;
                 entry.vel_ms_y = 0.0;
                 entry.velocity_y = 0.0;
+                entry.clear_snap_y();
                 entry.clear_reveal();
                 entry.android_fling_y.abort();
                 entry.pending_android_vel_y = None;
@@ -3491,6 +3543,7 @@ impl ScrollTable {
                 entry.offset_x = next;
                 entry.vel_ms_x = 0.0;
                 entry.velocity_x = 0.0;
+                entry.clear_snap_x();
                 entry.clear_reveal();
                 entry.android_fling_x.abort();
                 entry.pending_android_vel_x = None;
@@ -3506,6 +3559,7 @@ impl ScrollTable {
                 entry.offset_y = next;
                 entry.vel_ms_y = 0.0;
                 entry.velocity_y = 0.0;
+                entry.clear_snap_y();
                 entry.clear_reveal();
                 entry.android_fling_y.abort();
                 entry.pending_android_vel_y = None;
@@ -3579,9 +3633,11 @@ impl ScrollTable {
                 {
                     return true;
                 }
-                entry.last_authored_scroll_to = Some(target);
-                // Never interrupt an active finger drag with a programmatic scroll-to write.
+                // Never interrupt an active finger drag with a programmatic scroll-to write,
+                // and only cache `last_authored_scroll_to` when actually accepted so a
+                // subsequent write to the same target after drag lift is not dropped.
                 if !entry.active_drag && !entry.touch_holding {
+                    entry.last_authored_scroll_to = Some(target);
                     entry.pending_scroll_to = Some(target);
                 }
                 true
@@ -3609,6 +3665,7 @@ impl ScrollTable {
             (PROP_SCROLL_VELOCITY_X, BorrowedValue::Number(v)) => {
                 entry.vel_ms_x = f64::from(v) * 0.001;
                 entry.velocity_x = v;
+                entry.clear_snap_x();
                 if self.platform == ScrollPlatform::Android {
                     entry.android_fling_x.abort();
                     if entry.direction.allows_x()
@@ -3627,6 +3684,7 @@ impl ScrollTable {
             (PROP_SCROLL_VELOCITY_Y, BorrowedValue::Number(v)) => {
                 entry.vel_ms_y = f64::from(v) * 0.001;
                 entry.velocity_y = v;
+                entry.clear_snap_y();
                 if self.platform == ScrollPlatform::Android {
                     entry.android_fling_y.abort();
                     if entry.direction.allows_y()
@@ -3723,6 +3781,9 @@ impl ScrollTable {
         entry.android_fling_y.abort();
         let changed = entry.offset_x.to_bits() != prev.0.to_bits()
             || entry.offset_y.to_bits() != prev.1.to_bits();
+        if changed && entry.is_snapping_enabled() {
+            entry.wheel_snap_idle_s = Some(WHEEL_SNAP_IDLE_DELAY_S);
+        }
         (changed, rem_x, rem_y)
     }
 
@@ -3795,7 +3856,8 @@ impl ScrollTable {
         let reduce_motion = self.reduce_motion;
         let snap_drawn_pixels = self.pixel_scale_explicit && pixel_scale > 1.0;
 
-        for s in &mut self.scrolls {
+        let mut snap_ids_to_latch: Vec<ScrollId> = Vec::new();
+        for (scroll_idx, s) in self.scrolls.iter_mut().enumerate() {
             if !s.alive || !tree.is_idx_alive(s.owner_node) {
                 continue;
             }
@@ -3943,7 +4005,7 @@ impl ScrollTable {
             }
 
             // Apply pending programmatic `index=` / `scroll-to=` once layout extents
-            // are available (never interrupting an active finger drag).
+            // and stops are available (never interrupting an active finger drag).
             let has_layout = s.viewport_width > 0.0 || s.viewport_height > 0.0;
             if has_layout && !s.active_drag && !s.touch_holding {
                 let axis_x = s.direction.allows_x() && !s.direction.allows_y();
@@ -3964,33 +4026,100 @@ impl ScrollTable {
                     IOS_CONTENT_OFFSET_ANIM_DURATION_S
                 };
 
-                if let Some(target_idx) = s.pending_programmatic_index.take()
-                    && snap_mode != ScrollSnapMode::None
-                {
-                    let stops = Self::collect_snap_stops(
-                        s.owner_node,
-                        snap_mode,
-                        s.snap_align,
-                        axis_x,
-                        vp_ext,
-                        max_s,
-                        tree,
-                        layout,
-                    );
-                    if !stops.is_empty() {
-                        let clamped = (target_idx as usize).min(stops.len() - 1);
-                        let target = stops[clamped];
-                        s.reported_snap_index = Some(clamped as u32);
-                        s.snap_write_generation = s.snap_write_generation.saturating_add(1);
+                let mut pending_mount_deferred = false;
+                let mut cached_stops: Option<Vec<f32>> = None;
+
+                if let Some(target_idx) = s.pending_programmatic_index {
+                    if snap_mode == ScrollSnapMode::None {
+                        // `PROP_SCROLL_TARGET_INDEX` arrived before `PROP_SCROLL_SNAP_MODE`;
+                        // keep pending until snap mode is configured.
+                        pending_mount_deferred = true;
+                    } else {
+                        let stops = Self::collect_snap_stops(
+                            s.owner_node,
+                            snap_mode,
+                            s.snap_align,
+                            axis_x,
+                            vp_ext,
+                            max_s,
+                            tree,
+                            layout,
+                        );
+                        if stops.is_empty()
+                            || (!s.initial_layout_settled && target_idx > 0 && stops.len() <= 1)
+                        {
+                            // Wait for `<for>` / dynamic children to mount before consuming
+                            // an initial non-zero `index=`.
+                            pending_mount_deferred = true;
+                        } else {
+                            s.pending_programmatic_index = None;
+                            let clamped = (target_idx as usize).min(stops.len() - 1);
+                            let target = stops[clamped];
+                            s.reported_snap_index = Some(clamped as u32);
+                            s.snap_write_generation = s.snap_write_generation.saturating_add(1);
+                            let curr = if axis_x {
+                                s.precise_offset_x as f32
+                            } else {
+                                s.precise_offset_y as f32
+                            };
+                            s.clear_snap();
+                            s.vel_ms_x = 0.0;
+                            s.vel_ms_y = 0.0;
+                            s.is_decelerating = false;
+                            s.android_fling_x.abort();
+                            s.android_fling_y.abort();
+                            s.pending_android_vel_x = None;
+                            s.pending_android_vel_y = None;
+                            if !s.initial_layout_settled
+                                || reduce_motion
+                                || (curr - target).abs() <= 0.5
+                            {
+                                s.clear_reveal();
+                                if axis_x {
+                                    s.precise_offset_x = f64::from(target);
+                                    s.raw_offset_x = f64::from(target);
+                                } else {
+                                    s.precise_offset_y = f64::from(target);
+                                    s.raw_offset_y = f64::from(target);
+                                }
+                            } else {
+                                s.keyboard_reveal_active = false;
+                                let (tx, ty) = if axis_x {
+                                    (target, s.precise_offset_y as f32)
+                                } else {
+                                    (s.precise_offset_x as f32, target)
+                                };
+                                s.reveal = Some(RevealAnim {
+                                    start_x: s.precise_offset_x as f32,
+                                    start_y: s.precise_offset_y as f32,
+                                    target_x: tx,
+                                    target_y: ty,
+                                    elapsed: 0.0,
+                                    duration: anim_duration,
+                                });
+                                stats.owes_time = true;
+                            }
+                            s.sync_public_offset();
+                            s.sync_public_velocity();
+                        }
+                        cached_stops = Some(stops);
+                    }
+                }
+
+                if let Some(scroll_to_raw) = s.pending_scroll_to {
+                    if !s.initial_layout_settled && scroll_to_raw > 0.5 && max_s <= 0.5 {
+                        // Wait for scrollable content (`<for>` rows) to mount before consuming
+                        // an initial non-zero `scroll-to=`.
+                        pending_mount_deferred = true;
+                    } else {
+                        s.pending_scroll_to = None;
+                        let target = scroll_to_raw.clamp(0.0, max_s);
                         let curr = if axis_x {
                             s.precise_offset_x as f32
                         } else {
                             s.precise_offset_y as f32
                         };
-                        s.snap_spring_x = None;
-                        s.snap_spring_y = None;
-                        s.snap_target_x = None;
-                        s.snap_target_y = None;
+                        s.clear_snap();
                         s.vel_ms_x = 0.0;
                         s.vel_ms_y = 0.0;
                         s.is_decelerating = false;
@@ -3998,7 +4127,9 @@ impl ScrollTable {
                         s.android_fling_y.abort();
                         s.pending_android_vel_x = None;
                         s.pending_android_vel_y = None;
-                        if !s.initial_layout_settled || reduce_motion || (curr - target).abs() <= 0.5
+                        if !s.initial_layout_settled
+                            || reduce_motion
+                            || (curr - target).abs() <= 0.5
                         {
                             s.clear_reveal();
                             if axis_x {
@@ -4030,75 +4161,80 @@ impl ScrollTable {
                     }
                 }
 
-                if let Some(scroll_to_raw) = s.pending_scroll_to.take() {
-                    let target = scroll_to_raw.clamp(0.0, max_s);
-                    let curr = if axis_x {
-                        s.precise_offset_x as f32
-                    } else {
-                        s.precise_offset_y as f32
-                    };
-                    s.snap_spring_x = None;
-                    s.snap_spring_y = None;
-                    s.snap_target_x = None;
-                    s.snap_target_y = None;
-                    s.vel_ms_x = 0.0;
-                    s.vel_ms_y = 0.0;
-                    s.is_decelerating = false;
-                    s.android_fling_x.abort();
-                    s.android_fling_y.abort();
-                    s.pending_android_vel_x = None;
-                    s.pending_android_vel_y = None;
-                    if !s.initial_layout_settled || reduce_motion || (curr - target).abs() <= 0.5 {
-                        s.clear_reveal();
-                        if axis_x {
-                            s.precise_offset_x = f64::from(target);
-                            s.raw_offset_x = f64::from(target);
+                if snap_mode != ScrollSnapMode::None && s.reported_snap_index.is_none() {
+                    let stops = cached_stops.take().unwrap_or_else(|| {
+                        Self::collect_snap_stops(
+                            s.owner_node,
+                            snap_mode,
+                            s.snap_align,
+                            axis_x,
+                            vp_ext,
+                            max_s,
+                            tree,
+                            layout,
+                        )
+                    });
+                    if !stops.is_empty() {
+                        let curr = if axis_x {
+                            s.precise_offset_x as f32
                         } else {
-                            s.precise_offset_y = f64::from(target);
-                            s.raw_offset_y = f64::from(target);
-                        }
-                    } else {
-                        s.keyboard_reveal_active = false;
-                        let (tx, ty) = if axis_x {
-                            (target, s.precise_offset_y as f32)
-                        } else {
-                            (s.precise_offset_x as f32, target)
+                            s.precise_offset_y as f32
                         };
-                        s.reveal = Some(RevealAnim {
-                            start_x: s.precise_offset_x as f32,
-                            start_y: s.precise_offset_y as f32,
-                            target_x: tx,
-                            target_y: ty,
-                            elapsed: 0.0,
-                            duration: anim_duration,
-                        });
+                        s.reported_snap_index =
+                            Some(Self::nearest_stop_index(&stops, curr, 0.0) as u32);
+                    }
+                    cached_stops = Some(stops);
+                }
+
+                if !pending_mount_deferred {
+                    let ready = if snap_mode != ScrollSnapMode::None {
+                        cached_stops
+                            .as_ref()
+                            .map_or_else(
+                                || {
+                                    !Self::collect_snap_stops(
+                                        s.owner_node,
+                                        snap_mode,
+                                        s.snap_align,
+                                        axis_x,
+                                        vp_ext,
+                                        max_s,
+                                        tree,
+                                        layout,
+                                    )
+                                    .is_empty()
+                                },
+                                |v| !v.is_empty(),
+                            )
+                    } else {
+                        true
+                    };
+                    if ready {
+                        s.initial_layout_settled = true;
+                    }
+                }
+            }
+
+            // Collect deferred pointer-cancel snaps and tick wheel-idle snap timers.
+            if s.pending_snap_after_cancel {
+                s.pending_snap_after_cancel = false;
+                if s.is_snapping_enabled() && !s.active_drag && !s.touch_holding {
+                    snap_ids_to_latch.push(ScrollId(scroll_idx as u32));
+                }
+            }
+            if let Some(rem) = s.wheel_snap_idle_s {
+                if s.active_drag || s.touch_holding || !s.is_snapping_enabled() {
+                    s.wheel_snap_idle_s = None;
+                } else {
+                    let next = rem - dt_pos;
+                    if next <= 0.0 {
+                        s.wheel_snap_idle_s = None;
+                        snap_ids_to_latch.push(ScrollId(scroll_idx as u32));
+                    } else {
+                        s.wheel_snap_idle_s = Some(next);
                         stats.owes_time = true;
                     }
-                    s.sync_public_offset();
-                    s.sync_public_velocity();
                 }
-
-                if snap_mode != ScrollSnapMode::None && s.reported_snap_index.is_none() {
-                    let stops = Self::collect_snap_stops(
-                        s.owner_node,
-                        snap_mode,
-                        s.snap_align,
-                        axis_x,
-                        vp_ext,
-                        max_s,
-                        tree,
-                        layout,
-                    );
-                    let curr = if axis_x {
-                        s.precise_offset_x as f32
-                    } else {
-                        s.precise_offset_y as f32
-                    };
-                    s.reported_snap_index =
-                        Some(Self::nearest_stop_index(&stops, curr, 0.0) as u32);
-                }
-
-                s.initial_layout_settled = true;
             }
 
             // Step animated reveal, closed-form inertial deceleration / bounce-back,
@@ -4569,6 +4705,14 @@ impl ScrollTable {
                 }
             }
         }
+        for sid in snap_ids_to_latch {
+            self.latch_snap_after_catch(sid, tree, layout);
+            if let Some(s) = self.scrolls.get(sid.as_usize())
+                && s.is_moving()
+            {
+                stats.owes_time = true;
+            }
+        }
         stats
     }
 
@@ -4604,6 +4748,10 @@ impl ScrollTable {
             && s.offset_y.to_bits() == next_y.to_bits()
             && s.reveal.is_none()
             && !s.is_decelerating
+            && s.snap_spring_x.is_none()
+            && s.snap_spring_y.is_none()
+            && s.snap_target_x.is_none()
+            && s.snap_target_y.is_none()
         {
             return Some(false);
         }
@@ -4618,10 +4766,7 @@ impl ScrollTable {
         s.velocity_x = 0.0;
         s.velocity_y = 0.0;
         s.is_decelerating = false;
-        s.snap_target_x = None;
-        s.snap_target_y = None;
-        s.snap_spring_x = None;
-        s.snap_spring_y = None;
+        s.clear_snap();
         s.clear_reveal();
         s.reset_android_state();
         Some(true)
@@ -4647,8 +4792,7 @@ impl ScrollTable {
         s.pending_android_vel_x = None;
         s.edge_left.reset();
         s.edge_right.reset();
-        s.snap_target_x = None;
-        s.snap_spring_x = None;
+        s.clear_snap_x();
         s.recompute_decelerating(platform);
         Some(true)
     }
@@ -4751,8 +4895,7 @@ impl ScrollTable {
             s.velocity_x = 0.0;
             s.velocity_y = 0.0;
             s.is_decelerating = false;
-            s.snap_target_x = None;
-            s.snap_target_y = None;
+            s.clear_snap();
             s.reset_android_state();
             s.clear_reveal();
             if reduce_motion || !s.is_elastic() {
@@ -4888,8 +5031,7 @@ impl ScrollTable {
                     s.velocity_x = 0.0;
                     s.velocity_y = 0.0;
                     s.is_decelerating = false;
-                    s.snap_target_x = None;
-                    s.snap_target_y = None;
+                    s.clear_snap();
                     s.reset_android_state();
                     s.clear_reveal();
                     if reduce_motion {
@@ -5204,7 +5346,7 @@ impl ScrollTable {
                     s.vel_ms_y = 0.0;
                     s.velocity_y = 0.0;
                     s.is_decelerating = false;
-                    s.snap_target_y = None;
+                    s.clear_snap_y();
                     s.reset_android_state();
                     if reduce_motion {
                         s.keyboard_bottom_inset = 0.0;
@@ -5454,7 +5596,7 @@ impl ScrollTable {
                 s.vel_ms_y = 0.0;
                 s.velocity_y = 0.0;
                 s.is_decelerating = false;
-                s.snap_target_y = None;
+                s.clear_snap_y();
                 s.reset_android_state();
                 if reduce_motion {
                     s.precise_offset_y = f64::from(target_y);

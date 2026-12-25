@@ -3028,7 +3028,7 @@ component App
 
 component Tour
   state page = 0
-  state list_y = 0
+  state list_y = 240
 
   action set_page(next: number)
     page = next

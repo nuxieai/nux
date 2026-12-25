@@ -6268,11 +6268,42 @@ mod firewall_tests {
                 text: Some("a@b.com".to_owned()),
                 value: 0.0,
             }),
+            // Snapped scroll without object ref (must be skipped).
+            EnginePlayerEvent::ScrollSnap(nux::engine::ScrollSnapReport {
+                node: NodeIdx(0),
+                object: None,
+                index: 9,
+            }),
+            // Created snapped scroll commit (core_type 521, name "change", property "index"=3).
+            EnginePlayerEvent::ScrollSnap(nux::engine::ScrollSnapReport {
+                node: NodeIdx(0),
+                object: Some(ObjectRef::Id(99)),
+                index: 3,
+            }),
         ];
 
-        let prop_storage = vec![Vec::new(); events.len()];
+        let prop_storage = engine_backend::build_driver_prop_storage(&events);
         let reports = engine_backend::build_driver_reports(&events, &prop_storage);
-        let seen: Vec<SeenReport> = reports
+        assert_eq!(reports.len(), 5);
+        let snap_rep = &reports[4];
+        assert_eq!(snap_rep.event_core_type, 521);
+        assert!(snap_rep.has_created_target);
+        assert_eq!(snap_rep.created_target_id, 99);
+        assert_eq!(snap_rep.property_count, 1);
+        assert!(!snap_rep.properties.is_null());
+        let snap_prop = unsafe { &*snap_rep.properties };
+        let snap_prop_name = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                snap_prop.name.data.cast::<u8>(),
+                snap_prop.name.len,
+            ))
+            .unwrap()
+        };
+        assert_eq!(snap_prop_name, "index");
+        assert_eq!(snap_prop.kind, NUX_PLAYER_EVENT_PROPERTY_KIND_NUMBER);
+        assert_eq!(snap_prop.number_value, 3.0);
+        assert_eq!(snap_prop.integer_value, 3);
+        let seen: Vec<SeenReport> = reports[..4]
             .iter()
             .map(|rep| {
                 let name = if rep.name.data.is_null() {

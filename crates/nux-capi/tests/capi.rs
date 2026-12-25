@@ -2982,3 +2982,735 @@ component Home
     assert_eq!(unsafe { nux_artboard_instance_free(inst) }, NuxStatus::Ok);
     assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
 }
+
+/// P0 #1 + P2 #8 end-to-end C-API driver test: verifies that dragging a snapped
+/// `<scroll snap="item" index=idx change=set_idx>` through `nux_player_step`
+/// forwards `EnginePlayerEvent::ScrollSnap` via `NuxPlayerDriver` (`event_core_type = 521`,
+/// `name = "change"`, `"index"` property) into `nux_machine_scene_driver` in the
+/// same frame with zero C-ABI struct changes, and that rejecting a snap in `change=`
+/// emits a `PROP_SCROLL_TARGET_INDEX` write-back springing the scroller back.
+#[test]
+fn snapped_scroll_change_and_rejection_bridge_through_player_driver() {
+    use nux_capi::{
+        NUX_PLAYER_POINTER_KIND_DOWN, NUX_PLAYER_POINTER_KIND_MOVE, NUX_PLAYER_POINTER_KIND_UP,
+        NuxArtboardInstance, NuxFile, NuxPlayer, NuxPlayerDriver, NuxPlayerDriverReport,
+        NuxPlayerDriverRound, NuxPlayerEventPropertyView, NuxPlayerPointerEvent, NuxPlayerPress,
+        NuxPlayerSchedulingInfo, NuxPlayerStep, NuxPlayerStepInfo, NuxPlayerStepResult,
+        NuxRenderCallbacks, NuxSceneObject, NuxSceneWriter, NuxSemanticNodeView,
+        NuxSemanticSnapshot, NuxSemanticSnapshotInfo, NuxStatus, NuxStringView,
+        nux_artboard_instance_free, nux_artboard_instance_new, nux_file_free, nux_file_new_empty,
+        nux_player_acknowledge_presented, nux_player_driver_set, nux_player_enable_semantics,
+        nux_player_free, nux_player_new_default, nux_player_semantic_snapshot, nux_player_step,
+        nux_player_step_result_free, nux_player_step_result_info, nux_player_step_result_press,
+        nux_player_step_result_scheduling, nux_scene_writer_apply_commands, nux_scene_writer_mount_row,
+        nux_scene_writer_mount_row_from, nux_scene_writer_move_row, nux_scene_writer_remove_row,
+        nux_scene_writer_reset, nux_scene_writer_set_bool, nux_scene_writer_set_color,
+        nux_scene_writer_set_number, nux_scene_writer_set_row_input_number,
+        nux_scene_writer_set_text, nux_scene_writer_set_unsigned, nux_semantic_snapshot_free,
+        nux_semantic_snapshot_info, nux_semantic_snapshot_node,
+    };
+    use nux_machine_capi::{
+        NUX_MACHINE_OK, NuxMachinePlayerDriver, NuxMachineSceneWriterCalls, NuxMachineSession,
+        NuxMachineStr, nux_machine_presented, nux_machine_presented_count,
+        nux_machine_scene_driver, nux_machine_scene_press, nux_machine_session_free,
+        nux_machine_session_open, nux_machine_start,
+    };
+    use primer_compile::Header;
+    use primer_folder::{Compiled, Folder};
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::rc::Rc;
+
+    const SOURCE: &str = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  state idx = 0
+  state calls = 0
+  state locked = false
+
+  action set_idx(next: number)
+    calls = calls + 1
+    if not locked
+      idx = next
+
+  action lock_picker
+    locked = true
+
+  view
+    column height=\"100%\"
+      scroll id=\"wheel\" axis=\"y\" snap=\"item\" snap-align=\"center\" index=idx change=set_idx height=166
+        column padding=\"67 0\"
+          box height=32
+            text \"Row 0\"
+          box height=32
+            text \"Row 1\"
+          box height=32
+            text \"Row 2\"
+          box height=32
+            text \"Row 3\"
+          box height=32
+            text \"Row 4\"
+          box height=32
+            text \"Row 5\"
+          box height=32
+            text \"Row 6\"
+          box height=32
+            text \"Row 7\"
+      text `idx=${idx} calls=${calls}` id=\"status\"
+      button id=\"lock_btn\" height=44 press=lock_picker
+        text \"Lock\"
+";
+
+    let files = [("main.pr", SOURCE)];
+    let header = Header {
+        app: "nuxie.test",
+        experience: "capi-scroll-snap-bridge",
+        version: 1,
+    };
+    let built = match primer_folder::compile(&Folder {
+        root: "main",
+        header,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("primer compile refused:\n{}", refused.text(&files)),
+    };
+
+    let mut session: *mut NuxMachineSession = ptr::null_mut();
+    let mut plan_name = 0u64;
+    let mut err_buf = vec![0u8; 4096];
+    let mut err_len = 0usize;
+    assert_eq!(
+        unsafe {
+            nux_machine_session_open(
+                built.plan.as_ptr(),
+                built.plan.len(),
+                &mut session,
+                &mut plan_name,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+                &mut err_len,
+            )
+        },
+        NUX_MACHINE_OK,
+        "session open failed: {}",
+        String::from_utf8_lossy(&err_buf[..err_len])
+    );
+
+    let mut declined = NuxMachineStr {
+        ptr: ptr::null(),
+        len: 0,
+    };
+    let start_ev = b"started";
+    assert_eq!(
+        unsafe {
+            nux_machine_start(
+                session,
+                NuxMachineStr {
+                    ptr: start_ev.as_ptr(),
+                    len: start_ev.len(),
+                },
+                1_000,
+                &mut declined,
+            )
+        },
+        NUX_MACHINE_OK
+    );
+
+    let mut presented_count = 0usize;
+    assert_eq!(
+        unsafe { nux_machine_presented_count(session, &mut presented_count) },
+        NUX_MACHINE_OK
+    );
+    assert_eq!(presented_count, 1);
+    let (mut journey, mut instance, mut presentation) = (0u64, 0u64, 0u32);
+    let mut route = NuxMachineStr {
+        ptr: ptr::null(),
+        len: 0,
+    };
+    assert_eq!(
+        unsafe {
+            nux_machine_presented(
+                session,
+                0,
+                &mut journey,
+                &mut instance,
+                &mut route,
+                &mut presentation,
+            )
+        },
+        NUX_MACHINE_OK
+    );
+
+    let writer_calls = unsafe {
+        NuxMachineSceneWriterCalls {
+            set_number: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    u16,
+                    f32,
+                    *mut bool,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_set_number)),
+            set_unsigned: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    u16,
+                    u32,
+                    *mut bool,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_set_unsigned)),
+            set_bool: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    u16,
+                    bool,
+                    *mut bool,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_set_bool)),
+            set_color: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    u16,
+                    u32,
+                    *mut bool,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_set_color)),
+            set_text: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    u16,
+                    NuxStringView,
+                    *mut bool,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_set_text)),
+            reset: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    *mut bool,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_reset)),
+            mount_row: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    nux_capi::NuxByteView,
+                    *mut bool,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_mount_row)),
+            remove_row: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    nux_capi::NuxByteView,
+                    *mut bool,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_remove_row)),
+            move_row: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    nux_capi::NuxByteView,
+                    usize,
+                    *mut bool,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_move_row)),
+            mount_row_from: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    nux_capi::NuxByteView,
+                    u32,
+                    *mut bool,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_mount_row_from)),
+            set_row_input_number: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    nux_capi::NuxByteView,
+                    NuxStringView,
+                    f32,
+                    *mut bool,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_set_row_input_number)),
+            apply_commands: Some(std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut NuxSceneWriter,
+                    *const NuxSceneObject,
+                    *const u8,
+                    usize,
+                    *mut nux_capi::NuxSceneCommandOutcome,
+                ) -> NuxStatus,
+                _,
+            >(nux_scene_writer_apply_commands)),
+        }
+    };
+
+    let mut machine_driver = NuxMachinePlayerDriver {
+        struct_size: 0,
+        context: ptr::null_mut(),
+        drive: None,
+        release: None,
+    };
+    assert_eq!(
+        unsafe {
+            nux_machine_scene_driver(
+                session,
+                journey,
+                instance,
+                &writer_calls,
+                &mut machine_driver,
+            )
+        },
+        NUX_MACHINE_OK
+    );
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct SeenSnap {
+        core_type: u32,
+        name: String,
+        created_id: u64,
+        index_prop: Option<u32>,
+    }
+
+    struct SpyDriver {
+        inner: NuxMachinePlayerDriver,
+        seen: Rc<RefCell<Vec<SeenSnap>>>,
+    }
+
+    unsafe extern "C" fn spy_drive(
+        ctx: *mut c_void,
+        round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let spy = unsafe { &*ctx.cast::<SpyDriver>() };
+        let r = unsafe { &*round };
+        {
+            let mut seen = spy.seen.borrow_mut();
+            for i in 0..r.report_count {
+                let rep = unsafe {
+                    &*r.reports
+                        .cast::<u8>()
+                        .add(i * r.report_stride)
+                        .cast::<NuxPlayerDriverReport>()
+                };
+                if rep.event_core_type != 521 {
+                    continue;
+                }
+                let name = if rep.name.data.is_null() {
+                    String::new()
+                } else {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(rep.name.data.cast::<u8>(), rep.name.len)
+                    };
+                    String::from_utf8(bytes.to_vec()).expect("utf8 name")
+                };
+                let mut index_prop = None;
+                if rep.property_count > 0 && !rep.properties.is_null() {
+                    let prop = unsafe {
+                        &*rep
+                            .properties
+                            .cast::<u8>()
+                            .cast::<NuxPlayerEventPropertyView>()
+                    };
+                    index_prop = Some(prop.integer_value as u32);
+                }
+                seen.push(SeenSnap {
+                    core_type: rep.event_core_type,
+                    name,
+                    created_id: rep.created_target_id,
+                    index_prop,
+                });
+            }
+        }
+        let drive_fn = spy.inner.drive.expect("drive fn");
+        let code = unsafe { drive_fn(spy.inner.context, round.cast(), writer.cast()) };
+        if code == 0 {
+            NuxStatus::Ok
+        } else {
+            NuxStatus::RuntimeError
+        }
+    }
+
+    unsafe extern "C" fn spy_release(ctx: *mut c_void) {
+        let spy = unsafe { Box::from_raw(ctx.cast::<SpyDriver>()) };
+        if let Some(release_fn) = spy.inner.release {
+            unsafe { release_fn(spy.inner.context) };
+        }
+    }
+
+    let seen = Rc::new(RefCell::new(Vec::<SeenSnap>::new()));
+    let spy_ptr = Box::into_raw(Box::new(SpyDriver {
+        inner: machine_driver,
+        seen: Rc::clone(&seen),
+    }));
+
+    let callbacks = NuxRenderCallbacks::default();
+    let mut file: *mut NuxFile = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_file_new_empty(390.0, 844.0, &callbacks, &mut file) },
+        NuxStatus::Ok
+    );
+    let mut inst: *mut NuxArtboardInstance = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_artboard_instance_new(file, 0, &mut inst) },
+        NuxStatus::Ok
+    );
+    let mut player: *mut NuxPlayer = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_new_default(inst, &mut player) },
+        NuxStatus::Ok
+    );
+    assert_eq!(
+        unsafe { nux_player_enable_semantics(player) },
+        NuxStatus::Ok
+    );
+    let driver_table = NuxPlayerDriver {
+        struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriver>()).unwrap(),
+        context: spy_ptr.cast(),
+        drive: Some(spy_drive),
+        release: Some(spy_release),
+    };
+    assert_eq!(
+        unsafe { nux_player_driver_set(player, &driver_table) },
+        NuxStatus::Ok
+    );
+
+    let read_semantic_nodes = |player: *mut NuxPlayer, res: *const NuxPlayerStepResult| -> Vec<(String, f32, f32, f32, f32)> {
+        let mut sched = NuxPlayerSchedulingInfo::default();
+        assert_eq!(
+            unsafe { nux_player_step_result_scheduling(res, &mut sched) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_acknowledge_presented(player, sched.render_revision) },
+            NuxStatus::Ok
+        );
+        let mut snap: *mut NuxSemanticSnapshot = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_semantic_snapshot(player, &mut snap) },
+            NuxStatus::Ok
+        );
+        let mut info = NuxSemanticSnapshotInfo {
+            struct_size: u32::try_from(std::mem::size_of::<NuxSemanticSnapshotInfo>()).unwrap(),
+            render_revision: 0,
+            tree_version: 0,
+            node_count: 0,
+            scroll_region_count: 0,
+        };
+        assert_eq!(
+            unsafe { nux_semantic_snapshot_info(snap, &mut info) },
+            NuxStatus::Ok
+        );
+        let mut out = Vec::new();
+        for i in 0..info.node_count {
+            let mut node = NuxSemanticNodeView::default();
+            node.struct_size =
+                u32::try_from(std::mem::size_of::<NuxSemanticNodeView>()).unwrap();
+            assert_eq!(
+                unsafe { nux_semantic_snapshot_node(snap, i, &mut node) },
+                NuxStatus::Ok
+            );
+            if !node.label.data.is_null() && node.label.len > 0 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(node.label.data.cast::<u8>(), node.label.len)
+                };
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    out.push((s.to_owned(), node.min_x, node.min_y, node.max_x, node.max_y));
+                }
+            }
+        }
+        assert_eq!(unsafe { nux_semantic_snapshot_free(snap) }, NuxStatus::Ok);
+        out
+    };
+
+    // Initial mount step.
+    let mut res0: *mut NuxPlayerStepResult = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_step(player, &NuxPlayerStep::default(), &mut res0) },
+        NuxStatus::Ok
+    );
+    let nodes0 = read_semantic_nodes(player, res0);
+    assert!(
+        nodes0.iter().any(|(l, ..)| l == "idx=0 calls=0"),
+        "expected initial status idx=0 calls=0, got {nodes0:?}"
+    );
+    let lock_rect = nodes0
+        .iter()
+        .find(|(l, ..)| l == "Lock")
+        .map(|(_, x0, y0, x1, y1)| (*x0, *y0, *x1, *y1))
+        .expect("Lock button semantic node");
+    assert_eq!(unsafe { nux_player_step_result_free(res0) }, NuxStatus::Ok);
+
+    // Drag up inside the 166pt wheel (y: 130 -> 34, delta = -96pt = 3 rows) and release slowly.
+    let mut t = 0.016_f32;
+    let step_ptr = |player: *mut NuxPlayer, kind: u32, y: f32, ts: f32| -> *mut NuxPlayerStepResult {
+        let ev = NuxPlayerPointerEvent {
+            kind,
+            x: 195.0,
+            y,
+            pointer_id: 0,
+            timestamp_seconds: ts,
+        };
+        let mut res: *mut NuxPlayerStepResult = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_player_step(
+                    player,
+                    &NuxPlayerStep {
+                        elapsed_seconds: 0.016,
+                        pointers: &ev,
+                        pointer_count: 1,
+                        ..NuxPlayerStep::default()
+                    },
+                    &mut res,
+                )
+            },
+            NuxStatus::Ok
+        );
+        res
+    };
+
+    let r = step_ptr(player, NUX_PLAYER_POINTER_KIND_DOWN, 130.0, t);
+    assert_eq!(unsafe { nux_player_step_result_free(r) }, NuxStatus::Ok);
+    for i in 1..=10 {
+        t += 0.016;
+        let y = 130.0 - (i as f32) * 9.6;
+        let r = step_ptr(player, NUX_PLAYER_POINTER_KIND_MOVE, y, t);
+        assert_eq!(unsafe { nux_player_step_result_free(r) }, NuxStatus::Ok);
+    }
+    // Hold still to zero velocity before lift.
+    for _ in 0..8 {
+        t += 0.016;
+        let r = step_ptr(player, NUX_PLAYER_POINTER_KIND_MOVE, 34.0, t);
+        assert_eq!(unsafe { nux_player_step_result_free(r) }, NuxStatus::Ok);
+    }
+    t += 0.016;
+    let res_up = step_ptr(player, NUX_PLAYER_POINTER_KIND_UP, 34.0, t);
+
+    // Same-frame delivery: NuxPlayerDriver MUST have forwarded core_type 521 ("change")
+    // and updated Primer state immediately inside `res_up`!
+    let snaps = seen.borrow().clone();
+    assert_eq!(
+        snaps.len(),
+        1,
+        "expected exactly 1 ScrollSnap report forwarded through NuxPlayerDriver, got {snaps:?}"
+    );
+    assert_eq!(snaps[0].core_type, 521);
+    assert_eq!(snaps[0].name, "change");
+    assert!(snaps[0].created_id > 0);
+    let committed_idx = snaps[0].index_prop.expect("index property");
+    assert!(
+        (2..=4).contains(&committed_idx),
+        "expected snapped index near row 3, got {committed_idx}"
+    );
+    let nodes_after = read_semantic_nodes(player, res_up);
+    assert!(
+        nodes_after
+            .iter()
+            .any(|(l, ..)| l == &format!("idx={committed_idx} calls=1")),
+        "expected same-frame Primer state update to idx={committed_idx} calls=1, got {nodes_after:?}"
+    );
+    assert_eq!(unsafe { nux_player_step_result_free(res_up) }, NuxStatus::Ok);
+
+    // Settle spring frames and verify zero spurious feedback echoes!
+    for _ in 0..40 {
+        let mut r: *mut NuxPlayerStepResult = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_player_step(
+                    player,
+                    &NuxPlayerStep {
+                        elapsed_seconds: 0.016,
+                        ..NuxPlayerStep::default()
+                    },
+                    &mut r,
+                )
+            },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_player_step_result_free(r) }, NuxStatus::Ok);
+    }
+    assert_eq!(
+        seen.borrow().len(),
+        1,
+        "settling spring must not echo additional ScrollSnap reports"
+    );
+
+    // Tap "Lock" button so `set_idx` rejects subsequent snaps, then drag the wheel again.
+    // The driver MUST invoke `set_idx` (`calls=2`, `idx` unchanged) AND write back
+    // `PROP_SCROLL_TARGET_INDEX = committed_idx` so the wheel springs back cleanly!
+    let lx = (lock_rect.0 + lock_rect.2) * 0.5;
+    let ly = (lock_rect.1 + lock_rect.3) * 0.5;
+    t += 0.016;
+    let tap_evs = [
+        NuxPlayerPointerEvent {
+            kind: NUX_PLAYER_POINTER_KIND_DOWN,
+            x: lx,
+            y: ly,
+            pointer_id: 0,
+            timestamp_seconds: t,
+        },
+        NuxPlayerPointerEvent {
+            kind: NUX_PLAYER_POINTER_KIND_UP,
+            x: lx,
+            y: ly,
+            pointer_id: 0,
+            timestamp_seconds: t + 0.016,
+        },
+    ];
+    let mut res_tap: *mut NuxPlayerStepResult = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            nux_player_step(
+                player,
+                &NuxPlayerStep {
+                    elapsed_seconds: 0.016,
+                    pointers: tap_evs.as_ptr(),
+                    pointer_count: tap_evs.len(),
+                    ..NuxPlayerStep::default()
+                },
+                &mut res_tap,
+            )
+        },
+        NuxStatus::Ok
+    );
+    let mut tap_info = NuxPlayerStepInfo::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_info(res_tap, &mut tap_info) },
+        NuxStatus::Ok
+    );
+    let mut lock_created_id = 0u64;
+    for i in 0..tap_info.press_count {
+        let mut p = NuxPlayerPress {
+            struct_size: u32::try_from(std::mem::size_of::<NuxPlayerPress>()).unwrap(),
+            kind: 0,
+            object: nux_capi::NuxSceneCommandObject::default(),
+            has_text: false,
+            text: NuxStringView::default(),
+            path: ptr::null(),
+            path_len: 0,
+            row_keys: ptr::null(),
+            row_key_count: 0,
+            value: 0.0,
+        };
+        if unsafe { nux_player_step_result_press(res_tap, i, &mut p) } == NuxStatus::Ok {
+            lock_created_id = p.object.value;
+            break;
+        }
+    }
+    assert_eq!(unsafe { nux_player_step_result_free(res_tap) }, NuxStatus::Ok);
+    assert!(lock_created_id > 0, "expected Lock button tap press");
+    let lock_obj = NuxSceneObject {
+        struct_size: u32::try_from(std::mem::size_of::<NuxSceneObject>()).unwrap(),
+        local_id: 0,
+        path: ptr::null(),
+        path_len: 0,
+        row_keys: ptr::null(),
+        row_key_count: 0,
+        created_id: lock_created_id,
+        object_kind: 2,
+    };
+    assert_eq!(
+        unsafe {
+            nux_machine_scene_press(
+                session,
+                journey,
+                instance,
+                (&raw const lock_obj).cast(),
+                2_000,
+            )
+        },
+        NUX_MACHINE_OK
+    );
+
+    // Drag up another 3 rows while locked -> `set_idx` rejects (keeps `idx == committed_idx`, `calls=2`).
+    t += 0.032;
+    let r = step_ptr(player, NUX_PLAYER_POINTER_KIND_DOWN, 130.0, t);
+    assert_eq!(unsafe { nux_player_step_result_free(r) }, NuxStatus::Ok);
+    for i in 1..=10 {
+        t += 0.016;
+        let y = 130.0 - (i as f32) * 9.6;
+        let r = step_ptr(player, NUX_PLAYER_POINTER_KIND_MOVE, y, t);
+        assert_eq!(unsafe { nux_player_step_result_free(r) }, NuxStatus::Ok);
+    }
+    for _ in 0..8 {
+        t += 0.016;
+        let r = step_ptr(player, NUX_PLAYER_POINTER_KIND_MOVE, 34.0, t);
+        assert_eq!(unsafe { nux_player_step_result_free(r) }, NuxStatus::Ok);
+    }
+    t += 0.016;
+    let res_reject = step_ptr(player, NUX_PLAYER_POINTER_KIND_UP, 34.0, t);
+    let nodes_reject = read_semantic_nodes(player, res_reject);
+    assert!(
+        nodes_reject
+            .iter()
+            .any(|(l, ..)| l == &format!("idx={committed_idx} calls=2")),
+        "expected rejected snap to keep idx={committed_idx} with calls=2, got {nodes_reject:?}"
+    );
+    assert_eq!(unsafe { nux_player_step_result_free(res_reject) }, NuxStatus::Ok);
+
+    // Settle the write-back animation and verify no spurious feedback snap fires!
+    let snaps_before_settle = seen.borrow().len();
+    for _ in 0..40 {
+        let mut r: *mut NuxPlayerStepResult = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_player_step(
+                    player,
+                    &NuxPlayerStep {
+                        elapsed_seconds: 0.016,
+                        ..NuxPlayerStep::default()
+                    },
+                    &mut r,
+                )
+            },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_player_step_result_free(r) }, NuxStatus::Ok);
+    }
+    assert_eq!(
+        seen.borrow().len(),
+        snaps_before_settle,
+        "write-back settle must not echo another ScrollSnap report"
+    );
+
+    assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+    assert_eq!(unsafe { nux_machine_session_free(session) }, NUX_MACHINE_OK);
+    assert_eq!(unsafe { nux_artboard_instance_free(inst) }, NuxStatus::Ok);
+    assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+}

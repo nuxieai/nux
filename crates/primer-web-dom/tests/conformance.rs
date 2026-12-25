@@ -4239,4 +4239,36 @@ component Home
         "expected controlled scroll sync + echo guard in module_js:\n{}",
         bundle.module_js
     );
+    // P1 #2: deferred initial mount via requestAnimationFrame / cancelAnimationFrame when disconnected or unmeasured.
+    assert!(
+        bundle.module_js.contains("el.isConnected")
+            && bundle.module_js.contains("requestAnimationFrame")
+            && bundle.module_js.contains("cancelAnimationFrame"),
+        "expected rAF deferred mount guard in module_js:\n{}",
+        bundle.module_js
+    );
+    // P1 #3: getBoundingClientRect() relative geometry instead of offsetParent-dependent offsetLeft/offsetTop.
+    assert!(
+        bundle.module_js.contains("getBoundingClientRect()")
+            && !bundle.module_js.contains("offsetLeft")
+            && !bundle.module_js.contains("offsetTop"),
+        "expected getBoundingClientRect() stop calculation without offsetLeft/offsetTop:\n{}",
+        bundle.module_js
+    );
+    // P1 #4: window-level pointerup/pointercancel listeners so releasing outside el never locks _dragging.
+    assert!(
+        bundle.module_js.contains("window.addEventListener(\"pointerup\", _up)")
+            && bundle.module_js.contains("window.addEventListener(\"pointercancel\", _up)")
+            && bundle.module_js.contains("window.removeEventListener(\"pointerup\", _up)")
+            && bundle.module_js.contains("window.removeEventListener(\"pointercancel\", _up)"),
+        "expected window pointerup/pointercancel registration & cleanup:\n{}",
+        bundle.module_js
+    );
+    // P2 #9: mid-drag and programmatic smooth-scroll suppression + clearTimeout inside _commit.
+    assert!(
+        bundle.module_js.contains("clearTimeout(_timer); if (_dragging) return; if (_prog)")
+            && bundle.module_js.contains("el.addEventListener(\"wheel\", _wheel"),
+        "expected _dragging + _prog suppression and clearTimeout in _commit:\n{}",
+        bundle.module_js
+    );
 }

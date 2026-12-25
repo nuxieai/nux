@@ -4454,6 +4454,9 @@ impl Scene {
             self.revision = self.revision.saturating_add(1);
         }
         let mut outcome = self.input.pointer_cancel(&mut self.scrolls);
+        if self.scrolls.latch_pending_snaps(&self.tree, &self.layout) {
+            self.drain_scroll_snaps_into_pending();
+        }
         if let Some(mut pd) = outcome.presentation_drag {
             pd.object = self.object_ref_for_node(pd.node);
             outcome.presentation_drag = Some(pd);
@@ -4501,6 +4504,9 @@ impl Scene {
         let mut outcome = self
             .input
             .pointer_cancel_with_id(&mut self.scrolls, Some(pointer_id));
+        if self.scrolls.latch_pending_snaps(&self.tree, &self.layout) {
+            self.drain_scroll_snaps_into_pending();
+        }
         if let Some(mut pd) = outcome.presentation_drag {
             pd.object = self.object_ref_for_node(pd.node);
             outcome.presentation_drag = Some(pd);
@@ -19124,6 +19130,218 @@ mod tests {
         assert!(
             (list_scene.scrolls.scroll(lsid).expect("s").offset_y - 350.0).abs() < 0.5,
             "expected scroll-to to settle at 350.0"
+        );
+    }
+
+    #[test]
+    fn snapped_scroll_cancel_clear_snap_delayed_mount_and_wheel_idle_snap() {
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_SCROLL_OFFSET_X, PROP_SCROLL_PHYSICS_TYPE, PROP_SCROLL_SNAP,
+            PROP_SCROLL_SNAP_MODE, PROP_SCROLL_TARGET_INDEX, PROP_SCROLL_TO,
+            TYPE_SCROLL_CONSTRAINT,
+        };
+
+        // --- 1. [P1 #5] Pointer cancel latches snap spring instead of stranding halfway ---
+        let mut scene = Scene::with_size(300.0, 200.0);
+        scene.set_scroll_platform(crate::scroll::ScrollPlatform::Ios);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 3)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::DISPLAY, 4)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 7)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 2, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 7)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 2, 100.0)
+            .create(5, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(5), PROP_DRAG_DIRECTION, 0)
+            .set_unsigned(ObjectRef::Id(5), PROP_SCROLL_PHYSICS_TYPE, 0)
+            .set_bool(ObjectRef::Id(5), PROP_SCROLL_SNAP, true)
+            .set_unsigned(ObjectRef::Id(5), PROP_SCROLL_SNAP_MODE, 1)
+            .create(6, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(3)), None)
+            .create(7, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(6)), None)
+            .set_unsigned(ObjectRef::Id(7), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(7), css_keys::FLEX_DIRECTION, 0)
+            .set_unsigned(ObjectRef::Id(7), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(7), css_keys::WIDTH_KIND + 1, 900.0)
+            .set_unsigned(ObjectRef::Id(7), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(7), css_keys::HEIGHT_KIND + 1, 200.0);
+        let mut prev_c = None;
+        for i in 0..3u64 {
+            let bid = 10 + i * 2;
+            b.create(bid, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(6)), prev_c)
+                .create(bid + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(bid)), None)
+                .set_unsigned(ObjectRef::Id(bid + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(bid + 1), css_keys::WIDTH_KIND + 1, 300.0)
+                .set_unsigned(ObjectRef::Id(bid + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(bid + 1), css_keys::HEIGHT_KIND + 1, 200.0)
+                .set_number(ObjectRef::Id(bid + 1), css_keys::FLEX_SHRINK, 0.0);
+            prev_c = Some(ObjectRef::Id(bid));
+        }
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.step(0.0);
+        let content_node = scene.resolve_ref(ObjectRef::Id(3)).expect("content");
+        let sid = scene.scrolls.scroll_for_node(content_node).expect("sid");
+
+        // Drag 190pt left (past 50% of 300pt) then cancel pointer -> must snap cleanly to page 1 (300.0), NOT strand at ~180!
+        scene.pointer_down_with_id(250.0, 100.0, 0);
+        for i in 1..=10 {
+            scene.pointer_move_with_id(250.0 - (i as f32) * 19.0, 100.0, 0.016, 0);
+        }
+        scene.pointer_cancel_with_id(0);
+        let rep_cancel = scene.step(0.016);
+        assert_eq!(rep_cancel.scroll_snaps.len(), 1, "pointer cancel must emit ScrollSnapReport for nearest page");
+        assert_eq!(rep_cancel.scroll_snaps[0].index, 1);
+        for _ in 0..80 {
+            scene.step(0.016);
+        }
+        let after_cancel_x = scene.scrolls.scroll(sid).expect("s").offset_x;
+        assert!(
+            (after_cancel_x - 300.0).abs() < 0.5,
+            "expected cancel to settle cleanly on page 1 (300.0), got {after_cancel_x}"
+        );
+
+        // --- 2. [P1 #6] Positioning paths clear active snap_spring so stale springs never yank back ---
+        // Launch a snap spring toward page 2 (600.0), then write PROP_SCROLL_OFFSET_X = 0.0 mid-flight.
+        scene.pointer_down_with_id(250.0, 100.0, 0);
+        for i in 1..=8 {
+            scene.pointer_move_with_id(250.0 - (i as f32) * 24.0, 100.0, 0.016, 0);
+        }
+        scene.pointer_up_with_id(58.0, 100.0, 0);
+        assert!(
+            scene.scrolls.scroll(sid).expect("s").snap_spring_x.is_some(),
+            "expected in-flight snap_spring_x"
+        );
+        let mut reset_b = NxcbBuilder::new();
+        reset_b.set_number(ObjectRef::Id(5), PROP_SCROLL_OFFSET_X, 0.0);
+        scene.apply_command_buffer(&reset_b.finish()).expect("offset reset");
+        assert!(
+            scene.scrolls.scroll(sid).expect("s").snap_spring_x.is_none(),
+            "PROP_SCROLL_OFFSET_X must clear active snap_spring_x"
+        );
+        for _ in 0..40 {
+            scene.step(0.016);
+        }
+        assert!(
+            scene.scrolls.scroll(sid).expect("s").offset_x.abs() < 0.5,
+            "stale snap spring must not yank scroller back after PROP_SCROLL_OFFSET_X=0"
+        );
+
+        // --- 3. [P2 #10] Mouse wheel / trackpad scroll snaps after 120ms idle & emits ScrollSnapReport ---
+        assert!(scene.scroll_wheel(150.0, 100.0, 210.0, 0.0));
+        let mid_wheel = scene.step(0.05);
+        assert!(mid_wheel.owes_time, "wheel idle debounce timer must owe time");
+        assert!(mid_wheel.scroll_snaps.is_empty(), "must not snap before idle debounce elapses");
+        let after_idle = scene.step(0.08);
+        assert_eq!(after_idle.scroll_snaps.len(), 1, "wheel idle expiry must emit ScrollSnapReport");
+        assert_eq!(after_idle.scroll_snaps[0].index, 1);
+        for _ in 0..80 {
+            scene.step(0.016);
+        }
+        let after_wheel_x = scene.scrolls.scroll(sid).expect("s").offset_x;
+        assert!(
+            (after_wheel_x - 300.0).abs() < 0.5,
+            "wheel scroll must snap cleanly onto page 1 (300.0), got {after_wheel_x}"
+        );
+
+        // --- 4. [P2 #7] Initial index= retained when PROP_SCROLL_TARGET_INDEX precedes PROP_SCROLL_SNAP_MODE or <for> children mount late ---
+        let mut late_scene = Scene::with_size(300.0, 200.0);
+        let mut lb = NxcbBuilder::new();
+        lb.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 3)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::DISPLAY, 4)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 7)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 2, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 7)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 2, 100.0)
+            .create(5, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(5), PROP_DRAG_DIRECTION, 0)
+            // Write TARGET_INDEX *before* SNAP_MODE and before any children exist!
+            .set_number(ObjectRef::Id(5), PROP_SCROLL_TARGET_INDEX, 2.0)
+            .create(6, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(3)), None)
+            .create(7, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(6)), None)
+            .set_unsigned(ObjectRef::Id(7), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(7), css_keys::FLEX_DIRECTION, 0)
+            .set_unsigned(ObjectRef::Id(7), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(7), css_keys::HEIGHT_KIND + 1, 200.0);
+        late_scene.apply_command_buffer(&lb.finish()).expect("frame 0 empty");
+        late_scene.step(0.0);
+        // Frame 1: set SNAP_MODE = Page, still empty children.
+        let mut lb1 = NxcbBuilder::new();
+        lb1.set_bool(ObjectRef::Id(5), PROP_SCROLL_SNAP, true)
+            .set_unsigned(ObjectRef::Id(5), PROP_SCROLL_SNAP_MODE, 1);
+        late_scene.apply_command_buffer(&lb1.finish()).expect("frame 1 mode");
+        late_scene.step(0.016);
+        // Frame 2: dynamic `<for>` children mount -> initial index=2 must jump immediately to 600.0!
+        let mut lb2 = NxcbBuilder::new();
+        lb2.set_unsigned(ObjectRef::Id(7), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(7), css_keys::WIDTH_KIND + 1, 900.0);
+        let mut prev_l = None;
+        for i in 0..3u64 {
+            let bid = 20 + i * 2;
+            lb2.create(bid, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(6)), prev_l)
+                .create(bid + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(bid)), None)
+                .set_unsigned(ObjectRef::Id(bid + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(bid + 1), css_keys::WIDTH_KIND + 1, 300.0)
+                .set_unsigned(ObjectRef::Id(bid + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(bid + 1), css_keys::HEIGHT_KIND + 1, 200.0)
+                .set_number(ObjectRef::Id(bid + 1), css_keys::FLEX_SHRINK, 0.0);
+            prev_l = Some(ObjectRef::Id(bid));
+        }
+        late_scene.apply_command_buffer(&lb2.finish()).expect("frame 2 children");
+        let rep2 = late_scene.step(0.016);
+        assert!(rep2.scroll_snaps.is_empty(), "delayed initial mount must not emit spurious snap report");
+        let lnode = late_scene.resolve_ref(ObjectRef::Id(3)).expect("lnode");
+        let lsid = late_scene.scrolls.scroll_for_node(lnode).expect("lsid");
+        let landed = late_scene.scrolls.scroll(lsid).expect("s").offset_x;
+        assert!(
+            (landed - 600.0).abs() < 0.5,
+            "expected delayed initial index=2 to jump to x=600.0 once children mounted, got {landed}"
+        );
+
+        // Also verify delayed `PROP_SCROLL_TO` on empty list waits for content mount.
+        let mut late_list = Scene::with_size(300.0, 200.0);
+        let mut ll0 = NxcbBuilder::new();
+        ll0.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+            .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+            .set_number(ObjectRef::Id(3), PROP_SCROLL_TO, 240.0);
+        late_list.apply_command_buffer(&ll0.finish()).expect("empty list");
+        late_list.step(0.0);
+        let mut ll1 = NxcbBuilder::new();
+        ll1.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 800.0);
+        late_list.apply_command_buffer(&ll1.finish()).expect("populate list");
+        late_list.step(0.016);
+        let lln = late_list.resolve_ref(ObjectRef::Id(1)).expect("lln");
+        let lls = late_list.scrolls.scroll_for_node(lln).expect("lls");
+        let ll_y = late_list.scrolls.scroll(lls).expect("s").offset_y;
+        assert!(
+            (ll_y - 240.0).abs() < 0.5,
+            "expected delayed initial scroll-to=240 to apply once content mounted, got {ll_y}"
         );
     }
 

@@ -4213,6 +4213,53 @@ pub fn surface_scroll_snap_heard(
     scroll_snap_lookup(plan, view, root_component, instance, &[], created_id, index)
 }
 
+/// After stepping a snapped `<scroll>`'s `change(number)` handler (or when an
+/// uncontrolled swipe lands on a read-only controlled `index=` scroller), check
+/// whether Primer's live `index=` binding differs from `reported_index`. When
+/// Primer rejected or redirected the index without changing state from its
+/// pre-step value, the machine emits no dirty write; this returns an explicit
+/// `PROP_SCROLL_TARGET_INDEX` write-back targeting the scroll's `ScrollConstraint`
+/// so the engine springs back to Primer's authoritative index.
+pub fn surface_scroll_snap_writeback(
+    plan: &Plan,
+    view: &View,
+    root_component: ComponentId,
+    instance: Instance,
+    report: &PressReport<'_>,
+    reported_index: u32,
+) -> Option<nux_machine::Write> {
+    if !report.path.is_empty() {
+        return None;
+    }
+    let PressTarget::Created(created_id) = report.target else {
+        return None;
+    };
+    let (machine_path, component, object, constraint_created_id) =
+        find_created_scroll_constraint(plan, view, root_component, instance, &[], created_id)?;
+    let t = plan.tables();
+    let (comp, state, _) = component_state_at(plan, view, root_component, instance, &machine_path)?;
+    if comp != component {
+        return None;
+    }
+    let Some(Value::Number(n)) = written_binding(t, component, state, object, words::SCROLL_INDEX) else {
+        return None;
+    };
+    let raw = n.get();
+    if !raw.is_finite() {
+        return None;
+    }
+    let authoritative = raw.max(0.0).round() as u32;
+    if authoritative == reported_index {
+        return None;
+    }
+    Some(nux_machine::Write::SetId {
+        at: Vec::new(),
+        id: constraint_created_id,
+        property: primer_plan::property::app_keys::PROP_SCROLL_TARGET_INDEX,
+        value: nux_machine::CommandValue::Number(authoritative as f32),
+    })
+}
+
 fn scroll_snap_lookup(
     plan: &Plan,
     view: &View,
@@ -4222,8 +4269,8 @@ fn scroll_snap_lookup(
     created_id: u64,
     index: u32,
 ) -> Result<EventKind, Uncarried> {
-    let Some((path, component, object)) =
-        find_created_object_or_element(plan, view, root_component, instance, artboard_steps, created_id)
+    let Some((path, component, object, _constraint_created_id)) =
+        find_created_scroll_constraint(plan, view, root_component, instance, artboard_steps, created_id)
     else {
         return Err(Uncarried::NoHandler { listener_target: 0, event: words::CHANGE.to_owned() });
     };
@@ -4962,21 +5009,140 @@ fn find_created_field_in(
     Some((found.machine_path.clone(), found.component, found.object, found.ids))
 }
 
-/// Finds the live command-created object `created_id` inside `instance`'s
-/// `InstanceView` beneath `artboard_steps` (the machine path of the artboard
-/// the engine reported the press from), returning its full machine path,
-/// owning component, and plan `ObjectId`.
-fn find_created_object_or_element(
+const SCROLL_CONSTRAINT_CORE_TYPE: u16 = 521;
+
+/// Finds a live command-created `<scroll>` element matching `created_id`
+/// (either its viewport root or any inner object such as its `ScrollConstraint`),
+/// verifying the element owns a `ScrollConstraint` (`kind == 521`) and returning
+/// `(machine_path, component, viewport_object_id, scroll_constraint_created_id)`.
+fn find_created_scroll_constraint(
     plan: &Plan,
     view: &View,
     root_component: ComponentId,
     instance: Instance,
     artboard_steps: &[Step],
     created_id: u64,
-) -> Option<(Vec<Step>, ComponentId, ObjectId)> {
-    find_created_object_inner(plan, view, root_component, instance, artboard_steps, created_id, true)
+) -> Option<(Vec<Step>, ComponentId, ObjectId, u64)> {
+    let instance_view = view.instances.iter().find(|one| one.instance == instance)?;
+    if artboard_steps.is_empty()
+        && let Some(state) = instance_view.state.as_ref()
+        && let Some((object, constraint_id)) = created_scroll_in_state(plan, root_component, state, created_id)
+    {
+        return Some((Vec::new(), root_component, object, constraint_id));
+    }
+    let t = plan.tables();
+    let mut nodes: Vec<Option<(ComponentId, Option<(ComponentId, Option<u32>)>, Vec<Step>)>> =
+        Vec::with_capacity(instance_view.nested.len());
+    for nested in &instance_view.nested {
+        let parent_info = match nested.parent {
+            None => Some((root_component, None, Vec::new())),
+            Some(index) => nodes.get(index as usize).and_then(Clone::clone),
+        };
+        let Some((_parent_component, parent_slot, mut path)) = parent_info else {
+            nodes.push(None);
+            continue;
+        };
+        let Some(region) = t.regions.get(nested.step.region.index()) else {
+            nodes.push(None);
+            continue;
+        };
+        let (component, my_slot) = if region.kind == RegionKind::Children {
+            let Some((slot_comp, caller)) = parent_slot else {
+                nodes.push(None);
+                continue;
+            };
+            let next_slot = caller.and_then(|c| nodes.get(c as usize).and_then(|n| n.as_ref()).and_then(|(_, s, _)| *s));
+            (slot_comp, next_slot)
+        } else {
+            let arm_pos = match nested.step.key {
+                Key::Arm(arm) => arm,
+                Key::Row(_) => 0,
+            };
+            let arm_row = region.arms.nth(arm_pos).and_then(|arm| t.arms.get(arm.index()));
+            let component = arm_row.and_then(|arm| match arm.shows {
+                Shows::Component { component, .. } => Some(component),
+                Shows::Object(_) => None,
+            });
+            let Some(component) = component else {
+                nodes.push(None);
+                continue;
+            };
+            let next_slot = arm_row.and_then(|arm| arm.slot).map(|fill| (fill.component, nested.parent));
+            (component, next_slot)
+        };
+        path.push(nested.step.clone());
+        if path.starts_with(artboard_steps)
+            && let Some((object, constraint_id)) = created_scroll_in_state(plan, component, &nested.state, created_id)
+        {
+            return Some((path, component, object, constraint_id));
+        }
+        nodes.push(Some((component, my_slot, path)));
+    }
+    None
 }
 
+fn created_scroll_in_state(
+    plan: &Plan,
+    component: ComponentId,
+    state: &ComponentView,
+    created_id: u64,
+) -> Option<(ObjectId, u64)> {
+    let t = plan.tables();
+    let check_element = |base: u64, before: u64, objects: &[primer_plan::ElementObjectRow], offset: u64| -> Option<(ObjectId, u64)> {
+        let len = u64::try_from(objects.len()).ok()?;
+        let pos = offset.checked_sub(before)?;
+        if pos >= len {
+            return None;
+        }
+        let constraint_pos = objects.iter().position(|o| o.kind == SCROLL_CONSTRAINT_CORE_TYPE)?;
+        let root_obj = objects.first().and_then(|o| o.object)?;
+        let constraint_id = base.checked_add(before)?.checked_add(u64::try_from(constraint_pos).ok()?)?;
+        Some((root_obj, constraint_id))
+    };
+    if let Some(base) = state.made_with
+        && let Some(offset) = created_id.checked_sub(base)
+        && offset < plan.instance_size(component)
+    {
+        for &element in plan.instance_content(component) {
+            let before = plan.instance_place(element)?;
+            let objects = t.element_objects_of(element)?;
+            if let Some(found) = check_element(base, before, objects, offset) {
+                return Some(found);
+            }
+        }
+    }
+    let regions = t.regions_of(component)?;
+    for (k, region) in regions.iter().enumerate() {
+        let Some(arm_pos) = state.showing.get(k).copied().flatten() else {
+            continue;
+        };
+        let Some(base) = state.made.get(k).copied().flatten() else {
+            continue;
+        };
+        let Some(arm) = region.arms.nth(arm_pos) else {
+            continue;
+        };
+        let Some(offset) = created_id.checked_sub(base) else {
+            continue;
+        };
+        if offset >= plan.content_size(arm) {
+            continue;
+        }
+        for &element in plan.arm_content(arm) {
+            let (_, before) = plan.element_place(element)?;
+            let objects = t.element_objects_of(element)?;
+            if let Some(found) = check_element(base, before, objects, offset) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Finds the live command-created object `created_id` inside `instance`'s
+/// `InstanceView` beneath `artboard_steps` (the machine path of the artboard
+/// the engine reported the press from), returning its full machine path,
+/// owning component, and plan `ObjectId`.
 fn find_created_object(
     plan: &Plan,
     view: &View,
