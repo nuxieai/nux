@@ -4983,7 +4983,7 @@ impl<'a> Checker<'a> {
         if calls.is_empty() {
             return Arc::from([]);
         }
-        let mut visiting: Vec<String> = Vec::new();
+        let mut visiting: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut visited: HashSet<String> = HashSet::new();
         let mut emitted: Vec<String> = Vec::new();
         for call in self.meter.each(calls) {
@@ -5007,7 +5007,7 @@ impl<'a> Checker<'a> {
         caller_file: usize,
         span: Span,
         path: &str,
-        visiting: &mut Vec<String>,
+        visiting: &mut std::collections::HashSet<String>,
         visited: &mut HashSet<String>,
         emitted: &mut Vec<String>,
     ) {
@@ -5015,7 +5015,12 @@ impl<'a> Checker<'a> {
         if self.meter.out() {
             return;
         }
-        if visited.contains(path) || visiting.iter().any(|p| p == path) {
+        if visiting.contains(path) {
+            let message = format!("cyclic `require(\"{path}\")` dependency in audio processor scripts");
+            self.refuse(caller_file, span, ids::CANVAS_SHADER_PATH, message, ids::CANVAS_SHADER_PATH.remedy());
+            return;
+        }
+        if visited.contains(path) {
             return;
         }
         let Some(&proc_file) = self.script_files.get(path) else {
@@ -5062,15 +5067,15 @@ impl<'a> Checker<'a> {
         if !self.count_shown_asset_bytes(caller_file, span, path, proc_bytes) {
             return;
         }
-        visiting.push(path.to_owned());
+        visiting.insert(path.to_owned());
         let (requires, computed_requires) = crate::luau::read_audio_processor_requires(proc_text, self.meter);
         if self.meter.out() {
-            visiting.pop();
+            visiting.remove(path);
             return;
         }
-        for req_span in computed_requires {
+        for req_span in self.meter.each(&computed_requires) {
             let message = "this `require(...)` call in an audio processor does not pass a plain quoted `.luau` script path".to_owned();
-            self.refuse(proc_file, req_span, ids::CANVAS_SHADER_PATH, message, ids::CANVAS_SHADER_PATH.remedy());
+            self.refuse(proc_file, *req_span, ids::CANVAS_SHADER_PATH, message, ids::CANVAS_SHADER_PATH.remedy());
         }
         for req in self.meter.each(&requires) {
             self.resolve_audio_processor_script(
@@ -5082,11 +5087,11 @@ impl<'a> Checker<'a> {
                 emitted,
             );
             if self.meter.out() {
-                visiting.pop();
+                visiting.remove(path);
                 return;
             }
         }
-        visiting.pop();
+        visiting.remove(path);
         if visited.insert(path.to_owned()) {
             emitted.push(path.to_owned());
         }

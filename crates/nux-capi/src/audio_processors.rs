@@ -5,6 +5,7 @@
 //! `AudioWorklet`) alongside direct `nux_player_audio_processor_*` helpers
 //! for main-thread configuration and deterministic offline rendering.
 
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
 use std::sync::Arc;
@@ -37,7 +38,12 @@ fn render_interleaved_checked(
     channels: u32,
     sample_rate: u32,
 ) -> u32 {
-    if out.is_null() || frames == 0 || channels == 0 || channels > MAX_AUDIO_CHANNELS || sample_rate == 0
+    if out.is_null()
+        || !out.is_aligned()
+        || frames == 0
+        || channels == 0
+        || channels > MAX_AUDIO_CHANNELS
+        || sample_rate == 0
     {
         return 0;
     }
@@ -56,8 +62,8 @@ fn render_interleaved_checked(
     if byte_len > (isize::MAX as usize) {
         return 0;
     }
-    // SAFETY: caller contract guarantees `out` points to at least
-    // `frames * channels` writable `f32` samples for the duration of the call.
+    // SAFETY: `out` is non-null, aligned for `f32`, and caller contract
+    // guarantees at least `frames * channels` writable `f32` samples.
     let buf = unsafe { slice::from_raw_parts_mut(out, sample_count) };
     let written = mixer.render_interleaved(buf, frames_usize, channels_usize, sample_rate);
     u32::try_from(written).unwrap_or(0)
@@ -71,6 +77,7 @@ fn render_planar_checked(
     sample_rate: u32,
 ) -> u32 {
     if channels_out.is_null()
+        || !channels_out.is_aligned()
         || channel_count == 0
         || channel_count > MAX_AUDIO_CHANNELS
         || frames == 0
@@ -90,14 +97,16 @@ fn render_planar_checked(
     if byte_len > (isize::MAX as usize) {
         return 0;
     }
-    // SAFETY: caller guarantees `channels_out` holds `channel_count` pointers.
+    // SAFETY: `channels_out` is non-null, aligned for `*mut f32`, and caller
+    // guarantees `channel_count` pointers.
     let ptrs = unsafe { slice::from_raw_parts(channels_out, ch_count) };
-    // Reject null or overlapping channel buffers before constructing `&mut [f32]`
-    // slices so a malformed host call cannot trigger mutable aliasing UB.
+    // Reject null, misaligned, or overlapping channel buffers before
+    // constructing `&mut [f32]` slices so a malformed host call cannot trigger
+    // alignment or mutable aliasing UB.
     let mut ranges: [(usize, usize); MAX_AUDIO_CHANNELS as usize] =
         [(0, 0); MAX_AUDIO_CHANNELS as usize];
     for (idx, &ch_ptr) in ptrs.iter().enumerate() {
-        if ch_ptr.is_null() {
+        if ch_ptr.is_null() || !ch_ptr.is_aligned() {
             return 0;
         }
         let start = ch_ptr as usize;
@@ -113,12 +122,20 @@ fn render_planar_checked(
             *slot = (start, end);
         }
     }
-    let mut slices: Vec<&mut [f32]> = Vec::with_capacity(ch_count);
-    for &ch_ptr in ptrs {
-        // SAFETY: non-null, disjoint across all channels, and bounded by `isize::MAX`.
-        slices.push(unsafe { slice::from_raw_parts_mut(ch_ptr, frames_usize) });
+    // Build the `&mut [&mut [f32]]` slice table on the stack with zero heap
+    // allocation so hard real-time OS audio callbacks never touch the allocator.
+    let mut slices: [MaybeUninit<&mut [f32]>; MAX_AUDIO_CHANNELS as usize] =
+        [const { MaybeUninit::uninit() }; MAX_AUDIO_CHANNELS as usize];
+    for (slot, &ch_ptr) in slices.iter_mut().take(ch_count).zip(ptrs.iter()) {
+        // SAFETY: non-null, aligned for `f32`, disjoint across all channels,
+        // and bounded by `isize::MAX`.
+        slot.write(unsafe { slice::from_raw_parts_mut(ch_ptr, frames_usize) });
     }
-    let written = mixer.render_planar(&mut slices, frames_usize, sample_rate);
+    // SAFETY: indices `0..ch_count` were just initialized above, and
+    // `MaybeUninit<&mut [f32]>` has identical layout to `&mut [f32]`.
+    let initialized =
+        unsafe { slice::from_raw_parts_mut(slices.as_mut_ptr().cast::<&mut [f32]>(), ch_count) };
+    let written = mixer.render_planar(initialized, frames_usize, sample_rate);
     u32::try_from(written).unwrap_or(0)
 }
 
@@ -130,11 +147,16 @@ pub unsafe extern "C" fn nux_player_audio_processor_mixer_retain(
     player: *const NuxPlayer,
     out_mixer: *mut *const NuxAudioMixer,
 ) -> NuxStatus {
+    if out_mixer.is_null() {
+        return NuxStatus::NullArgument;
+    }
+    if !out_mixer.is_aligned() {
+        return NuxStatus::InvalidArgument;
+    }
+    // Zero out-parameter BEFORE entering `ffi_guard` so even a `ReentrantCall`
+    // short-circuit never leaves caller storage uninitialized.
+    unsafe { *out_mixer = ptr::null() };
     ffi_guard(NuxStatus::RuntimeError, || {
-        if out_mixer.is_null() {
-            return NuxStatus::NullArgument;
-        }
-        unsafe { *out_mixer = ptr::null() };
         let _call = match enter_handle(player, HandleKind::Player) {
             Ok(guard) => guard,
             Err(status) => return status,

@@ -55,6 +55,10 @@ pub struct BytecodeModuleSummary {
     /// Scene3D-exclusive global (`Quat` or `Mesh3D`) in its straight-line entry
     /// block before any branch or call (proving `<canvas>` VM load would fail).
     pub main_requires_scene3d_at_load: bool,
+    /// True iff the main prototype constructs a table (`NEWTABLE`/`DUPTABLE`)
+    /// and does not exclusively return a closure at its `RETURN` sites (e.g.
+    /// audio processor tables or utility modules).
+    pub main_may_return_table: bool,
     /// True iff any table template key or typed instruction operand reads a
     /// `CONSTANT_IMPORT` whose type/non-nil validity depends on the runtime
     /// environment (e.g. `math.pi` in `ADDK`).
@@ -212,6 +216,8 @@ fn validate_summary_inner(
         budget.reserve_vec::<bool>(cursor, proto_count, "proto summary table")?;
     let (mut proto_requires_scene3d, _proto_scene3d_bytes) =
         budget.reserve_vec::<bool>(cursor, proto_count, "proto globals table")?;
+    let (mut proto_may_return_table, _proto_table_bytes) =
+        budget.reserve_vec::<bool>(cursor, proto_count, "proto table return table")?;
     let mut references_scene3d_globals = false;
     let mut has_env_dependent_constants = false;
     for proto_index in 0..proto_count {
@@ -228,6 +234,7 @@ fn validate_summary_inner(
         proto_nups.push(info.nups);
         proto_pure_closure.push(info.returns_pure_closure);
         proto_requires_scene3d.push(info.requires_scene3d_at_load);
+        proto_may_return_table.push(info.may_return_table);
         references_scene3d_globals |= info.references_scene3d_globals;
         has_env_dependent_constants |= info.has_env_dependent_constants;
         estimated_load_heap_bytes =
@@ -260,6 +267,10 @@ fn validate_summary_inner(
             .get(main_id)
             .copied()
             .unwrap_or(false),
+        main_may_return_table: proto_may_return_table
+            .get(main_id)
+            .copied()
+            .unwrap_or(false),
         has_env_dependent_constants,
         estimated_load_heap_bytes,
     })
@@ -270,6 +281,7 @@ struct ValidatedProtoInfo {
     returns_pure_closure: bool,
     references_scene3d_globals: bool,
     requires_scene3d_at_load: bool,
+    may_return_table: bool,
     has_env_dependent_constants: bool,
     estimated_load_heap_bytes: usize,
 }
@@ -395,6 +407,7 @@ fn validate_proto(
         is_pure_closure_return(&code, max_stack_size, &constants, &child_nups);
     let requires_scene3d_at_load =
         references_scene3d_globals && proto_unconditionally_requires_scene3d(&code, &constants);
+    let may_return_table = proto_may_return_table(&code, num_params);
 
     drop(child_nups);
     budget.release(child_nups_bytes);
@@ -477,9 +490,130 @@ fn validate_proto(
         returns_pure_closure,
         references_scene3d_globals,
         requires_scene3d_at_load,
+        may_return_table,
         has_env_dependent_constants,
         estimated_load_heap_bytes,
     })
+}
+
+fn proto_may_return_table(code: &[u32], num_params: u8) -> bool {
+    #[inline]
+    fn set_bit(bits: &mut [u64; 4], reg: u8) {
+        let word = usize::from(reg >> 6);
+        let bit = u32::from(reg & 63);
+        if let Some(slot) = bits.get_mut(word) {
+            *slot |= 1u64 << bit;
+        }
+    }
+    #[inline]
+    fn has_bit(bits: &[u64; 4], reg: u8) -> bool {
+        let word = usize::from(reg >> 6);
+        let bit = u32::from(reg & 63);
+        bits.get(word).is_some_and(|w| (*w & (1u64 << bit)) != 0)
+    }
+
+    // Track registers that are ONLY ever written by NEWCLOSURE/DUPCLOSURE
+    // (never by params, CALL results, or other ops). Any `RETURN R, 2` of such
+    // a register unconditionally returns a closure regardless of control flow.
+    let mut closure_written = [0u64; 4];
+    let mut non_closure_written = [0u64; 4];
+    for p in 0..num_params {
+        set_bit(&mut non_closure_written, p);
+    }
+    let mut saw_table_or_call = false;
+    let mut saw_return = false;
+    let mut pc = 0usize;
+    while let Some(&insn) = code.get(pc) {
+        let o = insn_op(insn);
+        let a = insn_a(insn);
+        let next = pc.saturating_add(if op::has_aux(o) { 2 } else { 1 });
+        match o {
+            op::NEWCLOSURE | op::DUPCLOSURE => {
+                set_bit(&mut closure_written, a);
+            }
+            op::NEWTABLE | op::DUPTABLE => {
+                saw_table_or_call = true;
+                set_bit(&mut non_closure_written, a);
+            }
+            op::CALL => {
+                saw_table_or_call = true;
+                let c = insn_c(insn);
+                let end = if c == 0 {
+                    u8::MAX
+                } else {
+                    a.saturating_add(c.saturating_sub(2))
+                };
+                for reg in a..=end {
+                    set_bit(&mut non_closure_written, reg);
+                }
+            }
+            op::RETURN => {
+                saw_return = true;
+            }
+            op::CAPTURE
+            | op::NOP
+            | op::BREAK
+            | op::PREPVARARGS
+            | op::COVERAGE
+            | op::CLOSEUPVALS
+            | op::SETUPVAL
+            | op::SETGLOBAL
+            | op::SETTABLE
+            | op::SETTABLEKS
+            | op::SETTABLEN
+            | op::SETLIST
+            | op::JUMP
+            | op::JUMPBACK
+            | op::JUMPIF
+            | op::JUMPIFNOT
+            | op::JUMPIFEQ
+            | op::JUMPIFLE
+            | op::JUMPIFLT
+            | op::JUMPIFNOTEQ
+            | op::JUMPIFNOTLE
+            | op::JUMPIFNOTLT
+            | op::JUMPX
+            | op::JUMPXEQKNIL
+            | op::JUMPXEQKB
+            | op::JUMPXEQKN
+            | op::JUMPXEQKS => {}
+            op::GETVARARGS => {
+                let b = insn_b(insn);
+                let end = if b == 0 {
+                    u8::MAX
+                } else {
+                    a.saturating_add(b.saturating_sub(2))
+                };
+                for reg in a..=end {
+                    set_bit(&mut non_closure_written, reg);
+                }
+            }
+            _ => {
+                set_bit(&mut non_closure_written, a);
+            }
+        }
+        pc = next;
+    }
+    if !saw_table_or_call || !saw_return {
+        return false;
+    }
+    // Check whether EVERY `RETURN` returns a single definitely-closure register.
+    let mut pc = 0usize;
+    while let Some(&insn) = code.get(pc) {
+        let o = insn_op(insn);
+        let next = pc.saturating_add(if op::has_aux(o) { 2 } else { 1 });
+        if o == op::RETURN {
+            let a = insn_a(insn);
+            let b = insn_b(insn);
+            let is_pure_closure_ret =
+                b == 2 && has_bit(&closure_written, a) && !has_bit(&non_closure_written, a);
+            if !is_pure_closure_ret {
+                return true;
+            }
+        }
+        pc = next;
+    }
+    false
 }
 
 fn proto_unconditionally_requires_scene3d(code: &[u32], constants: &[ConstantKind]) -> bool {

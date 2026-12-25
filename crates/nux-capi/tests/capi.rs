@@ -4082,3 +4082,89 @@ fn c_api_audio_processor_renders_interleaved_planar_offline_and_concurrently_on_
         "deterministic offline PCM render must be bit-identical across runs"
     );
 }
+
+#[test]
+fn c_api_audio_mixer_rejects_misaligned_pointers_and_renders_large_blocks() {
+    use nux_capi::*;
+    use std::ptr;
+
+    let file = new_empty_file();
+    let mut artboard: *mut NuxArtboardInstance = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_artboard_instance_new(file, 0, &mut artboard) },
+        NuxStatus::Ok
+    );
+    let mut player: *mut NuxPlayer = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_new_static(artboard, &mut player) },
+        NuxStatus::Ok
+    );
+
+    // 1. Misaligned `out_mixer` must return InvalidArgument without UB.
+    let mut raw_ptr_buf = [0u8; 32];
+    let misaligned_out_mixer =
+        unsafe { raw_ptr_buf.as_mut_ptr().add(1) }.cast::<*const NuxAudioMixer>();
+    assert_eq!(
+        unsafe { nux_player_audio_processor_mixer_retain(player, misaligned_out_mixer) },
+        NuxStatus::InvalidArgument
+    );
+
+    let mut mixer: *const NuxAudioMixer = ptr::null();
+    assert_eq!(
+        unsafe { nux_player_audio_processor_mixer_retain(player, &mut mixer) },
+        NuxStatus::Ok
+    );
+    assert!(!mixer.is_null());
+
+    // 2. Misaligned `*mut f32` for interleaved render must return 0 without UB.
+    let mut raw_f32_buf = [0u8; 64];
+    let misaligned_f32 = unsafe { raw_f32_buf.as_mut_ptr().add(1) }.cast::<f32>();
+    assert_eq!(
+        unsafe { nux_audio_mixer_render_interleaved(mixer, misaligned_f32, 4, 2, 48_000) },
+        0
+    );
+    assert_eq!(
+        unsafe {
+            nux_player_audio_processor_render_interleaved(player, misaligned_f32, 4, 2, 48_000)
+        },
+        0
+    );
+
+    // 3. Misaligned `channels_out` array pointer AND misaligned channel element pointer
+    //    must both return 0 without UB.
+    let misaligned_ch_array = unsafe { raw_ptr_buf.as_mut_ptr().add(1) }.cast::<*mut f32>();
+    assert_eq!(
+        unsafe { nux_audio_mixer_render_planar(mixer, misaligned_ch_array, 2, 4, 48_000) },
+        0
+    );
+    let mut aligned_ch = [0.0f32; 8];
+    let mut bad_ptrs = [aligned_ch.as_mut_ptr(), misaligned_f32];
+    assert_eq!(
+        unsafe { nux_audio_mixer_render_planar(mixer, bad_ptrs.as_mut_ptr(), 2, 4, 48_000) },
+        0
+    );
+
+    // 4. Large 4096-frame interleaved & planar pulls work cleanly in chunks.
+    let mut big_interleaved = vec![1.0f32; 4096 * 2];
+    assert_eq!(
+        unsafe {
+            nux_audio_mixer_render_interleaved(mixer, big_interleaved.as_mut_ptr(), 4096, 2, 48_000)
+        },
+        4096
+    );
+    assert!(big_interleaved.iter().all(|&s| s == 0.0));
+    let mut big_l = vec![1.0f32; 4096];
+    let mut big_r = vec![1.0f32; 4096];
+    let mut big_ptrs = [big_l.as_mut_ptr(), big_r.as_mut_ptr()];
+    assert_eq!(
+        unsafe { nux_audio_mixer_render_planar(mixer, big_ptrs.as_mut_ptr(), 2, 4096, 48_000) },
+        4096
+    );
+    assert!(big_l.iter().all(|&s| s == 0.0));
+    assert!(big_r.iter().all(|&s| s == 0.0));
+
+    assert_eq!(unsafe { nux_audio_mixer_release(mixer) }, NuxStatus::Ok);
+    assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+    assert_eq!(unsafe { nux_artboard_instance_free(artboard) }, NuxStatus::Ok);
+    assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+}

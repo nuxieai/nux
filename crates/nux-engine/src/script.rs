@@ -1066,6 +1066,17 @@ impl ScriptTable {
         }
     }
 
+    /// Retire every live script instance immediately (dropping external
+    /// instances and stopping their audio processors and haptics).
+    pub fn retire_all(&mut self) {
+        let count = self.scripts.len();
+        for idx in 0..count {
+            if let Ok(raw) = u32::try_from(idx) {
+                self.retire_script(ScriptId(raw));
+            }
+        }
+    }
+
     pub fn alloc_event_slot(&mut self, owner: ScriptId) -> u32 {
         let slot = ScriptEventSlotEntry {
             alive: true,

@@ -3418,24 +3418,32 @@ impl ScriptVm {
         lua_audio_processors::set_hard_blocks(&self.lua, blocks);
     }
 
-    /// Configure the process-wide offline processor mode. Values of zero are
-    /// clamped to one. Both enabling and disabling reset the offline clock.
-    pub fn set_audio_render_offline(enabled: bool, format: AudioProcessorFormat) {
-        luau_audio_processor_engine::set_render_offline(enabled, format);
+    /// Configure this VM's deterministic offline processor mode. Values of zero
+    /// are clamped to one. Both enabling and disabling reset this VM's offline clock.
+    pub fn set_audio_render_offline(&self, enabled: bool, format: AudioProcessorFormat) {
+        self.audio_processor_mixer().set_offline(enabled, format);
     }
 
-    pub fn audio_render_offline() -> bool {
-        luau_audio_processor_engine::render_offline()
+    pub fn audio_render_offline(&self) -> bool {
+        self.audio_processor_mixer().is_offline()
     }
 
-    /// Publish the frame reached after the host has pulled every offline lane.
-    pub fn set_audio_offline_frame(frame: u64) {
-        luau_audio_processor_engine::set_offline_frame(frame);
+    /// Publish the frame reached after the host has pulled every offline lane on this VM.
+    pub fn set_audio_offline_frame(&self, frame: u64) {
+        self.audio_processor_mixer().set_offline_frame(frame);
     }
 
-    /// Return (frame, sample rate) only while process-wide offline rendering is enabled.
-    pub fn audio_offline_clock() -> Option<(u64, u32)> {
-        luau_audio_processor_engine::offline_clock()
+    /// Return (frame, sample rate) only while offline rendering is enabled on this VM.
+    pub fn audio_offline_clock(&self) -> Option<(u64, u32)> {
+        self.audio_processor_mixer().offline_clock()
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn set_audio_processor_modules(
+        &self,
+        modules: Rc<RefCell<BTreeMap<String, Arc<[u8]>>>>,
+    ) {
+        lua_audio_processors::set_shared_modules(&self.lua, modules);
     }
 
     /// Snapshot owned audio lanes for host inspection and offline rendering.

@@ -753,3 +753,116 @@ fn many_canvas_elements_share_one_shader_list_allocation() {
         );
     }
 }
+
+#[test]
+fn canvas_audio_processor_scanner_refuses_bare_empty_and_cyclic_requires_but_allows_diamond_dag() {
+    let main = shell("      canvas \"scripts/synth.luau\" width=120 height=80", "");
+
+    // 1. Bare `Audio.start ""` is refused at compile time.
+    let bare_empty_script = r#"
+type Inputs = {}
+return function(): Node<Inputs>
+  return {
+    init = function(self)
+      self.p = Audio.start ""
+      return true
+    end,
+    draw = function(self, _r) end,
+  }
+end
+"#;
+    let err = check_in(
+        &[("main.pr", &main), ("scripts/synth.luau", bare_empty_script)],
+        SHADERS,
+        &[],
+        "main",
+    )
+    .expect_err("bare Audio.start \"\" must be refused");
+    assert_eq!(
+        err.refusals.iter().map(|r| r.id).collect::<Vec<_>>(),
+        ["canvas.shader_path"],
+        "{err:#?}"
+    );
+    assert!(
+        err.refusals[0].message.contains("Audio.start"),
+        "expected Audio.start diagnostic, got: {:?}",
+        err.refusals[0].message
+    );
+
+    // 2. Cyclic `require(...)` inside audio processor scripts is refused at compile time.
+    let synth_cycle = r#"
+type Inputs = {}
+return function(): Node<Inputs>
+  return {
+    init = function(self)
+      self.p = Audio.start("audio/a.luau")
+      return true
+    end,
+    draw = function(self, _r) end,
+  }
+end
+"#;
+    let err = check_in(
+        &[
+            ("main.pr", &main),
+            ("scripts/synth.luau", synth_cycle),
+            ("audio/a.luau", "local b = require(\"audio/b.luau\")\nreturn { process = function() end }"),
+            ("audio/b.luau", "local a = require(\"audio/a.luau\")\nreturn { gain = 0.5 }"),
+        ],
+        SHADERS,
+        &[],
+        "main",
+    )
+    .expect_err("cyclic audio processor require must be refused");
+    assert_eq!(
+        err.refusals.iter().map(|r| r.id).collect::<Vec<_>>(),
+        ["canvas.shader_path"],
+        "{err:#?}"
+    );
+    assert!(
+        err.refusals[0].message.contains("cyclic `require"),
+        "expected cyclic require diagnostic, got: {:?}",
+        err.refusals[0].message
+    );
+
+    // 3. Diamond DAG (`proc -> left, right -> leaf`) compiles cleanly and bundles all scripts.
+    let synth_dag = r#"
+type Inputs = {}
+return function(): Node<Inputs>
+  return {
+    init = function(self)
+      self.p = Audio.start("audio/proc.luau")
+      return true
+    end,
+    draw = function(self, _r) end,
+  }
+end
+"#;
+    let (_, _, scene) = compile_with_scene_in(
+        &[
+            ("main.pr", &main),
+            ("scripts/synth.luau", synth_dag),
+            (
+                "audio/proc.luau",
+                "local l = require(\"audio/left.luau\")\nlocal r = require(\"audio/right.luau\")\nreturn { process = function() return l.v + r.v end }",
+            ),
+            ("audio/left.luau", "local leaf = require(\"audio/leaf.luau\")\nreturn { v = leaf.v }"),
+            ("audio/right.luau", "local leaf = require(\"audio/leaf.luau\")\nreturn { v = leaf.v }"),
+            ("audio/leaf.luau", "return { v = 0.25 }"),
+        ],
+        SHADERS,
+        &[],
+        "main",
+        &HEADER,
+    )
+    .expect("diamond DAG audio processor requires must compile cleanly");
+    for expected in ["audio/proc.luau", "audio/left.luau", "audio/right.luau", "audio/leaf.luau"] {
+        assert!(
+            scene
+                .assets
+                .contains(&SceneAsset::Script { path: expected.to_owned() }),
+            "expected bundled script asset {expected} in {:?}",
+            scene.assets
+        );
+    }
+}

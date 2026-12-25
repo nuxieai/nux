@@ -489,18 +489,24 @@ pub(crate) fn read_audio_processor_requires(
                                 computed.push(span);
                             }
                         }
-                        i = close.saturating_add(1);
+                        // Advance past `(` (not `close`) so nested `require(...)`
+                        // expressions inside arguments are still scanned.
+                        i = call_idx.saturating_add(1);
                         continue;
                     }
                     if meter.out() {
                         return (Vec::new(), Vec::new());
                     }
                 }
-                Some(Tok { kind: TokKind::String(path), start, end }) if !path.is_empty() => {
-                    requires.push(AssetCall {
-                        path: path.clone(),
-                        span: lines.span(source, *start, *end),
-                    });
+                Some(Tok { kind: TokKind::String(path), start, end }) => {
+                    if path.is_empty() {
+                        computed.push(lines.span(source, *start, *end));
+                    } else {
+                        requires.push(AssetCall {
+                            path: path.clone(),
+                            span: lines.span(source, *start, *end),
+                        });
+                    }
                     i = call_idx.saturating_add(1);
                     continue;
                 }
@@ -563,18 +569,24 @@ fn scan_audio_processor_starts(
                                 computed.push(span);
                             }
                         }
-                        i = close.saturating_add(1);
+                        // Advance past `(` (not `close`) so nested `Audio.start(...)`
+                        // calls inside the options argument are still scanned.
+                        i = call_idx.saturating_add(1);
                         continue;
                     }
                     if meter.out() {
                         return (Vec::new(), Vec::new());
                     }
                 }
-                Some(Tok { kind: TokKind::String(path), start, end }) if !path.is_empty() => {
-                    calls.push(AssetCall {
-                        path: path.clone(),
-                        span: lines.span(source, *start, *end),
-                    });
+                Some(Tok { kind: TokKind::String(path), start, end }) => {
+                    if path.is_empty() {
+                        computed.push(lines.span(source, *start, *end));
+                    } else {
+                        calls.push(AssetCall {
+                            path: path.clone(),
+                            span: lines.span(source, *start, *end),
+                        });
+                    }
                     i = call_idx.saturating_add(1);
                     continue;
                 }
@@ -6601,5 +6613,68 @@ return {
         let req_paths: Vec<&str> = reqs.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(req_paths, vec!["audio/dsp.luau", "audio/env.luau"]);
         assert_eq!(computed_reqs.len(), 1, "expected 1 computed require span");
+
+        // Bare empty-string calls `Audio.start ""` and `require ""` are rejected
+        // consistently with `Audio.start("")` / `require("")`.
+        let bare_empty = read(
+            r#"
+type Inputs = {}
+return function(): Node<Inputs>
+    return {
+        init = function(self)
+            self.bad = Audio.start ""
+            return true
+        end,
+        draw = function(self, _r) end,
+    }
+end
+"#,
+            &Meter::new(500_000),
+        );
+        assert!(
+            bare_empty
+                .problems
+                .iter()
+                .any(|p| matches!(p, ScriptProblem::ComputedAudioProcessor { .. })),
+            "bare Audio.start \"\" must be rejected: {:?}",
+            bare_empty.problems
+        );
+
+        let (empty_req_paths, empty_req_computed) =
+            read_audio_processor_requires("local x = require \"\"\nreturn {}", &Meter::new(500_000));
+        assert!(empty_req_paths.is_empty());
+        assert_eq!(empty_req_computed.len(), 1, "bare require \"\" must be rejected");
+
+        // Nested Audio.start / require inside call arguments must both be scanned.
+        let nested_canvas = read(
+            r#"
+type Inputs = {}
+return function(): Node<Inputs>
+    return {
+        init = function(self)
+            self.outer = Audio.start("audio/outer.luau", { inner = Audio.start("audio/inner.luau") })
+            return true
+        end,
+        draw = function(self, _r) end,
+    }
+end
+"#,
+            &Meter::new(500_000),
+        );
+        assert!(nested_canvas.problems.is_empty(), "{:?}", nested_canvas.problems);
+        assert_eq!(
+            nested_canvas.unique_audio_processors.as_ref(),
+            &["audio/outer.luau".to_owned(), "audio/inner.luau".to_owned()]
+        );
+
+        let (nested_reqs, nested_computed) = read_audio_processor_requires(
+            r#"local a = require("audio/a.luau", require("audio/b.luau")) return {}"#,
+            &Meter::new(500_000),
+        );
+        // Outer `require` has extra args (flagged as computed), AND advancing past `(`
+        // rather than `close` ensures inner `require("audio/b.luau")` is still discovered.
+        assert_eq!(nested_computed.len(), 1);
+        let nested_paths: Vec<&str> = nested_reqs.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(nested_paths, vec!["audio/b.luau"]);
     }
 }
