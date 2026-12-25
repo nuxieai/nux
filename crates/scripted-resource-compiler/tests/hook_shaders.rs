@@ -1519,23 +1519,37 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
             .any(|w| w == b"return nux_noise3d(vec3<f32>(p, 0.0))"),
         "nux_noise2d must not delegate to 8-corner 3D nux_noise3d"
     );
-    // Verify nux_grad2(h, px, py) is algebraically bit-exact with nux_grad3(h, vec3(px, py, 0.0))
-    // for all 16 hash buckets and arbitrary coordinates.
-    let grad3_z0 = |h_in: u32, px: f32, py: f32| -> f32 {
+    // Verify nux_grad2(h, px, py) and 4-corner nux_noise2d(p) are algebraically bit-exact
+    // with the full 3D nux_grad3(h, [px, py, 0.0]) and 8-corner nux_noise3d([p.x, p.y, 0.0]).
+    let nux_rotl = |x: u32, k: u32| -> u32 { x.rotate_left(k) };
+    let nux_hash = |x: u32, y: u32, z: u32| -> u32 {
+        let mut a: u32 = 0xdead_beefu32.wrapping_add(13).wrapping_add(x);
+        let mut b: u32 = 0xdead_beefu32.wrapping_add(13).wrapping_add(y);
+        let mut c: u32 = 0xdead_beefu32.wrapping_add(13).wrapping_add(z);
+        c = (c ^ b).wrapping_sub(nux_rotl(b, 14));
+        a = (a ^ c).wrapping_sub(nux_rotl(c, 11));
+        b = (b ^ a).wrapping_sub(nux_rotl(a, 25));
+        c = (c ^ b).wrapping_sub(nux_rotl(b, 16));
+        a = (a ^ c).wrapping_sub(nux_rotl(c, 4));
+        b = (b ^ a).wrapping_sub(nux_rotl(a, 14));
+        c = (c ^ b).wrapping_sub(nux_rotl(b, 24));
+        c
+    };
+    let nux_grad3 = |h_in: u32, p: [f32; 3]| -> f32 {
         let h = h_in & 15;
-        let u = if h < 8 { px } else { py };
+        let u = if h < 8 { p[0] } else { p[1] };
         let v = if h < 4 {
-            py
+            p[1]
         } else if h == 12 || h == 14 {
-            px
+            p[0]
         } else {
-            0.0
+            p[2]
         };
         let su = if (h & 1) != 0 { -u } else { u };
         let sv = if (h & 2) != 0 { -v } else { v };
         su + sv
     };
-    let grad2 = |h_in: u32, px: f32, py: f32| -> f32 {
+    let nux_grad2 = |h_in: u32, px: f32, py: f32| -> f32 {
         let h = h_in & 15;
         let u = if h < 8 { px } else { py };
         let v = if h < 4 {
@@ -1550,12 +1564,81 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         su + sv
     };
     for h in 0..32u32 {
-        for &(px, py) in &[(0.0, 0.0), (0.37, -0.81), (-0.99, 0.12), (1.0, -1.0)] {
+        for &(px, py) in &[(0.0f32, 0.0f32), (0.37, -0.81), (-0.99, 0.12), (1.0, -1.0)] {
             assert_eq!(
-                grad2(h, px, py).to_bits(),
-                grad3_z0(h, px, py).to_bits(),
-                "mismatch at h={h} ({px}, {py})"
+                nux_grad2(h, px, py).to_bits(),
+                nux_grad3(h, [px, py, 0.0]).to_bits(),
+                "grad mismatch at h={h} ({px}, {py})"
             );
         }
+    }
+    let mix = |a: f32, b: f32, t: f32| -> f32 { a + (b - a) * t };
+    let nux_noise3d = |p: [f32; 3]| -> f32 {
+        let cell = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
+        let f = [
+            p[0] - p[0].floor(),
+            p[1] - p[1].floor(),
+            p[2] - p[2].floor(),
+        ];
+        let quintic = |v: f32| v * v * v * (v * (v * 6.0 - 15.0) + 10.0);
+        let t = [quintic(f[0]), quintic(f[1]), quintic(f[2])];
+        let (x0, x1) = (cell[0] as u32, cell[0].wrapping_add(1) as u32);
+        let (y0, y1) = (cell[1] as u32, cell[1].wrapping_add(1) as u32);
+        let (z0, z1) = (cell[2] as u32, cell[2].wrapping_add(1) as u32);
+        let c00 = mix(
+            nux_grad3(nux_hash(x0, y0, z0), f),
+            nux_grad3(nux_hash(x1, y0, z0), [f[0] - 1.0, f[1], f[2]]),
+            t[0],
+        );
+        let c10 = mix(
+            nux_grad3(nux_hash(x0, y1, z0), [f[0], f[1] - 1.0, f[2]]),
+            nux_grad3(nux_hash(x1, y1, z0), [f[0] - 1.0, f[1] - 1.0, f[2]]),
+            t[0],
+        );
+        let c0 = mix(c00, c10, t[1]);
+        let c01 = mix(
+            nux_grad3(nux_hash(x0, y0, z1), [f[0], f[1], f[2] - 1.0]),
+            nux_grad3(nux_hash(x1, y0, z1), [f[0] - 1.0, f[1], f[2] - 1.0]),
+            t[0],
+        );
+        let c11 = mix(
+            nux_grad3(nux_hash(x0, y1, z1), [f[0], f[1] - 1.0, f[2] - 1.0]),
+            nux_grad3(nux_hash(x1, y1, z1), [f[0] - 1.0, f[1] - 1.0, f[2] - 1.0]),
+            t[0],
+        );
+        let c1 = mix(c01, c11, t[1]);
+        0.982 * mix(c0, c1, t[2])
+    };
+    let nux_noise2d = |p: [f32; 2]| -> f32 {
+        let cell = [p[0].floor() as i32, p[1].floor() as i32];
+        let f = [p[0] - p[0].floor(), p[1] - p[1].floor()];
+        let quintic = |v: f32| v * v * v * (v * (v * 6.0 - 15.0) + 10.0);
+        let t = [quintic(f[0]), quintic(f[1])];
+        let (x0, x1) = (cell[0] as u32, cell[0].wrapping_add(1) as u32);
+        let (y0, y1) = (cell[1] as u32, cell[1].wrapping_add(1) as u32);
+        let c00 = mix(
+            nux_grad2(nux_hash(x0, y0, 0), f[0], f[1]),
+            nux_grad2(nux_hash(x1, y0, 0), f[0] - 1.0, f[1]),
+            t[0],
+        );
+        let c10 = mix(
+            nux_grad2(nux_hash(x0, y1, 0), f[0], f[1] - 1.0),
+            nux_grad2(nux_hash(x1, y1, 0), f[0] - 1.0, f[1] - 1.0),
+            t[0],
+        );
+        0.982 * mix(c00, c10, t[1])
+    };
+    for &(px, py) in &[
+        (0.0f32, 0.0f32),
+        (0.37, -0.81),
+        (-3.25, 7.91),
+        (12.5, -19.25),
+        (0.5, 0.5),
+    ] {
+        assert_eq!(
+            nux_noise2d([px, py]).to_bits(),
+            nux_noise3d([px, py, 0.0]).to_bits(),
+            "noise2d vs noise3d(z=0) mismatch at ({px}, {py})"
+        );
     }
 }
