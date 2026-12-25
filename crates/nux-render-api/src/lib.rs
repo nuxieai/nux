@@ -3223,6 +3223,10 @@ impl<F> PersistentFactory<F> {
         self.access.factory.borrow()
     }
 
+    pub fn try_borrow(&self) -> Result<Ref<'_, F>, core::cell::BorrowError> {
+        self.access.factory.try_borrow()
+    }
+
     pub fn borrow_mut(&self) -> RefMut<'_, F> {
         self.access.factory.borrow_mut()
     }

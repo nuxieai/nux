@@ -820,14 +820,21 @@ impl<'a> AppleMetalFrameSink<'a> {
 
 impl Drop for AppleMetalFrameSink<'_> {
     fn drop(&mut self) {
-        self.end_ore_frame();
+        if self.ore_frame_open {
+            self.ore_frame_open = false;
+            if let Ok(native) = self.native.try_borrow() {
+                native.end_batch_ore_frame();
+            }
+        }
         if let Ok(mut canvas) = self.canvas.try_borrow_mut() {
             let _ = canvas.take();
         }
         if let Ok(mut screen) = self.screen.try_borrow_mut() {
             let _ = screen.take();
         }
-        self.native.borrow().abort_frame_command_batch();
+        if let Ok(native) = self.native.try_borrow() {
+            native.abort_frame_command_batch();
+        }
     }
 }
 

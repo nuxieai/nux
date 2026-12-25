@@ -1637,8 +1637,8 @@ impl ContextMetal {
         // Gate CPU recording only when the in-flight frame ring is full so
         // fewer than `max_in_flight_frames` overlap asynchronously with the GPU
         // while keeping `BufferMetal` backing pools bounded.
-        self.m_pipelining.wait_for_slot();
         self.prune_retired_commands();
+        self.m_pipelining.wait_for_slot();
         *self.m_lastSubmission = None;
         self.m_external_command_buffer = false;
         *self.m_mtlCommandBuffer = self
@@ -1675,14 +1675,23 @@ impl ContextMetal {
                 return false;
             }
         }
+        if let Some(queue) = self.m_mtlQueue.as_ref() {
+            let cb_queue = command_buffer.commandQueue();
+            if Retained::as_ptr(&cb_queue) != Retained::as_ptr(queue) {
+                self.base.setLastError(
+                    "begin_frame_with_external_command_buffer: command buffer belongs to another MTLCommandQueue",
+                );
+                return false;
+            }
+        }
         if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
             self.base.setLastError(
                 "begin_frame_with_external_command_buffer: command buffer is not NotEnqueued",
             );
             return false;
         }
-        self.m_pipelining.wait_for_slot();
         self.prune_retired_commands();
+        self.m_pipelining.wait_for_slot();
         *self.m_lastSubmission = None;
         self.m_external_command_buffer = true;
         *self.m_mtlCommandBuffer = Some(command_buffer);
@@ -1723,12 +1732,14 @@ impl ContextMetal {
     }
 
     /// Finalizes ORE recording onto an external shared `MTLCommandBuffer` and
-    /// installs ORE's completion handler without calling `commit()`. The caller
-    /// must commit the command buffer so completion handlers and pipelining
-    /// slots retire.
+    /// installs ORE's completion handler without calling `commit()`. If the
+    /// active frame was opened via standalone `beginFrame()` (not external),
+    /// commits normally so standalone command buffers can never leak
+    /// uncommitted.
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn end_frame_external(&mut self) -> Option<MetalSubmissionCompletion> {
-        self.finish_frame_internal(false)
+        let should_commit = !self.m_external_command_buffer;
+        self.finish_frame_internal(should_commit)
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
@@ -1760,16 +1771,18 @@ impl ContextMetal {
             let submission_for_drop = submission.clone();
             let pipelining_for_handler = Arc::clone(&*self.m_pipelining);
             let pipelining_for_drop = Arc::clone(&*self.m_pipelining);
-            let in_flight_guard = Mutex::new(Some(self.m_pipelining.record_submitted(
-                finishedSerial,
-                Some(Box::new(move || {
-                    let message =
-                        "Metal command buffer completion handler dropped without invocation"
-                            .to_owned();
-                    pipelining_for_drop.record_error(message.clone());
-                    submission_for_drop.complete(Err(message));
-                })),
-            )));
+            let in_flight_guard =
+                Mutex::new(Some(self.m_pipelining.record_submitted_with_state(
+                    finishedSerial,
+                    commit,
+                    Some(Box::new(move || {
+                        let message =
+                            "Metal command buffer completion handler dropped without invocation"
+                                .to_owned();
+                        pipelining_for_drop.record_error(message.clone());
+                        submission_for_drop.complete(Err(message));
+                    })),
+                )));
 
             let completion = block2::RcBlock::new(
                 move |command_buffer: std::ptr::NonNull<
@@ -1811,9 +1824,12 @@ impl ContextMetal {
             }
             if commit {
                 command_buffer.commit();
+                self.m_inFlightCommands
+                    .push_back((finishedSerial, command_buffer));
+            } else {
+                self.m_pendingExternalCommands
+                    .push_back((finishedSerial, command_buffer));
             }
-            self.m_inFlightCommands
-                .push_back((finishedSerial, command_buffer));
             *self.m_lastSubmission = Some(submission.clone());
             Some(submission)
         } else {
@@ -3539,48 +3555,109 @@ fragment float4 fs_main(texture2d<float> tex [[texture(0)]], sampler samp [[samp
         let Some(mut context) = live_context() else {
             return;
         };
+        let device = context.device().expect("live Metal device");
         let queue = context
             .m_mtlQueue
             .as_ref()
             .expect("live Metal queue")
             .clone();
+        // Reject a command buffer allocated from a different queue on the same device (P3 #11).
+        let other_queue = device.newCommandQueue().expect("other queue");
+        let wrong_queue_cb = other_queue.commandBuffer().expect("wrong-queue cb");
+        assert!(
+            !context.begin_frame_with_external_command_buffer(
+                &FrameDescriptor::new(0, 1),
+                wrong_queue_cb,
+            ),
+            "external command buffer from another MTLCommandQueue must be rejected"
+        );
+
         let cb = queue.commandBuffer().expect("external command buffer");
         assert!(
             context
                 .begin_frame_with_external_command_buffer(&FrameDescriptor::new(0, 1), cb.clone())
         );
+        assert!(context.is_recording_external_command_buffer());
         let submission = context
             .end_frame_external()
             .expect("external ORE submission token");
-        // `end_frame_external` must NOT commit the caller's command buffer.
+        assert!(!context.is_recording_external_command_buffer());
+        // `end_frame_external` must NOT commit the caller's command buffer or
+        // count it as a committed in-flight submission until the caller commits.
         assert_eq!(cb.status(), MTLCommandBufferStatus::NotEnqueued);
-        assert_eq!(context.in_flight_frames(), 1);
+        assert_eq!(context.in_flight_frames(), 0);
+        assert_eq!(context.pending_external_frames(), 1);
         assert_eq!(context.completedSerial(), 0);
-        // Reject already-committed command buffers cleanly.
+
+        // `waitForGPU()` while the external CB is uncommitted must NOT commit
+        // `cb` behind the caller's back and must NOT deadlock!
+        context.waitForGPU();
+        assert_eq!(
+            cb.status(),
+            MTLCommandBufferStatus::NotEnqueued,
+            "waitForGPU must never commit an uncommitted external CB owned by the caller"
+        );
+
+        // Caller commits `cb` and notifies ORE; waitForGPU then drains cleanly.
         cb.commit();
+        context.notify_external_command_buffers_committed();
         assert_eq!(submission.wait(), Ok(()));
         context.waitForGPU();
         assert_eq!(context.completedSerial(), 1);
         assert_eq!(context.in_flight_frames(), 0);
+        assert_eq!(context.pending_external_frames(), 0);
         assert!(
             !context.begin_frame_with_external_command_buffer(&FrameDescriptor::new(0, 2), cb),
             "already-committed external command buffer must be rejected"
         );
+
+        // Calling `end_frame_external()` on a standalone `beginFrame()` commits
+        // normally instead of leaving an uncommitted zombie CB (P1 #3).
+        context.beginFrame(&FrameDescriptor::new(0, 2));
+        assert!(!context.is_recording_external_command_buffer());
+        let standalone = context
+            .end_frame_external()
+            .expect("standalone submission committed by end_frame_external");
+        assert_eq!(standalone.wait(), Ok(()));
+        context.waitForGPU();
+        assert_eq!(context.completedSerial(), 2);
+        assert_eq!(context.pending_external_frames(), 0);
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     #[test]
-    fn drop_and_wait_after_uncommitted_external_command_buffer_never_deadlock() {
-        // Case 1: `waitForGPU()` after `end_frame_external()` without caller commit.
+    fn uncommitted_external_cb_never_deadlocks_texture_upload_single_slot_or_drop() {
+        use crate::types::TextureDataDesc;
+
+        // Case 1: `max_in_flight == 1`: uncommitted external CB + standalone
+        // `beginFrame()` + `TextureMetal::upload()` must never self-deadlock (P0 #1).
         {
-            let Some(mut context) = live_context() else {
+            let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
                 return;
             };
-            let queue = context
-                .m_mtlQueue
-                .as_ref()
-                .expect("live Metal queue")
-                .clone();
+            let queue = device.newCommandQueue().expect("Metal queue");
+            let mut context = ContextMetal::MakeCheckedWithMaxInFlight(
+                Some(device),
+                Some(queue.clone()),
+                1,
+            )
+            .expect("single-slot ORE context");
+
+            let tex = context
+                .makeTexture(&TextureDesc {
+                    width: 2,
+                    height: 2,
+                    format: TextureFormat::rgba8unorm,
+                    r#type: TextureType::texture2D,
+                    renderTarget: false,
+                    numMipmaps: 1,
+                    sampleCount: 1,
+                    label: Some("external-cb-upload-fence"),
+                    ..TextureDesc::default()
+                })
+                .expect("mutable ORE texture");
+            let tex_metal = tex.downcast_ref::<TextureMetal>().expect("TextureMetal");
+
             let cb = queue.commandBuffer().expect("external command buffer");
             assert!(
                 context.begin_frame_with_external_command_buffer(
@@ -3588,15 +3665,51 @@ fragment float4 fs_main(texture2d<float> tex [[texture(0)]], sampler samp [[samp
                     cb.clone(),
                 )
             );
-            let submission = context.end_frame_external().expect("external submission");
+            tex_metal.markBound();
+            let ext_submission = context.end_frame_external().expect("external submission");
             assert_eq!(cb.status(), MTLCommandBufferStatus::NotEnqueued);
+
+            // Uploading to the bound texture BEFORE caller commits `cb` must not deadlock.
+            let pixels = [255_u8; 16];
+            tex_metal
+                .upload(&TextureDataDesc {
+                    data: Some(&pixels),
+                    dataSize: 16,
+                    bytesPerRow: 8,
+                    rowsPerImage: 2,
+                    mipLevel: 0,
+                    layer: 0,
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    width: 2,
+                    height: 2,
+                    depth: 1,
+                })
+                .expect("upload before external commit must not deadlock");
+
+            // Opening and completing a standalone frame with `max_in_flight == 1`
+            // while external CB is uncommitted must not deadlock `wait_for_slot` or `waitForGPU`.
+            context.beginFrame(&FrameDescriptor::new(0, 2));
+            let standalone = context
+                .end_frame_with_completion()
+                .expect("standalone frame");
+            assert_eq!(standalone.wait(), Ok(()));
             context.waitForGPU();
-            assert_eq!(submission.wait(), Ok(()));
-            assert_eq!(context.completedSerial(), 1);
+            assert_eq!(cb.status(), MTLCommandBufferStatus::NotEnqueued);
+
+            // Now commit the external CB and drain cleanly.
+            cb.commit();
+            context.notify_external_command_buffers_committed();
+            assert_eq!(ext_submission.wait(), Ok(()));
+            context.waitForGPU();
+            assert_eq!(context.completedSerial(), 2);
             assert_eq!(context.in_flight_frames(), 0);
+            assert_eq!(context.pending_external_frames(), 0);
         }
 
-        // Case 2: `drop()` after `end_frame_external()` without caller commit.
+        // Case 2: `drop()` with an orphaned uncommitted external CB commits and
+        // retires cleanly without deadlocking.
         {
             let Some(mut context) = live_context() else {
                 return;
