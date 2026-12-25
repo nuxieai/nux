@@ -532,6 +532,20 @@ typedef struct NuxAndroidVulkanRenderer NuxAndroidVulkanRenderer;
 typedef struct NuxArtboardInstance NuxArtboardInstance;
 
 /**
+ * Thread-safe, reference-counted handle to a player's Luau audio processor
+ * mixer.
+ *
+ * Retain once on the player's owner thread via
+ * [`nux_player_audio_processor_mixer_retain`], pass to the OS audio render
+ * callback thread (`AVAudioSourceNode` / `AudioTrack` / `AudioWorklet`), and
+ * release via [`nux_audio_mixer_release`] once the render callback is torn
+ * down. Rendering never acquires the main player lock and remains memory-safe
+ * even if `nux_player_free` runs concurrently on the main thread (stopped
+ * lanes emit clean silence).
+ */
+typedef struct NuxAudioMixer NuxAudioMixer;
+
+/**
  * Bounded, library-owned diagnostic/result storage.
  */
 typedef struct NuxCapiResult NuxCapiResult;
@@ -2517,6 +2531,50 @@ NuxStatus nux_artboard_instance_new_named_with_result(const struct NuxFile *file
                                                       struct NuxArtboardInstance **out_instance,
                                                       struct NuxCapiResult **out_result);
 
+/**
+ * Number of active or starting Luau audio processor lanes on `mixer`.
+ * Lock-free and real-time safe from any thread; hosts can idle their output
+ * audio graph when this returns `0`.
+ */
+uint32_t nux_audio_mixer_active_count(const struct NuxAudioMixer *mixer);
+
+/**
+ * Release one reference to a [`NuxAudioMixer`]. Null is a no-op. Safe from any
+ * thread (avoid calling on a hard real-time audio thread if it may be the
+ * final reference).
+ */
+NuxStatus nux_audio_mixer_release(const struct NuxAudioMixer *mixer);
+
+/**
+ * Pull interleaved `f32` PCM frames (`frames * channels` samples, clamped to
+ * `[-1.0, 1.0]` with non-finite values sanitized) from all active processor
+ * lanes on `mixer`. Real-time safe from any thread; never locks the player.
+ * Returns the number of frames written.
+ */
+uint32_t nux_audio_mixer_render_interleaved(const struct NuxAudioMixer *mixer,
+                                            float *out,
+                                            uint32_t frames,
+                                            uint32_t channels,
+                                            uint32_t sample_rate);
+
+/**
+ * Pull planar `f32` PCM frames (`channel_count` non-overlapping buffers of at
+ * least `frames` samples each) from all active processor lanes on `mixer`.
+ * Zero-copy friendly for CoreAudio `AVAudioSourceNode` and `AudioWorklet`.
+ * Real-time safe from any thread; never locks the player. Returns the number
+ * of frames written.
+ */
+uint32_t nux_audio_mixer_render_planar(const struct NuxAudioMixer *mixer,
+                                       float *const *channels_out,
+                                       uint32_t channel_count,
+                                       uint32_t frames,
+                                       uint32_t sample_rate);
+
+/**
+ * Add one reference to a live [`NuxAudioMixer`]. Safe from any thread.
+ */
+NuxStatus nux_audio_mixer_retain(const struct NuxAudioMixer *mixer);
+
 uint32_t nux_capi_abi_version(void);
 
 NuxStatus nux_capi_require_abi(uint32_t required_version);
@@ -2840,6 +2898,75 @@ NuxStatus nux_font_with_weight(const struct NuxFont *font,
  * render work.
  */
 NuxStatus nux_player_acknowledge_presented(struct NuxPlayer *player, uint64_t render_revision);
+
+/**
+ * Number of active or starting Luau audio processor lanes on `player`.
+ * Lock-free read of the player's immutable audio mixer (does not acquire the
+ * player mutex). For cross-thread audio callbacks that may race
+ * `nux_player_free`, retain a [`NuxAudioMixer`] via
+ * [`nux_player_audio_processor_mixer_retain`].
+ */
+uint32_t nux_player_audio_processor_active_count(const struct NuxPlayer *player);
+
+/**
+ * Configure the host output audio format used for subsequently started Luau
+ * audio processors on `player`. Must be called on the player's owner thread.
+ */
+NuxStatus nux_player_audio_processor_configure(struct NuxPlayer *player,
+                                               uint32_t sample_rate,
+                                               uint32_t channels,
+                                               uint32_t max_frames);
+
+/**
+ * Retain a thread-safe [`NuxAudioMixer`] handle for this player's Luau audio
+ * processors. Must be called on the player's owner thread. The caller owns one
+ * reference and must release it with [`nux_audio_mixer_release`].
+ */
+NuxStatus nux_player_audio_processor_mixer_retain(const struct NuxPlayer *player,
+                                                  const struct NuxAudioMixer **out_mixer);
+
+/**
+ * Pull interleaved `f32` PCM frames directly from `player`'s audio mixer
+ * without locking the player. For cross-thread audio callbacks that may race
+ * `nux_player_free`, prefer retaining a [`NuxAudioMixer`] via
+ * [`nux_player_audio_processor_mixer_retain`].
+ */
+uint32_t nux_player_audio_processor_render_interleaved(const struct NuxPlayer *player,
+                                                       float *out,
+                                                       uint32_t frames,
+                                                       uint32_t channels,
+                                                       uint32_t sample_rate);
+
+/**
+ * Pull planar `f32` PCM frames directly from `player`'s audio mixer without
+ * locking the player. For cross-thread audio callbacks that may race
+ * `nux_player_free`, prefer retaining a [`NuxAudioMixer`] via
+ * [`nux_player_audio_processor_mixer_retain`].
+ */
+uint32_t nux_player_audio_processor_render_planar(const struct NuxPlayer *player,
+                                                  float *const *channels_out,
+                                                  uint32_t channel_count,
+                                                  uint32_t frames,
+                                                  uint32_t sample_rate);
+
+/**
+ * Enable or disable deterministic offline audio processor rendering on
+ * `player` (used by headless preview/video renderers and tests). When
+ * `enabled` is `true`, `sample_rate`, `channels` (`1..=8`), and `max_frames`
+ * must be non-zero. Must be called on the player's owner thread.
+ */
+NuxStatus nux_player_audio_processor_set_offline(struct NuxPlayer *player,
+                                                 bool enabled,
+                                                 uint32_t sample_rate,
+                                                 uint32_t channels,
+                                                 uint32_t max_frames);
+
+/**
+ * Set the deterministic offline audio frame clock reported to `Audio.time()`
+ * and `Audio.timeFrame()` while offline mode is active. Must be called on the
+ * player's owner thread.
+ */
+NuxStatus nux_player_audio_processor_set_offline_frame(struct NuxPlayer *player, uint64_t frame);
 
 /**
  * Read the top expanded Screen's intrinsic content height in points at the

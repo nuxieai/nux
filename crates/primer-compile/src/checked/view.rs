@@ -941,6 +941,7 @@ pub struct CanvasInput {
 pub struct Canvas {
     pub script: String,
     pub shaders: Arc<[String]>,
+    pub audio_processors: Arc<[String]>,
     pub inputs: Vec<CanvasInput>,
     pub events: Vec<Scene3dEvent>,
     pub has_haptics: bool,
@@ -1159,6 +1160,7 @@ pub struct Scene3d {
     pub materials: Arc<[String]>,
     pub images: Vec<Picture>,
     pub audio: Arc<[String]>,
+    pub audio_processors: Arc<[String]>,
     pub paused: Option<Shown>,
     pub time_scale: Option<Shown>,
     pub environment: Option<Scene3dEnvironment>,

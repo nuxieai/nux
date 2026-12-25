@@ -70,10 +70,14 @@ pub(super) fn create_scripted_context(lua: &Lua, context: ScriptedContext) -> Re
 }
 
 #[derive(Clone, Default)]
-pub(super) struct ScriptedPropertyListenerOwner;
+pub(super) struct ScriptedPropertyListenerOwner {
+    pub(super) audio_processors: super::lua_audio_processors::ProcessorOwner,
+}
 
 impl ScriptedPropertyListenerOwner {
-    pub(super) fn dispose(&self) {}
+    pub(super) fn dispose(&self) {
+        self.audio_processors.dispose();
+    }
 }
 
 #[derive(Clone, Default)]
@@ -114,6 +118,15 @@ impl ScriptViewModelFrameContext {
             current_owner: Rc::clone(&self.current_owner),
             previous,
         }
+    }
+
+    pub(super) fn audio_processor_owner(
+        &self,
+    ) -> Option<super::lua_audio_processors::ProcessorOwner> {
+        self.current_owner
+            .try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|owner| owner.audio_processors.clone()))
     }
 }
 
@@ -167,7 +180,7 @@ impl ScriptedContext {
             pending_haptics: Rc::new(RefCell::new(Vec::new())),
             logical_size: Rc::new(Cell::new((0.0, 0.0))),
             gpu_canvas,
-            listener_owner: ScriptedPropertyListenerOwner,
+            listener_owner: ScriptedPropertyListenerOwner::default(),
         }
     }
 

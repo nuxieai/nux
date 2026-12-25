@@ -2908,7 +2908,7 @@ pub(crate) struct Checker<'a> {
     script_files: HashMap<&'a str, usize>,
     /// Analyzed Luau scripts, cached by file index so each script is read and
     /// its own problems reported at most once, shared across canvases by `Rc`.
-    analyzed_scripts: HashMap<usize, Option<std::rc::Rc<crate::luau::ScriptAnalysis>>>,
+    analyzed_scripts: HashMap<usize, Option<std::rc::Rc<view::CachedCanvasScript>>>,
     /// Analyzed Luau `scene3d` scripts and their validated static asset lists,
     /// cached by file index so each script is read and its problems reported at
     /// most once, shared across `scene3d` elements by `Rc`.

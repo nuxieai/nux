@@ -1444,3 +1444,309 @@ component Home
         "expected nested Badge's #e11d48 fill via Card's inner canvas Input<Component> on empty surface: {stream}"
     );
 }
+
+#[test]
+fn primer_singing_bowl_audio_processor_runs_in_canvas_and_scene3d_and_stops_on_unmount() {
+    const DSP_HELPER: &str = r#"
+local M = {}
+function M.soft(x: number): number
+    return x / (1 + math.abs(x))
+end
+return M
+"#;
+
+    // 15-line singing bowl processor using ergonomic auto-injected `input.controls`
+    // and `input.meter` channels plus a `require`'d DSP helper!
+    const SINGING_BOWL_PROCESSOR: &str = r#"
+local dsp = require("audio/dsp.luau")
+return {
+    init = function(self, sr, _maxFrames, ch, input)
+        self.sr, self.ch, self.phase = sr, ch, 0
+        self.freq = (input and input.freq) or 220
+        self.gain = (input and input.gain) or 0.45
+        self.controls = input and input.controls
+        self.meter = input and input.meter
+    end,
+    process = function(self, out, frames)
+        if self.controls then
+            while true do
+                local msg = self.controls:receive()
+                if msg == nil then break end
+                if msg.freq then self.freq = msg.freq end
+                if msg.gain then self.gain = msg.gain end
+            end
+        end
+        local step = (2 * math.pi * self.freq) / self.sr
+        local peak = 0
+        for i = 0, frames - 1 do
+            local s = dsp.soft(math.sin(self.phase) * self.gain)
+            self.phase = self.phase + step
+            if math.abs(s) > peak then peak = math.abs(s) end
+            for c = 0, self.ch - 1 do
+                buffer.writef32(out, (i * self.ch + c) * 4, s)
+            end
+        end
+        if self.meter then self.meter:publish({ peak = peak, freq = self.freq }) end
+    end,
+}
+"#;
+
+    const CANVAS_BOWL_SCRIPT: &str = r#"
+type Inputs = {
+    freq: Input<number>,
+}
+type Events = {
+    meter: Event<number>,
+}
+
+return function(): Node<Inputs, Events>
+    return {
+        freq = 220,
+        bowl = nil,
+        reported = false,
+        init = function(self)
+            self.bowl = Audio.start("audio/bowl.luau", { freq = self.freq, gain = 0.5 })
+            return true
+        end,
+        update = function(self)
+            if self.bowl then
+                self.bowl:send({ freq = self.freq })
+            end
+        end,
+        advance = function(self, _dt)
+            if self.bowl and not self.reported then
+                local m = self.bowl:latest()
+                if m ~= nil and m.peak > 0.01 then
+                    self.reported = true
+                end
+            end
+            return true
+        end,
+        draw = function(self, _renderer) end,
+    }
+end
+"#;
+
+    const SCENE3D_BOWL_SCRIPT: &str = r#"
+type Inputs = {
+    freq: Input<number>,
+}
+return function(scene: Scene3D<Inputs>)
+    return {
+        freq = 330,
+        bowl = nil,
+        init = function(self)
+            self.bowl = Audio.start("audio/bowl.luau", { freq = self.freq, gain = 0.4 })
+        end,
+    }
+end
+"#;
+
+    const MAIN_PR: &str = r#"
+use canvas, scene3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+
+component Home
+  props
+    close: action
+  state show_canvas = false
+  state show_scene3d = false
+  state freq = 220
+
+  action toggle_canvas
+    show_canvas = not show_canvas
+
+  action toggle_scene3d
+    show_scene3d = not show_scene3d
+
+  action set_high
+    freq = 440
+
+  view
+    column width=300 height=300
+      if show_canvas
+        canvas "scripts/bowl_canvas.luau" freq=freq width=150 height=150
+      if show_scene3d
+        scene3d "scripts/bowl_scene3d.luau" freq=freq width=150 height=150
+      button id="toggle_canvas" press=toggle_canvas
+        text "Toggle Canvas"
+      button id="toggle_scene3d" press=toggle_scene3d
+        text "Toggle 3D"
+      button id="high" press=set_high
+        text "High"
+"#;
+
+    let files = [
+        ("main.pr", MAIN_PR),
+        ("scripts/bowl_canvas.luau", CANVAS_BOWL_SCRIPT),
+        ("scripts/bowl_scene3d.luau", SCENE3D_BOWL_SCRIPT),
+        ("audio/bowl.luau", SINGING_BOWL_PROCESSOR),
+        ("audio/dsp.luau", DSP_HELPER),
+    ];
+    let (plan, names, scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER)
+        .expect("expected clean singing bowl compile");
+
+    // 1. Verify post-order script asset emission: `audio/dsp.luau` BEFORE `audio/bowl.luau`
+    //    BEFORE the calling `<canvas>` / `<scene3d>` scripts.
+    let script_paths: Vec<&str> = scene
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            SceneAsset::Script { path } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    let dsp_pos = script_paths
+        .iter()
+        .position(|&p| p == "audio/dsp.luau")
+        .expect("audio/dsp.luau bundled");
+    let bowl_pos = script_paths
+        .iter()
+        .position(|&p| p == "audio/bowl.luau")
+        .expect("audio/bowl.luau bundled");
+    let canvas_pos = script_paths
+        .iter()
+        .position(|&p| p == "scripts/bowl_canvas.luau")
+        .expect("scripts/bowl_canvas.luau bundled");
+    assert!(
+        dsp_pos < bowl_pos && bowl_pos < canvas_pos,
+        "expected post-order script emission (dsp < bowl < canvas), got {script_paths:?}"
+    );
+
+    // 2. Verify `Plan::scene_screen_assets` includes audio processor scripts for Home.
+    let home_comp = plan
+        .tables()
+        .components
+        .iter()
+        .position(|c| plan.tables().string(c.name) == Some("Home"))
+        .map(|i| primer_plan::ComponentId(u32::try_from(i).unwrap()))
+        .expect("Home component");
+    let screen_ordinals = plan.scene_screen_assets(home_comp, false);
+    let screen_scripts: Vec<&str> = screen_ordinals
+        .iter()
+        .filter_map(|&idx| match scene.assets.get(idx) {
+            Some(SceneAsset::Script { path }) => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        screen_scripts.contains(&"audio/dsp.luau") && screen_scripts.contains(&"audio/bowl.luau"),
+        "Home screen assets must include audio processor + helper scripts: {screen_scripts:?}"
+    );
+
+    // 3. Open in real engine with offline deterministic audio rendering and pull PCM.
+    let mut played = PlayedCanvas::open_with_assets(
+        plan,
+        names,
+        scene,
+        vec![
+            ("audio/dsp.luau".to_owned(), compile_script_payload(DSP_HELPER)),
+            ("audio/bowl.luau".to_owned(), compile_script_payload(SINGING_BOWL_PROCESSOR)),
+            ("scripts/bowl_canvas.luau".to_owned(), compile_script_payload(CANVAS_BOWL_SCRIPT)),
+            ("scripts/bowl_scene3d.luau".to_owned(), compile_script_payload(SCENE3D_BOWL_SCRIPT)),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    let mixer = played.player.audio_processor_mixer();
+    mixer.set_offline(true, 48_000, 2, 128);
+    assert_eq!(mixer.active_lane_count(), 0, "no audio processor active before mount");
+
+    // Mount `<canvas>` which starts `audio/bowl.luau`.
+    played.tap("toggle_canvas");
+    assert_eq!(
+        mixer.active_lane_count(),
+        1,
+        "expected 1 active audio processor lane from <canvas>"
+    );
+
+    let mut interleaved = vec![0.0f32; 128 * 2];
+    let written = mixer.render_interleaved(&mut interleaved, 128, 2, 48_000);
+    assert_eq!(written, 128);
+    assert!(
+        interleaved.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+        "all rendered samples must be finite and within [-1, 1]"
+    );
+    let peak = interleaved.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+    assert!(
+        peak > 0.1,
+        "expected non-zero singing bowl PCM from <canvas>, got peak={peak}"
+    );
+
+    // Also verify planar pull produces stereo non-zero finite samples.
+    let mut left = vec![0.0f32; 128];
+    let mut right = vec![0.0f32; 128];
+    let mut planes: [&mut [f32]; 2] = [&mut left, &mut right];
+    let planar_written = mixer.render_planar(&mut planes, 128, 48_000);
+    assert_eq!(planar_written, 128);
+    assert!(
+        left.iter().zip(right.iter()).all(|(l, r)| l.is_finite() && r.is_finite() && (l - r).abs() < 1e-6),
+        "expected symmetric stereo planar singing bowl signal"
+    );
+    assert!(left.iter().any(|s| s.abs() > 0.1));
+
+    // Step once more so `<canvas>` reads `self.bowl:latest()` meter, and update frequency via `handle:send`.
+    played.tap("high");
+    played.step_frame();
+    let mut after_freq = vec![0.0f32; 128 * 2];
+    assert_eq!(mixer.render_interleaved(&mut after_freq, 128, 2, 48_000), 128);
+    assert!(after_freq.iter().any(|s| s.abs() > 0.1));
+
+    // Unmount `<canvas>` via `toggle_canvas` -> active count drops to 0 and PCM becomes pure silence!
+    played.tap("toggle_canvas");
+    assert_eq!(
+        mixer.active_lane_count(),
+        0,
+        "unmounting <canvas> must stop its audio processor immediately"
+    );
+    let mut silence = vec![1.0f32; 128 * 2];
+    assert_eq!(mixer.render_interleaved(&mut silence, 128, 2, 48_000), 128);
+    assert!(
+        silence.iter().all(|&s| s == 0.0),
+        "expected exact 0.0 silence after unmounting <canvas>"
+    );
+
+    // Mount `<scene3d>` via `toggle_scene3d` -> starts `audio/bowl.luau` from `<scene3d>`!
+    played.tap("toggle_scene3d");
+    assert_eq!(
+        mixer.active_lane_count(),
+        1,
+        "mounting <scene3d> must start its Luau audio processor"
+    );
+    let mut s3d_pcm = vec![0.0f32; 128 * 2];
+    assert_eq!(mixer.render_interleaved(&mut s3d_pcm, 128, 2, 48_000), 128);
+    let s3d_peak = s3d_pcm.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+    assert!(
+        s3d_peak > 0.1,
+        "expected non-zero singing bowl PCM from <scene3d>, got peak={s3d_peak}"
+    );
+
+    // Unmount `<scene3d>` -> active count drops back to 0 and renders pure silence!
+    played.tap("toggle_scene3d");
+    assert_eq!(
+        mixer.active_lane_count(),
+        0,
+        "unmounting <scene3d> must stop its audio processor immediately"
+    );
+    let mut s3d_silence = vec![1.0f32; 128 * 2];
+    assert_eq!(mixer.render_interleaved(&mut s3d_silence, 128, 2, 48_000), 128);
+    assert!(
+        s3d_silence.iter().all(|&s| s == 0.0),
+        "expected exact 0.0 silence after unmounting <scene3d>"
+    );
+}

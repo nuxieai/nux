@@ -28,6 +28,8 @@ pub use live_moves::*;
 #[cfg(feature = "machine")]
 extern crate nux_machine_capi;
 
+mod audio_processors;
+pub use audio_processors::*;
 mod executor;
 pub use executor::*;
 mod video;
@@ -496,6 +498,7 @@ use nux::page_player::FocusInput;
 /// ownership, and metadata; playback operations are exposed separately.
 pub struct NuxPlayer {
     artboard: Rc<ArtboardOccurrence>,
+    audio_mixer: Arc<dyn nux::engine::ExternalAudioProcessorHost>,
     owner_thread: ThreadId,
     provenance: Arc<()>,
     selection_index: usize,
@@ -506,6 +509,7 @@ pub struct NuxPlayer {
 
 impl Drop for NuxPlayer {
     fn drop(&mut self) {
+        self.audio_mixer.stop_all();
         if let Some(motion_id) = self.engine_motion_id
             && let Some(engine_cell) = self.artboard.engine.as_ref()
             && let Ok(mut engine) = engine_cell.try_borrow_mut()
@@ -3039,9 +3043,17 @@ fn publish_engine_player(
     selection_name: &str,
     out_player: *mut *mut NuxPlayer,
 ) -> NuxStatus {
+    let audio_mixer: Arc<dyn nux::engine::ExternalAudioProcessorHost> = artboard
+        .occurrence
+        .engine
+        .as_ref()
+        .and_then(|cell| cell.try_borrow().ok())
+        .map(|engine| engine.player.audio_processor_mixer())
+        .unwrap_or_else(|| Arc::new(nux::engine::NoopAudioProcessorHost));
     unsafe {
         let handle = Box::into_raw(Box::new(NuxPlayer {
             artboard: Rc::clone(&artboard.occurrence),
+            audio_mixer,
             owner_thread: artboard.owner_thread,
             provenance: Arc::clone(&artboard.provenance),
             selection_index,

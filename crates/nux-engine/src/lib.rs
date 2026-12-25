@@ -21,6 +21,7 @@ mod compact_map;
 pub use nux_render_api::compact_hash_map;
 #[doc(hidden)]
 pub use nux_render_api::compact_sort;
+pub mod audio;
 pub mod draw_order;
 pub mod filter;
 pub mod flight;
@@ -48,6 +49,9 @@ pub mod transform;
 pub mod tree;
 pub mod video;
 
+pub use audio::{ExternalAudioProcessorHost, NoopAudioProcessorHost};
+#[cfg(feature = "scripting-luau")]
+pub use audio::{ExternalAudioProcessorInstaller, Scene3dAudioScope};
 pub use draw_order::{
     BackdropRootDrawError, ClipEntry, DrawOp, DrawOrder, DrawStats, ExternalBackdropRoot,
     InterleavedDrawOp, MAX_BACKDROP_NESTING_DEPTH, MAX_BACKDROP_SPLITS_PER_FRAME,

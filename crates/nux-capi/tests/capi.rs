@@ -3714,3 +3714,371 @@ component Home
     assert_eq!(unsafe { nux_artboard_instance_free(inst) }, NuxStatus::Ok);
     assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
 }
+
+#[test]
+fn c_api_audio_mixer_validates_arguments_and_planar_overlap_safely() {
+    use nux_capi::*;
+    use std::ptr;
+
+    assert_eq!(unsafe { nux_player_audio_processor_active_count(ptr::null()) }, 0);
+    assert_eq!(unsafe { nux_audio_mixer_active_count(ptr::null()) }, 0);
+    assert_eq!(unsafe { nux_audio_mixer_retain(ptr::null()) }, NuxStatus::NullArgument);
+    assert_eq!(unsafe { nux_audio_mixer_release(ptr::null()) }, NuxStatus::Ok);
+
+    let mut mixer: *const NuxAudioMixer = ptr::dangling();
+    assert_eq!(
+        unsafe { nux_player_audio_processor_mixer_retain(ptr::null(), &mut mixer) },
+        NuxStatus::NullArgument
+    );
+    assert!(mixer.is_null());
+
+    let file = new_empty_file();
+    let mut artboard: *mut NuxArtboardInstance = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_artboard_instance_new(file, 0, &mut artboard) },
+        NuxStatus::Ok
+    );
+    let mut player: *mut NuxPlayer = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_new_static(artboard, &mut player) },
+        NuxStatus::Ok
+    );
+
+    assert_eq!(
+        unsafe { nux_player_audio_processor_configure(player, 0, 2, 128) },
+        NuxStatus::InvalidArgument
+    );
+    assert_eq!(
+        unsafe { nux_player_audio_processor_configure(player, 48_000, 9, 128) },
+        NuxStatus::InvalidArgument
+    );
+    assert_eq!(
+        unsafe { nux_player_audio_processor_set_offline(player, true, 48_000, 0, 128) },
+        NuxStatus::InvalidArgument
+    );
+    assert_eq!(
+        unsafe { nux_player_audio_processor_set_offline(player, false, 0, 0, 0) },
+        NuxStatus::Ok
+    );
+
+    // Overlapping planar buffers must be rejected cleanly with 0 frames written.
+    let mut shared = vec![0.5f32; 64];
+    let overlap_ptrs: [*mut f32; 2] = [shared.as_mut_ptr(), unsafe { shared.as_mut_ptr().add(16) }];
+    assert_eq!(
+        unsafe {
+            nux_player_audio_processor_render_planar(
+                player,
+                overlap_ptrs.as_ptr(),
+                2,
+                32,
+                48_000,
+            )
+        },
+        0
+    );
+
+    assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+    assert_eq!(unsafe { nux_artboard_instance_free(artboard) }, NuxStatus::Ok);
+    assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+}
+
+#[cfg(feature = "scripting")]
+#[test]
+fn c_api_audio_processor_renders_interleaved_planar_offline_and_concurrently_on_audio_thread() {
+    use nux::engine::{
+        NxcbBuilder, ObjectRef,
+        scene::TYPE_LAYOUT_COMPONENT,
+        script::{PROP_SCRIPTED_DRAWABLE_ASSET_ID, TYPE_SCRIPTED_DRAWABLE},
+    };
+    use nux_capi::*;
+    use std::ptr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn compile_enveloped(source: &str) -> Vec<u8> {
+        use nux_luau_compiler::functions::luau_compile::luau_compile;
+        nux_luau_common::set_all_flags(true);
+        let mut output_size = 0usize;
+        let output = luau_compile(
+            source.as_ptr().cast(),
+            source.len(),
+            ptr::null_mut(),
+            &mut output_size,
+        );
+        assert!(!output.is_null(), "compile test luau");
+        let bytes = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
+        let mut enveloped = Vec::with_capacity(1 + bytes.len());
+        enveloped.push(0u8);
+        enveloped.extend_from_slice(bytes);
+        enveloped
+    }
+
+    let bowl_proc = compile_enveloped(
+        r#"
+        return {
+            init = function(self, sr, _maxFrames, ch, input)
+                self.sr, self.ch, self.phase = sr, ch, 0
+                self.freq = (input and input.freq) or 440
+            end,
+            process = function(self, out, frames)
+                local step = (2 * math.pi * self.freq) / self.sr
+                for i = 0, frames - 1 do
+                    local s = math.sin(self.phase) * 0.5
+                    self.phase = self.phase + step
+                    for c = 0, self.ch - 1 do
+                        buffer.writef32(out, (i * self.ch + c) * 4, s)
+                    end
+                end
+            end,
+        }
+        "#,
+    );
+    let canvas_host = compile_enveloped(
+        r#"
+        return function()
+            return {
+                init = function(self)
+                    self.bowl = Audio.start("audio/bowl.luau", { freq = 440 })
+                    return true
+                end,
+                draw = function(self, _r) end,
+            }
+        end
+        "#,
+    );
+
+    let run_offline_capture = || -> Vec<f32> {
+        let file = new_empty_file();
+        let proc_name = "audio/bowl.luau";
+        let host_name = "scripts/host.luau";
+        assert_eq!(
+            unsafe {
+                nux_file_register_script(
+                    file,
+                    NuxStringView {
+                        data: proc_name.as_ptr().cast(),
+                        len: proc_name.len(),
+                    },
+                    bowl_proc.as_ptr(),
+                    bowl_proc.len(),
+                )
+            },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe {
+                nux_file_register_script(
+                    file,
+                    NuxStringView {
+                        data: host_name.as_ptr().cast(),
+                        len: host_name.len(),
+                    },
+                    canvas_host.as_ptr(),
+                    canvas_host.len(),
+                )
+            },
+            NuxStatus::Ok
+        );
+        let mut artboard: *mut NuxArtboardInstance = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &mut artboard) },
+            NuxStatus::Ok
+        );
+        let mut player: *mut NuxPlayer = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &mut player) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_audio_processor_set_offline(player, true, 48_000, 2, 128) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_audio_processor_set_offline_frame(player, 0) },
+            NuxStatus::Ok
+        );
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_asset(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, host_name);
+        let nxcb = b.finish();
+        struct MountOnce {
+            nxcb: Vec<u8>,
+            done: bool,
+        }
+        unsafe extern "C" fn drive_fn(
+            ctx: *mut std::ffi::c_void,
+            _round: *const NuxPlayerDriverRound,
+            writer: *mut NuxSceneWriter,
+        ) -> NuxStatus {
+            let state = unsafe { &mut *ctx.cast::<MountOnce>() };
+            if !state.done {
+                state.done = true;
+                let target = NuxSceneObject {
+                    struct_size: u32::try_from(std::mem::size_of::<NuxSceneObject>()).unwrap(),
+                    local_id: 0,
+                    path: ptr::null(),
+                    path_len: 0,
+                    row_keys: ptr::null(),
+                    row_key_count: 0,
+                    created_id: 0,
+                    object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+                };
+                let mut outcome = NuxSceneCommandOutcome {
+                    struct_size: u32::try_from(std::mem::size_of::<NuxSceneCommandOutcome>())
+                        .unwrap(),
+                    refusal: 0,
+                    problem: 0,
+                    has_command_index: false,
+                    command_index: 0,
+                    has_byte_offset: false,
+                    byte_offset: 0,
+                    reason: NuxStringView::default(),
+                    revision: 0,
+                    rebuilt: false,
+                    created: ptr::null(),
+                    created_count: 0,
+                    dropped: ptr::null(),
+                    dropped_count: 0,
+                    moved: ptr::null(),
+                    moved_count: 0,
+                    played: ptr::null(),
+                    played_count: 0,
+                    ended: ptr::null(),
+                    ended_count: 0,
+                };
+                let _ = unsafe {
+                    nux_scene_writer_apply_commands(
+                        writer,
+                        &target,
+                        state.nxcb.as_ptr(),
+                        state.nxcb.len(),
+                        &mut outcome,
+                    )
+                };
+            }
+            NuxStatus::Ok
+        }
+        let mut mount = MountOnce { nxcb, done: false };
+        let driver = NuxPlayerDriver {
+            struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriver>()).unwrap(),
+            context: (&raw mut mount).cast(),
+            drive: Some(drive_fn),
+            release: None,
+        };
+        assert_eq!(unsafe { nux_player_driver_set(player, &driver) }, NuxStatus::Ok);
+        let mut step_res: *mut NuxPlayerStepResult = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_step(player, &NuxPlayerStep::default(), &mut step_res) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_player_step_result_free(step_res) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_player_audio_processor_active_count(player) }, 1);
+
+        let mut out = vec![0.0f32; 256 * 2];
+        let written = unsafe {
+            nux_player_audio_processor_render_interleaved(
+                player,
+                out.as_mut_ptr(),
+                256,
+                2,
+                48_000,
+            )
+        };
+        assert_eq!(written, 256);
+
+        // Retain independent NuxAudioMixer and pull concurrently from a dedicated OS audio thread
+        // while main thread steps and then frees the player!
+        let mut mixer: *const NuxAudioMixer = ptr::null();
+        assert_eq!(
+            unsafe { nux_player_audio_processor_mixer_retain(player, &mut mixer) },
+            NuxStatus::Ok
+        );
+        assert!(!mixer.is_null());
+        assert_eq!(unsafe { nux_audio_mixer_retain(mixer) }, NuxStatus::Ok);
+        let mixer_addr = mixer as usize;
+        let stop_thread = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_thread);
+        let non_zero_blocks = Arc::new(AtomicUsize::new(0));
+        let non_zero_clone = Arc::clone(&non_zero_blocks);
+        let audio_thread = std::thread::spawn(move || {
+            let m = mixer_addr as *const NuxAudioMixer;
+            let mut left = vec![0.0f32; 128];
+            let mut right = vec![0.0f32; 128];
+            let mut iters = 0usize;
+            while !stop_clone.load(Ordering::Acquire) && iters < 200 {
+                let mut ptrs = [left.as_mut_ptr(), right.as_mut_ptr()];
+                let n = unsafe { nux_audio_mixer_render_planar(m, ptrs.as_mut_ptr(), 2, 128, 48_000) };
+                assert_eq!(n, 128);
+                assert!(left.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+                assert!(right.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+                if left.iter().any(|s| s.abs() > 0.05) {
+                    non_zero_clone.fetch_add(1, Ordering::Relaxed);
+                }
+                iters += 1;
+            }
+            assert_eq!(unsafe { nux_audio_mixer_release(m) }, NuxStatus::Ok);
+        });
+
+        for _ in 0..8 {
+            let mut r: *mut NuxPlayerStepResult = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    nux_player_step(
+                        player,
+                        &NuxPlayerStep {
+                            elapsed_seconds: 0.016,
+                            ..NuxPlayerStep::default()
+                        },
+                        &mut r,
+                    )
+                },
+                NuxStatus::Ok
+            );
+            assert_eq!(unsafe { nux_player_step_result_free(r) }, NuxStatus::Ok);
+        }
+
+        // Free player while audio thread is still pulling -> must never deadlock or UAF!
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_artboard_instance_free(artboard) }, NuxStatus::Ok);
+        stop_thread.store(true, Ordering::Release);
+        audio_thread.join().expect("audio thread join");
+        assert!(
+            non_zero_blocks.load(Ordering::Relaxed) > 0,
+            "audio thread must have observed non-zero rendered PCM blocks"
+        );
+
+        // After player teardown, retained mixer reports 0 active lanes and emits pure silence!
+        assert_eq!(unsafe { nux_audio_mixer_active_count(mixer) }, 0);
+        let mut post_silence = vec![1.0f32; 128 * 2];
+        assert_eq!(
+            unsafe {
+                nux_audio_mixer_render_interleaved(mixer, post_silence.as_mut_ptr(), 128, 2, 48_000)
+            },
+            128
+        );
+        assert!(
+            post_silence.iter().all(|&s| s == 0.0),
+            "retained mixer must emit exact 0.0 silence after player free"
+        );
+        assert_eq!(unsafe { nux_audio_mixer_release(mixer) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+        out
+    };
+
+    let first = run_offline_capture();
+    let second = run_offline_capture();
+    assert!(
+        first.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+        "offline PCM must be finite and within [-1, 1]"
+    );
+    assert!(
+        first.iter().any(|s| s.abs() > 0.1),
+        "offline PCM must be non-zero"
+    );
+    assert_eq!(
+        first, second,
+        "deterministic offline PCM render must be bit-identical across runs"
+    );
+}

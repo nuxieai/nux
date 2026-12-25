@@ -3167,6 +3167,8 @@ pub struct Scene3dTable {
     /// Audio clip paths previously published to the host as playing per controller owner ID,
     /// bounded per owner so tearing down or replacing a controller stops every active clip.
     published_audio: CompactU64HashMap<u64, VecDeque<String>>,
+    #[cfg(feature = "scripting-luau")]
+    audio_installer: Option<Rc<dyn crate::audio::ExternalAudioProcessorInstaller>>,
     pub(crate) flush_ore_before_draw: bool,
 }
 
@@ -3225,8 +3227,26 @@ impl Scene3dTable {
             stopped_haptic_owners: Vec::new(),
             next_audio_owner_id: 1,
             published_audio: CompactU64HashMap::new(),
+            #[cfg(feature = "scripting-luau")]
+            audio_installer: None,
             flush_ore_before_draw: false,
         }
+    }
+
+    /// Attach a per-player Luau audio processor installer so `<scene3d>` scripts
+    /// get the frozen `Audio` global wired to the owning player's audio mixer.
+    #[cfg(feature = "scripting-luau")]
+    pub fn set_audio_installer(
+        &mut self,
+        installer: Rc<dyn crate::audio::ExternalAudioProcessorInstaller>,
+    ) {
+        for (_, script) in self.scripts.iter() {
+            if !script.name.is_empty() {
+                let raw = Self::decode_script_bytecode_slice(&script.raw_bytecode);
+                installer.register_module(&script.name, raw);
+            }
+        }
+        self.audio_installer = Some(installer);
     }
 
     #[inline]
@@ -3343,7 +3363,11 @@ impl Scene3dTable {
     /// queued by the failing callback, stop any active/published audio and haptics for this owner,
     /// and release all captured pointers.
     fn finish_entry_failure(&mut self, id: Scene3dId) {
-        if let Some(e) = self.entries.get(id.as_usize()) {
+        if let Some(e) = self.entries.get_mut(id.as_usize()) {
+            #[cfg(feature = "scripting-luau")]
+            if let Some(vm) = e.vm_state.as_mut() {
+                vm.dispose_audio();
+            }
             let mut w = e.world.borrow_mut();
             w.pending_emits.clear();
             w.pending_emit_bytes = 0;
@@ -3671,6 +3695,14 @@ impl Scene3dTable {
             );
             false
         };
+        #[cfg(feature = "scripting-luau")]
+        if let Some(installer) = self.audio_installer.as_ref()
+            && !name.is_empty()
+            && let Some(asset) = self.scripts.get(&asset_id)
+        {
+            let raw = Self::decode_script_bytecode_slice(&asset.raw_bytecode);
+            installer.register_module(&name, raw);
+        }
         let mut invalidated_any = false;
         {
             let mut to_reset = Vec::new();
@@ -5836,6 +5868,7 @@ impl Scene3dTable {
                 Rc::clone(&world_rc),
                 Rc::clone(&self.step_budget),
                 self.deterministic_seed,
+                self.audio_installer.as_ref(),
             ) {
                 Ok(mut vm_state) => {
                     // Run reactive `update(self)` once right after `init` (matching RealityView).
@@ -5866,6 +5899,9 @@ impl Scene3dTable {
                             Err(err) => {
                                 e.init_failed = true;
                                 e.pending_triggers.clear();
+                                if let Some(vm) = e.vm_state.as_mut() {
+                                    vm.dispose_audio();
+                                }
                                 if !wm.is_empty() || !wmat.is_empty() {
                                     e.initialized = false;
                                     e.vm_state = None;
@@ -6494,6 +6530,11 @@ impl Scene3dTable {
             }
             if !initialized || init_failed {
                 continue;
+            }
+
+            #[cfg(feature = "scripting-luau")]
+            if let Some(vm) = self.entries[i].vm_state.as_mut() {
+                vm.poll_audio();
             }
 
             // Compute and store `last_dt` BEFORE invoking reactive callbacks or
