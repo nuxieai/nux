@@ -772,9 +772,6 @@ fn check_once(
     if !meter.out() {
         checker.views();
     }
-    if !meter.out() {
-        checker.collect_used_media_steps();
-    }
     checker.in_non_production = true;
     if !meter.out() {
         checker.previews();
@@ -809,6 +806,11 @@ fn check_once(
     // left the call unread.
     if !meter.out() && refusals.is_empty() && checker.refusals.is_empty() {
         checker.nesting_unused();
+    }
+    // Track which publish-time media steps are consumed by reachable production
+    // views only on a clean program: a refusal may have left a view or binding unread.
+    if !meter.out() && refusals.is_empty() && checker.refusals.is_empty() {
+        checker.collect_used_media_steps();
     }
     // What was raised, for an edit tried ([`edits_tried`]); none once the
     // work ran out, when no edit is tried.
@@ -2737,7 +2739,7 @@ pub(crate) struct Checker<'a> {
     /// Publish-time media steps discovered during [`Self::media_assets`].
     media_steps: Vec<crate::media::MediaStep>,
     /// Source `(file, span)` for each entry in [`Self::media_steps`], 1:1.
-    media_step_places: Vec<(FileId, Span)>,
+    media_step_places: Vec<(FileId, Span, Option<usize>)>,
     /// Statically resolved `MediaStep` indices observed per component during
     /// [`Self::views`], filtered to production-reachable components in
     /// [`Self::collect_used_media_steps`].
