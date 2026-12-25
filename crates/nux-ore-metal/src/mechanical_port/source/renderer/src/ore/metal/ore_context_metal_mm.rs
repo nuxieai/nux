@@ -1640,6 +1640,7 @@ impl ContextMetal {
         self.m_pipelining.wait_for_slot();
         self.prune_retired_commands();
         *self.m_lastSubmission = None;
+        self.m_external_command_buffer = false;
         *self.m_mtlCommandBuffer = self
             .m_mtlQueue
             .as_ref()
@@ -1649,6 +1650,46 @@ impl ContextMetal {
             .setCurrentSerial(self.currentSerial().wrapping_add(1));
         // m_pendingFrame.reset();
         self.base.pendingFrame().borrow_mut().reset();
+    }
+
+    /// Begins an ORE frame recording onto a caller-owned shared
+    /// `MTLCommandBuffer` from the same `MTLDevice` / `MTLCommandQueue`.
+    ///
+    /// Returns `false` if the command buffer belongs to a different device or
+    /// has already been enqueued/committed. Otherwise the caller retains commit
+    /// responsibility and must invoke `end_frame_external()` (or `endFrame()`)
+    /// followed by committing the supplied command buffer so ORE's completion
+    /// handler retires its serial and deferred bind groups.
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub fn begin_frame_with_external_command_buffer(
+        &mut self,
+        _descriptor: &FrameDescriptor,
+        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    ) -> bool {
+        if let Some(device) = self.m_mtlDevice.as_ref() {
+            let cb_device = command_buffer.device();
+            if Retained::as_ptr(&cb_device) != Retained::as_ptr(device) {
+                self.base.setLastError(
+                    "begin_frame_with_external_command_buffer: command buffer belongs to another MTLDevice",
+                );
+                return false;
+            }
+        }
+        if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
+            self.base.setLastError(
+                "begin_frame_with_external_command_buffer: command buffer is not NotEnqueued",
+            );
+            return false;
+        }
+        self.m_pipelining.wait_for_slot();
+        self.prune_retired_commands();
+        *self.m_lastSubmission = None;
+        self.m_external_command_buffer = true;
+        *self.m_mtlCommandBuffer = Some(command_buffer);
+        self.m_bufferState
+            .setCurrentSerial(self.currentSerial().wrapping_add(1));
+        self.base.pendingFrame().borrow_mut().reset();
+        true
     }
 
     // void ContextMetal::waitForGPU()
@@ -1669,7 +1710,8 @@ impl ContextMetal {
     // void ContextMetal::endFrame()
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn endFrame(&mut self) {
-        let _ = self.end_frame_with_completion();
+        let should_commit = !self.m_external_command_buffer;
+        let _ = self.finish_frame_internal(should_commit);
     }
 
     /// Commits asynchronously through the completion callback, releasing the
@@ -1677,6 +1719,21 @@ impl ContextMetal {
     /// dropping deferred bind groups once the GPU finishes the command buffer.
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn end_frame_with_completion(&mut self) -> Option<MetalSubmissionCompletion> {
+        self.finish_frame_internal(true)
+    }
+
+    /// Finalizes ORE recording onto an external shared `MTLCommandBuffer` and
+    /// installs ORE's completion handler without calling `commit()`. The caller
+    /// must commit the command buffer so completion handlers and pipelining
+    /// slots retire.
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub fn end_frame_external(&mut self) -> Option<MetalSubmissionCompletion> {
+        self.finish_frame_internal(false)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    fn finish_frame_internal(&mut self, commit: bool) -> Option<MetalSubmissionCompletion> {
+        self.m_external_command_buffer = false;
         // if (m_mtlCommandBuffer) {
         //     if (!m_pendingFrame.empty()) {
         //         cmd::replayCommandBuffer(*this, m_pendingFrame);
@@ -1752,7 +1809,9 @@ impl ContextMetal {
             unsafe {
                 command_buffer.addCompletedHandler(std::ptr::from_ref(&*completion).cast_mut());
             }
-            command_buffer.commit();
+            if commit {
+                command_buffer.commit();
+            }
             self.m_inFlightCommands
                 .push_back((finishedSerial, command_buffer));
             *self.m_lastSubmission = Some(submission.clone());
@@ -3472,5 +3531,90 @@ fragment float4 fs_main(texture2d<float> tex [[texture(0)]], sampler samp [[samp
         );
         assert!(context.take_async_gpu_error().is_none());
         assert!(context.has_async_gpu_error());
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[test]
+    fn external_command_buffer_defers_commit_until_caller_and_retires_serial() {
+        let Some(mut context) = live_context() else {
+            return;
+        };
+        let queue = context
+            .m_mtlQueue
+            .as_ref()
+            .expect("live Metal queue")
+            .clone();
+        let cb = queue.commandBuffer().expect("external command buffer");
+        assert!(
+            context
+                .begin_frame_with_external_command_buffer(&FrameDescriptor::new(0, 1), cb.clone())
+        );
+        let submission = context
+            .end_frame_external()
+            .expect("external ORE submission token");
+        // `end_frame_external` must NOT commit the caller's command buffer.
+        assert_eq!(cb.status(), MTLCommandBufferStatus::NotEnqueued);
+        assert_eq!(context.in_flight_frames(), 1);
+        assert_eq!(context.completedSerial(), 0);
+        // Reject already-committed command buffers cleanly.
+        cb.commit();
+        assert_eq!(submission.wait(), Ok(()));
+        context.waitForGPU();
+        assert_eq!(context.completedSerial(), 1);
+        assert_eq!(context.in_flight_frames(), 0);
+        assert!(
+            !context.begin_frame_with_external_command_buffer(&FrameDescriptor::new(0, 2), cb),
+            "already-committed external command buffer must be rejected"
+        );
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[test]
+    fn drop_and_wait_after_uncommitted_external_command_buffer_never_deadlock() {
+        // Case 1: `waitForGPU()` after `end_frame_external()` without caller commit.
+        {
+            let Some(mut context) = live_context() else {
+                return;
+            };
+            let queue = context
+                .m_mtlQueue
+                .as_ref()
+                .expect("live Metal queue")
+                .clone();
+            let cb = queue.commandBuffer().expect("external command buffer");
+            assert!(
+                context.begin_frame_with_external_command_buffer(
+                    &FrameDescriptor::new(0, 1),
+                    cb.clone(),
+                )
+            );
+            let submission = context.end_frame_external().expect("external submission");
+            assert_eq!(cb.status(), MTLCommandBufferStatus::NotEnqueued);
+            context.waitForGPU();
+            assert_eq!(submission.wait(), Ok(()));
+            assert_eq!(context.completedSerial(), 1);
+            assert_eq!(context.in_flight_frames(), 0);
+        }
+
+        // Case 2: `drop()` after `end_frame_external()` without caller commit.
+        {
+            let Some(mut context) = live_context() else {
+                return;
+            };
+            let queue = context
+                .m_mtlQueue
+                .as_ref()
+                .expect("live Metal queue")
+                .clone();
+            let buffer_state = Arc::clone(&context.m_bufferState);
+            let cb = queue.commandBuffer().expect("external command buffer");
+            assert!(
+                context.begin_frame_with_external_command_buffer(&FrameDescriptor::new(0, 1), cb)
+            );
+            let submission = context.end_frame_external().expect("external submission");
+            drop(context);
+            assert_eq!(submission.result(), Some(Ok(())));
+            assert_eq!(buffer_state.completedSerial(), 1);
+        }
     }
 }

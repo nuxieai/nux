@@ -171,6 +171,32 @@ pub trait BufferRingContract {
         None
     }
 
+    /// Maps the exact Metal flush-ring slot acquired by `prepareToFlush`,
+    /// lazily allocating overflow slots beyond the 3 eager base slots so
+    /// multi-`PushIsolation` frames pipeline cleanly without mid-frame stalls.
+    #[cfg(all(
+        feature = "native-metal-experimental",
+        any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "tvos",
+            target_os = "visionos"
+        )
+    ))]
+    fn map_metal_slot(
+        &mut self,
+        slot: usize,
+        map_size_in_bytes: usize,
+        allocate: &mut dyn FnMut(
+            usize,
+        ) -> Option<
+            crate::mechanical_port::source::renderer::src::metal::render_context_metal_impl_mm::source_execution::OwnedMetalHandle,
+        >,
+    ) -> *mut c_void {
+        let _ = (slot, allocate);
+        self.mapBuffer(map_size_in_bytes)
+    }
+
     fn mapSizeInBytes(&self) -> usize {
         self.bufferRing().mapSizeInBytes()
     }
@@ -236,6 +262,27 @@ impl BufferRing {
         // m_mapSizeInBytes = mapSizeInBytes;
         self.m_map_size_in_bytes = mapSizeInBytes;
         // return onMapBuffer(m_submittedBufferIdx, m_mapSizeInBytes);
+        (self.m_submitted_buffer_idx, self.m_map_size_in_bytes)
+    }
+
+    /// Begins a map targeting a caller-chosen ring slot (used by the Metal
+    /// backend to bind each `BufferRingMetal` slot strictly to the mutex slot
+    /// locked by `RenderContextMetal::prepare_to_flush`).
+    #[cfg(all(
+        feature = "native-metal-experimental",
+        any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "tvos",
+            target_os = "visionos"
+        )
+    ))]
+    pub(crate) fn beginMapAt(&mut self, slot: i32, mapSizeInBytes: usize) -> (i32, usize) {
+        debug_assert!(!self.isMapped());
+        debug_assert!(mapSizeInBytes > 0);
+        debug_assert!(mapSizeInBytes <= self.m_capacity_in_bytes);
+        self.m_submitted_buffer_idx = slot;
+        self.m_map_size_in_bytes = mapSizeInBytes;
         (self.m_submitted_buffer_idx, self.m_map_size_in_bytes)
     }
 

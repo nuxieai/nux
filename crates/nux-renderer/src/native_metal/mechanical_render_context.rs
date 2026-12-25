@@ -64,16 +64,16 @@ use crate::mechanical_port::source::renderer::include::rive::renderer::metal::re
 use crate::{RenderMode, RendererError};
 
 use super::MechanicalMetalHost;
-use super::command_submission::{
-    NativeMetalSubmissionCompletion, commit_async_with_callback, make_command_buffer_on_queue,
-};
 use super::context_options::{NativeMetalContextOptions, ShaderCompilationMode};
 use super::objc2_execution::{ActualMetalExecutionInventory, Objc2MetalExecution};
 use super::source_capabilities::MetalCapabilitySelection;
 
 use mechanical_metal::source_execution::{
-    Handle, MetalExecution, PixelFormat, RenderContextMetal, RenderTargetMetal,
+    Handle, METAL_BUFFER_RING_SIZE, MetalExecution, PixelFormat, RenderContextMetal,
+    RenderTargetMetal,
 };
+
+type PostFlushContinuation = Box<dyn FnOnce(Result<(), String>) + Send + 'static>;
 
 const FLUSH_UNIFORM_RING: &str = "flushUniform";
 const PATH_RING: &str = "path";
@@ -241,7 +241,7 @@ unsafe fn destroy_render_target_owner(base: *mut RenderTarget) {
 struct MechanicalRenderContextImpl {
     metal: ManuallyDrop<RenderContextMetal>,
     execution: Objc2MetalExecution,
-    completion_slot: Arc<Mutex<Option<MechanicalCompletionToken>>>,
+    completion_slot: Arc<Mutex<Option<PostFlushContinuation>>>,
     in_flight_tracker: Arc<InFlightTracker>,
     clock_origin: Instant,
 }
@@ -306,7 +306,9 @@ impl MechanicalRenderContextImpl {
     fn map_ring(&mut self, name: &'static str, size: usize) -> *mut c_void {
         // The translated helper owns the nine source rings in declaration
         // order; this adapter only forwards the virtual map call.
-        self.metal.map_buffer_ring(name, size).cast()
+        self.metal
+            .map_buffer_ring(&mut self.execution, name, size)
+            .cast()
     }
 
     fn unmap_ring(&mut self, name: &'static str, size: usize) {
@@ -605,23 +607,26 @@ impl RenderContextImplContract for MechanicalRenderContextImpl {
             // source postFlush callback.  It runs only after that callback
             // releases the raw ring-lock pointer; a separately registered
             // command-buffer handler would have no FIFO ordering guarantee.
-            let errors = self.in_flight_tracker.error_state();
-            let completion = self
+            let continuation = self
                 .completion_slot
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .take()
-                .map(|completion| {
+                .map(|continuation| {
+                    let slot = Mutex::new(Some(continuation));
                     Arc::new(move |result: Result<(), String>| {
-                        if let Err(ref error) = result {
-                            errors.record_error(Some(error.clone()));
+                        if let Some(callback) = slot
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .take()
+                        {
+                            callback(result);
                         }
-                        completion.mark_complete(result);
                     }) as Arc<dyn Fn(Result<(), String>) + Send + Sync + 'static>
                 });
             unsafe {
                 self.metal
-                    .post_flush(&mut self.execution, command, completion)
+                    .post_flush(&mut self.execution, command, continuation)
             };
             #[cfg(test)]
             if take_panic_after_post_flush() {
@@ -776,14 +781,15 @@ impl MechanicalCompletionToken {
 /// has retired; otherwise an error or unwind can drop the frame while the
 /// post-flush callback still owns a pointer into its pinned context.
 struct CommittedFrameWaitGuard {
-    completion: Option<MechanicalCompletionToken>,
+    completions: Vec<MechanicalCompletionToken>,
     command: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
 }
 
 impl CommittedFrameWaitGuard {
+    #[cfg(test)]
     fn new(completion: MechanicalCompletionToken) -> Self {
         Self {
-            completion: Some(completion),
+            completions: vec![completion],
             command: None,
         }
     }
@@ -793,13 +799,23 @@ impl CommittedFrameWaitGuard {
         command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     ) -> Self {
         Self {
-            completion: Some(completion),
+            completions: vec![completion],
+            command: Some(command),
+        }
+    }
+
+    fn with_commands(
+        completions: Vec<MechanicalCompletionToken>,
+        command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    ) -> Self {
+        Self {
+            completions,
             command: Some(command),
         }
     }
 
     fn disarm(&mut self) {
-        self.completion = None;
+        self.completions.clear();
         self.command = None;
     }
 }
@@ -809,11 +825,20 @@ impl Drop for CommittedFrameWaitGuard {
         // Metal documents `waitUntilCompleted` as waiting for the command and
         // all completion handlers. That is the terminal lifetime seam for the
         // raw SourceMutex pointer; a separately published token alone cannot
-        // prove all handlers have retired.
+        // prove all handlers have retired. If an unwind occurs after `postFlush`
+        // armed handlers on the command buffer but before `commit_command_buffer`
+        // ran (for example during readback encoding or `presentDrawable:`),
+        // commit it here so Metal executes every armed handler and unlocks all
+        // ring slots instead of deadlocking on `completion.wait()`.
         if let Some(command) = self.command.take() {
-            command.waitUntilCompleted();
+            if command.status() == MTLCommandBufferStatus::NotEnqueued {
+                command.commit();
+            }
+            if command.status() != MTLCommandBufferStatus::NotEnqueued {
+                command.waitUntilCompleted();
+            }
         }
-        if let Some(completion) = self.completion.take() {
+        for completion in self.completions.drain(..) {
             let _ = completion.wait();
         }
     }
@@ -845,7 +870,7 @@ struct InFlightSubmission {
     submission_epoch: u64,
     is_render: bool,
     command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-    completion: MechanicalCompletionToken,
+    completions: Vec<MechanicalCompletionToken>,
 }
 
 #[derive(Default)]
@@ -924,9 +949,12 @@ impl InFlightTracker {
     }
 
     fn retire_completed_locked(state: &mut InFlightTrackerState) {
-        state
-            .in_flight
-            .retain(|entry| !entry.completion.is_complete());
+        state.in_flight.retain(|entry| {
+            !entry
+                .completions
+                .iter()
+                .all(MechanicalCompletionToken::is_complete)
+        });
     }
 
     fn retire_completed(&self) {
@@ -938,7 +966,7 @@ impl InFlightTracker {
         &self,
         is_render: bool,
         command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        completion: MechanicalCompletionToken,
+        completions: Vec<MechanicalCompletionToken>,
     ) {
         let mut state = self.lock();
         Self::retire_completed_locked(&mut state);
@@ -950,7 +978,7 @@ impl InFlightTracker {
             submission_epoch,
             is_render,
             command_buffer,
-            completion,
+            completions,
         });
     }
 
@@ -982,7 +1010,9 @@ impl InFlightTracker {
             if entry.command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
                 entry.command_buffer.waitUntilCompleted();
             }
-            let _ = entry.completion.wait();
+            for completion in entry.completions {
+                let _ = completion.wait();
+            }
         }
     }
 
@@ -992,7 +1022,9 @@ impl InFlightTracker {
             if entry.command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
                 entry.command_buffer.waitUntilCompleted();
             }
-            let _ = entry.completion.wait();
+            for completion in entry.completions {
+                let _ = completion.wait();
+            }
         }
     }
 
@@ -1014,7 +1046,7 @@ impl InFlightTracker {
         self.lock()
             .in_flight
             .last()
-            .map(|entry| entry.completion.clone())
+            .and_then(|entry| entry.completions.last().cloned())
     }
 
     #[cfg(test)]
@@ -1213,6 +1245,257 @@ mod committed_frame_guard_tests {
         drop(canvas);
         drop(factory);
     }
+
+    #[test]
+    fn committed_guard_commits_uncommitted_command_buffer_on_unwind() {
+        use objc2::rc::autoreleasepool;
+        use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice};
+
+        let factory = NativeMetalFactory::new(4, 4).expect("native Metal test factory");
+        let queue = factory
+            .retained_metal_device()
+            .newCommandQueue()
+            .expect("Metal command queue");
+        autoreleasepool(|_| {
+            let cb = queue.commandBuffer().expect("uncommitted command buffer");
+            let token = MechanicalCompletionToken::default();
+            let token_for_handler = token.clone();
+            let block = block2::RcBlock::new(
+                move |_cb: std::ptr::NonNull<
+                    objc2::runtime::ProtocolObject<dyn MTLCommandBuffer>,
+                >| {
+                    token_for_handler.mark_complete(Ok(()));
+                },
+            );
+            unsafe {
+                cb.addCompletedHandler(std::ptr::from_ref(&*block).cast_mut());
+            }
+            assert_eq!(cb.status(), MTLCommandBufferStatus::NotEnqueued);
+            let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = CommittedFrameWaitGuard::with_command(token.clone(), cb.clone());
+                panic!("simulated unwind before commit_command_buffer");
+            }));
+            assert!(panic_result.is_err());
+            assert!(
+                token.is_complete(),
+                "Drop must commit a NotEnqueued command buffer so armed handlers retire instead of deadlocking"
+            );
+            assert_ne!(cb.status(), MTLCommandBufferStatus::NotEnqueued);
+        });
+    }
+
+    #[test]
+    fn frame_command_batch_coalesces_ore_canvases_and_present_into_one_command_buffer() {
+        use super::METAL_BUFFER_RING_SIZE;
+        use nux_render_api::{BlendMode, Factory, FillRule, ImageSampler, RawPath, RenderPaintStyle, Renderer};
+        use objc2::rc::autoreleasepool;
+        use objc2_core_foundation::CGSize;
+        use objc2_metal::{MTLDevice, MTLPixelFormat, MTLResourceOptions};
+        use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+
+        let mut factory = NativeMetalFactory::new(16, 16).expect("native Metal test factory");
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&factory.retained_metal_device()));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setFramebufferOnly(false);
+        layer.setDrawableSize(CGSize::new(16.0, 16.0));
+        layer.setMaximumDrawableCount(3);
+
+        // Build 4 PushIsolation-like canvases (exceeding upstream kBufferRingSize=3
+        // in a single frame!) + a solid green path.
+        let mut canvases: Vec<_> = (0..4)
+            .map(|_| factory.make_metal_render_canvas(16, 16).expect("canvas"))
+            .collect();
+        let mut raw = RawPath::new();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(16.0, 0.0);
+        raw.line_to(16.0, 16.0);
+        raw.line_to(0.0, 16.0);
+        raw.close();
+        let rect = factory.make_render_path(raw, FillRule::NonZero);
+        let mut paint = factory.make_render_paint();
+        paint.style(RenderPaintStyle::Fill);
+        paint.color(0xff20_c040);
+
+        // 1. Async coalesced batch: ORE + 4 canvases + screen present -> 1 CB!
+        autoreleasepool(|_| {
+            let Some(drawable) = layer.nextDrawable() else {
+                return;
+            };
+            factory.begin_frame_command_batch();
+            let ore_ready = factory.begin_batch_ore_frame().expect("begin batch ORE");
+            if ore_ready {
+                factory.end_batch_ore_frame();
+            }
+            for canvas in &mut canvases {
+                let mut cf = canvas.begin_frame(0x0000_0000).expect("canvas frame");
+                cf.renderer().draw_path(rect.as_ref(), paint.as_ref());
+                cf.finish().expect("batched canvas finish");
+            }
+            let mut screen = factory
+                .begin_drawable_frame(&drawable, 0xff00_0000)
+                .expect("screen frame");
+            for canvas in &canvases {
+                let img = canvas.render_image();
+                screen.draw_image(Some(img.as_ref()), ImageSampler::LINEAR_CLAMP, BlendMode::SrcOver, 1.0);
+            }
+            let done = Arc::new(AtomicBool::new(false));
+            let done_cb = Arc::clone(&done);
+            screen
+                .finish_with_readback_and_completion(
+                    None,
+                    Some(Box::new(move || {
+                        done_cb.store(true, Ordering::Release);
+                    })),
+                )
+                .expect("coalesced async present");
+            assert_eq!(
+                factory.last_frame_command_buffer_count(),
+                1,
+                "ORE + 4 PushIsolation canvases + Screen + Present must coalesce into 1 MTLCommandBuffer"
+            );
+            factory.wait_for_gpu().expect("wait for coalesced frame");
+            assert!(done.load(Ordering::Acquire));
+        });
+
+        // 2. Readback coalesced batch: ORE + 4 canvases + Screen + Readback + Present -> 1 CB, exact pixels!
+        autoreleasepool(|_| {
+            let Some(drawable) = layer.nextDrawable() else {
+                return;
+            };
+            let stride = 256_usize;
+            let readback_buf = factory
+                .retained_metal_device()
+                .newBufferWithLength_options(stride * 16, MTLResourceOptions::StorageModeShared)
+                .expect("readback buffer");
+            let readback = crate::native_metal::NativeMetalReadback::new(
+                &drawable.texture(),
+                &readback_buf,
+                stride,
+            )
+            .expect("valid readback");
+
+            factory.begin_frame_command_batch();
+            if factory.begin_batch_ore_frame().expect("begin batch ORE") {
+                factory.end_batch_ore_frame();
+            }
+            for canvas in &mut canvases {
+                let mut cf = canvas.begin_frame(0x0000_0000).expect("canvas frame");
+                cf.renderer().draw_path(rect.as_ref(), paint.as_ref());
+                cf.finish().expect("batched canvas finish");
+            }
+            let mut screen = factory
+                .begin_drawable_frame(&drawable, 0xff00_0000)
+                .expect("screen frame");
+            let img = canvases[3].render_image();
+            screen.draw_image(
+                Some(img.as_ref()),
+                ImageSampler::LINEAR_CLAMP,
+                BlendMode::SrcOver,
+                1.0,
+            );
+            screen
+                .finish_with_readback(Some(&readback))
+                .expect("coalesced readback present");
+            assert_eq!(
+                factory.last_frame_command_buffer_count(),
+                1,
+                "Readback frame with ORE + 4 canvases + Screen + Blit + Present must coalesce into 1 CB"
+            );
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    objc2_metal::MTLBuffer::contents(&*readback_buf).as_ptr().cast::<u8>(),
+                    stride * 16,
+                )
+            };
+            // BGRA8 for ARGB 0xff20_c040 -> [0x40, 0xc0, 0x20, 0xff]
+            let px = &bytes[8 * stride + 8 * 4..8 * stride + 8 * 4 + 4];
+            assert!((px[0] as i32 - 0x40).abs() <= 2, "B mismatch: {px:?}");
+            assert!((px[1] as i32 - 0xc0).abs() <= 2, "G mismatch: {px:?}");
+            assert!((px[2] as i32 - 0x20).abs() <= 2, "R mismatch: {px:?}");
+            assert_eq!(px[3], 0xff, "A mismatch: {px:?}");
+        });
+
+        // 3. Auto-split past `METAL_BUFFER_RING_SIZE` canvases in one frame never deadlocks!
+        autoreleasepool(|_| {
+            let Some(drawable) = layer.nextDrawable() else {
+                return;
+            };
+            factory.begin_frame_command_batch();
+            for _ in 0..(METAL_BUFFER_RING_SIZE + 2) {
+                let mut cf = canvases[0].begin_frame(0xff10_2030).expect("canvas frame");
+                cf.renderer().draw_path(rect.as_ref(), paint.as_ref());
+                cf.finish().expect("overflow batched canvas");
+            }
+            let screen = factory
+                .begin_drawable_frame(&drawable, 0xff00_0000)
+                .expect("screen frame");
+            screen.finish().expect("overflow batched present");
+            assert_eq!(
+                factory.last_frame_command_buffer_count(),
+                2,
+                "exceeding METAL_BUFFER_RING_SIZE flushes must auto-split cleanly into 2 CBs"
+            );
+            factory.wait_for_gpu().expect("drain split frame");
+        });
+
+        // 4. Multiple interleaved ORE slices in one frame auto-split cleanly without deadlock!
+        autoreleasepool(|_| {
+            let Some(drawable) = layer.nextDrawable() else {
+                return;
+            };
+            factory.begin_frame_command_batch();
+            let had_ore = factory.begin_batch_ore_frame().expect("ORE slice 1");
+            if had_ore {
+                factory.end_batch_ore_frame();
+                assert!(factory.begin_batch_ore_frame().expect("ORE slice 2"));
+                factory.end_batch_ore_frame();
+            }
+            let screen = factory
+                .begin_drawable_frame(&drawable, 0xff00_0000)
+                .expect("screen frame");
+            screen.finish().expect("multi-ORE batched present");
+            if had_ore {
+                assert_eq!(
+                    factory.last_frame_command_buffer_count(),
+                    2,
+                    "a 2nd ORE slice in one frame must auto-split cleanly into 2 CBs"
+                );
+            }
+            factory.wait_for_gpu().expect("drain multi-ORE frame");
+        });
+
+        // 5. Aborting a batch with armed canvases & ORE retires cleanly without stranding ring locks!
+        factory.begin_frame_command_batch();
+        if factory.begin_batch_ore_frame().expect("ORE before abort") {
+            factory.end_batch_ore_frame();
+        }
+        for canvas in &mut canvases {
+            let mut cf = canvas.begin_frame(0xff11_2233).expect("canvas before abort");
+            cf.renderer().draw_path(rect.as_ref(), paint.as_ref());
+            cf.finish().expect("batched canvas before abort");
+        }
+        factory.abort_frame_command_batch();
+        // Run METAL_BUFFER_RING_SIZE + 3 subsequent flushes to prove 0 ring locks leaked.
+        for _ in 0..(METAL_BUFFER_RING_SIZE + 3) {
+            canvases[0].begin_frame(0).unwrap().finish().unwrap();
+        }
+        factory.wait_for_gpu().expect("drain post-abort flushes");
+    }
+}
+
+/// Uncommitted per-frame shared Metal command buffer coalescing ORE passes,
+/// offscreen `PushIsolation` canvases, the final screen draw, optional
+/// readback blit, and `presentDrawable:` into a single `MTLCommandBuffer`.
+struct SharedFrameCommandBuffer {
+    command_handle: Handle,
+    command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    uncommitted_rive_slot_mask: u32,
+    rive_flushes: usize,
+    ore_slices: usize,
+    rive_tokens: Vec<MechanicalCompletionToken>,
+    #[cfg(feature = "native-ore-metal-experimental")]
+    ore_tokens: Vec<nux_ore_metal::metal::context::MetalSubmissionCompletion>,
 }
 
 /// Frame-capable product owner for the mechanical generic/Metal path.
@@ -1222,7 +1505,7 @@ pub(super) struct MechanicalRenderContext {
     width: u32,
     height: u32,
     mode: RenderMode,
-    completion_slot: Arc<Mutex<Option<MechanicalCompletionToken>>>,
+    completion_slot: Arc<Mutex<Option<PostFlushContinuation>>>,
     active_frame: bool,
     frame_number: u64,
     frame_queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
@@ -1237,6 +1520,10 @@ pub(super) struct MechanicalRenderContext {
     frame_canvas_completions: Vec<MechanicalCompletionToken>,
     #[cfg(feature = "native-ore-metal-experimental")]
     frame_ore_completions: Vec<nux_ore_metal::metal::context::MetalSubmissionCompletion>,
+    frame_batch_active: bool,
+    shared_cb: Option<SharedFrameCommandBuffer>,
+    frame_command_buffers_committed: usize,
+    last_frame_command_buffers_committed: usize,
 }
 
 impl Drop for MechanicalRenderContext {
@@ -1245,6 +1532,7 @@ impl Drop for MechanicalRenderContext {
         // Canvas and pipelined presentation submissions are asynchronous, so
         // the Rust host's final release must retire their callbacks before
         // dropping that context.
+        self.abort_frame_command_batch();
         self.drain_in_flight();
     }
 }
@@ -1324,6 +1612,10 @@ impl MechanicalRenderContext {
             frame_canvas_completions: Vec::new(),
             #[cfg(feature = "native-ore-metal-experimental")]
             frame_ore_completions: Vec::new(),
+            frame_batch_active: false,
+            shared_cb: None,
+            frame_command_buffers_committed: 0,
+            last_frame_command_buffers_committed: 0,
         })
     }
 
@@ -1408,6 +1700,7 @@ impl MechanicalRenderContext {
             _ => true,
         };
         if queue_changed {
+            self.abort_frame_command_batch();
             self.drain_in_flight();
             #[cfg(feature = "native-ore-metal-experimental")]
             {
@@ -1823,6 +2116,248 @@ impl MechanicalRenderContext {
         self.frame_ore_completions.clear();
     }
 
+    /// Starts a per-frame Metal command-buffer batch that coalesces ORE shader
+    /// passes, `PushIsolation` offscreen canvases, the final screen draw,
+    /// optional pixel readback, and `presentDrawable:` into a single shared
+    /// `MTLCommandBuffer` (splitting automatically if a frame exceeds the
+    /// Metal flush-ring budget or issues multiple interleaved ORE slices).
+    pub(super) fn begin_frame_command_batch(&mut self) {
+        self.abort_frame_command_batch();
+        self.clear_frame_sub_completions();
+        self.frame_batch_active = true;
+        self.frame_command_buffers_committed = 0;
+    }
+
+    /// Aborts any active per-frame command-buffer batch on early error,
+    /// teardown, queue switch, or unwind. If any Rive or ORE work was already
+    /// armed on the uncommitted command buffer, commits and waits for GPU
+    /// completion so every ring-lock and ORE completion handler retires cleanly.
+    pub(super) fn abort_frame_command_batch(&mut self) {
+        self.frame_batch_active = false;
+        #[cfg(feature = "native-ore-metal-experimental")]
+        {
+            let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+            if let Some(OreContext::Metal(ore)) = context.m_ore_context.as_deref_mut() {
+                if let Ok(mut ore) = ore.try_borrow_mut() {
+                    if let Some(submission) = ore.end_frame_external() {
+                        if let Some(batch) = self.shared_cb.as_mut() {
+                            batch.ore_slices = batch.ore_slices.saturating_add(1);
+                            batch.ore_tokens.push(submission);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(batch) = self.shared_cb.take() else {
+            return;
+        };
+        self.retire_aborted_batch(batch);
+    }
+
+    fn retire_aborted_batch(&mut self, batch: SharedFrameCommandBuffer) {
+        let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+        let implementation = unsafe { metal_impl_mut(context) };
+        implementation.metal.set_uncommitted_ring_mask(0);
+        if batch.rive_flushes > 0 || batch.ore_slices > 0 {
+            implementation
+                .metal
+                .commit_command_buffer(&mut implementation.execution, Some(batch.command_handle));
+            if batch.command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
+                batch.command_buffer.waitUntilCompleted();
+            }
+            for token in batch.rive_tokens {
+                let _ = token.wait();
+            }
+            #[cfg(feature = "native-ore-metal-experimental")]
+            for ore in batch.ore_tokens {
+                let _ = ore.wait();
+            }
+        } else {
+            implementation.execution.retire_handle(batch.command_handle);
+        }
+    }
+
+    fn ensure_shared_cb(&mut self) -> Result<(), RendererError> {
+        if self.shared_cb.is_some() {
+            return Ok(());
+        }
+        let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+        let implementation = unsafe { metal_impl_mut(context) };
+        let command_handle = implementation
+            .metal
+            .make_command_buffer(&mut implementation.execution)
+            .ok_or_else(|| {
+                RendererError::NativeMetal("failed to allocate shared Metal command buffer".into())
+            })?;
+        let command_buffer = implementation
+            .execution
+            .retained_command_buffer(command_handle)
+            .ok_or_else(|| {
+                implementation.execution.retire_handle(command_handle);
+                RendererError::NativeMetal("shared Metal command buffer handle lost owner".into())
+            })?;
+        self.shared_cb = Some(SharedFrameCommandBuffer {
+            command_handle,
+            command_buffer,
+            uncommitted_rive_slot_mask: 0,
+            rive_flushes: 0,
+            ore_slices: 0,
+            rive_tokens: Vec::new(),
+            #[cfg(feature = "native-ore-metal-experimental")]
+            ore_tokens: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn commit_shared_cb_mid_frame(&mut self) -> Result<(), RendererError> {
+        let Some(batch) = self.shared_cb.take() else {
+            return Ok(());
+        };
+        let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+        let implementation = unsafe { metal_impl_mut(context) };
+        implementation.metal.set_uncommitted_ring_mask(0);
+        if batch.rive_flushes == 0 && batch.ore_slices == 0 {
+            implementation.execution.retire_handle(batch.command_handle);
+            return Ok(());
+        }
+        let mut guard = CommittedFrameWaitGuard::with_commands(
+            batch.rive_tokens.clone(),
+            batch.command_buffer.clone(),
+        );
+        implementation
+            .metal
+            .commit_command_buffer(&mut implementation.execution, Some(batch.command_handle));
+        self.frame_command_buffers_committed =
+            self.frame_command_buffers_committed.saturating_add(1);
+        let has_render = batch.rive_flushes > 0;
+        self.in_flight_tracker.push_submission(
+            has_render,
+            batch.command_buffer,
+            batch.rive_tokens.clone(),
+        );
+        self.frame_canvas_completions
+            .retain(|existing| !existing.is_complete() || existing.error().is_some());
+        self.frame_canvas_completions.extend(batch.rive_tokens);
+        #[cfg(feature = "native-ore-metal-experimental")]
+        self.frame_ore_completions.extend(batch.ore_tokens);
+        guard.disarm();
+        Ok(())
+    }
+
+    /// Opens an ORE frame on the active shared per-frame `MTLCommandBuffer`
+    /// when a frame batch is active (or a standalone ORE command buffer
+    /// otherwise). Splits any previously encoded ORE slice onto its own
+    /// committed command buffer first so a subsequent slice's
+    /// `TextureMetal::waitForInFlightReads` or ORE pipelining slot wait can
+    /// never deadlock on an uncommitted slice.
+    pub(super) fn begin_batch_ore_frame(&mut self) -> Result<bool, RendererError> {
+        #[cfg(feature = "native-ore-metal-experimental")]
+        {
+            let has_ore = {
+                let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+                !context.oreExecutable().is_null()
+            };
+            if !has_ore {
+                return Ok(false);
+            }
+            if self.frame_batch_active {
+                if self
+                    .shared_cb
+                    .as_ref()
+                    .is_some_and(|batch| batch.ore_slices > 0)
+                {
+                    self.commit_shared_cb_mid_frame()?;
+                }
+                self.ensure_shared_cb()?;
+                let Some(cb) = self
+                    .shared_cb
+                    .as_ref()
+                    .map(|batch| batch.command_buffer.clone())
+                else {
+                    return Err(RendererError::NativeMetal(
+                        "shared Metal command buffer missing after allocation".into(),
+                    ));
+                };
+                let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+                if let Some(OreContext::Metal(ore)) = context.m_ore_context.as_deref_mut() {
+                    let mut ore = ore.try_borrow_mut().map_err(|_| {
+                        RendererError::NativeMetal(
+                            "ORE context is actively borrowed when beginning frame".into(),
+                        )
+                    })?;
+                    if !ore.begin_frame_with_external_command_buffer(
+                        &nux_render_api::OreFrameDescriptor::new(0, 0),
+                        cb,
+                    ) {
+                        return Err(RendererError::NativeMetal(
+                            "ORE rejected external Metal command buffer".into(),
+                        ));
+                    }
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+            if let Some(OreContext::Metal(ore)) = context.m_ore_context.as_deref_mut() {
+                let mut ore = ore.try_borrow_mut().map_err(|_| {
+                    RendererError::NativeMetal(
+                        "ORE context is actively borrowed when beginning frame".into(),
+                    )
+                })?;
+                ore.beginFrame(&nux_render_api::OreFrameDescriptor::new(0, 0));
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        #[cfg(not(feature = "native-ore-metal-experimental"))]
+        {
+            Ok(false)
+        }
+    }
+
+    /// Finalizes the open ORE frame. When a frame batch is active, installs
+    /// ORE's completion handler on the shared command buffer without committing
+    /// so subsequent canvases and the screen pass encode onto the same buffer.
+    pub(super) fn end_batch_ore_frame(&mut self) {
+        #[cfg(feature = "native-ore-metal-experimental")]
+        {
+            if self.frame_batch_active {
+                let submission = {
+                    let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+                    if let Some(OreContext::Metal(ore)) = context.m_ore_context.as_deref_mut() {
+                        ore.try_borrow_mut()
+                            .ok()
+                            .and_then(|mut ore| ore.end_frame_external())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(submission) = submission {
+                    if let Some(batch) = self.shared_cb.as_mut() {
+                        batch.ore_slices = batch.ore_slices.saturating_add(1);
+                        batch.ore_tokens.push(submission);
+                    } else {
+                        self.frame_ore_completions.push(submission);
+                    }
+                }
+            } else {
+                let submission = {
+                    let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+                    if let Some(OreContext::Metal(ore)) = context.m_ore_context.as_deref_mut() {
+                        ore.try_borrow_mut()
+                            .ok()
+                            .and_then(|mut ore| ore.end_frame_with_completion())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(submission) = submission {
+                    self.frame_ore_completions.push(submission);
+                }
+            }
+        }
+    }
+
     pub(super) fn capture_last_ore_submission(&mut self) {
         #[cfg(feature = "native-ore-metal-experimental")]
         {
@@ -1837,7 +2372,12 @@ impl MechanicalRenderContext {
         }
     }
 
+    pub(super) fn last_frame_command_buffer_count(&self) -> usize {
+        self.last_frame_command_buffers_committed
+    }
+
     pub(super) fn wait_for_gpu(&mut self) -> Result<(), RendererError> {
+        self.abort_frame_command_batch();
         self.clear_frame_sub_completions();
         self.drain_in_flight();
         #[cfg(feature = "native-ore-metal-experimental")]
@@ -1870,6 +2410,19 @@ impl MechanicalRenderContext {
         self.finish_impl(current_frame_number, safe_frame_number)
     }
 
+    fn make_standard_continuation(
+        &self,
+        token: MechanicalCompletionToken,
+    ) -> PostFlushContinuation {
+        let errors = self.in_flight_tracker.error_state();
+        Box::new(move |result: Result<(), String>| {
+            if let Err(ref error) = result {
+                errors.record_error(Some(error.clone()));
+            }
+            token.mark_complete(result);
+        })
+    }
+
     pub(super) fn finish_present(
         &mut self,
         current_frame_number: u64,
@@ -1882,45 +2435,288 @@ impl MechanicalRenderContext {
         // Wrap immediately so any early pre-commit failure or unwind still
         // delivers the caller's one-shot completion callback exactly once.
         let mut on_present_complete = OneShotOnDrop(on_present_complete);
-        let canvas_completions = std::mem::take(&mut self.frame_canvas_completions);
+        let was_batched = self.frame_batch_active;
+        self.frame_batch_active = false;
+        let mut batch = self.shared_cb.take();
+        if !was_batched {
+            self.frame_command_buffers_committed = 0;
+        }
+        let mut canvas_completions = std::mem::take(&mut self.frame_canvas_completions);
         #[cfg(feature = "native-ore-metal-experimental")]
-        let ore_completions = std::mem::take(&mut self.frame_ore_completions);
+        let mut ore_completions = std::mem::take(&mut self.frame_ore_completions);
+
         // Surface any already-failed prior asynchronous submission BEFORE
         // committing or presenting this frame, rather than attributing an older
         // failure to a newly presented drawable or completed readback.
         if let Some(error) = self.in_flight_tracker.take_async_error() {
+            if let Some(aborted) = batch.take() {
+                self.retire_aborted_batch(aborted);
+            }
             return Err(RendererError::NativeMetal(error));
         }
-        let queue = self.frame_queue.clone().ok_or_else(|| {
-            RendererError::NativeMetal("mechanical frame lost its queue snapshot".into())
-        })?;
-        let completion = self.finish_impl(current_frame_number, safe_frame_number)?;
-        let mut committed_guard = CommittedFrameWaitGuard::new(completion.clone());
-        let command_buffer = match make_command_buffer_on_queue(&queue) {
-            Ok(command_buffer) => command_buffer,
-            Err(error) => {
-                let source_result = completion.wait();
-                if let Err(RendererError::NativeMetal(ref msg)) = source_result {
-                    self.in_flight_tracker.error_state().clear_pending_if_eq(msg);
-                }
-                committed_guard.disarm();
-                return finish_present_result(source_result, Err(error)).map(|()| completion);
+        if !self.active_frame {
+            if let Some(aborted) = batch.take() {
+                self.retire_aborted_batch(aborted);
+            }
+            return Err(RendererError::NativeMetal(
+                "mechanical RenderContext has no active frame".into(),
+            ));
+        }
+        if self.frame_queue.is_none() {
+            if let Some(aborted) = batch.take() {
+                self.retire_aborted_batch(aborted);
+            }
+            return Err(RendererError::NativeMetal(
+                "mechanical frame lost its queue snapshot".into(),
+            ));
+        }
+        if self.target.is_none() {
+            if let Some(aborted) = batch.take() {
+                self.retire_aborted_batch(aborted);
+            }
+            return Err(RendererError::NativeMetal(
+                "mechanical RenderContext has no installed target".into(),
+            ));
+        }
+
+        // If the accumulated shared command buffer has already consumed every
+        // ring slot (`METAL_BUFFER_RING_SIZE`), commit it first so the screen
+        // flush cannot deadlock waiting on an uncommitted slot.
+        if batch
+            .as_ref()
+            .is_some_and(|b| b.rive_flushes >= METAL_BUFFER_RING_SIZE)
+        {
+            self.shared_cb = batch.take();
+            self.commit_shared_cb_mid_frame()?;
+            canvas_completions.extend(std::mem::take(&mut self.frame_canvas_completions));
+            #[cfg(feature = "native-ore-metal-experimental")]
+            ore_completions.extend(std::mem::take(&mut self.frame_ore_completions));
+        }
+
+        let Some(target) = self.target.as_mut() else {
+            return Err(RendererError::NativeMetal(
+                "mechanical RenderContext has no installed target".into(),
+            ));
+        };
+        let render_target = core::ptr::from_mut(&mut *target.metal.base);
+
+        // Acquire the single per-frame MTLCommandBuffer: reuse the batch CB
+        // holding this frame's ORE + PushIsolation canvases, or allocate one
+        // fresh CB when none were encoded before the screen draw.
+        let active_batch = if let Some(b) = batch.take() {
+            b
+        } else {
+            let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+            let implementation = unsafe { metal_impl_mut(context) };
+            let Some(handle) = implementation
+                .metal
+                .make_command_buffer(&mut implementation.execution)
+            else {
+                return Err(RendererError::NativeMetal(
+                    "failed to allocate mechanical Metal command buffer".into(),
+                ));
+            };
+            let Some(retained) = implementation.execution.retained_command_buffer(handle) else {
+                implementation.execution.retire_handle(handle);
+                return Err(RendererError::NativeMetal(
+                    "mechanical Metal command buffer handle lost owner".into(),
+                ));
+            };
+            SharedFrameCommandBuffer {
+                command_handle: handle,
+                command_buffer: retained,
+                uncommitted_rive_slot_mask: 0,
+                rive_flushes: 0,
+                ore_slices: 0,
+                rive_tokens: Vec::new(),
+                #[cfg(feature = "native-ore-metal-experimental")]
+                ore_tokens: Vec::new(),
             }
         };
+        let mut command_handle = active_batch.command_handle;
+        let command_buffer = active_batch.command_buffer;
+        let uncommitted_mask = active_batch.uncommitted_rive_slot_mask;
+        let prior_rive_flushes = active_batch.rive_flushes;
+        let prior_ore_slices = active_batch.ore_slices;
+        let cb_rive_tokens = active_batch.rive_tokens;
+        #[cfg(feature = "native-ore-metal-experimental")]
+        let cb_ore_tokens = active_batch.ore_tokens;
+
+        let screen_token = MechanicalCompletionToken::default();
+        let is_readback = readback.is_some();
+
+        // Install the postFlush completion continuation strictly BEFORE
+        // `flushExecutable`. For async presentation (`readback.is_none()`), the
+        // presentation callback runs inside this single postFlush handler
+        // strictly AFTER the Metal ring lock unlocks, eliminating both the
+        // separate presentation `MTLCommandBuffer` and any out-of-order handler
+        // race between ring unlock and caller wakeup.
+        if is_readback {
+            *self
+                .completion_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) =
+                Some(self.make_standard_continuation(screen_token.clone()));
+        } else {
+            if let Some(failure_hook) = on_async_failure.as_ref() {
+                for canvas in &canvas_completions {
+                    canvas.set_error_hook(Arc::clone(failure_hook));
+                }
+                #[cfg(feature = "native-ore-metal-experimental")]
+                for ore in &ore_completions {
+                    ore.set_error_hook(Arc::clone(failure_hook));
+                }
+            }
+            let errors_for_handler = self.in_flight_tracker.error_state();
+            let screen_token_for_handler = screen_token.clone();
+            let mut present_callback = on_present_complete;
+            let async_failure = on_async_failure;
+            // Construct dummy empty guard for the outer scope since ownership
+            // transferred into the postFlush continuation (which still drops
+            // and fires `OneShotOnDrop` if `flushExecutable` unwinds before
+            // arming).
+            on_present_complete = OneShotOnDrop(None);
+            *self
+                .completion_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(Box::new(move |result| {
+                // On GPU failure, publish renderer health and restore player
+                // render demand BEFORE dispatching `on_present_complete` so a
+                // host woken by the completion callback never observes stale
+                // `HEALTHY` or `render_required == false`.
+                let mut failure_notified = false;
+                if let Err(ref gpu_error) = result {
+                    errors_for_handler.record_error(Some(gpu_error.clone()));
+                    if let Some(ref failure_hook) = async_failure {
+                        let hook = Arc::clone(failure_hook);
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            hook();
+                        }));
+                        failure_notified = true;
+                    }
+                }
+                // Deliver `on_present_complete` BEFORE marking `screen_token`
+                // complete so `retire_completed()` / `wait_for_gpu()` cannot
+                // observe completion ahead of callback delivery, while
+                // containing callback panics so `mark_complete` always runs.
+                let callback_result = present_callback.run();
+                let combined = match (result, callback_result) {
+                    (Err(gpu_error), _) => Err(gpu_error),
+                    (Ok(()), Err(callback_error)) => {
+                        errors_for_handler.record_error(Some(callback_error.clone()));
+                        if !failure_notified {
+                            if let Some(failure_hook) = async_failure {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                    move || {
+                                        failure_hook();
+                                    },
+                                ));
+                            }
+                        }
+                        Err(callback_error)
+                    }
+                    (Ok(()), Ok(())) => Ok(()),
+                };
+                screen_token_for_handler.mark_complete(combined);
+            }));
+        }
+
+        let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+        unsafe { metal_impl_mut(context) }
+            .metal
+            .set_uncommitted_ring_mask(uncommitted_mask);
+        let logical_flushes = context.m_logical_flushes.len();
+        unsafe { metal_impl_mut(context) }
+            .execution
+            .record_logical_flushes(logical_flushes);
+        let resources = FlushResources {
+            renderTarget: render_target,
+            externalCommandBuffer: (&raw mut command_handle).cast(),
+            currentFrameNumber: current_frame_number,
+            safeFrameNumber: safe_frame_number,
+        };
+        let flush_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            context.flushExecutable(&resources)
+        }));
+        if let Err(payload) = flush_result {
+            let unarmed = self
+                .completion_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+                .is_some();
+            let implementation = unsafe { metal_impl_mut(context) };
+            implementation.metal.set_uncommitted_ring_mask(0);
+            if unarmed {
+                implementation.metal.abort_unarmed_flush_after_unwind();
+                screen_token.mark_complete(Err(
+                    "source flush unwound before completion callback installation".into(),
+                ));
+            }
+            if !unarmed || prior_rive_flushes > 0 || prior_ore_slices > 0 {
+                implementation
+                    .metal
+                    .commit_command_buffer(&mut implementation.execution, Some(command_handle));
+                if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
+                    command_buffer.waitUntilCompleted();
+                }
+                for token in cb_rive_tokens {
+                    let _ = token.wait();
+                }
+                if !unarmed {
+                    let _ = screen_token.wait();
+                }
+                #[cfg(feature = "native-ore-metal-experimental")]
+                for ore in cb_ore_tokens {
+                    let _ = ore.wait();
+                }
+            } else {
+                implementation.execution.retire_handle(command_handle);
+            }
+            context.abortFrameExecutable();
+            self.active_frame = false;
+            self.frame_queue = None;
+            std::panic::resume_unwind(payload);
+        }
+
+        // Clear any unconsumed continuation (defensive; `postFlush` always
+        // consumes it) and reset per-frame state now that the screen callback
+        // is armed on `command_buffer`.
+        let _ = self
+            .completion_slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        unsafe { metal_impl_mut(context) }
+            .metal
+            .set_uncommitted_ring_mask(0);
+        self.active_frame = false;
+        self.frame_queue = None;
+
+        let mut all_cb_tokens = cb_rive_tokens.clone();
+        all_cb_tokens.push(screen_token.clone());
+        let mut committed_guard =
+            CommittedFrameWaitGuard::with_commands(all_cb_tokens.clone(), command_buffer.clone());
+
         if let Some(readback) = readback {
-            // Explicit pixel readback requires synchronous GPU completion
-            // before returning so callers can immediately inspect readback bytes.
-            let presentation_result = readback.encode(&command_buffer).and_then(|()| {
+            // Encode the readback blit and presentation directly on the same
+            // command buffer, then commit once and wait synchronously so
+            // callers can immediately inspect readback bytes.
+            let presentation_result = readback.encode(&command_buffer).map(|()| {
                 command_buffer.presentDrawable(drawable);
-                let presentation = NativeMetalSubmissionCompletion::commit(&command_buffer);
-                presentation.wait()
             });
-            // Always observe the source completion before disarming the guard.
-            // If both submissions fail, the source error is authoritative because
-            // it covers the committed callback/ring lifetime that this method
-            // owns; presentation failure is only returned when source work was
-            // successful.
-            let source_result = completion.wait();
+            let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+            let implementation = unsafe { metal_impl_mut(context) };
+            implementation
+                .metal
+                .commit_command_buffer(&mut implementation.execution, Some(command_handle));
+            self.frame_command_buffers_committed =
+                self.frame_command_buffers_committed.saturating_add(1);
+            self.last_frame_command_buffers_committed = self.frame_command_buffers_committed;
+            if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
+                command_buffer.waitUntilCompleted();
+            }
+            let source_result = screen_token.wait();
             committed_guard.disarm();
             let errors = self.in_flight_tracker.error_state();
             if let Err(RendererError::NativeMetal(ref msg)) = source_result {
@@ -1930,7 +2726,7 @@ impl MechanicalRenderContext {
             // to THIS frame so neither a current sub-pass failure is missed nor
             // an unrelated earlier frame's failure is misattributed here.
             let mut sub_pass_result = Ok(());
-            for canvas in canvas_completions {
+            for canvas in canvas_completions.into_iter().chain(cb_rive_tokens) {
                 if let Err(error) = canvas.wait() {
                     if let RendererError::NativeMetal(ref msg) = error {
                         errors.clear_pending_if_eq(msg);
@@ -1941,7 +2737,7 @@ impl MechanicalRenderContext {
                 }
             }
             #[cfg(feature = "native-ore-metal-experimental")]
-            for ore in ore_completions {
+            for ore in ore_completions.into_iter().chain(cb_ore_tokens) {
                 if let Err(msg) = ore.wait() {
                     errors.clear_pending_if_eq(&msg);
                     if sub_pass_result.is_ok() {
@@ -1955,71 +2751,24 @@ impl MechanicalRenderContext {
             self.in_flight_tracker.retire_completed();
             let frame_result = finish_present_result(source_result, presentation_result);
             let frame_result = finish_present_result(frame_result, sub_pass_result);
-            return finish_present_result(frame_result, callback_result).map(|()| completion);
+            return finish_present_result(frame_result, callback_result).map(|()| screen_token);
         }
 
-        // Normal presentation pipelines asynchronously up to `kBufferRingSize`
-        // (= 3) frames in flight: `RenderContextMetal::prepare_to_flush` gates
-        // CPU work only when all three buffer-ring slots are busy, while
-        // `self.in_flight_tracker` retains committed render and presentation
-        // command buffers for `wait_for_gpu()`, queue-switch, and `Drop` draining.
-        if let Some(failure_hook) = on_async_failure.as_ref() {
-            completion.set_error_hook(Arc::clone(failure_hook));
-            for canvas in canvas_completions {
-                canvas.set_error_hook(Arc::clone(failure_hook));
-            }
-            #[cfg(feature = "native-ore-metal-experimental")]
-            for ore in ore_completions {
-                ore.set_error_hook(Arc::clone(failure_hook));
-            }
-        }
+        // Normal pipelined presentation: schedule `presentDrawable:` on the
+        // single coalesced frame command buffer and commit once without waiting.
         command_buffer.presentDrawable(drawable);
-        let present_completion = MechanicalCompletionToken::default();
-        let present_completion_for_handler = present_completion.clone();
-        let errors_for_handler = self.in_flight_tracker.error_state();
-        commit_async_with_callback(&command_buffer, move |result| {
-            // On GPU presentation failure, publish renderer health and restore
-            // player render demand BEFORE dispatching `on_present_complete` so
-            // a host woken by the completion callback never observes stale
-            // `HEALTHY` or `render_required == false`.
-            let mut failure_notified = false;
-            if let Err(ref gpu_error) = result {
-                errors_for_handler.record_error(Some(gpu_error.clone()));
-                if let Some(ref failure_hook) = on_async_failure {
-                    let hook = Arc::clone(failure_hook);
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                        hook();
-                    }));
-                    failure_notified = true;
-                }
-            }
-            // Deliver `on_present_complete` BEFORE marking `present_completion`
-            // complete so `retire_completed()` / `wait_for_gpu()` cannot observe
-            // completion ahead of callback delivery, while containing callback
-            // panics so `mark_complete` always runs.
-            let callback_result = on_present_complete.run();
-            let combined = match (result, callback_result) {
-                (Err(gpu_error), _) => Err(gpu_error),
-                (Ok(()), Err(callback_error)) => {
-                    errors_for_handler.record_error(Some(callback_error.clone()));
-                    if !failure_notified {
-                        if let Some(failure_hook) = on_async_failure {
-                            let _ =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                                    failure_hook();
-                                }));
-                        }
-                    }
-                    Err(callback_error)
-                }
-                (Ok(()), Ok(())) => Ok(()),
-            };
-            present_completion_for_handler.mark_complete(combined);
-        });
+        let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+        let implementation = unsafe { metal_impl_mut(context) };
+        implementation
+            .metal
+            .commit_command_buffer(&mut implementation.execution, Some(command_handle));
+        self.frame_command_buffers_committed =
+            self.frame_command_buffers_committed.saturating_add(1);
+        self.last_frame_command_buffers_committed = self.frame_command_buffers_committed;
         self.in_flight_tracker
-            .push_submission(false, command_buffer, present_completion);
+            .push_submission(true, command_buffer, all_cb_tokens);
         committed_guard.disarm();
-        Ok(completion)
+        Ok(screen_token)
     }
 
     fn finish_impl(
@@ -2045,7 +2794,94 @@ impl MechanicalRenderContext {
         Ok(completion)
     }
 
+    fn flush_canvas_onto_shared_cb(
+        &mut self,
+        render_target: *mut RenderTarget,
+        current_frame_number: u64,
+        safe_frame_number: u64,
+    ) -> Result<(), RendererError> {
+        if self
+            .shared_cb
+            .as_ref()
+            .is_some_and(|batch| batch.rive_flushes >= METAL_BUFFER_RING_SIZE)
+        {
+            self.commit_shared_cb_mid_frame()?;
+        }
+        self.ensure_shared_cb()?;
+        let (mut command_handle, uncommitted_mask) = {
+            let Some(batch) = self.shared_cb.as_ref() else {
+                return Err(RendererError::NativeMetal(
+                    "shared Metal command buffer missing after allocation".into(),
+                ));
+            };
+            (batch.command_handle, batch.uncommitted_rive_slot_mask)
+        };
+        let token = MechanicalCompletionToken::default();
+        *self
+            .completion_slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) =
+            Some(self.make_standard_continuation(token.clone()));
+
+        let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+        unsafe { metal_impl_mut(context) }
+            .metal
+            .set_uncommitted_ring_mask(uncommitted_mask);
+        let resources = FlushResources {
+            renderTarget: render_target,
+            externalCommandBuffer: (&raw mut command_handle).cast(),
+            currentFrameNumber: current_frame_number,
+            safeFrameNumber: safe_frame_number,
+        };
+        let flush_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            context.flushExecutable(&resources)
+        }));
+        if let Err(payload) = flush_result {
+            let unarmed = self
+                .completion_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+                .is_some();
+            {
+                let implementation = unsafe { metal_impl_mut(context) };
+                implementation.metal.set_uncommitted_ring_mask(0);
+                if unarmed {
+                    implementation.metal.abort_unarmed_flush_after_unwind();
+                    token.mark_complete(Err(
+                        "source canvas flush unwound before completion callback installation"
+                            .into(),
+                    ));
+                }
+            }
+            if let Some(mut batch) = self.shared_cb.take() {
+                if !unarmed {
+                    batch.rive_flushes = batch.rive_flushes.saturating_add(1);
+                    batch.rive_tokens.push(token);
+                }
+                self.retire_aborted_batch(batch);
+            }
+            unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) }.abortFrameExecutable();
+            std::panic::resume_unwind(payload);
+        }
+
+        let ring = unsafe { metal_impl_ref(context) }.metal.current_ring_idx();
+        let updated_mask = uncommitted_mask | (1u32 << ring);
+        unsafe { metal_impl_mut(context) }
+            .metal
+            .set_uncommitted_ring_mask(updated_mask);
+        if let Some(batch) = self.shared_cb.as_mut() {
+            batch.uncommitted_rive_slot_mask = updated_mask;
+            batch.rive_flushes = batch.rive_flushes.saturating_add(1);
+            batch.rive_tokens.push(token);
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_canvas(&mut self, canvas: &mut RenderCanvas) -> Result<(), RendererError> {
+        if self.frame_batch_active {
+            return self.flush_canvas_onto_shared_cb(canvas.renderTarget(), 0, 0);
+        }
         // ScriptedCanvas::endFrame / finishRenderCanvasExecutable use the
         // canvas target and default (zero) frame serials, then commit once.
         let token = self.flush_and_commit(canvas.renderTarget(), 0, 0)?;
@@ -2063,6 +2899,13 @@ impl MechanicalRenderContext {
         resources: nux_render_api::RenderCanvasFlushResources,
     ) -> Result<(), RendererError> {
         if resources.external_command_buffer.is_null() {
+            if self.frame_batch_active {
+                return self.flush_canvas_onto_shared_cb(
+                    canvas.renderTarget(),
+                    resources.current_frame_number,
+                    resources.safe_frame_number,
+                );
+            }
             let token = self.flush_and_commit(
                 canvas.renderTarget(),
                 resources.current_frame_number,
@@ -2163,6 +3006,8 @@ impl MechanicalRenderContext {
         command_buffer: *mut c_void,
         commit: impl FnOnce(&mut MechanicalRenderContextImpl, *mut c_void),
     ) -> Result<MechanicalCompletionToken, RendererError> {
+        let completion = MechanicalCompletionToken::default();
+        let continuation = self.make_standard_continuation(completion.clone());
         let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
         let command_handle = unsafe { *command_buffer.cast::<Handle>() };
         let command_wait = unsafe { metal_impl_mut(context) }
@@ -2175,11 +3020,10 @@ impl MechanicalRenderContext {
             currentFrameNumber: current_frame_number,
             safeFrameNumber: safe_frame_number,
         };
-        let completion = MechanicalCompletionToken::default();
         *self
             .completion_slot
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(completion.clone());
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(continuation);
         let logical_flushes = context.m_logical_flushes.len();
         unsafe { metal_impl_mut(context) }
             .execution
@@ -2232,7 +3076,7 @@ impl MechanicalRenderContext {
         // unwind guard commits/drains an armed callback before propagating a
         // flush panic, so an unsent command can never deadlock final release.
         self.in_flight_tracker
-            .push_submission(true, command_wait, completion.clone());
+            .push_submission(true, command_wait, vec![completion.clone()]);
         source_guard.disarm();
         Ok(completion)
     }

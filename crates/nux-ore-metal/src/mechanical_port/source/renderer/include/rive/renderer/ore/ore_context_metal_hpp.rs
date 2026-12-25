@@ -553,6 +553,7 @@ pub struct ContextMetal {
     pub(crate) m_pipelining: ManuallyDrop<Arc<FramePipeliningState>>,
     pub(crate) m_inFlightCommands: ManuallyDrop<VecDeque<(u64, RetainedMetalCommandBuffer)>>,
     pub(crate) m_lastSubmission: ManuallyDrop<Option<MetalSubmissionCompletion>>,
+    pub(crate) m_external_command_buffer: bool,
 }
 
 impl Deref for ContextMetal {
@@ -736,6 +737,13 @@ impl ContextMetal {
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         {
             while let Some((_serial, command_buffer)) = self.m_inFlightCommands.pop_front() {
+                // If an external command buffer was finalized via
+                // `end_frame_external()` but drained/dropped before the caller
+                // committed it, commit it here so ORE's completion handler runs
+                // and `wait_until_drained()` can never deadlock.
+                if command_buffer.status() == MTLCommandBufferStatus::NotEnqueued {
+                    command_buffer.commit();
+                }
                 if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
                     command_buffer.waitUntilCompleted();
                 }
@@ -794,6 +802,7 @@ impl ContextMetal {
                 max_in_flight_frames.max(1),
             )),
             m_lastSubmission: ManuallyDrop::new(None),
+            m_external_command_buffer: false,
         }
     }
 

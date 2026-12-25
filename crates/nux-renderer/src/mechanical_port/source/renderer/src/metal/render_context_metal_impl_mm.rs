@@ -2867,10 +2867,20 @@ pub mod source_execution {
         result
     }
 
+    /// Total flush-ring slots available to `RenderContextMetal`.
+    ///
+    /// Upstream `rive-runtime` uses `gpu::kBufferRingSize = 3` assuming one Rive
+    /// flush per frame on a triple-buffered swapchain. CSS `PushIsolation`
+    /// screen transitions can issue up to 4 Rive flushes per frame across 3
+    /// pipelined frames in flight (`4 × 3 = 12`). Slots `0..3` are allocated
+    /// eagerly (matching upstream); overflow slots `3..12` are allocated lazily
+    /// only when more than 3 flushes are concurrently in flight.
+    pub(crate) const METAL_BUFFER_RING_SIZE: usize = 12;
+
     #[repr(C)]
     pub struct BufferRingMetal {
         base: ManuallyDrop<BufferRing>,
-        buffers: [ManuallyDrop<OwnedMetalHandle>; 3],
+        buffers: [ManuallyDrop<Option<OwnedMetalHandle>>; METAL_BUFFER_RING_SIZE],
     }
     impl BufferRingMetal {
         #[cfg(test)]
@@ -2885,7 +2895,7 @@ pub mod source_execution {
             if capacity == 0 {
                 return None;
             }
-            let buffers = [
+            let base_handles = [
                 gpu_call(
                     metal,
                     device,
@@ -2908,12 +2918,15 @@ pub mod source_execution {
                 )
                 .unwrap_or(Handle::NIL),
             ];
-            let buffers = buffers.map(|handle| {
-                ManuallyDrop::new(
+            let mut base_owned = base_handles.map(|handle| {
+                Some(
                     metal
                         .take_owned(handle, MetalObjectKind::Buffer)
                         .unwrap_or_else(|| OwnedMetalHandle::token(handle)),
                 )
+            });
+            let buffers = core::array::from_fn(|index| {
+                ManuallyDrop::new(base_owned.get_mut(index).and_then(Option::take))
             });
             Some(Self {
                 base: ManuallyDrop::new(BufferRing::new(capacity)),
@@ -2921,24 +2934,57 @@ pub mod source_execution {
             })
         }
         pub fn capacity(&self) -> usize {
-            unsafe { (&*self.base).capacityInBytes() }
+            self.base.capacityInBytes()
         }
         pub fn submitted_buffer(&self) -> Handle {
-            unsafe { (&*self.buffers[(&*self.base).submittedBufferIdx() as usize]).handle() }
+            let index = self.base.submittedBufferIdx();
+            usize::try_from(index)
+                .ok()
+                .and_then(|slot| self.buffers.get(slot))
+                .and_then(|slot| slot.as_ref())
+                .map_or(Handle::NIL, OwnedMetalHandle::handle)
         }
         pub fn map(&self, buffer: usize, size: usize) -> *mut u8 {
-            debug_assert!(size <= unsafe { (&*self.base).capacityInBytes() });
-            unsafe {
-                (&*self.buffers[buffer])
-                    .buffer_contents()
-                    .unwrap_or(core::ptr::null_mut())
+            debug_assert!(size <= self.base.capacityInBytes());
+            self.buffers
+                .get(buffer)
+                .and_then(|slot| slot.as_ref())
+                .and_then(OwnedMetalHandle::buffer_contents)
+                .unwrap_or(core::ptr::null_mut())
+        }
+        pub fn ensure_slot(
+            &mut self,
+            slot: usize,
+            allocate: &mut dyn FnMut(usize) -> Option<OwnedMetalHandle>,
+        ) -> bool {
+            let capacity = self.capacity();
+            let Some(entry) = self.buffers.get_mut(slot) else {
+                return false;
+            };
+            if entry.is_some() {
+                return true;
+            }
+            if let Some(owned) = allocate(capacity) {
+                **entry = Some(owned);
+                true
+            } else {
+                false
             }
         }
         pub fn unmap_and_submit(&mut self, buffer: usize, _size: usize) {
             let _ = buffer;
         }
+        #[cfg(test)]
+        pub(crate) fn allocated_slot_count(&self) -> usize {
+            self.buffers.iter().filter(|slot| slot.is_some()).count()
+        }
         pub fn handles(&self) -> [Handle; 3] {
-            std::array::from_fn(|index| unsafe { (&*self.buffers[index]).handle() })
+            std::array::from_fn(|index| {
+                self.buffers
+                    .get(index)
+                    .and_then(|slot| slot.as_ref())
+                    .map_or(Handle::NIL, OwnedMetalHandle::handle)
+            })
         }
     }
 
@@ -3088,15 +3134,37 @@ pub mod source_execution {
         fn submittedHandle(&self) -> Option<Handle> {
             self.submitted_buffer().into()
         }
+
+        #[cfg(all(
+            feature = "native-metal-experimental",
+            any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "tvos",
+                target_os = "visionos"
+            )
+        ))]
+        fn map_metal_slot(
+            &mut self,
+            slot: usize,
+            map_size_in_bytes: usize,
+            allocate: &mut dyn FnMut(usize) -> Option<OwnedMetalHandle>,
+        ) -> *mut core::ffi::c_void {
+            let (buffer_idx, map_size) = self.base.beginMapAt(slot as i32, map_size_in_bytes);
+            if !self.ensure_slot(buffer_idx as usize, allocate) {
+                return core::ptr::null_mut();
+            }
+            self.map(buffer_idx as usize, map_size).cast()
+        }
     }
 
     impl Drop for BufferRingMetal {
         fn drop(&mut self) {
             unsafe {
                 // Source declaration is m_buffers then the BufferRing base.
-                ManuallyDrop::drop(&mut self.buffers[2]);
-                ManuallyDrop::drop(&mut self.buffers[1]);
-                ManuallyDrop::drop(&mut self.buffers[0]);
+                for slot in self.buffers.iter_mut().rev() {
+                    ManuallyDrop::drop(slot);
+                }
                 ManuallyDrop::drop(&mut self.base);
             }
         }
@@ -4079,8 +4147,11 @@ pub mod source_execution {
         m_pathPatchIndexBuffer: ManuallyDrop<Option<OwnedMetalHandle>>,
         m_imageRectVertexBuffer: ManuallyDrop<Option<OwnedMetalHandle>>,
         m_imageRectIndexBuffer: ManuallyDrop<Option<OwnedMetalHandle>>,
-        m_bufferRingLocks: ManuallyDrop<[BufferRingLock; 3]>,
+        m_bufferRingLocks: ManuallyDrop<[BufferRingLock; METAL_BUFFER_RING_SIZE]>,
         m_bufferRingIdx: ManuallyDrop<i32>,
+        m_baseRingCursor: i32,
+        m_blockingRingCursor: usize,
+        m_uncommittedRingMask: u32,
     }
 
     impl Drop for RenderContextMetal {
@@ -4276,6 +4347,9 @@ pub mod source_execution {
                 m_imageRectIndexBuffer: ManuallyDrop::new(None),
                 m_bufferRingLocks: ManuallyDrop::new(ring_state),
                 m_bufferRingIdx: ManuallyDrop::new(0),
+                m_baseRingCursor: 0,
+                m_blockingRingCursor: 1,
+                m_uncommittedRingMask: 0,
             };
             let source_device = (&*this.m_gpu).handle();
             for (sampler_index, &(wrap_x, wrap_y, filter)) in
@@ -4854,12 +4928,67 @@ pub mod source_execution {
             TextureMetal::adopt(owner, width, height)
         }
         pub fn prepare_to_flush(&mut self) {
-            let next = (*self.m_bufferRingIdx + 1) % 3;
-            self.m_bufferRingIdx = ManuallyDrop::new(next);
-            let state = &(&*self.m_bufferRingLocks)[*self.m_bufferRingIdx as usize];
-            // Source std::mutex::lock blocks until the previous command's
-            // completion callback unlocks this independent ring slot.
-            state.mutex.lock();
+            // Prefer the 3 eager base slots in upstream round-robin order so
+            // single-flush frames never allocate overflow slots; expand lazily
+            // into slots `3..METAL_BUFFER_RING_SIZE` when multi-`PushIsolation`
+            // frames or 3-deep pipelining need >3 concurrent flushes.
+            for step in 0..3_i32 {
+                let candidate = (self
+                    .m_baseRingCursor
+                    .wrapping_add(1)
+                    .wrapping_add(step)
+                    .rem_euclid(3)) as usize;
+                if (self.m_uncommittedRingMask & (1u32 << candidate)) == 0
+                    && self
+                        .m_bufferRingLocks
+                        .get(candidate)
+                        .is_some_and(|slot| slot.mutex.try_lock())
+                {
+                    self.m_baseRingCursor = candidate as i32;
+                    self.m_bufferRingIdx = ManuallyDrop::new(candidate as i32);
+                    return;
+                }
+            }
+            for candidate in 3..METAL_BUFFER_RING_SIZE {
+                if (self.m_uncommittedRingMask & (1u32 << candidate)) == 0
+                    && self
+                        .m_bufferRingLocks
+                        .get(candidate)
+                        .is_some_and(|slot| slot.mutex.try_lock())
+                {
+                    self.m_bufferRingIdx = ManuallyDrop::new(candidate as i32);
+                    return;
+                }
+            }
+            // All `METAL_BUFFER_RING_SIZE` slots are currently held on the GPU.
+            // Block strictly on a slot NOT held by the current uncommitted
+            // command buffer so same-command-buffer self-deadlock is impossible.
+            let mut target = self.m_blockingRingCursor % METAL_BUFFER_RING_SIZE;
+            for step in 0..METAL_BUFFER_RING_SIZE {
+                let candidate = self.m_blockingRingCursor.wrapping_add(step) % METAL_BUFFER_RING_SIZE;
+                if (self.m_uncommittedRingMask & (1u32 << candidate)) == 0 {
+                    target = candidate;
+                    break;
+                }
+            }
+            self.m_blockingRingCursor = target.wrapping_add(1) % METAL_BUFFER_RING_SIZE;
+            if target < 3 {
+                self.m_baseRingCursor = target as i32;
+            }
+            self.m_bufferRingIdx = ManuallyDrop::new(target as i32);
+            if let Some(state) = self.m_bufferRingLocks.get(target) {
+                // Source std::mutex::lock blocks until the previous command's
+                // completion callback unlocks this independent ring slot.
+                state.mutex.lock();
+            }
+        }
+
+        pub(crate) fn current_ring_idx(&self) -> usize {
+            *self.m_bufferRingIdx as usize
+        }
+
+        pub(crate) fn set_uncommitted_ring_mask(&mut self, mask: u32) {
+            self.m_uncommittedRingMask = mask;
         }
 
         /// Rust-unwind safety adapter for the raw source flush seam.
@@ -5352,14 +5481,59 @@ pub mod source_execution {
                 .unwrap_or_else(|| super::rive_unreachable())
         }
 
-        pub fn map_buffer_ring(
+        pub fn map_buffer_ring<E: MetalExecution>(
             &mut self,
+            metal: &mut E,
             name: &'static str,
             size: usize,
         ) -> *mut core::ffi::c_void {
+            let ring_idx = *self.m_bufferRingIdx as usize;
+            let device = self.m_gpu.handle();
             let slot = self.ring_slot_mut(name);
             unsafe { (&mut *slot).as_mut() }
-                .map(|ring| ring.mapBuffer(size))
+                .map(|ring| {
+                    #[cfg(all(
+                        feature = "native-metal-experimental",
+                        any(
+                            target_os = "ios",
+                            target_os = "macos",
+                            target_os = "tvos",
+                            target_os = "visionos"
+                        )
+                    ))]
+                    {
+                        ring.map_metal_slot(ring_idx, size, &mut |capacity| {
+                            let handle = gpu_call(
+                                metal,
+                                device,
+                                "newBufferWithLength:options:",
+                                vec![u(capacity as u64), u(0)],
+                            )
+                            .unwrap_or(Handle::NIL);
+                            if handle == Handle::NIL {
+                                return None;
+                            }
+                            Some(
+                                metal
+                                    .take_owned(handle, MetalObjectKind::Buffer)
+                                    .unwrap_or_else(|| OwnedMetalHandle::token(handle)),
+                            )
+                        })
+                    }
+                    #[cfg(not(all(
+                        feature = "native-metal-experimental",
+                        any(
+                            target_os = "ios",
+                            target_os = "macos",
+                            target_os = "tvos",
+                            target_os = "visionos"
+                        )
+                    )))]
+                    {
+                        let _ = (metal, ring_idx, device);
+                        ring.mapBuffer(size)
+                    }
+                })
                 .unwrap_or(core::ptr::null_mut())
         }
 
@@ -8766,6 +8940,85 @@ mod source_owner_regressions {
                 .iter()
                 .all(|event| event.parent_handle == Some(command))
         );
+    }
+
+    #[test]
+    fn lazy_buffer_ring_uses_base_three_slots_and_expands_on_demand_without_blocking() {
+        use super::source_execution::METAL_BUFFER_RING_SIZE;
+        let _owner_guard = owner_stream_test_guard();
+        let mut metal = RecordingMetal::default();
+        let device = metal.device_handle();
+        let mut context = RenderContextMetal::new(&mut metal, device, ContextOptions::default());
+        context.make_uniform_buffer_ring(&mut metal, "flushUniform", 256);
+
+        // Initial construction allocates only the 3 eager base slots (matching upstream).
+        let initial_allocs = metal
+            .calls
+            .iter()
+            .filter(|call| call.selector == "newBufferWithLength:options:")
+            .count();
+
+        // 3 concurrent flushes stay strictly inside slots 0..3 with 0 overflow allocations.
+        let mut selected = Vec::new();
+        for i in 0..3 {
+            context.prepare_to_flush();
+            let ring = context.current_ring_idx();
+            assert!(ring < 3, "first 3 flushes must use eager base slots, got {ring}");
+            selected.push(ring);
+            let _ = context.map_buffer_ring(&mut metal, "flushUniform", 64);
+            context.unmap_buffer_ring("flushUniform");
+            let command = Handle::new(100 + i as u32, MetalObjectKind::CommandBuffer);
+            unsafe { context.post_flush(&mut metal, command, None) };
+        }
+        let allocs_after_3 = metal
+            .calls
+            .iter()
+            .filter(|call| call.selector == "newBufferWithLength:options:")
+            .count();
+        assert_eq!(
+            allocs_after_3, initial_allocs,
+            "<=3 concurrent flushes must not allocate overflow slots"
+        );
+
+        // Flushes 4..=METAL_BUFFER_RING_SIZE expand lazily into overflow slots
+        // 3..METAL_BUFFER_RING_SIZE without blocking on the 3 in-flight slots.
+        for i in 3..METAL_BUFFER_RING_SIZE {
+            context.prepare_to_flush();
+            let ring = context.current_ring_idx();
+            assert_eq!(ring, i, "overflow flush {i} should acquire lazy slot {i}");
+            selected.push(ring);
+            let _ = context.map_buffer_ring(&mut metal, "flushUniform", 64);
+            context.unmap_buffer_ring("flushUniform");
+            let command = Handle::new(100 + i as u32, MetalObjectKind::CommandBuffer);
+            unsafe { context.post_flush(&mut metal, command, None) };
+        }
+        let allocs_after_12 = metal
+            .calls
+            .iter()
+            .filter(|call| call.selector == "newBufferWithLength:options:")
+            .count();
+        assert_eq!(
+            allocs_after_12 - initial_allocs,
+            METAL_BUFFER_RING_SIZE - 3,
+            "each overflow slot 3..12 allocates lazily once on first use"
+        );
+
+        // Complete all 12 in-flight handlers and verify every slot is unlocked.
+        for _ in 0..METAL_BUFFER_RING_SIZE {
+            metal.run_next_completed_handler();
+        }
+        // Subsequent flushes prefer the 3 base slots and never skip uncommitted masks.
+        context.set_uncommitted_ring_mask(0b001);
+        context.prepare_to_flush();
+        let masked_ring = context.current_ring_idx();
+        assert_ne!(
+            masked_ring, 0,
+            "prepare_to_flush must skip slots held in m_uncommittedRingMask"
+        );
+        let cmd = Handle::new(200, MetalObjectKind::CommandBuffer);
+        unsafe { context.post_flush(&mut metal, cmd, None) };
+        metal.run_next_completed_handler();
+        context.set_uncommitted_ring_mask(0);
     }
 
     #[test]
