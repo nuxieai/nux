@@ -37388,4 +37388,348 @@ mod tests {
         assert_eq!(scene.transforms.scale_x[st], 3.5);
         assert_eq!(scene.transforms.scale_y[st], 3.5);
     }
+
+    #[test]
+    fn leaving_box_preserves_replaced_image_and_video_solved_sizes() {
+        use std::any::Any;
+
+        use nux_render_api::{RecordingFactory, RenderImageSizeState};
+
+        use crate::media::{PROP_IMAGE_ASSET_ID, TYPE_IMAGE};
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME,
+            PROP_KEYFRAME_INTERP_TYPE, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY,
+            TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::video::{PROP_VIDEO_POSTER_ASSET_ID, TYPE_VIDEO, VideoAssetEntry};
+
+        struct StubPic {
+            size: RenderImageSizeState,
+            w: u32,
+            h: u32,
+        }
+        impl StubPic {
+            fn new(w: u32, h: u32) -> Rc<Self> {
+                Rc::new(Self {
+                    size: RenderImageSizeState::default(),
+                    w,
+                    h,
+                })
+            }
+        }
+        impl RenderImage for StubPic {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Self::new(self.w, self.h)
+            }
+            fn image_identity(&self) -> usize {
+                ((self.w as usize) << 16) | (self.h as usize)
+            }
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+        }
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        scene.register_image(7, StubPic::new(200, 100));
+        scene.register_video_asset(VideoAssetEntry {
+            asset_id: 8,
+            source_key: "cdn://clip.mp4".into(),
+            content_type: "video/mp4".into(),
+            duration: 5.0,
+            width: 320.0,
+            height: 180.0,
+            encoded_bytes: None,
+        });
+        scene.register_video_poster(9, StubPic::new(320, 180));
+
+        let mut b = NxcbBuilder::new();
+        // Exiting container (id=1) holding a replaced-element image box (id=10 -> Image id=11)
+        // and a replaced-element video box (id=20 -> Video id=21).
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 220.0)
+            // Replaced image box: 120x80 border-box with 5pt padding -> content 110x70 at (5, 5).
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::BOX_SIZING, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 80.0)
+            .set_number(ObjectRef::Id(11), css_keys::PADDING_TOP, 5.0)
+            .set_number(ObjectRef::Id(11), css_keys::PADDING_TOP + 2, 5.0)
+            .set_number(ObjectRef::Id(11), css_keys::PADDING_TOP + 4, 5.0)
+            .set_number(ObjectRef::Id(11), css_keys::PADDING_TOP + 6, 5.0)
+            .create(12, TYPE_IMAGE, Some(ObjectRef::Id(10)), None)
+            .create(13, 1066, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_IMAGE_ASSET_ID, 7)
+            // Replaced video box: 160x90 border-box with 4pt padding -> content 152x82 at (4, 4).
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::BOX_SIZING, 1)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 160.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 90.0)
+            .set_number(ObjectRef::Id(21), css_keys::PADDING_TOP, 4.0)
+            .set_number(ObjectRef::Id(21), css_keys::PADDING_TOP + 2, 4.0)
+            .set_number(ObjectRef::Id(21), css_keys::PADDING_TOP + 4, 4.0)
+            .set_number(ObjectRef::Id(21), css_keys::PADDING_TOP + 6, 4.0)
+            .create(22, TYPE_VIDEO, Some(ObjectRef::Id(20)), None)
+            .create(23, 1066, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(22), PROP_IMAGE_ASSET_ID, 8)
+            .set_unsigned(ObjectRef::Id(22), PROP_VIDEO_POSTER_ASSET_ID, 9)
+            // Direct exiting image box (id=30 -> Image id=32) whose exit keys both opacity & width.
+            .create(
+                30,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                31,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(30)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(31), css_keys::BOX_SIZING, 1)
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 60.0)
+            .create(32, TYPE_IMAGE, Some(ObjectRef::Id(30)), None)
+            .create(33, 1066, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(32), PROP_IMAGE_ASSET_ID, 7)
+            // Sibling below so exiting triggers parent reflow.
+            .create(
+                40,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(30)),
+            )
+            .create(
+                41,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(40)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(41), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(41), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(41), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(41), css_keys::HEIGHT_KIND + 1, 40.0)
+            // Exit animation 1 (id=100): opacity 1 -> 0 over 0.25s (15 frames @ 60fps).
+            .create(100, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(100), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(100), PROP_ANIM_DURATION, 15)
+            .set_unsigned(ObjectRef::Id(100), PROP_ANIM_LOOP, 0)
+            .create(101, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(100)), None)
+            .set_unsigned(ObjectRef::Id(101), PROP_KEYED_OBJECT_ID, 0)
+            .create(102, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(101)), None)
+            .set_unsigned(
+                ObjectRef::Id(102),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_OPACITY),
+            )
+            .create(103, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(102)), None)
+            .set_unsigned(ObjectRef::Id(103), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(103), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(103), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .create(104, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(102)), None)
+            .set_unsigned(ObjectRef::Id(104), PROP_KEYFRAME_FRAME, 15)
+            .set_number(ObjectRef::Id(104), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            // Exit animation 2 (id=200): target 0 opacity 1 -> 0, target 1 CSS width 100 -> 40 over 0.25s.
+            .create(200, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(200), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(200), PROP_ANIM_DURATION, 15)
+            .set_unsigned(ObjectRef::Id(200), PROP_ANIM_LOOP, 0)
+            .create(201, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(200)), None)
+            .set_unsigned(ObjectRef::Id(201), PROP_KEYED_OBJECT_ID, 0)
+            .create(202, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(201)), None)
+            .set_unsigned(
+                ObjectRef::Id(202),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_OPACITY),
+            )
+            .create(203, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(202)), None)
+            .set_unsigned(ObjectRef::Id(203), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(203), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(203), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .create(204, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(202)), None)
+            .set_unsigned(ObjectRef::Id(204), PROP_KEYFRAME_FRAME, 15)
+            .set_number(ObjectRef::Id(204), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            .create(205, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(200)), None)
+            .set_unsigned(ObjectRef::Id(205), PROP_KEYED_OBJECT_ID, 1)
+            .create(206, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(205)), None)
+            .set_unsigned(
+                ObjectRef::Id(206),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(css_keys::WIDTH_KIND + 1),
+            )
+            .create(207, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(206)), None)
+            .set_unsigned(ObjectRef::Id(207), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(207), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(207), PROP_KEYFRAME_DOUBLE_VALUE, 100.0)
+            .create(208, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(206)), None)
+            .set_unsigned(ObjectRef::Id(208), PROP_KEYFRAME_FRAME, 15)
+            .set_number(ObjectRef::Id(208), PROP_KEYFRAME_DOUBLE_VALUE, 40.0);
+        scene.apply_command_buffer(&b.finish()).expect("mount");
+        scene.advance(0.0);
+
+        let container_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("container");
+        let img_idx = scene.resolve_ref(ObjectRef::Id(12)).expect("img");
+        let img_id = ImageId(scene.tree.payload(img_idx));
+        let vid_idx = scene.resolve_ref(ObjectRef::Id(22)).expect("vid");
+        let vid_id = VideoId(scene.tree.payload(vid_idx));
+        let direct_box_idx = scene.resolve_ref(ObjectRef::Id(30)).expect("direct box");
+        let direct_box_id = BoxId(scene.tree.payload(direct_box_idx));
+        let direct_img_idx = scene.resolve_ref(ObjectRef::Id(32)).expect("direct img");
+        let direct_img_id = ImageId(scene.tree.payload(direct_img_idx));
+
+        // Live solved sizes before exit.
+        let img_before = scene.media.image(img_id).expect("live img");
+        assert_eq!((img_before.layout_width, img_before.layout_height), (110.0, 70.0));
+        let vid_before = scene.videos.video(vid_id).expect("live vid");
+        assert_eq!((vid_before.solved_width, vid_before.solved_height), (152.0, 82.0));
+        let direct_before = scene.media.image(direct_img_id).expect("live direct img");
+        assert_eq!(
+            (direct_before.layout_width, direct_before.layout_height),
+            (100.0, 60.0)
+        );
+
+        // Drop both container and direct image box with exit animations.
+        let mut drop_b = NxcbBuilder::new();
+        drop_b
+            .drop_with_exit(
+                ObjectRef::Id(1),
+                ObjectRef::Id(100),
+                &[Some(ObjectRef::Id(1))],
+            )
+            .drop_with_exit(
+                ObjectRef::Id(30),
+                ObjectRef::Id(200),
+                &[Some(ObjectRef::Id(30)), Some(ObjectRef::Id(31))],
+            );
+        scene
+            .apply_command_buffer(&drop_b.finish())
+            .expect("drop with exit");
+        assert!(scene.tree.flags(container_idx).contains(NodeFlags::LEAVING));
+        assert!(scene.tree.flags(direct_box_idx).contains(NodeFlags::LEAVING));
+
+        let mut factory = RecordingFactory::new();
+        let mut elapsed = 0.0f32;
+        for dt in [0.016f32, 0.109, 0.08] {
+            let step = scene.advance(dt);
+            elapsed += dt;
+            assert!(step.owes_time, "exit still running at t={elapsed}");
+
+            // Nested replaced image and video inside leaving container keep exact solved content sizes.
+            let img = scene.media.image(img_id).expect("leaving img alive");
+            assert_eq!(
+                (img.layout_width, img.layout_height),
+                (110.0, 70.0),
+                "leaving replaced image must not collapse to 0x0 at t={elapsed}"
+            );
+            assert_eq!(
+                scene.layout.leaf_solved_rect(img_idx),
+                LayoutRect {
+                    x: 5.0,
+                    y: 5.0,
+                    width: 110.0,
+                    height: 70.0,
+                }
+            );
+            let (_, img_mat) = scene
+                .media
+                .draw_transform(img_id, scene.transforms.world(img_idx))
+                .expect("leaving image draw_transform");
+            assert!(
+                img_mat[0] > 0.5 && img_mat[3] > 0.5,
+                "leaving image draw scale must stay non-zero at t={elapsed}: {img_mat:?}"
+            );
+
+            let vid = scene.videos.video(vid_id).expect("leaving vid alive");
+            assert_eq!(
+                (vid.solved_width, vid.solved_height),
+                (152.0, 82.0),
+                "leaving replaced video must keep solved content size at t={elapsed}"
+            );
+            assert_eq!(
+                scene.layout.leaf_solved_rect(vid_idx),
+                LayoutRect {
+                    x: 4.0,
+                    y: 4.0,
+                    width: 152.0,
+                    height: 82.0,
+                }
+            );
+
+            // Direct leaving image box animating width (100 -> 40) updates solved_content_rect,
+            // transforms.width, and media solved size cleanly on every frame.
+            let expected_w = 100.0 - 60.0 * (elapsed / 0.25);
+            let direct_img = scene
+                .media
+                .image(direct_img_id)
+                .expect("direct leaving img alive");
+            assert!(
+                (direct_img.layout_width - expected_w).abs() < 0.5
+                    && (direct_img.layout_height - 60.0).abs() < 1e-3,
+                "direct leaving image tracks animated width at t={elapsed}: got ({}, {}), expected ({expected_w}, 60.0)",
+                direct_img.layout_width,
+                direct_img.layout_height
+            );
+            assert!(
+                (scene.layout.solved_content_rect(direct_box_id).width - expected_w).abs() < 0.5,
+                "leaving box solved_content_rect tracks animated width at t={elapsed}"
+            );
+            assert!(
+                (scene.transforms.width[direct_box_idx.as_usize()] - expected_w).abs() < 0.5,
+                "leaving box transforms.width tracks animated width at t={elapsed}"
+            );
+
+            let mut renderer = factory.make_renderer();
+            let draw = scene.draw(&mut renderer, &mut factory);
+            assert_eq!(draw.draw.images_drawn, 2, "both leaving images draw at t={elapsed}");
+            assert_eq!(draw.draw.videos_drawn, 1, "leaving video poster draws at t={elapsed}");
+        }
+
+        // Advance past 0.25s: both leaving subtrees complete and retire cleanly.
+        let end = scene.advance(0.10);
+        assert_eq!(end.motion.exits_completed, 2);
+        for id in [1, 10, 12, 20, 22, 30, 32] {
+            assert!(
+                scene.resolve_ref(ObjectRef::Id(id)).is_none(),
+                "exited node {id} should be retired"
+            );
+        }
+    }
 }

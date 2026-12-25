@@ -2016,7 +2016,6 @@ impl LayoutTable {
             tid: taffy::NodeId,
             available: Size<AvailableSpace>,
             check_pictures: bool,
-            measure_interactive: bool,
         ) {
             enum LeafMeasure<'a> {
                 Zero,
@@ -2080,11 +2079,11 @@ impl LayoutTable {
                                     inputs,
                                 ));
                             }
-                            NodeKind::ScriptedLayout if measure_interactive => {
+                            NodeKind::ScriptedLayout => {
                                 LeafMeasure::Scripted(ScriptId(tree.payload(node)), scripts)
                             }
                             NodeKind::Text => LeafMeasure::Text(TextId(tree.payload(node)), texts),
-                            NodeKind::TextInput if measure_interactive => {
+                            NodeKind::TextInput => {
                                 let ti_id = TextInputId(tree.payload(node));
                                 let style_id = tree.children(node).find_map(|c| {
                                     (tree.kind(c) == NodeKind::TextStyle)
@@ -2154,7 +2153,6 @@ impl LayoutTable {
             root_tid,
             available,
             has_pictures,
-            true,
         );
         stats.taffy_ran = true;
         self.last_root_size = (root_w, root_h);
@@ -2163,7 +2161,9 @@ impl LayoutTable {
         // 3b. Solve any outermost leaving boxes standalone (zero cost when empty).
         if !self.leaving_boxes.is_empty() {
             for li in 0..self.leaving_boxes.len() {
-                let leaving = self.leaving_boxes[li];
+                let Some(&leaving) = self.leaving_boxes.get(li) else {
+                    break;
+                };
                 if !self.is_alive(leaving.box_id) || !tree.is_idx_alive(leaving.node) {
                     continue;
                 }
@@ -2196,8 +2196,7 @@ impl LayoutTable {
                     scripts,
                     tid,
                     avail,
-                    true,
-                    false,
+                    has_pictures,
                 );
             }
         }
@@ -2206,13 +2205,71 @@ impl LayoutTable {
         // and prune subtrees whose box size did not change and had no dirty descendants.
         let full_sync = self.force_full_rect_sync || root_size_changed;
         self.force_full_rect_sync = false;
+        self.write_back_subtree(
+            tree,
+            transforms,
+            texts,
+            media,
+            videos,
+            scripts,
+            NodeIdx::ROOT,
+            None,
+            full_sync,
+            has_pictures,
+            &mut stats,
+        );
+
+        // 4b. Write back solved rects for outermost leaving boxes (keeping frozen parent origin).
+        if !self.leaving_boxes.is_empty() {
+            for li in 0..self.leaving_boxes.len() {
+                let Some(&leaving) = self.leaving_boxes.get(li) else {
+                    break;
+                };
+                if !self.is_alive(leaving.box_id) || !tree.is_idx_alive(leaving.node) {
+                    continue;
+                }
+                self.write_back_subtree(
+                    tree,
+                    transforms,
+                    texts,
+                    media,
+                    videos,
+                    scripts,
+                    leaving.node,
+                    Some(leaving.origin),
+                    true,
+                    has_pictures,
+                    &mut stats,
+                );
+            }
+        }
+
+        stats
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_back_subtree(
+        &mut self,
+        tree: &mut TreeTable,
+        transforms: &mut TransformTable,
+        texts: &mut TextTable,
+        media: &mut MediaTable,
+        videos: &mut VideoTable,
+        scripts: &mut ScriptTable,
+        root: NodeIdx,
+        leaving_origin: Option<(f32, f32)>,
+        full_sync: bool,
+        has_pictures: bool,
+        stats: &mut LayoutSolveStats,
+    ) {
         self.walk_scratch.clear();
-        self.walk_scratch.push(NodeIdx::ROOT);
+        self.walk_scratch.push(root);
         while let Some(node) = self.walk_scratch.pop() {
+            let is_leaving_root = leaving_origin.is_some() && node == root;
             let flags = tree.flags(node);
             if flags.intersects(NodeFlags::ASLEEP)
                 || flags.intersects(NodeFlags::COLLAPSED)
-                || flags.intersects(NodeFlags::LEAVING)
+                || (!is_leaving_root && flags.intersects(NodeFlags::LEAVING))
             {
                 continue;
             }
@@ -2232,9 +2289,16 @@ impl LayoutTable {
                     && let Some(&tid) = self.taffy_node.get(bi)
                     && let Ok(layout) = self.taffy.layout(tid)
                 {
+                    let (x, y) = if let Some(origin) = leaving_origin
+                        && node == root
+                    {
+                        origin
+                    } else {
+                        (layout.location.x, layout.location.y)
+                    };
                     let new_rect = LayoutRect {
-                        x: layout.location.x,
-                        y: layout.location.y,
+                        x,
+                        y,
                         width: layout.size.width,
                         height: layout.size.height,
                     };
@@ -2447,119 +2511,6 @@ impl LayoutTable {
                 }
             }
         }
-
-        // 4b. Write back solved rects for outermost leaving boxes (keeping frozen parent origin).
-        if !self.leaving_boxes.is_empty() {
-            for li in 0..self.leaving_boxes.len() {
-                let leaving = self.leaving_boxes[li];
-                if !self.is_alive(leaving.box_id) || !tree.is_idx_alive(leaving.node) {
-                    continue;
-                }
-                self.walk_scratch.clear();
-                self.walk_scratch.push(leaving.node);
-                while let Some(node) = self.walk_scratch.pop() {
-                    let flags = tree.flags(node);
-                    if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED)
-                    {
-                        continue;
-                    }
-                    let is_leaving_root = node == leaving.node;
-                    let kind = tree.kind(node);
-                    if kind.is_layout_box() {
-                        let box_id = BoxId(tree.payload(node));
-                        let bi = box_id.as_usize();
-                        if self.is_alive(box_id)
-                            && let Some(&tid) = self.taffy_node.get(bi)
-                            && let Ok(layout) = self.taffy.layout(tid)
-                        {
-                            let (x, y) = if is_leaving_root {
-                                leaving.origin
-                            } else {
-                                (layout.location.x, layout.location.y)
-                            };
-                            let new_rect = LayoutRect {
-                                x,
-                                y,
-                                width: layout.size.width,
-                                height: layout.size.height,
-                            };
-                            let prev = self.solved_rect.get(bi).copied().unwrap_or_default();
-                            if prev.x.to_bits() != new_rect.x.to_bits()
-                                || prev.y.to_bits() != new_rect.y.to_bits()
-                                || prev.width.to_bits() != new_rect.width.to_bits()
-                                || prev.height.to_bits() != new_rect.height.to_bits()
-                            {
-                                if (prev.width.to_bits() != new_rect.width.to_bits()
-                                    || prev.height.to_bits() != new_rect.height.to_bits())
-                                    && let Some(dirty) = self.box_path_dirty.get_mut(bi)
-                                {
-                                    *dirty = true;
-                                }
-                                if let Some(slot) = self.solved_rect.get_mut(bi) {
-                                    *slot = new_rect;
-                                }
-                                let ni = node.as_usize();
-                                if let Some(lx) = transforms.layout_x.get_mut(ni) {
-                                    *lx = new_rect.x;
-                                }
-                                if let Some(ly) = transforms.layout_y.get_mut(ni) {
-                                    *ly = new_rect.y;
-                                }
-                                tree.mark_dirty(node, DirtyBits::WORLD_TRANSFORM);
-                                stats.rects_changed = stats.rects_changed.saturating_add(1);
-                            }
-                        }
-                        let mut child = tree.last_child(node);
-                        while child.is_some() {
-                            if matches!(
-                                tree.kind(child),
-                                NodeKind::Box | NodeKind::Text | NodeKind::Image
-                            ) {
-                                self.walk_scratch.push(child);
-                            }
-                            child = tree.prev_sibling(child);
-                        }
-                    } else if matches!(kind, NodeKind::Text | NodeKind::Image) {
-                        let ni = node.as_usize();
-                        if let Some(Some(tid)) = self.leaf_taffy.get(ni).copied()
-                            && let Ok(layout) = self.taffy.layout(tid)
-                        {
-                            let new_rect = LayoutRect {
-                                x: layout.location.x,
-                                y: layout.location.y,
-                                width: layout.size.width,
-                                height: layout.size.height,
-                            };
-                            if let Some(slot) = self.leaf_solved_rect.get_mut(ni) {
-                                *slot = new_rect;
-                            }
-                            if let Some(lx) = transforms.layout_x.get_mut(ni) {
-                                *lx = new_rect.x;
-                            }
-                            if let Some(ly) = transforms.layout_y.get_mut(ni) {
-                                *ly = new_rect.y;
-                            }
-                            tree.mark_dirty(node, DirtyBits::WORLD_TRANSFORM);
-                            if kind == NodeKind::Text {
-                                texts.set_solved_size(
-                                    TextId(tree.payload(node)),
-                                    new_rect.width,
-                                    new_rect.height,
-                                );
-                            } else {
-                                media.set_solved_size(
-                                    ImageId(tree.payload(node)),
-                                    new_rect.width,
-                                    new_rect.height,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        stats
     }
 
     fn build_taffy_style(&self, tree: &TreeTable, id: BoxId, root_w: f32, root_h: f32) -> Style {
@@ -2658,7 +2609,10 @@ fn single_picture_child(tree: &TreeTable, owner: NodeIdx) -> Option<NodeIdx> {
                     }
                     found = Some(child);
                 }
-                NodeKind::Box | NodeKind::Text | NodeKind::ScriptedLayout => {
+                NodeKind::Box
+                | NodeKind::Text
+                | NodeKind::TextInput
+                | NodeKind::ScriptedLayout => {
                     return None;
                 }
                 _ => {}

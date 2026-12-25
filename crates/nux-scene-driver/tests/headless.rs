@@ -13470,6 +13470,110 @@ component Tile
     assert_eq!(exit_drops, 1, "one Command::Drop with exit emitted");
 }
 
+/// Regression: an `<image>` inside a `-primer-exit-animation` container (and an
+/// `<image>` carrying `-primer-exit-animation` directly) must retain its solved
+/// non-zero draw transform from frame 0 through completion instead of collapsing
+/// to `0x0` when `LayoutTable::solve` writes back leaving boxes.
+#[test]
+fn exit_animation_preserves_image_size_until_exit_completes() {
+    let source = r##"routes nav
+  home "/"
+
+event client opened()
+
+keyframes fade_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  on opened
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  state shown = true
+
+  action hide
+    shown = false
+
+  view
+    column gap=10 padding=16 id="page"
+      if shown
+        column id="leaving_card" gap=8 -primer-exit-animation="fade_out 300ms linear"
+          image "assets/hero.png" id="nested_img" width=160 height=80
+      if shown
+        image "assets/mark.png" id="direct_img" width=120 height=60 -primer-exit-animation="fade_out 300ms linear"
+      button id="hide" press=hide height=40
+        text "Hide" font-size=16
+"##;
+    let pictures = vec![
+        ("assets/hero.png".to_string(), png(1200, 600)),
+        ("assets/mark.png".to_string(), png(120, 60)),
+    ];
+    let (mut played, _) = Played::pictured_from(source, &[HERO, MARK], pictures);
+    played.settle();
+
+    let drawn_images = |played: &Played| -> Vec<([f32; 6], f32)> {
+        played
+            .drawn_items()
+            .into_iter()
+            .filter_map(|item| match item {
+                DrawnItem::Image {
+                    transform, opacity, ..
+                } => Some((transform, opacity)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let before = drawn_images(&played);
+    assert_eq!(before.len(), 2, "two images drawn before hide: {before:?}");
+    for (m, op) in &before {
+        assert!(m[0] > 0.05 && m[3] > 0.05, "live image non-zero scale: {m:?}");
+        assert!(near(*op, 1.0), "live image opaque: {op}");
+    }
+
+    // Frame 0 of exit: both exiting images must keep their exact non-zero scale & origin.
+    played.tap("hide");
+    let frame0 = drawn_images(&played);
+    assert_eq!(frame0.len(), 2, "both images still drawn on exit frame 0: {frame0:?}");
+    for ((m0, op0), (mb, _)) in frame0.iter().zip(before.iter()) {
+        assert!(
+            near(m0[0], mb[0]) && near(m0[3], mb[3]),
+            "exit frame 0 must preserve image scale (not collapse to 0x0): frame0={m0:?} vs before={mb:?}"
+        );
+        assert!(
+            near(m0[4], mb[4]) && near(m0[5], mb[5]),
+            "exit frame 0 must preserve image origin: frame0={m0:?} vs before={mb:?}"
+        );
+        assert!(*op0 > 0.5 && *op0 <= 1.0, "exit frame 0 opacity started: {op0}");
+    }
+
+    // Mid-exit (150ms): images still drawn at full scale with reduced opacity.
+    played.step(0.15, Vec::new());
+    let mid = drawn_images(&played);
+    assert_eq!(mid.len(), 2, "both images still drawn mid-exit: {mid:?}");
+    for ((mm, opm), (mb, _)) in mid.iter().zip(before.iter()) {
+        assert!(
+            near(mm[0], mb[0]) && near(mm[3], mb[3]),
+            "mid-exit must preserve image scale: mid={mm:?} vs before={mb:?}"
+        );
+        assert!(*opm > 0.05 && *opm < 0.85, "mid-exit opacity advancing: {opm}");
+    }
+
+    // Past 300ms: leaving subtree retires and no images remain.
+    played.step(0.20, Vec::new());
+    played.step(FRAME, Vec::new());
+    assert!(
+        drawn_images(&played).is_empty(),
+        "exiting images dropped after exit completes"
+    );
+}
+
 /// Headless exit animation oracle (d): the same leaving element in an arm whose
 /// component also has a `press=` and an `animation=` (bound state machine: #1581).
 #[test]
