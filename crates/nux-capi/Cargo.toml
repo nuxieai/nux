@@ -34,11 +34,14 @@ nux-ore-metal = { path = "../nux-ore-metal", default-features = false }
 
 [dev-dependencies]
 nux-capi = { path = ".", features = ["scripting"] }
+nux-machine-capi = { path = "../nux-machine-capi" }
 nux-video-host = { path = "../nux-video-host" }
 nux-luau-common = { path = "../nux-luau-common" }
 nux-luau-compiler = { path = "../nux-luau-compiler" }
 nux = { path = "../nux", default-features = false }
 nux-render-api = { path = "../nux-render-api" }
+primer-compile = { path = "../primer-compile" }
+primer-folder = { path = "../primer-folder" }
 serde_json = "1"
 sha2 = "0.10"
 runtime-test-support = { path = "../../tools/runtime-test-support" }

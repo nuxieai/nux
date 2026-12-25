@@ -405,6 +405,184 @@ impl Drop for EngineCDriver {
     }
 }
 
+pub(crate) fn build_driver_reports(
+    events: &[EnginePlayerEvent],
+    prop_storage: &[Vec<NuxPlayerEventPropertyView>],
+) -> Vec<NuxPlayerDriverReport> {
+    const CHANGE_EVENT_NAME: &[u8] = b"change";
+    const SUBMIT_EVENT_NAME: &[u8] = b"submit";
+    let mut reports: Vec<NuxPlayerDriverReport> = Vec::with_capacity(events.len());
+    let mut reported_event_idx = 0usize;
+    for (ev, props) in events.iter().zip(prop_storage.iter()) {
+        match ev {
+            EnginePlayerEvent::Reported(name) => {
+                let idx = reported_event_idx;
+                reported_event_idx = reported_event_idx.saturating_add(1);
+                reports.push(NuxPlayerDriverReport {
+                    struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
+                        .unwrap_or(u32::MAX),
+                    event_local_index: idx,
+                    event_core_type: 128,
+                    name: NuxStringView {
+                        data: name.as_ptr().cast(),
+                        len: name.len(),
+                    },
+                    url: NuxStringView::default(),
+                    target: NuxStringView::default(),
+                    seconds_delay: 0.0,
+                    has_source_artboard_global_id: false,
+                    source_artboard_global_id: 0,
+                    has_listener_target: false,
+                    listener_target_local_id: 0,
+                    path: ptr::null(),
+                    path_len: 0,
+                    list_items: ptr::null(),
+                    list_item_count: 0,
+                    properties: ptr::null(),
+                    property_count: 0,
+                    property_stride: std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                    row_keys: ptr::null(),
+                    row_key_count: 0,
+                    has_field_text: false,
+                    field_text: NuxStringView::default(),
+                    has_motion_ended: false,
+                    motion_ended: 0,
+                    has_created_target: false,
+                    created_target_id: 0,
+                });
+            }
+            EnginePlayerEvent::ScriptEvent(sev) => {
+                let idx = reported_event_idx;
+                reported_event_idx = reported_event_idx.saturating_add(1);
+                let (
+                    has_listener_target,
+                    listener_target_local_id,
+                    has_created_target,
+                    created_target_id,
+                ) = match sev.object {
+                    Some(EngineObjectRef::Loaded(local)) => (true, local as usize, false, 0),
+                    Some(EngineObjectRef::Id(cid)) => (false, 0, true, cid),
+                    None => (false, 0, false, 0),
+                };
+                reports.push(NuxPlayerDriverReport {
+                    struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
+                        .unwrap_or(u32::MAX),
+                    event_local_index: idx,
+                    event_core_type: u32::from(nux::engine::scene3d::TYPE_SCENE3D_EVENT_SLOT),
+                    name: NuxStringView {
+                        data: if sev.name.is_empty() {
+                            ptr::null()
+                        } else {
+                            sev.name.as_ptr().cast()
+                        },
+                        len: sev.name.len(),
+                    },
+                    url: NuxStringView::default(),
+                    target: NuxStringView::default(),
+                    seconds_delay: 0.0,
+                    has_source_artboard_global_id: false,
+                    source_artboard_global_id: 0,
+                    has_listener_target,
+                    listener_target_local_id,
+                    path: ptr::null(),
+                    path_len: 0,
+                    list_items: ptr::null(),
+                    list_item_count: 0,
+                    properties: if props.is_empty() {
+                        ptr::null()
+                    } else {
+                        props.as_ptr()
+                    },
+                    property_count: props.len(),
+                    property_stride: std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                    row_keys: ptr::null(),
+                    row_key_count: 0,
+                    has_field_text: false,
+                    field_text: NuxStringView::default(),
+                    has_motion_ended: false,
+                    motion_ended: 0,
+                    has_created_target,
+                    created_target_id,
+                });
+            }
+            EnginePlayerEvent::Press(press) => {
+                // Forward only custom text-field `Change` and `Submit` presses
+                // through the player driver so `nux-machine` handles them in
+                // the same frame. `Tap` and `Slide` flow via `step.presses` ->
+                // `nux_machine_scene_press` / `nux_machine_scene_slide` and
+                // must NOT be double-delivered here.
+                let (name_bytes, has_field_text, field_text) = match press.kind {
+                    EnginePressKind::Change => {
+                        let (has_field_text, field_text) = match press.text.as_deref() {
+                            Some(text) => (
+                                true,
+                                NuxStringView {
+                                    data: if text.is_empty() {
+                                        ptr::null()
+                                    } else {
+                                        text.as_ptr().cast()
+                                    },
+                                    len: text.len(),
+                                },
+                            ),
+                            None => (false, NuxStringView::default()),
+                        };
+                        (CHANGE_EVENT_NAME, has_field_text, field_text)
+                    }
+                    EnginePressKind::Submit => (SUBMIT_EVENT_NAME, false, NuxStringView::default()),
+                    EnginePressKind::Tap | EnginePressKind::Slide => continue,
+                };
+                let (
+                    has_listener_target,
+                    listener_target_local_id,
+                    has_created_target,
+                    created_target_id,
+                ) = match press.object {
+                    Some(EngineObjectRef::Loaded(local)) => (true, local as usize, false, 0),
+                    Some(EngineObjectRef::Id(cid)) => (false, 0, true, cid),
+                    None => continue,
+                };
+                let idx = reported_event_idx;
+                reported_event_idx = reported_event_idx.saturating_add(1);
+                reports.push(NuxPlayerDriverReport {
+                    struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
+                        .unwrap_or(u32::MAX),
+                    event_local_index: idx,
+                    event_core_type: 128,
+                    name: NuxStringView {
+                        data: name_bytes.as_ptr().cast(),
+                        len: name_bytes.len(),
+                    },
+                    url: NuxStringView::default(),
+                    target: NuxStringView::default(),
+                    seconds_delay: 0.0,
+                    has_source_artboard_global_id: false,
+                    source_artboard_global_id: 0,
+                    has_listener_target,
+                    listener_target_local_id,
+                    path: ptr::null(),
+                    path_len: 0,
+                    list_items: ptr::null(),
+                    list_item_count: 0,
+                    properties: ptr::null(),
+                    property_count: 0,
+                    property_stride: std::mem::size_of::<NuxPlayerEventPropertyView>(),
+                    row_keys: ptr::null(),
+                    row_key_count: 0,
+                    has_field_text,
+                    field_text,
+                    has_motion_ended: false,
+                    motion_ended: 0,
+                    has_created_target,
+                    created_target_id,
+                });
+            }
+            _ => {}
+        }
+    }
+    reports
+}
+
 impl EngineDriver for EngineCDriver {
     fn drive(
         &mut self,
@@ -470,103 +648,7 @@ impl EngineDriver for EngineCDriver {
             prop_storage.push(props);
         }
 
-        let mut reports: Vec<NuxPlayerDriverReport> = Vec::with_capacity(round.events.len());
-        let mut reported_event_idx = 0usize;
-        for (ev, props) in round.events.iter().zip(prop_storage.iter()) {
-            match ev {
-                EnginePlayerEvent::Reported(name) => {
-                    let idx = reported_event_idx;
-                    reported_event_idx = reported_event_idx.saturating_add(1);
-                    reports.push(NuxPlayerDriverReport {
-                        struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
-                            .unwrap_or(u32::MAX),
-                        event_local_index: idx,
-                        event_core_type: 128,
-                        name: NuxStringView {
-                            data: name.as_ptr().cast(),
-                            len: name.len(),
-                        },
-                        url: NuxStringView::default(),
-                        target: NuxStringView::default(),
-                        seconds_delay: 0.0,
-                        has_source_artboard_global_id: false,
-                        source_artboard_global_id: 0,
-                        has_listener_target: false,
-                        listener_target_local_id: 0,
-                        path: ptr::null(),
-                        path_len: 0,
-                        list_items: ptr::null(),
-                        list_item_count: 0,
-                        properties: ptr::null(),
-                        property_count: 0,
-                        property_stride: std::mem::size_of::<NuxPlayerEventPropertyView>(),
-                        row_keys: ptr::null(),
-                        row_key_count: 0,
-                        has_field_text: false,
-                        field_text: NuxStringView::default(),
-                        has_motion_ended: false,
-                        motion_ended: 0,
-                        has_created_target: false,
-                        created_target_id: 0,
-                    });
-                }
-                EnginePlayerEvent::ScriptEvent(sev) => {
-                    let idx = reported_event_idx;
-                    reported_event_idx = reported_event_idx.saturating_add(1);
-                    let (
-                        has_listener_target,
-                        listener_target_local_id,
-                        has_created_target,
-                        created_target_id,
-                    ) = match sev.object {
-                        Some(EngineObjectRef::Loaded(local)) => (true, local as usize, false, 0),
-                        Some(EngineObjectRef::Id(cid)) => (false, 0, true, cid),
-                        None => (false, 0, false, 0),
-                    };
-                    reports.push(NuxPlayerDriverReport {
-                        struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
-                            .unwrap_or(u32::MAX),
-                        event_local_index: idx,
-                        event_core_type: u32::from(nux::engine::scene3d::TYPE_SCENE3D_EVENT_SLOT),
-                        name: NuxStringView {
-                            data: if sev.name.is_empty() {
-                                ptr::null()
-                            } else {
-                                sev.name.as_ptr().cast()
-                            },
-                            len: sev.name.len(),
-                        },
-                        url: NuxStringView::default(),
-                        target: NuxStringView::default(),
-                        seconds_delay: 0.0,
-                        has_source_artboard_global_id: false,
-                        source_artboard_global_id: 0,
-                        has_listener_target,
-                        listener_target_local_id,
-                        path: ptr::null(),
-                        path_len: 0,
-                        list_items: ptr::null(),
-                        list_item_count: 0,
-                        properties: if props.is_empty() {
-                            ptr::null()
-                        } else {
-                            props.as_ptr()
-                        },
-                        property_count: props.len(),
-                        property_stride: std::mem::size_of::<NuxPlayerEventPropertyView>(),
-                        row_keys: ptr::null(),
-                        row_key_count: 0,
-                        has_field_text: false,
-                        field_text: NuxStringView::default(),
-                        has_motion_ended: false,
-                        motion_ended: 0,
-                        has_created_target,
-                        created_target_id,
-                    });
-                }
-                _ => {}
-            }
-        }
+        let reports = build_driver_reports(round.events, &prop_storage);
         let round_view = NuxPlayerDriverRound {
             struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverRound>())
                 .unwrap_or(u32::MAX),

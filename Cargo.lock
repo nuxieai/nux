@@ -981,6 +981,8 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-metal",
  "objc2-quartz-core",
+ "primer-compile",
+ "primer-folder",
  "runtime-test-support",
  "serde_json",
  "sha2",
