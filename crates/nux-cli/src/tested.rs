@@ -28,7 +28,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use primer_compile::{MediaSummaryRow, format_media_summary, json_string};
+use primer_compile::{
+    MediaKind, MediaSetting, MediaStep, MediaSummaryRow, format_media_summary, json_string,
+};
 use primer_compile::warnings::{self, Warnings};
 use primer_folder::{Tested, TestedValue, Written};
 
@@ -47,7 +49,7 @@ pub(crate) struct MissingMedia {
 }
 
 /// Controls test filtering, per-test listing, and strict media gating in [`text`] and [`json`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ReportOptions {
     /// Active `--filter <pattern>` substring filter, if any.
     pub(crate) filter: Option<String>,
@@ -59,6 +61,17 @@ pub(crate) struct ReportOptions {
     pub(crate) strict_media: bool,
     /// Unresolved `nuxie/media` steps observed during the resolved-media compile.
     pub(crate) missing_media: Vec<MissingMedia>,
+    /// Publish-time `nuxie/media` steps captured from the resolved-media compile
+    /// (with `file` resolved to include `.pr` when present in the folder).
+    pub(crate) media_steps: Vec<MediaStep>,
+}
+
+pub(crate) fn media_kind_name(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Picture => "picture",
+        MediaKind::Video => "video",
+        MediaKind::Model3d => "model3d",
+    }
 }
 
 fn test_label(test: &Tested) -> String {
@@ -264,6 +277,19 @@ pub(crate) fn json(
             .collect();
         format!(",\"media\":[{}]", rows.join(","))
     };
+    let media_steps_field = if options.media_steps.is_empty() {
+        String::new()
+    } else {
+        let mut encoded = String::from(",\"media_steps\":[");
+        for (index, step) in options.media_steps.iter().enumerate() {
+            if index > 0 {
+                encoded.push(',');
+            }
+            write_media_step_json(&mut encoded, step);
+        }
+        encoded.push(']');
+        encoded
+    };
     let filter_fields = match &options.filter {
         Some(pattern) => {
             let filtered_out = options.total_tests.saturating_sub(tested.len());
@@ -295,13 +321,63 @@ pub(crate) fn json(
         String::new()
     };
     format!(
-        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}{missing_media_field}{filter_fields}}}\n",
+        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}{media_steps_field}{missing_media_field}{filter_fields}}}\n",
         json_string(warnings::FIELD),
         warnings.json(),
         json_string(warnings::MORE_FIELD),
         warnings.more,
         tests.join(",")
     )
+}
+
+fn json_opt_string(value: Option<&str>) -> String {
+    match value {
+        Some(text) => json_string(text),
+        None => "null".to_owned(),
+    }
+}
+
+fn write_media_step_json(out: &mut String, step: &MediaStep) {
+    let mut settings_json = String::new();
+    MediaSetting::Object(step.settings.clone()).write_json(&mut settings_json);
+    let mut seconds_json = String::new();
+    MediaSetting::Number(step.seconds).write_json(&mut seconds_json);
+    let references: Vec<String> = step
+        .references
+        .iter()
+        .map(|reference| {
+            format!(
+                "{{\"field\":{},\"from_step\":{},\"from_revision\":{}}}",
+                json_string(&reference.field),
+                json_string(&reference.from_step),
+                json_string(&reference.from_revision),
+            )
+        })
+        .collect();
+    let _ = write!(
+        out,
+        "{{\"key\":{},\"resource\":{},\"step\":{},\"kind\":{},\"file\":{},\"line\":{},\"model\":{},\"prompt\":{},\"settings\":{settings_json},\"references\":[{}],\"recipe\":{},\"revision\":{},\"chosen\":{},\"address\":{},\"width\":{},\"height\":{},\"bytes\":{},\"poster\":{},\"poster_width\":{},\"poster_height\":{},\"poster_bytes\":{},\"seconds\":{seconds_json}}}",
+        json_string(&step.key),
+        json_string(&step.resource),
+        json_opt_string(step.step.as_deref()),
+        json_string(media_kind_name(step.kind)),
+        json_string(&step.file),
+        step.line,
+        json_string(&step.model),
+        json_opt_string(step.prompt.as_deref()),
+        references.join(","),
+        json_string(&step.recipe),
+        json_string(&step.revision),
+        json_opt_string(step.chosen.as_deref()),
+        json_string(&step.address),
+        step.width,
+        step.height,
+        step.bytes,
+        json_opt_string(step.poster.as_deref()),
+        step.poster_width,
+        step.poster_height,
+        step.poster_bytes,
+    );
 }
 
 fn json_value(value: &TestedValue) -> Option<String> {
