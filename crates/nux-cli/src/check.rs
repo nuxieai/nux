@@ -991,6 +991,15 @@ pub(crate) fn load_resolved_media(folder: &Path, assets: &[(String, AssetKind, u
     resolved
 }
 
+fn resolve_source_file(files: &[(String, String)], file: &str) -> String {
+    let with_ext = format!("{file}{SOURCE}");
+    if files.iter().any(|(path, _)| path == &with_ext) {
+        with_ext
+    } else {
+        file.to_owned()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compiled_with_libraries_and_runner(
     loaded: Loaded,
@@ -1045,32 +1054,28 @@ pub(crate) fn compiled_with_libraries_and_runner(
             if let Some(refused) = validate_model3d_assets(folder, &built, &assets) {
                 Outcome::Refused(refused)
             } else {
-                // Capture unresolved `nuxie/media` steps AND missing drawn video posters
-                // from the resolved-media compile before re-compiling the stand-in build
-                // used for deterministic `.test.pr` runs.
+                // Capture compiler-evaluated `nuxie/media` steps (retaining real
+                // `media.lock`-resolved metadata), unresolved steps, and missing
+                // drawn video posters from the resolved-media compile before
+                // re-compiling the stand-in build used for deterministic `.test.pr` runs.
+                let media_steps: Vec<primer_compile::MediaStep> = built
+                    .media_steps
+                    .iter()
+                    .cloned()
+                    .map(|mut step| {
+                        step.file = resolve_source_file(&files, &step.file);
+                        step
+                    })
+                    .collect();
                 let missing_media: Vec<tested::MissingMedia> = if strict_media {
-                    let mut missing: Vec<tested::MissingMedia> = built
-                        .media_steps
+                    let mut missing: Vec<tested::MissingMedia> = media_steps
                         .iter()
                         .filter(|step| step.chosen.is_none())
-                        .map(|step| {
-                            let with_ext = format!("{}{SOURCE}", step.file);
-                            let file = if files.iter().any(|(path, _)| path == &with_ext) {
-                                with_ext
-                            } else {
-                                step.file.clone()
-                            };
-                            let kind = match step.kind {
-                                primer_compile::MediaKind::Picture => "picture",
-                                primer_compile::MediaKind::Video => "video",
-                                primer_compile::MediaKind::Model3d => "model3d",
-                            };
-                            tested::MissingMedia {
-                                key: step.key.clone(),
-                                file,
-                                line: step.line,
-                                kind,
-                            }
+                        .map(|step| tested::MissingMedia {
+                            key: step.key.clone(),
+                            file: step.file.clone(),
+                            line: step.line,
+                            kind: tested::media_kind_name(step.kind),
                         })
                         .collect();
                     for drawn in built.drawn_files() {
@@ -1084,20 +1089,11 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             continue;
                         }
                         let chosen_digest = format!("sha256:{video_hash}");
-                        let (key, file, line) = match built
-                            .media_steps
+                        let (key, file, line) = match media_steps
                             .iter()
                             .find(|step| step.chosen.as_deref() == Some(chosen_digest.as_str()))
                         {
-                            Some(step) => {
-                                let with_ext = format!("{}{SOURCE}", step.file);
-                                let file = if files.iter().any(|(path, _)| path == &with_ext) {
-                                    with_ext
-                                } else {
-                                    step.file.clone()
-                                };
-                                (step.key.clone(), file, step.line)
-                            }
+                            Some(step) => (step.key.clone(), step.file.clone(), step.line),
                             None => (drawn.to_owned(), MEDIA_LOCK_PATH.to_owned(), 1),
                         };
                         missing.push(tested::MissingMedia {
@@ -1115,7 +1111,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
                 // publication checks (`nuxie-experience-authority/src/repo/nux.rs`):
                 // validate resolved `media.lock` assets above, then run tests on the
                 // stand-in build whenever any media step resolved to a chosen blob.
-                let for_tests = if built.media_steps.iter().any(|step| step.chosen.is_some()) {
+                let for_tests = if media_steps.iter().any(|step| step.chosen.is_some()) {
                     primer_folder::compile_with_options(
                         &folder_input,
                         CompileOptions {
@@ -1154,6 +1150,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             list_tests,
                             strict_media,
                             missing_media,
+                            media_steps,
                         };
                         Outcome::Tested(tested, built.warnings, built.media_summary, report)
                     }

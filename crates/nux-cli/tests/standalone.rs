@@ -866,6 +866,370 @@ component Home
     assert_eq!(code, CLEAN, "--strict-media must pass once video poster is resolved:\n{out_poster_ok}");
     let parsed_ok: serde_json::Value = serde_json::from_str(&out_poster_ok).unwrap();
     assert_eq!(parsed_ok["missing_media"].as_array().map(Vec::len), Some(0), "{out_poster_ok}");
+    let video_steps = parsed_ok["media_steps"].as_array().expect("video media_steps array");
+    assert_eq!(video_steps.len(), 1, "{out_poster_ok}");
+    assert_eq!(video_steps[0]["kind"].as_str(), Some("video"));
+    assert_eq!(video_steps[0]["chosen"].as_str(), Some(format!("sha256:{video_hash}").as_str()));
+    assert_eq!(video_steps[0]["address"].as_str(), Some(media_asset_rel.as_str()));
+    assert_eq!(video_steps[0]["width"].as_u64(), Some(320));
+    assert_eq!(video_steps[0]["height"].as_u64(), Some(180));
+    assert_eq!(video_steps[0]["bytes"].as_u64(), Some(mp4_bytes.len() as u64));
+    assert_eq!(
+        video_steps[0]["poster"].as_str(),
+        Some(format!("{media_asset_rel}.poster.jpg").as_str())
+    );
+    assert_eq!(video_steps[0]["poster_width"].as_u64(), Some(320));
+    assert_eq!(video_steps[0]["poster_height"].as_u64(), Some(180));
+    assert_eq!(video_steps[0]["poster_bytes"].as_u64(), Some(jpeg_bytes.len() as u64));
+    assert_eq!(video_steps[0]["seconds"].as_f64(), Some(0.0));
+}
+
+#[test]
+fn check_json_exposes_media_steps_and_tracks_lock_resolution_and_invalidation() {
+    let png_bytes = |width: u32, height: u32, tag: u8| -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(13u32.to_be_bytes());
+        bytes.extend(b"IHDR");
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0]);
+        bytes.extend([tag; 16]);
+        bytes
+    };
+
+    let dir = TempDir::new("check-media-steps-json");
+    dir.write("nux.toml", "[app]\nplatform = \"nuxie\"\n");
+    dir.write(
+        "media.pr",
+        "\
+use picture, Picture from \"nuxie/media\"
+
+shape BaseSettings
+  aspect_ratio: string
+
+shape DerivedRefs
+  source: string
+
+source server hero_chain(): Picture
+  let base = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"mountain lake at sunrise\", settings=BaseSettings(aspect_ratio=\"16:9\"))
+  let derived = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"watercolor painting\", references=DerivedRefs(source=base.address))
+  derived
+",
+    );
+    dir.write(
+        "main.pr",
+        "\
+use hero_chain from \"media\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  resource hero = hero_chain()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home(art=hero.address)
+
+component Home
+  props
+    art: string
+
+  view
+    column
+      image art id=\"hero\" width=320 height=180
+",
+    );
+    dir.write(
+        "main.test.pr",
+        "\
+test \"runs on deterministic stand-in media even when media.lock resolves\"
+  event opened
+  expect route home
+  expect has \"hero\"
+  expect state hero.address == \"media/hero/derived\"
+  expect state hero.width == 0
+  expect state hero.height == 0
+",
+    );
+    let folder = dir.path.to_str().unwrap();
+
+    // 1. Unresolved 2-step chained graph emits exact evaluated `media_steps`.
+    let (code, out_initial) = call(&["check", folder, "--json"]);
+    assert_eq!(code, CLEAN, "initial check failed:\n{out_initial}");
+    let parsed_initial: serde_json::Value = serde_json::from_str(&out_initial).unwrap();
+    let steps_initial = parsed_initial["media_steps"].as_array().expect("media_steps array");
+    assert_eq!(steps_initial.len(), 2, "{out_initial}");
+
+    let base_initial = &steps_initial[0];
+    let derived_initial = &steps_initial[1];
+
+    let mut expected_base_settings = std::collections::BTreeMap::new();
+    expected_base_settings.insert(
+        "aspect_ratio".to_owned(),
+        primer_compile::MediaSetting::Text("16:9".to_owned()),
+    );
+    let expected_base_recipe = primer_compile::picture_recipe(
+        "xai/grok-imagine-image-2.0",
+        &expected_base_settings,
+        Some("mountain lake at sunrise"),
+        &[],
+    );
+    let expected_base_rev_unresolved = primer_compile::picture_revision(&expected_base_recipe, None);
+
+    assert_eq!(base_initial["key"].as_str(), Some("hero/base"));
+    assert_eq!(base_initial["resource"].as_str(), Some("hero"));
+    assert_eq!(base_initial["step"].as_str(), Some("base"));
+    assert_eq!(base_initial["kind"].as_str(), Some("picture"));
+    assert_eq!(base_initial["file"].as_str(), Some("media.pr"));
+    assert_eq!(base_initial["line"].as_u64(), Some(10));
+    assert_eq!(base_initial["model"].as_str(), Some("xai/grok-imagine-image-2.0"));
+    assert_eq!(base_initial["prompt"].as_str(), Some("mountain lake at sunrise"));
+    assert_eq!(base_initial["settings"], serde_json::json!({ "aspect_ratio": "16:9" }));
+    assert_eq!(base_initial["references"], serde_json::json!([]));
+    assert_eq!(base_initial["recipe"].as_str(), Some(expected_base_recipe.as_str()));
+    assert_eq!(base_initial["revision"].as_str(), Some(expected_base_rev_unresolved.as_str()));
+    assert!(base_initial["chosen"].is_null());
+    assert_eq!(base_initial["address"].as_str(), Some("media/hero/base"));
+    assert_eq!(base_initial["width"].as_u64(), Some(0));
+    assert_eq!(base_initial["height"].as_u64(), Some(0));
+    assert_eq!(base_initial["bytes"].as_u64(), Some(0));
+    assert!(base_initial["poster"].is_null());
+    assert_eq!(base_initial["poster_width"].as_u64(), Some(0));
+    assert_eq!(base_initial["poster_height"].as_u64(), Some(0));
+    assert_eq!(base_initial["poster_bytes"].as_u64(), Some(0));
+    assert_eq!(base_initial["seconds"].as_f64(), Some(0.0));
+
+    let expected_derived_recipe_unresolved = primer_compile::picture_recipe(
+        "xai/grok-imagine-image-2.0",
+        &std::collections::BTreeMap::new(),
+        Some("watercolor painting"),
+        &[primer_compile::MediaReference {
+            field: "source".to_owned(),
+            from_step: "hero/base".to_owned(),
+            from_revision: expected_base_rev_unresolved.clone(),
+        }],
+    );
+    let expected_derived_rev_unresolved =
+        primer_compile::picture_revision(&expected_derived_recipe_unresolved, None);
+
+    assert_eq!(derived_initial["key"].as_str(), Some("hero/derived"));
+    assert_eq!(derived_initial["resource"].as_str(), Some("hero"));
+    assert_eq!(derived_initial["step"].as_str(), Some("derived"));
+    assert_eq!(derived_initial["kind"].as_str(), Some("picture"));
+    assert_eq!(derived_initial["file"].as_str(), Some("media.pr"));
+    assert_eq!(derived_initial["line"].as_u64(), Some(11));
+    assert_eq!(derived_initial["model"].as_str(), Some("xai/grok-imagine-image-2.0"));
+    assert_eq!(derived_initial["prompt"].as_str(), Some("watercolor painting"));
+    assert_eq!(derived_initial["settings"], serde_json::json!({}));
+    assert_eq!(
+        derived_initial["references"],
+        serde_json::json!([{
+            "field": "source",
+            "from_step": "hero/base",
+            "from_revision": expected_base_rev_unresolved,
+        }])
+    );
+    assert_eq!(
+        derived_initial["recipe"].as_str(),
+        Some(expected_derived_recipe_unresolved.as_str())
+    );
+    assert_eq!(
+        derived_initial["revision"].as_str(),
+        Some(expected_derived_rev_unresolved.as_str())
+    );
+    assert!(derived_initial["chosen"].is_null());
+    assert_eq!(derived_initial["address"].as_str(), Some("media/hero/derived"));
+
+    // 2. Resolving step 1 in `media.lock` + `.nuxie/media/<hash>.png` reports real
+    //    step 1 metadata and updates step 2's `references[0].from_revision` and `recipe`.
+    let base_a_bytes = png_bytes(640, 360, 0x11);
+    let base_a_hash = nux_bundle_verify::sha256_hex(&base_a_bytes);
+    let base_a_chosen = format!("sha256:{base_a_hash}");
+    let base_a_rel = format!(".nuxie/media/{base_a_hash}.png");
+    let base_a_full = dir.path.join(&base_a_rel);
+    fs::create_dir_all(base_a_full.parent().unwrap()).unwrap();
+    fs::write(&base_a_full, &base_a_bytes).unwrap();
+    let lock_json = |entries: &[(&str, serde_json::Value)]| -> String {
+        let mut map = serde_json::Map::new();
+        for (recipe, value) in entries {
+            map.insert((*recipe).to_owned(), value.clone());
+        }
+        serde_json::json!({
+            "schema": "nuxie.media-lock.v1",
+            "entries": map,
+        })
+        .to_string()
+    };
+
+    dir.write(
+        "media.lock",
+        &lock_json(&[(
+            &expected_base_recipe,
+            serde_json::json!({
+                "chosen": base_a_chosen,
+                "made": [base_a_chosen],
+                "contentType": "image/png"
+            }),
+        )]),
+    );
+
+    let (code, out_step1) = call(&["check", folder, "--json"]);
+    assert_eq!(code, CLEAN, "check with resolved step 1 failed:\n{out_step1}");
+    let parsed_step1: serde_json::Value = serde_json::from_str(&out_step1).unwrap();
+    let steps_after_1 = parsed_step1["media_steps"].as_array().expect("media_steps array");
+    assert_eq!(steps_after_1.len(), 2, "{out_step1}");
+
+    let base_rev_a = primer_compile::picture_revision(&expected_base_recipe, Some(&base_a_chosen));
+    assert_eq!(steps_after_1[0]["recipe"].as_str(), Some(expected_base_recipe.as_str()));
+    assert_eq!(steps_after_1[0]["revision"].as_str(), Some(base_rev_a.as_str()));
+    assert_eq!(steps_after_1[0]["chosen"].as_str(), Some(base_a_chosen.as_str()));
+    assert_eq!(steps_after_1[0]["address"].as_str(), Some(base_a_rel.as_str()));
+    assert_eq!(steps_after_1[0]["width"].as_u64(), Some(640));
+    assert_eq!(steps_after_1[0]["height"].as_u64(), Some(360));
+    assert_eq!(steps_after_1[0]["bytes"].as_u64(), Some(base_a_bytes.len() as u64));
+
+    let derived_recipe_a = steps_after_1[1]["recipe"].as_str().unwrap().to_owned();
+    assert_ne!(derived_recipe_a, expected_derived_recipe_unresolved);
+    assert_eq!(
+        steps_after_1[1]["references"][0]["from_revision"].as_str(),
+        Some(base_rev_a.as_str())
+    );
+    assert!(steps_after_1[1]["chosen"].is_null());
+
+    // 3. Resolve step 2 under variation A, then switch step 1's `chosen` to a second
+    //    variation in `made` and verify step 2 is invalidated (`recipe` changes and
+    //    `chosen` becomes `null`).
+    let derived_a_bytes = png_bytes(512, 288, 0x22);
+    let derived_a_hash = nux_bundle_verify::sha256_hex(&derived_a_bytes);
+    let derived_a_chosen = format!("sha256:{derived_a_hash}");
+    let derived_a_rel = format!(".nuxie/media/{derived_a_hash}.png");
+    fs::write(dir.path.join(&derived_a_rel), &derived_a_bytes).unwrap();
+    dir.write(
+        "media.lock",
+        &lock_json(&[
+            (
+                &expected_base_recipe,
+                serde_json::json!({
+                    "chosen": base_a_chosen,
+                    "made": [base_a_chosen],
+                    "contentType": "image/png"
+                }),
+            ),
+            (
+                &derived_recipe_a,
+                serde_json::json!({
+                    "chosen": derived_a_chosen,
+                    "made": [derived_a_chosen],
+                    "contentType": "image/png"
+                }),
+            ),
+        ]),
+    );
+
+    let (code, out_both) = call(&["check", folder, "--json"]);
+    assert_eq!(code, CLEAN, "check with both steps resolved failed:\n{out_both}");
+    let parsed_both: serde_json::Value = serde_json::from_str(&out_both).unwrap();
+    let steps_both = parsed_both["media_steps"].as_array().expect("media_steps array");
+    assert_eq!(steps_both[1]["chosen"].as_str(), Some(derived_a_chosen.as_str()));
+    assert_eq!(steps_both[1]["address"].as_str(), Some(derived_a_rel.as_str()));
+    assert_eq!(steps_both[1]["width"].as_u64(), Some(512));
+    assert_eq!(steps_both[1]["height"].as_u64(), Some(288));
+    assert_eq!(steps_both[1]["bytes"].as_u64(), Some(derived_a_bytes.len() as u64));
+
+    let base_b_bytes = png_bytes(800, 450, 0x33);
+    let base_b_hash = nux_bundle_verify::sha256_hex(&base_b_bytes);
+    let base_b_chosen = format!("sha256:{base_b_hash}");
+    let base_b_rel = format!(".nuxie/media/{base_b_hash}.png");
+    fs::write(dir.path.join(&base_b_rel), &base_b_bytes).unwrap();
+    dir.write(
+        "media.lock",
+        &lock_json(&[
+            (
+                &expected_base_recipe,
+                serde_json::json!({
+                    "chosen": base_b_chosen,
+                    "made": [base_a_chosen, base_b_chosen],
+                    "contentType": "image/png"
+                }),
+            ),
+            (
+                &derived_recipe_a,
+                serde_json::json!({
+                    "chosen": derived_a_chosen,
+                    "made": [derived_a_chosen],
+                    "contentType": "image/png"
+                }),
+            ),
+        ]),
+    );
+
+    let (code, out_switched) = call(&["check", folder, "--json"]);
+    assert_eq!(code, CLEAN, "check after switching base chosen failed:\n{out_switched}");
+    let parsed_switched: serde_json::Value = serde_json::from_str(&out_switched).unwrap();
+    let steps_switched = parsed_switched["media_steps"].as_array().expect("media_steps array");
+    let base_rev_b = primer_compile::picture_revision(&expected_base_recipe, Some(&base_b_chosen));
+    assert_ne!(base_rev_b, base_rev_a);
+    assert_eq!(steps_switched[0]["chosen"].as_str(), Some(base_b_chosen.as_str()));
+    assert_eq!(steps_switched[0]["revision"].as_str(), Some(base_rev_b.as_str()));
+    assert_eq!(steps_switched[0]["address"].as_str(), Some(base_b_rel.as_str()));
+    assert_eq!(steps_switched[0]["width"].as_u64(), Some(800));
+    assert_eq!(steps_switched[0]["height"].as_u64(), Some(450));
+    assert_eq!(steps_switched[0]["bytes"].as_u64(), Some(base_b_bytes.len() as u64));
+
+    assert_eq!(
+        steps_switched[1]["references"][0]["from_revision"].as_str(),
+        Some(base_rev_b.as_str())
+    );
+    assert_ne!(steps_switched[1]["recipe"].as_str(), Some(derived_recipe_a.as_str()));
+    assert!(steps_switched[1]["chosen"].is_null());
+    assert_eq!(steps_switched[1]["address"].as_str(), Some("media/hero/derived"));
+    assert_eq!(steps_switched[1]["width"].as_u64(), Some(0));
+    assert_eq!(steps_switched[1]["height"].as_u64(), Some(0));
+    assert_eq!(steps_switched[1]["bytes"].as_u64(), Some(0));
+
+    // 4. Experiences without `nuxie/media` omit `media_steps` completely.
+    let plain_dir = TempDir::new("check-plain-no-media-steps");
+    plain_dir.write(
+        "main.pr",
+        "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"hello\"
+",
+    );
+    let (code, out_plain) = call(&["check", plain_dir.path.to_str().unwrap(), "--json"]);
+    assert_eq!(code, CLEAN, "plain check failed:\n{out_plain}");
+    let parsed_plain: serde_json::Value = serde_json::from_str(&out_plain).unwrap();
+    assert!(
+        parsed_plain.as_object().unwrap().get("media_steps").is_none(),
+        "non-media experience must omit media_steps:\n{out_plain}"
+    );
+    assert!(!out_plain.contains("\"media_steps\""), "{out_plain}");
 }
 
 #[test]
