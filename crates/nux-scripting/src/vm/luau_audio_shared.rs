@@ -100,11 +100,11 @@ impl SharedBudget {
     pub(crate) fn is_closed(&self) -> bool {
         lock(&self.state).closed
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "engine", feature = "compiler"))]
     pub(crate) fn used_bytes(&self) -> usize {
         lock(&self.state).bytes
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "engine", feature = "compiler"))]
     pub(crate) fn live_objects(&self) -> usize {
         lock(&self.state).objects
     }
