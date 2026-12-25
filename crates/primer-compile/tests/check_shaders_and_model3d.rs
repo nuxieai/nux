@@ -2392,3 +2392,315 @@ component Home
         );
     }
 }
+
+#[test]
+fn keyframes_graphics_worked_colors_for_use_scope_reactive_conflicts_and_clip_time_aliases() {
+    const GLOW_WGSL: &str = r#"
+struct Inputs {
+    /// default=0.5 range=0..2
+    speed: f32,
+    /// color default=#112233
+    glow_color: vec4<f32>,
+    /// color default=#112233
+    scale: vec4<f32>,
+};
+
+@group(1) @binding(0) var<uniform> input: Inputs;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>((input.glow_color.rgb + input.scale.rgb) * input.speed * 0.5, 1.0);
+}
+"#;
+
+    const ORB_LUAU: &str = r##"
+type Inputs = {
+    tilt: Input<number>,
+    accent: Input<Color>,
+}
+type Events = {}
+
+return function(scene: Scene3D<Inputs, Events>)
+    return {
+        tilt = 0,
+        accent = "#38bdf8",
+    }
+end
+"##;
+
+    // 1. Worked color expression (`fn accent_hex() -> string`) on `<shader>` (`glow_color`) and
+    //    `<scene3d>` (`accent`) + keyframes with worked expressions played ONLY inside `for` and
+    //    `<Use>` children + mixed `clip-time` / `animation-time` aliases merging into ONE track!
+    let ok_src = r##"use shader, model3d, scene3d from "nux/graphics"
+
+fn accent_hex(): string = "#ff6600"
+
+fn end_opacity(): number = 0.9
+
+keyframes glow_worked
+  0% glow_color=#112233 scale=#112233 opacity=0.2
+  100% glow_color=accent_hex() scale=accent_hex() opacity=end_opacity()
+
+keyframes orb_worked
+  0% accent=#38bdf8
+  100% accent=accent_hex()
+
+keyframes alias_merge
+  0% clip-time=0
+  100% animation-time=2
+
+shape Item
+  id: string
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Card
+  slot
+  view
+    column width=200 height=200
+      children
+
+component Home
+  state items: Item[] = [Item(id="a")]
+  view
+    column width=320 height=640
+      for item in items key=item.id
+        shader "shaders/glow.wgsl" width=120 height=120 animation="glow_worked 1s infinite"
+      Card
+        model3d "assets/trophy.glb" width=120 height=120 animation="alias_merge 1s infinite"
+        scene3d "scripts/orb.luau" width=120 height=120 animation="orb_worked 1s infinite"
+"##;
+    let ok_files = [
+        ("main.pr", ok_src),
+        ("shaders/glow.wgsl", GLOW_WGSL),
+        ("scripts/orb.luau", ORB_LUAU),
+    ];
+    let (plan, _, _) = compile_with_scene_in(&ok_files, ASSETS, &[], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("worked color + for/Use + clip-time alias merge must compile:\n{}", r.text(&ok_files)));
+
+    // Verify `alias_merge` emitted exactly ONE `Model3dBase::animationTimePropertyKey` track (not two!).
+    let t = plan.tables();
+    let mut anim_time_tracks = 0usize;
+    for (idx, part) in t.motion_parts.iter().enumerate() {
+        if type_symbol_for_key(part.kind) == Some("KeyedPropertyBase")
+            && let Some(consts) = t.motion_constants_of(primer_plan::MotionPartId(idx as u32))
+        {
+            for c in consts {
+                if property_symbol_for_key(c.property) == Some("KeyedPropertyBase::propertyKeyPropertyKey")
+                    && let EngineValue::Unsigned(target_key) = c.value
+                    && property_symbol_for_key(target_key as u16) == Some("Model3dBase::animationTimePropertyKey")
+                {
+                    anim_time_tracks += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        anim_time_tracks, 1,
+        "0% clip-time + 100% animation-time must merge into exactly 1 animationTime track"
+    );
+
+    // 2. Worked color fn returning a non-color string on `<shader>` uniform must be refused (`keyframes.value`).
+    let bad_worked_color = r##"use shader from "nux/graphics"
+
+fn bogus_color(): string = "not-a-color"
+
+keyframes bad_c
+  0% glow_color=#112233
+  100% glow_color=bogus_color()
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  view
+    column width=320 height=480
+      shader "shaders/glow.wgsl" width=120 height=120 animation="bad_c 1s infinite"
+"##;
+    let bad_worked_files = [("main.pr", bad_worked_color), ("shaders/glow.wgsl", GLOW_WGSL)];
+    let err_wc = compile_with_scene_in(&bad_worked_files, ASSETS, &[], "main", &HEADER)
+        .expect_err("worked color fn returning non-color string must be refused");
+    assert!(
+        err_wc.refusals.iter().any(|r| r.id == "keyframes.value" || r.id == "style.value"),
+        "expected color validation refusal, got: {:?}",
+        err_wc.refusals.iter().map(|r| (&r.id, &r.message)).collect::<Vec<_>>()
+    );
+
+    // 3. `clip-time` + `animation-time` on the SAME frame -> refused `keyframes.key_twice`;
+    //    and across two joined blocks targeting the same `<model3d>` -> refused `keyframes.heading_overlap`.
+    let same_frame_alias = r#"use model3d from "nux/graphics"
+
+keyframes dup
+  0% clip-time=0 animation-time=1
+  100% clip-time=2
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  view
+    column width=320 height=480
+      model3d "assets/trophy.glb" width=120 height=120 animation="dup 1s infinite"
+"#;
+    let sf_files = [("main.pr", same_frame_alias)];
+    let err_sf = check_in(&sf_files, ASSETS, &[], "main")
+        .expect_err("clip-time + animation-time on same frame must be refused");
+    assert!(
+        err_sf.refusals.iter().any(|r| r.id == "keyframes.key_twice"),
+        "expected keyframes.key_twice, got: {:?}",
+        err_sf.refusals.iter().map(|r| (&r.id, &r.message)).collect::<Vec<_>>()
+    );
+
+    let overlap_alias = r#"use model3d from "nux/graphics"
+
+keyframes own_k
+  0% clip-time=0
+  100% clip-time=1
+
+keyframes outer_k
+  "trophy"
+    0% animation-time=0
+    100% animation-time=2
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  view
+    column width=320 height=480 animation="outer_k 1s infinite"
+      model3d "assets/trophy.glb" id="trophy" width=120 height=120 animation="own_k 1s infinite"
+"#;
+    let ov_files = [("main.pr", overlap_alias)];
+    let err_ov = check_in(&ov_files, ASSETS, &[], "main")
+        .expect_err("clip-time + animation-time across two animations must be refused");
+    assert!(
+        err_ov.refusals.iter().any(|r| r.id == "keyframes.heading_overlap"),
+        "expected keyframes.heading_overlap, got: {:?}",
+        err_ov.refusals.iter().map(|r| (&r.id, &r.message)).collect::<Vec<_>>()
+    );
+
+    // 4. Reactive binding vs keyframe conflict refusals (`keyframes.missing_frame` & `animation.ends_bound`)
+    //    on `<shader>`, `<model3d>`, and `<scene3d>`.
+    for (label, kf, tag_line, expected_id) in [
+        (
+            "shader reactive speed missing 0% frame",
+            "keyframes k\n  50% speed=1.5\n  100% speed=2.0",
+            r#"shader "shaders/glow.wgsl" width=120 height=120 speed=val animation="k 1s infinite""#,
+            "keyframes.missing_frame",
+        ),
+        (
+            "shader reactive speed one-shot puts back",
+            "keyframes k\n  0% speed=0.5\n  100% speed=1.5",
+            r#"shader "shaders/glow.wgsl" width=120 height=120 speed=val animation="k 1s""#,
+            "animation.ends_bound",
+        ),
+        (
+            "model3d reactive yaw missing 100% frame",
+            "keyframes k\n  0% yaw=-20\n  50% yaw=20",
+            r#"model3d "assets/trophy.glb" width=120 height=120 yaw=val animation="k 1s infinite""#,
+            "keyframes.missing_frame",
+        ),
+        (
+            "model3d reactive yaw one-shot puts back",
+            "keyframes k\n  0% yaw=-20\n  100% yaw=20",
+            r#"model3d "assets/trophy.glb" width=120 height=120 yaw=val animation="k 1s""#,
+            "animation.ends_bound",
+        ),
+        (
+            "scene3d reactive tilt missing 0% frame",
+            "keyframes k\n  50% tilt=10\n  100% tilt=20",
+            r#"scene3d "scripts/orb.luau" width=120 height=120 tilt=val animation="k 1s infinite""#,
+            "keyframes.missing_frame",
+        ),
+        (
+            "scene3d reactive tilt one-shot puts back",
+            "keyframes k\n  0% tilt=0\n  100% tilt=20",
+            r#"scene3d "scripts/orb.luau" width=120 height=120 tilt=val animation="k 1s""#,
+            "animation.ends_bound",
+        ),
+    ] {
+        let src = format!(
+            r#"use shader, model3d, scene3d from "nux/graphics"
+
+{kf}
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  state val = 1.0
+  view
+    column width=320 height=480
+      {tag_line}
+"#
+        );
+        let conflict_files = [
+            ("main.pr", src.as_str()),
+            ("shaders/glow.wgsl", GLOW_WGSL),
+            ("scripts/orb.luau", ORB_LUAU),
+        ];
+        let err = compile_with_scene_in(&conflict_files, ASSETS, &[], "main", &HEADER)
+            .expect_err(&format!("{label} must be refused"));
+        assert!(
+            err.refusals.iter().any(|r| r.id == expected_id),
+            "{label}: expected `{expected_id}`, got: {:?}",
+            err.refusals.iter().map(|r| (&r.id, &r.message)).collect::<Vec<_>>()
+        );
+    }
+}

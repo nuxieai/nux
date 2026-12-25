@@ -2948,7 +2948,10 @@ impl DragEntry {
         if platform == ScrollPlatform::Android {
             self.impulse_tracker.release_velocity(idle)
         } else {
-            let (vx_ms, vy_ms, _) = self.vel_estimator.release_velocity(false, idle);
+            // Pass `outside_bounds = true` so gentle drag release/pull-back speeds
+            // (e.g. 150..250 pt/s) are preserved instead of zeroed by scroll's
+            // in-bounds inertial deadzone (`IOS_RELEASE_MIN_SPEED_PT_PER_MS_SQ`).
+            let (vx_ms, vy_ms, _) = self.vel_estimator.release_velocity(true, idle);
             (vx_ms * 1000.0, vy_ms * 1000.0)
         }
     }
@@ -3876,11 +3879,18 @@ impl ScrollTable {
                 let target_axis = sign * offscreen_dist;
                 let dist_rem = (target_axis - start_axis).abs().max(1.0);
                 let cross_factor = f64::from(d.effective_cross_axis());
+                let sanitize_vel = |v: f64, max: f64| -> f64 {
+                    if v.is_finite() {
+                        v.clamp(-max, max)
+                    } else {
+                        0.0
+                    }
+                };
                 let (vx_raw, vy_raw) = (
-                    rel.vx_raw.clamp(-MAX_FLY_OFF_VELOCITY_PT_S, MAX_FLY_OFF_VELOCITY_PT_S),
-                    rel.vy_raw.clamp(-MAX_FLY_OFF_VELOCITY_PT_S, MAX_FLY_OFF_VELOCITY_PT_S),
+                    sanitize_vel(rel.vx_raw, MAX_FLY_OFF_VELOCITY_PT_S),
+                    sanitize_vel(rel.vy_raw, MAX_FLY_OFF_VELOCITY_PT_S),
                 );
-                let (vx, vy, v_axis_mag) = if d.axis == 1 {
+                let (mut vx, mut vy, v_axis_mag) = if d.axis == 1 {
                     let v_primary = if sign > 0.0 {
                         vx_raw.max(MIN_FLY_OFF_SPEED_PT_S)
                     } else {
@@ -3898,6 +3908,14 @@ impl ScrollTable {
                     (v_cross, v_primary, v_primary.abs())
                 };
                 let duration = (dist_rem / v_axis_mag.max(MIN_FLY_OFF_SPEED_PT_S)).clamp(0.08, 0.40);
+                // Ensure the thrown card always clears `offscreen_dist` within `duration`,
+                // even on tall tablet/desktop viewports where `dist_rem / v_axis_mag > 0.40s`.
+                let ensured_primary = sign * v_axis_mag.max(dist_rem / duration);
+                if d.axis == 1 {
+                    vx = ensured_primary;
+                } else {
+                    vy = ensured_primary;
+                }
                 d.anim = DragAnim::FlyOff {
                     start_x: f64::from(d.offset_x),
                     start_y: f64::from(d.offset_y),
@@ -3944,28 +3962,33 @@ impl ScrollTable {
             }
 
             // Compute visual release velocity along both axes, accounting for
-            // rubber-band resistance slope when past threshold in `Tug` mode.
+            // unarmed-side / past-threshold rubber-band resistance slope.
             let past_knee = d.mode == DragMode::Tug
                 && d.raw_delta.abs() > d.effective_threshold();
-            let primary_slope = if past_knee {
+            let unarmed_side = (d.raw_delta > 0.0 && !d.armed_positive)
+                || (d.raw_delta < 0.0 && !d.armed_negative);
+            let primary_slope = if unarmed_side || past_knee {
                 f64::from(SWIPE_PAST_RESISTANCE)
             } else {
                 1.0
             };
             let cross_factor = f64::from(d.effective_cross_axis());
+            let sanitize_spring_vel = |v: f64| -> f64 {
+                if v.is_finite() {
+                    v.clamp(-MAX_SPRING_BACK_VELOCITY_PT_S, MAX_SPRING_BACK_VELOCITY_PT_S)
+                } else {
+                    0.0
+                }
+            };
             let (vx0, vy0) = if d.axis == 1 {
                 (
-                    (rel.vx_raw * primary_slope)
-                        .clamp(-MAX_SPRING_BACK_VELOCITY_PT_S, MAX_SPRING_BACK_VELOCITY_PT_S),
-                    (rel.vy_raw * cross_factor)
-                        .clamp(-MAX_SPRING_BACK_VELOCITY_PT_S, MAX_SPRING_BACK_VELOCITY_PT_S),
+                    sanitize_spring_vel(rel.vx_raw * primary_slope),
+                    sanitize_spring_vel(rel.vy_raw * cross_factor),
                 )
             } else {
                 (
-                    (rel.vx_raw * cross_factor)
-                        .clamp(-MAX_SPRING_BACK_VELOCITY_PT_S, MAX_SPRING_BACK_VELOCITY_PT_S),
-                    (rel.vy_raw * primary_slope)
-                        .clamp(-MAX_SPRING_BACK_VELOCITY_PT_S, MAX_SPRING_BACK_VELOCITY_PT_S),
+                    sanitize_spring_vel(rel.vx_raw * cross_factor),
+                    sanitize_spring_vel(rel.vy_raw * primary_slope),
                 )
             };
 
@@ -5475,8 +5498,11 @@ impl ScrollTable {
                                 tree.any_in_ancestry_has_flag(d.owner_node, NodeFlags::LEAVING);
                             if leaving {
                                 let t = dur;
-                                let nx = *start_x + *vx * t;
-                                let ny = *start_y + *vy * t * 0.7;
+                                let (nx, ny) = if d.axis == 1 {
+                                    (*start_x + *vx * t, *start_y + *vy * t * 0.7)
+                                } else {
+                                    (*start_x + *vx * t * 0.7, *start_y + *vy * t)
+                                };
                                 d.offset_x = nx as f32;
                                 d.offset_y = ny as f32;
                                 d.presented = if d.axis == 1 { d.offset_x } else { d.offset_y };

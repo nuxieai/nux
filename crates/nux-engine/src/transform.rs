@@ -404,8 +404,8 @@ impl TransformTable {
                 continue;
             }
             if local_dirty {
-                let x = self.x[i] + self.drag_x[i];
-                let y = self.y[i] + self.drag_y[i];
+                let x = self.x.get(i).copied().unwrap_or(0.0) + self.drag_x.get(i).copied().unwrap_or(0.0);
+                let y = self.y.get(i).copied().unwrap_or(0.0) + self.drag_y.get(i).copied().unwrap_or(0.0);
                 let rotation = self.rotation[i];
                 let scale_x = self.scale_x[i];
                 let scale_y = self.scale_y[i];

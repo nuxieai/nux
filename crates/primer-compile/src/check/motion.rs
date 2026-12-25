@@ -1119,7 +1119,10 @@ impl<'a> Checker<'a> {
         let before = self.refusals.len();
         let mut graphics_frames: Vec<out::GraphicsFrame> = Vec::new();
         let mut box_frames: Vec<FrameDecl> = Vec::new();
-        let mut keyed_names: Vec<String> = Vec::new();
+        let mut keyed_names: HashSet<String> = HashSet::new();
+        // Track canonicalized graphics attributes per frame time so aliases
+        // (`clip-time` vs `animation-time`) on the same frame are refused.
+        let mut seen_graphics_at: Vec<(f64, String, Span)> = Vec::new();
         for written_frame in self.meter.each(written_frames) {
             let at = match (written_frame.at, timed) {
                 (syn::FrameAt::Time(t), true) => t,
@@ -1140,16 +1143,45 @@ impl<'a> Checker<'a> {
                 }
                 match self.check_graphics_key(block_file, comp_file, element_span, element_id, &block_name, contract, attribute) {
                     GraphicsKeyMatch::Matched(Some(key)) => {
-                        if !self.meter.each(&keyed_names).any(|existing_name| existing_name == name) {
-                            keyed_names.push(name.to_string());
+                        if let Some((_, _, first)) = self
+                            .meter
+                            .each(&seen_graphics_at)
+                            .find(|(time, canonical, _)| *time == at && *canonical == key.attribute)
+                        {
+                            let first = *first;
+                            let message = match element_id {
+                                Some(id) if animation.heading.is_some() => format!(
+                                    "`{name}` is keyed twice at `{}` under `\"{id}\"`: a property of an element has one value at each time of a block",
+                                    spelled_at(at, timed)
+                                ),
+                                _ => format!(
+                                    "`{name}` is keyed twice at `{}`: a property has one value at each time of a block",
+                                    spelled_at(at, timed)
+                                ),
+                            };
+                            let also = vec![Seen {
+                                file: block_file,
+                                at: first,
+                                note: format!("`{}` is keyed here first", key.attribute),
+                            }];
+                            self.raise(Raised {
+                                also,
+                                ..Raised::new(block_file, attribute.name.span, ids::KEYFRAMES_KEY_TWICE, message, ids::KEYFRAMES_KEY_TWICE.remedy())
+                            });
+                            continue;
                         }
+                        seen_graphics_at.push((at, key.attribute.clone(), attribute.name.span));
+                        keyed_names.insert(key.attribute.clone());
                         g_keys.push(*key);
                     }
                     GraphicsKeyMatch::Matched(None) => {}
                     GraphicsKeyMatch::NotGraphics => {
                         if words::KEYED.contains(&name) && !words::PART_PAINT_KEYED.contains(&name) && name != words::PATH_DATA {
-                            if !self.meter.each(&keyed_names).any(|existing_name| existing_name == name) {
-                                keyed_names.push(name.to_string());
+                            keyed_names.insert(name.to_string());
+                            if let Some(sides) = words::longhands(name) {
+                                for side in sides { // unmetered: fixed four sides/corners
+                                    keyed_names.insert((*side).to_string());
+                                }
                             }
                             if name == words::BORDER_RADIUS {
                                 if let Some(value) = self.key_value(block_file, name, &attribute.value) {
@@ -1230,18 +1262,36 @@ impl<'a> Checker<'a> {
             if animated(&earlier.animation) && animated(animation) {
                 continue;
             }
-            let earlier_prop = earlier
-                .frames
-                .iter()
-                .flat_map(|f| f.keys.iter().map(|k| k.attribute.as_str()))
-                .chain(earlier.box_frames.iter().flat_map(|f| f.keys.iter().map(|k| k.property.as_str())))
-                .find(|&prop| { // unmetered: few keyed properties per join
-                    keyed_names.iter().any(|cur| {
-                        cur == prop
-                            || words::longhands(cur).is_some_and(|sides| sides.contains(&prop))
-                            || words::longhands(prop).is_some_and(|sides| sides.contains(&cur.as_str()))
-                    })
-                });
+            let mut earlier_prop: Option<&str> = None;
+            for frame in self.meter.each(&earlier.frames) {
+                for key in self.meter.each(&frame.keys) {
+                    if keyed_names.contains(key.attribute.as_str()) {
+                        earlier_prop = Some(key.attribute.as_str());
+                        break;
+                    }
+                }
+                if earlier_prop.is_some() {
+                    break;
+                }
+            }
+            if earlier_prop.is_none() {
+                for frame in self.meter.each(&earlier.box_frames) {
+                    for key in self.meter.each(&frame.keys) {
+                        let prop = key.property.as_str();
+                        let overlaps = keyed_names.contains(prop)
+                            || words::longhands(prop).is_some_and(|sides| {
+                                sides.iter().any(|&side| keyed_names.contains(side)) // unmetered: fixed four sides/corners
+                            });
+                        if overlaps {
+                            earlier_prop = Some(prop);
+                            break;
+                        }
+                    }
+                    if earlier_prop.is_some() {
+                        break;
+                    }
+                }
+            }
             if let Some(prop) = earlier_prop {
                 let first_block = self
                     .keyframes
@@ -1284,14 +1334,16 @@ impl<'a> Checker<'a> {
         let name = attribute.name.text.as_str();
         match contract {
             super::GraphicsContract::Model3d => {
-                let symbol = match name {
-                    words::MODEL3D_YAW => "Model3dBase::yawPropertyKey",
-                    words::MODEL3D_PITCH => "Model3dBase::pitchPropertyKey",
-                    words::MODEL3D_DISTANCE => "Model3dBase::distancePropertyKey",
-                    words::MODEL3D_FOV => "Model3dBase::fovPropertyKey",
-                    words::MODEL3D_EXPOSURE => "Model3dBase::exposurePropertyKey",
-                    words::MODEL3D_AUTO_ROTATE => "Model3dBase::autoRotateSpeedPropertyKey",
-                    words::MODEL3D_CLIP_TIME | "animation-time" => "Model3dBase::animationTimePropertyKey",
+                let (canonical, symbol) = match name {
+                    words::MODEL3D_YAW => (words::MODEL3D_YAW, "Model3dBase::yawPropertyKey"),
+                    words::MODEL3D_PITCH => (words::MODEL3D_PITCH, "Model3dBase::pitchPropertyKey"),
+                    words::MODEL3D_DISTANCE => (words::MODEL3D_DISTANCE, "Model3dBase::distancePropertyKey"),
+                    words::MODEL3D_FOV => (words::MODEL3D_FOV, "Model3dBase::fovPropertyKey"),
+                    words::MODEL3D_EXPOSURE => (words::MODEL3D_EXPOSURE, "Model3dBase::exposurePropertyKey"),
+                    words::MODEL3D_AUTO_ROTATE => (words::MODEL3D_AUTO_ROTATE, "Model3dBase::autoRotateSpeedPropertyKey"),
+                    words::MODEL3D_CLIP_TIME | "animation-time" => {
+                        (words::MODEL3D_CLIP_TIME, "Model3dBase::animationTimePropertyKey")
+                    }
                     _ => return GraphicsKeyMatch::NotGraphics,
                 };
                 let Some(number) = self.graphics_key_number(block_file, name, &attribute.value) else {
@@ -1299,7 +1351,7 @@ impl<'a> Checker<'a> {
                 };
                 GraphicsKeyMatch::Matched(Some(Box::new(out::GraphicsKey {
                     span: attribute.span,
-                    attribute: name.to_string(),
+                    attribute: canonical.to_string(),
                     target: out::GraphicsKeyTarget::Model3d(symbol),
                     value: out::GraphicsKeyValue::Number(number),
                 })))
@@ -1426,7 +1478,7 @@ impl<'a> Checker<'a> {
                         }
                     };
                 }
-                if analysis.textures.iter().any(|t| t.name == name) {
+                if self.meter.each(&analysis.textures).any(|t| t.name == name) {
                     let also = vec![Seen {
                         file: comp_file,
                         at: element_span,
@@ -1474,7 +1526,7 @@ impl<'a> Checker<'a> {
                         value: out::GraphicsKeyValue::Number(number),
                     })));
                 }
-                if let Some(decl) = analysis.inputs.iter().find(|input| input.name == name) {
+                if let Some(decl) = self.meter.each(&analysis.inputs).find(|input| input.name == name) {
                     return match decl.kind {
                         out::Scene3dInputKind::Number => {
                             let Some(number) = self.graphics_key_number(block_file, name, &attribute.value) else {

@@ -4010,7 +4010,17 @@ impl<'p> Emit<'p> {
                         pending.push(&case.shows);
                     }
                 }
-                ViewNode::Use(_) | ViewNode::For(_) | ViewNode::Children { .. } => {}
+                ViewNode::Use(used) => {
+                    pending.extend(self.m().each(&used.children));
+                }
+                ViewNode::For(row) => {
+                    if row.inline {
+                        pending.extend(self.m().each(&row.body));
+                    } else {
+                        pending.extend(self.m().each(&row.row.children));
+                    }
+                }
+                ViewNode::Children { .. } => {}
             }
         }
     }
@@ -4087,7 +4097,7 @@ impl<'p> Emit<'p> {
                                     let refused = written.is_err();
                                     let done = self.finished(code, written, Leaves::Value(&expr.ty));
                                     if let (Ok(ty), false) = (self.ty(&expr.ty), refused) {
-                                        worked.push((index, block.file, key.attribute.as_str(), expr, done, ty));
+                                        worked.push((index, block.file, words::COLOR_PROPERTY, expr, done, ty));
                                     }
                                 }
                             }
@@ -4126,7 +4136,7 @@ impl<'p> Emit<'p> {
             return;
         }
         let (router, meter) = (self.router_slot.is_some(), self.meter);
-        let probed = self.probe(|b, strings| {
+        let probed = self.probe(true, |b, strings| {
             // The location type, as the plan written next names it.
             if router {
                 b.location_type();
@@ -4316,7 +4326,7 @@ impl<'p> Emit<'p> {
             return Vec::new();
         }
         let meter = self.meter;
-        let probed = self.probe(|b, strings| {
+        let probed = self.probe(false, |b, strings| {
             for (id, _, open) in meter.each(waiting.iter()) {
                 b.task_waits(*id, |e| open.replay(e, strings, meter));
             }
@@ -4339,11 +4349,42 @@ impl<'p> Emit<'p> {
     /// ([`Self::standing`]) and each frame value ([`Self::frame_values`]).
     /// The copy is let go, so the plan written next is as it was. One copy
     /// a plan, uncharged: every part of it was charged as written.
-    fn probe<T>(&self, write: impl FnOnce(&mut Builder, &RefCell<Strings>) -> T) -> Result<(Plan, T), LoadError> {
+    fn probe<T>(&self, strip_views: bool, write: impl FnOnce(&mut Builder, &RefCell<Strings>) -> T) -> Result<(Plan, T), LoadError> {
         let mut probe = self.b.clone();
         let strings = RefCell::new(self.strings.borrow().clone());
         let made = write(&mut probe, &strings);
         let mut tables = probe.finish();
+        if strip_views && tables.elements.is_empty() {
+            // Frame-value evaluation runs during `program_rows()` before
+            // `scene()`/`populate_made()` emits `tables.elements`. Strip
+            // component view rows from this throwaway probe copy so
+            // `check_placed` does not reject placed `ArmRoute::Created`
+            // regions/bindings whose made elements are written later.
+            tables.bindings.clear();
+            tables.binding_targets.clear();
+            tables.site_constants.clear();
+            tables.site_targets.clear();
+            tables.regions.clear();
+            tables.arms.clear();
+            tables.object_arms.clear();
+            tables.arm_props.clear();
+            tables.handed.clear();
+            tables.inputs.clear();
+            tables.engine_events.clear();
+            tables.event_arguments.clear();
+            tables.swipe_controls.clear();
+            tables.swipe_sides.clear();
+            tables.islands.clear();
+            tables.handlers.clear();
+            tables.arguments.clear();
+            tables.shared_elements.clear();
+            for component in self.m().each(&mut tables.components) {
+                component.bindings = primer_plan::Rows::new(0, 0);
+                component.regions = primer_plan::Rows::new(0, 0);
+                component.inputs = primer_plan::Rows::new(0, 0);
+                component.engine_events = primer_plan::Rows::new(0, 0);
+            }
+        }
         self.mark_holders(&mut tables);
         primer_plan::save_what_conditions_read(&mut tables);
         let provides = self.provides(&tables);

@@ -997,6 +997,27 @@ impl InputTable {
         self.focused_node
     }
 
+    #[inline]
+    fn release_drag_entry_on_interrupt(d: &mut crate::scroll::DragEntry) {
+        d.active = false;
+        if d.is_drag_source {
+            if d.offset_x != 0.0 || d.offset_y != 0.0 {
+                d.pending_release = Some(DragReleasePending {
+                    committed_dir: None,
+                    vx_raw: 0.0,
+                    vy_raw: 0.0,
+                });
+            } else {
+                d.reset_live_state();
+            }
+        } else {
+            d.raw_delta = 0.0;
+            d.presented = 0.0;
+            d.offset_x = 0.0;
+            d.offset_y = 0.0;
+        }
+    }
+
     /// Cancels any latched scroll or drag gesture on `pointer_down` when an
     /// exclusive inner interactive target (such as `<model3d orbit>`) claims the pointer.
     pub fn cancel_latched_scroll_and_drag(&mut self, scrolls: &mut ScrollTable) {
@@ -1009,10 +1030,9 @@ impl InputTable {
         if let Some(did) = self.active_drag.take()
             && let Some(d) = scrolls.drag_mut(did)
         {
-            d.active = false;
-            d.raw_delta = 0.0;
-            d.presented = 0.0;
+            Self::release_drag_entry_on_interrupt(d);
         }
+        self.drag_started = false;
         self.active_scroll = None;
         self.scroll_chain.clear();
         self.scroll_drag_started = false;
@@ -1066,9 +1086,7 @@ impl InputTable {
         if let Some(did) = self.active_drag.take()
             && let Some(d) = scrolls.drag_mut(did)
         {
-            d.active = false;
-            d.raw_delta = 0.0;
-            d.presented = 0.0;
+            Self::release_drag_entry_on_interrupt(d);
         }
         self.drag_started = false;
         self.scroll_drag_started = false;
@@ -1103,23 +1121,7 @@ impl InputTable {
         if let Some(did) = self.active_drag.take()
             && let Some(d) = scrolls.drag_mut(did)
         {
-            d.active = false;
-            if d.is_drag_source {
-                if d.offset_x != 0.0 || d.offset_y != 0.0 {
-                    d.pending_release = Some(DragReleasePending {
-                        committed_dir: None,
-                        vx_raw: 0.0,
-                        vy_raw: 0.0,
-                    });
-                } else {
-                    d.reset_live_state();
-                }
-            } else {
-                d.raw_delta = 0.0;
-                d.presented = 0.0;
-                d.offset_x = 0.0;
-                d.offset_y = 0.0;
-            }
+            Self::release_drag_entry_on_interrupt(d);
         }
         self.drag_started = false;
         self.pressed_node = None;
@@ -1390,11 +1392,15 @@ impl InputTable {
                     self.active_drag = Some(did);
                     if let Some(d) = scrolls.drag_mut(did) {
                         if d.is_drag_source {
-                            let was_animating = d.is_animating();
-                            if was_animating {
+                            let was_displaced = d.is_animating()
+                                || d.pending_release.is_some()
+                                || d.offset_x.abs() > 1e-3
+                                || d.offset_y.abs() > 1e-3;
+                            if was_displaced {
                                 d.anim = DragAnim::None;
                                 d.caught_in_flight = true;
                                 caught_moving_drag = true;
+                                d.presented = if d.axis == 1 { d.offset_x } else { d.offset_y };
                                 d.raw_delta = d.raw_from_presented(d.presented);
                                 d.catch_raw_delta = d.raw_delta;
                                 d.catch_cross_offset = d.cross_offset();

@@ -6389,6 +6389,8 @@ fn swipe_mode_throw_threshold_and_cross_axis_emit_drag_source_properties() {
         ("invalid swipe-mode word", "swiperight=accept swipe-mode=\"fling\""),
         ("zero swipe-threshold", "swiperight=accept swipe-threshold=0"),
         ("negative swipe-threshold", "swiperight=accept swipe-threshold=-12"),
+        ("f32 overflow swipe-threshold", "swiperight=accept swipe-threshold=1e300"),
+        ("f32 underflow swipe-threshold", "swiperight=accept swipe-threshold=1e-300"),
         ("drag-cross-axis above 1", "swiperight=accept drag-cross-axis=1.5"),
         ("negative drag-cross-axis", "swiperight=accept drag-cross-axis=-0.1"),
     ] {

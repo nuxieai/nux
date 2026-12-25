@@ -771,7 +771,7 @@ impl<'p> Emit<'p> {
     /// out (`animation.ends_bound`).
     pub(in crate::emit) fn motion_refusals(&mut self, element: &'p ElementDecl, above: Option<&'p ElementDecl>, placed_by_use: bool, inherits: Inherits<'_>, cx: &Cx<'p>) {
         for animation in self.m().each(element.keying()) {
-            if let Some(gjoin) = element.graphics_keys.iter().find(|j| j.own && j.animation.clock == animation.clock) { // unmetered: few graphics joins per element
+            if let Some(gjoin) = self.m().each(&element.graphics_keys).find(|j| j.own && j.animation.clock == animation.clock) {
                 self.motion_refused_frames(element, animation, &gjoin.box_frames, above, placed_by_use, inherits, cx);
             } else {
                 self.motion_refused(element, animation, above, placed_by_use, inherits, cx);
@@ -780,6 +780,120 @@ impl<'p> Emit<'p> {
         for gjoin in self.m().each(&element.graphics_keys) {
             if !gjoin.own {
                 self.motion_refused_frames(element, &gjoin.animation, &gjoin.box_frames, above, placed_by_use, inherits, cx);
+            }
+            self.motion_refused_graphics(element, gjoin, inherits, cx);
+        }
+    }
+
+    fn motion_refused_graphics(&mut self, element: &'p ElementDecl, join: &'p GraphicsKeyJoin, inherits: Inherits<'_>, cx: &Cx<'p>) {
+        if join.frames.is_empty() {
+            return;
+        }
+        let program = self.program;
+        let Some(block) = program.keyframes.get(join.animation.keyframes) else { return };
+        let meter = self.m();
+        let (tag, name) = (element.tag.text.as_str(), block.name.text.as_str());
+        let end = block.length().unwrap_or(100.0);
+        let spelled = |at: f64| {
+            let unit = if block.timed { "ms" } else { "%" };
+            if at.fract() == 0.0 { format!("`{}{unit}`", at as i64) } else { format!("`{at}{unit}`") }
+        };
+        let heading = join.animation.heading.and_then(|at| block.headings.get(at)).map(|h| h.id.text.as_str());
+        let mut keyed_attrs: Vec<(&'p str, &'p GraphicsKeyTarget, f64, f64)> = Vec::new();
+        for frame in meter.each(&join.frames) {
+            for key in meter.each(&frame.keys) {
+                self.meter.charge(keyed_attrs.len().saturating_add(1));
+                if let Some(entry) = keyed_attrs.iter_mut().find(|(_, existing_target, _, _)| *existing_target == &key.target) { // unmetered: charged above
+                    entry.2 = entry.2.min(frame.at);
+                    entry.3 = entry.3.max(frame.at);
+                } else {
+                    keyed_attrs.push((key.attribute.as_str(), &key.target, frame.at, frame.at));
+                }
+            }
+        }
+        for (keyed, target, first, last) in meter.each(keyed_attrs) {
+            let is_bound = match target {
+                GraphicsKeyTarget::Model3d(symbol) => element.model3d.as_ref().is_some_and(|model| {
+                    let opt = match *symbol {
+                        "Model3dBase::yawPropertyKey" => &model.yaw,
+                        "Model3dBase::pitchPropertyKey" => &model.pitch,
+                        "Model3dBase::distancePropertyKey" => &model.distance,
+                        "Model3dBase::fovPropertyKey" => &model.fov,
+                        "Model3dBase::exposurePropertyKey" => &model.exposure,
+                        "Model3dBase::autoRotateSpeedPropertyKey" => &model.auto_rotate,
+                        "Model3dBase::animationTimePropertyKey" => &model.clip_time,
+                        _ => &None,
+                    };
+                    opt.as_ref().is_some_and(|shown| look::shown_fixed(meter, shown).is_none())
+                }),
+                GraphicsKeyTarget::ShaderDrawable(symbol) => element.shader.as_ref().is_some_and(|shader| {
+                    let opt = match *symbol {
+                        "ShaderDrawableBase::timeScalePropertyKey" => &shader.time_scale,
+                        "ShaderDrawableBase::resolutionScalePropertyKey" => &shader.resolution_scale,
+                        _ => &None,
+                    };
+                    opt.as_ref().is_some_and(|shown| look::shown_fixed(meter, shown).is_none())
+                }),
+                GraphicsKeyTarget::ShaderInput { name: input_name, .. } => element.shader.as_ref().is_some_and(|shader| {
+                    meter
+                        .each(&shader.inputs)
+                        .find(|input| input.name.text == *input_name)
+                        .is_some_and(|input| {
+                            matches!(input.value, crate::checked::ShaderInputValue::Value(_))
+                                && look::shader_input_fixed(meter, &program.tokens, input, inherits).is_none()
+                        })
+                }),
+                GraphicsKeyTarget::Scene3d(symbol) => element.scene3d.as_deref().is_some_and(|scene3d| {
+                    let opt = match *symbol {
+                        "Scene3dBase::timeScalePropertyKey" => &scene3d.time_scale,
+                        "Scene3dBase::exposurePropertyKey" => &scene3d.exposure,
+                        "Scene3dBase::resolutionScalePropertyKey" => &scene3d.resolution_scale,
+                        _ => &None,
+                    };
+                    opt.as_ref().is_some_and(|shown| look::shown_fixed(meter, shown).is_none())
+                }),
+                GraphicsKeyTarget::Scene3dInput { name: input_name, .. } => element.scene3d.as_deref().is_some_and(|scene3d| {
+                    meter
+                        .each(&scene3d.inputs)
+                        .find(|input| input.name.text == *input_name)
+                        .is_some_and(|input| {
+                            matches!(input.value, crate::checked::Scene3dInputValue::Value(_))
+                                && look::scene3d_input_fixed(meter, &program.tokens, input, inherits).is_none()
+                        })
+                }),
+            };
+            if !is_bound {
+                continue;
+            }
+            self.at = (cx.file, join.animation.span);
+            let missing: Vec<String> = [(first > 0.0, 0.0), (last < end, end)]
+                .into_iter() // unmetered: fixed two endpoints
+                .filter(|(missing, _)| *missing)
+                .map(|(_, at)| spelled(at))
+                .collect();
+            if !missing.is_empty() {
+                let (frames, which) = match missing.as_slice() {
+                    [one] if first > 0.0 => (format!("a {one} frame"), "first frame"),
+                    [one] => (format!("a {one} frame"), "last frame"),
+                    [first_str, last_str, ..] => (format!("a {first_str} and a {last_str} frame"), "first and last frames"),
+                    [] => continue,
+                };
+                let (message, fix) = match heading {
+                    Some(id) => (
+                        format!("`{name}` leaves `{keyed}` out of its {which} under `\"{id}\"`, which then hold that `{tag}`'s own `{keyed}`, and that is worked out as the view runs"),
+                        format!("Add {frames} for `{keyed}` under `\"{id}\"` in `{name}`, with the value it starts or ends at."),
+                    ),
+                    None => (
+                        format!("`{name}` leaves `{keyed}` out of its {which}, which then hold this `{tag}`'s own `{keyed}`, and that is worked out as the view runs"),
+                        format!("Add {frames} for `{keyed}` to `{name}`, with the value it starts or ends at."),
+                    ),
+                };
+                meter.charge(message.len().saturating_add(fix.len()));
+                let _ = self.refuse_here(ids::KEYFRAMES_MISSING_FRAME, message, Remedy::written(Written::MissingFrame, fix));
+            } else if join.animation.puts_back() {
+                let message = format!("`{name}` plays once and then this `{tag}` goes back to its own `{keyed}`, which is worked out as the view runs");
+                meter.charge(message.len());
+                let _ = self.refuse_here(ids::ANIMATION_ENDS_BOUND, message, ids::ANIMATION_ENDS_BOUND.remedy());
             }
         }
     }
@@ -909,7 +1023,8 @@ impl<'p> Emit<'p> {
                 let (frames, which) = match missing.as_slice() {
                     [one] if first > 0.0 => (format!("a {one} frame"), "first frame"),
                     [one] => (format!("a {one} frame"), "last frame"),
-                    _ => (format!("a {} and a {} frame", missing[0], missing[1]), "first and last frames"),
+                    [first_str, last_str, ..] => (format!("a {first_str} and a {last_str} frame"), "first and last frames"),
+                    [] => continue,
                 };
                 let (message, fix) = match heading {
                     Some(id) => (
@@ -1211,12 +1326,12 @@ impl<'p> Emit<'p> {
         let frames = join.animation.frames(block);
         let duration = frames.duration;
         let end = block.length().unwrap_or(100.0);
-        // Distinct keyed attributes in authored order with their earliest/latest `at`.
+        // Distinct keyed targets in authored order with their earliest/latest `at`.
         let mut keyed_attrs: Vec<(&'p str, &'p GraphicsKeyTarget, f64, f64)> = Vec::new();
         for frame in meter.each(&join.frames) {
             for key in meter.each(&frame.keys) {
                 self.meter.charge(keyed_attrs.len().saturating_add(1));
-                if let Some(entry) = keyed_attrs.iter_mut().find(|(attr, _, _, _)| *attr == key.attribute.as_str()) { // unmetered: charged above
+                if let Some(entry) = keyed_attrs.iter_mut().find(|(_, existing_target, _, _)| *existing_target == &key.target) { // unmetered: charged above
                     entry.2 = entry.2.min(frame.at);
                     entry.3 = entry.3.max(frame.at);
                 } else {
