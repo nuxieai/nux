@@ -22,7 +22,7 @@ use std::thread;
 
 use core::ffi::c_void;
 
-use nux_machine::{CallId, Ending, Environment, FailureCode, Gesture, Id, Moment, NoteKind, RecordId, SwipeDoes};
+use nux_machine::{CallId, Ending, Environment, FailureCode, Gesture, Id, Moment, NoteKind, RecordId};
 use primer_plan::{Detent, EntrySurface, Number, Place, Presentation};
 use primer_plan::SceneAsset;
 use nux_scene_driver::{Half, Phase, PressTarget, SceneTarget, SwipeDirection, SwipeTarget};
@@ -31,7 +31,7 @@ use nux_machine::Declined;
 use nux_machine_session::engine_path::NuxMachineSceneObject;
 use nux_machine_session::world::Clock;
 use nux_machine_session::{
-    self as session, Argument, ArgumentValue, AskedAbout, Control, Delivery, Given, HostFault, OpenedPlan, Reason, ResourceValueKind, Restore, Row, Session, SlotValue, Status, SwipeDown, WebReturnMode,
+    self as session, Argument, ArgumentValue, AskedAbout, Control, Delivery, Given, HostFault, OpenedPlan, Reason, ResourceValueKind, Restore, Row, Session, SlotValue, Status, SwipeDoes, SwipeDown, WebReturnMode,
 };
 
 use crate::driver::{self, NuxMachinePlayerDriver, NuxMachineSceneWriterCalls};
@@ -246,6 +246,7 @@ pub const NUX_MACHINE_GESTURE_BACK: u32 = 1;
 pub const NUX_MACHINE_SWIPE_STAYS: u32 = 0;
 pub const NUX_MACHINE_SWIPE_PRESSES: u32 = 1;
 pub const NUX_MACHINE_SWIPE_CLOSES: u32 = 2;
+pub const NUX_MACHINE_SWIPE_PRESSES_INTERACTIVE: u32 = 3;
 
 // Where an extern runs.
 pub const NUX_MACHINE_PLACE_CLIENT: u32 = 0;
@@ -3580,6 +3581,7 @@ fn swipe_does(does: SwipeDoes) -> u32 {
     match does {
         SwipeDoes::Stays => NUX_MACHINE_SWIPE_STAYS,
         SwipeDoes::Presses { .. } => NUX_MACHINE_SWIPE_PRESSES,
+        SwipeDoes::PressesInteractive { .. } => NUX_MACHINE_SWIPE_PRESSES_INTERACTIVE,
         SwipeDoes::Closes { .. } => NUX_MACHINE_SWIPE_CLOSES,
     }
 }

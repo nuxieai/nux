@@ -67,7 +67,7 @@ use nux_conversation::bytes::{self as conversation, BytesError as ConversationEr
 use nux_conversation::{Asked, CallArrival, CopyGiven, CopyHeld, ItemNumber, Said};
 use nux_machine::{
     CallId, Counts, Declined, Effect, Ending, Environment, Event, EventKind, Failure, FailureCode, FaultCode, Gesture, Heard,
-    Instance, InstanceView, Key, Known, KnownFact, KnownItem, Marks, Moment, Nested, OnStack, Place, Record, RecordId, Reply, ResourceState, Side, Step, SwipeDoes, Trigger,
+    Instance, InstanceView, Key, Known, KnownFact, KnownItem, Marks, Moment, Nested, OnStack, Place, Record, RecordId, Reply, ResourceState, Side, Step, Trigger,
     View, WebReturnMode, begin_on_platform, carried_taken, holders_items, load_plan_with_limits, moment_text, noted, page, settle, step, step_local_restore, unstarted,
 };
 use primer_plan::limits::{MAX_KNOWN_SIZE, PlanLimits};
@@ -1504,6 +1504,28 @@ pub enum SwipeDown<'a> {
     Unsaid,
     None,
     Control(&'a str),
+}
+
+/// What a swipe gesture on a presentation in this session does, including
+/// pure read-only probing of control press handlers on native `"push"` and
+/// `"sheet"` presentations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwipeDoes {
+    /// Nothing: the presentation stays, and nothing is delivered.
+    Stays,
+    /// The control its row names is pressed, and pressing it does not cleanly
+    /// pop this pushed page or dismiss this sheet (for example, it opens a
+    /// confirmation modal or stays on screen). Hosts hold native dismissal/pop
+    /// back and deliver this as a held swipe.
+    Presses { instance: Instance, handler: HandlerId },
+    /// The control its row names is pressed, and a pure read-only probe
+    /// verified that pressing it cleanly pops this pushed page to the entry
+    /// beneath it or cleanly dismisses this sheet segment (or exits cleanly
+    /// without opening a modal/confirmation dialog). Hosts may run a 1:1
+    /// native interactive transition and deliver the swipe on completion.
+    PressesInteractive { instance: Instance, handler: HandlerId },
+    /// The presentation `instance` closes directly.
+    Closes { instance: Instance },
 }
 
 /// The stack of `record`, bottom first: the instances it presents, from
@@ -4867,15 +4889,13 @@ impl Session {
         })
     }
 
-    /// Pure, read-only probe checking whether pressing `(instance, handler)`
-    /// removes `top` from the stack while keeping `under` alive on the stack
-    /// (zero mutation, zero effects run).
-    fn probe_press_pops_to(&self, instance: Instance, handler: HandlerId, top: Instance, under: Instance) -> bool {
-        let Some(record) = self.device.alive.copy.as_ref().filter(|r| r.ended().is_none()).cloned() else {
-            return false;
-        };
+    /// Pure, read-only probe of pressing `(instance, handler)` on a cloned copy
+    /// of the live record and view (zero mutation, zero effects run).
+    fn probe_press(&self, instance: Instance, handler: HandlerId) -> Option<nux_machine::StepResult> {
+        let record = self.device.alive.copy.as_ref().filter(|r| r.ended().is_none()).cloned()?;
+        let now = record.now().map_or(self.now, |last| if self.now.0 >= last.0 { self.now } else { last });
         let event = Event {
-            now: self.now,
+            now,
             side: Side::Client,
             plan: self.plan.name(),
             generation: record.generation(),
@@ -4886,12 +4906,57 @@ impl Session {
                 values: Vec::new(),
             },
         };
-        let result = step(&self.plan, record, self.device.alive.view.clone(), event);
-        if result.record.ended().is_some() {
+        Some(step(&self.plan, record, self.device.alive.view.clone(), event))
+    }
+
+    /// Pure, read-only probe checking whether pressing `(instance, handler)`
+    /// cleanly pops `top` so `under` is directly on top of the stack without
+    /// pushing a confirmation dialog, replacing `top`, exiting, or opening a
+    /// web surface (zero mutation, zero effects run).
+    fn probe_press_pops_to(&self, instance: Instance, handler: HandlerId, top: Instance, under: Instance) -> bool {
+        let Some(result) = self.probe_press(instance, handler) else {
+            return false;
+        };
+        if result.record.ended().is_some()
+            || result.effects.iter().any(|e| matches!(e, Effect::OpenWebSurface { .. }))
+        {
             return false;
         }
         let after = result.record.stack();
-        !after.iter().any(|s| s.instance == top) && after.iter().any(|s| s.instance == under)
+        !after.iter().any(|s| s.instance == top)
+            && after.last().is_some_and(|s| s.instance == under)
+    }
+
+    /// Pure, read-only probe checking whether pressing `(instance, handler)`
+    /// cleanly dismisses the sheet segment rooted at `sheet_instance` (removing
+    /// `sheet_instance` and everything pushed over it without pushing a
+    /// confirmation modal or replacement screen, or exiting cleanly without
+    /// faulting; zero mutation, zero effects run).
+    fn probe_press_dismisses_sheet(
+        &self,
+        instance: Instance,
+        handler: HandlerId,
+        before: &[OnStack],
+        sheet_index: usize,
+        sheet_instance: Instance,
+    ) -> bool {
+        let Some(result) = self.probe_press(instance, handler) else {
+            return false;
+        };
+        if !matches!(result.record.ended(), None | Some(Ending::Finished | Ending::Exited))
+            || result.effects.iter().any(|e| matches!(e, Effect::OpenWebSurface { .. }))
+        {
+            return false;
+        }
+        let after = result.record.stack();
+        if after.iter().any(|s| s.instance == sheet_instance) {
+            return false;
+        }
+        let Some(beneath) = before.get(..sheet_index) else {
+            return false;
+        };
+        after.len() <= beneath.len()
+            && after.iter().zip(beneath.iter()).all(|(a, b)| a.instance == b.instance)
     }
 
     /// Begin (or re-catch mid-settle) a Wake-Beneath Lazy-Commit interactive
@@ -4940,13 +5005,13 @@ impl Session {
         let Some(under_comp) = self.component_of(under_entry.instance) else {
             return Ok(false);
         };
-        let Some(does) = self.swipe_would(index, gesture) else {
+        let Some(does) = nux_machine::swipe_would(t, &stack, &self.device.alive.view, index, gesture) else {
             return Ok(false);
         };
         let (action, would_pop) = match does {
-            SwipeDoes::Stays => return Ok(false),
-            SwipeDoes::Closes { instance } => (InteractiveAction::Close { instance }, true),
-            SwipeDoes::Presses { instance, handler } => {
+            nux_machine::SwipeDoes::Stays => return Ok(false),
+            nux_machine::SwipeDoes::Closes { instance } => (InteractiveAction::Close { instance }, true),
+            nux_machine::SwipeDoes::Presses { instance, handler } => {
                 let pops = self.probe_press_pops_to(instance, handler, Instance(presentation.instance), under_entry.instance);
                 (InteractiveAction::Press { instance, handler }, pops)
             }
@@ -7515,8 +7580,8 @@ impl Session {
                                             SwipeMode::ContentLeft | SwipeMode::EdgeLeft => Gesture::Back,
                                         };
                                         let enabled = !matches!(
-                                            self.swipe_would(idx, gesture),
-                                            None | Some(SwipeDoes::Stays)
+                                            nux_machine::swipe_would(t, &stack, &self.device.alive.view, idx, gesture),
+                                            None | Some(nux_machine::SwipeDoes::Stays)
                                         );
                                         if enabled {
                                             match mode {
@@ -8127,9 +8192,39 @@ impl Session {
 
     /// What `gesture` on the presentation at `index` of what is shown
     /// would do now: the machine's one rule ([`nux_machine::swipe_would`])
-    /// on the stack and the view. Reads only. None past the top.
+    /// on the stack and the view, augmented on native `"push"` and `"sheet"`
+    /// presentations with a pure, read-only probe of control press handlers
+    /// (`PressesInteractive` vs `Presses`). Reads only. None past the top.
     pub fn swipe_would(&self, index: usize, gesture: Gesture) -> Option<SwipeDoes> {
-        nux_machine::swipe_would(self.plan.tables(), &self.stack(), &self.device.alive.view, index, gesture)
+        let stack = self.stack();
+        let t = self.plan.tables();
+        let raw = nux_machine::swipe_would(t, &stack, &self.device.alive.view, index, gesture)?;
+        Some(match raw {
+            nux_machine::SwipeDoes::Stays => SwipeDoes::Stays,
+            nux_machine::SwipeDoes::Closes { instance } => SwipeDoes::Closes { instance },
+            nux_machine::SwipeDoes::Presses { instance, handler } => {
+                let interactive = match (gesture, stack.get(index)) {
+                    (Gesture::Back, Some(at))
+                        if matches!(route_of(t, at.shown), Some((_, primer_plan::Presentation::Push))) =>
+                    {
+                        index.checked_sub(1).and_then(|prev| stack.get(prev)).is_some_and(|under| {
+                            self.probe_press_pops_to(instance, handler, at.instance, under.instance)
+                        })
+                    }
+                    (Gesture::Down, Some(at))
+                        if matches!(route_of(t, at.shown), Some((_, primer_plan::Presentation::Sheet))) =>
+                    {
+                        self.probe_press_dismisses_sheet(instance, handler, &stack, index, at.instance)
+                    }
+                    _ => false,
+                };
+                if interactive {
+                    SwipeDoes::PressesInteractive { instance, handler }
+                } else {
+                    SwipeDoes::Presses { instance, handler }
+                }
+            }
+        })
     }
 
     /// `gesture` on the presentation at `index` of what is shown, at
@@ -8144,7 +8239,9 @@ impl Session {
         // does ([`Session::after_delivery`]).
         let delivered = match does {
             SwipeDoes::Stays => Ok(()),
-            SwipeDoes::Presses { instance, handler } => self.delivery().and_then(|delivery| delivery.press(instance, handler, now)),
+            SwipeDoes::Presses { instance, handler } | SwipeDoes::PressesInteractive { instance, handler } => {
+                self.delivery().and_then(|delivery| delivery.press(instance, handler, now))
+            }
             SwipeDoes::Closes { instance } => self.delivery().and_then(|delivery| delivery.closed(instance.0, now)),
         };
         Some(delivered.map(|()| does))
@@ -26068,5 +26165,422 @@ component Top
             "re-selecting previously covered root_a after dropping root_b must reset cover_progress to 0.0 on Duo peer (opacity ~1.0), got {}",
             r14_peer_engine.transforms.render_opacity(peer_copy_idx)
         );
+    }
+
+    #[test]
+    fn native_push_swipe_probe_clean_pop_vs_confirm_replace_exit_and_dynamic_toggle() {
+        const SRC: &str = r##"routes nav
+  home "/"
+  clean "/clean"
+  confirm "/confirm"
+  replace_route "/replace"
+  exit_route "/exit"
+  dynamic "/dynamic"
+  dialog "/dialog"
+
+event client open_clean()
+event client open_confirm()
+event client open_replace()
+event client open_exit()
+event client open_dynamic()
+
+component App
+  state backs = 0
+  state prompts = 0
+  state dirty = false
+
+  on open_clean
+    go_clean
+
+  on open_confirm
+    go_confirm
+
+  on open_replace
+    go_replace
+
+  on open_exit
+    go_exit
+
+  on open_dynamic
+    go_dynamic
+
+  action go_clean
+    nav = push(push(nav, path("home")), path("clean"))
+
+  action go_confirm
+    nav = push(push(nav, path("home")), path("confirm"))
+
+  action go_replace
+    nav = push(push(nav, path("home")), path("replace_route"))
+
+  action go_exit
+    nav = push(push(nav, path("home")), path("exit_route"))
+
+  action go_dynamic
+    nav = push(push(nav, path("home")), path("dynamic"))
+
+  action clean_back
+    backs = backs + 1
+    nav = back(nav)
+
+  action confirm_back
+    prompts = prompts + 1
+    nav = push(nav, path("dialog"))
+
+  action replace_back
+    nav = replace(nav, path("dialog"))
+
+  action exit_back
+    nav = empty(nav)
+    exit
+
+  action toggle_dirty
+    dirty = not dirty
+
+  action dynamic_back
+    if dirty
+      prompts = prompts + 1
+      nav = push(nav, path("dialog"))
+    else
+      backs = backs + 1
+      nav = back(nav)
+
+  action close_dialog
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home
+      if e.name == "clean"
+        PushPage(on_back=clean_back) presentation="push" swipe="back"
+      if e.name == "confirm"
+        PushPage(on_back=confirm_back) presentation="push" swipe="back"
+      if e.name == "replace_route"
+        PushPage(on_back=replace_back) presentation="push" swipe="back"
+      if e.name == "exit_route"
+        PushPage(on_back=exit_back) presentation="push" swipe="back"
+      if e.name == "dynamic"
+        DynamicPushPage(on_back=dynamic_back, on_toggle=toggle_dirty) presentation="push" swipe="back"
+      if e.name == "dialog"
+        DialogPage(on_close=close_dialog) presentation="sheet" swipe="close"
+
+component Home
+  view
+    column
+      text "Home"
+
+component PushPage
+  props
+    on_back: action
+  view
+    column
+      button id="back" press=on_back
+        text "Back"
+
+component DynamicPushPage
+  props
+    on_back: action
+    on_toggle: action
+  view
+    column
+      button id="back" press=on_back
+        text "Back"
+      button id="toggle" press=on_toggle
+        text "Toggle"
+
+component DialogPage
+  props
+    on_close: action
+  view
+    column
+      button id="close" press=on_close
+        text "Close"
+"##;
+        let files = [("main.pr", SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "push-swipe-probe", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+
+        // 1. Clean-pop push route -> PressesInteractive; probing/cancelling leaves state untouched;
+        //    delivering runs `clean_back` side effects and pops cleanly to `home`.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_clean", 100).unwrap();
+        assert_eq!(s.stack().len(), 2);
+        let push_inst = s.stack()[1].instance;
+        assert!(matches!(
+            s.swipe_would(1, Gesture::Back),
+            Some(SwipeDoes::PressesInteractive { instance, .. }) if instance == push_inst
+        ));
+        // Repeated probes (equivalent to cancelling native pop) mutate zero state.
+        assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::PressesInteractive { .. })));
+        assert_eq!(s.slot("backs"), Ok(SlotValue::Number(0.0)));
+        assert_eq!(s.stack().len(), 2);
+        // Completing the pop delivers `clean_back` and pops cleanly.
+        assert!(matches!(
+            s.swipe(1, Gesture::Back, 200),
+            Some(Ok(SwipeDoes::PressesInteractive { instance, .. })) if instance == push_inst
+        ));
+        assert_eq!(s.slot("backs"), Ok(SlotValue::Number(1.0)));
+        assert_eq!(s.stack().len(), 1);
+
+        // 2. Push route whose back opens a confirmation modal -> non-interactive Presses.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_confirm", 100).unwrap();
+        assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::Presses { .. })));
+        assert_eq!(s.slot("prompts"), Ok(SlotValue::Number(0.0)));
+        assert!(matches!(s.swipe(1, Gesture::Back, 200), Some(Ok(SwipeDoes::Presses { .. }))));
+        assert_eq!(s.slot("prompts"), Ok(SlotValue::Number(1.0)));
+        assert_eq!(s.stack().len(), 3);
+
+        // 3. Push route whose back replaces top with dialog -> non-interactive Presses.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_replace", 100).unwrap();
+        assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::Presses { .. })));
+
+        // 4. Push route whose back empties stack and exits -> non-interactive Presses.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_exit", 100).unwrap();
+        assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::Presses { .. })));
+
+        // 5. Dynamic state toggle flips cleanly between PressesInteractive and Presses.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_dynamic", 100).unwrap();
+        let dyn_pres = s.presented(1).unwrap().presentation;
+        s.round(dyn_pres, true, &[], &mut |_| true).unwrap();
+        assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::PressesInteractive { .. })));
+        let dyn_comp = s.plan.tables().stack_routes[5].component;
+        let toggle_id = univ_8368_created_id(&s, &names, dyn_pres, dyn_comp, "toggle");
+        s.delivery().unwrap().scene_press(dyn_pres, PressTarget::Created(toggle_id), &[], 150).unwrap();
+        assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::Presses { .. })));
+        s.delivery().unwrap().scene_press(dyn_pres, PressTarget::Created(toggle_id), &[], 175).unwrap();
+        assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::PressesInteractive { .. })));
+    }
+
+    #[test]
+    fn native_sheet_swipe_probe_clean_dismiss_exit_quiet_confirm_and_pushed_child() {
+        const SRC: &str = r##"routes nav
+  home "/"
+  clean_sheet "/clean"
+  exit_sheet "/exit"
+  quiet_sheet "/quiet"
+  confirm_modal_sheet "/confirm-modal"
+  inline_stay_sheet "/inline-stay"
+  replace_sheet "/replace"
+  child_pop_only "/child-pop-only"
+  child_dismiss_all "/child-dismiss-all"
+  alert "/alert"
+
+event client open_clean()
+event client open_root_exit()
+event client open_root_quiet()
+event client open_confirm_modal()
+event client open_inline_stay()
+event client open_replace()
+event client open_child_pop_only()
+event client open_child_dismiss_all()
+
+component App
+  state closes = 0
+  state prompts = 0
+  state inline_warning = false
+
+  on open_clean
+    go_clean
+
+  on open_root_exit
+    go_root_exit
+
+  on open_root_quiet
+    go_root_quiet
+
+  on open_confirm_modal
+    go_confirm_modal
+
+  on open_inline_stay
+    go_inline_stay
+
+  on open_replace
+    go_replace
+
+  on open_child_pop_only
+    go_child_pop_only
+
+  on open_child_dismiss_all
+    go_child_dismiss_all
+
+  action go_clean
+    nav = push(push(nav, path("home")), path("clean_sheet"))
+
+  action go_root_exit
+    nav = push(nav, path("exit_sheet"))
+
+  action go_root_quiet
+    nav = push(nav, path("quiet_sheet"))
+
+  action go_confirm_modal
+    nav = push(push(nav, path("home")), path("confirm_modal_sheet"))
+
+  action go_inline_stay
+    nav = push(push(nav, path("home")), path("inline_stay_sheet"))
+
+  action go_replace
+    nav = push(push(nav, path("home")), path("replace_sheet"))
+
+  action go_child_pop_only
+    nav = push(push(push(nav, path("home")), path("clean_sheet")), path("child_pop_only"))
+
+  action go_child_dismiss_all
+    nav = push(push(push(nav, path("home")), path("clean_sheet")), path("child_dismiss_all"))
+
+  action dismiss_clean
+    closes = closes + 1
+    nav = back(nav)
+
+  action dismiss_exit
+    closes = closes + 1
+    nav = empty(nav)
+    exit
+
+  action dismiss_quiet
+    closes = closes + 1
+    nav = empty(nav)
+
+  action ask_confirm_modal
+    prompts = prompts + 1
+    nav = push(nav, path("alert"))
+
+  action show_inline_warning
+    prompts = prompts + 1
+    inline_warning = true
+
+  action replace_with_alert
+    nav = replace(nav, path("alert"))
+
+  action dismiss_sheet_segment
+    closes = closes + 1
+    nav = back(back(nav))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home
+      if e.name == "clean_sheet"
+        SheetPage(on_close=dismiss_clean) presentation="sheet" swipe="close"
+      if e.name == "exit_sheet"
+        SheetPage(on_close=dismiss_exit) presentation="sheet" swipe="close"
+      if e.name == "quiet_sheet"
+        SheetPage(on_close=dismiss_quiet) presentation="sheet" swipe="close"
+      if e.name == "confirm_modal_sheet"
+        SheetPage(on_close=ask_confirm_modal) presentation="sheet" swipe="close"
+      if e.name == "inline_stay_sheet"
+        SheetPage(on_close=show_inline_warning) presentation="sheet" swipe="close"
+      if e.name == "replace_sheet"
+        SheetPage(on_close=replace_with_alert) presentation="sheet" swipe="close"
+      if e.name == "child_pop_only"
+        SheetPage(on_close=dismiss_clean) presentation="push"
+      if e.name == "child_dismiss_all"
+        SheetPage(on_close=dismiss_sheet_segment) presentation="push"
+      if e.name == "alert"
+        AlertPage presentation="sheet" swipe=none
+
+component Home
+  view
+    column
+      text "Home"
+
+component SheetPage
+  props
+    on_close: action
+  view
+    column
+      button id="close" press=on_close
+        text "Close"
+
+component AlertPage
+  view
+    column
+      text "Alert"
+"##;
+        let files = [("main.pr", SRC)];
+        let (plan, _names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "sheet-swipe-probe", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+
+        // 1. Clean-dismiss sheet over cover -> PressesInteractive; cancel leaves state untouched;
+        //    commit runs `dismiss_clean` and pops cleanly.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_clean", 100).unwrap();
+        assert_eq!(s.stack().len(), 2);
+        assert!(matches!(s.swipe_would(1, Gesture::Down), Some(SwipeDoes::PressesInteractive { .. })));
+        assert_eq!(s.slot("closes"), Ok(SlotValue::Number(0.0)));
+        assert!(matches!(s.swipe(1, Gesture::Down, 200), Some(Ok(SwipeDoes::PressesInteractive { .. }))));
+        assert_eq!(s.slot("closes"), Ok(SlotValue::Number(1.0)));
+        assert_eq!(s.stack().len(), 1);
+
+        // 2. Root sheet exiting cleanly -> PressesInteractive; commit exits cleanly.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_root_exit", 100).unwrap();
+        assert_eq!(s.stack().len(), 1);
+        assert!(matches!(s.swipe_would(0, Gesture::Down), Some(SwipeDoes::PressesInteractive { .. })));
+        assert!(s.record_open());
+        assert_eq!(s.slot("closes"), Ok(SlotValue::Number(0.0)));
+        assert!(matches!(s.swipe(0, Gesture::Down, 200), Some(Ok(SwipeDoes::PressesInteractive { .. }))));
+        assert_eq!(s.slot("closes"), Ok(SlotValue::Number(1.0)));
+        assert!(s.stack().is_empty());
+        assert!(!s.record_open());
+
+        // 3. Root sheet emptying router without explicit `exit` (finishes record with
+        //    `Ending::Finished`) -> PressesInteractive.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_root_quiet", 100).unwrap();
+        assert!(matches!(s.swipe_would(0, Gesture::Down), Some(SwipeDoes::PressesInteractive { .. })));
+        assert!(matches!(s.swipe(0, Gesture::Down, 200), Some(Ok(SwipeDoes::PressesInteractive { .. }))));
+        assert_eq!(s.slot("closes"), Ok(SlotValue::Number(1.0)));
+        assert!(s.stack().is_empty());
+        assert!(!s.record_open());
+
+        // 4. Sheet whose close opens confirmation modal -> non-interactive Presses.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_confirm_modal", 100).unwrap();
+        assert!(matches!(s.swipe_would(1, Gesture::Down), Some(SwipeDoes::Presses { .. })));
+        assert_eq!(s.slot("prompts"), Ok(SlotValue::Number(0.0)));
+        assert!(matches!(s.swipe(1, Gesture::Down, 200), Some(Ok(SwipeDoes::Presses { .. }))));
+        assert_eq!(s.slot("prompts"), Ok(SlotValue::Number(1.0)));
+        assert_eq!(s.stack().len(), 3);
+
+        // 5. Sheet whose close stays open (shows inline warning) -> non-interactive Presses.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_inline_stay", 100).unwrap();
+        assert!(matches!(s.swipe_would(1, Gesture::Down), Some(SwipeDoes::Presses { .. })));
+
+        // 6. Sheet whose close replaces with another sheet (winback) -> non-interactive Presses.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_replace", 100).unwrap();
+        assert!(matches!(s.swipe_would(1, Gesture::Down), Some(SwipeDoes::Presses { .. })));
+
+        // 7. Pushed child inside sheet: if child's `close` only pops child (sheet remains),
+        //    sheet swipe stays non-interactive Presses; if it dismisses the full sheet segment,
+        //    sheet swipe is PressesInteractive.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_child_pop_only", 100).unwrap();
+        assert_eq!(s.stack().len(), 3);
+        assert!(matches!(s.swipe_would(1, Gesture::Down), Some(SwipeDoes::Presses { .. })));
+
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_child_dismiss_all", 100).unwrap();
+        assert_eq!(s.stack().len(), 3);
+        assert!(matches!(s.swipe_would(1, Gesture::Down), Some(SwipeDoes::PressesInteractive { .. })));
+        assert!(matches!(s.swipe(1, Gesture::Down, 200), Some(Ok(SwipeDoes::PressesInteractive { .. }))));
+        assert_eq!(s.slot("closes"), Ok(SlotValue::Number(1.0)));
+        assert_eq!(s.stack().len(), 1);
     }
 }
