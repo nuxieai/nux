@@ -1677,9 +1677,10 @@ typedef enum NuxMachineSwipeDoes {
   NUX_MACHINE_SWIPE_CLOSES = 2,
   // The control its row names is pressed, and a pure read-only probe verified
   // that pressing it cleanly pops this pushed page to the entry beneath it or
-  // cleanly dismisses this sheet segment (or exits cleanly without opening a
-  // modal/confirmation dialog), so the host may run its native interactive
-  // transition and deliver the swipe on completion.
+  // cleanly dismisses this sheet segment back to the presentations beneath it
+  // (or exits cleanly when this sheet is the sole root presentation), so the
+  // host may run its native interactive transition and deliver the swipe on
+  // completion.
   NUX_MACHINE_SWIPE_PRESSES_INTERACTIVE = 3,
 } NuxMachineSwipeDoes;
 
@@ -1697,8 +1698,9 @@ typedef enum NuxMachineSwipeDoes {
 // NUX_MACHINE_SWIPE_PRESSES_INTERACTIVE: its control is showing and enabled,
 // and a read-only probe verified that pressing it cleanly pops this pushed
 // page to the entry beneath it (for NUX_MACHINE_GESTURE_BACK) or cleanly
-// dismisses this sheet segment / exits cleanly without opening a modal or
-// confirmation dialog (for NUX_MACHINE_GESTURE_DOWN).
+// dismisses this sheet segment back to the presentations beneath it, or exits
+// cleanly when this sheet is the sole root presentation (for
+// NUX_MACHINE_GESTURE_DOWN).
 // NUX_MACHINE_SWIPE_PRESSES: its control is showing and enabled, and does not
 // satisfy the interactive clean-pop/clean-dismiss probe.
 // NUX_MACHINE_SWIPE_CLOSES: every other case. In a plan with `routes`, down
@@ -1731,7 +1733,6 @@ uint32_t nux_machine_swipe_would(const NuxMachineSession *session, size_t index,
 // Where the native dismissal ran and `out_did` is neither
 // NUX_MACHINE_SWIPE_CLOSES nor NUX_MACHINE_SWIPE_PRESSES_INTERACTIVE, the
 // host shows what the rows now say, as after any delivery.
-// NUX_MACHINE_OUT_OF_RANGE at or past the count of what is shown.
 // NUX_MACHINE_OUT_OF_RANGE at or past the count of what is shown.
 uint32_t nux_machine_swipe(NuxMachineSession *session, size_t index, uint32_t gesture, int64_t now,
                            uint32_t *out_did);

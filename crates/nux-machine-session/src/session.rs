@@ -739,6 +739,75 @@ pub struct Session {
     /// [`Session::take_last_round_refusal`] so C/native hosts can observe
     /// driver-round refusals without poisoning the player.
     last_round_refusal: Option<Status>,
+    /// Whether any bytecode instruction in [`Self::plan`] reads the wall clock
+    /// (`Instr::Now | Instr::Since | Instr::SinceFact(_)`). Cached once on
+    /// open / [`Self::replace_plan`] so [`Self::swipe_would`] can reuse probe
+    /// results across render frames when neither state nor a due wake changed.
+    plan_reads_clock: bool,
+    /// Monotonic epoch incremented on every mutation to `self.device`,
+    /// `self.plan`, or `self.ended` so [`Self::swipe_probe_cache`] never
+    /// serves stale answers.
+    state_epoch: u64,
+    /// Read-only memoization cache for [`Self::swipe_would`] control probes so
+    /// hot-path calls (such as `NuxMachineSession.presented()` at 120Hz) avoid
+    /// repeatedly cloning `Record` + `View` and running `step()`.
+    swipe_probe_cache: std::sync::Mutex<SwipeProbeCache>,
+}
+
+#[derive(Default)]
+struct SwipeProbeCache {
+    state_epoch: u64,
+    time_key: Option<Moment>,
+    entries: Vec<(usize, Gesture, bool)>,
+    #[cfg(test)]
+    probe_runs: u64,
+}
+
+/// Whether any bytecode instruction in `plan` reads the wall clock (`now`,
+/// `since`, or `since <fact>`).
+fn plan_reads_clock(plan: &Plan) -> bool {
+    plan.tables()
+        .code
+        .iter()
+        .any(|instr| matches!(instr, primer_plan::Instr::Now | primer_plan::Instr::Since | primer_plan::Instr::SinceFact(_)))
+}
+
+/// Pure predicate checking whether pressing a swipe control on a `"push"` (or
+/// `"custom"`/`"fade"`) route cleanly popped everything at and above
+/// `before_prefix.len()` so `after` equals `before_prefix` exactly, keeping
+/// the record open and opening no hosted web surface.
+fn push_press_cleanly_popped(
+    before_prefix: &[OnStack],
+    after: &[OnStack],
+    ended: Option<Ending>,
+    opened_web_surface: bool,
+) -> bool {
+    ended.is_none()
+        && !opened_web_surface
+        && after.len() == before_prefix.len()
+        && after.iter().zip(before_prefix.iter()).all(|(a, b)| a.instance == b.instance)
+}
+
+/// Pure predicate checking whether pressing a swipe control on a `"sheet"`
+/// route cleanly dismissed the sheet segment rooted at `beneath.len()` so
+/// `after` equals `beneath` exactly without opening a hosted web surface.
+/// Ending cleanly (`Finished` / `Exited`) is allowed only when `beneath` is
+/// empty (the sheet was the sole root presentation).
+fn sheet_press_cleanly_dismissed(
+    beneath: &[OnStack],
+    after: &[OnStack],
+    ended: Option<Ending>,
+    opened_web_surface: bool,
+) -> bool {
+    let ended_ok = if beneath.is_empty() {
+        matches!(ended, None | Some(Ending::Finished | Ending::Exited))
+    } else {
+        ended.is_none()
+    };
+    ended_ok
+        && !opened_web_surface
+        && after.len() == beneath.len()
+        && after.iter().zip(beneath.iter()).all(|(a, b)| a.instance == b.instance)
 }
 
 /// One parentless definition batch allocated by a still-unmounted empty-surface
@@ -2403,7 +2472,13 @@ impl Session {
     pub(crate) fn replace_plan(&mut self, plan: Plan) -> std::sync::Arc<Plan> {
         self.event_starts = collect_event_starts(&plan);
         self.server_answer_received = false;
+        self.plan_reads_clock = plan_reads_clock(&plan);
+        self.bump_state_epoch();
         core::mem::replace(&mut self.plan, std::sync::Arc::new(plan))
+    }
+
+    pub(crate) fn bump_state_epoch(&mut self) {
+        self.state_epoch = self.state_epoch.wrapping_add(1);
     }
 
     /// Whether this session was opened in standalone mode
@@ -2633,6 +2708,7 @@ impl Session {
             self.device = prev_device;
             self.now = prev_now;
             self.rows.truncate(prev_rows_len);
+            self.bump_state_epoch();
         }
         result
     }
@@ -2665,6 +2741,7 @@ impl Session {
                 _ => None,
             })
             .collect();
+        let reads_clock = plan_reads_clock(&plan);
         let session = Session {
             plan,
             event_starts,
@@ -2733,6 +2810,9 @@ impl Session {
             next_peer_display_id: 1,
             standalone,
             last_round_refusal: None,
+            plan_reads_clock: reads_clock,
+            state_epoch: 1,
+            swipe_probe_cache: std::sync::Mutex::new(SwipeProbeCache::default()),
         };
         Ok((session, name))
     }
@@ -3369,11 +3449,13 @@ impl Session {
                 self.device.alive.view = result.view;
             }
             self.now = prev_now;
+            self.bump_state_epoch();
             return Err(Status::ServerUnavailable);
         }
         self.now = now;
         self.device.alive.copy = Some(result.record);
         self.device.alive.view = result.view;
+        self.bump_state_epoch();
         Ok((before, result.effects))
     }
 
@@ -3471,6 +3553,7 @@ impl Session {
     /// page, their halves, phases, arrivals and steps, the uses a step
     /// emptied, and the fields.
     fn forget_journey(&mut self) {
+        self.bump_state_epoch();
         self.held.clear();
         self.leaving.clear();
         self.removed.clear();
@@ -3618,6 +3701,9 @@ impl Session {
             for item in &told {
                 self.device.known_mut().learn(item.clone());
             }
+            if !told.is_empty() {
+                self.bump_state_epoch();
+            }
             return Ok(());
         }
         if self.standalone {
@@ -3734,6 +3820,7 @@ impl Session {
         if self.device.drop_unstarted(device).is_none() {
             return Ok(());
         }
+        self.bump_state_epoch();
         self.journey = journey;
         self.rows.clear();
         self.forget_journey();
@@ -4155,6 +4242,7 @@ impl Session {
             reason: Ending::Fault(code),
         });
         self.ended = Some(code);
+        self.bump_state_epoch();
         self.held.clear();
         self.leaving.clear();
         self.removed.clear();
@@ -4891,6 +4979,8 @@ impl Session {
 
     /// Pure, read-only probe of pressing `(instance, handler)` on a cloned copy
     /// of the live record and view (zero mutation, zero effects run).
+    /// In standalone mode, refuses (returns `None`) if the step would invoke
+    /// any `Place::Server` extern, matching [`Self::step_copy`].
     fn probe_press(&self, instance: Instance, handler: HandlerId) -> Option<nux_machine::StepResult> {
         let record = self.device.alive.copy.as_ref().filter(|r| r.ended().is_none()).cloned()?;
         let now = record.now().map_or(self.now, |last| if self.now.0 >= last.0 { self.now } else { last });
@@ -4906,57 +4996,49 @@ impl Session {
                 values: Vec::new(),
             },
         };
-        Some(step(&self.plan, record, self.device.alive.view.clone(), event))
+        let result = step(&self.plan, record, self.device.alive.view.clone(), event);
+        if self.standalone && step_invokes_server_extern(&self.plan, &result.effects, &result.record) {
+            return None;
+        }
+        Some(result)
     }
 
     /// Pure, read-only probe checking whether pressing `(instance, handler)`
-    /// cleanly pops `top` so `under` is directly on top of the stack without
-    /// pushing a confirmation dialog, replacing `top`, exiting, or opening a
-    /// web surface (zero mutation, zero effects run).
-    fn probe_press_pops_to(&self, instance: Instance, handler: HandlerId, top: Instance, under: Instance) -> bool {
+    /// cleanly pops everything at and above `before_prefix.len()` so the stack
+    /// equals `before_prefix` exactly without ending the record, pushing a
+    /// confirmation dialog, replacing the route, or opening a hosted web
+    /// surface (zero mutation, zero effects run).
+    fn probe_press_pops_to(&self, instance: Instance, handler: HandlerId, before_prefix: &[OnStack]) -> bool {
         let Some(result) = self.probe_press(instance, handler) else {
             return false;
         };
-        if result.record.ended().is_some()
-            || result.effects.iter().any(|e| matches!(e, Effect::OpenWebSurface { .. }))
-        {
-            return false;
-        }
         let after = result.record.stack();
-        !after.iter().any(|s| s.instance == top)
-            && after.last().is_some_and(|s| s.instance == under)
+        let opened_web_surface = result.effects.iter().any(|e| matches!(e, Effect::OpenWebSurface { .. }));
+        push_press_cleanly_popped(before_prefix, &after, result.record.ended(), opened_web_surface)
     }
 
     /// Pure, read-only probe checking whether pressing `(instance, handler)`
-    /// cleanly dismisses the sheet segment rooted at `sheet_instance` (removing
-    /// `sheet_instance` and everything pushed over it without pushing a
-    /// confirmation modal or replacement screen, or exiting cleanly without
-    /// faulting; zero mutation, zero effects run).
+    /// cleanly dismisses the sheet segment rooted at `sheet_index` so the stack
+    /// equals `before[..sheet_index]` exactly without opening a confirmation
+    /// modal, replacement screen, or hosted web surface (allowing clean record
+    /// end `Finished | Exited` only when `sheet_index == 0`, i.e. the root
+    /// sheet; zero mutation, zero effects run).
     fn probe_press_dismisses_sheet(
         &self,
         instance: Instance,
         handler: HandlerId,
         before: &[OnStack],
         sheet_index: usize,
-        sheet_instance: Instance,
     ) -> bool {
-        let Some(result) = self.probe_press(instance, handler) else {
-            return false;
-        };
-        if !matches!(result.record.ended(), None | Some(Ending::Finished | Ending::Exited))
-            || result.effects.iter().any(|e| matches!(e, Effect::OpenWebSurface { .. }))
-        {
-            return false;
-        }
-        let after = result.record.stack();
-        if after.iter().any(|s| s.instance == sheet_instance) {
-            return false;
-        }
         let Some(beneath) = before.get(..sheet_index) else {
             return false;
         };
-        after.len() <= beneath.len()
-            && after.iter().zip(beneath.iter()).all(|(a, b)| a.instance == b.instance)
+        let Some(result) = self.probe_press(instance, handler) else {
+            return false;
+        };
+        let after = result.record.stack();
+        let opened_web_surface = result.effects.iter().any(|e| matches!(e, Effect::OpenWebSurface { .. }));
+        sheet_press_cleanly_dismissed(beneath, &after, result.record.ended(), opened_web_surface)
     }
 
     /// Begin (or re-catch mid-settle) a Wake-Beneath Lazy-Commit interactive
@@ -5012,7 +5094,9 @@ impl Session {
             nux_machine::SwipeDoes::Stays => return Ok(false),
             nux_machine::SwipeDoes::Closes { instance } => (InteractiveAction::Close { instance }, true),
             nux_machine::SwipeDoes::Presses { instance, handler } => {
-                let pops = self.probe_press_pops_to(instance, handler, Instance(presentation.instance), under_entry.instance);
+                let pops = stack
+                    .get(..index)
+                    .is_some_and(|prefix| self.probe_press_pops_to(instance, handler, prefix));
                 (InteractiveAction::Press { instance, handler }, pops)
             }
         };
@@ -8193,8 +8277,9 @@ impl Session {
     /// What `gesture` on the presentation at `index` of what is shown
     /// would do now: the machine's one rule ([`nux_machine::swipe_would`])
     /// on the stack and the view, augmented on native `"push"` and `"sheet"`
-    /// presentations with a pure, read-only probe of control press handlers
-    /// (`PressesInteractive` vs `Presses`). Reads only. None past the top.
+    /// presentations with a memoized, pure, read-only probe of control press
+    /// handlers (`PressesInteractive` vs `Presses`). Reads only. None past the
+    /// top.
     pub fn swipe_would(&self, index: usize, gesture: Gesture) -> Option<SwipeDoes> {
         let stack = self.stack();
         let t = self.plan.tables();
@@ -8203,21 +8288,74 @@ impl Session {
             nux_machine::SwipeDoes::Stays => SwipeDoes::Stays,
             nux_machine::SwipeDoes::Closes { instance } => SwipeDoes::Closes { instance },
             nux_machine::SwipeDoes::Presses { instance, handler } => {
-                let interactive = match (gesture, stack.get(index)) {
-                    (Gesture::Back, Some(at))
-                        if matches!(route_of(t, at.shown), Some((_, primer_plan::Presentation::Push))) =>
+                let presentation = stack.get(index).and_then(|at| route_of(t, at.shown)).map(|(_, p)| p);
+                let eligible = matches!(
+                    (gesture, presentation),
+                    (Gesture::Back, Some(primer_plan::Presentation::Push))
+                        | (Gesture::Down, Some(primer_plan::Presentation::Sheet))
+                );
+                if !eligible {
+                    return Some(SwipeDoes::Presses { instance, handler });
+                }
+                let Some(record) = self.device.alive.copy.as_ref().filter(|r| r.ended().is_none()) else {
+                    return Some(SwipeDoes::Presses { instance, handler });
+                };
+                let probe_now = record
+                    .now()
+                    .map_or(self.now, |last| if self.now.0 >= last.0 { self.now } else { last });
+                let time_key = if self.plan_reads_clock
+                    || record.wake().is_some_and(|wake| probe_now >= wake)
+                {
+                    Some(probe_now)
+                } else {
+                    None
+                };
+                {
+                    let cache = self
+                        .swipe_probe_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.state_epoch == self.state_epoch
+                        && cache.time_key == time_key
+                        && let Some(&(_, _, interactive)) =
+                            cache.entries.iter().find(|&&(i, g, _)| i == index && g == gesture)
                     {
-                        index.checked_sub(1).and_then(|prev| stack.get(prev)).is_some_and(|under| {
-                            self.probe_press_pops_to(instance, handler, at.instance, under.instance)
-                        })
+                        return Some(if interactive {
+                            SwipeDoes::PressesInteractive { instance, handler }
+                        } else {
+                            SwipeDoes::Presses { instance, handler }
+                        });
                     }
-                    (Gesture::Down, Some(at))
-                        if matches!(route_of(t, at.shown), Some((_, primer_plan::Presentation::Sheet))) =>
-                    {
-                        self.probe_press_dismisses_sheet(instance, handler, &stack, index, at.instance)
+                }
+                let interactive = match (gesture, presentation) {
+                    (Gesture::Back, Some(primer_plan::Presentation::Push)) => stack
+                        .get(..index)
+                        .is_some_and(|prefix| self.probe_press_pops_to(instance, handler, prefix)),
+                    (Gesture::Down, Some(primer_plan::Presentation::Sheet)) => {
+                        self.probe_press_dismisses_sheet(instance, handler, &stack, index)
                     }
                     _ => false,
                 };
+                {
+                    let mut cache = self
+                        .swipe_probe_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.state_epoch != self.state_epoch || cache.time_key != time_key {
+                        cache.state_epoch = self.state_epoch;
+                        cache.time_key = time_key;
+                        cache.entries.clear();
+                    }
+                    if let Some(slot) = cache.entries.iter_mut().find(|(i, g, _)| *i == index && *g == gesture) {
+                        slot.2 = interactive;
+                    } else {
+                        cache.entries.push((index, gesture, interactive));
+                    }
+                    #[cfg(test)]
+                    {
+                        cache.probe_runs = cache.probe_runs.wrapping_add(1);
+                    }
+                }
                 if interactive {
                     SwipeDoes::PressesInteractive { instance, handler }
                 } else {
@@ -8227,24 +8365,70 @@ impl Session {
         })
     }
 
+    /// Evaluates whether the actual post-step state produced by pressing a
+    /// swipe control on `before[index]` satisfied the exact clean-pop /
+    /// clean-dismiss criteria shared with [`Self::probe_press_pops_to`] and
+    /// [`Self::probe_press_dismisses_sheet`].
+    fn actual_swipe_press_was_interactive(
+        &self,
+        before: &[OnStack],
+        index: usize,
+        gesture: Gesture,
+        presentation: Option<primer_plan::Presentation>,
+    ) -> bool {
+        if self.ended.is_some() {
+            return false;
+        }
+        let Some(copy) = self.device.alive.copy.as_ref() else {
+            return false;
+        };
+        let after = copy.stack();
+        let ended = copy.ended();
+        let opened_web_surface = self.rows.iter().any(|r| matches!(r, Row::OpenWebSurface { .. }));
+        match (gesture, presentation) {
+            (Gesture::Back, Some(primer_plan::Presentation::Push)) => before
+                .get(..index)
+                .is_some_and(|prefix| push_press_cleanly_popped(prefix, &after, ended, opened_web_surface)),
+            (Gesture::Down, Some(primer_plan::Presentation::Sheet)) => before
+                .get(..index)
+                .is_some_and(|beneath| sheet_press_cleanly_dismissed(beneath, &after, ended, opened_web_surface)),
+            _ => false,
+        }
+    }
+
     /// `gesture` on the presentation at `index` of what is shown, at
-    /// `now`: the answer is worked out again here and delivered, a press as
-    /// a tap a round reports is ([`Session::report`]), a close as
-    /// [`Delivery::closed`]. Either replaces the rows with that step's
-    /// effects. On [`SwipeDoes::Stays`] nothing is delivered and the rows
-    /// are as they were. What the swipe did, or None past the top.
+    /// `now`: the answer is worked out directly via [`nux_machine::swipe_would`]
+    /// and delivered once at `now`, a press as a tap a round reports is
+    /// ([`Session::report`]), a close as [`Delivery::closed`]. Either replaces
+    /// the rows with that step's effects. On [`SwipeDoes::Stays`] nothing is
+    /// delivered and the rows are as they were. For a press, whether the
+    /// answer reports `PressesInteractive` or `Presses` reflects the actual
+    /// post-step outcome at `now`. What the swipe did, or None past the top.
     pub fn swipe(&mut self, index: usize, gesture: Gesture, now: i64) -> Option<Result<SwipeDoes, Status>> {
-        let does = self.swipe_would(index, gesture)?;
+        let stack = self.stack();
+        let t = self.plan.tables();
+        let raw = nux_machine::swipe_would(t, &stack, &self.device.alive.view, index, gesture)?;
         // A press or a close is a delivery, and leaves what every delivery
         // does ([`Session::after_delivery`]).
-        let delivered = match does {
-            SwipeDoes::Stays => Ok(()),
-            SwipeDoes::Presses { instance, handler } | SwipeDoes::PressesInteractive { instance, handler } => {
-                self.delivery().and_then(|delivery| delivery.press(instance, handler, now))
+        match raw {
+            nux_machine::SwipeDoes::Stays => Some(Ok(SwipeDoes::Stays)),
+            nux_machine::SwipeDoes::Closes { instance } => {
+                let delivered = self.delivery().and_then(|delivery| delivery.closed(instance.0, now));
+                Some(delivered.map(|()| SwipeDoes::Closes { instance }))
             }
-            SwipeDoes::Closes { instance } => self.delivery().and_then(|delivery| delivery.closed(instance.0, now)),
-        };
-        Some(delivered.map(|()| does))
+            nux_machine::SwipeDoes::Presses { instance, handler } => {
+                let presentation = stack.get(index).and_then(|at| route_of(t, at.shown)).map(|(_, p)| p);
+                let delivered = self.delivery().and_then(|delivery| delivery.press(instance, handler, now));
+                Some(delivered.map(|()| {
+                    let interactive = self.actual_swipe_press_was_interactive(&stack, index, gesture, presentation);
+                    if interactive {
+                        SwipeDoes::PressesInteractive { instance, handler }
+                    } else {
+                        SwipeDoes::Presses { instance, handler }
+                    }
+                }))
+            }
+        }
     }
 
     /// Swipe down on the active sheet beneath the top of the stack, walking
@@ -10432,6 +10616,7 @@ impl Session {
         }
         let launch = mem::replace(&mut self.device.disk, kept);
         keep_this_launch(self.plan.tables(), self.device.known_mut(), launch.known().clone());
+        self.bump_state_epoch();
         if !self.standalone {
             for said in launch.outbox.unsaid() {
                 self.device.disk.outbox.owe(said.clone(), false);
@@ -26582,5 +26767,349 @@ component AlertPage
         assert!(matches!(s.swipe(1, Gesture::Down, 200), Some(Ok(SwipeDoes::PressesInteractive { .. }))));
         assert_eq!(s.slot("closes"), Ok(SlotValue::Number(1.0)));
         assert_eq!(s.stack().len(), 1);
+    }
+
+    #[test]
+    fn native_swipe_probe_rejects_non_root_sheet_exit_multi_level_pop_and_standalone_server_extern() {
+        const SRC: &str = r##"routes nav
+  home "/"
+  push_a "/push-a"
+  push_b_multi "/push-b-multi"
+  sheet_a "/sheet-a"
+  sheet_b_single "/sheet-b-single"
+  sheet_b_both "/sheet-b-both"
+  non_root_exit_sheet "/non-root-exit"
+  server_push "/server-push"
+  server_sheet "/server-sheet"
+
+event client open_push_multi()
+event client open_non_root_exit()
+event client open_stacked_single()
+event client open_stacked_both()
+event client open_server_push()
+event client open_server_sheet()
+
+send server notify_cloud(tag: string)
+
+component App
+  state closes = 0
+
+  on open_push_multi
+    go_push_multi
+
+  on open_non_root_exit
+    go_non_root_exit
+
+  on open_stacked_single
+    go_stacked_single
+
+  on open_stacked_both
+    go_stacked_both
+
+  on open_server_push
+    go_server_push
+
+  on open_server_sheet
+    go_server_sheet
+
+  action go_push_multi
+    nav = push(push(push(nav, path("home")), path("push_a")), path("push_b_multi"))
+
+  action go_non_root_exit
+    nav = push(push(nav, path("home")), path("non_root_exit_sheet"))
+
+  action go_stacked_single
+    nav = push(push(push(nav, path("home")), path("sheet_a")), path("sheet_b_single"))
+
+  action go_stacked_both
+    nav = push(push(push(nav, path("home")), path("sheet_a")), path("sheet_b_both"))
+
+  action go_server_push
+    nav = push(push(nav, path("home")), path("server_push"))
+
+  action go_server_sheet
+    nav = push(push(nav, path("home")), path("server_sheet"))
+
+  action pop_one
+    closes = closes + 1
+    nav = back(nav)
+
+  action pop_two
+    closes = closes + 1
+    nav = back(back(nav))
+
+  action exit_all
+    closes = closes + 1
+    nav = empty(nav)
+    exit
+
+  action pop_with_server
+    notify_cloud(tag="swipe")
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home
+      if e.name == "push_a"
+        PushBack(on_back=pop_one) presentation="push" swipe="back"
+      if e.name == "push_b_multi"
+        PushBack(on_back=pop_two) presentation="push" swipe="back"
+      if e.name == "sheet_a"
+        SheetClose(on_close=pop_one) presentation="sheet" swipe="close"
+      if e.name == "sheet_b_single"
+        SheetClose(on_close=pop_one) presentation="sheet" swipe="close"
+      if e.name == "sheet_b_both"
+        SheetClose(on_close=pop_two) presentation="sheet" swipe="close"
+      if e.name == "non_root_exit_sheet"
+        SheetClose(on_close=exit_all) presentation="sheet" swipe="close"
+      if e.name == "server_push"
+        PushBack(on_back=pop_with_server) presentation="push" swipe="back"
+      if e.name == "server_sheet"
+        SheetClose(on_close=pop_with_server) presentation="sheet" swipe="close"
+
+component Home
+  view
+    column
+      text "Home"
+
+component PushBack
+  props
+    on_back: action
+  view
+    column
+      button id="back" press=on_back
+        text "Back"
+
+component SheetClose
+  props
+    on_close: action
+  view
+    column
+      button id="close" press=on_close
+        text "Close"
+"##;
+        let files = [("main.pr", SRC)];
+        let (plan, _names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "swipe-edge-cases", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+
+        // 1. Non-root sheet over cover calling `exit` -> Presses (NOT PressesInteractive).
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_non_root_exit", 100).unwrap();
+        assert_eq!(s.stack().len(), 2);
+        assert!(matches!(s.swipe_would(1, Gesture::Down), Some(SwipeDoes::Presses { .. })));
+        assert!(matches!(s.swipe(1, Gesture::Down, 200), Some(Ok(SwipeDoes::Presses { .. }))));
+        assert!(!s.record_open());
+
+        // 2. Stacked sheets [home, sheetA, sheetB]: popping both -> Presses; popping only sheetB -> PressesInteractive.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_stacked_both", 100).unwrap();
+        assert_eq!(s.stack().len(), 3);
+        assert!(matches!(s.swipe_would(2, Gesture::Down), Some(SwipeDoes::Presses { .. })));
+        assert!(matches!(s.swipe(2, Gesture::Down, 200), Some(Ok(SwipeDoes::Presses { .. }))));
+        assert_eq!(s.stack().len(), 1);
+
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_stacked_single", 100).unwrap();
+        assert_eq!(s.stack().len(), 3);
+        assert!(matches!(s.swipe_would(2, Gesture::Down), Some(SwipeDoes::PressesInteractive { .. })));
+        assert!(matches!(s.swipe(2, Gesture::Down, 200), Some(Ok(SwipeDoes::PressesInteractive { .. }))));
+        assert_eq!(s.stack().len(), 2);
+
+        // 3. Push route popping two levels ([home, pushA, pushB] -> [home]) -> Presses.
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("open_push_multi", 100).unwrap();
+        assert_eq!(s.stack().len(), 3);
+        assert!(matches!(s.swipe_would(2, Gesture::Back), Some(SwipeDoes::Presses { .. })));
+
+        // 4. Standalone session whose swipe handler invokes a Place::Server extern -> Presses (not PressesInteractive),
+        //    while cloud session on the same plan reports PressesInteractive.
+        let (mut cloud_push, _) = Session::open(&plan_bytes).expect("open cloud");
+        cloud_push.delivery().unwrap().start("open_server_push", 100).unwrap();
+        assert!(matches!(cloud_push.swipe_would(1, Gesture::Back), Some(SwipeDoes::PressesInteractive { .. })));
+
+        let (mut standalone_push, _) = Session::open_standalone(&plan_bytes).expect("open standalone");
+        standalone_push.delivery().unwrap().start("open_server_push", 100).unwrap();
+        assert!(matches!(standalone_push.swipe_would(1, Gesture::Back), Some(SwipeDoes::Presses { .. })));
+
+        let (mut standalone_sheet, _) = Session::open_standalone(&plan_bytes).expect("open standalone");
+        standalone_sheet.delivery().unwrap().start("open_server_sheet", 100).unwrap();
+        assert!(matches!(standalone_sheet.swipe_would(1, Gesture::Down), Some(SwipeDoes::Presses { .. })));
+    }
+
+    #[test]
+    fn native_swipe_probe_memoizes_across_frames_and_invalidates_on_state_and_time_changes() {
+        const STATIC_SRC: &str = r##"routes nav
+  home "/"
+  step "/step"
+
+event client started()
+
+component App
+  state dirty = false
+  state prompts = 0
+
+  on started
+    open
+
+  action open
+    nav = push(push(nav, path("home")), path("step"))
+
+  action toggle_dirty
+    dirty = not dirty
+
+  action on_back
+    if dirty
+      prompts = prompts + 1
+    else
+      nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home
+      if e.name == "step"
+        Step(on_back=on_back, on_toggle=toggle_dirty) presentation="push" swipe="back"
+
+component Home
+  view
+    column
+      text "Home"
+
+component Step
+  props
+    on_back: action
+    on_toggle: action
+  view
+    column
+      button id="back" press=on_back
+        text "Back"
+      button id="toggle" press=on_toggle
+        text "Toggle"
+"##;
+        let files = [("main.pr", STATIC_SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "swipe-cache", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        assert!(!s.plan_reads_clock);
+        s.delivery().unwrap().start("started", 100).unwrap();
+        let step_pres = s.presented(1).unwrap().presentation;
+        s.round(step_pres, true, &[], &mut |_| true).unwrap();
+
+        let probe_runs = |session: &Session| {
+            session.swipe_probe_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).probe_runs
+        };
+        assert_eq!(probe_runs(&s), 0);
+
+        // First call probes once; repeated calls and frame-clock advances hit cache (zero re-probes).
+        assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::PressesInteractive { .. })));
+        assert_eq!(probe_runs(&s), 1);
+        for frame in 1..=25 {
+            s.set_now(100 + frame * 16);
+            assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::PressesInteractive { .. })));
+        }
+        assert_eq!(probe_runs(&s), 1, "steady-state frames must reuse cached swipe probe");
+
+        // Any state mutation invalidates cache immediately.
+        let step_comp = s.plan.tables().stack_routes[1].component;
+        let toggle_id = univ_8368_created_id(&s, &names, step_pres, step_comp, "toggle");
+        s.delivery().unwrap().scene_press(step_pres, PressTarget::Created(toggle_id), &[], 600).unwrap();
+        assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::Presses { .. })));
+        assert_eq!(probe_runs(&s), 2);
+        assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::Presses { .. })));
+        assert_eq!(probe_runs(&s), 2);
+
+        // Toggling back flips back to PressesInteractive.
+        s.delivery().unwrap().scene_press(step_pres, PressTarget::Created(toggle_id), &[], 700).unwrap();
+        assert!(matches!(s.swipe_would(1, Gesture::Back), Some(SwipeDoes::PressesInteractive { .. })));
+        assert_eq!(probe_runs(&s), 3);
+
+        // Backward/stale clock on `Session::swipe()` is rejected by step 1 -> reports Presses (not PressesInteractive).
+        assert!(matches!(s.swipe(1, Gesture::Back, 50), Some(Ok(SwipeDoes::Presses { .. }))));
+        assert_eq!(s.stack().len(), 2, "backward timestamp must not pop the page");
+
+        // Time-dependent handler: `Session::swipe` evaluates ONCE at delivery `now` (not stale `self.now`).
+        const TIMED_SRC: &str = r##"routes nav
+  home "/"
+  timed "/timed"
+
+event client started()
+
+component App
+  state blocked = 0
+
+  on started
+    open
+
+  action open
+    nav = push(push(nav, path("home")), path("timed"))
+
+  action timed_back
+    if (match since(here) { case some(d) => d, case none => 0s }) >= 5s
+      nav = back(nav)
+    else
+      blocked = blocked + 1
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home
+      if e.name == "timed"
+        Timed(on_back=timed_back) presentation="push" swipe="back"
+
+component Home
+  view
+    column
+      text "Home"
+
+component Timed
+  props
+    on_back: action
+  view
+    column
+      button id="back" press=on_back
+        text "Back"
+"##;
+        let timed_files = [("main.pr", TIMED_SRC)];
+        let (timed_plan, _, _) = primer_compile::compile_with_scene(
+            &timed_files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "swipe-timed", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&timed_files)));
+        let timed_bytes = primer_plan::encode_plan(timed_plan.tables()).expect("encode timed plan");
+
+        // Case A: `self.now` is early (100ms -> would block), but `swipe()` delivers at 6_000ms (>= 5s) -> pops cleanly and reports PressesInteractive!
+        let (mut s_late, _) = Session::open(&timed_bytes).expect("open timed");
+        assert!(s_late.plan_reads_clock);
+        s_late.delivery().unwrap().presence(false, 50).unwrap();
+        s_late.delivery().unwrap().presence(true, 100).unwrap();
+        s_late.delivery().unwrap().start("started", 100).unwrap();
+        assert!(matches!(s_late.swipe_would(1, Gesture::Back), Some(SwipeDoes::Presses { .. })));
+        assert!(matches!(s_late.swipe(1, Gesture::Back, 6_000), Some(Ok(SwipeDoes::PressesInteractive { .. }))));
+        assert_eq!(s_late.stack().len(), 1);
+        assert_eq!(s_late.slot("blocked"), Ok(SlotValue::Number(0.0)));
+
+        // Case B: `self.now` is advanced to 6_000ms (`swipe_would` sees PressesInteractive),
+        // but `swipe()` delivers at 200ms (< 5s) -> stays open and reports Presses!
+        let (mut s_early, _) = Session::open(&timed_bytes).expect("open timed");
+        s_early.delivery().unwrap().presence(false, 50).unwrap();
+        s_early.delivery().unwrap().presence(true, 100).unwrap();
+        s_early.delivery().unwrap().start("started", 100).unwrap();
+        s_early.set_now(6_000);
+        assert!(matches!(s_early.swipe_would(1, Gesture::Back), Some(SwipeDoes::PressesInteractive { .. })));
+        assert!(matches!(s_early.swipe(1, Gesture::Back, 200), Some(Ok(SwipeDoes::Presses { .. }))));
+        assert_eq!(s_early.stack().len(), 2);
+        assert_eq!(s_early.slot("blocked"), Ok(SlotValue::Number(1.0)));
     }
 }
