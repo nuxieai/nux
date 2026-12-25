@@ -512,10 +512,46 @@ impl NativeMetalFactory {
         self.mechanical.borrow_mut().clear_frame_sub_completions();
     }
 
+    /// Starts a shared per-frame Metal command-buffer batch that coalesces ORE
+    /// passes, `PushIsolation` canvases, the final screen draw, optional
+    /// readback, and `presentDrawable:` into a single `MTLCommandBuffer`.
+    pub fn begin_frame_command_batch(&self) {
+        self.mechanical.borrow_mut().begin_frame_command_batch();
+    }
+
+    /// Aborts any uncommitted per-frame command-buffer batch on early error or
+    /// unwind, committing and draining any armed GPU callbacks safely.
+    pub fn abort_frame_command_batch(&self) {
+        if let Ok(mut mechanical) = self.mechanical.try_borrow_mut() {
+            mechanical.abort_frame_command_batch();
+        }
+    }
+
+    /// Begins an ORE pass targeting the active shared per-frame
+    /// `MTLCommandBuffer` (or a standalone buffer when no batch is active).
+    pub fn begin_batch_ore_frame(&self) -> Result<bool, RendererError> {
+        self.mechanical.borrow_mut().begin_batch_ore_frame()
+    }
+
+    /// Finishes the open ORE pass without prematurely committing the active
+    /// shared per-frame `MTLCommandBuffer`.
+    pub fn end_batch_ore_frame(&self) {
+        if let Ok(mut mechanical) = self.mechanical.try_borrow_mut() {
+            mechanical.end_batch_ore_frame();
+        }
+    }
+
     /// Captures the most recent ORE command-buffer completion token so the
     /// enclosing presentation frame can observe its result directly.
     pub fn capture_last_ore_submission(&self) {
         self.mechanical.borrow_mut().capture_last_ore_submission();
+    }
+
+    /// Returns the number of `MTLCommandBuffer`s committed during the most
+    /// recent completed presentation frame.
+    #[doc(hidden)]
+    pub fn last_frame_command_buffer_count(&self) -> usize {
+        self.mechanical.borrow().last_frame_command_buffer_count()
     }
 
     /// Replaces the dimensions used by subsequently created frames. Resize is

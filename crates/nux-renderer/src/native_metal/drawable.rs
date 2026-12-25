@@ -91,16 +91,17 @@ impl NativeMetalDrawableFrame {
         })
     }
 
-    /// Commits renderer work, then presents the retained drawable on the next
-    /// command buffer from the same queue, matching the pinned product oracle.
+    /// Encodes `presentDrawable:` onto the coalesced frame command buffer and
+    /// commits once without blocking on GPU completion.
     pub fn finish(self) -> Result<NativeMetalExecutionInventory, RendererError> {
         self.finish_with_readback(None)
     }
 
-    /// Copies pixels on the presentation queue before handing the drawable to
-    /// Core Animation. When `readback` is `Some`, both GPU submissions complete
-    /// synchronously before returning; otherwise presentation pipelines
-    /// asynchronously up to the backend buffer ring depth.
+    /// Encodes optional pixel readback and `presentDrawable:` onto the
+    /// coalesced frame command buffer before committing. When `readback` is
+    /// `Some`, waits synchronously for GPU completion before returning;
+    /// otherwise presentation pipelines asynchronously up to the backend
+    /// buffer ring depth.
     pub fn finish_with_readback(
         self,
         readback: Option<&NativeMetalReadback>,

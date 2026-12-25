@@ -13,8 +13,8 @@ use super::{
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nux::render_api::{
-    BlendMode, ImageSampler, Mat2D, OreContextHandle, PersistentFactoryContext, RawPath,
-    RenderCanvasFrame, RenderCanvasHandle,
+    BlendMode, ImageSampler, Mat2D, PersistentFactoryContext, RawPath, RenderCanvasFrame,
+    RenderCanvasHandle,
 };
 use nux::{
     ColorInt, Factory, FillRule, GpuCanvasError, GpuCanvasShader, GpuCanvasShaderArtifact,
@@ -312,29 +312,6 @@ pub(crate) struct AppleMetalFactory {
     session: DeferredSession,
     replayer: Rc<RefCell<DeferredReplayer>>,
     native: PersistentFactory<NativeMetalFactory>,
-}
-
-// Source TestingWindowMetalTexture brackets each host draw with ORE's frame
-// lifecycle. Retain the same context and close it on early Rust error returns.
-struct OreFrame(Option<OreContextHandle>);
-
-impl OreFrame {
-    fn begin(context: Option<OreContextHandle>) -> Self {
-        if let Some(context) = &context {
-            context
-                .borrow_mut()
-                .beginFrame(&nux::render_api::OreFrameDescriptor::new(0, 0));
-        }
-        Self(context)
-    }
-}
-
-impl Drop for OreFrame {
-    fn drop(&mut self) {
-        if let Some(context) = &self.0 {
-            context.borrow_mut().endFrame();
-        }
-    }
 }
 
 impl AppleMetalFactory {
@@ -759,10 +736,10 @@ impl Renderer for ReplayFrameRenderer {
     }
 }
 
-// tests/goldens/goldens_shared.hpp::GoldensFrameSink over the CAPI's one
-// acquired drawable. DeferredReplayer finishes canvas content before opening
-// this screen frame, and TestingWindowMetalTexture brackets ORE on its own
-// command buffer from the same queue before the screen flush/presentation.
+// Coalesces ORE shader passes, PushIsolation offscreen canvases, the final
+// screen draw, optional pixel readback, and CAMetalDrawable presentation onto
+// a single per-frame MTLCommandBuffer owned by MechanicalRenderContext's frame
+// batch. Drop guarantees any armed batch is retired cleanly on error or unwind.
 struct AppleMetalFrameSink<'a> {
     native: PersistentFactory<NativeMetalFactory>,
     persistent_context: PersistentFactoryContext,
@@ -771,7 +748,7 @@ struct AppleMetalFrameSink<'a> {
     clear_color: ColorInt,
     screen: Rc<RefCell<Option<ReplayFrame>>>,
     canvas: Rc<RefCell<Option<ReplayFrame>>>,
-    ore_frame: Option<OreFrame>,
+    ore_frame_open: bool,
     target_preserved: bool,
     failure: Option<ApiFailure>,
 }
@@ -789,7 +766,7 @@ impl<'a> AppleMetalFrameSink<'a> {
                 "native Metal factory has no persistent context",
             )
         })?;
-        native.borrow().clear_frame_sub_completions();
+        native.borrow().begin_frame_command_batch();
         Ok(Self {
             native,
             persistent_context,
@@ -798,7 +775,7 @@ impl<'a> AppleMetalFrameSink<'a> {
             clear_color,
             screen: Rc::new(RefCell::new(None)),
             canvas: Rc::new(RefCell::new(None)),
-            ore_frame: None,
+            ore_frame_open: false,
             target_preserved: false,
             failure: None,
         })
@@ -838,6 +815,19 @@ impl<'a> AppleMetalFrameSink<'a> {
                 on_async_failure,
             )
             .map_err(renderer_failure)
+    }
+}
+
+impl Drop for AppleMetalFrameSink<'_> {
+    fn drop(&mut self) {
+        self.end_ore_frame();
+        if let Ok(mut canvas) = self.canvas.try_borrow_mut() {
+            let _ = canvas.take();
+        }
+        if let Ok(mut screen) = self.screen.try_borrow_mut() {
+            let _ = screen.take();
+        }
+        self.native.borrow().abort_frame_command_batch();
     }
 }
 
@@ -891,16 +881,23 @@ impl DeferredFrameSink for AppleMetalFrameSink<'_> {
         if self.failure.is_some() {
             return;
         }
-        self.ore_frame = Some(OreFrame::begin(self.native.ore()));
+        match self.native.borrow().begin_batch_ore_frame() {
+            Ok(ready) => self.ore_frame_open = ready,
+            Err(error) => {
+                self.ore_frame_open = false;
+                self.failure = Some(renderer_failure(error));
+            }
+        }
     }
 
     fn ore_frame_ready(&self) -> bool {
-        self.failure.is_none() && self.ore_frame.is_some()
+        self.failure.is_none() && self.ore_frame_open
     }
 
     fn end_ore_frame(&mut self) {
-        if self.ore_frame.take().is_some() {
-            self.native.borrow().capture_last_ore_submission();
+        if self.ore_frame_open {
+            self.ore_frame_open = false;
+            self.native.borrow().end_batch_ore_frame();
         }
     }
 
@@ -2812,6 +2809,184 @@ mod tests {
             );
         });
         assert!(!ore_factory.has_async_gpu_error());
+    }
+
+    #[test]
+    fn rapid_pipelined_frames_with_push_isolation_and_ore_have_zero_races_and_single_cb() {
+        use nux::render_api::{
+            BlendMode, Factory, FillRule, ImageSampler, RawPath, RenderCanvas, RenderPaintStyle,
+            Renderer,
+        };
+        use objc2::rc::autoreleasepool;
+        use objc2_core_foundation::CGSize;
+        use objc2_metal::{MTLBuffer, MTLDevice, MTLPixelFormat, MTLResourceOptions};
+        use objc2_quartz_core::CAMetalLayer;
+        use std::sync::{Condvar, Mutex};
+
+        let Ok(mut factory) = NativeMetalFactory::new(32, 32) else {
+            return;
+        };
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&factory.retained_metal_device()));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setFramebufferOnly(false);
+        layer.setDrawableSize(CGSize::new(32.0, 32.0));
+        layer.setMaximumDrawableCount(3);
+
+        // 3 offscreen PushIsolation canvases per frame + ORE slice + Screen = 4 Rive flushes/frame.
+        let mut canvases: Vec<_> = (0..3)
+            .map(|_| factory.make_metal_render_canvas(32, 32).expect("canvas"))
+            .collect();
+        let mut raw = RawPath::new();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(32.0, 0.0);
+        raw.line_to(32.0, 32.0);
+        raw.line_to(0.0, 32.0);
+        raw.close();
+        let rect = factory.make_render_path(raw, FillRule::NonZero);
+
+        // Mirror `NuxMachineInFlightFrameGate(maxInFlight: 3)`.
+        struct Gate {
+            in_flight: Mutex<usize>,
+            cvar: Condvar,
+        }
+        let gate = Arc::new(Gate {
+            in_flight: Mutex::new(0),
+            cvar: Condvar::new(),
+        });
+        let completed = Arc::new(AtomicUsize::new(0));
+        const TOTAL_FRAMES: usize = 20;
+
+        let mut submitted = 0_usize;
+        for frame_idx in 0..TOTAL_FRAMES {
+            // Acquire 3-deep in-flight slot before taking nextDrawable().
+            {
+                let mut count = gate.in_flight.lock().expect("gate lock");
+                while *count >= 3 {
+                    count = gate.cvar.wait(count).expect("gate wait");
+                }
+                *count += 1;
+            }
+            let r = ((frame_idx * 11 + 20) & 0xff) as u32;
+            let g = ((frame_idx * 7 + 80) & 0xff) as u32;
+            let b = ((frame_idx * 5 + 140) & 0xff) as u32;
+            let color = 0xff00_0000 | (r << 16) | (g << 8) | b;
+            let mut paint = factory.make_render_paint();
+            paint.style(RenderPaintStyle::Fill);
+            paint.color(color);
+
+            let presented = autoreleasepool(|_| {
+                let Some(drawable) = layer.nextDrawable() else {
+                    let mut count = gate.in_flight.lock().expect("gate lock");
+                    *count -= 1;
+                    gate.cvar.notify_all();
+                    return false;
+                };
+                factory.begin_frame_command_batch();
+                if factory.begin_batch_ore_frame().expect("ORE frame") {
+                    factory.end_batch_ore_frame();
+                }
+                for canvas in &mut canvases {
+                    let mut cf = canvas.begin_frame(0x0000_0000).expect("canvas frame");
+                    cf.renderer().draw_path(rect.as_ref(), paint.as_ref());
+                    cf.finish().expect("batched canvas finish");
+                }
+                let mut screen = factory
+                    .begin_drawable_frame(&drawable, 0xff00_0000)
+                    .expect("screen frame");
+                for canvas in &canvases {
+                    let img = canvas.render_image();
+                    screen.draw_image(
+                        Some(img.as_ref()),
+                        ImageSampler::LINEAR_CLAMP,
+                        BlendMode::SrcOver,
+                        1.0,
+                    );
+                }
+                let gate_cb = Arc::clone(&gate);
+                let completed_cb = Arc::clone(&completed);
+                screen
+                    .finish_with_readback_and_completion(
+                        None,
+                        Some(Box::new(move || {
+                            completed_cb.fetch_add(1, Ordering::Release);
+                            let mut count = gate_cb.in_flight.lock().expect("gate lock");
+                            *count -= 1;
+                            gate_cb.cvar.notify_all();
+                        })),
+                    )
+                    .expect("rapid pipelined present");
+                assert_eq!(
+                    factory.last_frame_command_buffer_count(),
+                    1,
+                    "frame {frame_idx} must coalesce ORE + 3 PushIsolation canvases + Screen + Present into 1 CB"
+                );
+                true
+            });
+            if !presented {
+                break;
+            }
+            submitted += 1;
+        }
+
+        factory.wait_for_gpu().expect("drain all 20 rapid frames");
+        if submitted > 0 {
+            assert_eq!(submitted, TOTAL_FRAMES);
+        }
+        assert_eq!(completed.load(Ordering::Acquire), submitted);
+        assert!(!factory.has_async_gpu_error());
+
+        // Final readback frame verifying exact composited pixel color after 20 rapid pipelined frames.
+        autoreleasepool(|_| {
+            let Some(drawable) = layer.nextDrawable() else {
+                return;
+            };
+            let stride = 256_usize;
+            let readback_buf = factory
+                .retained_metal_device()
+                .newBufferWithLength_options(stride * 32, MTLResourceOptions::StorageModeShared)
+                .expect("readback buffer");
+            let readback = NativeMetalReadback::new(&drawable.texture(), &readback_buf, stride)
+                .expect("valid readback");
+            let mut paint = factory.make_render_paint();
+            paint.style(RenderPaintStyle::Fill);
+            paint.color(0xff30_90e0);
+            factory.begin_frame_command_batch();
+            if factory.begin_batch_ore_frame().expect("ORE final") {
+                factory.end_batch_ore_frame();
+            }
+            for canvas in &mut canvases {
+                let mut cf = canvas.begin_frame(0x0000_0000).expect("canvas final");
+                cf.renderer().draw_path(rect.as_ref(), paint.as_ref());
+                cf.finish().expect("batched canvas final");
+            }
+            let mut screen = factory
+                .begin_drawable_frame(&drawable, 0xff00_0000)
+                .expect("screen final");
+            let img = canvases[2].render_image();
+            screen.draw_image(
+                Some(img.as_ref()),
+                ImageSampler::LINEAR_CLAMP,
+                BlendMode::SrcOver,
+                1.0,
+            );
+            screen
+                .finish_with_readback(Some(&readback))
+                .expect("final readback present");
+            assert_eq!(factory.last_frame_command_buffer_count(), 1);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    readback_buf.contents().as_ptr().cast::<u8>(),
+                    stride * 32,
+                )
+            };
+            // BGRA8 for ARGB 0xff30_90e0 -> [0xe0, 0x90, 0x30, 0xff]
+            let px = &bytes[16 * stride + 16 * 4..16 * stride + 16 * 4 + 4];
+            assert!((px[0] as i32 - 0xe0).abs() <= 2, "B mismatch: {px:?}");
+            assert!((px[1] as i32 - 0x90).abs() <= 2, "G mismatch: {px:?}");
+            assert!((px[2] as i32 - 0x30).abs() <= 2, "R mismatch: {px:?}");
+            assert_eq!(px[3], 0xff, "A mismatch: {px:?}");
+        });
     }
 }
 
