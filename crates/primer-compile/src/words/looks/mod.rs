@@ -31,6 +31,7 @@ pub mod public {
     pub use super::motion::CUE;
     pub use super::motion::CURVES;
     pub use super::motion::DEFAULT_CURVE;
+    pub use super::motion::DRAG_CROSS_AXIS;
     pub use super::motion::DRAG_TIMELINE;
     pub use super::motion::EASED;
     pub use super::motion::ENTER_ANIMATION;
@@ -74,7 +75,6 @@ pub mod public {
     pub use super::motion::SPEED;
     pub use super::motion::SPRING;
     pub use super::motion::STATE_ACTION;
-    pub use super::motion::DRAG_CROSS_AXIS;
     pub use super::motion::SWIPEDOWN;
     pub use super::motion::SWIPELEFT;
     pub use super::motion::SWIPERIGHT;
