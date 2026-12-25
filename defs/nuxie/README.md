@@ -21,7 +21,7 @@ resolved explicitly.
 - SpringInterpolator: type 60004; properties 60029–60032 (60027–60028, its retired kind and strength, are never reused).
 - PropertyTransition: type 60005; properties 60033–60037 and 60051.
 - AnimationFollow: type 60006; properties 60038–60043.
-- DragSource: type 60007; properties 60044–60047.
+- DragSource: type 60007; properties 60044–60047 and 60057–60059.
 - ScriptInputImage: type 60008; property 60048.
 - ScriptInputVideo: type 60009; property 60049.
 - KeyFrameHaptic: type 60010 (extends upstream KeyFrame 29); properties 60055–60056.

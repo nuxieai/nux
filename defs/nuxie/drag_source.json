@@ -37,6 +37,30 @@
       },
       "initialValue": "0",
       "description": "Declared travel in points for fraction-unit AnimationFollow ranges (0 when none is declared)."
+    },
+    "mode": {
+      "type": "uint8",
+      "key": {
+        "int": 60057
+      },
+      "initialValue": "0",
+      "description": "Drag behavior mode: 0 for tug (rubber-band past threshold, spring back on lift), 1 for throw (1:1 unbounded drag with velocity-continued fly-off on commit)."
+    },
+    "threshold": {
+      "type": "double",
+      "key": {
+        "int": 60058
+      },
+      "initialValue": "0",
+      "description": "Custom swipe commit distance in points (0 uses the default 64 points)."
+    },
+    "crossAxis": {
+      "type": "double",
+      "key": {
+        "int": 60059
+      },
+      "initialValue": "0",
+      "description": "Cross-axis finger tracking multiplier in 0..1 (defaults to 0 in tug mode and 0.35 in throw mode when unset)."
     }
   }
 }

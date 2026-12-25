@@ -3144,7 +3144,7 @@ component Offer
     column height=\"100%\"
       box id=\"backdrop\" animation=\"fade linear\" animation-timeline=\"--swipe\" animation-range=\"0 160\"
         text choice
-      box id=\"card\" swiperight=accept swipeleft=skip -primer-drag-timeline=\"--swipe x\"
+      box id=\"card\" swiperight=accept swipeleft=skip swipe-mode=\"throw\" swipe-threshold=110 drag-cross-axis=0.35 -primer-drag-timeline=\"--swipe x\"
         text \"Offer\"
       button id=\"close\" press=close
         text \"Close\"
@@ -3531,7 +3531,7 @@ component Offer
         text choice id=\"choice\"
       scroll id=\"feed\" flex=1
         column
-          box id=\"card\" swiperight=accept swipeleft=skip -primer-drag-timeline=\"--swipe x\"
+          box id=\"card\" swiperight=accept swipeleft=skip swipe-mode=\"throw\" swipe-threshold=110 drag-cross-axis=0.35 -primer-drag-timeline=\"--swipe x\"
             text \"Offer\"
           button id=\"more\" press=open_details
             text \"More\"

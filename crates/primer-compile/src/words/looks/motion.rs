@@ -194,6 +194,19 @@ pub const SWIPEUP: &str = primer_plan::property::words::SWIPEUP;
 /// names the action run when a swipe down lifts at or past 64 points.
 pub const SWIPEDOWN: &str = primer_plan::property::words::SWIPEDOWN;
 
+/// `swipe-mode="throw"`: on a swipeable element, sets drag behavior to `"tug"`
+/// (default rubber-band past threshold, spring back on lift) or `"throw"`
+/// (1:1 unbounded drag with velocity-continued fly-off on commit).
+pub const SWIPE_MODE: &str = "swipe-mode";
+
+/// `swipe-threshold=110`: on a swipeable element, sets the swipe commit
+/// distance in points (default `64`).
+pub const SWIPE_THRESHOLD: &str = "swipe-threshold";
+
+/// `drag-cross-axis=0.35`: on a swipeable element, sets cross-axis finger
+/// tracking freedom in `0..=1` (default `0` for `"tug"`, `0.35` for `"throw"`).
+pub const DRAG_CROSS_AXIS: &str = "drag-cross-axis";
+
 /// `-primer-drag-timeline="--swipe x"`: on an element with `swiperight=` or
 /// `swipeleft=`, names a drag timeline and axis (`x` or `y`) that other
 /// animations in the same component can follow.

@@ -70,6 +70,24 @@ pub(crate) const WORDS: &[Word] = &[
         MOTION_DRAG,
     ),
     word(
+        SWIPE_MODE,
+        Place::Attribute,
+        "On a swipeable element, sets drag feel: `\"tug\"` (default rubber-band spring-back) or `\"throw\"` (1:1 drag with velocity fly-off).",
+        MOTION_DRAG,
+    ),
+    word(
+        SWIPE_THRESHOLD,
+        Place::Attribute,
+        "On a swipeable element, sets the swipe commit threshold in points (default `64`): `swipe-threshold=110`.",
+        MOTION_DRAG,
+    ),
+    word(
+        DRAG_CROSS_AXIS,
+        Place::Attribute,
+        "On a swipeable element, sets cross-axis tracking in `0..1` (default `0` for tug, `0.35` for throw): `drag-cross-axis=0.35`.",
+        MOTION_DRAG,
+    ),
+    word(
         DRAG_TIMELINE,
         Place::Attribute,
         "On a swipeable element, names a drag timeline and axis (`x` or `y`), such as `-primer-drag-timeline=\"--swipe x\"`.",

@@ -1376,6 +1376,8 @@ impl Has {
 pub(super) fn has(meter: &Meter, element: &ElementDecl, keyframes: &[KeyframesDecl], name: &str) -> Has {
     let keyed = meter.each(element.keying()).any(|animation| {
         keyframes.get(animation.keyframes).is_some_and(|block| meter.each(animation.keyed(block)).any(|frame| meter.each(&frame.keys).any(|key| key.property == name)))
+    }) || meter.each(&element.graphics_keys).any(|join| {
+        meter.each(&join.box_frames).any(|frame| meter.each(&frame.keys).any(|key| key.property == name))
     });
     Has { given: gives(meter, element, name), keyed }
 }
@@ -2218,6 +2220,9 @@ const NAMES: &[&str] = &[
     "DragSourceBase::armedPositivePropertyKey",
     "DragSourceBase::armedNegativePropertyKey",
     "DragSourceBase::travelPropertyKey",
+    "DragSourceBase::modePropertyKey",
+    "DragSourceBase::thresholdPropertyKey",
+    "DragSourceBase::crossAxisPropertyKey",
     "CubicEaseInterpolatorBase",
     "CubicValueInterpolatorBase",
     "CubicInterpolatorBase::x1PropertyKey",

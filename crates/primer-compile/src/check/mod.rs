@@ -2497,6 +2497,21 @@ pub(super) enum CapabilityOwner {
     File(usize),
 }
 
+/// Reflected keyable property contract for a `<shader>`, `<model3d>`, or
+/// `<scene3d>` element.
+#[derive(Clone)]
+pub(super) enum GraphicsContract {
+    Model3d,
+    Shader {
+        path: String,
+        analysis: std::rc::Rc<crate::wgsl::WgslAnalysis>,
+    },
+    Scene3d {
+        script: String,
+        analysis: std::rc::Rc<crate::luau::Scene3dAnalysis>,
+    },
+}
+
 pub(crate) struct Checker<'a> {
     files: Vec<FileInfo<'a>>,
     enums: Vec<EnumInfo>,
@@ -2598,6 +2613,22 @@ pub(crate) struct Checker<'a> {
     /// Deferred headings whose element-heading resolution raised refusals, so
     /// later consumers do not double-check a broken heading.
     deferred_failed: HashSet<(usize, usize)>,
+    /// Flat `keyframes` blocks (`block_index`) whose frame keys were deferred
+    /// during `keyframes_blocks` because a `<shader>`, `<model3d>`, or `<scene3d>`
+    /// plays them directly.
+    deferred_flat_blocks: Vec<usize>,
+    /// Deferred flat blocks whose plain-box resolution raised refusals.
+    deferred_flat_failed: HashSet<usize>,
+    /// Deferred flat blocks resolved by at least one graphics element.
+    resolved_graphics_flat: HashSet<usize>,
+    /// Deferred headings `(keyframes_index, heading_index)` resolved by a
+    /// graphics element's own `animation=` / `-primer-enter-animation=` /
+    /// `-primer-exit-animation=`.
+    resolved_graphics_headings: HashSet<(usize, usize)>,
+    /// Graphics element contracts keyed by `ElementDecl::span`, used when
+    /// resolving joined `keyframes` headings targeting `<shader>`, `<model3d>`,
+    /// or `<scene3d>` elements.
+    graphics_contracts: HashMap<Span, GraphicsContract>,
     /// How many sides of a view's `if` or cases of its `match` hold the
     /// element being checked: an animation that plays once is refused
     /// there (`animation.in_if`).
@@ -3143,6 +3174,11 @@ impl<'a> Checker<'a> {
             haptic_names: HashMap::new(),
             deferred_headings: Vec::new(),
             deferred_failed: HashSet::new(),
+            deferred_flat_blocks: Vec::new(),
+            deferred_flat_failed: HashSet::new(),
+            resolved_graphics_flat: HashSet::new(),
+            resolved_graphics_headings: HashSet::new(),
+            graphics_contracts: HashMap::new(),
             in_side: 0,
             paragraph: None,
             run_of: None,

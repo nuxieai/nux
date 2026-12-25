@@ -367,6 +367,14 @@ pub struct Animation {
     pub exit: bool,
 }
 
+/// Swipe drag mode on a swipeable element (`swipe-mode="tug" | "throw"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SwipeMode {
+    #[default]
+    Tug,
+    Throw,
+}
+
 /// Which axis a `scroll` scrolls along (`axis="y"`, `"x"`, or `"both"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScrollAxis {

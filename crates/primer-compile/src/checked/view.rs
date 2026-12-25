@@ -198,6 +198,12 @@ pub struct ElementDecl {
     /// `swipedown=refresh`: what it runs when a swipe down lifts at or past 64
     /// points.
     pub swipedown: Option<Press>,
+    /// `swipe-mode="tug" | "throw"` on a swipeable element (default `SwipeMode::Tug`).
+    pub swipe_mode: SwipeMode,
+    /// `swipe-threshold=<number>` custom swipe commit distance in points (default `64`).
+    pub swipe_threshold: Option<f32>,
+    /// `drag-cross-axis=<number>` cross-axis finger tracking multiplier in `0..=1`.
+    pub drag_cross_axis: Option<f32>,
     /// `axis="x" | "y" | "both"` on a `scroll` (default `ScrollAxis::Y`).
     pub scroll_axis: ScrollAxis,
     /// Controlled / snapped `scroll` settings (`snap=`, `snap-align=`, `index=`,
@@ -336,6 +342,10 @@ pub struct ElementDecl {
     /// Exit animations of elements around it whose blocks name it in a
     /// heading, playing on that leaving element's exit clock.
     pub exit_joins: Vec<Animation>,
+    /// Keyed graphics animations (own or joined via heading) on a `<shader>`,
+    /// `<model3d>`, or `<scene3d>` element, holding both graphics-specific
+    /// property tracks and any co-authored CSS box property frames.
+    pub graphics_keys: Vec<GraphicsKeyJoin>,
     pub children: Vec<ViewNode>,
     /// The tags a library brings in that name this element by its `id`
     /// (`text-motion target="hello"`), wherever in the view each stands:
@@ -465,6 +475,72 @@ pub struct TagJoin {
     pub animation: Animation,
     /// Frames of this heading, sorted by `at` (percent or ms per the block).
     pub frames: Vec<TagFrame>,
+}
+
+/// One `keyframes` animation (own or joined heading) keying `<shader>`,
+/// `<model3d>`, or `<scene3d>` properties, plus any co-authored CSS box frames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphicsKeyJoin {
+    /// `true` when played directly by this element's own `animation=`,
+    /// `-primer-enter-animation=`, or `-primer-exit-animation=`; `false` when
+    /// joined via a heading from an enclosing element or `animator`.
+    pub own: bool,
+    pub animation: Animation,
+    /// Graphics-specific frames, sorted by `at`.
+    pub frames: Vec<GraphicsFrame>,
+    /// Co-authored CSS box frames from the same block/heading, sorted by `at`.
+    pub box_frames: Vec<FrameDecl>,
+}
+
+/// One frame of a [`GraphicsKeyJoin`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphicsFrame {
+    pub span: Span,
+    /// Frame time: percent (`0..=100`) or milliseconds, matching the block.
+    pub at: f64,
+    /// Easing curve to the next frame; `None` falls back to the animation's curve.
+    pub curve: Option<Curve>,
+    pub keys: Vec<GraphicsKey>,
+}
+
+/// One keyed graphics property or input inside a [`GraphicsFrame`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphicsKey {
+    pub span: Span,
+    /// Authored attribute name written in the frame (e.g. `"yaw"`, `"progress"`).
+    pub attribute: String,
+    pub target: GraphicsKeyTarget,
+    pub value: GraphicsKeyValue,
+}
+
+/// Engine target of a [`GraphicsKey`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum GraphicsKeyTarget {
+    /// Direct numeric property on `Model3dBase` (engine symbol such as `"Model3dBase::yawPropertyKey"`).
+    Model3d(&'static str),
+    /// Direct numeric property on `ShaderDrawableBase` (such as `"ShaderDrawableBase::timeScalePropertyKey"`).
+    ShaderDrawable(&'static str),
+    /// Reflected `struct Inputs` uniform on `ShaderDrawableBase`.
+    ShaderInput {
+        name: String,
+        kind: ShaderInputKind,
+        default: Option<[f32; 4]>,
+    },
+    /// Direct numeric property on `Scene3dBase` (such as `"Scene3dBase::exposurePropertyKey"`).
+    Scene3d(&'static str),
+    /// Declared `Input<number>` or `Input<Color>` on `Scene3dBase`.
+    Scene3dInput {
+        name: String,
+        kind: Scene3dInputKind,
+    },
+}
+
+/// Checked compile-time value of a [`GraphicsKey`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum GraphicsKeyValue {
+    Number(f64),
+    Color(Keyed),
+    Vec(Vec<f32>),
 }
 
 /// One frame of a [`TagJoin`].

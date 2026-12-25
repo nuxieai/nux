@@ -3979,6 +3979,11 @@ impl<'p> Emit<'p> {
                             *slot = true;
                         }
                     }
+                    for join in self.m().each(&element.graphics_keys) {
+                        if let Some(slot) = target.get_mut(join.animation.keyframes) {
+                            *slot = true;
+                        }
+                    }
                     if let Some(svg) = &element.svg {
                         let mut parts: Vec<&'p ElementDecl> = self.m().each(&svg.parts).collect();
                         while let Some(part) = parts.pop() { // unmetered: each part charged when pushed
@@ -4036,6 +4041,81 @@ impl<'p> Emit<'p> {
                     if let (Ok(ty), false) = (self.ty(&expr.ty), refused) {
                         worked.push((index, block.file, key.property.as_str(), expr, done, ty));
                     }
+                }
+            }
+        }
+        // Also collect worked expressions in co-authored CSS box frames on
+        // `<shader>` / `<model3d>` / `<scene3d>` graphics animations.
+        for component in self.m().each(&program.components) {
+            let mut pending: Vec<&'p ViewNode> = self.m().each(&component.view).collect();
+            while let Some(node) = pending.pop() { // unmetered: each node charged when pushed
+                match node {
+                    ViewNode::Element(element) => {
+                        for join in self.m().each(&element.graphics_keys) {
+                            let index = join.animation.keyframes;
+                            if !include.get(index).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            let Some(block) = program.keyframes.get(index) else { continue };
+                            for frame in self.m().each(&join.box_frames) {
+                                for key in self.m().each(&frame.keys) {
+                                    let crate::checked::KeyValue::Look(crate::checked::Keyed::Worked(expr)) = &key.value else { continue };
+                                    if self.m().each(&worked).any(|(i, _, _, other, _, _)| *i == index && other.span == expr.span) {
+                                        continue;
+                                    }
+                                    self.at = (block.file, expr.span);
+                                    let cx = Cx { at: At::Root, component: self.root_index(), frame: None, params: Vec::new(), held: Vec::new(), file: block.file };
+                                    let mut code = Code::new(program, self.meter);
+                                    let written = self.expr_as(&mut code, &cx, expr, &expr.ty);
+                                    let refused = written.is_err();
+                                    let done = self.finished(code, written, Leaves::Value(&expr.ty));
+                                    if let (Ok(ty), false) = (self.ty(&expr.ty), refused) {
+                                        worked.push((index, block.file, key.property.as_str(), expr, done, ty));
+                                    }
+                                }
+                            }
+                            for frame in self.m().each(&join.frames) {
+                                for key in self.m().each(&frame.keys) {
+                                    let crate::checked::GraphicsKeyValue::Color(crate::checked::Keyed::Worked(expr)) = &key.value else { continue };
+                                    if self.m().each(&worked).any(|(i, _, _, other, _, _)| *i == index && other.span == expr.span) {
+                                        continue;
+                                    }
+                                    self.at = (block.file, expr.span);
+                                    let cx = Cx { at: At::Root, component: self.root_index(), frame: None, params: Vec::new(), held: Vec::new(), file: block.file };
+                                    let mut code = Code::new(program, self.meter);
+                                    let written = self.expr_as(&mut code, &cx, expr, &expr.ty);
+                                    let refused = written.is_err();
+                                    let done = self.finished(code, written, Leaves::Value(&expr.ty));
+                                    if let (Ok(ty), false) = (self.ty(&expr.ty), refused) {
+                                        worked.push((index, block.file, key.attribute.as_str(), expr, done, ty));
+                                    }
+                                }
+                            }
+                        }
+                        pending.extend(self.m().each(&element.children));
+                    }
+                    ViewNode::If { then, otherwise, .. } => {
+                        pending.push(then);
+                        if let Some(otherwise) = otherwise {
+                            pending.push(otherwise);
+                        }
+                    }
+                    ViewNode::Match { cases, .. } => {
+                        for case in self.m().each(cases) {
+                            pending.push(&case.shows);
+                        }
+                    }
+                    ViewNode::Use(used) => {
+                        pending.extend(self.m().each(&used.children));
+                    }
+                    ViewNode::For(row) => {
+                        if row.inline {
+                            pending.extend(self.m().each(&row.body));
+                        } else {
+                            pending.extend(self.m().each(&row.row.children));
+                        }
+                    }
+                    ViewNode::Children { .. } => {}
                 }
             }
         }
@@ -4706,6 +4786,9 @@ fn covered_element(element: &ElementDecl) {
         swipeleft,
         swipeup,
         swipedown,
+        swipe_mode: _,
+        swipe_threshold: _,
+        drag_cross_axis: _,
         scroll_axis: _,
         scroll,
         input,
@@ -4738,6 +4821,7 @@ fn covered_element(element: &ElementDecl) {
         exit_animation: _,  // the exit definition carried on the plan (`scene::motion`)
         joins: _,           // its tracks on the timelines of the animations it joins (`scene::motion`)
         exit_joins: _,      // its tracks on the exit definitions it joins (`scene::motion`)
+        graphics_keys: _,   // graphics property/input tracks and co-authored box tracks (`scene::motion`)
         animationend,
         animationcue,
         transitionend,
@@ -5194,6 +5278,9 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                 swipeleft,
                 swipeup,
                 swipedown,
+                swipe_mode: _,
+                swipe_threshold: _,
+                drag_cross_axis: _,
                 scroll_axis: _,
                 scroll,
                 input,
@@ -5234,6 +5321,7 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                 run: _,
                 joins: _,
                 exit_joins: _,
+                graphics_keys: _,
                 children,
                 tags: _,
                 app,

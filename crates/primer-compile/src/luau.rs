@@ -1732,6 +1732,9 @@ pub(crate) fn is_reserved_canvas_input(name: &str) -> bool {
             | words::PRESS
             | words::SWIPERIGHT
             | words::SWIPELEFT
+            | words::SWIPE_MODE
+            | words::SWIPE_THRESHOLD
+            | words::DRAG_CROSS_AXIS
             | words::DRAG_TIMELINE
             | words::SCROLL_TIMELINE
             | words::ANIMATION
