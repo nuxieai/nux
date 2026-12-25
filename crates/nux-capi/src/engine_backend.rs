@@ -405,10 +405,16 @@ impl Drop for EngineCDriver {
     }
 }
 
+/// Marshal engine round events into C-ABI [`NuxPlayerDriverReport`] views.
+///
+/// Returned reports borrow directly from `events` and `prop_storage` (which
+/// must have matching lengths); callers must keep both slices alive and
+/// unmodified for as long as the returned reports are read.
 pub(crate) fn build_driver_reports(
     events: &[EnginePlayerEvent],
     prop_storage: &[Vec<NuxPlayerEventPropertyView>],
 ) -> Vec<NuxPlayerDriverReport> {
+    const EVENT_CORE_TYPE: u32 = nux::engine::motion::TYPE_EVENT as u32;
     const CHANGE_EVENT_NAME: &[u8] = b"change";
     const SUBMIT_EVENT_NAME: &[u8] = b"submit";
     let mut reports: Vec<NuxPlayerDriverReport> = Vec::with_capacity(events.len());
@@ -422,7 +428,7 @@ pub(crate) fn build_driver_reports(
                     struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
                         .unwrap_or(u32::MAX),
                     event_local_index: idx,
-                    event_core_type: 128,
+                    event_core_type: EVENT_CORE_TYPE,
                     name: NuxStringView {
                         data: name.as_ptr().cast(),
                         len: name.len(),
@@ -513,21 +519,21 @@ pub(crate) fn build_driver_reports(
                 // must NOT be double-delivered here.
                 let (name_bytes, has_field_text, field_text) = match press.kind {
                     EnginePressKind::Change => {
-                        let (has_field_text, field_text) = match press.text.as_deref() {
-                            Some(text) => (
-                                true,
-                                NuxStringView {
-                                    data: if text.is_empty() {
-                                        ptr::null()
-                                    } else {
-                                        text.as_ptr().cast()
-                                    },
-                                    len: text.len(),
-                                },
-                            ),
-                            None => (false, NuxStringView::default()),
+                        let Some(text) = press.text.as_deref() else {
+                            continue;
                         };
-                        (CHANGE_EVENT_NAME, has_field_text, field_text)
+                        (
+                            CHANGE_EVENT_NAME,
+                            true,
+                            NuxStringView {
+                                data: if text.is_empty() {
+                                    ptr::null()
+                                } else {
+                                    text.as_ptr().cast()
+                                },
+                                len: text.len(),
+                            },
+                        )
                     }
                     EnginePressKind::Submit => (SUBMIT_EVENT_NAME, false, NuxStringView::default()),
                     EnginePressKind::Tap | EnginePressKind::Slide => continue,
@@ -548,7 +554,7 @@ pub(crate) fn build_driver_reports(
                     struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverReport>())
                         .unwrap_or(u32::MAX),
                     event_local_index: idx,
-                    event_core_type: 128,
+                    event_core_type: EVENT_CORE_TYPE,
                     name: NuxStringView {
                         data: name_bytes.as_ptr().cast(),
                         len: name_bytes.len(),

@@ -6227,6 +6227,15 @@ mod firewall_tests {
                 text: Some("orphan".to_owned()),
                 value: 0.0,
             }),
+            // Change with missing text payload must be skipped so nux-machine
+            // never receives `change` with `has_field_text == false` (`Uncarried::NoText`).
+            EnginePlayerEvent::Press(PressReport {
+                node: NodeIdx(0),
+                object: Some(ObjectRef::Id(42)),
+                kind: EnginePressKind::Change,
+                text: None,
+                value: 0.0,
+            }),
             // Created field Change (non-empty).
             EnginePlayerEvent::Press(PressReport {
                 node: NodeIdx(0),
