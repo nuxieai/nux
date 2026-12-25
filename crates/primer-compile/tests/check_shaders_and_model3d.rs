@@ -1967,3 +1967,201 @@ component Home
         .expect_err("Model3D address in shader texture binding must be refused");
     assert_eq!(bad_model_err.refusals[0].id, "asset.kind");
 }
+
+#[test]
+fn shader_multi_preview_empty_and_stub_retains_preview_assets_without_charging_prod_budget() {
+    let media_pr = r#"use picture, Picture, video, Video from "nuxie/media"
+
+source server hero_pic(): Picture
+  let still = picture(model="xai/grok-imagine-image-2.0", prompt="studio still")
+  still
+
+source server hero_vid(): Video
+  let clip = video(model="xai/grok-imagine-video", prompt="gentle tide")
+  clip
+"#;
+    let card_pr = r#"use shader from "nux/graphics"
+
+component Card
+  props
+    art: string
+    reel: string
+
+  view
+    column
+      shader "shaders/card.wgsl" width=240 height=160 art=art reel=reel
+
+preview "Empty"
+  Card(art="", reel="")
+
+preview "Stub"
+  Card(art="assets/stub.png", reel="assets/stub.mp4")
+
+preview "Huge"
+  Card(art="assets/huge_preview.png", reel="assets/huge_preview.mp4")
+"#;
+    let main_pr = r#"use hero_pic, hero_vid from "media"
+use Card from "card"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource pic = hero_pic()
+  resource vid = hero_vid()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Card(art=pic.address, reel=vid.address)
+"#;
+    let card_wgsl = r#"
+@group(1) @binding(1) var art: texture_2d<f32>;
+@group(1) @binding(2) var reel: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let a = textureSample(art, art_sampler, in.uv).rgb;
+    let b = textureSample(reel, reel_sampler, in.uv).rgb;
+    return vec4<f32>(mix(a, b, 0.5), 1.0);
+}
+"#;
+    let assets = [
+        Asset { path: "assets/stub.png", kind: AssetKind::Picture { width: 128, height: 128 }, bytes: 2048 },
+        Asset { path: "assets/stub.mp4", kind: AssetKind::Video { width: 320, height: 180 }, bytes: 4096 },
+        // Oversized preview-only assets (> 20MB single-file / 50MB total budget) must NOT
+        // trigger production `asset.too_large` while still remaining available for previews.
+        Asset { path: "assets/huge_preview.png", kind: AssetKind::Picture { width: 256, height: 256 }, bytes: 60 * 1024 * 1024 },
+        Asset { path: "assets/huge_preview.mp4", kind: AssetKind::Video { width: 320, height: 180 }, bytes: 60 * 1024 * 1024 },
+    ];
+    let files = [
+        ("main.pr", main_pr),
+        ("media.pr", media_pr),
+        ("card.pr", card_pr),
+        ("shaders/card.wgsl", card_wgsl),
+    ];
+
+    let checked = check_in_with_media(&files, &assets, &[], &[], "main")
+        .unwrap_or_else(|r| panic!("multi-preview shader check failed:\n{}", r.text(&files)));
+    let host = emit_for_host(&checked, &files, &HEADER)
+        .unwrap_or_else(|r| panic!("emit_for_host failed:\n{}", r.text(&files)));
+
+    let pic_paths: Vec<&str> = host
+        .scene
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            SceneAsset::Picture { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    let vid_paths: Vec<&str> = host
+        .scene
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            SceneAsset::Video { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        pic_paths.contains(&"media/pic/still") && pic_paths.contains(&"assets/stub.png"),
+        "expected both production media picture and preview stub in scene.assets: {pic_paths:?}"
+    );
+    assert!(
+        vid_paths.contains(&"media/vid/clip.mp4") && vid_paths.contains(&"assets/stub.mp4"),
+        "expected both production media video and preview stub in scene.assets: {vid_paths:?}"
+    );
+}
+
+#[test]
+fn shader_reactive_video_choices_emits_video_asset_binding_and_registers_all_choices() {
+    let media_pr = r#"use video, Video from "nuxie/media"
+
+source server mood_reel(mood: enum<"calm", "hype">): Video
+  let clip = video(model="xai/grok-imagine-video", prompt=`${mood == "calm" ? "calm sea" : "neon city"}`)
+  clip
+"#;
+    let main_pr = r#"use mood_reel from "media"
+use shader from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state mood: enum<"calm", "hype"> = "calm"
+  resource reel = mood_reel(mood=mood)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action toggle
+    mood = mood == "calm" ? "hype" : "calm"
+
+  view
+    for e in stack(nav) key=e.id
+      Stage(clip=reel.address, toggle=toggle)
+
+component Stage
+  props
+    clip: string
+    toggle: action
+
+  view
+    column
+      shader "shaders/reel.wgsl" width=320 height=180 reel=clip
+      button id="flip" press=toggle
+        text "Flip"
+"#;
+    let reel_wgsl = r#"
+@group(1) @binding(1) var reel: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(reel, reel_sampler, in.uv).rgb, 1.0);
+}
+"#;
+    let files = [
+        ("main.pr", main_pr),
+        ("media.pr", media_pr),
+        ("shaders/reel.wgsl", reel_wgsl),
+    ];
+    let checked = check_in_with_media(&files, &[], &[], &[], "main")
+        .unwrap_or_else(|r| panic!("reactive video shader check failed:\n{}", r.text(&files)));
+    let host = emit_for_host(&checked, &files, &HEADER)
+        .unwrap_or_else(|r| panic!("emit_for_host failed:\n{}", r.text(&files)));
+
+    let vid_paths: Vec<&str> = host
+        .scene
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            SceneAsset::Video { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        vid_paths.contains(&"media/reel/calm/clip.mp4") && vid_paths.contains(&"media/reel/hype/clip.mp4"),
+        "expected both reactive video choices in scene.assets: {vid_paths:?}"
+    );
+    assert!(
+        host.plan.tables().binding_targets.iter().any(|t| {
+            t.kind == primer_plan::property::ValueKind::VideoAsset
+                && property_symbol_for_key(t.property) == Some("ShaderInputVideoBase::assetIdPropertyKey")
+        }),
+        "expected reactive VideoAsset binding targeting ShaderInputVideoBase::assetIdPropertyKey"
+    );
+}

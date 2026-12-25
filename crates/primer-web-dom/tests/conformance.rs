@@ -892,6 +892,121 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
 }
 
 #[test]
+fn reactive_shader_video_and_shared_input_name_collect_all_manifest_assets() {
+    let media_pr = r#"use picture, Picture, video, Video from "nuxie/media"
+
+source server mood_sky(mood: enum<"day", "night">): Picture
+  let sky = picture(model="xai/grok-imagine-image-2.0", prompt=`${mood == "day" ? "day" : "night"}`)
+  sky
+
+source server mood_reel(mood: enum<"day", "night">): Video
+  let clip = video(model="xai/grok-imagine-video", prompt=`${mood == "day" ? "day" : "night"}`)
+  clip
+"#;
+    let main_pr = r#"use mood_sky, mood_reel from "media"
+use shader, shader-effect, shader-paint from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state mood: enum<"day", "night"> = "day"
+  resource sky = mood_sky(mood=mood)
+  resource reel = mood_reel(mood=mood)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action toggle
+    mood = mood == "day" ? "night" : "day"
+
+  view
+    for e in stack(nav) key=e.id
+      Home(sky=sky.address, clip=reel.address, toggle=toggle)
+
+component Home
+  props
+    sky: string
+    clip: string
+    toggle: action
+
+  view
+    column
+      shader "shaders/reel.wgsl" id="reel_box" width=240 height=120 reel=clip
+      box id="card" width=240 height=80
+        shader-paint "shaders/paint_static.wgsl" tex="assets/static.png"
+        text "Ready"
+      shader-effect "shaders/fx_reactive.wgsl" target="card" tex=sky
+      button id="flip" press=toggle
+        text "Flip"
+"#;
+    let reel_wgsl = r#"
+@group(1) @binding(1) var reel: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(reel, reel_sampler, in.uv).rgb, 1.0);
+}
+"#;
+    let paint_static_wgsl = r#"
+@group(1) @binding(1) var tex: texture_2d<f32>;
+
+fn paint(p: NuxPaint) -> vec4<f32> {
+    return vec4<f32>(textureSample(tex, tex_sampler, p.uv).rgb, 1.0);
+}
+"#;
+    let fx_reactive_wgsl = r#"
+@group(1) @binding(1) var tex: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let base = textureSample(nux_layer, nux_sampler, in.uv);
+    let m = textureSample(tex, tex_sampler, in.uv).r;
+    return vec4<f32>(base.rgb * m, base.a * m);
+}
+"#;
+    let files = [
+        ("main.pr", main_pr),
+        ("media.pr", media_pr),
+        ("shaders/reel.wgsl", reel_wgsl),
+        ("shaders/paint_static.wgsl", paint_static_wgsl),
+        ("shaders/fx_reactive.wgsl", fx_reactive_wgsl),
+    ];
+    let assets = [
+        Asset { path: "assets/static.png", kind: AssetKind::Picture { width: 64, height: 64 }, bytes: 256 },
+    ];
+    let (plan, _, _) = compile_with_scene_in(&files, &assets, &[], "main", &header())
+        .unwrap_or_else(|refused| panic!("compile failed:\n{}", refused.text(&files)));
+    let bundle = compile_plan(&plan).expect("compile bundle");
+
+    assert!(
+        bundle.manifest.assets.iter().any(|a| a == "media/reel/day/clip.mp4")
+            && bundle.manifest.assets.iter().any(|a| a == "media/reel/night/clip.mp4"),
+        "expected both reactive video choices in web-dom manifest: {:?}",
+        bundle.manifest.assets
+    );
+    assert!(
+        bundle.module_js.contains("\"reel\": () => ("),
+        "expected reactive reel getter in web-dom module:\n{}",
+        bundle.module_js
+    );
+    // Even though static `shader-paint` and reactive `shader-effect` on `card` share
+    // texture input name `tex`, pass 1 must collect both static AND reactive picture choices.
+    assert!(
+        bundle.manifest.assets.iter().any(|a| a == "assets/static.png")
+            && bundle.manifest.assets.iter().any(|a| a == "media/sky/day/sky")
+            && bundle.manifest.assets.iter().any(|a| a == "media/sky/night/sky"),
+        "expected static paint picture and both reactive effect picture choices in web-dom manifest: {:?}",
+        bundle.manifest.assets
+    );
+}
+
+#[test]
 fn scene3d_emits_canvas_island_with_model3d_material3d_and_trigger_inputs() {
     let holo_wgsl = r#"/// @material3d
 struct Inputs {

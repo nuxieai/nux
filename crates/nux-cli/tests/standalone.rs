@@ -1585,3 +1585,233 @@ component App
         assert!(build_out.join(format!("sha256/{hash}")).is_file());
     }
 }
+
+#[test]
+fn check_strict_media_and_build_package_shader_video_and_poster() {
+    let mp4_box = |kind: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend(u32::try_from(8 + body.len()).unwrap().to_be_bytes());
+        out.extend(kind);
+        out.extend(body);
+        out
+    };
+    let mut tkhd_body = vec![0u8; 84];
+    tkhd_body[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd_body[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd_body[72..76].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    tkhd_body[76..80].copy_from_slice(&(320u32 << 16).to_be_bytes());
+    tkhd_body[80..84].copy_from_slice(&(180u32 << 16).to_be_bytes());
+    let mut hdlr_body = vec![0u8; 12];
+    hdlr_body[8..12].copy_from_slice(b"vide");
+    let mut trak_body = mp4_box(b"tkhd", &tkhd_body);
+    trak_body.extend(mp4_box(b"mdia", &mp4_box(b"hdlr", &hdlr_body)));
+    let mut mp4_bytes = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
+    mp4_bytes.extend(mp4_box(b"moov", &mp4_box(b"trak", &trak_body)));
+    let video_hash = nux_bundle_verify::sha256_hex(&mp4_bytes);
+    let video_rel = format!(".nuxie/media/{video_hash}.mp4");
+
+    let mut jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+    jpeg_bytes.extend(180u16.to_be_bytes());
+    jpeg_bytes.extend(320u16.to_be_bytes());
+    jpeg_bytes.extend([0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9]);
+    let poster_hash = nux_bundle_verify::sha256_hex(&jpeg_bytes);
+    let poster_rel = format!("{video_rel}.poster.jpg");
+
+    let dir = TempDir::new("shader-video-poster");
+    dir.write("nux.toml", "[app]\nplatform = \"nuxie\"\n");
+    dir.write(
+        "media.pr",
+        r#"use video, Video from "nuxie/media"
+
+source server promo(): Video
+  let clip = video(model="xai/grok-imagine-video", prompt="ocean mist")
+  clip
+"#,
+    );
+    dir.write(
+        "shaders/reel.wgsl",
+        r#"@group(1) @binding(1) var reel: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+  return vec4<f32>(textureSample(reel, reel_sampler, in.uv).rgb, 1.0);
+}
+"#,
+    );
+    dir.write(
+        "shaders/reel_and_poster.wgsl",
+        r#"@group(1) @binding(1) var reel: texture_2d<f32>;
+@group(1) @binding(2) var poster: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+  let a = textureSample(reel, reel_sampler, in.uv).rgb;
+  let b = textureSample(poster, poster_sampler, in.uv).rgb;
+  return vec4<f32>(mix(a, b, 0.5), 1.0);
+}
+"#,
+    );
+
+    // 1. Shader binding ONLY `clip.address` (not `clip.poster`): resolving only `.mp4`
+    //    must pass `--strict-media` and build `.mp4` cleanly without requiring a poster.
+    let main_video_only = r#"use promo from "media"
+use shader from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource clip = promo()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Stage(reel=clip.address)
+
+component Stage
+  props
+    reel: string
+
+  view
+    shader "shaders/reel.wgsl" width=320 height=180 reel=reel
+"#;
+    dir.write("main.pr", main_video_only);
+    let folder = dir.path.to_str().unwrap();
+
+    let (init_code, init_out) = call(&["check", folder, "--json"]);
+    assert_eq!(init_code, CLEAN, "{init_out}");
+    let init_parsed: serde_json::Value = serde_json::from_str(&init_out).unwrap();
+    let clip_recipe = init_parsed["media_steps"][0]["recipe"].as_str().unwrap().to_owned();
+
+    let video_full = dir.path.join(&video_rel);
+    fs::create_dir_all(video_full.parent().unwrap()).unwrap();
+    fs::write(&video_full, &mp4_bytes).unwrap();
+    dir.write(
+        "media.lock",
+        &serde_json::json!({
+            "schema": "nuxie.media-lock.v1",
+            "entries": {
+                &clip_recipe: {
+                    "chosen": format!("sha256:{video_hash}"),
+                    "made": [format!("sha256:{video_hash}")],
+                    "contentType": "video/mp4"
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    let (vid_only_code, vid_only_out) = call(&["check", folder, "--strict-media", "--json"]);
+    assert_eq!(
+        vid_only_code, CLEAN,
+        "shader binding only clip.address must pass --strict-media without a poster:\n{vid_only_out}"
+    );
+
+    let out_root = TempDir::new("shader-video-poster-out");
+    let build_vid_only = out_root.path.join("vid-only");
+    let (build_code, build_out) = call(&[
+        "build",
+        folder,
+        build_vid_only.to_str().unwrap(),
+        "--experience",
+        "shader-video-only",
+        "--json",
+    ]);
+    assert_eq!(build_code, CLEAN, "nux build video-only failed:\n{build_out}");
+    let vid_only_manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(build_vid_only.join("manifest.json")).unwrap()).unwrap();
+    assert!(
+        vid_only_manifest["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["path"].as_str() == Some(video_rel.as_str()) && a["kind"].as_str() == Some("video")),
+        "expected `{video_rel}` video in manifest: {vid_only_manifest}"
+    );
+
+    // 2. Shader ALSO binding `clip.poster` when `.mp4.poster.jpg` is missing must fail `--strict-media`.
+    let main_with_poster = r#"use promo from "media"
+use shader from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource clip = promo()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Stage(reel=clip.address, poster=clip.poster)
+
+component Stage
+  props
+    reel: string
+    poster: string
+
+  view
+    shader "shaders/reel_and_poster.wgsl" width=320 height=180 reel=reel poster=poster
+"#;
+    dir.write("main.pr", main_with_poster);
+
+    let (miss_code, miss_out) = call(&["check", folder, "--strict-media", "--json"]);
+    assert_eq!(
+        miss_code, REFUSED,
+        "shader binding clip.poster without local .poster.jpg must fail --strict-media:\n{miss_out}"
+    );
+    let miss_parsed: serde_json::Value = serde_json::from_str(&miss_out).unwrap();
+    let missing = miss_parsed["missing_media"].as_array().expect("missing_media");
+    assert_eq!(missing.len(), 1, "{miss_out}");
+    assert_eq!(missing[0]["kind"].as_str(), Some("video poster"));
+
+    // 3. Adding valid `.mp4.poster.jpg` makes `--strict-media` pass and `nux build` package both.
+    fs::write(dir.path.join(&poster_rel), &jpeg_bytes).unwrap();
+    let (ok_code, ok_out) = call(&["check", folder, "--strict-media", "--json"]);
+    assert_eq!(
+        ok_code, CLEAN,
+        "shader binding clip.address + clip.poster must pass --strict-media once poster exists:\n{ok_out}"
+    );
+
+    let build_both = out_root.path.join("vid-and-poster");
+    let (both_code, both_out) = call(&[
+        "build",
+        folder,
+        build_both.to_str().unwrap(),
+        "--experience",
+        "shader-video-poster",
+        "--json",
+    ]);
+    assert_eq!(both_code, CLEAN, "nux build video+poster failed:\n{both_out}");
+    let both_manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(build_both.join("manifest.json")).unwrap()).unwrap();
+    let assets = both_manifest["assets"].as_array().expect("manifest assets");
+    let vid_entry = assets
+        .iter()
+        .find(|a| a["path"].as_str() == Some(video_rel.as_str()))
+        .unwrap_or_else(|| panic!("expected `{video_rel}` in manifest: {both_manifest}"));
+    assert_eq!(vid_entry["kind"].as_str(), Some("video"));
+    assert_eq!(vid_entry["sha256"].as_str(), Some(video_hash.as_str()));
+    assert!(build_both.join(format!("sha256/{video_hash}")).is_file());
+
+    let poster_entry = assets
+        .iter()
+        .find(|a| a["path"].as_str() == Some(poster_rel.as_str()))
+        .unwrap_or_else(|| panic!("expected `{poster_rel}` in manifest: {both_manifest}"));
+    assert_eq!(poster_entry["kind"].as_str(), Some("picture"));
+    assert_eq!(poster_entry["sha256"].as_str(), Some(poster_hash.as_str()));
+    assert!(build_both.join(format!("sha256/{poster_hash}")).is_file());
+}
