@@ -205,6 +205,10 @@ pub(crate) fn validate_supported_view_handlers(
                             | words::VIDEO_TIMEUPDATE
                             | words::VIDEO_DURATIONCHANGE
                     )
+            } else if is_explicit_scroll_element(tables, objects) {
+                ev_name == primer_plan::TAP_EVENT
+                    || ev_name == words::CHANGE
+                    || is_app_desktop_event(ev_name)
             } else {
                 ev_name == primer_plan::TAP_EVENT || is_app_desktop_event(ev_name)
             };
@@ -1320,7 +1324,11 @@ fn emit_element(
         ("div", infer_layout_class(tables, objects, !has_text_obj && !has_sub_elements))
     };
 
-    let props_js = build_common_props(tables, idx, el_id, objects, el_name, base_cls, css_class.as_deref(), &bindings, &handlers, ctx);
+    let mut props_vec = build_common_props_vec(tables, idx, el_id, objects, el_name, base_cls, css_class.as_deref(), &bindings, &handlers, ctx);
+    if has_scroll {
+        push_scroll_control_props(tables, objects, &bindings, &handlers, &mut props_vec, ctx);
+    }
+    let props_js = format!("{{ {} }}", props_vec.join(", "));
     let h_sym = ctx.use_rt("h");
     let expr = if child_nodes.is_empty() {
         format!("{h_sym}({tag_q}, {props_js})", tag_q = js_string(tag))
@@ -1332,6 +1340,76 @@ fn emit_element(
         )
     };
     maybe_wrap_app_wrappers(tables, idx, el_id, objects, expr, ctx)
+}
+
+fn push_scroll_control_props(
+    tables: &Tables,
+    objects: &[ElementObjectRow],
+    bindings: &[BindingId],
+    handlers: &[HandlerId],
+    props: &mut Vec<String>,
+    ctx: &mut EmitCtx,
+) {
+    let index_expr = find_binding_expr(tables, bindings, &[words::SCROLL_INDEX], ctx);
+    let scroll_to_expr = find_binding_expr(tables, bindings, &[words::SCROLL_TO], ctx);
+    let change_cb = emit_handler_callback(tables, handlers, words::CHANGE, "[e]", ctx);
+    if index_expr.is_none() && scroll_to_expr.is_none() && change_cb.is_none() {
+        return;
+    }
+    let mut is_x = false;
+    let mut is_page = false;
+    let mut is_center = false;
+    if let Some(sc) = objects.iter().find(|o| o.kind == keys::TYPE_SCROLL_CONSTRAINT) {
+        let consts = object_constants(tables, sc);
+        is_x = find_uint(consts, keys::PROP_DRAG_DIRECTION).unwrap_or(1) == 0;
+        is_page = find_uint(consts, keys::PROP_SCROLL_SNAP_MODE).unwrap_or(0) == keys::SCROLL_SNAP_PAGE;
+        is_center = find_uint(consts, keys::PROP_SCROLL_SNAP_ALIGN).unwrap_or(0) == keys::SCROLL_SNAP_ALIGN_CENTER;
+    }
+    let effect_sym = ctx.use_rt("effect");
+    let cleanup_sym = ctx.use_rt("onCleanup");
+    let scroll_prop = if is_x { "scrollLeft" } else { "scrollTop" };
+    let axis_key = if is_x { "left" } else { "top" };
+    let client_prop = if is_x { "clientWidth" } else { "clientHeight" };
+    let scroll_size_prop = if is_x { "scrollWidth" } else { "scrollHeight" };
+    let offset_prop = if is_x { "offsetLeft" } else { "offsetTop" };
+    let item_size_prop = if is_x { "offsetWidth" } else { "offsetHeight" };
+
+    let mut body = String::new();
+    body.push_str("let _dragging = false, _reported = -1, _mounted = false, _timer = 0; ");
+    body.push_str("const _down = () => { _dragging = true; }; const _up = () => { _dragging = false; }; ");
+    body.push_str("el.addEventListener(\"pointerdown\", _down); el.addEventListener(\"pointerup\", _up); el.addEventListener(\"pointercancel\", _up); ");
+    body.push_str("const _items = () => { const ch = el.children; return (ch.length === 1 && ch[0].children && ch[0].children.length > 0) ? ch[0].children : ch; }; ");
+    body.push_str(&format!(
+        "const _stopOf = (i) => {{ const max = Math.max(0, el.{scroll_size_prop} - el.{client_prop}); if ({is_page}) return Math.min(max, Math.max(0, i * el.{client_prop})); const items = _items(); if (!items.length) return 0; const item = items[Math.min(items.length - 1, Math.max(0, i))]; const raw = {is_center} ? (item.{offset_prop} + item.{item_size_prop} * 0.5 - el.{client_prop} * 0.5) : item.{offset_prop}; return Math.min(max, Math.max(0, raw)); }}; "
+    ));
+    body.push_str(&format!(
+        "const _indexOf = () => {{ const pos = el.{scroll_prop}; if ({is_page}) {{ const w = el.{client_prop}; return w > 0 ? Math.max(0, Math.round(pos / w)) : 0; }} const items = _items(); if (!items.length) return 0; let best = 0, bestD = Infinity; for (let i = 0; i < items.length; i++) {{ const d = Math.abs(_stopOf(i) - pos); if (d < bestD) {{ bestD = d; best = i; }} }} return best; }}; "
+    ));
+    body.push_str("const _rm = () => typeof window !== \"undefined\" && window.matchMedia?.(\"(prefers-reduced-motion: reduce)\")?.matches; ");
+
+    if let Some(idx_expr) = index_expr {
+        body.push_str(&format!(
+            "{effect_sym}(() => {{ const _n = Number({idx_expr}); if (!Number.isFinite(_n)) return; const _idx = Math.max(0, Math.round(_n)); if (_idx === _reported || _dragging) {{ _mounted = true; return; }} _reported = _idx; const _t = _stopOf(_idx); const _beh = (_mounted && !_rm()) ? \"smooth\" : \"auto\"; if (typeof el.scrollTo === \"function\") el.scrollTo({{ {axis_key}: _t, behavior: _beh }}); else el.{scroll_prop} = _t; _mounted = true; }}); "
+        ));
+    }
+    if let Some(st_expr) = scroll_to_expr {
+        body.push_str(&format!(
+            "{effect_sym}(() => {{ const _v = Number({st_expr}); if (!Number.isFinite(_v) || _dragging) {{ _mounted = true; return; }} const _t = Math.max(0, _v); const _beh = (_mounted && !_rm()) ? \"smooth\" : \"auto\"; if (typeof el.scrollTo === \"function\") el.scrollTo({{ {axis_key}: _t, behavior: _beh }}); else el.{scroll_prop} = _t; _mounted = true; }}); "
+        ));
+    }
+    if let Some(cb) = change_cb {
+        body.push_str(&format!(
+            "const _cb = {cb}; const _commit = () => {{ const _idx = _indexOf(); if (_idx !== _reported) {{ _reported = _idx; _cb(_idx); }} }}; const _onScroll = () => {{ clearTimeout(_timer); _timer = setTimeout(_commit, 120); }}; el.addEventListener(\"scrollend\", _commit); el.addEventListener(\"scroll\", _onScroll, {{ passive: true }}); "
+        ));
+        body.push_str(&format!(
+            "{cleanup_sym}(() => {{ clearTimeout(_timer); el.removeEventListener(\"pointerdown\", _down); el.removeEventListener(\"pointerup\", _up); el.removeEventListener(\"pointercancel\", _up); el.removeEventListener(\"scrollend\", _commit); el.removeEventListener(\"scroll\", _onScroll); }});"
+        ));
+    } else {
+        body.push_str(&format!(
+            "{cleanup_sym}(() => {{ el.removeEventListener(\"pointerdown\", _down); el.removeEventListener(\"pointerup\", _up); el.removeEventListener(\"pointercancel\", _up); }});"
+        ));
+    }
+    props.push(format!("ref: (el) => {{ {body} }}"));
 }
 
 fn detect_canvas_island_object(objects: &[ElementObjectRow]) -> Option<(&'static str, &ElementObjectRow)> {
@@ -2843,23 +2921,6 @@ fn collect_child_elements_and_regions(
             ChildItem::Region(rid) => emit_region(tables, idx, rid, css, collector, ctx),
         })
         .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_common_props(
-    tables: &Tables,
-    idx: &ComponentIndex<'_>,
-    el_id: ElementId,
-    objects: &[ElementObjectRow],
-    el_name: Option<&str>,
-    base_cls: &str,
-    css_class: Option<&str>,
-    bindings: &[BindingId],
-    handlers: &[HandlerId],
-    ctx: &mut EmitCtx,
-) -> String {
-    let props = build_common_props_vec(tables, idx, el_id, objects, el_name, base_cls, css_class, bindings, handlers, ctx);
-    format!("{{ {} }}", props.join(", "))
 }
 
 #[allow(clippy::too_many_arguments)]

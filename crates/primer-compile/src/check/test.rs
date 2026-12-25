@@ -672,6 +672,7 @@ impl<'a> Checker<'a> {
             syn::Does::SwipeElement { id, direction, share } => self.swiped_element(file, presented, id, *direction, *share),
             syn::Does::Flick { id, direction } => self.flicked(file, presented, id, *direction),
             syn::Does::Scroll { id, x, y } => self.scrolled(file, presented, id, *x, *y),
+            syn::Does::ScrollTo { id, target } => self.scrolled_to(file, presented, id, *target),
             syn::Does::Drag { id, x, y } => self.dragged(file, presented, id, *x, *y),
             syn::Does::PullSheet { x, y } => (self.root_unsure() || self.pull_sheet_step(file, step.span)).then_some(TestDoes::PullSheet { x: *x, y: *y }),
             syn::Does::Back => Some(TestDoes::Back),
@@ -1046,7 +1047,9 @@ impl<'a> Checker<'a> {
                 take_clock::gesture_total_ms(duration_override_ms.unwrap_or(take_clock::SWIPE_DURATION_MS))
             }
             syn::Does::Flick { .. } => take_clock::gesture_total_ms(duration_override_ms.unwrap_or(take_clock::FLICK_DURATION_MS)),
-            syn::Does::Scroll { .. } => take_clock::gesture_total_ms(duration_override_ms.unwrap_or(take_clock::SCROLL_DURATION_MS)),
+            syn::Does::Scroll { .. } | syn::Does::ScrollTo { .. } => {
+                take_clock::gesture_total_ms(duration_override_ms.unwrap_or(take_clock::SCROLL_DURATION_MS))
+            }
             syn::Does::Drag { .. } => take_clock::gesture_total_ms(duration_override_ms.unwrap_or(take_clock::DRAG_DURATION_MS)),
             syn::Does::PullSheet { .. } => take_clock::gesture_total_ms(duration_override_ms.unwrap_or(take_clock::PULL_SHEET_DURATION_MS)),
             syn::Does::Back => take_clock::gesture_total_ms(take_clock::TAP_HOLD_MS),
@@ -1950,6 +1953,8 @@ impl<'a> Checker<'a> {
             let has_swipeup = element.swipeup.is_some();
             let has_swipedown = element.swipedown.is_some();
             let has_drag_timeline = element.drag_timeline.is_some();
+            let scroll_axis = element.scroll_axis;
+            let scroll_snap = element.scroll.as_ref().map_or(crate::checked::ScrollSnap::None, |s| s.snap);
             on.push(ElementOn {
                 component: ComponentId(component),
                 uses,
@@ -1965,6 +1970,8 @@ impl<'a> Checker<'a> {
                 has_swipeup,
                 has_swipedown,
                 has_drag_timeline,
+                scroll_axis,
+                scroll_snap,
             });
         }
         // A line the reader refused, in the root's routes or in a component
@@ -2052,7 +2059,14 @@ impl<'a> Checker<'a> {
                 SwipeDirection::Up => on.has_swipeup,
                 SwipeDirection::Down => on.has_swipedown,
             };
-            handled || self.incomplete_component(on.view.0)
+            let snapped_scroll = on.tag.text == words::SCROLL
+                && on.scroll_snap != crate::checked::ScrollSnap::None
+                && match (on.scroll_axis, direction) {
+                    (crate::checked::ScrollAxis::X, SwipeDirection::Left | SwipeDirection::Right)
+                    | (crate::checked::ScrollAxis::Y, SwipeDirection::Up | SwipeDirection::Down) => true,
+                    _ => false,
+                };
+            handled || snapped_scroll || self.incomplete_component(on.view.0)
         });
         if !any {
             let message = format!("`{}` has no `{attr}=`, so swiping it {side} runs nothing", id.text);
@@ -2090,6 +2104,21 @@ impl<'a> Checker<'a> {
             return None;
         }
         Some(TestDoes::Scroll { element, x, y })
+    }
+
+    /// `scroll "<id>" to <target>`: resolves the element and checks it is
+    /// a `scroll` (`step.scroll_target`).
+    fn scrolled_to(&mut self, file: usize, presented: &[usize], id: &'a syn::Text, target: f64) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, id)?;
+        let any_scroll = self.meter.each(&element.on).any(|on| on.tag.text == words::SCROLL || self.incomplete_component(on.view.0));
+        if !any_scroll {
+            if let Some(first) = element.on.first() {
+                let message = format!("`{}` is a `{}`, not a `{}`", id.text, first.tag.text, words::SCROLL);
+                self.on_element(file, id, first, ids::STEP_SCROLL_TARGET, message);
+            }
+            return None;
+        }
+        Some(TestDoes::ScrollTo { element, target })
     }
 
     /// `drag "<id>" by <x> <y>`: resolves the element and checks it has
@@ -4811,7 +4840,7 @@ fn allowed_pacing(does: &syn::Does) -> AllowedPacing {
         syn::Does::Swipe | syn::Does::SwipeBack | syn::Does::PullSheet { .. } | syn::Does::Type { .. } => {
             AllowedPacing { hold: false, duration: true, from: false }
         }
-        syn::Does::SwipeElement { .. } | syn::Does::Flick { .. } | syn::Does::Scroll { .. } | syn::Does::Drag { .. } => {
+        syn::Does::SwipeElement { .. } | syn::Does::Flick { .. } | syn::Does::Scroll { .. } | syn::Does::ScrollTo { .. } | syn::Does::Drag { .. } => {
             AllowedPacing { hold: false, duration: true, from: true }
         }
         _ => AllowedPacing { hold: false, duration: false, from: false },
@@ -4833,7 +4862,7 @@ fn step_kind_name(does: &syn::Does) -> &'static str {
         syn::Does::SwipeBack => "swipe back",
         syn::Does::SwipeElement { .. } => words::SWIPE,
         syn::Does::Flick { .. } => words::FLICK,
-        syn::Does::Scroll { .. } => words::SCROLL,
+        syn::Does::Scroll { .. } | syn::Does::ScrollTo { .. } => words::SCROLL,
         syn::Does::Drag { .. } => words::DRAG,
         syn::Does::PullSheet { .. } => "pull sheet",
         syn::Does::Back => words::BACK,

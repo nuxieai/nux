@@ -200,6 +200,9 @@ pub struct ElementDecl {
     pub swipedown: Option<Press>,
     /// `axis="x" | "y" | "both"` on a `scroll` (default `ScrollAxis::Y`).
     pub scroll_axis: ScrollAxis,
+    /// Controlled / snapped `scroll` settings (`snap=`, `snap-align=`, `index=`,
+    /// `change=`, `scroll-to=`), present on a `scroll` when any of them are authored.
+    pub scroll: Option<ScrollControlDecl>,
     /// On an `input`, and only there: what it shows and the actions its
     /// edits and Return run.
     pub input: Option<InputDecl>,
@@ -621,6 +624,18 @@ impl ElementDecl {
             || self.select.is_some()
             || matches!(self.tag.text.as_str(), "input" | "toggle" | "slider" | "select")
     }
+}
+
+/// What a controlled or snapped `scroll` declares: its `snap=` mode,
+/// `snap-align=` alignment, optional controlled `index=` expression, optional
+/// `change=` action, and optional programmatic `scroll-to=` offset expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollControlDecl {
+    pub snap: ScrollSnap,
+    pub snap_align: ScrollSnapAlign,
+    pub index: Option<Content>,
+    pub change: Option<Press>,
+    pub scroll_to: Option<Content>,
 }
 
 /// What an `input` shows and runs: the `string` its `value=` gives, the

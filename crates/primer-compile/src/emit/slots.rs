@@ -1063,6 +1063,14 @@ fn charge_element_clone(meter: &Meter, root: &ElementDecl) -> bool {
                 return false;
             }
         }
+        if let Some(scroll) = &el.scroll {
+            if scroll.index.as_ref().is_some_and(|i| !charge_content_clone(meter, i))
+                || scroll.scroll_to.as_ref().is_some_and(|s| !charge_content_clone(meter, s))
+                || scroll.change.as_ref().is_some_and(|p| !charge_press_clone(meter, p))
+            {
+                return false;
+            }
+        }
         if let Some(toggle) = &el.toggle {
             if !charge_content_clone(meter, &toggle.checked)
                 || toggle.change.as_ref().is_some_and(|p| !charge_press_clone(meter, p))
@@ -2135,6 +2143,17 @@ impl<'a> Capture<'a> {
             }
             if let Some(submit) = &mut input.submit {
                 self.rewrite_press(submit);
+            }
+        }
+        if let Some(scroll) = &mut el.scroll {
+            if let Some(index) = &mut scroll.index {
+                self.rewrite_content(index);
+            }
+            if let Some(scroll_to) = &mut scroll.scroll_to {
+                self.rewrite_content(scroll_to);
+            }
+            if let Some(change) = &mut scroll.change {
+                self.rewrite_press(change);
             }
         }
         if let Some(toggle) = &mut el.toggle {

@@ -6195,6 +6195,41 @@ impl<'p> Emit<'p> {
                 crate::checked::ScrollAxis::Both => look::SCROLL_BOTH,
             };
             let (content, constraint) = Self::scroll_content(&mut writing, keys, at, scroll_dir, false, made_at.is_some());
+            if let Some(scroll) = &element.scroll {
+                if scroll.snap != crate::checked::ScrollSnap::None {
+                    writing.put(constraint, keys.get("ScrollConstraintBase::snapPropertyKey"), V::Bool(true));
+                    writing.put(constraint, keys.get("App::scrollSnapMode"), V::Uint(scroll.snap.wire()));
+                    if scroll.snap_align != crate::checked::ScrollSnapAlign::Start {
+                        writing.put(constraint, keys.get("App::scrollSnapAlign"), V::Uint(scroll.snap_align.wire()));
+                    }
+                }
+                if scroll.index.is_some() {
+                    control_bound.push((
+                        primer_plan::property::words::SCROLL_INDEX,
+                        vec![(
+                            Target {
+                                local_id: constraint,
+                                property: keys.get("App::scrollTargetIndex"),
+                                kind: ValueKind::Number,
+                            },
+                            false,
+                        )],
+                    ));
+                }
+                if scroll.scroll_to.is_some() {
+                    control_bound.push((
+                        primer_plan::property::words::SCROLL_TO,
+                        vec![(
+                            Target {
+                                local_id: constraint,
+                                property: keys.get("App::scrollTo"),
+                                kind: ValueKind::Number,
+                            },
+                            false,
+                        )],
+                    ));
+                }
+            }
             scroll_content_local = Some(content);
             scroll_constraint_local = Some(constraint);
             if made_at.is_none() {

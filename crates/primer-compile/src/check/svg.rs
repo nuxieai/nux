@@ -1632,6 +1632,7 @@ impl<'a> Checker<'a> {
             swipeup: None,
             swipedown: None,
             scroll_axis: crate::checked::ScrollAxis::Y,
+            scroll: None,
             input: None,
             toggle: None,
             slider: None,

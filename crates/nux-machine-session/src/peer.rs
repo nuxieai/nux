@@ -36,7 +36,7 @@ use nux_scene_driver::{
     Fields, Operation, PressReport, PressTarget, SceneTarget, Segment, Stacked, SwipeDirection, SwipeReport, SwipeTarget,
     Uncarried, surface_drop_operations, surface_field_heard, surface_opacity_operations, surface_operations,
     surface_presentation_cover_progress_operations, surface_presentation_progress_operations, surface_presentation_source_id, surface_press_heard, surface_row_operations_with_roots,
-    surface_script_event_heard, surface_sleep_operations, surface_slide_heard, surface_swipe_heard,
+    surface_script_event_heard, surface_scroll_snap_heard, surface_sleep_operations, surface_slide_heard, surface_swipe_heard,
 };
 
 use crate::input::{
@@ -1416,6 +1416,63 @@ pub(crate) fn deliver_peer_slide(
             continue;
         };
         match surface_slide_heard(&session.plan, &peer.view, comp, row_inst, &report, normalized) {
+            Ok(k) => {
+                kind = Some(k);
+                break;
+            }
+            Err(Uncarried::NoHandler { .. }) => continue,
+            Err(_) => {
+                session.fail_engine();
+                return Err(Status::Faulted);
+            }
+        }
+    }
+
+    if let Some(kind) = kind {
+        session.scene_report_pub(kind, None, Moment(now))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn deliver_peer_scroll_snap(
+    session: &mut Session,
+    display: DisplayId,
+    page: Presentation,
+    target: PressTarget,
+    path: &[Segment],
+    index: u32,
+    now: i64,
+) -> Result<(), Status> {
+    if !session.peers.contains_key(&display) {
+        return Err(Status::UnknownInstance);
+    }
+    if page.journey == session.journey && session.is_leaving(page.instance) {
+        return Ok(());
+    }
+    if !session.current(page) {
+        return Err(Status::UnknownInstance);
+    }
+    if !path.is_empty() {
+        session.fail_engine();
+        return Err(Status::Faulted);
+    }
+    let stack = on_stack(session.device.alive.copy.as_ref());
+    let report = PressReport { target, path };
+
+    let rows = peer_active_rows(session, page.instance);
+    let Some(peer) = session.peers.get(&display) else {
+        return Err(Status::UnknownInstance);
+    };
+    let mut kind = None;
+    for row_inst in rows {
+        let Some(comp) = stack
+            .iter()
+            .find(|one| one.instance == row_inst)
+            .and_then(|one| one.component(session.plan.tables()))
+        else {
+            continue;
+        };
+        match surface_scroll_snap_heard(&session.plan, &peer.view, comp, row_inst, &report, index) {
             Ok(k) => {
                 kind = Some(k);
                 break;

@@ -361,7 +361,7 @@ impl Found {
     fn attributes(&mut self, attributes: &[syn::Attribute]) {
         for attribute in attributes {
             self.at(EQUALS, Place::Mark);
-            if [ID, SHARED_ELEMENT, PRESS, SWIPERIGHT, SWIPELEFT, SWIPEUP, SWIPEDOWN, DRAG_TIMELINE, SCROLL_AXIS, CLASS, DISABLED, LABEL, ROLE, CHECKED, APPEARANCE, MIN, MAX, STEP, COLOR_SCHEME, STATUS_BAR, HOME_BAR, ANIMATION, ENTER_ANIMATION, EXIT_ANIMATION, ANIMATIONEND, ANIMATIONCUE, TRANSITIONEND, PRESENTATIONEND, PRESENTATION_TIMING, SCROLL_TIMELINE, ANIMATION_TIMELINE, ANIMATION_RANGE, FIT, POSTER, AUTOPLAY, MUTED, LOOP, VALUE, CHANGE, SUBMIT, PLACEHOLDER, MAXLENGTH, TYPE, AUTOFOCUS, AUTOCOMPLETE, RETURN_KEY, PRESENTATION, DETENT, SWIPE].contains(&attribute.name.text.as_str()) {
+            if [ID, SHARED_ELEMENT, PRESS, SWIPERIGHT, SWIPELEFT, SWIPEUP, SWIPEDOWN, DRAG_TIMELINE, SCROLL_AXIS, SCROLL_SNAP, SCROLL_SNAP_ALIGN, SCROLL_INDEX, SCROLL_TO, CLASS, DISABLED, LABEL, ROLE, CHECKED, APPEARANCE, MIN, MAX, STEP, COLOR_SCHEME, STATUS_BAR, HOME_BAR, ANIMATION, ENTER_ANIMATION, EXIT_ANIMATION, ANIMATIONEND, ANIMATIONCUE, TRANSITIONEND, PRESENTATIONEND, PRESENTATION_TIMING, SCROLL_TIMELINE, ANIMATION_TIMELINE, ANIMATION_RANGE, FIT, POSTER, AUTOPLAY, MUTED, LOOP, VALUE, CHANGE, SUBMIT, PLACEHOLDER, MAXLENGTH, TYPE, AUTOFOCUS, AUTOCOMPLETE, RETURN_KEY, PRESENTATION, DETENT, SWIPE].contains(&attribute.name.text.as_str()) {
                 self.at(&attribute.name.text, Place::Attribute);
             }
             self.value(&attribute.value);
@@ -726,6 +726,7 @@ impl Found {
             syn::Does::SwipeElement { direction, .. } => step_words(self, &[SWIPE, direction.word()]),
             syn::Does::Flick { direction, .. } => step_words(self, &[FLICK, direction.word()]),
             syn::Does::Scroll { .. } => step_words(self, &[SCROLL, BY]),
+            syn::Does::ScrollTo { .. } => step_words(self, &[SCROLL, TO]),
             syn::Does::Drag { .. } => step_words(self, &[DRAG, BY]),
             syn::Does::PullSheet { .. } => step_words(self, &[PULL, SHEET, BY]),
             syn::Does::Back => step_words(self, &[BACK]),

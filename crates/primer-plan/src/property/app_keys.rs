@@ -99,3 +99,21 @@ pub const PROP_SVG_FIT_RUNTIME: u16 = 64057;
 pub const SVG_FIT_MODE_MEET: u32 = 0;
 pub const SVG_FIT_MODE_SLICE: u32 = 1;
 pub const SVG_FIT_MODE_FILL: u32 = 2;
+
+/// Snapped & controlled `<scroll>` properties attached on `ScrollConstraintBase`
+/// (type key `521`).
+/// `0` = none (default), `1` = page (`±1` page flick cap), `2` = item.
+pub const PROP_SCROLL_SNAP_MODE: u16 = 64060;
+/// `0` = start (default), `1` = center.
+pub const PROP_SCROLL_SNAP_ALIGN: u16 = 64061;
+/// Controlled 0-based snap target index (`Number`) written from Primer `index=`.
+pub const PROP_SCROLL_TARGET_INDEX: u16 = 64062;
+/// Programmatic scroll offset in points (`Number`) written from Primer `scroll-to=`.
+pub const PROP_SCROLL_TO: u16 = 64063;
+
+pub const SCROLL_SNAP_NONE: u32 = 0;
+pub const SCROLL_SNAP_PAGE: u32 = 1;
+pub const SCROLL_SNAP_ITEM: u32 = 2;
+
+pub const SCROLL_SNAP_ALIGN_START: u32 = 0;
+pub const SCROLL_SNAP_ALIGN_CENTER: u32 = 1;

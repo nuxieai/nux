@@ -40,7 +40,7 @@ use nux_machine::{
 use primer_plan::{ComponentId, On, Place as PlanPlace, Plan, Value};
 use nux_scene_driver::{
     Operation, PressReport as DriverPressReport, PressTarget, Stacked, surface_operations,
-    surface_press_heard, surface_script_event_heard,
+    surface_press_heard, surface_script_event_heard, surface_scroll_snap_heard,
 };
 use primer_plan::property::Written;
 use serde_json::{Map, Number, Value as JsonValue};
@@ -709,6 +709,34 @@ impl EngineDriver for PendingDriver {
                                     created_id,
                                     &sev.name,
                                     payload.clone(),
+                                ) {
+                                    found = Some(kind);
+                                    break;
+                                }
+                            }
+                            found
+                        }
+                        EnginePlayerEvent::ScrollSnap(snap) => {
+                            let Some(EngineObjectRef::Id(created_id)) = snap.object else {
+                                continue;
+                            };
+                            let report = DriverPressReport {
+                                target: PressTarget::Created(created_id),
+                                path: &[],
+                            };
+                            let stack = state.record.stack();
+                            let mut found = None;
+                            for on in stack.iter().rev() {
+                                let Some(comp) = on.component(self.plan.tables()) else {
+                                    continue;
+                                };
+                                if let Ok(kind) = surface_scroll_snap_heard(
+                                    &self.plan,
+                                    &state.view,
+                                    comp,
+                                    on.instance,
+                                    &report,
+                                    snap.index,
                                 ) {
                                     found = Some(kind);
                                     break;

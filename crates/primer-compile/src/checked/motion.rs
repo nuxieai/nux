@@ -376,6 +376,42 @@ pub enum ScrollAxis {
     Both,
 }
 
+/// How a `scroll` snaps after release (`snap="none"`, `"page"`, or `"item"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollSnap {
+    #[default]
+    None,
+    Page,
+    Item,
+}
+
+impl ScrollSnap {
+    pub const fn wire(self) -> u32 {
+        match self {
+            Self::None => primer_plan::property::app_keys::SCROLL_SNAP_NONE,
+            Self::Page => primer_plan::property::app_keys::SCROLL_SNAP_PAGE,
+            Self::Item => primer_plan::property::app_keys::SCROLL_SNAP_ITEM,
+        }
+    }
+}
+
+/// How a snapped `scroll` aligns stops within the viewport (`snap-align="start"` or `"center"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollSnapAlign {
+    #[default]
+    Start,
+    Center,
+}
+
+impl ScrollSnapAlign {
+    pub const fn wire(self) -> u32 {
+        match self {
+            Self::Start => primer_plan::property::app_keys::SCROLL_SNAP_ALIGN_START,
+            Self::Center => primer_plan::property::app_keys::SCROLL_SNAP_ALIGN_CENTER,
+        }
+    }
+}
+
 /// Which axis of a scroll timeline to read, matching the engine's
 /// `AnimationFollow.axis` (`0` for `y`/`block`, `1` for `x`/`inline`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

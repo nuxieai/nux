@@ -287,6 +287,7 @@ pub struct StepReport {
     pub presses: Vec<PressReport>,
     pub swipes: Vec<SwipeReport>,
     pub presentation_drags: Vec<PresentationDragReport>,
+    pub scroll_snaps: Vec<crate::scroll::ScrollSnapReport>,
     pub focus_changed: bool,
     pub focused_node: Option<NodeIdx>,
     pub state_changes: Vec<StateChangeReport>,
@@ -582,14 +583,34 @@ pub(crate) fn validate_property_value(
             Err(BatchProblem::ValueDoesNotFit { property })
         };
     }
-    if tk == crate::scroll::TYPE_SCROLL_CONSTRAINT
-        && property == crate::scroll::PROP_SCROLL_FOLLOWS_VIEWPORT_OVERFLOW
-    {
-        return if matches!(value, BorrowedValue::Bool(_)) {
-            Ok(())
-        } else {
-            Err(BatchProblem::ValueDoesNotFit { property })
-        };
+    if tk == crate::scroll::TYPE_SCROLL_CONSTRAINT {
+        if property == crate::scroll::PROP_SCROLL_FOLLOWS_VIEWPORT_OVERFLOW {
+            return if matches!(value, BorrowedValue::Bool(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if matches!(
+            property,
+            crate::scroll::PROP_SCROLL_SNAP_MODE | crate::scroll::PROP_SCROLL_SNAP_ALIGN
+        ) {
+            return if matches!(value, BorrowedValue::Unsigned(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if matches!(
+            property,
+            crate::scroll::PROP_SCROLL_TARGET_INDEX | crate::scroll::PROP_SCROLL_TO
+        ) {
+            return if matches!(value, BorrowedValue::Number(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
     }
     if matches!(tk, 1 | TYPE_LAYOUT_COMPONENT) {
         if matches!(
@@ -809,6 +830,7 @@ pub struct Scene {
     pending_presses: Vec<PressReport>,
     pending_swipes: Vec<SwipeReport>,
     pending_presentation_drags: Vec<PresentationDragReport>,
+    pending_scroll_snaps: Vec<crate::scroll::ScrollSnapReport>,
     pending_ordered_reports: Vec<crate::player::EngineOrderedReport>,
     pending_script_event_count: usize,
     pending_script_event_bytes: usize,
@@ -950,6 +972,7 @@ impl Scene {
             pending_presses: Vec::new(),
             pending_swipes: Vec::new(),
             pending_presentation_drags: Vec::new(),
+            pending_scroll_snaps: Vec::new(),
             pending_ordered_reports: Vec::new(),
             pending_script_event_count: 0,
             pending_script_event_bytes: 0,
@@ -2138,6 +2161,7 @@ impl Scene {
     /// Toggle host reduced-motion preference (`nux_player_set_reduce_motion`).
     pub fn set_reduce_motion(&mut self, reduced: bool) {
         self.reduce_motion = reduced;
+        self.scrolls.set_reduce_motion(reduced);
         self.scene3d.set_reduced_motion(reduced);
         if reduced {
             // Drain any synchronous Scene3D emissions (wheel/trigger/init/pointer)
@@ -4413,6 +4437,7 @@ impl Scene {
             outcome.presentation_drag = Some(pd);
             self.pending_presentation_drags.push(pd);
         }
+        self.drain_scroll_snaps_into_pending();
         self.scene3d.clear_pointer_history(pointer_id);
         self.scripts.clear_pointer_history(pointer_id);
         outcome
@@ -5011,12 +5036,14 @@ impl Scene {
         } else {
             (Vec::new(), Vec::new())
         };
+        self.drain_scroll_snaps_into_pending();
         StepReport {
             owes_time: advance.owes_time,
             advance,
             presses: std::mem::take(&mut self.pending_presses),
             swipes: std::mem::take(&mut self.pending_swipes),
             presentation_drags: std::mem::take(&mut self.pending_presentation_drags),
+            scroll_snaps: std::mem::take(&mut self.pending_scroll_snaps),
             focus_changed,
             focused_node: self.input.focused_node(),
             state_changes,
@@ -5025,6 +5052,15 @@ impl Scene {
             ordered_reports,
             audio_commands,
             haptic_commands,
+        }
+    }
+
+    fn drain_scroll_snaps_into_pending(&mut self) {
+        let mut snaps = Vec::new();
+        self.scrolls.drain_snaps(&mut snaps);
+        for mut snap in snaps {
+            snap.object = self.object_ref_for_node(snap.node);
+            self.pending_scroll_snaps.push(snap);
         }
     }
 
@@ -18661,6 +18697,433 @@ mod tests {
         assert!(
             (snapped_y - 100.0).abs() < 1.0,
             "expected snap-to-child at y=100, got {snapped_y}"
+        );
+    }
+
+    #[test]
+    fn snapped_scroll_page_paging_cap_thresholds_rubber_band_ivp_and_recatch() {
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_ELASTIC_FACTOR, PROP_ELASTIC_FRICTION, PROP_SCROLL_SNAP,
+            PROP_SCROLL_SNAP_MODE, TYPE_ELASTIC_SCROLL_PHYSICS, TYPE_SCROLL_CONSTRAINT,
+        };
+
+        // 4 full-bleed horizontal pages of width 300 (stops: 0, 300, 600, 900; max_scroll_x = 900)
+        // inside Primer's viewport -> content -> row -> [4 slides] layout hierarchy.
+        let build_scene = || {
+            let mut scene = Scene::with_size(300.0, 400.0);
+            scene.set_scroll_platform(crate::scroll::ScrollPlatform::Ios);
+            let mut b = NxcbBuilder::new();
+            // Viewport box (id=1)
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 3)
+                // Content box (id=3) with ScrollConstraint (id=5) + ElasticScrollPhysics (id=6)
+                .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+                .set_unsigned(ObjectRef::Id(4), css_keys::DISPLAY, 4) // flow-root
+                .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 7)
+                .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 2, 100.0)
+                .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 7)
+                .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 2, 100.0)
+                .create(5, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(3)), None)
+                .set_unsigned(ObjectRef::Id(5), PROP_DRAG_DIRECTION, 0) // X
+                .set_bool(ObjectRef::Id(5), PROP_SCROLL_SNAP, true)
+                .set_unsigned(ObjectRef::Id(5), PROP_SCROLL_SNAP_MODE, 1) // Page
+                .create(6, TYPE_ELASTIC_SCROLL_PHYSICS, Some(ObjectRef::Id(5)), None)
+                .set_number(ObjectRef::Id(6), PROP_ELASTIC_FRICTION, 8.0)
+                .set_number(ObjectRef::Id(6), PROP_ELASTIC_FACTOR, 0.55)
+                // Single <row> child (id=7)
+                .create(7, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(3)), None)
+                .create(8, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(7)), None)
+                .set_unsigned(ObjectRef::Id(8), css_keys::DISPLAY, 1) // flex
+                .set_unsigned(ObjectRef::Id(8), css_keys::FLEX_DIRECTION, 0) // row
+                .set_unsigned(ObjectRef::Id(8), css_keys::HEIGHT_KIND, 7)
+                .set_number(ObjectRef::Id(8), css_keys::HEIGHT_KIND + 2, 100.0);
+
+            let mut prev = None;
+            for i in 0..4u64 {
+                let slide = 20 + i * 2;
+                let css = slide + 1;
+                b.create(slide, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(7)), prev)
+                    .create(css, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(slide)), None)
+                    .set_unsigned(ObjectRef::Id(css), css_keys::WIDTH_KIND, 1)
+                    .set_number(ObjectRef::Id(css), css_keys::WIDTH_KIND + 1, 300.0)
+                    .set_unsigned(ObjectRef::Id(css), css_keys::HEIGHT_KIND, 1)
+                    .set_number(ObjectRef::Id(css), css_keys::HEIGHT_KIND + 1, 400.0)
+                    .set_number(ObjectRef::Id(css), css_keys::FLEX_SHRINK, 0.0);
+                prev = Some(ObjectRef::Id(slide));
+            }
+            scene.apply_command_buffer(&b.finish()).expect("page scene");
+            scene.step(0.0);
+            let content_node = scene.resolve_ref(ObjectRef::Id(3)).expect("content");
+            let sid = scene.scrolls.scroll_for_node(content_node).expect("sid");
+            (scene, sid)
+        };
+
+        // 1. Half-width slow drag (< 0.5 * W = 150) springs back to page 0 without reporting change.
+        let (mut scene, sid) = build_scene();
+        scene.pointer_down(250.0, 200.0);
+        scene.pointer_move(235.0, 200.0, 0.2); // crosses 10pt slop slowly
+        scene.pointer_move(120.0, 200.0, 1.0); // delta ~ 120 < 150, slow v
+        scene.pointer_move(120.0, 200.0, 0.15); // hold still -> v = 0
+        scene.pointer_up(120.0, 200.0);
+        let rep = scene.step(1.0 / 60.0);
+        assert!(rep.scroll_snaps.is_empty(), "spring-back to page 0 must not emit snap report");
+        assert!(rep.owes_time, "IVP spring-back must animate across frames");
+        for _ in 0..90 {
+            scene.step(1.0 / 60.0);
+        }
+        assert!(
+            scene.scrolls.scroll(sid).expect("s").offset_x.abs() < 0.5,
+            "expected spring-back to page 0, got {}",
+            scene.scrolls.scroll(sid).expect("s").offset_x
+        );
+
+        // 2. Half-width slow drag (> 0.5 * W = 150) commits page 1 and reports index 1.
+        scene.pointer_down(280.0, 200.0);
+        scene.pointer_move(265.0, 200.0, 0.2);
+        scene.pointer_move(90.0, 200.0, 1.0); // offset = 180 > 150
+        scene.pointer_move(90.0, 200.0, 0.15);
+        scene.pointer_up(90.0, 200.0);
+        let rep = scene.step(1.0 / 60.0);
+        assert_eq!(rep.scroll_snaps.len(), 1);
+        assert_eq!(rep.scroll_snaps[0].index, 1);
+        assert_eq!(rep.scroll_snaps[0].object, Some(ObjectRef::Id(1)), "report must target viewport box");
+        for _ in 0..90 {
+            scene.step(1.0 / 60.0);
+        }
+        assert!(
+            (scene.scrolls.scroll(sid).expect("s").offset_x - 300.0).abs() < 0.5,
+            "expected settle at page 1 (300), got {}",
+            scene.scrolls.scroll(sid).expect("s").offset_x
+        );
+
+        // 3. Super-fast 5000 pt/s flick on page 1 caps strictly at ±1 page -> page 2 (NOT page 3!).
+        scene.pointer_down(260.0, 200.0);
+        scene.pointer_move(240.0, 200.0, 0.008);
+        scene.pointer_move(160.0, 200.0, 0.016); // ~5000 pt/s
+        scene.pointer_up(160.0, 200.0);
+        let rep_flick = scene.step(0.0);
+        assert_eq!(rep_flick.scroll_snaps.len(), 1);
+        assert_eq!(rep_flick.scroll_snaps[0].index, 2, "fast flick must cap at +1 page (index 2)");
+        // Verify IVP velocity continuity on first frame (non-zero positive velocity right off lift).
+        let vel_after_lift = scene.scrolls.scroll(sid).expect("s").velocity_x;
+        assert!(vel_after_lift > 300.0, "expected continuous release velocity, got {vel_after_lift}");
+        for _ in 0..120 {
+            scene.step(1.0 / 60.0);
+        }
+        assert!(
+            (scene.scrolls.scroll(sid).expect("s").offset_x - 600.0).abs() < 0.5,
+            "expected settle at page 2 (600), got {}",
+            scene.scrolls.scroll(sid).expect("s").offset_x
+        );
+
+        // 4. Short 40pt flick at >300 pt/s commits page 3; rubber-band past page 3 springs back to page 3.
+        scene.pointer_down(250.0, 200.0);
+        scene.pointer_move(235.0, 200.0, 0.02);
+        scene.pointer_move(205.0, 200.0, 0.03); // ~1000 pt/s, delta ~ 35 < 150
+        scene.pointer_up(205.0, 200.0);
+        let rep3 = scene.step(1.0 / 60.0);
+        assert_eq!(rep3.scroll_snaps.len(), 1);
+        assert_eq!(rep3.scroll_snaps[0].index, 3);
+        for _ in 0..120 {
+            scene.step(1.0 / 60.0);
+        }
+        assert!((scene.scrolls.scroll(sid).expect("s").offset_x - 900.0).abs() < 0.5);
+
+        // Rubber-band past page 3 (last page) -> elastic overscroll > 900 -> IVP springs back to 900.
+        scene.pointer_down(250.0, 200.0);
+        scene.pointer_move(235.0, 200.0, 0.02);
+        scene.pointer_move(100.0, 200.0, 0.1);
+        let over_end = scene.scrolls.scroll(sid).expect("s").offset_x;
+        assert!(over_end > 905.0, "expected elastic overscroll past page 3, got {over_end}");
+        scene.pointer_move(100.0, 200.0, 0.15);
+        scene.pointer_up(100.0, 200.0);
+        let rep_over = scene.step(1.0 / 60.0);
+        assert!(rep_over.scroll_snaps.is_empty(), "overscroll bounce at last page must not emit change");
+        for _ in 0..120 {
+            scene.step(1.0 / 60.0);
+        }
+        assert!((scene.scrolls.scroll(sid).expect("s").offset_x - 900.0).abs() < 0.5);
+
+        // 5. Rubber-band past page 0 -> elastic overscroll < 0 -> IVP springs back to 0.
+        let (mut scene0, sid0) = build_scene();
+        scene0.pointer_down(50.0, 200.0);
+        scene0.pointer_move(65.0, 200.0, 0.02);
+        scene0.pointer_move(200.0, 200.0, 0.1);
+        let over_start = scene0.scrolls.scroll(sid0).expect("s").offset_x;
+        assert!(over_start < -5.0, "expected elastic overscroll before page 0, got {over_start}");
+        scene0.pointer_move(200.0, 200.0, 0.15);
+        scene0.pointer_up(200.0, 200.0);
+        let rep0 = scene0.step(1.0 / 60.0);
+        assert!(rep0.scroll_snaps.is_empty());
+        for _ in 0..120 {
+            scene0.step(1.0 / 60.0);
+        }
+        assert!(scene0.scrolls.scroll(sid0).expect("s").offset_x.abs() < 0.5);
+
+        // 6. Mid-flight re-catch: flick 0 -> 1, catch mid-flight, lift without dragging -> snaps cleanly
+        // (never stranded between pages), and reduce_motion snaps in 1 frame.
+        scene0.pointer_down(250.0, 200.0);
+        scene0.pointer_move(235.0, 200.0, 0.016);
+        scene0.pointer_move(180.0, 200.0, 0.02);
+        scene0.pointer_up(180.0, 200.0);
+        scene0.step(0.05);
+        let mid = scene0.scrolls.scroll(sid0).expect("s").offset_x;
+        assert!(mid > 60.0 && mid < 290.0, "expected mid-flight offset, got {mid}");
+        // Catch mid-flight without dragging -> no position jump on touch down!
+        scene0.pointer_down(150.0, 200.0);
+        let caught = scene0.scrolls.scroll(sid0).expect("s").offset_x;
+        assert!((caught - mid).abs() < 1e-3, "re-catch must not jump offset: {caught} vs {mid}");
+        scene0.pointer_up(150.0, 200.0);
+        for _ in 0..120 {
+            scene0.step(1.0 / 60.0);
+        }
+        let landed = scene0.scrolls.scroll(sid0).expect("s").offset_x;
+        assert!(
+            landed.abs() < 0.5 || (landed - 300.0).abs() < 0.5,
+            "caught mid-flight scroll must settle on a valid page stop, got {landed}"
+        );
+
+        // 7. reduce_motion snaps immediately in 1 frame with owes_time == false.
+        let (mut scene_rm, sid_rm) = build_scene();
+        scene_rm.set_reduce_motion(true);
+        scene_rm.pointer_down(280.0, 200.0);
+        scene_rm.pointer_move(265.0, 200.0, 0.02);
+        scene_rm.pointer_move(80.0, 200.0, 0.1);
+        scene_rm.pointer_up(80.0, 200.0);
+        let rm_rep = scene_rm.step(1.0 / 60.0);
+        assert_eq!(rm_rep.scroll_snaps.len(), 1);
+        assert_eq!(rm_rep.scroll_snaps[0].index, 1);
+        assert!(!rm_rep.owes_time, "reduce_motion snap must settle immediately");
+        assert!((scene_rm.scrolls.scroll(sid_rm).expect("s").offset_x - 300.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn snapped_scroll_item_center_nested_column_date_wheel_flick_and_report() {
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_ELASTIC_FACTOR, PROP_ELASTIC_FRICTION, PROP_SCROLL_SNAP,
+            PROP_SCROLL_SNAP_ALIGN, PROP_SCROLL_SNAP_MODE, TYPE_ELASTIC_SCROLL_PHYSICS,
+            TYPE_SCROLL_CONSTRAINT,
+        };
+
+        // Date wheel: viewport height = 166, nested <column padding="67 0"> with 30 items of height 32.
+        // Center of item k is at y = 67 + k*32 + 16 = 83 + k*32.
+        // With snap-align="center", stop k = (83 + k*32) - 166/2 = k * 32.0!
+        let mut scene = Scene::with_size(200.0, 166.0);
+        scene.set_scroll_platform(crate::scroll::ScrollPlatform::Ios);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 166.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::DISPLAY, 4) // flow-root
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 7)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 2, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 7)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 2, 100.0)
+            .create(5, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(5), PROP_DRAG_DIRECTION, 1) // Y
+            .set_bool(ObjectRef::Id(5), PROP_SCROLL_SNAP, true)
+            .set_unsigned(ObjectRef::Id(5), PROP_SCROLL_SNAP_MODE, 2) // Item
+            .set_unsigned(ObjectRef::Id(5), PROP_SCROLL_SNAP_ALIGN, 1) // Center
+            .create(6, TYPE_ELASTIC_SCROLL_PHYSICS, Some(ObjectRef::Id(5)), None)
+            .set_number(ObjectRef::Id(6), PROP_ELASTIC_FRICTION, 8.0)
+            .set_number(ObjectRef::Id(6), PROP_ELASTIC_FACTOR, 0.55)
+            // Single <column padding="67 0"> container (id=7)
+            .create(7, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(3)), None)
+            .create(8, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(7)), None)
+            .set_unsigned(ObjectRef::Id(8), css_keys::DISPLAY, 1) // flex
+            .set_unsigned(ObjectRef::Id(8), css_keys::FLEX_DIRECTION, 2) // column
+            .set_number(ObjectRef::Id(8), css_keys::PADDING_TOP, 67.0)
+            .set_number(ObjectRef::Id(8), css_keys::PADDING_TOP + 4, 67.0);
+
+        let mut prev = None;
+        for i in 0..30u64 {
+            let row = 20 + i * 2;
+            let css = row + 1;
+            b.create(row, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(7)), prev)
+                .create(css, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(row)), None)
+                .set_unsigned(ObjectRef::Id(css), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(css), css_keys::WIDTH_KIND + 1, 200.0)
+                .set_unsigned(ObjectRef::Id(css), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(css), css_keys::HEIGHT_KIND + 1, 32.0)
+                .set_number(ObjectRef::Id(css), css_keys::FLEX_SHRINK, 0.0);
+            prev = Some(ObjectRef::Id(row));
+        }
+
+        scene.apply_command_buffer(&b.finish()).expect("wheel scene");
+        scene.step(0.0);
+        let content_node = scene.resolve_ref(ObjectRef::Id(3)).expect("content");
+        let sid = scene.scrolls.scroll_for_node(content_node).expect("sid");
+
+        // Brisk upward flick (~1100 pt/s) spins naturally across 10-20 items and lands on exact item center!
+        scene.pointer_down(100.0, 140.0);
+        scene.pointer_move(100.0, 125.0, 0.016); // crosses 10pt slop
+        scene.pointer_move(100.0, 105.0, 0.016); // ~1250 pt/s
+        scene.pointer_move(100.0, 85.0, 0.016);  // ~1250 pt/s
+        scene.pointer_up(100.0, 85.0);
+        let rep = scene.step(1.0 / 60.0);
+        assert_eq!(rep.scroll_snaps.len(), 1, "date wheel flick must report committed item index");
+        let idx = rep.scroll_snaps[0].index;
+        assert!(
+            (8..=25).contains(&idx),
+            "expected multi-item wheel spin across ~10-20 items, got index {idx}"
+        );
+        // Step until settled and verify exact item center offset (idx * 32.0) and monotonic deceleration.
+        let mut prev_vel = scene.scrolls.scroll(sid).expect("s").velocity_y;
+        for _ in 0..300 {
+            let srep = scene.step(1.0 / 60.0);
+            let cur_vel = scene.scrolls.scroll(sid).expect("s").velocity_y;
+            assert!(
+                cur_vel <= prev_vel + 25.0,
+                "long wheel coast should not artificially yank faster: {prev_vel} -> {cur_vel}"
+            );
+            prev_vel = cur_vel;
+            if !srep.owes_time {
+                break;
+            }
+        }
+        let landed_y = scene.scrolls.scroll(sid).expect("s").offset_y;
+        let expected_y = (idx as f32) * 32.0;
+        assert!(
+            (landed_y - expected_y).abs() < 0.5,
+            "expected wheel to land dead-on item {idx} center ({expected_y}), got {landed_y}"
+        );
+    }
+
+    #[test]
+    fn snapped_scroll_programmatic_index_scroll_to_echo_guard_and_active_drag_protection() {
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_SCROLL_SNAP, PROP_SCROLL_SNAP_MODE,
+            PROP_SCROLL_TARGET_INDEX, PROP_SCROLL_TO, TYPE_SCROLL_CONSTRAINT,
+        };
+
+        // 1. Initial mount at index=2 jumps directly on first layout with ZERO report & ZERO animation.
+        let mut scene = Scene::with_size(200.0, 200.0);
+        scene.set_scroll_platform(crate::scroll::ScrollPlatform::Ios);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 3)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::DISPLAY, 4)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 7)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 2, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 7)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 2, 100.0)
+            .create(5, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(5), PROP_DRAG_DIRECTION, 0)
+            .set_bool(ObjectRef::Id(5), PROP_SCROLL_SNAP, true)
+            .set_unsigned(ObjectRef::Id(5), PROP_SCROLL_SNAP_MODE, 1)
+            .set_number(ObjectRef::Id(5), PROP_SCROLL_TARGET_INDEX, 2.0)
+            .create(7, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(3)), None)
+            .create(8, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(7)), None)
+            .set_unsigned(ObjectRef::Id(8), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(8), css_keys::FLEX_DIRECTION, 0);
+        let mut prev = None;
+        for i in 0..4u64 {
+            let slide = 20 + i * 2;
+            let css = slide + 1;
+            b.create(slide, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(7)), prev)
+                .create(css, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(slide)), None)
+                .set_unsigned(ObjectRef::Id(css), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(css), css_keys::WIDTH_KIND + 1, 200.0)
+                .set_unsigned(ObjectRef::Id(css), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(css), css_keys::HEIGHT_KIND + 1, 200.0)
+                .set_number(ObjectRef::Id(css), css_keys::FLEX_SHRINK, 0.0);
+            prev = Some(ObjectRef::Id(slide));
+        }
+        scene.apply_command_buffer(&b.finish()).expect("init");
+        let rep0 = scene.step(0.0);
+        let content_node = scene.resolve_ref(ObjectRef::Id(3)).expect("content");
+        let sid = scene.scrolls.scroll_for_node(content_node).expect("sid");
+        assert!(rep0.scroll_snaps.is_empty(), "initial index=2 must not emit snap report");
+        assert!(!rep0.owes_time, "initial index=2 must jump immediately on mount");
+        assert!((scene.scrolls.scroll(sid).expect("s").offset_x - 400.0).abs() < 0.5);
+
+        // 2. Subsequent programmatic index=0 smoothly animates (owes_time == true) with ZERO report.
+        let mut jump = NxcbBuilder::new();
+        jump.set_number(ObjectRef::Id(5), PROP_SCROLL_TARGET_INDEX, 0.0);
+        scene.apply_command_buffer(&jump.finish()).expect("jump");
+        let rep_anim = scene.step(0.05);
+        assert!(rep_anim.scroll_snaps.is_empty(), "programmatic index write must not emit report");
+        assert!(rep_anim.owes_time, "programmatic index write must animate smoothly");
+        let mid_x = scene.scrolls.scroll(sid).expect("s").offset_x;
+        assert!(mid_x > 10.0 && mid_x < 395.0, "expected animated mid-travel offset, got {mid_x}");
+        for _ in 0..40 {
+            scene.step(0.02);
+        }
+        assert!(scene.scrolls.scroll(sid).expect("s").offset_x.abs() < 0.5);
+
+        // 3. Stale programmatic index write NEVER interrupts an active finger drag!
+        scene.pointer_down(180.0, 100.0);
+        scene.pointer_move(160.0, 100.0, 0.02); // crosses slop, active_drag == true
+        scene.pointer_move(120.0, 100.0, 0.02);
+        let drag_x = scene.scrolls.scroll(sid).expect("s").offset_x;
+        assert!(drag_x > 30.0);
+        let mut stale = NxcbBuilder::new();
+        stale.set_number(ObjectRef::Id(5), PROP_SCROLL_TARGET_INDEX, 3.0);
+        scene.apply_command_buffer(&stale.finish()).expect("stale");
+        scene.step(0.016);
+        let after_stale = scene.scrolls.scroll(sid).expect("s").offset_x;
+        assert!(
+            (after_stale - drag_x).abs() < 1e-3,
+            "programmatic index write must not interrupt active finger drag: {drag_x} -> {after_stale}"
+        );
+        scene.pointer_up(120.0, 100.0);
+
+        // 4. Programmatic PROP_SCROLL_TO on a non-snapped vertical scroll animates smoothly.
+        let mut list_scene = Scene::with_size(200.0, 100.0);
+        list_scene.set_scroll_platform(crate::scroll::ScrollPlatform::Ios);
+        let mut lb = NxcbBuilder::new();
+        lb.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+            .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+            .create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(5), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(5), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(5), css_keys::HEIGHT_KIND + 1, 600.0);
+        list_scene.apply_command_buffer(&lb.finish()).expect("list");
+        list_scene.step(0.0);
+        let lnode = list_scene.resolve_ref(ObjectRef::Id(1)).expect("lnode");
+        let lsid = list_scene.scrolls.scroll_for_node(lnode).expect("lsid");
+
+        let mut to_b = NxcbBuilder::new();
+        to_b.set_number(ObjectRef::Id(3), PROP_SCROLL_TO, 350.0);
+        list_scene.apply_command_buffer(&to_b.finish()).expect("scroll-to");
+        let lrep = list_scene.step(0.1);
+        assert!(lrep.owes_time, "scroll-to must animate smoothly");
+        let mid_y = list_scene.scrolls.scroll(lsid).expect("s").offset_y;
+        assert!(mid_y > 10.0 && mid_y < 340.0, "expected mid-animation offset, got {mid_y}");
+        for _ in 0..30 {
+            list_scene.step(0.02);
+        }
+        assert!(
+            (list_scene.scrolls.scroll(lsid).expect("s").offset_y - 350.0).abs() < 0.5,
+            "expected scroll-to to settle at 350.0"
         );
     }
 

@@ -80,7 +80,7 @@ use nux_scene_driver::{
     find_handler, live_control_state, platform_control_at, resolve_surface_shared_pairs, row_key, select_menu_css_id_at, select_menu_for_press, sync_dynamic_select_displays_cached,
     surface_begin_flights_operations, surface_carried_path_root, surface_drop_flight_records_operations, surface_drop_operations_excluding_views, surface_end_flights_operations, surface_field_heard,
     surface_opacity_operations, surface_opacity_operations_excluding_views, surface_operations, surface_presentation_cover_progress_operations, surface_presentation_progress_operations, surface_presentation_source_id, surface_press_heard, surface_report_heard, surface_row_operations_with_roots, surface_row_root, surface_row_root_box_and_style_ids,
-    surface_row_root_opacities_compact, surface_script_event_heard, surface_shared_elements, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_transition_drag_operations, surface_video_events_armed, surface_video_heard,
+    surface_row_root_opacities_compact, surface_script_event_heard, surface_scroll_snap_heard, surface_shared_elements, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_transition_drag_operations, surface_video_events_armed, surface_video_heard,
     VIDEO_TYPE_KEY, VideoEvent,
 };
 
@@ -8002,6 +8002,34 @@ impl Session {
         Ok(Came::Stepped)
     }
 
+    /// One committed snapped `<scroll>` index change (`index`, 0-based)
+    /// reported by the engine on `instance`, routed through [`surface_scroll_snap_heard`].
+    fn heard_scroll_snap(&mut self, instance: u64, target: PressTarget, path: &[Segment], index: u32, now: Moment) -> Result<Came, Status> {
+        let target = match target {
+            PressTarget::Loaded(local_id) => PressTarget::Loaded(local_id),
+            PressTarget::Created(id) => PressTarget::Created(self.to_machine_id(instance, id)),
+        };
+        let presented = on_stack(self.device.alive.copy.as_ref());
+        let report = PressReport { target, path };
+        let Some(component) = presented
+            .iter()
+            .find(|one| one.instance() == Instance(instance))
+            .and_then(|one| one.component(self.plan.tables()))
+        else {
+            return Ok(Came::Gone);
+        };
+        let kind = match surface_scroll_snap_heard(&self.plan, &self.device.alive.view, component, Instance(instance), &report, index) {
+            Ok(kind) => kind,
+            Err(Uncarried::NoHandler { .. }) => return Ok(Came::Unheard),
+            Err(_) => {
+                self.fail(FaultCode::EngineFailed);
+                return Err(Status::Faulted);
+            }
+        };
+        self.scene_report(kind, None, now)?;
+        Ok(Came::Stepped)
+    }
+
     /// One committed swipe reported by the engine on a CSS `DragSource` of
     /// `instance`, routed through [`surface_swipe_heard`] and stepped at `now`.
     fn heard_swipe(&mut self, instance: u64, target: SwipeTarget, direction: SwipeDirection, path: &[Segment], now: Moment) -> Result<Came, Status> {
@@ -9446,6 +9474,30 @@ impl Delivery<'_> {
         .0
     }
 
+    /// One committed snapped `<scroll>` index change (`index`, 0-based) reported
+    /// by the engine on `page`, targeting `target` along `path` at `now`.
+    pub fn scene_scroll_snap(self, page: Presentation, target: PressTarget, path: &[Segment], index: u32, now: i64) -> Result<(), Status> {
+        self.run(|s| {
+            if page.journey == s.journey && s.leaving.contains_key(&page.instance) {
+                return Ok(());
+            }
+            if !s.current(page) {
+                return Err(Status::UnknownInstance);
+            }
+            if !path.is_empty() {
+                s.fail(FaultCode::EngineFailed);
+                return Err(Status::Faulted);
+            }
+            for instance in s.surface_active_rows(page.instance) {
+                if matches!(s.heard_scroll_snap(instance.0, target, path, index, Moment(now))?, Came::Stepped) {
+                    break;
+                }
+            }
+            Ok(())
+        })
+        .0
+    }
+
     pub fn scene_press(self, page: Presentation, target: PressTarget, path: &[Segment], now: i64) -> Result<(), Status> {
         self.run(|s| {
             if page.journey == s.journey && s.leaving.contains_key(&page.instance) {
@@ -9539,6 +9591,21 @@ impl Delivery<'_> {
         now: i64,
     ) -> Result<(), Status> {
         self.run(|s| crate::peer::deliver_peer_slide(s, display, page, target, path, normalized, now))
+            .0
+    }
+
+    /// One committed snapped `<scroll>` index change (`index`, 0-based) reported
+    /// on peer `display` targeting `target` on `page` at `now`.
+    pub fn peer_scene_scroll_snap(
+        self,
+        display: crate::peer::DisplayId,
+        page: Presentation,
+        target: PressTarget,
+        path: &[Segment],
+        index: u32,
+        now: i64,
+    ) -> Result<(), Status> {
+        self.run(|s| crate::peer::deliver_peer_scroll_snap(s, display, page, target, path, index, now))
             .0
     }
 
@@ -27204,5 +27271,148 @@ component Dialog
             assert!(matches!(s_task.swipe_would(1, Gesture::Back), Some(SwipeDoes::Presses { .. })));
         }
         assert_eq!(probe_runs(&s_task), 2);
+    }
+
+    #[test]
+    fn scene_scroll_snap_delivers_change_handler_and_syncs_target_index() {
+        let files = [(
+            "main.pr",
+            "\
+routes nav
+  tour \"/\"
+
+event client opened()
+
+component App
+  on opened
+    show
+  action show
+    nav = push(nav, path(\"tour\"))
+  view
+    for e in stack(nav) key=e.id
+      Tour()  presentation=\"cover\"
+
+component Tour
+  state page = 0
+  state count = 0
+
+  action set_page(next: number)
+    page = next
+    count = count + 1
+
+  view
+    column height=\"100%\"
+      scroll id=\"pages\" axis=\"x\" snap=\"page\" index=page change=set_page height=200
+        row height=\"100%\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"A\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"B\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"C\"
+      text `p=${page} c=${count}` id=\"label\"
+",
+        )];
+        let (plan, names, _) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header {
+                app: "nuxie.test",
+                experience: "snap-session",
+                version: 1,
+            },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut session, _) = Session::open(&bytes).expect("open");
+        session.delivery().unwrap().start("opened", 100).unwrap();
+        let page = session.presented(0).unwrap().presentation;
+        let mut ops = Vec::new();
+        session
+            .round(page, true, &[], &mut |op| {
+                ops.push(op.clone());
+                true
+            })
+            .unwrap();
+
+        let tour_comp = session.plan.tables().stack_routes[0].component;
+        let scroll_id = univ_8368_created_id(&session, &names, page, tour_comp, "pages");
+
+        // Deliver a snapped scroll index change (index = 2) -> invokes `set_page(2)`.
+        let res = session
+            .delivery()
+            .unwrap()
+            .scene_scroll_snap(page, PressTarget::Created(scroll_id), &[], 2, 200);
+        assert!(res.is_ok(), "scene_scroll_snap failed: {res:?}, ended={:?}, rows={:?}", session.ended, session.rows);
+        ops.clear();
+        session
+            .round(page, true, &[], &mut |op| {
+                ops.push(op.clone());
+                true
+            })
+            .unwrap();
+
+        // Verify label updated to "p=2 c=1" (in SetCreated or NXCB Commands) and
+        // PROP_SCROLL_TARGET_INDEX = 2.0 was emitted.
+        let ops_contain_text = |ops: &[Operation], needle: &str| {
+            let bytes = needle.as_bytes();
+            ops.iter().any(|op| match op {
+                Operation::SetCreated {
+                    value: primer_plan::property::Written::Text(t),
+                    ..
+                } => t == needle,
+                Operation::Commands { buffer, .. } => buffer.windows(bytes.len()).any(|w| w == bytes),
+                _ => false,
+            })
+        };
+        let has_target_index = |ops: &[Operation], expected: f32| {
+            ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Operation::SetCreated {
+                        property,
+                        value: primer_plan::property::Written::Number(v),
+                        ..
+                    } if *property == primer_plan::property::app_keys::PROP_SCROLL_TARGET_INDEX
+                        && (*v - expected).abs() < 1e-3
+                )
+            })
+        };
+        assert!(ops_contain_text(&ops, "p=2 c=1"), "expected updated label p=2 c=1 in ops: {ops:?}");
+        assert!(
+            has_target_index(&ops, 2.0),
+            "expected PROP_SCROLL_TARGET_INDEX=2.0 in ops: {ops:?}"
+        );
+
+        // Snap to 0 then back to 2 to verify Fields::heard does not swallow repeated numeric indices.
+        session
+            .delivery()
+            .unwrap()
+            .scene_scroll_snap(page, PressTarget::Created(scroll_id), &[], 0, 300)
+            .unwrap();
+        ops.clear();
+        session
+            .round(page, true, &[], &mut |op| {
+                ops.push(op.clone());
+                true
+            })
+            .unwrap();
+        assert!(ops_contain_text(&ops, "p=0 c=2"), "expected p=0 c=2 in ops: {ops:?}");
+        assert!(has_target_index(&ops, 0.0), "expected PROP_SCROLL_TARGET_INDEX=0.0 in ops: {ops:?}");
+
+        session
+            .delivery()
+            .unwrap()
+            .scene_scroll_snap(page, PressTarget::Created(scroll_id), &[], 2, 400)
+            .unwrap();
+        ops.clear();
+        session
+            .round(page, true, &[], &mut |op| {
+                ops.push(op.clone());
+                true
+            })
+            .unwrap();
+        assert!(ops_contain_text(&ops, "p=2 c=3"), "expected p=2 c=3 in ops: {ops:?}");
+        assert!(has_target_index(&ops, 2.0), "expected PROP_SCROLL_TARGET_INDEX=2.0 in ops: {ops:?}");
     }
 }

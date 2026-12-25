@@ -4175,3 +4175,68 @@ component Detail
         "single-element multi-slot keyframe rule must keep BOTH opacity and background-color:\n{single_rule}"
     );
 }
+
+#[test]
+fn snapped_controlled_scroll_lowers_to_css_scroll_snap_and_reactive_sync() {
+    let files = [(
+        "main.pr",
+        "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    show
+  action show
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home()  presentation=\"cover\"
+
+component Home
+  state page = 0
+  state list_offset = 0
+
+  action set_page(next: number)
+    page = next
+
+  action jump_down
+    list_offset = 240
+
+  view
+    column height=\"100%\"
+      scroll id=\"pages\" axis=\"x\" snap=\"page\" snap-align=\"center\" index=page change=set_page height=200
+        row height=\"100%\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"One\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Two\"
+      scroll id=\"jump_list\" flex=1 scroll-to=list_offset
+        column
+          button id=\"jump\" press=jump_down
+            text \"Jump\"
+",
+    )];
+    let plan = compile_source(&files, "main");
+    let bundle = compile_plan(&plan).expect("snapped scroll must compile to AOT web DOM");
+
+    assert!(
+        bundle.styles_css.contains("scroll-snap-type: x mandatory;"),
+        "expected CSS scroll-snap-type on horizontal pager:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.styles_css.contains("scroll-snap-align: center; scroll-snap-stop: always;"),
+        "expected CSS scroll-snap-align + scroll-snap-stop on pager children:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.module_js.contains("scrollend")
+            && bundle.module_js.contains("scrollTo")
+            && bundle.module_js.contains("_reported"),
+        "expected controlled scroll sync + echo guard in module_js:\n{}",
+        bundle.module_js
+    );
+}

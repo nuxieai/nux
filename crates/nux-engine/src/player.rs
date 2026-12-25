@@ -1143,6 +1143,7 @@ pub enum EnginePlayerEvent {
     Press(PressReport),
     Swipe(SwipeReport),
     PresentationDrag(crate::scroll::PresentationDragReport),
+    ScrollSnap(crate::scroll::ScrollSnapReport),
     StateChange(StateChangeReport),
     Reported(String),
     FocusChanged(Option<NodeIdx>),
@@ -1183,6 +1184,7 @@ pub struct EngineStepOutput {
     pub presses: Vec<PressReport>,
     pub swipes: Vec<SwipeReport>,
     pub presentation_drags: Vec<crate::scroll::PresentationDragReport>,
+    pub scroll_snaps: Vec<crate::scroll::ScrollSnapReport>,
     pub state_changes: Vec<StateChangeReport>,
     pub reported_events: Vec<String>,
     pub script_events: Vec<ScriptEventReport>,
@@ -1797,6 +1799,7 @@ impl EnginePlayer {
         let mut all_presses = std::mem::take(&mut report.presses);
         let mut all_swipes = std::mem::take(&mut report.swipes);
         let mut all_presentation_drags = std::mem::take(&mut report.presentation_drags);
+        let mut all_scroll_snaps = std::mem::take(&mut report.scroll_snaps);
         let mut all_state_changes = std::mem::take(&mut report.state_changes);
         let mut all_reported_events = std::mem::take(&mut report.reported_events);
         let mut all_script_events = std::mem::take(&mut report.script_events);
@@ -1810,6 +1813,7 @@ impl EnginePlayer {
             &all_presses,
             &all_swipes,
             &all_presentation_drags,
+            &all_scroll_snaps,
             &all_state_changes,
             &all_ordered_reports,
             report.focus_changed,
@@ -1877,6 +1881,7 @@ impl EnginePlayer {
                     &settle.presses,
                     &settle.swipes,
                     &settle.presentation_drags,
+                    &settle.scroll_snaps,
                     &settle.state_changes,
                     &settle.ordered_reports,
                     settle.focus_changed,
@@ -1886,6 +1891,7 @@ impl EnginePlayer {
                 all_presses.extend(settle.presses);
                 all_swipes.extend(settle.swipes);
                 all_presentation_drags.extend(settle.presentation_drags);
+                all_scroll_snaps.extend(settle.scroll_snaps);
                 all_state_changes.extend(settle.state_changes);
                 all_ordered_reports.extend(settle.ordered_reports);
                 all_reported_events.extend(settle.reported_events);
@@ -1920,6 +1926,7 @@ impl EnginePlayer {
             presses: all_presses,
             swipes: all_swipes,
             presentation_drags: all_presentation_drags,
+            scroll_snaps: all_scroll_snaps,
             state_changes: all_state_changes,
             reported_events: all_reported_events,
             script_events: all_script_events,
@@ -2088,6 +2095,7 @@ fn collect_events(
     presses: &[PressReport],
     swipes: &[SwipeReport],
     presentation_drags: &[crate::scroll::PresentationDragReport],
+    scroll_snaps: &[crate::scroll::ScrollSnapReport],
     state_changes: &[StateChangeReport],
     ordered_reports: &[EngineOrderedReport],
     focus_changed: bool,
@@ -2102,6 +2110,9 @@ fn collect_events(
     }
     for pd in presentation_drags {
         out.push(EnginePlayerEvent::PresentationDrag(*pd));
+    }
+    for snap in scroll_snaps {
+        out.push(EnginePlayerEvent::ScrollSnap(*snap));
     }
     for sc in state_changes {
         out.push(EnginePlayerEvent::StateChange(*sc));

@@ -56,7 +56,10 @@ use nux_machine::{
     KnownItem, Moment, Record, RecordId, Side, Trigger, View, begin, step,
 };
 use primer_plan::{ComponentId, FactId, Number, On, Plan, ReadId, RowId, SceneNames, Value};
-use nux_scene_driver::{Operation, PressReport, PressTarget, surface_operations, surface_press_heard};
+use nux_scene_driver::{
+    Operation, PressReport, PressTarget, surface_operations, surface_press_heard,
+    surface_scroll_snap_heard,
+};
 use primer_plan::SceneAsset;
 use nux::engine::{
     EngineDriver, EngineDriverRound, EngineFile, EnginePlayer, EnginePointerEvent, EnginePressKind,
@@ -478,6 +481,23 @@ impl Played {
             let comp = machine.top_component();
             if let Ok(kind) = surface_press_heard(&machine.plan, &machine.view, comp, instance, &report) {
                 machine.deliver(kind).expect("deliver press");
+                delivered = true;
+            }
+        }
+        for snap in &output.scroll_snaps {
+            let Some(object) = snap.object else { continue };
+            let target = match object {
+                ObjectRef::Loaded(local_id) => PressTarget::Loaded(local_id),
+                ObjectRef::Id(id) => PressTarget::Created(id),
+            };
+            let mut machine = self.machine.borrow_mut();
+            machine.heard += 1;
+            let stacked = machine.record.as_ref().map(Record::stack).unwrap_or_default();
+            let Some(instance) = stacked.last().map(|one| one.instance) else { continue };
+            let report = PressReport { target, path: &[] };
+            let comp = machine.top_component();
+            if let Ok(kind) = surface_scroll_snap_heard(&machine.plan, &machine.view, comp, instance, &report, snap.index) {
+                machine.deliver(kind).expect("deliver scroll snap");
                 delivered = true;
             }
         }
@@ -2369,10 +2389,210 @@ fn mapped(matrix: [f32; 6], path: &str) -> [f32; 4] {
     };
     let numbers = numbers(points);
     let [a, b, c, d, x, y] = matrix;
-    let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    let mut left = f32::MAX;
+    let mut top = f32::MAX;
+    let mut right = f32::MIN;
+    let mut bottom = f32::MIN;
     for pair in numbers.chunks_exact(2) {
         let (px, py) = (a * pair[0] + c * pair[1] + x, b * pair[0] + d * pair[1] + y);
         (left, top, right, bottom) = (left.min(px), top.min(py), right.max(px), bottom.max(py));
     }
     [left, top, right - left, bottom - top]
+}
+
+#[test]
+fn snapped_carousel_bidirectional_sync_has_zero_feedback_loops() {
+    let page_pr = "\
+component Page
+  state page = 0
+  state change_calls = 0
+
+  action set_page(next: number)
+    page = next
+    change_calls = change_calls + 1
+
+  action jump_to_two
+    page = 2
+
+  view
+    column height=\"100%\"
+      scroll id=\"pages\" axis=\"x\" snap=\"page\" index=page change=set_page height=300
+        row height=\"100%\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Slide 0\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Slide 1\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Slide 2\"
+          box width=390 height=\"100%\" flex-shrink=0
+            text \"Slide 3\"
+      text `page=${page} calls=${change_calls}` id=\"status\"
+      button id=\"jump2\" height=44 press=jump_to_two
+        text \"Jump 2\"
+";
+    let mut played = Played::page(page_pr);
+    let sid = played.scroll_for_viewport("pages").expect("pages scroll");
+    assert_eq!(played.text("status"), "page=0 calls=0");
+    assert!(played.player.scene.scrolls.scroll(sid).unwrap().offset_x.abs() < 0.5);
+
+    // 1. Tap button updating `index=2` -> scroll animates smoothly to 780 with ZERO feedback call to `change=`!
+    let tap_out = played.tap_in(played.world("jump2"));
+    assert!(tap_out.scroll_snaps.is_empty(), "button jump must not emit snap report");
+    let anim_step = played.step(FRAME * 3.0, vec![]);
+    assert!(anim_step.owes_time, "programmatic index=2 must animate smoothly");
+    let mid_x = played.player.scene.scrolls.scroll(sid).unwrap().offset_x;
+    assert!(mid_x > 5.0 && mid_x < 775.0, "expected mid-animation x offset, got {mid_x}");
+    played.settle();
+    let after_jump_x = played.player.scene.scrolls.scroll(sid).unwrap().offset_x;
+    assert!((after_jump_x - 780.0).abs() < 0.5, "expected page 2 at x=780, got {after_jump_x}");
+    assert_eq!(
+        played.text("status"),
+        "page=2 calls=0",
+        "programmatic index= write must NEVER echo a spurious change() feedback loop"
+    );
+
+    // 2. Drag right from page 2 to page 1 -> fires `change(1)` ONCE, echoes `index=1` cleanly without re-triggering!
+    let center = played.middle("pages");
+    played.drag((center.0 - 120.0, center.1), (center.0 + 130.0, center.1), 12, 10);
+    played.settle();
+    let after_drag_x = played.player.scene.scrolls.scroll(sid).unwrap().offset_x;
+    assert!((after_drag_x - 390.0).abs() < 0.5, "expected page 1 at x=390, got {after_drag_x}");
+    assert_eq!(
+        played.text("status"),
+        "page=1 calls=1",
+        "dragging to page 1 must fire change(1) exactly once with zero echo loop"
+    );
+
+    // 3. Small drag (< 0.5*W, slow) springs back to page 1 with ZERO additional change() call!
+    played.drag((center.0, center.1), (center.0 - 80.0, center.1), 16, 12);
+    played.settle();
+    assert!((played.player.scene.scrolls.scroll(sid).unwrap().offset_x - 390.0).abs() < 0.5);
+    assert_eq!(played.text("status"), "page=1 calls=1");
+
+    // 4. Fast flick left from page 1 -> caps at +1 page (page 2), fires change(2) once!
+    played.drag((center.0 + 100.0, center.1), (center.0 - 100.0, center.1), 4, 0);
+    played.settle();
+    assert!((played.player.scene.scrolls.scroll(sid).unwrap().offset_x - 780.0).abs() < 0.5);
+    assert_eq!(played.text("status"), "page=2 calls=2");
+}
+
+#[test]
+fn snapped_date_wheel_item_center_flick_updates_primer_state() {
+    let page_pr = "\
+component Page
+  state month = 0
+  state picks = 0
+
+  action set_month(next: number)
+    month = next
+    picks = picks + 1
+
+  view
+    column height=\"100%\"
+      scroll id=\"wheel\" axis=\"y\" snap=\"item\" snap-align=\"center\" index=month change=set_month height=166
+        column padding=\"67 0\"
+          box height=32
+            text \"0\"
+          box height=32
+            text \"1\"
+          box height=32
+            text \"2\"
+          box height=32
+            text \"3\"
+          box height=32
+            text \"4\"
+          box height=32
+            text \"5\"
+          box height=32
+            text \"6\"
+          box height=32
+            text \"7\"
+          box height=32
+            text \"8\"
+          box height=32
+            text \"9\"
+          box height=32
+            text \"10\"
+          box height=32
+            text \"11\"
+          box height=32
+            text \"12\"
+          box height=32
+            text \"13\"
+          box height=32
+            text \"14\"
+          box height=32
+            text \"15\"
+          box height=32
+            text \"16\"
+          box height=32
+            text \"17\"
+          box height=32
+            text \"18\"
+          box height=32
+            text \"19\"
+      text `month=${month} picks=${picks}` id=\"picked\"
+";
+    let mut played = Played::page(page_pr);
+    let sid = played.scroll_for_viewport("wheel").expect("wheel scroll");
+    assert_eq!(played.text("picked"), "month=0 picks=0");
+
+    // Fast upward flick across the wheel -> coasts across multiple items and lands dead-on an exact item center!
+    let center = played.middle("wheel");
+    played.drag((center.0, center.1 + 55.0), (center.0, center.1 - 55.0), 4, 0);
+    played.settle();
+
+    let landed_y = played.player.scene.scrolls.scroll(sid).unwrap().offset_y;
+    let status = played.text("picked");
+    let month: u32 = status
+        .strip_prefix("month=")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected status: {status}"));
+    assert!(
+        (4..=19).contains(&month),
+        "expected brisk wheel flick to spin across multiple items, got month={month} (status={status})"
+    );
+    assert!(
+        status.ends_with("picks=1"),
+        "expected exactly one change() call with zero echo loop, got {status}"
+    );
+    let expected_y = (month as f32) * 32.0;
+    assert!(
+        (landed_y - expected_y).abs() < 0.5,
+        "expected exact centered stop at y={expected_y} for month={month}, got {landed_y}"
+    );
+}
+
+#[test]
+fn programmatic_scroll_to_animates_non_snapped_list() {
+    let page_pr = "\
+component Page
+  state jump_y = 0
+
+  action jump_z
+    jump_y = 320
+
+  view
+    column height=\"100%\"
+      button id=\"btn_z\" height=44 press=jump_z
+        text \"Z\"
+      scroll id=\"countries\" height=200 scroll-to=jump_y
+        column
+          box height=800
+            text \"Countries\"
+";
+    let mut played = Played::page(page_pr);
+    let sid = played.scroll_for_viewport("countries").expect("countries scroll");
+    assert!(played.player.scene.scrolls.scroll(sid).unwrap().offset_y.abs() < 0.5);
+
+    played.tap_in(played.world("btn_z"));
+    let anim = played.step(FRAME * 3.0, vec![]);
+    assert!(anim.owes_time, "scroll-to must animate smoothly");
+    played.settle();
+    let landed_y = played.player.scene.scrolls.scroll(sid).unwrap().offset_y;
+    assert!(
+        (landed_y - 320.0).abs() < 0.5,
+        "expected scroll-to to settle at y=320, got {landed_y}"
+    );
 }

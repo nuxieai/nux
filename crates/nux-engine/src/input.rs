@@ -2376,7 +2376,12 @@ impl InputTable {
                 scrolls.latch_snap_target(sid, tree, layout);
             } else if let Some(s) = scrolls.scroll_mut(sid) {
                 s.touch_holding = false;
-                s.resume_bounce_if_overscrolled();
+                let snapping = s.is_snapping_enabled();
+                if !snapping {
+                    s.resume_bounce_if_overscrolled();
+                } else {
+                    scrolls.latch_snap_after_catch(sid, tree, layout);
+                }
             }
         }
         self.active_scroll = None;
