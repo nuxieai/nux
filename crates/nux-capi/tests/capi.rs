@@ -2080,8 +2080,10 @@ fn custom_appearance_input_change_and_submit_bridge_through_player_driver() {
     };
     use primer_compile::Header;
     use primer_folder::{Compiled, Folder};
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::ptr;
+    use std::rc::Rc;
 
     const SOURCE: &str = "\
 routes nav
@@ -2365,7 +2367,7 @@ component Home
 
     struct SpyDriver {
         inner: NuxMachinePlayerDriver,
-        seen: Vec<RecordedReport>,
+        seen: Rc<RefCell<Vec<RecordedReport>>>,
     }
 
     unsafe extern "C" fn spy_drive(
@@ -2373,39 +2375,46 @@ component Home
         round: *const NuxPlayerDriverRound,
         writer: *mut NuxSceneWriter,
     ) -> NuxStatus {
-        let spy = unsafe { &mut *ctx.cast::<SpyDriver>() };
+        let spy = unsafe { &*ctx.cast::<SpyDriver>() };
         let r = unsafe { &*round };
-        for i in 0..r.report_count {
-            let rep = unsafe {
-                &*r.reports
-                    .cast::<u8>()
-                    .add(i * r.report_stride)
-                    .cast::<NuxPlayerDriverReport>()
-            };
-            let name = if rep.name.data.is_null() {
-                String::new()
-            } else {
-                let bytes =
-                    unsafe { std::slice::from_raw_parts(rep.name.data.cast::<u8>(), rep.name.len) };
-                String::from_utf8(bytes.to_vec()).expect("utf8 report name")
-            };
-            let field_text = if rep.field_text.data.is_null() {
-                assert_eq!(rep.field_text.len, 0);
-                String::new()
-            } else {
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(rep.field_text.data.cast::<u8>(), rep.field_text.len)
+        {
+            let mut seen = spy.seen.borrow_mut();
+            for i in 0..r.report_count {
+                let rep = unsafe {
+                    &*r.reports
+                        .cast::<u8>()
+                        .add(i * r.report_stride)
+                        .cast::<NuxPlayerDriverReport>()
                 };
-                String::from_utf8(bytes.to_vec()).expect("utf8 field text")
-            };
-            spy.seen.push(RecordedReport {
-                core_type: rep.event_core_type,
-                name,
-                has_created_target: rep.has_created_target,
-                created_target_id: rep.created_target_id,
-                has_field_text: rep.has_field_text,
-                field_text,
-            });
+                let name = if rep.name.data.is_null() {
+                    String::new()
+                } else {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(rep.name.data.cast::<u8>(), rep.name.len)
+                    };
+                    String::from_utf8(bytes.to_vec()).expect("utf8 report name")
+                };
+                let field_text = if rep.field_text.data.is_null() {
+                    assert_eq!(rep.field_text.len, 0);
+                    String::new()
+                } else {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            rep.field_text.data.cast::<u8>(),
+                            rep.field_text.len,
+                        )
+                    };
+                    String::from_utf8(bytes.to_vec()).expect("utf8 field text")
+                };
+                seen.push(RecordedReport {
+                    core_type: rep.event_core_type,
+                    name,
+                    has_created_target: rep.has_created_target,
+                    created_target_id: rep.created_target_id,
+                    has_field_text: rep.has_field_text,
+                    field_text,
+                });
+            }
         }
         let drive_fn = spy.inner.drive.expect("machine driver drive fn");
         let code = unsafe { drive_fn(spy.inner.context, round.cast(), writer.cast()) };
@@ -2417,17 +2426,17 @@ component Home
     }
 
     unsafe extern "C" fn spy_release(ctx: *mut c_void) {
-        let spy = unsafe { &mut *ctx.cast::<SpyDriver>() };
+        let spy = unsafe { Box::from_raw(ctx.cast::<SpyDriver>()) };
         if let Some(release_fn) = spy.inner.release {
             unsafe { release_fn(spy.inner.context) };
         }
     }
 
-    let mut spy = Box::new(SpyDriver {
+    let seen = Rc::new(RefCell::new(Vec::<RecordedReport>::new()));
+    let spy_ptr = Box::into_raw(Box::new(SpyDriver {
         inner: machine_driver,
-        seen: Vec::new(),
-    });
-    let spy_ptr: *mut SpyDriver = &mut *spy;
+        seen: Rc::clone(&seen),
+    }));
 
     // Create empty-surface NuxPlayer (390x844 logical viewport), enable semantics, attach driver.
     let callbacks = NuxRenderCallbacks::default();
@@ -2625,7 +2634,7 @@ component Home
     // 2. Focus + EngineTextEdit::replace("a@b.com") in a SINGLE frame:
     //    `change=` must fire in the same frame, updating `email`, clearing placeholder to "",
     //    and unmounting the `if email == ""` hint!
-    spy.seen.clear();
+    seen.borrow_mut().clear();
     let typed = b"a@b.com";
     let edits_type = [
         NuxPlayerTextEdit {
@@ -2662,7 +2671,7 @@ component Home
         NuxStatus::Ok
     );
     assert_eq!(
-        spy.seen,
+        *seen.borrow(),
         vec![RecordedReport {
             core_type: 128,
             name: "change".to_owned(),
@@ -2691,7 +2700,7 @@ component Home
 
     // 3. Clear text back to "" in a SINGLE frame:
     //    `change=""` must fire, placeholder must reappear as "Enter email", and hint must remount!
-    spy.seen.clear();
+    seen.borrow_mut().clear();
     let edits_clear = [NuxPlayerTextEdit {
         target: created_obj(field_id),
         kind: NUX_PLAYER_TEXT_EDIT_REPLACE,
@@ -2717,7 +2726,7 @@ component Home
         NuxStatus::Ok
     );
     assert_eq!(
-        spy.seen,
+        *seen.borrow(),
         vec![RecordedReport {
             core_type: 128,
             name: "change".to_owned(),
@@ -2773,7 +2782,7 @@ component Home
     );
     assert_eq!(unsafe { nux_player_step_result_free(res3) }, NuxStatus::Ok);
 
-    spy.seen.clear();
+    seen.borrow_mut().clear();
     let submit_key = [NuxPlayerFocusInput {
         kind: NUX_PLAYER_FOCUS_KIND_KEY,
         key_code: 257, // GLFW Enter -> EngineFocusInput::Submit
@@ -2799,7 +2808,7 @@ component Home
         NuxStatus::Ok
     );
     assert_eq!(
-        spy.seen,
+        *seen.borrow(),
         vec![RecordedReport {
             core_type: 128,
             name: "submit".to_owned(),
@@ -2825,7 +2834,7 @@ component Home
     let tap_cx = (tap_node.min_x + tap_node.max_x) * 0.5;
     let tap_cy = (tap_node.min_y + tap_node.max_y) * 0.5;
 
-    spy.seen.clear();
+    seen.borrow_mut().clear();
     let tap_pointers = [
         NuxPlayerPointerEvent {
             kind: NUX_PLAYER_POINTER_KIND_DOWN,
@@ -2883,9 +2892,9 @@ component Home
         "expected NUX_PLAYER_PRESS_TAP in step result presses"
     );
     assert!(
-        spy.seen.is_empty(),
+        seen.borrow().is_empty(),
         "Tap must NOT be forwarded through NuxPlayerDriver, saw {:?}",
-        spy.seen
+        *seen.borrow()
     );
     assert_eq!(unsafe { nux_player_step_result_free(res5) }, NuxStatus::Ok);
 
@@ -2896,7 +2905,7 @@ component Home
     let sld_w = slider_node.max_x - slider_node.min_x;
     let sld_cy = (slider_node.min_y + slider_node.max_y) * 0.5;
 
-    spy.seen.clear();
+    seen.borrow_mut().clear();
     let slide_pointers = [
         NuxPlayerPointerEvent {
             kind: NUX_PLAYER_POINTER_KIND_DOWN,
@@ -2961,15 +2970,14 @@ component Home
         "expected NUX_PLAYER_PRESS_SLIDE in step result presses"
     );
     assert!(
-        spy.seen.is_empty(),
+        seen.borrow().is_empty(),
         "Slide must NOT be forwarded through NuxPlayerDriver, saw {:?}",
-        spy.seen
+        *seen.borrow()
     );
     assert_eq!(unsafe { nux_player_step_result_free(res6) }, NuxStatus::Ok);
 
-    // Clean teardown: free player (releases spy driver -> inner machine driver) before session and spy box.
+    // Clean teardown: free player (releases SpyDriver via Box::from_raw and inner machine driver) before session.
     assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
-    drop(spy);
     assert_eq!(unsafe { nux_machine_session_free(session) }, NUX_MACHINE_OK);
     assert_eq!(unsafe { nux_artboard_instance_free(inst) }, NuxStatus::Ok);
     assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
