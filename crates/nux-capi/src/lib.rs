@@ -6177,6 +6177,186 @@ mod firewall_tests {
     }
 
     #[test]
+    fn engine_c_driver_forwards_field_change_and_submit_only_without_tap_or_slide() {
+        use nux::engine::id::{NodeIdx, ObjectRef};
+        use nux::engine::player::EnginePlayerEvent;
+        use nux::engine::scene::{EnginePressKind, PressReport};
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct SeenReport {
+            local_index: usize,
+            core_type: u32,
+            name: String,
+            has_listener_target: bool,
+            listener_target_local_id: usize,
+            has_created_target: bool,
+            created_target_id: u64,
+            has_field_text: bool,
+            field_text_ptr_is_null: bool,
+            field_text: String,
+        }
+
+        let events = vec![
+            // Must NOT be forwarded through driver (flows via step.presses).
+            EnginePlayerEvent::Press(PressReport {
+                node: NodeIdx(0),
+                object: Some(ObjectRef::Id(10)),
+                kind: EnginePressKind::Tap,
+                text: None,
+                value: 0.0,
+            }),
+            EnginePlayerEvent::Press(PressReport {
+                node: NodeIdx(0),
+                object: Some(ObjectRef::Id(11)),
+                kind: EnginePressKind::Slide,
+                text: None,
+                value: 0.5,
+            }),
+            // Targetless presses must be skipped cleanly.
+            EnginePlayerEvent::Press(PressReport {
+                node: NodeIdx(0),
+                object: None,
+                kind: EnginePressKind::Change,
+                text: Some("orphan".to_owned()),
+                value: 0.0,
+            }),
+            EnginePlayerEvent::Press(PressReport {
+                node: NodeIdx(0),
+                object: None,
+                kind: EnginePressKind::Submit,
+                text: Some("orphan".to_owned()),
+                value: 0.0,
+            }),
+            // Created field Change (non-empty).
+            EnginePlayerEvent::Press(PressReport {
+                node: NodeIdx(0),
+                object: Some(ObjectRef::Id(42)),
+                kind: EnginePressKind::Change,
+                text: Some("a@b.com".to_owned()),
+                value: 0.0,
+            }),
+            // Created field Change (cleared to empty string).
+            EnginePlayerEvent::Press(PressReport {
+                node: NodeIdx(0),
+                object: Some(ObjectRef::Id(42)),
+                kind: EnginePressKind::Change,
+                text: Some(String::new()),
+                value: 0.0,
+            }),
+            // Loaded field Change.
+            EnginePlayerEvent::Press(PressReport {
+                node: NodeIdx(0),
+                object: Some(ObjectRef::Loaded(7)),
+                kind: EnginePressKind::Change,
+                text: Some("loaded".to_owned()),
+                value: 0.0,
+            }),
+            // Created field Submit (must NOT set has_field_text).
+            EnginePlayerEvent::Press(PressReport {
+                node: NodeIdx(0),
+                object: Some(ObjectRef::Id(42)),
+                kind: EnginePressKind::Submit,
+                text: Some("a@b.com".to_owned()),
+                value: 0.0,
+            }),
+        ];
+
+        let prop_storage = vec![Vec::new(); events.len()];
+        let reports = engine_backend::build_driver_reports(&events, &prop_storage);
+        let seen: Vec<SeenReport> = reports
+            .iter()
+            .map(|rep| {
+                let name = if rep.name.data.is_null() {
+                    String::new()
+                } else {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(rep.name.data.cast::<u8>(), rep.name.len)
+                    };
+                    String::from_utf8(bytes.to_vec()).expect("utf8 event name")
+                };
+                let field_text = if rep.field_text.data.is_null() {
+                    assert_eq!(rep.field_text.len, 0);
+                    String::new()
+                } else {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            rep.field_text.data.cast::<u8>(),
+                            rep.field_text.len,
+                        )
+                    };
+                    String::from_utf8(bytes.to_vec()).expect("utf8 field text")
+                };
+                SeenReport {
+                    local_index: rep.event_local_index,
+                    core_type: rep.event_core_type,
+                    name,
+                    has_listener_target: rep.has_listener_target,
+                    listener_target_local_id: rep.listener_target_local_id,
+                    has_created_target: rep.has_created_target,
+                    created_target_id: rep.created_target_id,
+                    has_field_text: rep.has_field_text,
+                    field_text_ptr_is_null: rep.field_text.data.is_null(),
+                    field_text,
+                }
+            })
+            .collect();
+
+        assert_eq!(
+            seen,
+            vec![
+                SeenReport {
+                    local_index: 0,
+                    core_type: 128,
+                    name: "change".to_owned(),
+                    has_listener_target: false,
+                    listener_target_local_id: 0,
+                    has_created_target: true,
+                    created_target_id: 42,
+                    has_field_text: true,
+                    field_text_ptr_is_null: false,
+                    field_text: "a@b.com".to_owned(),
+                },
+                SeenReport {
+                    local_index: 1,
+                    core_type: 128,
+                    name: "change".to_owned(),
+                    has_listener_target: false,
+                    listener_target_local_id: 0,
+                    has_created_target: true,
+                    created_target_id: 42,
+                    has_field_text: true,
+                    field_text_ptr_is_null: true,
+                    field_text: String::new(),
+                },
+                SeenReport {
+                    local_index: 2,
+                    core_type: 128,
+                    name: "change".to_owned(),
+                    has_listener_target: true,
+                    listener_target_local_id: 7,
+                    has_created_target: false,
+                    created_target_id: 0,
+                    has_field_text: true,
+                    field_text_ptr_is_null: false,
+                    field_text: "loaded".to_owned(),
+                },
+                SeenReport {
+                    local_index: 3,
+                    core_type: 128,
+                    name: "submit".to_owned(),
+                    has_listener_target: false,
+                    listener_target_local_id: 0,
+                    has_created_target: true,
+                    created_target_id: 42,
+                    has_field_text: false,
+                    field_text_ptr_is_null: true,
+                    field_text: String::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn engine_refused_batch_outcome_uses_display_format() {
         use nux::engine::id::ObjectRef;
         use nux::engine::nxcb::NxcbBuilder;
