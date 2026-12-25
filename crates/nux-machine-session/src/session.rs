@@ -764,12 +764,17 @@ struct SwipeProbeCache {
 }
 
 /// Whether any bytecode instruction in `plan` reads the wall clock (`now`,
-/// `since`, or `since <fact>`).
+/// `since`, or `since <fact>`), or any task uses `Schedule::AfterMoment`
+/// (which can arm and fire at a wall-clock moment during a probed press even
+/// when `record.wake()` is currently `None`).
 fn plan_reads_clock(plan: &Plan) -> bool {
-    plan.tables()
-        .code
+    let t = plan.tables();
+    t.code
         .iter()
         .any(|instr| matches!(instr, primer_plan::Instr::Now | primer_plan::Instr::Since | primer_plan::Instr::SinceFact(_)))
+        || t.tasks
+            .iter()
+            .any(|task| matches!(task.schedule, primer_plan::Schedule::AfterMoment(_)))
 }
 
 /// Pure predicate checking whether pressing a swipe control on a `"push"` (or
@@ -8305,6 +8310,7 @@ impl Session {
                     .map_or(self.now, |last| if self.now.0 >= last.0 { self.now } else { last });
                 let time_key = if self.plan_reads_clock
                     || record.wake().is_some_and(|wake| probe_now >= wake)
+                    || record.tasks().iter().any(|task| task.fired == Some(probe_now))
                 {
                     Some(probe_now)
                 } else {
@@ -27111,5 +27117,92 @@ component Timed
         assert!(matches!(s_early.swipe(1, Gesture::Back, 200), Some(Ok(SwipeDoes::Presses { .. }))));
         assert_eq!(s_early.stack().len(), 2);
         assert_eq!(s_early.slot("blocked"), Ok(SlotValue::Number(1.0)));
+
+        // Same-millisecond `task.fired == Some(probe_now)` suppression: at `t = 100`
+        // (same ms the keyed `change` task fired on start), probing suppresses re-firing;
+        // on the next frame (`t = 116`) `time_key` flips from `Some(100)` to `None`,
+        // re-probing once (seeing the task fire and push `dialog` -> `Presses`), then
+        // hitting cache 100% on subsequent frames.
+        const SAME_MS_TASK_SRC: &str = r##"routes nav
+  home "/"
+  step "/step"
+  dialog "/dialog"
+
+event client started()
+
+component App
+  state armed = false  persist
+  state tick = 0
+
+  on started
+    open
+
+  task guard  when tick > 0 and here  key=tick
+    change(guard_exit)
+
+  action open
+    tick = 1
+    nav = push(push(nav, path("home")), path("step"))
+
+  action guard_exit
+    if armed
+      nav = push(nav, path("dialog"))
+
+  action on_back
+    armed = true
+    tick = tick + 1
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home
+      if e.name == "step"
+        Step(on_back=on_back) presentation="push" swipe="back"
+      if e.name == "dialog"
+        Dialog presentation="sheet" swipe=none
+
+component Home
+  view
+    column
+      text "Home"
+
+component Step
+  props
+    on_back: action
+  view
+    column
+      button id="back" press=on_back
+        text "Back"
+
+component Dialog
+  view
+    column
+      text "Dialog"
+"##;
+        let same_ms_files = [("main.pr", SAME_MS_TASK_SRC)];
+        let (same_ms_plan, _, _) = primer_compile::compile_with_scene(
+            &same_ms_files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "swipe-same-ms-task", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&same_ms_files)));
+        let same_ms_bytes = primer_plan::encode_plan(same_ms_plan.tables()).expect("encode same_ms plan");
+        let (mut s_task, _) = Session::open(&same_ms_bytes).expect("open same_ms");
+        assert!(!s_task.plan_reads_clock);
+        s_task.delivery().unwrap().start("started", 100).unwrap();
+        // At `t = 100` (same ms `guard` fired on start), `guard` cannot re-fire in the probe -> PressesInteractive.
+        assert!(matches!(s_task.swipe_would(1, Gesture::Back), Some(SwipeDoes::PressesInteractive { .. })));
+        assert_eq!(probe_runs(&s_task), 1);
+        // Next frame (`t = 116`): `task.fired (100) != 116` invalidates `Some(100) -> None` and re-probes -> Presses!
+        s_task.set_now(116);
+        assert!(matches!(s_task.swipe_would(1, Gesture::Back), Some(SwipeDoes::Presses { .. })));
+        assert_eq!(probe_runs(&s_task), 2);
+        // Subsequent frames stay on `time_key = None` -> 100% cache hit.
+        for frame in 2..=10 {
+            s_task.set_now(100 + frame * 16);
+            assert!(matches!(s_task.swipe_would(1, Gesture::Back), Some(SwipeDoes::Presses { .. })));
+        }
+        assert_eq!(probe_runs(&s_task), 2);
     }
 }
