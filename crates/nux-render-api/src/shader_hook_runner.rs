@@ -303,6 +303,16 @@ pub struct ShaderHookPassParams<'a> {
     pub depth: bool,
     pub layer_canvas: Option<&'a RenderCanvasHandle>,
     pub user_textures: &'a [ShaderHookTextureBinding<'a>],
+    /// Optional active-pixel scissor rectangle `[x, y, width, height]` restricting
+    /// fragment shading to the visible on-screen portion of a single-pass shader.
+    pub scissor_rect: Option<[u32; 4]>,
+    /// When `true`, single-pass non-feedback non-depth targets >= 64px may reuse a
+    /// larger retained backing canvas via sub-viewport rendering (`setViewport` +
+    /// `setScissorRect`) instead of reallocating on every resize frame.
+    pub allow_capacity_reuse: bool,
+    /// When `true`, Group 1 wrapped texture views and bind groups may be cached
+    /// across frames keyed by texture identity and dimensions.
+    pub allow_user_texture_cache: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -371,6 +381,29 @@ pub(crate) struct RetainedTarget {
     pub(crate) view: AnyResourceHandle,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) active_width: u32,
+    pub(crate) active_height: u32,
+    pub(crate) shrink_streak: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CachedGroup0Key {
+    ore_ptr: usize,
+    layout_id: usize,
+    frame_ubo_id: usize,
+    paint_meta_ubo_id: usize,
+    sampler_id: usize,
+    fallback_view_id: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CachedGroup1Key {
+    ore_ptr: usize,
+    layout_id: usize,
+    inputs_ubo_id: usize,
+    sampler_id: usize,
+    fallback_view_id: usize,
+    textures: Vec<(u8, usize, u32, u32)>,
 }
 
 struct RetainedDepthTarget {
@@ -422,7 +455,11 @@ pub struct ShaderHookSurfaceState {
     grid_mesh: Option<CachedGridMesh>,
     paint_quad: Option<CachedPaintQuad>,
     paint_mesh: Option<CachedPaintMesh>,
+    cached_group0: Option<(CachedGroup0Key, AnyResourceHandle)>,
+    cached_group1: Option<CachedGroup1Entry>,
 }
+
+type CachedGroup1Entry = (CachedGroup1Key, Vec<(u8, AnyResourceHandle)>, AnyResourceHandle);
 
 impl Default for ShaderHookSurfaceState {
     fn default() -> Self {
@@ -444,6 +481,8 @@ impl Default for ShaderHookSurfaceState {
             grid_mesh: None,
             paint_quad: None,
             paint_mesh: None,
+            cached_group0: None,
+            cached_group1: None,
         }
     }
 }
@@ -456,6 +495,18 @@ impl ShaderHookSurfaceState {
             &self.front
         };
         slot.as_ref().map(|t| &t.canvas)
+    }
+
+    /// Returns the active rendered pixel dimensions `(width, height)` inside the
+    /// current backing canvas (which may be smaller than the backing texture when
+    /// sub-viewport capacity reuse is active).
+    pub fn active_dimensions(&self) -> Option<(u32, u32)> {
+        let slot = if self.last_rendered_in_prev {
+            &self.prev
+        } else {
+            &self.front
+        };
+        slot.as_ref().map(|t| (t.active_width, t.active_height))
     }
 
     /// Invalidates retained feedback history (`prev_valid` and per-pass
@@ -480,6 +531,8 @@ impl ShaderHookSurfaceState {
         self.named_pass_prev_targets.clear();
         self.named_pass_prev_valid.clear();
         self.named_pass_depths.clear();
+        self.cached_group0 = None;
+        self.cached_group1 = None;
     }
 
     /// Returns `true` if any offscreen render target or depth buffer is currently retained.
@@ -587,6 +640,125 @@ impl ShaderHookGpuCache {
         self.fallback_tex = None;
     }
 
+    /// Pre-compiles and caches ORE pipelines for a registered shader asset so
+    /// mounting it later during an animation does not stall mid-frame on shader
+    /// library / pipeline creation. No-op when `factory.ore()` is `None`.
+    pub fn prewarm_asset(
+        &mut self,
+        factory: &mut dyn Factory,
+        asset_id: u32,
+        artifact_bytes: &[u8],
+        provenance: Option<GpuCanvasShaderProvenance>,
+        interface: &ShaderInterface,
+        depth: bool,
+    ) {
+        let Some(ore) = factory.ore() else {
+            return;
+        };
+        let (profile, target_format) = {
+            let ctx = ore.borrow();
+            (
+                profile_for_target(ctx.shaderTarget()),
+                ctx.canvasTargetFormat(),
+            )
+        };
+        let effective_geometry = if interface.hook_kind == ShaderHookKind::Paint {
+            ShaderHookDrawGeometry::Paint {
+                logical_width: 1.0,
+                logical_height: 1.0,
+                glyph_meta: None,
+            }
+        } else {
+            geometry_from_params(interface.geometry, 16, 16, 3, 1)
+        };
+        let allow_depth = depth && !matches!(effective_geometry, ShaderHookDrawGeometry::Paint { .. });
+        let geom_tag_for = |geom: ShaderHookDrawGeometry| -> u8 {
+            match geom {
+                ShaderHookDrawGeometry::Quad => 0u8,
+                ShaderHookDrawGeometry::Grid { .. } => 1u8,
+                ShaderHookDrawGeometry::Custom { .. } => 2u8,
+                ShaderHookDrawGeometry::Paint { .. } => 3u8,
+            }
+        };
+
+        if interface.passes.is_empty() {
+            let key = HookPipelineKey {
+                asset_id,
+                geom_tag: geom_tag_for(effective_geometry),
+                depth: allow_depth,
+                vs_entry: "vs_main".to_owned(),
+                fs_entry: "fs_main".to_owned(),
+            };
+            if self.get_pipeline(&key).is_none()
+                && let Ok(compiled) = compile_hook_pipeline(
+                    &ore,
+                    asset_id,
+                    artifact_bytes,
+                    provenance,
+                    profile,
+                    target_format,
+                    effective_geometry,
+                    allow_depth,
+                    None,
+                    false,
+                    "fs_main",
+                    false,
+                )
+            {
+                self.insert_pipeline(key, compiled);
+            }
+            return;
+        }
+
+        let Ok(plan) = interface.plan_passes() else {
+            return;
+        };
+        for &pass_idx in &plan.execution_order {
+            let Some(spec) = interface.passes.get(pass_idx) else {
+                continue;
+            };
+            let upstream = pass_reads_upstream_pass(spec);
+            let step_geom = if upstream {
+                ShaderHookDrawGeometry::Quad
+            } else {
+                effective_geometry
+            };
+            let requires_quad_vs =
+                upstream && !matches!(effective_geometry, ShaderHookDrawGeometry::Quad);
+            let step_depth = allow_depth && !upstream;
+            let vs_cache_key = if requires_quad_vs {
+                format!("quad:{}", spec.name)
+            } else {
+                format!("pass:{}", spec.name)
+            };
+            let key = HookPipelineKey {
+                asset_id,
+                geom_tag: geom_tag_for(step_geom),
+                depth: step_depth,
+                vs_entry: vs_cache_key,
+                fs_entry: spec.entry_point.clone(),
+            };
+            if self.get_pipeline(&key).is_none()
+                && let Ok(compiled) = compile_hook_pipeline(
+                    &ore,
+                    asset_id,
+                    artifact_bytes,
+                    provenance.clone(),
+                    profile,
+                    target_format,
+                    step_geom,
+                    step_depth,
+                    Some(spec.name.as_str()),
+                    requires_quad_vs,
+                    spec.entry_point.as_str(),
+                    true,
+                )
+            {
+                self.insert_pipeline(key, compiled);
+            }
+        }
+    }
+
     /// Renders one shader hook (single-pass or pruned, topologically-ordered
     /// multi-pass `@pass` DAG) into `state.front` on the active ORE context.
     /// Returns `Ok(Some(canvas))` when rendered on GPU, or `Ok(None)` when the
@@ -636,10 +808,13 @@ impl ShaderHookGpuCache {
             ));
         }
 
-        // Invalidate feedback history whenever the bound shader asset changes so
-        // same-named/same-sized feedback passes never sample a prior shader's output.
+        // Invalidate feedback history and bind-group caches whenever the bound shader
+        // asset changes so same-named/same-sized feedback passes never sample a prior
+        // shader's output.
         if state.last_asset_id != Some(params.asset_id) {
             state.invalidate_feedback_history();
+            state.cached_group0 = None;
+            state.cached_group1 = None;
             state.last_asset_id = Some(params.asset_id);
         }
 
@@ -815,8 +990,21 @@ impl ShaderHookGpuCache {
         }
 
         // Ensure final front (and optional prev feedback) render canvases match final pass size.
-        let front_reallocated =
-            ensure_retained_target(factory, &ore, &mut state.front, final_w, final_h)?;
+        // For single-pass non-feedback non-depth shaders, allow sub-viewport backing reuse so
+        // resizing animations (e.g. shared-element transitions or sliding containers) do not
+        // destroy and reallocate large Metal textures every frame.
+        let reuse_front_capacity = params.allow_capacity_reuse
+            && !uses_final_feedback
+            && params.interface.passes.is_empty()
+            && !final_depth;
+        let front_reallocated = ensure_retained_target_with_capacity(
+            factory,
+            &ore,
+            &mut state.front,
+            final_w,
+            final_h,
+            reuse_front_capacity,
+        )?;
         if uses_final_feedback {
             let prev_reallocated =
                 ensure_retained_target(factory, &ore, &mut state.prev, final_w, final_h)?;
@@ -865,10 +1053,32 @@ impl ShaderHookGpuCache {
             }
         }
 
-        // Upload shared per-frame resources (sampler, fallback tex, UBOs, meshes, user textures) once.
+        // Upload shared per-frame resources (sampler, fallback tex, UBOs, meshes) once.
         let mut use_paint_mesh = false;
         let ubo_size = params.interface.ubo_size;
-        let wrapped_user_views: Vec<(u8, AnyResourceHandle)> = {
+        let ore_ptr = Rc::as_ptr(&ore).cast::<()>() as usize;
+        let user_tex_keys: Vec<(u8, usize, u32, u32)> = {
+            let mut keys = Vec::new();
+            for slot in &params.interface.textures {
+                if slot.group != 1 || !(1..=7).contains(&slot.binding) {
+                    continue;
+                }
+                if let Some(bound) = params
+                    .user_textures
+                    .iter()
+                    .find(|t| t.binding == slot.binding)
+                {
+                    keys.push((
+                        slot.binding,
+                        bound.image.image_identity(),
+                        bound.image.width(),
+                        bound.image.height(),
+                    ));
+                }
+            }
+            keys
+        };
+        {
             let mut ctx = ore.borrow_mut();
 
             if self.linear_sampler.is_none() {
@@ -969,6 +1179,7 @@ impl ShaderHookGpuCache {
                     )?;
                     state.inputs_ubo = Some(buf);
                     state.inputs_ubo_size = ubo_size;
+                    state.cached_group1 = None;
                 } else if let Some(buf) = &state.inputs_ubo {
                     let _ = buf.update(&upload, ubo_size, 0);
                 }
@@ -1002,26 +1213,7 @@ impl ShaderHookGpuCache {
                     }
                 }
             }
-
-            // Import user RenderImage textures for Group 1 bindings 1..=7 through
-            // ORE's image-sampling path (matching `Image:view()` across immediate
-            // WebGPU/WebGL2 and deferred Metal/Vulkan).
-            let mut views = Vec::new();
-            for slot in &params.interface.textures {
-                if slot.group != 1 || !(1..=7).contains(&slot.binding) {
-                    continue;
-                }
-                if let Some(bound) = params
-                    .user_textures
-                    .iter()
-                    .find(|t| t.binding == slot.binding)
-                    && let Some(view) = wrap_image_for_sampling(&mut *ctx, bound.image)
-                {
-                    views.push((slot.binding, view));
-                }
-            }
-            views
-        };
+        }
 
         let sampler = self
             .linear_sampler
@@ -1031,6 +1223,9 @@ impl ShaderHookGpuCache {
             .fallback_tex
             .as_ref()
             .ok_or_else(|| "missing fallback texture".to_owned())?;
+        let sampler_id = sampler.allocation_identity();
+        let fallback_view_id = fallback_view.allocation_identity();
+        let mut uncached_user_views: Option<Vec<(u8, AnyResourceHandle)>> = None;
 
         // Execute each planned pass in topological order, binding upstream pass
         // outputs (or `nux_layer` / `nux_prev`) into Group 0 sampled texture slots.
@@ -1042,115 +1237,144 @@ impl ShaderHookGpuCache {
             let (group0, group1) = {
                 let mut ctx = ore.borrow_mut();
 
-                // Resolve ordered Group 0 sampled texture views for this pass.
-                let mut owned_read_views: Vec<Option<AnyResourceHandle>> = Vec::new();
-                if step.name.is_none() {
-                    // Legacy single-pass contract: binding 1 gets `nux_layer` or `nux_prev`.
-                    let owned_layer_view = params
-                        .layer_canvas
-                        .and_then(|canvas| wrap_canvas_for_sampling(&mut *ctx, canvas));
-                    let owned_prev_view = if owned_layer_view.is_none()
-                        && params.interface.reads.uses_prev
-                        && state.prev_valid
+                let can_cache_group0 =
+                    step.name.is_none() && !uses_final_feedback && params.layer_canvas.is_none();
+                let group0 = if let Some(ref layout0) = compiled.group0_layout {
+                    let g0_key = can_cache_group0.then(|| CachedGroup0Key {
+                        ore_ptr,
+                        layout_id: layout0.allocation_identity(),
+                        frame_ubo_id: state
+                            .frame_ubo
+                            .as_ref()
+                            .map_or(0, AnyResourceHandle::allocation_identity),
+                        paint_meta_ubo_id: state
+                            .paint_meta_ubo
+                            .as_ref()
+                            .map_or(0, AnyResourceHandle::allocation_identity),
+                        sampler_id,
+                        fallback_view_id,
+                    });
+                    if let (Some(key), Some((cached_key, cached_bg))) =
+                        (g0_key, state.cached_group0.as_ref())
+                        && *cached_key == key
                     {
-                        wrap_target_for_sampling(&mut *ctx, state.prev.as_ref())
+                        Some(cached_bg.clone())
                     } else {
-                        None
-                    };
-                    owned_read_views.push(owned_layer_view.or(owned_prev_view));
-                } else {
-                    for read_name in step.reads {
-                        let wrapped = if read_name == NUX_PASS_INPUT_LAYER {
-                            params
+                        // Resolve ordered Group 0 sampled texture views for this pass.
+                        let mut owned_read_views: Vec<Option<AnyResourceHandle>> = Vec::new();
+                        if step.name.is_none() {
+                            // Legacy single-pass contract: binding 1 gets `nux_layer` or `nux_prev`.
+                            let owned_layer_view = params
                                 .layer_canvas
-                                .and_then(|canvas| wrap_canvas_for_sampling(&mut *ctx, canvas))
-                        } else if read_name == NUX_PASS_INPUT_PREV {
-                            state
-                                .prev_valid
-                                .then(|| wrap_target_for_sampling(&mut *ctx, state.prev.as_ref()))
-                                .flatten()
-                        } else if let Some(target_name) = parse_pass_prev_read(read_name) {
-                            let target = if final_pass_name == Some(target_name) {
-                                state.prev_valid.then_some(state.prev.as_ref()).flatten()
-                            } else if state.named_pass_prev_valid.contains(target_name) {
-                                state.named_pass_prev_targets.get(target_name)
+                                .and_then(|canvas| wrap_canvas_for_sampling(&mut *ctx, canvas));
+                            let owned_prev_view = if owned_layer_view.is_none()
+                                && params.interface.reads.uses_prev
+                                && state.prev_valid
+                            {
+                                wrap_target_for_sampling(&mut *ctx, state.prev.as_ref())
                             } else {
                                 None
                             };
-                            wrap_target_for_sampling(&mut *ctx, target)
+                            owned_read_views.push(owned_layer_view.or(owned_prev_view));
                         } else {
-                            let target = if final_pass_name == Some(read_name.as_str()) {
-                                state.front.as_ref()
-                            } else {
-                                state.named_pass_targets.get(read_name.as_str())
-                            };
-                            wrap_target_for_sampling(&mut *ctx, target)
-                        };
-                        owned_read_views.push(wrapped);
-                    }
-                }
-
-                let group0 = if let Some(ref layout0) = compiled.group0_layout {
-                    let mut ubos = Vec::new();
-                    let mut textures = Vec::new();
-                    let mut samplers = Vec::new();
-                    let mut tex_bindings: Vec<u32> = Vec::new();
-                    if let Some(base) = layout0.bindGroupLayoutBase() {
-                        for entry in base.entries() {
-                            match (entry.binding, entry.kind) {
-                                (0, BindingKind::uniformBuffer) => {
-                                    if let Some(ref frame_buf) = state.frame_ubo {
-                                        ubos.push(UBOEntry {
-                                            slot: 0,
-                                            buffer: Some(frame_buf),
-                                            offset: 0,
-                                            size: 0,
-                                        });
-                                    }
-                                }
-                                (3, BindingKind::uniformBuffer) => {
-                                    if let Some(ref meta_buf) = state.paint_meta_ubo {
-                                        ubos.push(UBOEntry {
-                                            slot: 3,
-                                            buffer: Some(meta_buf),
-                                            offset: 0,
-                                            size: 0,
-                                        });
-                                    }
-                                }
-                                (_, BindingKind::sampledTexture) => {
-                                    tex_bindings.push(entry.binding);
-                                }
-                                (_, BindingKind::sampler) => {
-                                    samplers.push(SampEntry {
-                                        slot: entry.binding,
-                                        sampler: Some(sampler),
-                                    });
-                                }
-                                _ => {}
+                            for read_name in step.reads {
+                                let wrapped = if read_name == NUX_PASS_INPUT_LAYER {
+                                    params
+                                        .layer_canvas
+                                        .and_then(|canvas| wrap_canvas_for_sampling(&mut *ctx, canvas))
+                                } else if read_name == NUX_PASS_INPUT_PREV {
+                                    state
+                                        .prev_valid
+                                        .then(|| {
+                                            wrap_target_for_sampling(&mut *ctx, state.prev.as_ref())
+                                        })
+                                        .flatten()
+                                } else if let Some(target_name) = parse_pass_prev_read(read_name) {
+                                    let target = if final_pass_name == Some(target_name) {
+                                        state.prev_valid.then_some(state.prev.as_ref()).flatten()
+                                    } else if state.named_pass_prev_valid.contains(target_name) {
+                                        state.named_pass_prev_targets.get(target_name)
+                                    } else {
+                                        None
+                                    };
+                                    wrap_target_for_sampling(&mut *ctx, target)
+                                } else {
+                                    let target = if final_pass_name == Some(read_name.as_str()) {
+                                        state.front.as_ref()
+                                    } else {
+                                        state.named_pass_targets.get(read_name.as_str())
+                                    };
+                                    wrap_target_for_sampling(&mut *ctx, target)
+                                };
+                                owned_read_views.push(wrapped);
                             }
                         }
+
+                        let mut ubos = Vec::new();
+                        let mut textures = Vec::new();
+                        let mut samplers = Vec::new();
+                        let mut tex_bindings: Vec<u32> = Vec::new();
+                        if let Some(base) = layout0.bindGroupLayoutBase() {
+                            for entry in base.entries() {
+                                match (entry.binding, entry.kind) {
+                                    (0, BindingKind::uniformBuffer) => {
+                                        if let Some(ref frame_buf) = state.frame_ubo {
+                                            ubos.push(UBOEntry {
+                                                slot: 0,
+                                                buffer: Some(frame_buf),
+                                                offset: 0,
+                                                size: 0,
+                                            });
+                                        }
+                                    }
+                                    (3, BindingKind::uniformBuffer) => {
+                                        if let Some(ref meta_buf) = state.paint_meta_ubo {
+                                            ubos.push(UBOEntry {
+                                                slot: 3,
+                                                buffer: Some(meta_buf),
+                                                offset: 0,
+                                                size: 0,
+                                            });
+                                        }
+                                    }
+                                    (_, BindingKind::sampledTexture) => {
+                                        tex_bindings.push(entry.binding);
+                                    }
+                                    (_, BindingKind::sampler) => {
+                                        samplers.push(SampEntry {
+                                            slot: entry.binding,
+                                            sampler: Some(sampler),
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        crate::compact_sort::sort_unstable(&mut tex_bindings);
+                        for (read_idx, binding) in tex_bindings.into_iter().enumerate() {
+                            let view = owned_read_views
+                                .get(read_idx)
+                                .and_then(|v| v.as_ref())
+                                .unwrap_or(fallback_view);
+                            textures.push(TexEntry {
+                                slot: binding,
+                                view: Some(view),
+                            });
+                        }
+                        let bg = make_ore_bind_group(
+                            &mut *ctx,
+                            layout0,
+                            &ubos,
+                            &textures,
+                            &samplers,
+                            "nux.group0",
+                            "Group 0 bind group",
+                        )?;
+                        if let Some(key) = g0_key {
+                            state.cached_group0 = Some((key, bg.clone()));
+                        }
+                        Some(bg)
                     }
-                    crate::compact_sort::sort_unstable(&mut tex_bindings);
-                    for (read_idx, binding) in tex_bindings.into_iter().enumerate() {
-                        let view = owned_read_views
-                            .get(read_idx)
-                            .and_then(|v| v.as_ref())
-                            .unwrap_or(fallback_view);
-                        textures.push(TexEntry {
-                            slot: binding,
-                            view: Some(view),
-                        });
-                    }
-                    Some(make_ore_bind_group(
-                        &mut *ctx,
-                        layout0,
-                        &ubos,
-                        &textures,
-                        &samplers,
-                        "nux.group0",
-                        "Group 0 bind group",
-                    )?)
                 } else {
                     None
                 };
@@ -1161,16 +1385,67 @@ impl ShaderHookGpuCache {
                     } else {
                         None
                     };
-                    Some(build_group1_bind_group(
-                        &mut *ctx,
-                        layout1,
-                        inputs_ubo,
-                        &wrapped_user_views,
-                        fallback_view,
-                        sampler,
-                        "nux.group1",
-                        "Group 1 bind group",
-                    )?)
+                    let g1_key = params.allow_user_texture_cache.then(|| CachedGroup1Key {
+                        ore_ptr,
+                        layout_id: layout1.allocation_identity(),
+                        inputs_ubo_id: inputs_ubo
+                            .map_or(0, AnyResourceHandle::allocation_identity),
+                        sampler_id,
+                        fallback_view_id,
+                        textures: user_tex_keys.clone(),
+                    });
+                    if let (Some(key), Some((cached_key, _, cached_bg))) =
+                        (g1_key.as_ref(), state.cached_group1.as_ref())
+                        && cached_key == key
+                    {
+                        Some(cached_bg.clone())
+                    } else {
+                        let wrap_views = |c: &mut dyn ContextApi| {
+                            let mut views = Vec::new();
+                            for slot in &params.interface.textures {
+                                if slot.group != 1 || !(1..=7).contains(&slot.binding) {
+                                    continue;
+                                }
+                                if let Some(bound) = params
+                                    .user_textures
+                                    .iter()
+                                    .find(|t| t.binding == slot.binding)
+                                    && let Some(view) = wrap_image_for_sampling(c, bound.image)
+                                {
+                                    views.push((slot.binding, view));
+                                }
+                            }
+                            views
+                        };
+                        if let Some(key) = g1_key {
+                            let views = wrap_views(&mut *ctx);
+                            let bg = build_group1_bind_group(
+                                &mut *ctx,
+                                layout1,
+                                inputs_ubo,
+                                &views,
+                                fallback_view,
+                                sampler,
+                                "nux.group1",
+                                "Group 1 bind group",
+                            )?;
+                            state.cached_group1 = Some((key, views, bg.clone()));
+                            Some(bg)
+                        } else {
+                            let views = uncached_user_views
+                                .get_or_insert_with(|| wrap_views(&mut *ctx));
+                            Some(build_group1_bind_group(
+                                &mut *ctx,
+                                layout1,
+                                inputs_ubo,
+                                views,
+                                fallback_view,
+                                sampler,
+                                "nux.group1",
+                                "Group 1 bind group",
+                            )?)
+                        }
+                    }
                 } else {
                     None
                 };
@@ -1219,39 +1494,68 @@ impl ShaderHookGpuCache {
             };
 
             if let Some(mut pass) = beginRecordedRenderPass(ore.clone(), &pass_desc) {
-                pass.setPipeline(Some(&compiled.pipeline));
-                if let Some(ref bg0) = group0 {
-                    pass.setBindGroup(0, Some(bg0), None, 0);
+                let is_sub_viewport =
+                    step.width < color_target.width || step.height < color_target.height;
+                let mut skip_draw = false;
+                if is_sub_viewport {
+                    pass.setViewport(0.0, 0.0, step.width as f32, step.height as f32, 0.0, 1.0);
                 }
-                if let Some(ref bg1) = group1 {
-                    pass.setBindGroup(1, Some(bg1), None, 0);
-                }
-                match step.geometry {
-                    ShaderHookDrawGeometry::Quad => {
-                        pass.draw(3, 1, 0, 0);
+                if step.is_final
+                    && params.interface.passes.is_empty()
+                    && let Some([sx, sy, sw, sh]) = params.scissor_rect
+                {
+                    let x0 = sx.min(step.width);
+                    let y0 = sy.min(step.height);
+                    let x1 = sx.saturating_add(sw).min(step.width);
+                    let y1 = sy.saturating_add(sh).min(step.height);
+                    if x1 <= x0 || y1 <= y0 {
+                        skip_draw = true;
+                    } else {
+                        pass.setScissorRect(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
                     }
-                    ShaderHookDrawGeometry::Grid { .. } => {
-                        if let Some(ref mesh) = state.grid_mesh {
-                            pass.setVertexBuffer(0, Some(&mesh.vertex_buffer), 0);
-                            pass.setIndexBuffer(Some(&mesh.index_buffer), IndexFormat::uint32, 0);
-                            pass.drawIndexed(mesh.index_count, 1, 0, 0, 0);
+                } else if is_sub_viewport {
+                    pass.setScissorRect(0, 0, step.width, step.height);
+                }
+
+                if !skip_draw {
+                    pass.setPipeline(Some(&compiled.pipeline));
+                    if let Some(ref bg0) = group0 {
+                        pass.setBindGroup(0, Some(bg0), None, 0);
+                    }
+                    if let Some(ref bg1) = group1 {
+                        pass.setBindGroup(1, Some(bg1), None, 0);
+                    }
+                    match step.geometry {
+                        ShaderHookDrawGeometry::Quad => {
+                            pass.draw(3, 1, 0, 0);
                         }
-                    }
-                    ShaderHookDrawGeometry::Custom {
-                        vertex_count,
-                        instance_count,
-                    } => {
-                        pass.draw(vertex_count.max(1), instance_count.max(1), 0, 0);
-                    }
-                    ShaderHookDrawGeometry::Paint { .. } => {
-                        if use_paint_mesh {
-                            if let Some(ref mesh) = state.paint_mesh {
+                        ShaderHookDrawGeometry::Grid { .. } => {
+                            if let Some(ref mesh) = state.grid_mesh {
                                 pass.setVertexBuffer(0, Some(&mesh.vertex_buffer), 0);
-                                pass.draw(mesh.vertex_count, 1, 0, 0);
+                                pass.setIndexBuffer(
+                                    Some(&mesh.index_buffer),
+                                    IndexFormat::uint32,
+                                    0,
+                                );
+                                pass.drawIndexed(mesh.index_count, 1, 0, 0, 0);
                             }
-                        } else if let Some(ref quad) = state.paint_quad {
-                            pass.setVertexBuffer(0, Some(&quad.vertex_buffer), 0);
-                            pass.draw(6, 1, 0, 0);
+                        }
+                        ShaderHookDrawGeometry::Custom {
+                            vertex_count,
+                            instance_count,
+                        } => {
+                            pass.draw(vertex_count.max(1), instance_count.max(1), 0, 0);
+                        }
+                        ShaderHookDrawGeometry::Paint { .. } => {
+                            if use_paint_mesh {
+                                if let Some(ref mesh) = state.paint_mesh {
+                                    pass.setVertexBuffer(0, Some(&mesh.vertex_buffer), 0);
+                                    pass.draw(mesh.vertex_count, 1, 0, 0);
+                                }
+                            } else if let Some(ref quad) = state.paint_quad {
+                                pass.setVertexBuffer(0, Some(&quad.vertex_buffer), 0);
+                                pass.draw(6, 1, 0, 0);
+                            }
                         }
                     }
                 }
@@ -1543,7 +1847,20 @@ pub(crate) fn wrap_image_for_sampling(
     }
 }
 
-/// Ensures `slot` holds a render canvas target of `(width, height)`.
+#[inline]
+fn align_up_u32(value: u32, align: u32) -> u32 {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value.checked_rem(align).unwrap_or(0);
+    if rem == 0 {
+        value
+    } else {
+        value.saturating_add(align.saturating_sub(rem))
+    }
+}
+
+/// Ensures `slot` holds a render canvas target of exact dimensions `(width, height)`.
 /// Returns `Ok(true)` if a new target was allocated (resized or first creation).
 pub(crate) fn ensure_retained_target(
     factory: &mut dyn Factory,
@@ -1552,19 +1869,87 @@ pub(crate) fn ensure_retained_target(
     width: u32,
     height: u32,
 ) -> Result<bool, String> {
-    if slot
-        .as_ref()
-        .is_some_and(|t| t.width == width && t.height == height)
-    {
-        if let Some(t) = slot.as_ref() {
-            factory.ensure_canvas_backing(&t.canvas);
+    ensure_retained_target_with_capacity(factory, ore, slot, width, height, false)
+}
+
+/// Ensures `slot` holds a render canvas target covering `(width, height)`.
+///
+/// When `allow_capacity_reuse` is `true` and `(width, height) >= (64, 64)`:
+/// - Initial allocation uses exact `(width, height)` so static shaders pay zero padding.
+/// - Subsequent frames reuse the existing backing canvas whenever `backing >= requested`,
+///   avoiding per-frame GPU texture destruction/reallocation during shrinking or oscillating
+///   size animations (shrinking back once settled for 4 consecutive frames below 1/2 area).
+/// - When an axis actively grows beyond the current backing capacity, allocates 1.5x growth
+///   bucketed to 128px multiples (bounded by 4096px and `MAX_SHADER_AGGREGATE_TARGET_BYTES`),
+///   reducing 60-90 animation-frame reallocations down to 1.
+fn ensure_retained_target_with_capacity(
+    factory: &mut dyn Factory,
+    ore: &OreContextHandle,
+    slot: &mut Option<RetainedTarget>,
+    width: u32,
+    height: u32,
+    allow_capacity_reuse: bool,
+) -> Result<bool, String> {
+    let use_capacity = allow_capacity_reuse && width >= 64 && height >= 64;
+    if let Some(t) = slot.as_mut() {
+        let exact_match = t.width == width && t.height == height;
+        let fits_capacity = use_capacity && t.width >= width && t.height >= height;
+        if exact_match || fits_capacity {
+            let mut should_shrink = false;
+            if fits_capacity && !exact_match {
+                let backing_area = u64::from(t.width).saturating_mul(u64::from(t.height));
+                let active_area = u64::from(width).saturating_mul(u64::from(height));
+                let steady_size = t.active_width == width && t.active_height == height;
+                if steady_size && backing_area > active_area.saturating_mul(2) {
+                    t.shrink_streak = t.shrink_streak.saturating_add(1);
+                    if t.shrink_streak >= 4 {
+                        should_shrink = true;
+                    }
+                } else {
+                    t.shrink_streak = 0;
+                }
+            } else {
+                t.shrink_streak = 0;
+            }
+            if !should_shrink {
+                t.active_width = width;
+                t.active_height = height;
+                factory.ensure_canvas_backing(&t.canvas);
+                return Ok(false);
+            }
         }
-        return Ok(false);
     }
-    let canvas = if factory.deferred_canvas_host().is_some() {
-        factory.make_deferred_render_canvas(width, height)
+
+    let (backing_w, backing_h) = if let Some(prev) = slot.as_ref()
+        && use_capacity
+        && (width > prev.width || height > prev.height)
+    {
+        let grow_axis = |req: u32, old: u32| -> u32 {
+            if req > old {
+                let grown = req.saturating_mul(3) / 2;
+                align_up_u32(grown.max(req.saturating_add(128)), 128).clamp(req, 4096)
+            } else {
+                old
+            }
+        };
+        let cw = grow_axis(width, prev.width);
+        let ch = grow_axis(height, prev.height);
+        let bytes = u64::from(cw)
+            .saturating_mul(u64::from(ch))
+            .saturating_mul(4);
+        if bytes <= MAX_SHADER_AGGREGATE_TARGET_BYTES {
+            (cw, ch)
+        } else {
+            (width, height)
+        }
     } else {
-        factory.make_render_canvas(width, height)
+        (width, height)
+    };
+
+    let canvas = if factory.deferred_canvas_host().is_some() {
+        factory.make_deferred_render_canvas(backing_w, backing_h)
+    } else {
+        factory.make_render_canvas(backing_w, backing_h)
     }
     .map_err(|e| format!("shader hook render canvas failed: {e}"))?;
     let canvas: RenderCanvasHandle = Rc::new(RefCell::new(canvas));
@@ -1575,8 +1960,11 @@ pub(crate) fn ensure_retained_target(
     *slot = Some(RetainedTarget {
         canvas,
         view,
-        width,
-        height,
+        width: backing_w,
+        height: backing_h,
+        active_width: width,
+        active_height: height,
+        shrink_streak: 0,
     });
     Ok(true)
 }
@@ -2385,6 +2773,9 @@ mod tests {
             depth: true,
             layer_canvas: None,
             user_textures: &[],
+            scissor_rect: None,
+            allow_capacity_reuse: false,
+            allow_user_texture_cache: false,
         };
         assert!(
             cache
@@ -2682,11 +3073,28 @@ mod tests {
             depth: false,
             layer_canvas: None,
             user_textures: &[],
+            scissor_rect: None,
+            allow_capacity_reuse: false,
+            allow_user_texture_cache: false,
         };
         let _ = cache
             .execute_pass(&mut factory, &mut state, &params_asset_2)
             .expect("asset switch executes cleanly");
         assert!(!state.prev_valid);
         assert!(!state.has_valid_named_pass_prev("sim"));
+    }
+
+    #[test]
+    fn align_up_and_surface_active_dimensions_behave_cleanly() {
+        assert_eq!(align_up_u32(0, 128), 0);
+        assert_eq!(align_up_u32(1, 128), 128);
+        assert_eq!(align_up_u32(128, 128), 128);
+        assert_eq!(align_up_u32(129, 128), 256);
+        assert_eq!(align_up_u32(2868, 64), 2880);
+        assert_eq!(align_up_u32(100, 1), 100);
+
+        let state = ShaderHookSurfaceState::default();
+        assert_eq!(state.active_dimensions(), None);
+        assert!(state.current_canvas().is_none());
     }
 }

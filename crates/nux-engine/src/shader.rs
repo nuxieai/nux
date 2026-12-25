@@ -22,7 +22,8 @@ use nux_render_api::{
 };
 
 use crate::compact_map::{
-    CompactFastU64U32Map, CompactStringHashMap, CompactStringU32Map, CompactU64HashMap,
+    CompactFastU64HashSet, CompactFastU64U32Map, CompactStringHashMap, CompactStringU32Map,
+    CompactU64HashMap,
 };
 use crate::id::{NodeIdx, ShaderId, VideoId};
 use crate::media::MediaTable;
@@ -175,6 +176,28 @@ pub struct ShaderPassEntry {
     pub has_feedback: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedShaderRender {
+    ore_context_ptr: usize,
+    asset_id: u32,
+    pixel_w: u32,
+    pixel_h: u32,
+    size_bits: [u32; 2],
+    dpi_bits: u32,
+    time_bits: u32,
+    dt_bits: u32,
+    pointer_bits: [u32; 2],
+    pointer_down_bits: u32,
+    scroll_bits: [u32; 2],
+    safe_area_bits: [u32; 4],
+    geom_tag: u8,
+    geom_a: u32,
+    geom_b: u32,
+    depth: bool,
+    inputs_ubo: Vec<u8>,
+    texture_identities: Vec<(u8, usize, u32, u32)>,
+}
+
 pub struct ShaderEntry {
     pub alive: bool,
     pub node: NodeIdx,
@@ -209,6 +232,8 @@ pub struct ShaderEntry {
     pub(crate) surface_state: ShaderHookSurfaceState,
     pub(crate) pass_states: CompactU64HashMap<u32, ShaderHookSurfaceState>,
     pub(crate) glyph_states: Vec<ShaderHookSurfaceState>,
+    pub(crate) last_cached_render: Option<CachedShaderRender>,
+    pub(crate) last_rendered_size: Option<(u32, u32)>,
 }
 
 const MAX_SHADER_PASSES: usize = 8;
@@ -235,6 +260,8 @@ pub struct ShaderTable {
     owner_to_paint: CompactFastU64U32Map<NodeIdx, ShaderId>,
     node_to_shader: CompactFastU64U32Map<NodeIdx, ShaderId>,
     gpu_cache: ShaderHookGpuCache,
+    prewarmed_assets: CompactFastU64HashSet<u32>,
+    last_prewarm_ore_ptr: usize,
     pixel_ratio: f32,
     pub(crate) flush_ore_before_draw: bool,
 }
@@ -260,9 +287,80 @@ impl ShaderTable {
             owner_to_paint: CompactFastU64U32Map::new(),
             node_to_shader: CompactFastU64U32Map::new(),
             gpu_cache: ShaderHookGpuCache::new(),
+            prewarmed_assets: CompactFastU64HashSet::new(),
+            last_prewarm_ore_ptr: 0,
             pixel_ratio: 1.0,
             flush_ore_before_draw: false,
         }
+    }
+
+    /// Pre-compiles ORE pipelines for any registered shader assets not yet warmed
+    /// on the active GPU context, eliminating mid-animation pipeline compilation
+    /// hitches when offscreen/deferred screens mount new shaders.
+    pub fn prewarm_registered_assets(&mut self, factory: &mut dyn Factory) {
+        if self.assets.is_empty() {
+            return;
+        }
+        let Some(ore) = factory.ore() else {
+            return;
+        };
+        let ore_ptr = std::rc::Rc::as_ptr(&ore).cast::<()>() as usize;
+        if ore_ptr != self.last_prewarm_ore_ptr {
+            self.prewarmed_assets.clear();
+            self.last_prewarm_ore_ptr = ore_ptr;
+        }
+        if self.prewarmed_assets.len() >= self.assets.len() {
+            return;
+        }
+        let unwarmed: Vec<u32> = self
+            .assets
+            .keys()
+            .filter(|aid| !self.prewarmed_assets.contains(aid))
+            .collect();
+        for asset_id in unwarmed {
+            let depth = self
+                .shaders
+                .iter()
+                .any(|s| s.alive && s.asset_id == Some(asset_id) && s.depth);
+            if let Some(asset) = self.assets.get(&asset_id) {
+                self.gpu_cache.prewarm_asset(
+                    factory,
+                    asset_id,
+                    &asset.artifact_bytes,
+                    asset.provenance.clone(),
+                    &asset.interface,
+                    depth,
+                );
+            }
+            self.prewarmed_assets.insert(asset_id);
+        }
+    }
+
+    /// Returns `true` if `id` uses temporal feedback (`has_feedback`, `nux_prev`,
+    /// or any child pass with feedback), so occlusion culling never freezes
+    /// stateful simulation shaders.
+    pub fn shader_uses_feedback(&self, id: ShaderId) -> bool {
+        let Some(entry) = self.shader(id) else {
+            return false;
+        };
+        if entry.has_feedback {
+            return true;
+        }
+        if entry
+            .asset_id
+            .and_then(|aid| self.assets.get(&aid))
+            .is_some_and(|a| a.interface.effective_uses_prev())
+        {
+            return true;
+        }
+        self.passes.iter().any(|p| {
+            p.alive
+                && p.owner == id
+                && (p.has_feedback
+                    || p.asset_id
+                        .and_then(|aid| self.assets.get(&aid))
+                        .is_some_and(|a| a.interface.effective_uses_prev()))
+        })
     }
 
     /// Updates the display pixel ratio used to size shader render targets.
@@ -282,6 +380,7 @@ impl ShaderTable {
             if entry.alive {
                 entry.dpi = clamped;
                 entry.dirty = true;
+                entry.last_cached_render = None;
                 dirtied = true;
             }
         }
@@ -343,6 +442,7 @@ impl ShaderTable {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "shader asset has no NXIF hook interface section".to_owned())?;
         self.gpu_cache.invalidate_asset(asset_id);
+        self.prewarmed_assets.remove(&asset_id);
         if !name.is_empty() {
             self.asset_names.insert(name.clone(), asset_id);
         }
@@ -373,6 +473,7 @@ impl ShaderTable {
                     ps.invalidate_feedback_history();
                 });
                 s.dirty = true;
+                s.last_cached_render = None;
                 s.last_error = None;
             }
         }
@@ -387,6 +488,7 @@ impl ShaderTable {
                 if let Some(owner) = self.shaders.get_mut(p.owner.as_usize()) {
                     owner.pass_states.remove(&(pass_idx as u32));
                     owner.dirty = true;
+                    owner.last_cached_render = None;
                     owner.last_error = None;
                 }
             }
@@ -459,6 +561,8 @@ impl ShaderTable {
             surface_state: ShaderHookSurfaceState::default(),
             pass_states: CompactU64HashMap::new(),
             glyph_states: Vec::new(),
+            last_cached_render: None,
+            last_rendered_size: None,
         };
         let id = if let Some(reused) = self.free_shaders.pop() {
             if let Some(slot) = self.shaders.get_mut(reused.as_usize()) {
@@ -505,6 +609,8 @@ impl ShaderTable {
         entry.surface_state = ShaderHookSurfaceState::default();
         entry.pass_states.clear();
         entry.glyph_states.clear();
+        entry.last_cached_render = None;
+        entry.last_rendered_size = None;
         self.free_shaders.push(id);
     }
 
@@ -1277,6 +1383,8 @@ impl ShaderTable {
             entry.surface_state.release_targets();
             entry.pass_states.clear();
             entry.glyph_states.clear();
+            entry.last_cached_render = None;
+            entry.last_rendered_size = None;
             entry.dirty = true;
         }
     }
@@ -1299,6 +1407,8 @@ impl ShaderTable {
                 entry.surface_state.release_targets();
                 entry.pass_states.clear();
                 entry.glyph_states.clear();
+                entry.last_cached_render = None;
+                entry.last_rendered_size = None;
                 entry.dirty = true;
                 released = released.saturating_add(1);
             }
@@ -1720,6 +1830,40 @@ impl ShaderTable {
             opacity,
             layer_canvas,
             None,
+            None,
+            media,
+            videos,
+            renderer,
+            factory,
+        )
+    }
+
+    /// Draws a `ShaderDrawable` with optional shader-local visible viewport bounds
+    /// `(min_x, min_y, max_x, max_y)` for off-screen culling and hardware scissor
+    /// clipping of animated/resizing shaders.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_shader_with_viewport_bounds(
+        &mut self,
+        id: ShaderId,
+        width: f32,
+        height: f32,
+        world: Mat2D,
+        opacity: f32,
+        visible_local_bounds: Option<(f32, f32, f32, f32)>,
+        media: &MediaTable,
+        videos: &VideoTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> bool {
+        self.draw_shader_inner(
+            id,
+            width,
+            height,
+            world,
+            opacity,
+            None,
+            None,
+            visible_local_bounds,
             media,
             videos,
             renderer,
@@ -1751,6 +1895,7 @@ impl ShaderTable {
             opacity,
             None,
             Some(paint_vertices),
+            None,
             media,
             videos,
             renderer,
@@ -1868,6 +2013,11 @@ impl ShaderTable {
                 "glyph shader target allocation ({target_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
             ));
         } else {
+            let has_video_input = self.inputs.iter().any(|input| {
+                input.alive
+                    && input.owner == id
+                    && matches!(input.value, ShaderInputSlotValue::VideoAsset(_))
+            });
             let params = ShaderHookPassParams {
                 asset_id,
                 artifact_bytes: &asset.artifact_bytes,
@@ -1887,6 +2037,9 @@ impl ShaderTable {
                 depth: false,
                 layer_canvas: None,
                 user_textures: &user_textures,
+                scissor_rect: None,
+                allow_capacity_reuse: false,
+                allow_user_texture_cache: !has_video_input,
             };
             if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
                 if entry.glyph_states.len() <= glyph_slot {
@@ -1956,6 +2109,7 @@ impl ShaderTable {
         opacity: f32,
         layer_canvas: Option<&RenderCanvasHandle>,
         paint_vertices: Option<&[PaintVertex]>,
+        visible_local_bounds: Option<(f32, f32, f32, f32)>,
         media: &MediaTable,
         videos: &VideoTable,
         renderer: &mut dyn Renderer,
@@ -1976,6 +2130,9 @@ impl ShaderTable {
             dpi,
             paint_opacity,
             role,
+            paused,
+            entry_dirty,
+            last_rendered_size,
         ) = {
             let Some(entry) = self.shader(id) else {
                 return false;
@@ -1998,6 +2155,9 @@ impl ShaderTable {
                 entry.dpi.max(1.0),
                 entry.opacity,
                 entry.role,
+                entry.paused,
+                entry.dirty,
+                entry.last_rendered_size,
             )
         };
 
@@ -2012,6 +2172,11 @@ impl ShaderTable {
         let inputs_ubo = asset
             .interface
             .pack_inputs_ubo_dyn(&|name| overrides.get(name).copied());
+        let has_video_input = self.inputs.iter().any(|input| {
+            input.alive
+                && input.owner == id
+                && matches!(input.value, ShaderInputSlotValue::VideoAsset(_))
+        });
 
         let resolve_textures = |iface: &ShaderInterface| -> Vec<ShaderHookTextureBinding<'_>> {
             let mut out = Vec::new();
@@ -2085,8 +2250,56 @@ impl ShaderTable {
             .collect();
         crate::compact_sort::sort_by_key(&mut child_passes, |p| (p.0, p.1));
 
+        // Completely off-screen non-feedback shaders skip GPU execution entirely.
+        let is_stateful_feedback = has_feedback || asset.interface.effective_uses_prev();
+        if child_passes.is_empty()
+            && !is_stateful_feedback
+            && let Some((vx0, vy0, vx1, vy1)) = visible_local_bounds
+            && (vx1 <= vx0 || vy1 <= vy0)
+        {
+            return false;
+        }
+
+        // Compute optional viewport scissor for actively animated or resizing single-pass
+        // shaders so off-screen pixels (e.g. off-screen overhang of rotated/cropped plates
+        // or tall bottles) are not fragment-shaded. Static steady-state shaders render full
+        // un-scissored once and hit the static render cache on every subsequent frame.
+        let is_actively_changing = (asset.interface.reads.uses_time && !paused)
+            || last_rendered_size.is_some_and(|prev| prev != (pixel_w, pixel_h));
+        let scissor_rect = if is_actively_changing
+            && layer_canvas.is_none()
+            && paint_vertices.is_none()
+            && child_passes.is_empty()
+            && asset.interface.passes.is_empty()
+            && !is_stateful_feedback
+            && let Some((vx0, vy0, vx1, vy1)) = visible_local_bounds
+            && (vx0 > 0.0 || vy0 > 0.0 || vx1 < width || vy1 < height)
+        {
+            let sx0 = ((vx0 / width) * pixel_w as f32).floor().max(0.0) as u32;
+            let sy0 = ((vy0 / height) * pixel_h as f32).floor().max(0.0) as u32;
+            let sx1 = ((vx1 / width) * pixel_w as f32).ceil().max(0.0) as u32;
+            let sy1 = ((vy1 / height) * pixel_h as f32).ceil().max(0.0) as u32;
+            let x0 = sx0.saturating_sub(2).min(pixel_w);
+            let y0 = sy0.saturating_sub(2).min(pixel_h);
+            let x1 = sx1.saturating_add(2).min(pixel_w);
+            let y1 = sy1.saturating_add(2).min(pixel_h);
+            if x1 <= x0 || y1 <= y0 {
+                return false;
+            }
+            if x0 == 0 && y0 == 0 && x1 == pixel_w && y1 == pixel_h {
+                None
+            } else {
+                Some([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)])
+            }
+        } else {
+            None
+        };
+
         // Execute primary pass (or chained passes) on ORE when factory exposes ORE.
         let mut final_canvas: Option<RenderCanvasHandle> = None;
+        let mut active_dims: Option<(u32, u32)> = None;
+        let mut used_cached_render = false;
+        let mut new_cache_entry: Option<CachedShaderRender> = None;
         let mut err: Option<String> = None;
         let capture_dims = layer_canvas.map(|c| {
             let b = c.borrow();
@@ -2115,29 +2328,125 @@ impl ShaderTable {
                 } else {
                     layer_canvas
                 };
-                let params = ShaderHookPassParams {
-                    asset_id,
-                    artifact_bytes: &asset.artifact_bytes,
-                    provenance: asset.provenance.clone(),
-                    interface: &asset.interface,
-                    frame,
-                    inputs_ubo: &inputs_ubo,
-                    geometry: effective_geometry,
-                    paint_vertices,
-                    width: pixel_w,
-                    height: pixel_h,
-                    has_feedback,
-                    depth: role == ShaderNodeRole::Surface && depth_enabled,
-                    layer_canvas: pass_layer,
-                    user_textures: &user_textures,
+                let ore_ptr = factory
+                    .ore()
+                    .map(|ore| std::rc::Rc::as_ptr(&ore).cast::<()>() as usize);
+                let can_cache_static = ore_ptr.is_some()
+                    && pass_layer.is_none()
+                    && paint_vertices.is_none()
+                    && !is_stateful_feedback
+                    && !has_video_input
+                    && scissor_rect.is_none();
+                let candidate_key = if let (true, Some(ore_context_ptr)) =
+                    (can_cache_static, ore_ptr)
+                {
+                    let (geom_tag, geom_a, geom_b) = match effective_geometry {
+                        ShaderHookDrawGeometry::Quad => (0u8, 0, 0),
+                        ShaderHookDrawGeometry::Grid { columns, rows } => (1u8, columns, rows),
+                        ShaderHookDrawGeometry::Custom {
+                            vertex_count,
+                            instance_count,
+                        } => (2u8, vertex_count, instance_count),
+                        ShaderHookDrawGeometry::Paint {
+                            logical_width,
+                            logical_height,
+                            ..
+                        } => (3u8, logical_width.to_bits(), logical_height.to_bits()),
+                    };
+                    let texture_identities: Vec<(u8, usize, u32, u32)> = user_textures
+                        .iter()
+                        .map(|t| {
+                            (
+                                t.binding,
+                                t.image.image_identity(),
+                                t.image.width(),
+                                t.image.height(),
+                            )
+                        })
+                        .collect();
+                    Some(CachedShaderRender {
+                        ore_context_ptr,
+                        asset_id,
+                        pixel_w,
+                        pixel_h,
+                        size_bits: [frame.size[0].to_bits(), frame.size[1].to_bits()],
+                        dpi_bits: frame.dpi.to_bits(),
+                        time_bits: frame.time.to_bits(),
+                        dt_bits: frame.dt.to_bits(),
+                        pointer_bits: [frame.pointer[0].to_bits(), frame.pointer[1].to_bits()],
+                        pointer_down_bits: frame.pointer_down.to_bits(),
+                        scroll_bits: [frame.scroll[0].to_bits(), frame.scroll[1].to_bits()],
+                        safe_area_bits: [
+                            frame.safe_area[0].to_bits(),
+                            frame.safe_area[1].to_bits(),
+                            frame.safe_area[2].to_bits(),
+                            frame.safe_area[3].to_bits(),
+                        ],
+                        geom_tag,
+                        geom_a,
+                        geom_b,
+                        depth: role == ShaderNodeRole::Surface && depth_enabled,
+                        inputs_ubo: inputs_ubo.clone(),
+                        texture_identities,
+                    })
+                } else {
+                    None
                 };
-                if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
-                    match self
-                        .gpu_cache
-                        .execute_pass(factory, &mut entry.surface_state, &params)
-                    {
-                        Ok(canvas) => final_canvas = canvas,
-                        Err(e) => err = Some(e),
+
+                // Fast path: reuse retained static GPU canvas without re-running the ORE
+                // shader pass when neither inputs, frame uniforms, dimensions, nor textures
+                // changed since the previous render.
+                if !entry_dirty
+                    && let Some(ref key) = candidate_key
+                    && let Some(entry) = self.shaders.get(id.as_usize())
+                    && entry.last_cached_render.as_ref() == Some(key)
+                    && entry.surface_state.active_dimensions() == Some((pixel_w, pixel_h))
+                    && let Some(canvas) = entry.surface_state.current_canvas()
+                {
+                    factory.ensure_canvas_backing(canvas);
+                    final_canvas = Some(canvas.clone());
+                    active_dims = Some((pixel_w, pixel_h));
+                    used_cached_render = true;
+                    new_cache_entry = candidate_key;
+                } else {
+                    let allow_capacity_reuse = role == ShaderNodeRole::Surface
+                        && resolution_scale >= 1.0
+                        && !is_stateful_feedback
+                        && asset.interface.passes.is_empty()
+                        && !depth_enabled;
+                    let params = ShaderHookPassParams {
+                        asset_id,
+                        artifact_bytes: &asset.artifact_bytes,
+                        provenance: asset.provenance.clone(),
+                        interface: &asset.interface,
+                        frame,
+                        inputs_ubo: &inputs_ubo,
+                        geometry: effective_geometry,
+                        paint_vertices,
+                        width: pixel_w,
+                        height: pixel_h,
+                        has_feedback,
+                        depth: role == ShaderNodeRole::Surface && depth_enabled,
+                        layer_canvas: pass_layer,
+                        user_textures: &user_textures,
+                        scissor_rect,
+                        allow_capacity_reuse,
+                        allow_user_texture_cache: !has_video_input,
+                    };
+                    if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
+                        match self
+                            .gpu_cache
+                            .execute_pass(factory, &mut entry.surface_state, &params)
+                        {
+                            Ok(canvas) => {
+                                active_dims = entry.surface_state.active_dimensions();
+                                if canvas.is_some() {
+                                    new_cache_entry = candidate_key;
+                                }
+                                final_canvas = canvas;
+                            }
+                            Err(e) => err = Some(e),
+                        }
                     }
                 }
             } else {
@@ -2223,6 +2532,9 @@ impl ShaderTable {
                             depth: child_depth,
                             layer_canvas: pass_layer,
                             user_textures: &pass_textures,
+                            scissor_rect: None,
+                            allow_capacity_reuse: false,
+                            allow_user_texture_cache: !has_video_input,
                         };
                         if let Some(entry) = self.shaders.get_mut(id.as_usize())
                             && let Some(pass_state) = entry.pass_states.get_or_default(pass_id)
@@ -2258,12 +2570,19 @@ impl ShaderTable {
             entry.dirty = false;
             entry.draw_count = entry.draw_count.saturating_add(1);
             entry.last_error = err;
+            if succeeded {
+                entry.last_cached_render = new_cache_entry;
+                entry.last_rendered_size = Some((pixel_w, pixel_h));
+            } else {
+                entry.last_cached_render = None;
+            }
         }
 
         if let Some(canvas) = final_canvas
             && succeeded
         {
-            if self.flush_ore_before_draw
+            if !used_cached_render
+                && self.flush_ore_before_draw
                 && let Some(host) = factory.canvas_content_host()
                 && host.borrow().supports_interleaved_ore()
             {
@@ -2275,8 +2594,10 @@ impl ShaderTable {
                 opacity.clamp(0.0, 1.0)
             };
             let img = canvas.borrow().render_image();
-            let actual_w = img.width().max(1) as f32;
-            let actual_h = img.height().max(1) as f32;
+            let (actual_w_u32, actual_h_u32) =
+                active_dims.unwrap_or_else(|| (img.width(), img.height()));
+            let actual_w = actual_w_u32.max(1) as f32;
+            let actual_h = actual_h_u32.max(1) as f32;
             let scale_x = width / actual_w;
             let scale_y = height / actual_h;
             let xform = world * Mat2D::from_scale(scale_x, scale_y);

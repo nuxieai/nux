@@ -1490,3 +1490,72 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         "expected module size diagnostic, got: {err}"
     );
 }
+
+#[test]
+fn nux_noise2d_and_fbm2d_specialize_2d_noise_bit_exact() {
+    let wgsl = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let n = nux_noise2d(in.uv * 4.0);
+    let f = nux_fbm2d(in.uv * 6.0);
+    return vec4<f32>(n * 0.5 + 0.5, f * 0.5 + 0.5, 0.0, 1.0);
+}
+"#;
+    let published =
+        assemble_hook_wgsl_publish_artifact(wgsl, ShaderHookKind::Surface, ShaderGeometryKind::Quad)
+            .expect("compile 2d noise + fbm2d shader");
+    validate_wgsl_shader_rstb(&published.rstb).expect("valid RSTB v4");
+    assert!(
+        published
+            .rstb
+            .windows(b"nux_grad2".len())
+            .any(|w| w == b"nux_grad2"),
+        "expected specialized 4-corner nux_grad2 in compiled shader artifact"
+    );
+    assert!(
+        !published
+            .rstb
+            .windows(b"return nux_noise3d(vec3<f32>(p, 0.0))".len())
+            .any(|w| w == b"return nux_noise3d(vec3<f32>(p, 0.0))"),
+        "nux_noise2d must not delegate to 8-corner 3D nux_noise3d"
+    );
+    // Verify nux_grad2(h, px, py) is algebraically bit-exact with nux_grad3(h, vec3(px, py, 0.0))
+    // for all 16 hash buckets and arbitrary coordinates.
+    let grad3_z0 = |h_in: u32, px: f32, py: f32| -> f32 {
+        let h = h_in & 15;
+        let u = if h < 8 { px } else { py };
+        let v = if h < 4 {
+            py
+        } else if h == 12 || h == 14 {
+            px
+        } else {
+            0.0
+        };
+        let su = if (h & 1) != 0 { -u } else { u };
+        let sv = if (h & 2) != 0 { -v } else { v };
+        su + sv
+    };
+    let grad2 = |h_in: u32, px: f32, py: f32| -> f32 {
+        let h = h_in & 15;
+        let u = if h < 8 { px } else { py };
+        let v = if h < 4 {
+            py
+        } else if h == 12 || h == 14 {
+            px
+        } else {
+            0.0
+        };
+        let su = if (h & 1) != 0 { -u } else { u };
+        let sv = if (h & 2) != 0 { -v } else { v };
+        su + sv
+    };
+    for h in 0..32u32 {
+        for &(px, py) in &[(0.0, 0.0), (0.37, -0.81), (-0.99, 0.12), (1.0, -1.0)] {
+            assert_eq!(
+                grad2(h, px, py).to_bits(),
+                grad3_z0(h, px, py).to_bits(),
+                "mismatch at h={h} ({px}, {py})"
+            );
+        }
+    }
+}

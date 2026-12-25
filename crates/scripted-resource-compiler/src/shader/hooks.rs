@@ -216,20 +216,44 @@ fn nux_noise3d(p: vec3<f32>) -> f32 {
     return 0.982 * mix(c0, c1, t.z);
 }
 
+fn nux_grad2(h_in: u32, px: f32, py: f32) -> f32 {
+    let h = h_in & 15u;
+    let u = select(py, px, h < 8u);
+    let v = select(select(0.0, px, h == 12u || h == 14u), py, h < 4u);
+    let su = select(u, -u, (h & 1u) != 0u);
+    let sv = select(v, -v, (h & 2u) != 0u);
+    return su + sv;
+}
+
 fn nux_noise2d(p: vec2<f32>) -> f32 {
-    return nux_noise3d(vec3<f32>(p, 0.0));
+    let cell = vec2<i32>(floor(p));
+    let f = fract(p);
+    let t = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let x0 = u32(cell.x);
+    let x1 = u32(cell.x + 1);
+    let y0 = u32(cell.y);
+    let y1 = u32(cell.y + 1);
+    let c00 = mix(
+        nux_grad2(nux_hash(x0, y0, 0u), f.x, f.y),
+        nux_grad2(nux_hash(x1, y0, 0u), f.x - 1.0, f.y),
+        t.x
+    );
+    let c10 = mix(
+        nux_grad2(nux_hash(x0, y1, 0u), f.x, f.y - 1.0),
+        nux_grad2(nux_hash(x1, y1, 0u), f.x - 1.0, f.y - 1.0),
+        t.x
+    );
+    return 0.982 * mix(c00, c10, t.y);
 }
 
 fn nux_fbm2d(p_in: vec2<f32>) -> f32 {
-    var p = p_in;
-    var sum: f32 = 0.0;
-    var amp: f32 = 0.5;
-    for (var i: i32 = 0; i < 4; i = i + 1) {
-        sum = sum + amp * nux_noise2d(p);
-        p = p * 2.02 + vec2<f32>(17.3, 31.7);
-        amp = amp * 0.5;
-    }
-    return sum;
+    let p0 = p_in;
+    let p1 = p0 * 2.02 + vec2<f32>(17.3, 31.7);
+    let p2 = p1 * 2.02 + vec2<f32>(17.3, 31.7);
+    let p3 = p2 * 2.02 + vec2<f32>(17.3, 31.7);
+    return (((0.5 * nux_noise2d(p0)) + 0.25 * nux_noise2d(p1))
+        + 0.125 * nux_noise2d(p2))
+        + 0.0625 * nux_noise2d(p3);
 }
 
 // 2D Voronoi returning vec2(nearest_dist, cell_hash_0_to_1).
