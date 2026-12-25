@@ -1668,10 +1668,19 @@ typedef enum NuxMachineGesture {
 typedef enum NuxMachineSwipeDoes {
   // Nothing: the presentation stays, and nothing is delivered.
   NUX_MACHINE_SWIPE_STAYS = 0,
-  // The control its row names is pressed.
+  // The control its row names is pressed, and pressing it does not cleanly
+  // pop this pushed page or dismiss this sheet (for example, it opens a
+  // confirmation dialog or stays on screen), so the host holds the native
+  // gesture back.
   NUX_MACHINE_SWIPE_PRESSES = 1,
   // The presentation closes.
   NUX_MACHINE_SWIPE_CLOSES = 2,
+  // The control its row names is pressed, and a pure read-only probe verified
+  // that pressing it cleanly pops this pushed page to the entry beneath it or
+  // cleanly dismisses this sheet segment (or exits cleanly without opening a
+  // modal/confirmation dialog), so the host may run its native interactive
+  // transition and deliver the swipe on completion.
+  NUX_MACHINE_SWIPE_PRESSES_INTERACTIVE = 3,
 } NuxMachineSwipeDoes;
 
 // What `gesture` on the presentation at `index` of what is shown (bottom
@@ -1685,14 +1694,20 @@ typedef enum NuxMachineSwipeDoes {
 // what is not a sheet; back on what is not a pushed page, on the first page
 // of the Experience, of a sheet or of a cover, or on a page whose native
 // page is not on top), its row says `swipe=none`, or its control is showing and disabled.
-// NUX_MACHINE_SWIPE_PRESSES: its control is showing and enabled.
+// NUX_MACHINE_SWIPE_PRESSES_INTERACTIVE: its control is showing and enabled,
+// and a read-only probe verified that pressing it cleanly pops this pushed
+// page to the entry beneath it (for NUX_MACHINE_GESTURE_BACK) or cleanly
+// dismisses this sheet segment / exits cleanly without opening a modal or
+// confirmation dialog (for NUX_MACHINE_GESTURE_DOWN).
+// NUX_MACHINE_SWIPE_PRESSES: its control is showing and enabled, and does not
+// satisfy the interactive clean-pop/clean-dismiss probe.
 // NUX_MACHINE_SWIPE_CLOSES: every other case. In a plan with `routes`, down
 // on a sheet answers NUX_MACHINE_SWIPE_CLOSES and back answers
 // NUX_MACHINE_SWIPE_STAYS.
 //
 // Reads only: delivers nothing and leaves the rows as they are. A host asks
 // before it lets a gesture begin: on STAYS and PRESSES it holds the native
-// dismissal or pop back, on CLOSES it lets it run.
+// dismissal or pop back, on CLOSES and PRESSES_INTERACTIVE it lets it run.
 // NUX_MACHINE_OUT_OF_RANGE at or past the count of what is shown.
 uint32_t nux_machine_swipe_would(const NuxMachineSession *session, size_t index, uint32_t gesture,
                                  uint32_t *out_does);
@@ -1703,18 +1718,20 @@ uint32_t nux_machine_swipe_would(const NuxMachineSession *session, size_t index,
 // differ from what `nux_machine_swipe_would` last said, and a host acts on
 // `out_did`, not on what it was told before.
 //
-// NUX_MACHINE_SWIPE_PRESSES: the control's `press` was stepped, as a tap the
-// engine reports in a round is. NUX_MACHINE_SWIPE_CLOSES: the presentation
-// was reported closed, as `nux_machine_closed` reports it. In both, the rows
-// are replaced with that step's effects. NUX_MACHINE_SWIPE_STAYS: nothing
-// was delivered and the rows are as they were.
+// NUX_MACHINE_SWIPE_PRESSES / NUX_MACHINE_SWIPE_PRESSES_INTERACTIVE: the
+// control's `press` was stepped, as a tap the engine reports in a round is.
+// NUX_MACHINE_SWIPE_CLOSES: the presentation was reported closed, as
+// `nux_machine_closed` reports it. In both, the rows are replaced with that
+// step's effects. NUX_MACHINE_SWIPE_STAYS: nothing was delivered and the rows
+// are as they were.
 //
 // A host calls this once for a gesture: when the gesture is held back and
 // would press, at the gesture; when the native dismissal or pop ran, at its
 // completion. It does not also call `nux_machine_closed` for that gesture.
-// Where the native dismissal ran and `out_did` is not
-// NUX_MACHINE_SWIPE_CLOSES, the host shows what the rows now say, as after
-// any delivery.
+// Where the native dismissal ran and `out_did` is neither
+// NUX_MACHINE_SWIPE_CLOSES nor NUX_MACHINE_SWIPE_PRESSES_INTERACTIVE, the
+// host shows what the rows now say, as after any delivery.
+// NUX_MACHINE_OUT_OF_RANGE at or past the count of what is shown.
 // NUX_MACHINE_OUT_OF_RANGE at or past the count of what is shown.
 uint32_t nux_machine_swipe(NuxMachineSession *session, size_t index, uint32_t gesture, int64_t now,
                            uint32_t *out_did);
