@@ -361,3 +361,123 @@ component ConfirmPage
         assert_eq!(nux_machine_session_free(guarded), NUX_MACHINE_OK);
     }
 }
+
+#[test]
+fn capi_swipe_would_rejects_non_root_sheet_exit_and_stacked_sheet_multi_pop() {
+    let plan = build_plan(
+        r##"
+routes nav
+  home "/"
+  non_root_exit "/non-root-exit"
+  sheet_a "/sheet-a"
+  sheet_b_single "/sheet-b-single"
+  sheet_b_both "/sheet-b-both"
+
+event client open_non_root_exit()
+event client open_stacked_single()
+event client open_stacked_both()
+
+component App
+  on open_non_root_exit
+    go_non_root_exit
+
+  on open_stacked_single
+    go_stacked_single
+
+  on open_stacked_both
+    go_stacked_both
+
+  action go_non_root_exit
+    nav = push(push(nav, path("home")), path("non_root_exit"))
+
+  action go_stacked_single
+    nav = push(push(push(nav, path("home")), path("sheet_a")), path("sheet_b_single"))
+
+  action go_stacked_both
+    nav = push(push(push(nav, path("home")), path("sheet_a")), path("sheet_b_both"))
+
+  action exit_all
+    nav = empty(nav)
+    exit
+
+  action pop_one
+    nav = back(nav)
+
+  action pop_two
+    nav = back(back(nav))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home
+      if e.name == "non_root_exit"
+        SheetPage(on_close=exit_all) presentation="sheet" swipe="close"
+      if e.name == "sheet_a"
+        SheetPage(on_close=pop_one) presentation="sheet" swipe="close"
+      if e.name == "sheet_b_single"
+        SheetPage(on_close=pop_one) presentation="sheet" swipe="close"
+      if e.name == "sheet_b_both"
+        SheetPage(on_close=pop_two) presentation="sheet" swipe="close"
+
+component Home
+  view
+    column
+      text "Home"
+
+component SheetPage
+  props
+    on_close: action
+  view
+    column
+      button id="close" press=on_close
+        text "Close"
+"##,
+    );
+
+    unsafe {
+        // 1. Non-root sheet over cover calling `exit` stays non-interactive PRESSES.
+        let non_root = open_session(&plan);
+        start_event(non_root, "open_non_root_exit", 1_000);
+        assert_eq!(presented_count(non_root), 2);
+        assert_eq!(
+            swipe_would(non_root, 1, NUX_MACHINE_GESTURE_DOWN),
+            NUX_MACHINE_SWIPE_PRESSES
+        );
+        assert_eq!(
+            deliver_swipe(non_root, 1, NUX_MACHINE_GESTURE_DOWN, 2_000),
+            NUX_MACHINE_SWIPE_PRESSES
+        );
+        assert_eq!(presented_count(non_root), 0);
+        assert_eq!(nux_machine_session_free(non_root), NUX_MACHINE_OK);
+
+        // 2. Stacked sheets [home, sheetA, sheetB]: popping both stays non-interactive PRESSES.
+        let both = open_session(&plan);
+        start_event(both, "open_stacked_both", 1_000);
+        assert_eq!(presented_count(both), 3);
+        assert_eq!(
+            swipe_would(both, 2, NUX_MACHINE_GESTURE_DOWN),
+            NUX_MACHINE_SWIPE_PRESSES
+        );
+        assert_eq!(
+            deliver_swipe(both, 2, NUX_MACHINE_GESTURE_DOWN, 2_000),
+            NUX_MACHINE_SWIPE_PRESSES
+        );
+        assert_eq!(presented_count(both), 1);
+        assert_eq!(nux_machine_session_free(both), NUX_MACHINE_OK);
+
+        // 3. Stacked sheets [home, sheetA, sheetB]: popping only sheetB is PRESSES_INTERACTIVE.
+        let single = open_session(&plan);
+        start_event(single, "open_stacked_single", 1_000);
+        assert_eq!(presented_count(single), 3);
+        assert_eq!(
+            swipe_would(single, 2, NUX_MACHINE_GESTURE_DOWN),
+            NUX_MACHINE_SWIPE_PRESSES_INTERACTIVE
+        );
+        assert_eq!(
+            deliver_swipe(single, 2, NUX_MACHINE_GESTURE_DOWN, 2_000),
+            NUX_MACHINE_SWIPE_PRESSES_INTERACTIVE
+        );
+        assert_eq!(presented_count(single), 2);
+        assert_eq!(nux_machine_session_free(single), NUX_MACHINE_OK);
+    }
+}
