@@ -2187,3 +2187,532 @@ preview "Card Preview"
     assert_eq!(built.svg_metrics.dead_bytes, expected_dead_bytes, "{:?}", built.svg_metrics);
     assert!(built.svg_metrics.dead_bytes > 50, "{:?}", built.svg_metrics);
 }
+
+/// P1 #1 regression: action props (`Fill::Action` / `Fill::Prop` ->
+/// `Press::Prop` / `Step::Prop`), non-tap handlers (`input submit=` / `toggle change=`),
+/// and action-to-action parameter + `let` forwarding all propagate media usage
+/// into `used_media_steps` with zero false positives.
+#[test]
+fn media_unused_resource_traces_action_props_handlers_and_action_chains() {
+    let source = r#"use picture from "nuxie/media"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  resource from_press_prop = picture(model="nano-banana-2", prompt="ocean cliff")
+  resource from_step_prop = picture(model="nano-banana-2", prompt="desert dunes")
+  resource from_input_submit = picture(model="nano-banana-2", prompt="misty cedar forest")
+  resource from_action_chain = picture(model="nano-banana-2", prompt="snowy ridge")
+  resource truly_unused = picture(model="nano-banana-2", prompt="forgotten doodle")
+
+  state active: string = ""
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  action set_art(url: string)
+    let copied = url
+    commit_art(copied)
+
+  action commit_art(final_url: string)
+    active = final_url
+
+  action leave
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Home(active=active, a=from_press_prop.address, b=from_step_prop.address, c=from_input_submit.address, d=from_action_chain.address, pick=set_art, close=leave)
+
+component Home
+  props
+    active: string
+    a: string
+    b: string
+    c: string
+    d: string
+    pick: action(string)
+    close: action
+
+  state query: string = ""
+
+  action on_query(next: string)
+    query = next
+
+  action forward_b
+    pick(b)
+
+  action forward_d(url: string)
+    let held = url
+    relay_d(held)
+
+  action relay_d(x: string)
+    pick(x)
+
+  view
+    column
+      if active != ""
+        image active width=160 height=120
+      Child(art=a, on_pick=pick)
+      button press=forward_b
+        text "Pick B"
+      input label="Search" value=query change=on_query submit=pick(c)
+      button press=forward_d(d)
+        text "Pick D"
+      button press=close
+        text "Close"
+
+component Child
+  props
+    art: string
+    on_pick: action(string)
+
+  view
+    button press=on_pick(art)
+      text "Pick A"
+"#;
+    let files = [("main.pr", source)];
+    let program = check_in(&files, &[], &[], "main").unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let built = primer_compile::emit_for_host(&program, &files, &HEADER)
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let unused: Vec<&str> = built.unused_media_resources.iter().map(|u| u.resource.as_str()).collect();
+    assert_eq!(unused, vec!["truly_unused"], "only truly_unused should be reported: {:#?}", built.unused_media_resources);
+}
+
+/// P1 #2 regression: named function argument reordering (`pick_first(b=unused, a=used)`),
+/// multi-call helpers with `match` (`flag ? unwrap_art(a) : unwrap_art(b)`),
+/// and nested helper calls (`outer` -> `inner`) all trace accurately.
+#[test]
+fn media_unused_resource_traces_named_args_multicall_helpers_and_nested_helpers() {
+    let source = r#"use picture from "nuxie/media"
+
+fn pick_first(a: string, b: string): string = a
+
+fn unwrap_art(x: option<string>): string =
+  match x
+    case some(v) => v
+    case none => ""
+
+fn inner(y: string): string = y
+
+fn outer(x: string): string = inner(x)
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  resource used_named = picture(model="nano-banana-2", prompt="named arg used")
+  resource unused_named = picture(model="nano-banana-2", prompt="named arg ignored")
+  resource multi_a = picture(model="nano-banana-2", prompt="first helper call")
+  resource multi_b = picture(model="nano-banana-2", prompt="second helper call")
+  resource nested_pic = picture(model="nano-banana-2", prompt="nested helper call")
+
+  state flip: boolean = false
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  action toggle
+    flip = not flip
+
+  action leave
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Home(flip=flip, u=used_named.address, n=unused_named.address, a=multi_a.address, b=multi_b.address, k=nested_pic.address, toggle=toggle, close=leave)
+
+component Home
+  props
+    flip: boolean
+    u: string
+    n: string
+    a: string
+    b: string
+    k: string
+    toggle: action
+    close: action
+
+  derive named_out = pick_first(b=n, a=u)
+  derive multi_out = flip ? unwrap_art(some(a)) : unwrap_art(some(b))
+  derive nested_out = outer(k)
+
+  view
+    column
+      image named_out width=120 height=120
+      image multi_out width=120 height=120
+      image nested_out width=120 height=120
+      button press=toggle
+        text "Toggle"
+      button press=close
+        text "Close"
+"#;
+    let files = [("main.pr", source)];
+    let program = check_in(&files, &[], &[], "main").unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let built = primer_compile::emit_for_host(&program, &files, &HEADER)
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let unused: Vec<&str> = built.unused_media_resources.iter().map(|u| u.resource.as_str()).collect();
+    assert_eq!(
+        unused,
+        vec!["unused_named"],
+        "only unused_named should be flagged (named args, multi-call match, and nested helpers must trace): {:#?}",
+        built.unused_media_resources
+    );
+}
+
+/// P1 #3 & P3 #8 regression: `send server` parameter flow (`base=style_guide.address`),
+/// nested `send server` calls (including publish-time steps inside the callee),
+/// and accurate `also` attribution (a `send server` sharing a name with a
+/// non-media `resource` must not point `also` at the unrelated `resource`).
+#[test]
+fn media_unused_resource_traces_send_server_params_nested_sends_and_also_attribution() {
+    let sends_pr = r#"use picture, Picture from "nuxie/media"
+
+shape RefUrls
+  image_urls: string[]
+
+send server inner_remix(prompt: string, base: string): Picture
+  let tpl = picture(model="nano-banana-2", prompt="fixed studio lighting reference")
+  let made = picture(model="nano-banana-2/edit", prompt=prompt, references=RefUrls(image_urls=[base, tpl.address]))
+  made
+
+send server outer_remix(prompt: string, base: string): Picture
+  let out = inner_remix(prompt=prompt, base=base)
+  out
+
+send server orphan_send(prompt: string): Picture
+  let unused_tpl = picture(model="nano-banana-2", prompt="never referenced send template")
+  let made = picture(model="nano-banana-2", prompt=prompt)
+  made
+"#;
+    let main_pr = r#"use picture, Picture from "nuxie/media"
+use outer_remix from "sends"
+
+shape Profile
+  label: string
+
+source server load_profile(): Profile
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  resource orphan_send = load_profile()
+  resource style_guide = picture(model="nano-banana-2", prompt="watercolor reference sheet")
+  mutation remixed: Picture
+
+  state note: string = "dawn"
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  action run_remix
+    send remixed = outer_remix(prompt=note, base=style_guide.address)
+
+  action leave
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Home(greeting=orphan_send.label, result=(match remixed { case some(p) => p.address, case none => "" }), remix=run_remix, close=leave)
+
+component Home
+  props
+    greeting: string
+    result: string
+    remix: action
+    close: action
+
+  view
+    column
+      text greeting
+      if result != ""
+        image result width=160 height=120
+      button press=remix
+        text "Remix"
+      button press=close
+        text "Close"
+"#;
+    let files = [("main.pr", main_pr), ("sends.pr", sends_pr)];
+    let program = check_in(&files, &[], &[], "main").unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let built = primer_compile::emit_for_host(&program, &files, &HEADER)
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let unused: Vec<&str> = built.unused_media_resources.iter().map(|u| u.key.as_str()).collect();
+    assert_eq!(
+        unused,
+        vec!["orphan_send/unused_tpl"],
+        "style_guide and inner_remix/tpl must both be marked used; only orphan_send/unused_tpl is unused: {:#?}",
+        built.unused_media_resources
+    );
+    let media_warnings: Vec<&Warning> = built
+        .warnings
+        .warnings
+        .iter()
+        .filter(|w| w.id == "media.unused_resource")
+        .collect();
+    assert_eq!(media_warnings.len(), 1, "{:#?}", built.warnings);
+    assert!(
+        media_warnings[0].also.is_empty(),
+        "send server step must not point `also` at a non-media resource sharing its name: {:#?}",
+        media_warnings[0]
+    );
+}
+
+/// P1 #4 regression: route parameters (`path("detail", routed.address)` ->
+/// `e.params.art`) and string `+` concatenation both propagate media usage.
+#[test]
+fn media_unused_resource_traces_route_params_and_string_concat() {
+    let source = r#"use picture from "nuxie/media"
+
+routes nav
+  home "/"
+  detail "/detail/:art"
+
+event client started()
+
+component App
+  resource routed_pic = picture(model="nano-banana-2", prompt="routed hero")
+  resource concat_pic = picture(model="nano-banana-2", prompt="concatenated hero")
+  resource unused_pic = picture(model="nano-banana-2", prompt="left behind")
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  action open_detail
+    nav = push(nav, path("detail", routed_pic.address))
+
+  action leave
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(concat_src=`${concat_pic.address}`, go=open_detail, close=leave)
+      if e.name == "detail"
+        Detail(art=e.params.art, close=leave)
+
+component Home
+  props
+    concat_src: string
+    go: action
+    close: action
+
+  view
+    column
+      image concat_src width=140 height=140
+      button press=go
+        text "Open Detail"
+      button press=close
+        text "Close"
+
+component Detail
+  props
+    art: string
+    close: action
+
+  view
+    column
+      image art width=180 height=180
+      button press=close
+        text "Close"
+"#;
+    let files = [("main.pr", source)];
+    let program = check_in(&files, &[], &[], "main").unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let built = primer_compile::emit_for_host(&program, &files, &HEADER)
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let unused: Vec<&str> = built.unused_media_resources.iter().map(|u| u.resource.as_str()).collect();
+    assert_eq!(
+        unused,
+        vec!["unused_pic"],
+        "routed_pic and concat_pic must be marked used; only unused_pic is unused: {:#?}",
+        built.unused_media_resources
+    );
+}
+
+/// P2 #5 & #6 regression:
+/// 1. Media referenced ONLY via a `preview` block or dead `if false` branch must
+///    NOT be marked used in production.
+/// 2. An external library `source server` instantiated via the app's `resource`
+///    declaration must maintain exact parity between `unused_media_resources`
+///    and `media.unused_resource` warnings (anchored at the user's `main.pr`
+///    `resource` declaration, not silently dropped from warnings).
+#[test]
+fn media_unused_resource_preview_dead_branch_and_library_parity() {
+    // 1. Preview-only & `if false` dead branch must not mask unused media.
+    let preview_dead = r#"use picture from "nuxie/media"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  resource preview_only = picture(model="nano-banana-2", prompt="only passed in preview")
+  resource dead_branch = picture(model="nano-banana-2", prompt="only passed under if false")
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  action leave
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Home(dead_url=dead_branch.address, close=leave)
+
+component Home
+  props
+    dead_url: string
+    close: action
+
+  view
+    column
+      if false
+        DeadCard(art=dead_url)
+      button press=close
+        text "Close"
+
+component DeadCard
+  props
+    art: string
+
+  view
+    image art width=120 height=120
+
+component PreviewCard
+  props
+    art: string
+
+  view
+    image art width=120 height=120
+
+preview "Only Preview"
+  PreviewCard(art="")
+"#;
+    let files = [("main.pr", preview_dead)];
+    let program = check_in(&files, &[], &[], "main").unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let built = primer_compile::emit_for_host(&program, &files, &HEADER)
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let unused: Vec<&str> = built.unused_media_resources.iter().map(|u| u.resource.as_str()).collect();
+    assert_eq!(
+        unused,
+        vec!["preview_only", "dead_branch"],
+        "preview-only and dead `if false` media must remain unused: {:#?}",
+        built.unused_media_resources
+    );
+
+    // 2. Library-file parity: when a `source server` file is marked as an external
+    //    library (`is_library() == true`), an app's own root `resource hero = kit_hero()`
+    //    must still be reported in BOTH `unused_media_resources` and `warnings`
+    //    (anchored at `main`), while a `send server` step inside a library file is
+    //    skipped by BOTH `unused_media_resources` and `warnings` (exact parity!).
+    let lib_media = r#"use picture, Picture from "nuxie/media"
+
+source server kit_hero(): Picture
+  let still = picture(model="nano-banana-2", prompt="external kit hero")
+  still
+
+send server lib_send(note: string): Picture
+  let lib_tpl = picture(model="nano-banana-2", prompt="library send template")
+  let made = picture(model="nano-banana-2", prompt=note)
+  made
+"#;
+    let app_unwired = r#"use kit_hero, lib_send from "kit_media"
+use Picture from "nuxie/media"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  resource hero = kit_hero()
+  mutation sent: Picture
+  state note: string = "hi"
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  action trigger_send
+    send sent = lib_send(note=note)
+
+  action leave
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Home(run_send=trigger_send, close=leave)
+
+component Home
+  props
+    run_send: action
+    close: action
+
+  view
+    column
+      button press=run_send
+        text "Send"
+      button press=close
+        text "Close"
+"#;
+    let app_files = [("main.pr", app_unwired), ("kit_media.pr", lib_media)];
+    let mut lib_prog = check_in(&app_files, &[], &[], "main")
+        .unwrap_or_else(|r| panic!("{}", r.text(&app_files)));
+    // Mark `kit_media` as an external library file to exercise `SourceFile::is_library()`
+    // parity across both root `resource` (`owner_read = Some`) and `send server` (`owner_read = None`).
+    let kit_file = lib_prog
+        .files
+        .iter_mut()
+        .find(|f| f.path == "kit_media")
+        .expect("kit_media file");
+    kit_file.external = true;
+    let lib_built = primer_compile::emit_for_host(&lib_prog, &app_files, &HEADER)
+        .unwrap_or_else(|r| panic!("{}", r.text(&app_files)));
+    assert_eq!(
+        lib_built.unused_media_resources.len(),
+        1,
+        "root resource `hero` must be reported and library-only `lib_send/lib_tpl` must be skipped: {:#?}",
+        lib_built.unused_media_resources
+    );
+    assert_eq!(lib_built.unused_media_resources[0].file, "main");
+    assert_eq!(lib_built.unused_media_resources[0].resource, "hero");
+    let lib_warnings: Vec<&Warning> = lib_built
+        .warnings
+        .warnings
+        .iter()
+        .filter(|w| w.id == "media.unused_resource")
+        .collect();
+    assert_eq!(
+        lib_warnings.len(),
+        lib_built.unused_media_resources.len(),
+        "unused_media_resources and media.unused_resource warnings must have exact parity: warnings={:#?}, unused={:#?}",
+        lib_warnings,
+        lib_built.unused_media_resources
+    );
+    assert_eq!(lib_warnings[0].file, "main");
+}

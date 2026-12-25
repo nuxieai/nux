@@ -2286,3 +2286,117 @@ component MountedCalligraphy
     assert_eq!(ej["answers"][0]["kind"], "warning");
     assert_eq!(ej["answers"][0]["id"], "unused.component");
 }
+
+#[test]
+fn check_strict_media_shader_duplicate_blob_keeps_standin_and_resolved_parity() {
+    let png_bytes = |width: u32, height: u32, tag: u8| -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(13u32.to_be_bytes());
+        bytes.extend(b"IHDR");
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0]);
+        bytes.extend([tag; 16]);
+        bytes
+    };
+
+    let dir = TempDir::new("shader-dup-blob-unused");
+    dir.write("nux.toml", "[app]\nplatform = \"nuxie\"\n");
+    dir.write(
+        "shaders/quad.wgsl",
+        r#"@group(1) @binding(1) var tex: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+  return vec4<f32>(textureSample(tex, tex_sampler, in.uv).rgb, 1.0);
+}
+"#,
+    );
+    dir.write(
+        "main.pr",
+        r#"use picture from "nuxie/media"
+use shader from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource used_tex = picture(model="nano-banana-2", prompt="active shader texture")
+  resource unused_dup = picture(model="nano-banana-2", prompt="unused shader texture sharing same blob")
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home(tex=used_tex.address)
+
+component Home
+  props
+    tex: string
+
+  view
+    column id="home"
+      shader "shaders/quad.wgsl" id="quad" width=240 height=240 tex=tex
+"#,
+    );
+    let folder = dir.path.to_str().unwrap();
+
+    // 1. Before `media.lock` (stand-in mode): `used_tex` is used, `unused_dup` is unused.
+    let (standin_code, standin_json) = call(&["check", folder, "--json"]);
+    assert_eq!(standin_code, CLEAN, "stand-in check must pass:\n{standin_json}");
+    let standin: serde_json::Value = serde_json::from_str(&standin_json).unwrap();
+    let standin_unused = standin["unused_media_resources"].as_array().expect("unused_media_resources");
+    assert_eq!(standin_unused.len(), 1, "stand-in should report only unused_dup: {standin_json}");
+    assert_eq!(standin_unused[0]["resource"], "unused_dup");
+
+    // 2. Resolve BOTH steps in `media.lock` to the EXACT SAME content-addressed PNG blob!
+    let shared_bytes = png_bytes(128, 128, 0x77);
+    let shared_hash = nux_bundle_verify::sha256_hex(&shared_bytes);
+    let rel = format!(".nuxie/media/{shared_hash}.png");
+    let full = dir.path.join(&rel);
+    fs::create_dir_all(full.parent().unwrap()).unwrap();
+    fs::write(&full, &shared_bytes).unwrap();
+    let chosen = format!("sha256:{shared_hash}");
+
+    let steps = standin["media_steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    let mut entries = serde_json::Map::new();
+    for step in steps {
+        let recipe = step["recipe"].as_str().unwrap();
+        entries.insert(
+            recipe.to_owned(),
+            serde_json::json!({
+                "chosen": chosen,
+                "made": [chosen],
+                "contentType": "image/png",
+            }),
+        );
+    }
+    dir.write(
+        "media.lock",
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "nuxie.media-lock.v1",
+            "entries": entries,
+        }))
+        .unwrap(),
+    );
+
+    // 3. Resolved `--strict-media --json`: MUST STILL detect `unused_dup` as unused
+    //    and fail exit 1 (zero false-pass from matching shared blob `.address`!).
+    let (strict_code, strict_json) = call(&["check", folder, "--strict-media", "--json"]);
+    assert_eq!(
+        strict_code, REFUSED,
+        "resolved duplicate-blob unused shader media must still fail --strict-media:\n{strict_json}"
+    );
+    let strict: serde_json::Value = serde_json::from_str(&strict_json).unwrap();
+    assert_eq!(strict["missing_media"].as_array().unwrap().len(), 0, "{strict_json}");
+    let resolved_unused = strict["unused_media_resources"].as_array().expect("unused_media_resources");
+    assert_eq!(resolved_unused.len(), 1, "resolved parity must still flag unused_dup: {strict_json}");
+    assert_eq!(resolved_unused[0]["resource"], "unused_dup");
+}

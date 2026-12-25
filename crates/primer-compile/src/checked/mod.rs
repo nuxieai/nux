@@ -200,9 +200,11 @@ pub struct Checked {
     pub matched: Vec<Option<Expr>>,
     /// Publish-time media steps discovered by compiling the folder.
     pub media_steps: Vec<crate::media::MediaStep>,
-    /// Source `(file, span)` for each entry in [`Self::media_steps`], kept 1:1
-    /// in lockstep so warnings point to the exact media maker call.
-    pub(crate) media_step_places: Vec<(FileId, Span)>,
+    /// Source `(file, span, root_read_idx)` for each entry in [`Self::media_steps`],
+    /// kept 1:1 in lockstep so warnings point to the exact media maker call and
+    /// know whether a step belongs to a root `resource` (`Some(read_idx)`) or a
+    /// `send server` body (`None`).
+    pub(crate) media_step_places: Vec<(FileId, Span, Option<usize>)>,
     /// Indices into [`Self::media_steps`] that are transitively referenced by
     /// reachable production views, shaders, canvases, or 3D scenes.
     pub used_media_steps: std::collections::BTreeSet<usize>,
