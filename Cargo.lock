@@ -1000,6 +1000,7 @@ dependencies = [
  "nux-render-api",
  "nux-scene-driver",
  "nux-standalone-harness",
+ "primer-codemod",
  "primer-compile",
  "primer-folder",
  "primer-plan",
@@ -1490,6 +1491,14 @@ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "primer-codemod"
+version = "0.17.0"
+dependencies = [
+ "primer-compile",
+ "primer-plan",
 ]
 
 [[package]]
