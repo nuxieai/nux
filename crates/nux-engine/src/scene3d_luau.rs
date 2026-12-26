@@ -3507,6 +3507,8 @@ fn entity_clip_duration(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     push_val(ctx, Value::Number(f64::from(dur)))
 }
 
+const MAX_SCENE3D_MORPH_NAME_BYTES: usize = 256;
+
 fn entity_set_morph_weight(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     let state = host_state(ctx)?;
     let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
@@ -3532,7 +3534,7 @@ fn entity_set_morph_weight(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
         }
         nux_model3d::MorphWeightOverride::Index(idx, weight)
     } else if let Some(name) = arg1_name {
-        if name.is_empty() || name.len() > 256 {
+        if name.is_empty() || name.len() > MAX_SCENE3D_MORPH_NAME_BYTES {
             return Ok(0);
         }
         nux_model3d::MorphWeightOverride::Named(name, weight)
@@ -4319,7 +4321,12 @@ fn model_asset_op(ctx: &mut HostCtx<'_>, op: u8) -> Result<usize, HostError> {
                             .map(|(i, c)| c.name.clone().unwrap_or_else(|| format!("clip_{i}")))
                             .collect(),
                         1 => a.model.bone_names(),
-                        _ => a.model.morph_target_names(),
+                        _ => a
+                            .model
+                            .morph_target_names()
+                            .into_iter()
+                            .filter(|n| n.len() <= MAX_SCENE3D_MORPH_NAME_BYTES)
+                            .collect(),
                     })
                 })
                 .unwrap_or_default();

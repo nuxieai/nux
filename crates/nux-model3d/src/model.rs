@@ -549,9 +549,58 @@ impl Model {
             .position(|node| node.name.as_deref() == Some(name))
     }
 
+    /// Returns all unique joint node indices referenced across the model's skins
+    /// in deterministic `skin.joints` encounter order (including unnamed and
+    /// duplicate-named joints, unlike [`Model::bone_names`] which only lists
+    /// unique authored joint names).
+    pub fn unique_joint_nodes(&self) -> Vec<usize> {
+        if self.skins.is_empty() {
+            return Vec::new();
+        }
+        let node_count = self.nodes.len();
+        let mut joints = Vec::new();
+        if node_count <= 256 {
+            let mut seen = [0u64; 4];
+            for skin in &self.skins {
+                for &joint_idx in &skin.joints {
+                    if joint_idx >= node_count {
+                        continue;
+                    }
+                    let word = joint_idx >> 6;
+                    let bit = 1u64 << (joint_idx & 63);
+                    if let Some(slot) = seen.get_mut(word) {
+                        if (*slot & bit) != 0 {
+                            continue;
+                        }
+                        *slot |= bit;
+                    }
+                    joints.push(joint_idx);
+                }
+            }
+            return joints;
+        }
+        let mut seen = vec![false; node_count];
+        for skin in &self.skins {
+            for &joint_idx in &skin.joints {
+                let Some(flag) = seen.get_mut(joint_idx) else {
+                    continue;
+                };
+                if *flag {
+                    continue;
+                }
+                *flag = true;
+                joints.push(joint_idx);
+            }
+        }
+        joints
+    }
+
     /// Resolves the `index`-th unique joint node index across the model's skins
-    /// in deterministic encounter order (matching [`Model::bone_names`]).
-    /// Returns `None` when the model has no skins or `index` is out of bounds.
+    /// in deterministic `skin.joints` encounter order (matching
+    /// [`Model::unique_joint_nodes`]; numeric indices cover all skin joints
+    /// including unnamed or duplicate-named joints, independent of
+    /// [`Model::bone_names`]). Returns `None` when the model has no skins or
+    /// `index` is out of bounds.
     pub fn joint_node_at(&self, index: usize) -> Option<usize> {
         if self.skins.is_empty() {
             return None;
