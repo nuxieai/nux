@@ -642,7 +642,8 @@ impl VideoTable {
 
     /// Apply any commands queued by Luau `Input<Video>` scripts onto their hidden [`VideoEntry`]s
     /// and refresh each bridge's snapshot.
-    pub fn flush_script_video_commands(&mut self) {
+    pub fn flush_script_video_commands(&mut self) -> bool {
+        let mut flushed_any = false;
         let ids: Vec<VideoId> = self
             .videos
             .iter()
@@ -659,6 +660,9 @@ impl VideoTable {
                 let mut b = bridge.borrow_mut();
                 std::mem::take(&mut b.pending_commands)
             };
+            if !cmds.is_empty() {
+                flushed_any = true;
+            }
             for cmd in cmds {
                 match cmd {
                     ScriptVideoCommand::Play => {
@@ -715,6 +719,7 @@ impl VideoTable {
                 Self::sync_entry_to_bridge(v, &bridge, poster);
             }
         }
+        flushed_any
     }
 
     #[inline]

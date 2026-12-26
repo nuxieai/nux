@@ -1905,6 +1905,7 @@ impl EnginePlayer {
                     .motion
                     .writes_emitted
                     .saturating_add(settle.advance.motion.writes_emitted);
+                total_advance.video = settle.advance.video;
                 total_advance.script.scripts_advanced = total_advance
                     .script
                     .scripts_advanced
@@ -3992,6 +3993,9 @@ mod tests {
         emit_event_on_advance: Option<String>,
         emit_every_advance: bool,
         emitted_once: bool,
+        has_advance_probes: usize,
+        play_video_on_stage: Option<f64>,
+        video_bridge: Option<std::rc::Rc<std::cell::RefCell<crate::video::ScriptVideoBridge>>>,
     }
 
     struct MockCanvasInstance {
@@ -4014,6 +4018,13 @@ mod tests {
             _template: Option<crate::script::ScriptArtboardTemplate>,
         ) {
         }
+        fn set_video(
+            &mut self,
+            _name: &str,
+            video: Option<std::rc::Rc<std::cell::RefCell<crate::video::ScriptVideoBridge>>>,
+        ) {
+            self.state.borrow_mut().video_bridge = video;
+        }
         fn init(&mut self) -> Result<bool, crate::script::ScriptError> {
             // Simulate a canvas whose derived geometry/layout starts unpopulated
             // after `init()` and is reconciled in `advance(self, dt)`.
@@ -4024,6 +4035,15 @@ mod tests {
             let mut st = self.state.borrow_mut();
             st.advance_dts.push(dt);
             st.derived_stage = st.input_stage;
+            if let Some(target_stage) = st.play_video_on_stage
+                && (st.derived_stage - target_stage).abs() < 1e-6
+                && let Some(bridge) = st.video_bridge.as_ref()
+            {
+                bridge
+                    .borrow_mut()
+                    .pending_commands
+                    .push(crate::video::ScriptVideoCommand::Play);
+            }
             if let Some(ev_name) = st.emit_event_on_advance.clone()
                 && (st.emit_every_advance || !st.emitted_once)
             {
@@ -4036,6 +4056,7 @@ mod tests {
             Ok(st.keep_going)
         }
         fn has_advance_handler(&self) -> bool {
+            self.state.borrow_mut().has_advance_probes += 1;
             true
         }
         fn drain_emitted_events(&mut self) -> Vec<(String, crate::scene3d::ScriptEventPayload)> {
@@ -4563,6 +4584,270 @@ mod tests {
         assert!(
             ping_state.borrow().advance_dts.iter().all(|&dt| dt == 0.0),
             "all settle advances must run at dt=0.0"
+        );
+    }
+
+    #[test]
+    fn canvas_settle_dirty_skips_clean_and_sleeping_advance_handler_probes() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::rc::Rc;
+
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            TYPE_SCRIPT_INPUT_NUMBER, TYPE_SCRIPTED_DRAWABLE,
+        };
+
+        let mutated_state = Rc::new(RefCell::new(MockCanvasState {
+            keep_going: false,
+            ..MockCanvasState::default()
+        }));
+        let clean_state = Rc::new(RefCell::new(MockCanvasState {
+            keep_going: true,
+            ..MockCanvasState::default()
+        }));
+        let sleeping_state = Rc::new(RefCell::new(MockCanvasState {
+            keep_going: false,
+            ..MockCanvasState::default()
+        }));
+        let mut states = HashMap::new();
+        states.insert("mutated.luau".to_owned(), Rc::clone(&mutated_state));
+        states.insert("clean.luau".to_owned(), Rc::clone(&clean_state));
+        states.insert("sleeping.luau".to_owned(), Rc::clone(&sleeping_state));
+
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        file.register_script("mutated.luau", vec![0]);
+        file.register_script("clean.luau", vec![0]);
+        file.register_script("sleeping.luau", vec![0]);
+        let mut player = file
+            .instantiate_with_script_backend(0, Some(Box::new(MockCanvasBackend { states })))
+            .expect("instantiate");
+
+        #[derive(Clone, Copy)]
+        enum StepMode {
+            Init,
+            MutateOnlyFirst,
+            Idle,
+        }
+        let mode = Rc::new(Cell::new(StepMode::Init));
+
+        struct ProbeDriver(Rc<Cell<StepMode>>);
+        impl EngineDriver for ProbeDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if round.index > 0 {
+                    return Ok(());
+                }
+                match self.0.replace(StepMode::Idle) {
+                    StepMode::Init => {
+                        let mut b = NxcbBuilder::new();
+                        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                            .create(11, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(10)), None)
+                            .set_asset(
+                                ObjectRef::Id(11),
+                                PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                                "mutated.luau",
+                            )
+                            .create(12, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(11)), None)
+                            .set_text(ObjectRef::Id(12), PROP_COMPONENT_NAME, "stage")
+                            .set_number(ObjectRef::Id(12), PROP_CUSTOM_NUMBER_VALUE, 1.0)
+                            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                            .create(21, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(20)), None)
+                            .set_asset(
+                                ObjectRef::Id(21),
+                                PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                                "clean.luau",
+                            )
+                            .create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                            .create(31, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(30)), None)
+                            .set_asset(
+                                ObjectRef::Id(31),
+                                PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                                "sleeping.luau",
+                            )
+                            .create(32, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(31)), None)
+                            .set_text(ObjectRef::Id(32), PROP_COMPONENT_NAME, "stage")
+                            .set_number(ObjectRef::Id(32), PROP_CUSTOM_NUMBER_VALUE, 1.0)
+                            .sleep(true, &[ObjectRef::Id(30)]);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    StepMode::MutateOnlyFirst => {
+                        let mut b = NxcbBuilder::new();
+                        b.set_number(ObjectRef::Id(12), PROP_CUSTOM_NUMBER_VALUE, 2.0);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    StepMode::Idle => {}
+                }
+                Ok(())
+            }
+        }
+
+        player.set_driver(Some(Box::new(ProbeDriver(Rc::clone(&mode)))));
+        let s0 = player.step(&EngineStepInput::default()).expect("frame 0");
+        assert!(s0.owes_time);
+        assert_eq!(mutated_state.borrow().advance_dts, vec![0.0]);
+        assert_eq!(clean_state.borrow().advance_dts, vec![0.0]);
+        assert!(sleeping_state.borrow().advance_dts.is_empty());
+
+        // Reset probe counters and settle ONLY `mutated` during a driver settle round:
+        // clean and sleeping siblings must NOT have `has_advance_handler()` queried at all!
+        clean_state.borrow_mut().has_advance_probes = 0;
+        sleeping_state.borrow_mut().has_advance_probes = 0;
+        mode.set(StepMode::MutateOnlyFirst);
+        let s1 = player.step_settle().expect("settle dirty only");
+        assert!(s1.owes_time, "clean animating sibling retains last_owes_time");
+        assert_eq!(s1.advance.script.scripts_advanced, 1);
+        assert_eq!(mutated_state.borrow().derived_stage, 2.0);
+        assert_eq!(
+            clean_state.borrow().has_advance_probes,
+            0,
+            "clean sibling must not have has_advance_handler() queried during settle_dirty"
+        );
+        assert_eq!(
+            sleeping_state.borrow().has_advance_probes,
+            0,
+            "sleeping sibling must not have has_advance_handler() queried during settle_dirty"
+        );
+    }
+
+    #[test]
+    fn canvas_settle_dirty_video_play_refreshes_video_owes_time() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::rc::Rc;
+
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, PROP_SCRIPT_INPUT_VIDEO_ASSET_ID,
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID, TYPE_SCRIPT_INPUT_NUMBER, TYPE_SCRIPT_INPUT_VIDEO,
+            TYPE_SCRIPTED_DRAWABLE,
+        };
+        use crate::video::{VideoAssetEntry, VideoPlaybackState};
+
+        let canvas_state = Rc::new(RefCell::new(MockCanvasState {
+            keep_going: false,
+            play_video_on_stage: Some(2.0),
+            ..MockCanvasState::default()
+        }));
+        let mut states = HashMap::new();
+        states.insert("vid_player.luau".to_owned(), Rc::clone(&canvas_state));
+
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        file.register_script("vid_player.luau", vec![0]);
+        file.register_video(
+            "clip.mp4",
+            VideoAssetEntry {
+                asset_id: u32::MAX,
+                source_key: "clip.mp4".to_owned(),
+                content_type: "video/mp4".to_owned(),
+                duration: 5.0,
+                width: 128.0,
+                height: 72.0,
+                encoded_bytes: Some(b"ftypmp42".to_vec()),
+            },
+        );
+        let mut player = file
+            .instantiate_with_script_backend(0, Some(Box::new(MockCanvasBackend { states })))
+            .expect("instantiate");
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Init,
+            TriggerPlay,
+            Idle,
+        }
+        let mode = Rc::new(Cell::new(Mode::Init));
+
+        struct VideoPlayDriver(Rc<Cell<Mode>>);
+        impl EngineDriver for VideoPlayDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if round.index > 0 {
+                    return Ok(());
+                }
+                match self.0.replace(Mode::Idle) {
+                    Mode::Init => {
+                        let mut b = NxcbBuilder::new();
+                        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                            .create(11, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(10)), None)
+                            .set_asset(
+                                ObjectRef::Id(11),
+                                PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                                "vid_player.luau",
+                            )
+                            .create(12, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(11)), None)
+                            .set_text(ObjectRef::Id(12), PROP_COMPONENT_NAME, "stage")
+                            .set_number(ObjectRef::Id(12), PROP_CUSTOM_NUMBER_VALUE, 1.0)
+                            .create(13, TYPE_SCRIPT_INPUT_VIDEO, Some(ObjectRef::Id(11)), None)
+                            .set_text(ObjectRef::Id(13), PROP_COMPONENT_NAME, "clip")
+                            .set_asset(
+                                ObjectRef::Id(13),
+                                PROP_SCRIPT_INPUT_VIDEO_ASSET_ID,
+                                "clip.mp4",
+                            );
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    Mode::TriggerPlay => {
+                        let mut b = NxcbBuilder::new();
+                        b.set_number(ObjectRef::Id(12), PROP_CUSTOM_NUMBER_VALUE, 2.0);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    Mode::Idle => {}
+                }
+                Ok(())
+            }
+        }
+
+        player.set_driver(Some(Box::new(VideoPlayDriver(Rc::clone(&mode)))));
+
+        // Mount canvas + hidden video, then simulate host decoder reporting Ready (paused).
+        let s0 = player.step(&EngineStepInput::default()).expect("init");
+        assert!(!s0.owes_time);
+        let vid = player
+            .scene
+            .videos
+            .live_videos()
+            .next()
+            .expect("hidden video")
+            .0;
+        player
+            .scene
+            .videos
+            .step_host_observation(vid, 1, 0, 5.0)
+            .expect("host ready");
+        assert_eq!(
+            player.scene.videos.video(vid).expect("video").state,
+            VideoPlaybackState::Ready
+        );
+
+        // Driver mutates stage -> 2.0; settle_dirty calls advance(0.0) which queues `video:play()`
+        // and returns `false` (canvas itself is idle). Flushing script video commands must refresh
+        // `video.owes_time` so the player schedules playback frames!
+        mode.set(Mode::TriggerPlay);
+        let s_play = player.step_settle().expect("trigger video play during settle");
+        assert_eq!(s_play.advance.script.scripts_advanced, 1);
+        assert!(!s_play.advance.script.owes_time);
+        assert_eq!(s_play.advance.video.playing_videos, 1);
+        assert!(
+            s_play.advance.video.owes_time && s_play.owes_time,
+            "video:play() issued during dirty canvas settle must refresh video.owes_time"
+        );
+        assert_eq!(
+            player.scene.videos.video(vid).expect("video").state,
+            VideoPlaybackState::Playing
         );
     }
 }
