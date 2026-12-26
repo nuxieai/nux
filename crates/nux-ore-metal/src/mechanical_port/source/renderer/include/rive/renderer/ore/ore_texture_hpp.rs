@@ -36,6 +36,7 @@ pub trait TextureApi {
     fn numMipmaps(&self) -> u32;
     fn sampleCount(&self) -> u32;
     fn isRenderTarget(&self) -> bool;
+    fn isTransient(&self) -> bool;
     fn arrayLayers(&self) -> u32 {
         match self.r#type() {
             TextureType::cube => 6,
@@ -107,6 +108,7 @@ pub fn normalizeTextureUpload<'a, T: TextureApi + ?Sized>(
             numMipmaps: texture.numMipmaps(),
             sampleCount: texture.sampleCount(),
             renderTarget: texture.isRenderTarget(),
+            transient: texture.isTransient(),
             label: None,
         },
         data,
@@ -119,6 +121,9 @@ pub fn normalizeTextureUploadForDesc<'a>(
 ) -> Result<TextureDataDesc<'a>, TextureUploadError> {
     let mut data = *data;
     let fail = |message| TextureUploadError::Validation(message);
+    if texture.transient {
+        return Err(fail("upload: transient textures cannot be uploaded".into()));
+    }
     if data.data.is_none() {
         return Err(fail("upload: data is null".into()));
     }
@@ -242,6 +247,7 @@ pub struct TextureMembers {
     pub(crate) m_numMipmaps: u32,
     // uint32_t m_sampleCount;
     pub(crate) m_sampleCount: u32,
+    pub(crate) m_transient: bool,
     // };
 }
 
@@ -336,6 +342,10 @@ impl Texture {
         self.m_renderTarget
     }
 
+    pub fn isTransient(&self) -> bool {
+        self.m_transient
+    }
+
     // virtual void upload(const TextureDataDesc& data) = 0;
     // `TextureApi` above retains this pure-virtual dispatch surface.
 
@@ -373,6 +383,7 @@ impl Texture {
                 m_renderTarget: desc.renderTarget,
                 m_numMipmaps: desc.numMipmaps,
                 m_sampleCount: desc.sampleCount,
+                m_transient: desc.transient,
             }),
         }
     }
@@ -621,6 +632,7 @@ mod tests {
             format: TextureFormat::rgba16float,
             r#type: TextureType::texture3D,
             renderTarget: true,
+            transient: false,
             numMipmaps: 5,
             sampleCount: 4,
             label: Some("texture"),

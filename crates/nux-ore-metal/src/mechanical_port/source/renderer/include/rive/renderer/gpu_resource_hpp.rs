@@ -642,6 +642,7 @@ pub(crate) struct TextureInfo {
     numMipmaps: u32,
     sampleCount: u32,
     renderTarget: bool,
+    transient: bool,
 }
 
 type DestroyResource = unsafe fn(NonNull<GPUResource>);
@@ -758,6 +759,7 @@ unsafe fn texture_info<T: GpuResourcePayload + TextureApi>(
         numMipmaps: payload.numMipmaps(),
         sampleCount: payload.sampleCount(),
         renderTarget: payload.isRenderTarget(),
+        transient: payload.isTransient(),
     }
 }
 
@@ -1199,6 +1201,10 @@ impl AnyResourceHandle {
 
     pub fn isRenderTarget(&self) -> Option<bool> {
         self.textureInfo().map(|info| info.renderTarget)
+    }
+
+    pub fn isTransient(&self) -> Option<bool> {
+        self.textureInfo().map(|info| info.transient)
     }
 
     pub fn update(&self, data: &[u8], size: u32, offset: u32) -> Result<(), BufferUpdateError> {
@@ -1927,6 +1933,10 @@ mod tests {
 
             fn isRenderTarget(&self) -> bool {
                 true
+            }
+
+            fn isTransient(&self) -> bool {
+                false
             }
 
             fn uploadImpl(&self, _data: &TextureDataDesc<'_>) -> Result<(), TextureUploadError> {

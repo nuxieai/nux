@@ -297,6 +297,7 @@ mod tests {
             format: TextureFormat::rgba8unorm,
             r#type: texture_type,
             renderTarget: false,
+            transient: false,
             numMipmaps: 1,
             sampleCount: 1,
             label: None,

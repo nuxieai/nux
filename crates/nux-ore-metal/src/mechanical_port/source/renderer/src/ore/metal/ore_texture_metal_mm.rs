@@ -23,7 +23,7 @@ use core::ffi::c_void;
 use std::ptr::NonNull;
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-use objc2_metal::{MTLOrigin, MTLRegion, MTLSize, MTLTexture};
+use objc2_metal::{MTLOrigin, MTLRegion, MTLResource, MTLSize, MTLTexture};
 
 // namespace rive::ore
 
@@ -41,6 +41,13 @@ impl TextureMetal {
             .m_mtlTexture
             .as_ref()
             .ok_or(TextureUploadError::MissingNativeTexture)?;
+        if self.base.isTransient()
+            || texture.storageMode() == objc2_metal::MTLStorageMode::Memoryless
+        {
+            return Err(TextureUploadError::Validation(
+                "upload: transient/memoryless textures cannot be uploaded".into(),
+            ));
+        }
         let bytes = data.data.ok_or(TextureUploadError::NullData)?;
         if bytes.is_empty() {
             return Err(TextureUploadError::EmptyData);
@@ -144,6 +151,10 @@ impl TextureApi for TextureMetal {
 
     fn isRenderTarget(&self) -> bool {
         self.base.isRenderTarget()
+    }
+
+    fn isTransient(&self) -> bool {
+        self.base.isTransient()
     }
 
     fn uploadImpl(&self, data: &TextureDataDesc<'_>) -> Result<(), TextureUploadError> {

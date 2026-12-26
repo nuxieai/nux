@@ -53,7 +53,7 @@ pub fn recordMakeTexture(
         format: desc.format,
         r#type: desc.r#type,
         renderTarget: desc.renderTarget,
-        pad: [0; 1],
+        transient: desc.transient,
     };
     cb.append(
         CommandType::makeTexture,

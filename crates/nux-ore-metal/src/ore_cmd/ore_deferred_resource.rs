@@ -295,6 +295,9 @@ impl TextureApi for DeferredTexture {
     fn isRenderTarget(&self) -> bool {
         self.base.isRenderTarget()
     }
+    fn isTransient(&self) -> bool {
+        self.base.isTransient()
+    }
     fn uploadImpl(&self, data: &TextureDataDesc<'_>) -> Result<(), TextureUploadError> {
         self.deferred
             .withStream(|s| recordTextureUpload(s, self.clientHandle(), data));

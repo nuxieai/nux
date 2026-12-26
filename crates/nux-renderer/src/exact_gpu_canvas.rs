@@ -441,6 +441,7 @@ impl RetainedTexture {
                     format: texture_format(&binding.format)?,
                     r#type: texture_type(&binding.texture_type)?,
                     renderTarget: binding.render_target,
+                    transient: false,
                     numMipmaps: binding.mip_level_count,
                     sampleCount: binding.sample_count,
                     label: Some("authored GPU-canvas texture"),

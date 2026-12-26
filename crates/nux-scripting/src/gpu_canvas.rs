@@ -807,6 +807,7 @@ fn gpu_texture_upload(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
             format: ore::texture_format_for_host(&texture.format)?,
             r#type: ore::texture_type_for_host(&texture.texture_type)?,
             renderTarget: texture.render_target,
+            transient: false,
             numMipmaps: texture.mip_level_count,
             sampleCount: texture.sample_count,
             label: None,

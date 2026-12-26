@@ -38,7 +38,8 @@ use crate::model3d_runner::{
     UploadedModelAsset, build_color_depth_pass_desc, decode_builtin_verified_artifact,
     ensure_default_pbr_fallbacks, ensure_depth_target, ensure_depth_target_msaa,
     ensure_msaa_color_target, estimate_model_asset_gpu_bytes, make_model3d_sampler,
-    ore_confirmed_max_samples, pbr_vertex_attributes, resolve_pbr_texture, resolve_pbr_texture_set,
+    ore_confirmed_max_samples, ore_supports_memoryless_render_targets, pbr_vertex_attributes,
+    resolve_pbr_texture, resolve_pbr_texture_set,
     shared_model3d_cache_limit, upload_model_asset_slices, upload_rgba_texture_with_mipmaps,
 };
 use crate::nxif::ShaderInterface;
@@ -276,22 +277,47 @@ pub fn estimate_scene3d_target_bytes_with_samples(
     directional_shadow: bool,
     sample_count: u32,
 ) -> u64 {
+    estimate_scene3d_resident_target_bytes(width, height, directional_shadow, sample_count, false)
+}
+
+/// Estimates resident GPU memory for `<scene3d>` render targets.
+///
+/// When `memoryless_transient` is `true` (Apple TBDR GPUs reporting
+/// `Features::memorylessRenderTargets`), the single-pass main `msaa_color` and
+/// `depth` attachments reside solely in tile memory (`MTLStorageMode::Memoryless`,
+/// 0 bytes resident RAM), so only the resolved single-sample RGBA8 color canvas
+/// (`4 B/px`) plus any resident directional shadow map targets (`8 MiB`) are
+/// charged against [`MAX_SCENE3D_AGGREGATE_GPU_BYTES`].
+pub fn estimate_scene3d_resident_target_bytes(
+    width: u32,
+    height: u32,
+    directional_shadow: bool,
+    sample_count: u32,
+    memoryless_transient: bool,
+) -> u64 {
     let samples = u64::from(sample_count.max(1));
     let px = u64::from(width.min(MAX_SCENE3D_TARGET_DIMENSION))
         .saturating_mul(u64::from(height.min(MAX_SCENE3D_TARGET_DIMENSION)));
-    // Single-sample resolved RGBA8 color (4 bytes/px) + optional MSAA RGBA8 color
-    // (4*samples bytes/px when samples > 1) + D32F depth (4*samples bytes/px).
-    let color_bytes = if samples > 1 {
-        px.saturating_mul(4u64.saturating_mul(samples.saturating_add(1)))
-    } else {
+    // Single-sample resolved RGBA8 color canvas is always resident (4 bytes/px).
+    // Main-pass MSAA color (4*samples B/px when samples > 1) and D32F depth
+    // (4*samples B/px) consume resident RAM only when the backend does not
+    // support memoryless transient render targets.
+    let main_bytes = if memoryless_transient {
         px.saturating_mul(4)
+    } else {
+        let color_bytes = if samples > 1 {
+            px.saturating_mul(4u64.saturating_mul(samples.saturating_add(1)))
+        } else {
+            px.saturating_mul(4)
+        };
+        let depth_bytes = px.saturating_mul(4u64.saturating_mul(samples));
+        color_bytes.saturating_add(depth_bytes)
     };
-    let depth_bytes = px.saturating_mul(4u64.saturating_mul(samples));
-    let main_bytes = color_bytes.saturating_add(depth_bytes);
     let shadow_bytes = if directional_shadow {
         let spx =
             u64::from(SCENE3D_SHADOW_MAP_SIZE).saturating_mul(u64::from(SCENE3D_SHADOW_MAP_SIZE));
         // Shadow RGBA8 depth-pack color (4 bytes) + D32F depth (4 bytes) = 8 bytes/px.
+        // Both stay resident Private targets (shadow_color is sampled in Pass 1).
         spx.saturating_mul(8)
     } else {
         0
@@ -301,17 +327,19 @@ pub fn estimate_scene3d_target_bytes_with_samples(
 
 fn select_scene3d_sample_count(
     max_samples: u32,
+    memoryless_transient: bool,
     width: u32,
     height: u32,
     directional_shadow: bool,
     reserved_non_target_bytes: u64,
 ) -> u32 {
     if max_samples >= SCENE3D_MSAA_SAMPLES {
-        let target_bytes_msaa = estimate_scene3d_target_bytes_with_samples(
+        let target_bytes_msaa = estimate_scene3d_resident_target_bytes(
             width,
             height,
             directional_shadow,
             SCENE3D_MSAA_SAMPLES,
+            memoryless_transient,
         );
         if target_bytes_msaa.saturating_add(reserved_non_target_bytes)
             <= MAX_SCENE3D_AGGREGATE_GPU_BYTES
@@ -528,6 +556,7 @@ pub struct Scene3dSurfaceState {
     cached_instance_vbs: CompactU64HashMap<u64, (AnyResourceHandle, u32, u64)>,
     last_sample_count: Option<u32>,
     last_confirmed_max_samples: Option<u32>,
+    last_memoryless_targets: Option<bool>,
 }
 
 impl Scene3dSurfaceState {
@@ -545,6 +574,12 @@ impl Scene3dSurfaceState {
     /// most recent GPU pass completed on this surface.
     pub fn last_confirmed_max_samples(&self) -> Option<u32> {
         self.last_confirmed_max_samples
+    }
+
+    /// Returns whether the ORE device reported `memorylessRenderTargets` when
+    /// the most recent GPU pass completed on this surface.
+    pub fn last_memoryless_targets(&self) -> Option<bool> {
+        self.last_memoryless_targets
     }
 
     /// Evicts a single retained procedural mesh buffer pair from this surface.
@@ -581,6 +616,7 @@ impl Scene3dSurfaceState {
         self.cached_instance_vbs.clear();
         self.last_sample_count = None;
         self.last_confirmed_max_samples = None;
+        self.last_memoryless_targets = None;
     }
 }
 
@@ -692,6 +728,15 @@ impl Scene3dGpuCache {
         ore_confirmed_max_samples(&*ore.borrow())
     }
 
+    /// Returns whether the active ORE device supports tile-memory-only
+    /// (`MTLStorageMode::Memoryless`) transient render-target attachments.
+    pub fn supports_memoryless_targets(&self, factory: &mut dyn Factory) -> bool {
+        let Some(ore) = factory.ore() else {
+            return false;
+        };
+        ore_supports_memoryless_render_targets(&*ore.borrow())
+    }
+
     /// Selects the MSAA sample count (`4` or `1`) for `(width, height, directional_shadow)`
     /// given `reserved_non_target_bytes`, respecting both confirmed device capabilities
     /// and the 64 MiB per-scene GPU budget.
@@ -704,10 +749,12 @@ impl Scene3dGpuCache {
         reserved_non_target_bytes: u64,
     ) -> u32 {
         let max_samples = self.confirmed_max_samples(factory);
+        let memoryless_targets = self.supports_memoryless_targets(factory);
         let w = width.min(MAX_SCENE3D_TARGET_DIMENSION);
         let h = height.min(MAX_SCENE3D_TARGET_DIMENSION);
         select_scene3d_sample_count(
             max_samples,
+            memoryless_targets,
             w,
             h,
             directional_shadow,
@@ -1053,7 +1100,13 @@ impl Scene3dGpuCache {
             state.shadow_ubos.clear();
         }
 
-        let confirmed_max_samples = ore_confirmed_max_samples(&*ore.borrow());
+        let (confirmed_max_samples, memoryless_targets) = {
+            let ctx = ore.borrow();
+            (
+                ore_confirmed_max_samples(&*ctx),
+                ore_supports_memoryless_render_targets(&*ctx),
+            )
+        };
         let sample_count = if params.sample_count >= SCENE3D_MSAA_SAMPLES
             && confirmed_max_samples >= SCENE3D_MSAA_SAMPLES
         {
@@ -1061,8 +1114,13 @@ impl Scene3dGpuCache {
         } else {
             1
         };
-        let target_bytes =
-            estimate_scene3d_target_bytes_with_samples(width, height, want_shadow, sample_count);
+        let target_bytes = estimate_scene3d_resident_target_bytes(
+            width,
+            height,
+            want_shadow,
+            sample_count,
+            memoryless_targets,
+        );
         if target_bytes > MAX_SCENE3D_AGGREGATE_GPU_BYTES {
             return Err(format!(
                 "scene3d render targets ({target_bytes} bytes) exceed 64 MiB GPU budget"
@@ -2166,6 +2224,7 @@ impl Scene3dGpuCache {
 
         state.last_sample_count = Some(sample_count);
         state.last_confirmed_max_samples = Some(confirmed_max_samples);
+        state.last_memoryless_targets = Some(memoryless_targets);
         let canvas = state.color.as_ref().map(|t| t.canvas.clone());
         factory.scrub_state_after_ore();
         Ok(canvas)
@@ -2498,6 +2557,7 @@ fn ensure_shadow_targets(
             TextureFormat::rgba8unorm,
             1,
             TextureAspect::all,
+            false,
             "nux.scene3d.shadow_color",
             "scene3d shadow color texture",
             "scene3d shadow color view",
@@ -3822,20 +3882,21 @@ mod tests {
             estimate_scene3d_target_bytes_with_samples(786, 1704, true, SCENE3D_MSAA_SAMPLES);
         assert!(retina_msaa <= MAX_SCENE3D_AGGREGATE_GPU_BYTES);
         // Device maxSamples < 4 must fall back cleanly to 1x; 4x allowed when supported and in budget.
-        assert_eq!(select_scene3d_sample_count(1, 786, 1704, true, 0), 1);
-        assert_eq!(select_scene3d_sample_count(2, 786, 1704, true, 0), 1);
+        assert_eq!(select_scene3d_sample_count(1, false, 786, 1704, true, 0), 1);
+        assert_eq!(select_scene3d_sample_count(2, false, 786, 1704, true, 0), 1);
         assert_eq!(
-            select_scene3d_sample_count(4, 786, 1704, true, 2 * 1024 * 1024),
+            select_scene3d_sample_count(4, false, 786, 1704, true, 2 * 1024 * 1024),
             4
         );
         // Large procedural/instance footprint pushes 4x over 64 MiB -> cleanly selects 1x pre-assembly.
         assert_eq!(
-            select_scene3d_sample_count(4, 786, 1704, true, 16 * 1024 * 1024),
+            select_scene3d_sample_count(4, false, 786, 1704, true, 16 * 1024 * 1024),
             1
         );
         assert_eq!(
             select_scene3d_sample_count(
                 4,
+                false,
                 MAX_SCENE3D_TARGET_DIMENSION,
                 MAX_SCENE3D_TARGET_DIMENSION,
                 true,
@@ -4566,5 +4627,465 @@ mod tests {
         assert_eq!(vs_entry.as_deref(), Some("vs_main"));
         assert_eq!(*samples, 4);
         assert!(*blend_enabled);
+    }
+
+    #[test]
+    fn memoryless_target_accounting_preserves_4x_msaa_on_3x_iphones_and_falls_back_on_non_tbdr() {
+        // Exact orbit.glb skinned vertex buffer footprint: 143,105 * 56 B = 8,013,880 B (~7.64 MiB).
+        let orbit_deform_bytes: u64 = 143_105 * 56;
+
+        // Non-TBDR (Private transient targets = 36 B/px): preserves exact resident math.
+        assert_eq!(
+            estimate_scene3d_resident_target_bytes(1206, 1380, false, 4, false),
+            1206 * 1380 * 36
+        );
+        assert_eq!(
+            select_scene3d_sample_count(4, false, 1206, 1380, false, orbit_deform_bytes),
+            1,
+            "non-TBDR 3x iPhone 17 Pro + 7.64 MiB deform exceeds 64 MiB at 36 B/px"
+        );
+        assert_eq!(
+            estimate_scene3d_resident_target_bytes(1320, 1554, false, 4, false),
+            1320 * 1554 * 36
+        );
+        assert_eq!(
+            select_scene3d_sample_count(4, false, 1320, 1554, false, 0),
+            1,
+            "non-TBDR 3x iPhone 17 Pro Max exceeds 64 MiB at 36 B/px even with 0 deform"
+        );
+
+        // Apple TBDR (Memoryless transient MSAA color + depth = 0 B RAM; only 4 B/px resolved canvas).
+        assert_eq!(
+            estimate_scene3d_resident_target_bytes(1206, 1380, false, 4, true),
+            1206 * 1380 * 4
+        );
+        assert_eq!(
+            estimate_scene3d_resident_target_bytes(1320, 1554, false, 4, true),
+            1320 * 1554 * 4
+        );
+        // Directional shadow targets stay resident Private (1024*1024*8 = 8 MiB).
+        assert_eq!(
+            estimate_scene3d_resident_target_bytes(1320, 1554, true, 4, true),
+            1320 * 1554 * 4 + 1024 * 1024 * 8
+        );
+
+        // 4x MSAA stays active across all 3x iPhone viewports (including Pro Max + 2048x2048)
+        // both with and without directional shadows and an 8 MiB skinned mesh.
+        assert_eq!(
+            select_scene3d_sample_count(4, true, 1206, 1380, false, orbit_deform_bytes),
+            4
+        );
+        assert_eq!(
+            select_scene3d_sample_count(4, true, 1320, 1554, false, orbit_deform_bytes),
+            4
+        );
+        assert_eq!(
+            select_scene3d_sample_count(4, true, 1320, 1554, true, orbit_deform_bytes),
+            4
+        );
+        assert_eq!(
+            select_scene3d_sample_count(
+                4,
+                true,
+                MAX_SCENE3D_TARGET_DIMENSION,
+                MAX_SCENE3D_TARGET_DIMENSION,
+                true,
+                orbit_deform_bytes,
+            ),
+            4
+        );
+        // Device without 4x MSAA support still falls back to 1x even with memoryless targets.
+        assert_eq!(select_scene3d_sample_count(1, true, 1320, 1554, false, 0), 1);
+    }
+
+    #[test]
+    fn execute_pass_marks_main_msaa_and_depth_transient_and_keeps_shadow_targets_resident() {
+        use crate::{
+            ColorInt, FillRule, ImageDecodeError, NullFactory, RawPath, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderCanvas, RenderCanvasError,
+            RenderCanvasFrame, RenderCanvasFrameMode, RenderImage, RenderImageSizeState,
+            RenderPaint, RenderPath, RenderShader,
+        };
+        use nux_ore_metal::context::{Context, ContextApi, FrameDescriptor, ShaderTarget};
+        use nux_ore_metal::gpu_resource::ResourceHandle;
+        use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+            DeferredBindGroup, DeferredBuffer, DeferredSampler, DeferredTexture,
+            DeferredTextureView,
+        };
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc, RenderPassDesc,
+            SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use std::any::Any;
+        use std::cell::RefCell;
+        use std::ffi::c_void;
+
+        #[derive(Clone)]
+        struct StubRenderImage {
+            size_state: RenderImageSizeState,
+            identity: Rc<()>,
+            width: u32,
+            height: u32,
+        }
+        impl RenderImage for StubRenderImage {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size_state
+            }
+            fn image_identity(&self) -> usize {
+                Rc::as_ptr(&self.identity) as usize
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(self.clone())
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn width(&self) -> u32 {
+                self.size_state.visible_width(self.width)
+            }
+            fn height(&self) -> u32 {
+                self.size_state.visible_height(self.height)
+            }
+        }
+        struct StubRenderCanvas {
+            width: u32,
+            height: u32,
+            image: Rc<dyn RenderImage>,
+        }
+        impl RenderCanvas for StubRenderCanvas {
+            fn width(&self) -> u32 {
+                self.width
+            }
+            fn height(&self) -> u32 {
+                self.height
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.image)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+        struct RecordedTex {
+            label: String,
+            width: u32,
+            height: u32,
+            sample_count: u32,
+            render_target: bool,
+            transient: bool,
+        }
+        struct MemorylessSpyOre {
+            base: Context,
+            textures: Vec<RecordedTex>,
+        }
+        impl ContextApi for MemorylessSpyOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn featuresKnown(&self) -> bool {
+                true
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, m: &str) {
+                self.base.setLastError(m);
+            }
+            fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new_buffer(
+                        None,
+                        DeferredBuffer::new(0, 0, None, None, desc.size, desc.usage),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                self.textures.push(RecordedTex {
+                    label: desc.label.unwrap_or_default().to_owned(),
+                    width: desc.width,
+                    height: desc.height,
+                    sample_count: desc.sampleCount,
+                    render_target: desc.renderTarget,
+                    transient: desc.transient,
+                });
+                Some(
+                    ResourceHandle::new_texture(None, DeferredTexture::new(0, 0, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(0, 0, None, None, desc.texture.cloned(), desc),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                Some(ResourceHandle::new(None, DeferredSampler::new(0, 0, None, None)).erase())
+            }
+            fn makeShaderModule(
+                &mut self,
+                desc: &ShaderModuleDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let mut module = nux_ore_metal::new_shader_module_backend_base();
+                module.applyBindingMapFromDesc(desc);
+                Some(ResourceHandle::new(None, module).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new(None, nux_ore_metal::new_bind_group_layout_backend_base())
+                        .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                let base = nux_ore_metal::new_pipeline_backend_base_without_manager(desc)?;
+                Some(ResourceHandle::new(None, base).erase())
+            }
+            fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroup::new(0, 0, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            0,
+                            0,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::msl
+            }
+        }
+        struct SpyFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for SpyFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                Ok(Box::new(StubRenderCanvas {
+                    width,
+                    height,
+                    image: Rc::new(StubRenderImage {
+                        size_state: RenderImageSizeState::default(),
+                        identity: Rc::new(()),
+                        width,
+                        height,
+                    }),
+                }))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, s)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, s)
+            }
+            fn make_render_path(&mut self, p: RawPath, f: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, f)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(&mut self, bytes: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+        }
+
+        let mut feats = Features::default();
+        feats.maxSamples = 4;
+        feats.memorylessRenderTargets = true;
+        let spy = Rc::new(RefCell::new(MemorylessSpyOre {
+            base: nux_ore_metal::new_context_backend_base(feats, None),
+            textures: Vec::new(),
+        }));
+        let mut factory = SpyFactory {
+            inner: NullFactory::new(),
+            ore: spy.clone(),
+        };
+        let mut cache = Scene3dGpuCache::new();
+        let mut state = Scene3dSurfaceState::default();
+        assert!(cache.supports_memoryless_targets(&mut factory));
+        assert_eq!(
+            cache.select_sample_count(&mut factory, 1320, 1554, true, 8 * 1024 * 1024),
+            4
+        );
+
+        let verts = [0u8; 3 * SCENE3D_VERTEX_STRIDE as usize];
+        let indices = [0u8; 12];
+        let ubo = [0u8; SCENE3D_UBO_BYTE_SIZE];
+        let shadow_ubo = [0u8; SCENE3D_SHADOW_UBO_BYTE_SIZE];
+        let draws = [Scene3dPassDraw {
+            geometry: Scene3dGeometryRef::ProceduralMesh {
+                mesh_id: 1,
+                revision: 1,
+                vertex_bytes: &verts,
+                index_bytes: &indices,
+                index_count: 3,
+            },
+            ubo_bytes: &ubo,
+            shadow_ubo_bytes: &shadow_ubo,
+            blend_mode: Scene3dBlendMode::Opaque,
+            double_sided: false,
+            mirrored: false,
+            cast_shadow: true,
+            sort_depth: 1.0,
+            instance_bytes: None,
+            instance_cache_key: None,
+            instance_count: 1,
+            custom_material: None,
+            texture_asset_id: None,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            use_contact_shadow_texture: false,
+        }];
+        let params = Scene3dPassParams {
+            pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+            shadow_shader_rstb: nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
+            assets: &[],
+            draws: &draws,
+            width: 1320,
+            height: 1554,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            directional_shadow: true,
+            contact_shadow_image: None,
+            sample_count: 4,
+        };
+        let rendered = cache
+            .execute_pass(&mut factory, &mut state, &params)
+            .expect("1320x1554 directional-shadow 4x MSAA pass must fit 64 MiB with memoryless");
+        assert!(rendered.is_some());
+        assert_eq!(state.last_sample_count(), Some(4));
+        assert_eq!(state.last_memoryless_targets(), Some(true));
+
+        let spy_ref = spy.borrow();
+        let main_msaa = spy_ref
+            .textures
+            .iter()
+            .find(|t| t.label == "nux.scene3d.msaa_color")
+            .expect("main MSAA color target");
+        assert_eq!((main_msaa.width, main_msaa.height, main_msaa.sample_count), (1320, 1554, 4));
+        assert!(main_msaa.render_target && main_msaa.transient);
+
+        let main_depth = spy_ref
+            .textures
+            .iter()
+            .find(|t| t.label == "nux.model3d.depth" && t.width == 1320 && t.height == 1554)
+            .expect("main MSAA depth target");
+        assert_eq!(main_depth.sample_count, 4);
+        assert!(main_depth.render_target && main_depth.transient);
+
+        let shadow_color = spy_ref
+            .textures
+            .iter()
+            .find(|t| t.label == "nux.scene3d.shadow_color")
+            .expect("shadow color map");
+        assert_eq!(
+            (shadow_color.width, shadow_color.height, shadow_color.sample_count),
+            (SCENE3D_SHADOW_MAP_SIZE, SCENE3D_SHADOW_MAP_SIZE, 1)
+        );
+        assert!(shadow_color.render_target && !shadow_color.transient);
+
+        let shadow_depth = spy_ref
+            .textures
+            .iter()
+            .find(|t| {
+                t.label == "nux.model3d.depth"
+                    && t.width == SCENE3D_SHADOW_MAP_SIZE
+                    && t.height == SCENE3D_SHADOW_MAP_SIZE
+            })
+            .expect("shadow depth target");
+        assert_eq!(shadow_depth.sample_count, 1);
+        assert!(shadow_depth.render_target && !shadow_depth.transient);
     }
 }

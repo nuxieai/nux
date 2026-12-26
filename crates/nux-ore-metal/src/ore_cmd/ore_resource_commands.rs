@@ -50,7 +50,7 @@ pub struct TextureDescPOD {
     pub format: TextureFormat,
     pub r#type: TextureType,
     pub renderTarget: bool,
-    pub pad: [u8; 1],
+    pub transient: bool,
 }
 const _: [(); 40] = [(); std::mem::size_of::<TextureDescPOD>()];
 crate::impl_wire_pod!(TextureDescPOD {
@@ -63,7 +63,7 @@ crate::impl_wire_pod!(TextureDescPOD {
     format: TextureFormat,
     r#type: TextureType,
     renderTarget: bool,
-    pad: [u8; 1]
+    transient: bool
 });
 
 #[repr(C)]

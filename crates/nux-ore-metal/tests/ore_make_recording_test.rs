@@ -49,6 +49,7 @@ fn make_stream_records_makes_with_the_callers_ids() {
             format: TextureFormat::rgba8unorm,
             r#type: TextureType::texture2D,
             renderTarget: true,
+            transient: false,
             numMipmaps: 1,
             sampleCount: 4,
             label: Some("rt"),
@@ -808,4 +809,135 @@ fn make_stream_reset_reuses_the_buffer() {
     assert!(cb.empty());
     recordMakeTexture(&mut cb, 0, 1, &desc);
     assert!(!cb.empty());
+}
+
+#[test]
+fn make_texture_preserves_transient_flag_through_wire_pod_and_replay() {
+    assert_eq!(std::mem::size_of::<TextureDescPOD>(), 40);
+    let mut cb = OreCommandBuffer::default();
+    recordMakeTexture(
+        &mut cb,
+        0,
+        2,
+        &TextureDesc {
+            width: 1320,
+            height: 1554,
+            depthOrArrayLayers: 1,
+            format: TextureFormat::depth32float,
+            r#type: TextureType::texture2D,
+            renderTarget: true,
+            transient: true,
+            numMipmaps: 1,
+            sampleCount: 4,
+            label: Some("transient_depth"),
+        },
+    );
+    let mut reader = OreCommandReader::new(cb.command_bytes(), cb.blob_bytes());
+    assert_eq!(reader.next(), Some(CommandType::makeTexture));
+    let header: MakeResourcePOD = reader.read();
+    assert_eq!(header.id, 0);
+    assert_eq!(header.generation, 2);
+    let pod: TextureDescPOD = reader.read();
+    assert_eq!(pod.width, 1320);
+    assert_eq!(pod.height, 1554);
+    assert!(pod.renderTarget);
+    assert!(pod.transient);
+    assert_eq!(pod.sampleCount, 4);
+
+    struct TransientCaptureContext {
+        base: Context,
+        seen: Vec<(u32, u32, u32, bool, bool)>,
+    }
+    impl ContextApi for TransientCaptureContext {
+        fn contextBase(&self) -> &Context {
+            &self.base
+        }
+        fn features(&self) -> Features {
+            self.base.features()
+        }
+        fn lastError(&self) -> String {
+            self.base.lastError()
+        }
+        fn clearLastError(&self) {
+            self.base.clearLastError();
+        }
+        fn setLastError(&self, message: &str) {
+            self.base.setLastError(message.to_owned());
+        }
+        fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+            None
+        }
+        fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+            self.seen.push((
+                desc.width,
+                desc.height,
+                desc.sampleCount,
+                desc.renderTarget,
+                desc.transient,
+            ));
+            None
+        }
+        fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+            None
+        }
+        fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+            None
+        }
+        fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+            None
+        }
+        fn makeBindGroupLayout(
+            &mut self,
+            _: &BindGroupLayoutDesc<'_>,
+        ) -> Option<AnyResourceHandle> {
+            None
+        }
+        fn makePipeline(
+            &mut self,
+            _: &PipelineDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<AnyResourceHandle> {
+            None
+        }
+        fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+            None
+        }
+        fn beginRenderPass(
+            &mut self,
+            _: &RenderPassDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<Box<dyn RenderPassApi>> {
+            None
+        }
+        fn beginFrame(&mut self, _: &FrameDescriptor) {}
+        fn endFrame(&mut self) {}
+        fn waitForGPU(&mut self) {}
+        unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+            None
+        }
+        unsafe fn wrapRiveTexture(&mut self, _: *mut c_void, _: u32, _: u32) -> Option<AnyResourceHandle> {
+            None
+        }
+        fn shaderTarget(&self) -> ShaderTarget {
+            ShaderTarget::msl
+        }
+    }
+
+    let mut ctx = TransientCaptureContext {
+        base: new_context_backend_base(Features::default(), None),
+        seen: Vec::new(),
+    };
+    let mut table = OreResident::default();
+    let mut replay_reader = OreCommandReader::new(cb.command_bytes(), cb.blob_bytes());
+    let kind = replay_reader.next().expect("makeTexture command");
+    assert!(replayOreLifecycle(
+        &mut ctx,
+        &mut table,
+        kind,
+        &mut replay_reader,
+        &mut |_| None,
+        &mut |_| None,
+        &mut |_| None,
+    ));
+    assert_eq!(ctx.seen, vec![(1320, 1554, 4, true, true)]);
 }

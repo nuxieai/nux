@@ -1644,3 +1644,309 @@ fn pixel_ratio_set_before_frame0_initializes_canvas_at_3x_and_supports_live_dpr_
         assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
     });
 }
+
+fn render_rect_layout_scale_readback(
+    renderer_handle: *mut NuxRenderer,
+    player_handle: *mut NuxPlayer,
+    pixel_w: u32,
+    pixel_h: u32,
+    scale: f32,
+) -> (Vec<u8>, usize) {
+    let surface = readable_layer(renderer_handle, pixel_w, pixel_h);
+    let drawable = surface
+        .nextDrawable()
+        .expect("live Metal drawable for rectangular layout render");
+    let device = surface.device().expect("Metal device");
+    let stride = ((pixel_w as usize * 4) + 255) & !255;
+    let length = stride * pixel_h as usize;
+    let buffer = device
+        .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+        .expect("shared readback buffer");
+    let mut req = operation(
+        NUX_METAL_DRAWABLE_STATE_AVAILABLE,
+        Retained::as_ptr(&drawable).cast_mut().cast(),
+    );
+    req.clear_color = 0xFF00_0000;
+    req.fit = NUX_RENDERER_FIT_LAYOUT;
+    req.layout_scale_factor = scale;
+    req.readback_buffer = Retained::as_ptr(&buffer).cast_mut().cast();
+    req.readback_bytes_per_row = stride;
+    let outcome = unsafe { render(renderer_handle, player_handle, req, NuxStatus::Ok) };
+    assert_eq!(outcome.disposition, NUX_RENDERER_DISPOSITION_PRESENTED);
+    let pixels =
+        unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), length) }
+            .to_vec();
+    (pixels, stride)
+}
+
+fn build_fullscreen_scene3d_batch(
+    script_name: &str,
+    logical_w: f32,
+    logical_h: f32,
+    shadow_mode: u32,
+) -> Vec<u8> {
+    use nux::engine::{
+        NxcbBuilder, ObjectRef,
+        scene::TYPE_LAYOUT_COMPONENT,
+        scene3d::{
+            PROP_SCENE3D_EXPOSURE, PROP_SCENE3D_SCRIPT_ASSET_ID, PROP_SCENE3D_SHADOW_MODE,
+            TYPE_SCENE3D,
+        },
+    };
+
+    const LAYOUT_CSS_STYLE: u16 = 61000;
+    const DISPLAY: u16 = 61000;
+    const WIDTH_KIND: u16 = 61021;
+    const HEIGHT_KIND: u16 = 61024;
+    const ROOT: ObjectRef = ObjectRef::Loaded(0);
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+        .create(2, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), DISPLAY, 1)
+        .set_unsigned(ObjectRef::Id(2), WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(2), WIDTH_KIND + 1, logical_w)
+        .set_unsigned(ObjectRef::Id(2), HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(2), HEIGHT_KIND + 1, logical_h)
+        .create(3, TYPE_SCENE3D, Some(ObjectRef::Id(1)), None)
+        .set_asset(ObjectRef::Id(3), PROP_SCENE3D_SCRIPT_ASSET_ID, script_name)
+        .set_unsigned(ObjectRef::Id(3), PROP_SCENE3D_SHADOW_MODE, shadow_mode)
+        .set_number(ObjectRef::Id(3), PROP_SCENE3D_EXPOSURE, 1.2);
+    b.finish()
+}
+
+const SCENE3D_PRO_MAX_MSAA_LUAU: &str = r#"
+return function(scene)
+    scene:setBackground(Color.rgb(0, 0, 0))
+    scene.camera:setPosition(vector.create(0, 0, 3.2))
+    scene.camera:lookAt(vector.create(0, 0, 0))
+    scene:addLight({
+        kind = "directional",
+        direction = vector.create(0, 0, -1),
+        color = Color.rgb(255, 255, 255),
+        intensity = 3.5,
+    })
+    -- Four dense procedural meshes (~9.9 MiB total GPU vertex + index memory)
+    -- parked behind the plate to simulate a large skinned mascot alongside the
+    -- 1320x1554 target (where Private 4x MSAA targets alone would hit 70.43 MiB).
+    for i = 1, 4 do
+        local heavy = Mesh3D.plane(0.01, 0.01, 175, 175)
+        scene:spawn(heavy, { position = vector.create(0, 0, -2.0 - i * 0.05) })
+    end
+    -- Thin flat plate rotated around Z so its front face has uniform brightness
+    -- and diagonal silhouette edges reveal 4x MSAA partial-coverage pixels.
+    scene:spawn(Mesh3D.box(1.8, 1.0, 0.02), {
+        position = vector.create(0, 0, 0),
+        euler = vector.create(0, 0, 0.35),
+        tint = Color.rgb(255, 255, 255),
+    })
+    return {}
+end
+"#;
+
+const SCENE3D_PRO_MAX_SHADOW_LUAU: &str = r#"
+return function(scene)
+    scene:setEnvironment("dark")
+    scene:setToneMapping("linear")
+    scene:setExposure(0.5)
+    scene:setBackground(Color.rgb(0, 0, 0))
+    scene.camera:setPosition(vector.create(0, 3.0, 4.2))
+    scene.camera:lookAt(vector.create(0, -1.0, 0))
+    scene:addLight({
+        kind = "directional",
+        direction = vector.create(-0.6, -1.0, 0.0),
+        color = Color.rgb(255, 255, 255),
+        intensity = 4.0,
+        castShadow = true,
+    })
+    -- Flat white floor receiving the directional shadow.
+    scene:spawn(Mesh3D.box(7.0, 0.1, 7.0), {
+        position = vector.create(0, -1.0, 0),
+        tint = Color.rgb(255, 255, 255),
+        castShadow = false,
+        receiveShadow = true,
+    })
+    -- Occluder positioned along the light ray so its shadow lands near the
+    -- center of the floor (x ~ 0, z = 0) while leaving the right floor lit.
+    scene:spawn(Mesh3D.box(1.1, 0.25, 1.4), {
+        position = vector.create(0.9, 0.5, 0.0),
+        tint = Color.rgb(255, 255, 255),
+        castShadow = true,
+        receiveShadow = false,
+    })
+    return {}
+end
+"#;
+
+#[test]
+fn scene3d_3x_iphone_pro_max_keeps_4x_msaa_and_directional_shadows_with_memoryless_targets() {
+    // Exact 3x iPhone 17 Pro Max fullscreen <scene3d> dimensions (440x518 pt -> 1320x1554 px).
+    // Without MTLStorageModeMemoryless, 4x MSAA Private targets alone consume 70.43 MiB > 64 MiB
+    // and silently drop MSAA to 1x; with memoryless targets, resident target memory is only
+    // 7.82 MiB (plus 8 MiB when directional shadows are active), keeping crisp 4x MSAA active.
+    const LOGICAL_W: f32 = 440.0;
+    const LOGICAL_H: f32 = 518.0;
+    const SCALE: f32 = 3.0;
+    const PIXEL_W: u32 = 1320;
+    const PIXEL_H: u32 = 1554;
+
+    let msaa_script = compile_enveloped_luau(SCENE3D_PRO_MAX_MSAA_LUAU);
+    let shadow_script = compile_enveloped_luau(SCENE3D_PRO_MAX_SHADOW_LUAU);
+
+    autoreleasepool(|_| {
+        let renderer = renderer(PIXEL_W, PIXEL_H);
+        let mut device_pointer = ptr::null_mut();
+        let mut dev_result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_renderer_copy_metal_device(
+                    renderer,
+                    &raw mut device_pointer,
+                    &raw mut dev_result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(dev_result, NuxStatus::Ok) };
+        let device: Retained<ProtocolObject<dyn MTLDevice>> =
+            unsafe { Retained::from_raw(device_pointer.cast()).expect("copied +1 MTLDevice") };
+        let is_apple_tbdr = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple1);
+
+        let render_scene =
+            |script_name: &str, script_bytes: &[u8], shadow_mode: u32| -> (Vec<u8>, usize) {
+                let mut file = ptr::null_mut();
+                let mut result = ptr::null_mut();
+                assert_eq!(
+                    unsafe {
+                        nux_file_new_empty_metal(
+                            renderer,
+                            LOGICAL_W,
+                            LOGICAL_H,
+                            &raw mut file,
+                            &raw mut result,
+                        )
+                    },
+                    NuxStatus::Ok
+                );
+                unsafe { assert_result(result, NuxStatus::Ok) };
+                assert_eq!(
+                    unsafe {
+                        nux_file_register_script(
+                            file,
+                            NuxStringView {
+                                data: script_name.as_ptr().cast(),
+                                len: script_name.len(),
+                            },
+                            script_bytes.as_ptr(),
+                            script_bytes.len(),
+                        )
+                    },
+                    NuxStatus::Ok
+                );
+                let mut artboard = ptr::null_mut();
+                let mut player = ptr::null_mut();
+                assert_eq!(
+                    unsafe { nux_artboard_instance_new(file, 0, &raw mut artboard) },
+                    NuxStatus::Ok
+                );
+                assert_eq!(
+                    unsafe { nux_player_new_default(artboard, &raw mut player) },
+                    NuxStatus::Ok
+                );
+                assert_eq!(
+                    unsafe { nux_player_layout_size_set(player, LOGICAL_W, LOGICAL_H) },
+                    NuxStatus::Ok
+                );
+                assert_eq!(
+                    unsafe { nux_player_pixel_ratio_set(player, SCALE) },
+                    NuxStatus::Ok
+                );
+                let (sched, _) = apply_nxcb_batch_with_events(
+                    player,
+                    build_fullscreen_scene3d_batch(script_name, LOGICAL_W, LOGICAL_H, shadow_mode),
+                );
+                assert!(sched.render_required);
+                let out =
+                    render_rect_layout_scale_readback(renderer, player, PIXEL_W, PIXEL_H, SCALE);
+                assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+                assert_eq!(
+                    unsafe { nux_artboard_instance_free(artboard) },
+                    NuxStatus::Ok
+                );
+                assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+                out
+            };
+
+        // Part A: 1320x1554 rotated flat plate + ~10 MiB procedural meshes -> verify 4x MSAA
+        // produces genuine sub-pixel anti-aliased edge coverage on Apple TBDR GPUs.
+        let (pixels, stride) = render_scene("msaa_promax.luau", &msaa_script, 0);
+        let luma = |x: usize, y: usize| -> u32 {
+            let o = y * stride + x * 4;
+            (u32::from(pixels[o]) + u32::from(pixels[o + 1]) + u32::from(pixels[o + 2])) / 3
+        };
+        let center_luma = luma(PIXEL_W as usize / 2, PIXEL_H as usize / 2);
+        let corner_luma = luma(16, 16);
+        assert!(
+            center_luma >= 150,
+            "expected bright plate center at 1320x1554, got luma={center_luma}"
+        );
+        assert!(
+            corner_luma <= 5,
+            "expected pure black background corner, got luma={corner_luma}"
+        );
+
+        let mut aa_edge_pixels = 0usize;
+        let low_thresh = 15;
+        let high_thresh = center_luma.saturating_sub(25);
+        for y in 2..(PIXEL_H as usize - 2) {
+            for x in 2..(PIXEL_W as usize - 2) {
+                let c = luma(x, y);
+                if c > low_thresh && c < high_thresh {
+                    let neighbors = [
+                        luma(x - 1, y),
+                        luma(x + 1, y),
+                        luma(x, y - 1),
+                        luma(x, y + 1),
+                    ];
+                    let touches_bg = neighbors.iter().any(|&n| n <= 8);
+                    let touches_fg = neighbors.iter().any(|&n| n >= high_thresh);
+                    if touches_bg && touches_fg {
+                        aa_edge_pixels += 1;
+                    }
+                }
+            }
+        }
+        if is_apple_tbdr {
+            assert!(
+                aa_edge_pixels >= 100,
+                "expected 4x MSAA anti-aliased silhouette edge pixels at 1320x1554 on Apple TBDR, got only {aa_edge_pixels} (center_luma={center_luma})"
+            );
+        }
+
+        // Part B: Directional shadow-casting scene at 1320x1554 (shadow_mode = 2 vs 0).
+        // Verifies shadow map stays resident Private and casts real shadows while main
+        // 4x MSAA color + depth targets are Memoryless.
+        let (unshadowed_px, unshadowed_stride) =
+            render_scene("shadow_promax_off.luau", &shadow_script, 0);
+        let (shadow_px, shadow_stride) =
+            render_scene("shadow_promax_on.luau", &shadow_script, 2);
+        let px_luma = |buf: &[u8], st: usize, x: usize, y: usize| -> u32 {
+            let o = y * st + x * 4;
+            (u32::from(buf[o]) + u32::from(buf[o + 1]) + u32::from(buf[o + 2])) / 3
+        };
+        let row_y = PIXEL_H as usize / 2;
+        let center_x = PIXEL_W as usize / 2;
+        let center_unshadowed = px_luma(&unshadowed_px, unshadowed_stride, center_x, row_y);
+        let center_shadowed = px_luma(&shadow_px, shadow_stride, center_x, row_y);
+        let right_lit = px_luma(&shadow_px, shadow_stride, (PIXEL_W as usize * 3) / 4, row_y);
+        assert!(
+            center_unshadowed >= 150
+                && right_lit >= 150
+                && center_unshadowed.saturating_sub(center_shadowed) >= 40
+                && right_lit.saturating_sub(center_shadowed) >= 40,
+            "expected directional shadow to darken occluded center floor at 1320x1554, got center_unshadowed={center_unshadowed}, center_shadowed={center_shadowed}, right_lit={right_lit}"
+        );
+
+        assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+    });
+}
