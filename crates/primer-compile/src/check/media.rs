@@ -7037,9 +7037,13 @@ impl<'a> Checker<'a> {
                 continue;
             }
             match &cur_expr.kind {
-                ExprKind::If { then, otherwise, .. } => {
-                    work.push((cur_comp, then));
-                    work.push((cur_comp, otherwise));
+                ExprKind::If { condition, then, otherwise } => {
+                    if !matches!(condition.kind, ExprKind::Boolean(false)) {
+                        work.push((cur_comp, then));
+                    }
+                    if !matches!(condition.kind, ExprKind::Boolean(true)) {
+                        work.push((cur_comp, otherwise));
+                    }
                 }
                 ExprKind::Match { cases, .. } => {
                     for case in self.meter.each(cases) {
@@ -7107,7 +7111,8 @@ impl<'a> Checker<'a> {
         unwrap_option: bool,
     ) -> Result<Vec<ResolvedAudioCandidate>, AudioValueError> {
         let mut resolved: Vec<ResolvedAudioCandidate> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen_steps: HashSet<usize> = HashSet::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
         for raw in raw_values {
             if !self.meter.charge(1) {
                 return Err(AudioValueError::Unresolvable);
@@ -7123,7 +7128,7 @@ impl<'a> Checker<'a> {
                         return Err(AudioValueError::Unresolvable);
                     };
                     if step.kind == MediaKind::Audio && step.address == value {
-                        if seen.insert(step.address.clone()) {
+                        if seen_steps.insert(step_idx) {
                             resolved.push(ResolvedAudioCandidate::MediaStep(step_idx));
                         }
                     } else {
@@ -7138,7 +7143,7 @@ impl<'a> Checker<'a> {
                         && let Some(asset) = self.assets.get(idx)
                         && asset.kind == crate::AssetKind::Audio
                     {
-                        if seen.insert(value.clone()) {
+                        if seen_paths.insert(value.clone()) {
                             resolved.push(ResolvedAudioCandidate::FolderAsset { path: value, bytes: asset.bytes });
                         }
                     } else {
