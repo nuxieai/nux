@@ -7626,6 +7626,9 @@ impl<'p> Emit<'p> {
             if !tagged.is_empty() {
                 self.tags_exit_made(element, &tagged, base, &mut exit_joined)?;
             }
+            if let (Some(svg), Some(records)) = (&element.svg, &parted) {
+                self.parts_exit_made(keys, viewed, svg, records, made_idx, base, current, inherits, &mut exit_joined)?;
+            }
             return self.drawn_made(
                 board,
                 keys,
@@ -9889,6 +9892,12 @@ impl<'p> Emit<'p> {
                     parent = board.push(keys.get("NodeBase"), origin_props);
                     origin_nodes.origin = Some(parent);
                     if keyed.translate_keyed { moved.translate } else { (0.0, 0.0) }
+                }
+                _ if moved.separate_origin => {
+                    let mut origin_props = vec![property(parent_id, V::Uint(parent))];
+                    Self::node_move(keys, &mut origin_props, moved.at, 0.0, (1.0, 1.0));
+                    parent = board.push(keys.get("NodeBase"), origin_props);
+                    moved.translate
                 }
                 _ => (moved.at.0 + moved.translate.0, moved.at.1 + moved.translate.1),
             };

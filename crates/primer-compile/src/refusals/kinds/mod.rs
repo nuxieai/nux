@@ -189,7 +189,6 @@ mod keyframes_fps;
 mod keyframes_frame;
 mod keyframes_heading_outside;
 mod keyframes_heading_overlap;
-mod keyframes_heading_part;
 mod keyframes_heading_twice;
 mod keyframes_heading_use;
 mod keyframes_headings_mixed;
@@ -732,7 +731,6 @@ pub mod public {
     pub use super::keyframes_frame::KEYFRAMES_FRAME;
     pub use super::keyframes_heading_outside::KEYFRAMES_HEADING_OUTSIDE;
     pub use super::keyframes_heading_overlap::KEYFRAMES_HEADING_OVERLAP;
-    pub use super::keyframes_heading_part::KEYFRAMES_HEADING_PART;
     pub use super::keyframes_heading_twice::KEYFRAMES_HEADING_TWICE;
     pub use super::keyframes_heading_use::KEYFRAMES_HEADING_USE;
     pub use super::keyframes_headings_mixed::KEYFRAMES_HEADINGS_MIXED;
@@ -1276,7 +1274,6 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(keyframes_frame::ORDER), keyframes_frame::KEYFRAMES_FRAME),
     (Some(keyframes_heading_outside::ORDER), keyframes_heading_outside::KEYFRAMES_HEADING_OUTSIDE),
     (Some(keyframes_heading_overlap::ORDER), keyframes_heading_overlap::KEYFRAMES_HEADING_OVERLAP),
-    (Some(keyframes_heading_part::ORDER), keyframes_heading_part::KEYFRAMES_HEADING_PART),
     (Some(keyframes_heading_twice::ORDER), keyframes_heading_twice::KEYFRAMES_HEADING_TWICE),
     (Some(keyframes_heading_use::ORDER), keyframes_heading_use::KEYFRAMES_HEADING_USE),
     (Some(keyframes_headings_mixed::ORDER), keyframes_headings_mixed::KEYFRAMES_HEADINGS_MIXED),
@@ -1905,7 +1902,6 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/keyframes_frame.rs", keyframes_frame::KEYFRAMES_FRAME),
     ("src/refusals/kinds/keyframes_heading_outside.rs", keyframes_heading_outside::KEYFRAMES_HEADING_OUTSIDE),
     ("src/refusals/kinds/keyframes_heading_overlap.rs", keyframes_heading_overlap::KEYFRAMES_HEADING_OVERLAP),
-    ("src/refusals/kinds/keyframes_heading_part.rs", keyframes_heading_part::KEYFRAMES_HEADING_PART),
     ("src/refusals/kinds/keyframes_heading_twice.rs", keyframes_heading_twice::KEYFRAMES_HEADING_TWICE),
     ("src/refusals/kinds/keyframes_heading_use.rs", keyframes_heading_use::KEYFRAMES_HEADING_USE),
     ("src/refusals/kinds/keyframes_headings_mixed.rs", keyframes_headings_mixed::KEYFRAMES_HEADINGS_MIXED),
@@ -2383,7 +2379,6 @@ super::written_places! {
     GoalPlaceTestFile,
     HeadingOutside,
     HeadingOverlap,
-    HeadingPart,
     HeadingRun,
     HeadingUnknown,
     HeadingUse,
@@ -2886,8 +2881,6 @@ const _: () = {
     let _: &[&str] = keyframes_heading_outside::WRITTEN;
     let _: u32 = keyframes_heading_overlap::ORDER;
     let _: &[&str] = keyframes_heading_overlap::WRITTEN;
-    let _: u32 = keyframes_heading_part::ORDER;
-    let _: &[&str] = keyframes_heading_part::WRITTEN;
     let _: u32 = keyframes_heading_twice::ORDER;
     let _: u32 = keyframes_heading_use::ORDER;
     let _: &[&str] = keyframes_heading_use::WRITTEN;

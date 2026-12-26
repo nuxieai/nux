@@ -2468,36 +2468,38 @@ fn a_block_on_the_svg_keys_two_parts_on_one_timeline() {
     }
 }
 
-/// A heading that names a part of a drawing in a block played on a box
-/// above its `svg` is refused, naming the part and where to play it.
-///
-/// Oracle: the working choice of this change (UNIV-7858), that a heading
-/// names a part only in a block played on its `svg` or a part that holds
-/// it.
+/// A heading that names parts of a drawing in a block played on a box
+/// above its `svg` joins those parts onto the outer box's timeline,
+/// emitting the same tracks as playing the block directly on the `svg`.
 #[test]
-fn a_part_named_from_above_its_svg_is_refused() {
+fn a_part_named_from_above_its_svg_joins_the_outer_timeline() {
     let page = cat(GREET, "", "").replace("    column\n      svg", "    column animation=\"greet\"\n      svg");
-    let found = refusals(&page);
-    // Said once at the column's `animation=`, which both headings share.
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].0, "keyframes.heading_part");
-    assert_eq!(found[0].1, "`\"ear\"` is a part of the drawing of an `svg` beneath this `column`: a heading names a part only in a block played on its `svg` or on a part that holds it");
+    let r = Board::of(&scene(&page));
+    assert_eq!(r.timelines(), ["motion0", "motion0.rest", "motion.still"], "one timeline plays both parts from the outer column");
+    let timeline = r.timeline("motion0");
+    assert_eq!(r.number(timeline, "duration"), Some(800.0));
+    let objects = keyed_objects(&r, timeline);
+    let [(tail, tail_keys), (ear, ear_keys), (ear_color, color_keys)] = &objects[..] else {
+        panic!("three objects keyed: {objects:?}")
+    };
+    assert!(tail != ear && ear != ear_color, "three records: {objects:?}");
+    assert_eq!(
+        (tail_keys.as_slice(), ear_keys.as_slice(), color_keys.as_slice()),
+        (&["rotation".to_owned()][..], &["rotation".to_owned()][..], &["colorValue".to_owned()][..]),
+        "{objects:?}"
+    );
 }
 
 /// A heading that names a part of a drawing in a block played on an
-/// element beside its `svg` is refused as a part, telling the author to
-/// name it in a block played on the `svg`, and not to move `animation=` to
-/// the box that holds both, which is refused in turn.
-///
-/// Oracle: as above; the fix a refusal gives, followed, compiles or is
-/// refused for something else.
+/// element beside its `svg` is refused as outside the player, pointing to
+/// the enclosing `column` that holds both.
 #[test]
-fn a_part_named_from_beside_its_svg_is_refused_as_a_part() {
+fn a_part_named_from_beside_its_svg_is_refused_as_outside() {
     let page = cat(GREET, "", "").replace("      button press=close\n", "      button press=close animation=\"greet\"\n");
     let found = refusals(&page);
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].0, "keyframes.heading_part");
-    assert_eq!(found[0].1, "`\"ear\"` is a part of the drawing of an `svg` outside this `button`: a heading names a part only in a block played on its `svg` or on a part that holds it");
+    assert_eq!(found[0].0, "keyframes.heading_outside");
+    assert_eq!(found[0].1, "`\"ear\"` is not this `button` or beneath it: `animation=` plays `greet` on an element that holds every element it names");
 }
 
 /// A heading that names a part beside the group that plays the block, not
@@ -6400,4 +6402,824 @@ fn swipe_mode_throw_threshold_and_cross_axis_emit_drag_source_properties() {
             .expect_err(&format!("{label} must be refused"));
         assert!(!err.refusals.is_empty(), "{label} produced no refusals");
     }
+}
+
+/// A single inline `<svg>` mascot rig whose inner `<g>` and `<path>` parts are
+/// driven by a component `animator` (`blend by=mood`, `mix`, `additive=true`
+/// layer, `trigger`, `random=true`, transform/opacity/fill/stroke/stroke-width/
+/// trim-start/trim-end/multi-state `d` morph) compiles with 0 refusals and 0
+/// warnings, separating the origin node for animator-driven `translate`.
+#[test]
+fn svg_mascot_single_svg_animator_blend_mix_additive_trigger_random_and_d_morph_compiles_cleanly() {
+    let page = r##"keyframes mood_calm
+  "head"
+    0ms rotate=0 translate="0 0"
+    400ms rotate=4 translate="0 -2"
+  "mouth"
+    0ms d="M 38 42 Q 50 42 62 42" stroke=#334155 stroke-width=3
+    400ms d="M 38 42 Q 50 44 62 42" stroke=#334155 stroke-width=3
+
+keyframes mood_happy
+  "head"
+    0ms rotate=12 translate="0 -6"
+    400ms rotate=18 translate="0 -8"
+  "mouth"
+    0ms d="M 38 40 Q 50 54 62 40" stroke=#16a34a stroke-width=4
+    400ms d="M 38 39 Q 50 56 62 39" stroke=#16a34a stroke-width=4
+
+keyframes wing_rest
+  "wing_left"
+    0ms rotate=0 opacity=0.9
+    300ms rotate=-6 opacity=1
+  "scarf"
+    0ms trim-start=0 trim-end=0.6 fill=#f97316
+    300ms trim-start=0 trim-end=1 fill=#fb923c
+
+keyframes wing_flap
+  "wing_left"
+    0ms rotate=-25 opacity=1
+    300ms rotate=15 opacity=0.8
+  "scarf"
+    0ms trim-start=0.1 trim-end=0.9 fill=#ea580c
+    300ms trim-start=0 trim-end=1 fill=#f97316
+
+keyframes boop_a
+  "head"
+    0ms rotate=0 translate="0 0" scale=1
+    100ms rotate=-14 translate="0 -5" scale=1.08
+    200ms rotate=0 translate="0 0" scale=1
+
+keyframes boop_b
+  "head"
+    0ms rotate=0 translate="0 0"
+    100ms rotate=14 translate="0 -3"
+    200ms rotate=0 translate="0 0"
+
+component Page
+  props
+    close: action
+
+  state mood = 0.5
+  state flap_w = 0.4
+
+  action boop_now
+    fire boop
+
+  animator
+    trigger boop
+    layer body
+      entry
+        to mood_blend
+      blend mood_blend by=mood
+        0 animation="mood_calm infinite"
+        1 animation="mood_happy infinite"
+    layer wings
+      entry
+        to wing_mix
+      mix wing_mix
+        animation="wing_rest infinite" weight=1
+        animation="wing_flap infinite" weight=flap_w
+    layer react additive=true
+      entry
+        to idle
+      state idle random=true
+        to react_a on=boop weight=2
+        to react_b on=boop weight=1
+      state react_a animation="boop_a"
+        to idle exit-time=100%
+      state react_b animation="boop_b"
+        to idle exit-time=100%
+
+  view
+    column gap=12
+      svg id="mascot" viewBox="0 0 100 100" width=120 height=120
+        g id="wing_left" transform-origin="25 55"
+          path d="M 25 55 L 8 45 L 14 68 Z" fill=#f59e0b
+        g id="head" transform-origin="50 35"
+          circle cx=50 cy=35 r=22 fill=#fbbf24
+          path id="mouth" d="M 38 42 Q 50 42 62 42" fill="none" stroke=#334155 stroke-width=3
+        path id="scarf" d="M 30 60 L 70 60" fill=#f97316 stroke=#ea580c stroke-width=4 trim-start=0 trim-end=1
+      button press=boop_now
+        text "Boop"
+      button press=close
+        text "Close"
+"##;
+    let files = [("main.pr", MAIN), ("page.pr", page)];
+    let checked = primer_compile::check(&files, "main").expect("single-svg mascot rig must check cleanly");
+    let (emitted, warnings) = primer_compile::emit_with_warnings(&checked, &files, &HEADER);
+    let (plan, _, _, _) = emitted.expect("single-svg mascot rig must emit cleanly");
+    assert!(warnings.warnings.is_empty(), "expected 0 warnings, got {:?}", warnings.warnings);
+    assert!(!plan.tables().motions.is_empty(), "animator lowers to command-route motion");
+    // Verify `head` has `separate_origin = true` (since non-zero origin (50, 35)
+    // and animator keys `translate` on it).
+    let page_comp = checked
+        .components
+        .iter()
+        .find(|c| c.name.text == "Page")
+        .expect("Page component");
+    let mut found_head = false;
+    let mut stack = vec![&page_comp.view[0]];
+    while let Some(node) = stack.pop() {
+        if let primer_compile::checked::ViewNode::Element(el) = node {
+            if let Some(svg) = &el.svg {
+                let mut parts: Vec<_> = svg.parts.iter().collect();
+                while let Some(part) = parts.pop() {
+                    if part.id.as_ref().is_some_and(|i| i.text == "head") {
+                        let moved = part.part.as_ref().and_then(|p| p.moved.as_ref()).expect("head is moved");
+                        assert!(moved.separate_origin, "head must separate static origin for additive animator translate");
+                        found_head = true;
+                    }
+                    if let Some(p) = &part.part {
+                        parts.extend(&p.parts);
+                    }
+                }
+            }
+            stack.extend(&el.children);
+        }
+    }
+    assert!(found_head, "located head part in checked AST");
+}
+
+/// Invalid properties on inner SVG parts (box looks like `background-color` or
+/// `width`, ranged headings keying `visibility`, or `d` on `<g>`) still produce
+/// accurate refusals when targeted from a component `animator` or outer box.
+#[test]
+fn svg_part_invalid_properties_from_animator_or_outer_box_refuse_cleanly() {
+    let make_animator_page = |heading_line: &str, keys: &str| {
+        format!(
+            "keyframes bad\n  {heading_line}\n    0ms {keys}\n    200ms {keys}\n\ncomponent Page\n  props\n    close: action\n  animator\n    layer main\n      entry\n        to play\n      state play animation=\"bad\"\n  view\n    column\n      svg viewBox=\"0 0 100 100\" width=100\n        g id=\"head\" transform-origin=\"50 50\"\n          circle id=\"eye\" cx=50 cy=50 r=10 fill=#ffffff\n      button press=close\n        text \"Close\"\n"
+        )
+    };
+
+    // 1. Box look `background-color` on `<circle>` via animator -> `svg.part_property` suggesting `fill`.
+    let found = refusals(&make_animator_page("\"eye\"", "background-color=#ff0000"));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "svg.part_property");
+    assert!(found[0].1.contains("takes `fill`"), "{found:?}");
+
+    // 2. Box geometry `border-radius` on `<g>` via animator -> `svg.part_property`.
+    let found = refusals(&make_animator_page("\"head\"", "border-radius=8"));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "svg.part_property");
+    assert!(found[0].1.contains("has no box"), "{found:?}");
+
+    // 3. Ranged heading (`from=` / `to=` -> `visibility`) on part via animator -> `svg.part_property`.
+    let found = refusals(&make_animator_page("\"eye\" from=0ms to=100ms", "opacity=1"));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "svg.part_property");
+    assert!(found[0].1.contains("only for a stretch of the block"), "{found:?}");
+
+    // 4. `d` on `<g>` via animator -> `keyframes.d_on_shape`.
+    let found = refusals(&make_animator_page("\"head\"", "d=\"M 0 0 L 10 10\""));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "keyframes.d_on_shape");
+
+    // 5. Same box property refused from outer `<column animation=...>`.
+    let outer = "keyframes bad\n  \"eye\"\n    0ms background-color=#ff0000\n    200ms background-color=#00ff00\n\ncomponent Page\n  props\n    close: action\n  view\n    column animation=\"bad\"\n      svg viewBox=\"0 0 100 100\" width=100\n        circle id=\"eye\" cx=50 cy=50 r=10 fill=#ffffff\n      button press=close\n        text \"Close\"\n";
+    let found = refusals(outer);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "svg.part_property");
+}
+
+/// Duplicate IDs inside `<svg>` or colliding with outer component element IDs
+/// are cleanly refused with `id.twice`.
+#[test]
+fn svg_part_duplicate_and_colliding_ids_are_refused() {
+    let dup_inside = "component Page\n  props\n    close: action\n  view\n    column\n      svg viewBox=\"0 0 100 100\" width=100\n        g id=\"head\"\n          circle id=\"head\" cx=50 cy=50 r=10 fill=#ffffff\n      button press=close\n        text \"Close\"\n";
+    let found = refusals(dup_inside);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "id.twice");
+
+    let collide_outer = "component Page\n  props\n    close: action\n  view\n    column id=\"head\"\n      svg viewBox=\"0 0 100 100\" width=100\n        g id=\"head\"\n          circle cx=50 cy=50 r=10 fill=#ffffff\n      button press=close\n        text \"Close\"\n";
+    let found = refusals(collide_outer);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "id.twice");
+}
+
+/// An SVG part inside an inline `for` body cannot be targeted across the row
+/// boundary by a component `animator` (`keyframes.heading_use`), while a player
+/// inside the same `for` body joins it cleanly.
+#[test]
+fn svg_part_inside_inline_for_respects_row_boundary() {
+    let across_row = r##"keyframes pulse
+  "dot"
+    0ms opacity=0.3
+    200ms opacity=1
+
+component Page
+  props
+    close: action
+  state items = ["a", "b"]
+  animator
+    layer main
+      entry
+        to run
+      state run animation="pulse infinite"
+  view
+    column
+      for item in items key=item
+        svg viewBox="0 0 24 24" width=24
+          circle id="dot" cx=12 cy=12 r=6 fill=#ffffff
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(across_row);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "keyframes.heading_use");
+
+    let inside_row = r##"keyframes pulse
+  "dot"
+    0ms opacity=0.3
+    200ms opacity=1
+
+component Page
+  props
+    close: action
+  state items = ["a", "b"]
+  view
+    column
+      for item in items key=item
+        box animation="pulse infinite"
+          svg viewBox="0 0 24 24" width=24
+            circle id="dot" cx=12 cy=12 r=6 fill=#ffffff
+      button press=close
+        text "Close"
+"##;
+    let files = [("main.pr", MAIN), ("page.pr", inside_row)];
+    primer_compile::check(&files, "main").expect("player inside same inline `for` body joins inner SVG part cleanly");
+}
+
+/// Outer `-primer-exit-animation` targeting inner SVG parts and a `transferable`
+/// single-`<svg>` mascot component paired via `shared-element=` both compile
+/// cleanly with zero warnings.
+#[test]
+fn svg_part_targeted_by_outer_exit_animation_and_transferable_mascot() {
+    let exit_page = r##"keyframes leave_rig
+  "card"
+    0ms opacity=1
+    200ms opacity=0
+  "head"
+    0ms rotate=0
+    200ms rotate=25
+  "mouth"
+    0ms fill=#16a34a
+    200ms fill=#dc2626
+
+component Page
+  props
+    close: action
+  state show = true
+  view
+    column
+      if show
+        column id="card" -primer-exit-animation="leave_rig"
+          svg viewBox="0 0 100 100" width=100
+            g id="head" transform-origin="50 50"
+              circle cx=50 cy=50 r=20 fill=#fbbf24
+              path id="mouth" d="M 40 55 L 60 55" fill=#16a34a
+      button press=close
+        text "Close"
+"##;
+    let files = [("main.pr", MAIN), ("page.pr", exit_page)];
+    let checked = primer_compile::check(&files, "main").expect("outer exit animation targeting SVG parts must check");
+    let (emitted, warnings) = primer_compile::emit_with_warnings(&checked, &files, &HEADER);
+    let (plan, _, _, _) = emitted.expect("outer exit animation targeting SVG parts must emit");
+    assert!(warnings.warnings.is_empty(), "expected 0 warnings, got {:?}", warnings.warnings);
+    assert!(!plan.tables().exit_animations.is_empty(), "exit animation emitted");
+
+    let transferable_main = r##"keyframes idle
+  "head"
+    0ms rotate=-6
+    400ms rotate=6
+
+keyframes excited
+  "head"
+    0ms rotate=15 translate="0 -5"
+    400ms rotate=-15 translate="0 0"
+
+routes nav
+  one "/"
+  two "/two"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("one"))
+  action next
+    nav = push(nav, path("two"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "one"
+        PageOne(next=next)
+      if e.name == "two"
+        PageTwo
+
+component Mascot transferable
+  props
+    mood: number
+  animator
+    layer body
+      entry
+        to mood_blend
+      blend mood_blend by=mood
+        0 animation="idle infinite"
+        1 animation="excited infinite"
+  view
+    svg viewBox="0 0 100 100" width=100 height=100
+      g id="head" transform-origin="50 50"
+        circle cx=50 cy=50 r=20 fill=#fbbf24
+
+component PageOne
+  props
+    next: action
+  view
+    column
+      Mascot(mood=0) shared-element="hero_mascot"
+      button press=next
+        text "Next"
+
+component PageTwo
+  view
+    column
+      Mascot(mood=1) shared-element="hero_mascot"
+"##;
+    let t_files = [("main.pr", transferable_main)];
+    let checked = primer_compile::check(&t_files, "main").expect("transferable SVG mascot must check");
+    let (emitted, warnings) = primer_compile::emit_with_warnings(&checked, &t_files, &HEADER);
+    let _ = emitted.expect("transferable SVG mascot must emit");
+    assert!(warnings.warnings.is_empty(), "expected 0 warnings on transferable SVG mascot, got {:?}", warnings.warnings);
+}
+
+/// Mixing a non-animator animation with an `animator` on the same SVG part
+/// property (directly or via inherited paint) is cleanly refused.
+#[test]
+fn svg_part_animator_conflict_with_own_or_inherited_non_animator_paint_refuses() {
+    let direct_overlap = r##"keyframes spin_own
+  0ms rotate=0
+  200ms rotate=10
+
+keyframes spin_anim
+  "head"
+    0ms rotate=0
+    200ms rotate=20
+
+component Page
+  props
+    close: action
+  animator
+    layer main
+      entry
+        to go
+      state go animation="spin_anim infinite"
+  view
+    column
+      svg viewBox="0 0 100 100" width=100
+        g id="head" transform-origin="50 50" animation="spin_own infinite"
+          circle cx=50 cy=50 r=15 fill=#fbbf24
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(direct_overlap);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "keyframes.heading_overlap");
+
+    let inherited_paint = r##"keyframes group_red
+  0ms fill=#ff0000
+  200ms fill=#00ff00
+
+keyframes anim_blue
+  "eye"
+    0ms fill=#0000ff
+    200ms fill=#ffffff
+
+component Page
+  props
+    close: action
+  animator
+    layer main
+      entry
+        to go
+      state go animation="anim_blue infinite"
+  view
+    column
+      svg viewBox="0 0 100 100" width=100
+        g fill=#ff0000 animation="group_red infinite"
+          circle id="eye" cx=50 cy=50 r=15
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(inherited_paint);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "svg.paint_keyed_twice");
+
+    // Overlapping inherited paint within ONE single animator state block (same
+    // clock keying both `<g id="group">` and its inheriting `<circle id="eye">`)
+    // must also be refused with `svg.paint_keyed_twice`.
+    let same_clock_inherited_paint = r##"keyframes bad_state
+  "group"
+    0ms fill=#ff0000
+    200ms fill=#00ff00
+  "eye"
+    0ms fill=#0000ff
+    200ms fill=#ffffff
+
+component Page
+  props
+    close: action
+  animator
+    layer main
+      entry
+        to go
+      state go animation="bad_state infinite"
+  view
+    column
+      svg viewBox="0 0 100 100" width=100
+        g id="group" fill=#ff0000
+          circle id="eye" cx=50 cy=50 r=15
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(same_clock_inherited_paint);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "svg.paint_keyed_twice");
+}
+
+/// Two independent `d` clocks (whether separate element animations or separate
+/// `animator` layers) that both move the same `transform-box="fill-box"` group's
+/// bounding box are refused cleanly with `keyframes.heading_overlap` rather than
+/// emitting conflicting origin tracks.
+#[test]
+fn svg_fill_box_independent_d_clocks_refuse_cleanly() {
+    let two_layers = r##"keyframes morph_left
+  "left"
+    0ms d="M 20 0 L 40 0 L 40 20 L 20 20 Z"
+    200ms d="M 0 0 L 40 0 L 40 20 L 0 20 Z"
+
+keyframes morph_right
+  "right"
+    0ms d="M 40 0 L 60 0 L 60 20 L 40 20 Z"
+    200ms d="M 40 0 L 90 0 L 90 20 L 40 20 Z"
+
+component Page
+  props
+    close: action
+  animator
+    layer a
+      entry
+        to run_a
+      state run_a animation="morph_left infinite"
+    layer b
+      entry
+        to run_b
+      state run_b animation="morph_right infinite"
+  view
+    column
+      svg viewBox="0 0 100 100" width=100
+        g id="wing" transform-box="fill-box" transform-origin="50% 50%" rotate=45
+          path id="left" d="M 20 0 L 40 0 L 40 20 L 20 20 Z" fill=#38bdf8
+          path id="right" d="M 40 0 L 60 0 L 60 20 L 40 20 Z" fill=#f59e0b
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(two_layers);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "keyframes.heading_overlap");
+
+    let two_element_clocks = r##"keyframes morph_left
+  0ms d="M 20 0 L 40 0 L 40 20 L 20 20 Z"
+  200ms d="M 0 0 L 40 0 L 40 20 L 0 20 Z"
+
+keyframes morph_right
+  0ms d="M 40 0 L 60 0 L 60 20 L 40 20 Z"
+  200ms d="M 40 0 L 90 0 L 90 20 L 40 20 Z"
+
+component Page
+  props
+    close: action
+  view
+    column
+      svg viewBox="0 0 100 100" width=100
+        g id="wing" transform-box="fill-box" transform-origin="50% 50%" rotate=45
+          path id="left" d="M 20 0 L 40 0 L 40 20 L 20 20 Z" fill=#38bdf8 animation="morph_left infinite"
+          path id="right" d="M 40 0 L 60 0 L 60 20 L 40 20 Z" fill=#f59e0b animation="morph_right infinite"
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(two_element_clocks);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "keyframes.heading_overlap");
+
+    // Two independently morphing and rotating `<path>` elements with their own
+    // `transform-box="fill-box"` inside a plain unmoved `<g>` have independent
+    // bounding boxes and MUST compile cleanly without false overlap refusals.
+    let independent_in_plain_group = r##"keyframes morph_a
+  0ms d="M 10 10 L 30 10 L 30 30 L 10 30 Z" rotate=0
+  200ms d="M 10 10 L 45 10 L 45 30 L 10 30 Z" rotate=45
+
+keyframes morph_b
+  0ms d="M 60 10 L 80 10 L 80 30 L 60 30 Z" rotate=0
+  200ms d="M 55 10 L 90 10 L 90 30 L 55 30 Z" rotate=-45
+
+component Page
+  props
+    close: action
+  view
+    column
+      svg viewBox="0 0 100 100" width=100
+        g
+          path id="a" transform-box="fill-box" transform-origin="50% 50%" d="M 10 10 L 30 10 L 30 30 L 10 30 Z" fill=#38bdf8 animation="morph_a infinite"
+          path id="b" transform-box="fill-box" transform-origin="50% 50%" d="M 60 10 L 80 10 L 80 30 L 60 30 Z" fill=#f59e0b animation="morph_b infinite"
+      button press=close
+        text "Close"
+"##;
+    let files = [("main.pr", MAIN), ("page.pr", independent_in_plain_group)];
+    let checked = primer_compile::check(&files, "main").expect("independent fill-box paths in a plain group must check cleanly");
+    let _ = primer_compile::emit(&checked, &HEADER).expect("independent fill-box paths in a plain group must emit cleanly");
+
+    // An independent `d` animation on a descendant `<path>` that changes a
+    // `fill-box` group's percentage `translate` while a separate clock keys
+    // `translate` on that group must be refused (`keyframes.heading_overlap`)
+    // rather than overwriting the authored translation.
+    let independent_morph_vs_translate = r##"keyframes slide
+  0ms translate="0 0"
+  200ms translate="30 0"
+
+keyframes morph
+  0ms d="M 0 0 L 20 0 L 20 20 L 0 20 Z"
+  200ms d="M 0 0 L 40 0 L 40 20 L 0 20 Z"
+
+component Page
+  props
+    close: action
+  view
+    column
+      svg viewBox="0 0 100 100" width=100
+        g id="wing" transform-box="fill-box" transform-origin="0 0" translate="50% 0" animation="slide infinite"
+          path id="blade" d="M 0 0 L 20 0 L 20 20 L 0 20 Z" fill=#38bdf8 animation="morph infinite"
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(independent_morph_vs_translate);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "keyframes.heading_overlap");
+
+    let two_layer_morph_vs_translate = r##"keyframes morph_only
+  "box"
+    0ms d="M 0 0 L 20 0 L 20 20 L 0 20 Z"
+    200ms d="M 0 0 L 40 0 L 40 20 L 0 20 Z"
+
+keyframes slide_only
+  "box"
+    0ms translate="0 0"
+    200ms translate="30 0"
+
+component Page
+  props
+    close: action
+  animator
+    layer morph_layer
+      entry
+        to m
+      state m animation="morph_only infinite"
+    layer slide_layer
+      entry
+        to s
+      state s animation="slide_only infinite"
+  view
+    column
+      svg viewBox="0 0 100 100" width=100
+        path id="box" transform-box="fill-box" transform-origin="0 0" translate="50% 0" d="M 0 0 L 20 0 L 20 20 L 0 20 Z" fill=#38bdf8
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(two_layer_morph_vs_translate);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "keyframes.heading_overlap");
+
+    // Two overlapping `0..100` paths inside a rotated `fill-box` group that
+    // independently shrink to `0..50` (each isolated walk sees no bbox change,
+    // yet together they shift the center from 50 to 25) must be refused.
+    let joint_shrink_overlap = r##"keyframes shrink_a
+  "a"
+    0ms d="M 0 0 L 100 0 L 100 20 L 0 20 Z"
+    200ms d="M 0 0 L 50 0 L 50 20 L 0 20 Z"
+
+keyframes shrink_b
+  "b"
+    0ms d="M 0 0 L 100 0 L 100 20 L 0 20 Z"
+    200ms d="M 0 0 L 50 0 L 50 20 L 0 20 Z"
+
+component Page
+  props
+    close: action
+  animator
+    layer la
+      entry
+        to run_a
+      state run_a animation="shrink_a infinite"
+    layer lb
+      entry
+        to run_b
+      state run_b animation="shrink_b infinite"
+  view
+    column
+      svg viewBox="0 0 100 100" width=100
+        g id="wing" transform-box="fill-box" transform-origin="50% 50%" rotate=45
+          path id="a" d="M 0 0 L 100 0 L 100 20 L 0 20 Z" fill=#38bdf8
+          path id="b" d="M 0 0 L 100 0 L 100 20 L 0 20 Z" fill=#f59e0b
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(joint_shrink_overlap);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "keyframes.heading_overlap");
+
+    // A `fill-box` group whose only move is an identity transform (`rotate=0`,
+    // `scale=1`) or absolute point `translate="10 0"` does not depend on its
+    // bounding box, so independently morphing paths inside it compile cleanly.
+    let identity_and_abs_translate_fill_box = r##"keyframes morph_left
+  0ms d="M 20 0 L 40 0 L 40 20 L 20 20 Z"
+  200ms d="M 0 0 L 40 0 L 40 20 L 0 20 Z"
+
+keyframes morph_right
+  0ms d="M 40 0 L 60 0 L 60 20 L 40 20 Z"
+  200ms d="M 40 0 L 90 0 L 90 20 L 40 20 Z"
+
+component Page
+  props
+    close: action
+  view
+    column
+      svg viewBox="0 0 100 100" width=100
+        g id="wing_abs" transform-box="fill-box" translate="10 0"
+          path id="left_a" d="M 20 0 L 40 0 L 40 20 L 20 20 Z" fill=#38bdf8 animation="morph_left infinite"
+          path id="right_a" d="M 40 0 L 60 0 L 60 20 L 40 20 Z" fill=#f59e0b animation="morph_right infinite"
+        g id="wing_id" transform-box="fill-box" transform-origin="50% 50%" rotate=0 scale=1
+          path id="left_b" d="M 20 0 L 40 0 L 40 20 L 20 20 Z" fill=#38bdf8 animation="morph_left infinite"
+          path id="right_b" d="M 40 0 L 60 0 L 60 20 L 40 20 Z" fill=#f59e0b animation="morph_right infinite"
+      button press=close
+        text "Close"
+"##;
+    let files = [("main.pr", MAIN), ("page.pr", identity_and_abs_translate_fill_box)];
+    let checked = primer_compile::check(&files, "main").expect("identity transform and absolute translate in fill-box groups must check cleanly");
+    let _ = primer_compile::emit(&checked, &HEADER).expect("identity transform and absolute translate in fill-box groups must emit cleanly");
+
+    // Mutually exclusive states on the SAME animator layer morphing different
+    // paths inside one rotated `fill-box` group compile cleanly (they never
+    // run simultaneously as independent layers).
+    let exclusive_states_same_layer = r##"keyframes morph_left
+  "left"
+    0ms d="M 20 0 L 40 0 L 40 20 L 20 20 Z"
+    200ms d="M 0 0 L 40 0 L 40 20 L 0 20 Z"
+
+keyframes morph_right
+  "right"
+    0ms d="M 40 0 L 60 0 L 60 20 L 40 20 Z"
+    200ms d="M 40 0 L 90 0 L 90 20 L 40 20 Z"
+
+component Page
+  props
+    close: action
+  state swap = false
+  animator
+    layer a
+      entry
+        to run_a
+      state run_a animation="morph_left infinite"
+        to run_b when=swap
+      state run_b animation="morph_right infinite"
+        to run_a when=(not swap)
+  view
+    column
+      svg viewBox="0 0 100 100" width=100
+        g id="wing" transform-box="fill-box" transform-origin="50% 50%" rotate=45
+          path id="left" d="M 20 0 L 40 0 L 40 20 L 20 20 Z" fill=#38bdf8
+          path id="right" d="M 40 0 L 60 0 L 60 20 L 40 20 Z" fill=#f59e0b
+      button press=close
+        text "Close"
+"##;
+    let files = [("main.pr", MAIN), ("page.pr", exclusive_states_same_layer)];
+    let checked = primer_compile::check(&files, "main").expect("mutually exclusive states on one layer morphing different paths must check cleanly");
+    let _ = primer_compile::emit(&checked, &HEADER).expect("mutually exclusive states on one layer morphing different paths must emit cleanly");
+
+    // Mixing `stroke-dasharray` on a normal animation with `stroke-dashoffset`
+    // on an exit animation of the same path is refused (`keyframes.dash_not_keyable`)
+    // so the exit offset cannot inherit a stale mutated dash gap.
+    let dasharray_normal_vs_dashoffset_exit = r##"keyframes dash_loop
+  0ms stroke-dasharray="100 100"
+  200ms stroke-dasharray="100 10"
+
+keyframes dash_exit
+  "card"
+    0ms opacity=1
+    200ms opacity=0
+  "line"
+    0ms stroke-dashoffset=0
+    200ms stroke-dashoffset=100
+
+component Page
+  props
+    close: action
+  state show = true
+  view
+    column
+      if show
+        column id="card" -primer-exit-animation="dash_exit"
+          svg viewBox="0 0 100 10" width=100
+            path id="line" d="M 0 5 L 100 5" fill="none" stroke=#ffffff stroke-width=2 stroke-dasharray="100 100" animation="dash_loop infinite"
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(dasharray_normal_vs_dashoffset_exit);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "keyframes.dash_not_keyable");
+}
+
+/// An `<svg>` with `-primer-enter-animation` keying `fill="currentColor"` on a
+/// runtime-bound `color` refuses cleanly during emit (`svg.not_written_out`,
+/// zero compiler faults), and an `<svg>` whose `-primer-enter-animation` and
+/// outer heading both key `fill` is refused with `svg.paint_keyed_twice`.
+#[test]
+fn svg_enter_animation_dynamic_current_color_and_outer_paint_conflict_refuse_cleanly() {
+    let dynamic_current_color = r##"keyframes warm
+  0ms fill="currentColor"
+  200ms fill=#ffffff
+
+component Page
+  props
+    close: action
+  state show = true
+  view
+    column
+      if show
+        svg viewBox="0 0 100 100" width=100 color=(show ? #ff0000 : #ffff00) -primer-enter-animation="warm"
+          circle cx=50 cy=50 r=20
+      button press=close
+        text "Close"
+"##;
+    let files = [("main.pr", MAIN), ("page.pr", dynamic_current_color)];
+    let checked = primer_compile::check(&files, "main").expect("dynamic currentColor enter animation checks");
+    let err = primer_compile::emit(&checked, &HEADER).expect_err("dynamic currentColor enter animation must refuse at emit");
+    assert!(err.faults.is_empty(), "must not emit a compiler fault: {:?}", err.faults);
+    assert_eq!(err.refusals.len(), 1, "{:?}", err.refusals);
+    assert_eq!(err.refusals[0].id, "svg.not_written_out");
+
+    let enter_vs_outer_paint = r##"keyframes warm
+  0ms fill=#00ff00
+  200ms fill=#ffffff
+
+keyframes cold
+  "icon"
+    0ms fill=#000000
+    200ms fill=#ffff00
+
+component Page
+  props
+    close: action
+  state show = true
+  view
+    column animation="cold infinite"
+      if show
+        svg id="icon" viewBox="0 0 100 100" width=100 -primer-enter-animation="warm"
+          circle cx=50 cy=50 r=20
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(enter_vs_outer_paint);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "svg.paint_keyed_twice");
+}
+
+/// A scene-file `<svg>` with its own box-only `animation=` whose paint is
+/// keyed by an outer heading does not emit a duplicate timeline or state-machine
+/// layer for the SVG's own animation.
+#[test]
+fn svg_own_box_animation_with_joined_paint_does_not_emit_duplicate_player() {
+    let page = r##"keyframes fade
+  0ms opacity=0.5
+  200ms opacity=1
+
+keyframes tint
+  "icon"
+    0ms fill=#ff0000
+    200ms fill=#00ff00
+
+component Page
+  props
+    close: action
+  view
+    column animation="tint infinite"
+      svg id="icon" viewBox="0 0 100 100" width=100 animation="fade infinite"
+        circle cx=50 cy=50 r=20 fill=#ff0000
+      button press=close
+        text "Close"
+"##;
+    let r = Board::of(&scene(page));
+    // Exactly two animations/layers: `tint` (on column + joined icon fill) and
+    // `fade` (on icon opacity) — NOT a third empty duplicate for `fade`.
+    assert_eq!(r.of_type("LinearAnimationBase").len(), 2, "expected 2 LinearAnimationBase timelines (tint + fade)");
+    assert_eq!(r.of_type("StateMachineLayerBase").len(), 2, "expected 2 StateMachineLayerBase layers (tint + fade)");
 }

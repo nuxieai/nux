@@ -7,18 +7,16 @@
 //! ([`Checker::places`]); a test's `tap` reads it too.
 //!
 //! **A heading, at the element that plays its block.** Each heading other
-//! than the player's own names an element of the same component's view
-//! that is the player or beneath it, and that element is then keyed on the
-//! player's clock ([`out::ElementDecl::joins`]). Else it is refused at the
-//! player's `animation=`, with a note at the heading: a part of a drawing
-//! beneath a player above its `svg` (`keyframes.heading_part`); a use, the
-//! rows of a `for`, or an element
-//! one of them draws (`keyframes.heading_use`); an `id` no element has
-//! (`id.unknown`); an element that is not beneath the player
-//! (`keyframes.heading_outside`). A part of a drawing beneath its `svg`
-//! or a part that holds it, playing the block, joins that clock as the
-//! drawing is checked, since the drawing is walked with every animation
-//! that keys its parts ([`Checker::part_joins`]). An element under an `if` or a `match`
+//! than the player's own names an element (or part of an `svg` drawing) of
+//! the same component's view that is the player or beneath it, and that
+//! element or part is then keyed on the player's clock
+//! ([`out::ElementDecl::joins`]). Else it is refused at the player's
+//! `animation=`, with a note at the heading: a use, the rows of a `for`, or
+//! an element one of them draws (`keyframes.heading_use`); an `id` no
+//! element has (`id.unknown`); an element or part that is not beneath the
+//! player (`keyframes.heading_outside`). Drawings are walked once every
+//! heading and `animator` state has joined their parts
+//! ([`Checker::finalize_svgs`]). An element under an `if` or a `match`
 //! beneath the player is keyed like any other: it joins the clock where
 //! it is when it shows. A property of an element is keyed by one block: a
 //! heading that keys one its own animation or an earlier heading keys too
@@ -70,8 +68,10 @@ pub(super) enum IdPlace {
     /// body join it cleanly.
     RowElement { owner: usize, at: Vec<Step> },
     /// A part of a drawing, at its steps from the top of the view: the
-    /// `svg`'s, then a [`Step::Part`] for each part down to it.
-    Part { at: Vec<Step> },
+    /// `svg`'s, then a [`Step::Part`] for each part down to it. When inside
+    /// an inline `for` body, `owner` records the loop's row component so
+    /// outer players cannot reach across the row boundary.
+    Part { owner: Option<usize>, at: Vec<Step> },
     /// A run of a paragraph.
     Run,
     /// A use of the component at this position.
@@ -98,23 +98,20 @@ struct Player {
     animation: Animation,
 }
 
-/// What a heading names, once resolved: an element or host tag that joins the
-/// player's clock, or a refusal.
+/// What a heading names, once resolved: an element, drawing part, or host tag
+/// that joins the player's clock, or a refusal.
 enum Resolved {
     Joins(Vec<Step>),
+    /// A part of an `svg` drawing beneath the player (whether played on the
+    /// `svg`, on an ancestor part, on an outer element, or by a component
+    /// `animator`).
+    PartJoins(Vec<Step>),
     /// A host-read tag beneath the player, by its index in
     /// `ComponentInfo::host_tags` and its tag declaration index.
     HostTag { index: usize, declared: usize },
     /// An engine tag (such as `text-motion` or `text-range`) attached to an
     /// element beneath the player.
     EngineTag { element_at: Vec<Step>, tag_path: Vec<usize>, declared: usize },
-    /// A part of a drawing beneath a player of that drawing: joined as the
-    /// drawing is checked ([`Checker::part_joins`]).
-    InDrawing,
-    /// A part of a drawing named by a player that is not that drawing's
-    /// `svg` or a part holding it: one above the `svg` when `beneath`,
-    /// otherwise one whose nearest holder with the part is above the `svg`.
-    Part { beneath: bool },
     Run,
     Use(usize),
     Row(usize),
@@ -159,7 +156,7 @@ impl<'a> Checker<'a> {
                     found.entry(id.text.clone()).or_insert(place);
                 }
                 if let Some(svg) = &element.svg {
-                    self.parts_in(&svg.parts, at, found);
+                    self.parts_in(&svg.parts, None, at, found);
                 }
                 self.tags_in(&element.tags, at, &mut Vec::new(), found);
                 self.places_in(&element.children, at, found);
@@ -225,7 +222,7 @@ impl<'a> Checker<'a> {
                     found.entry(id.text.clone()).or_insert(place);
                 }
                 if let Some(svg) = &element.svg {
-                    self.parts_in(&svg.parts, at, found);
+                    self.parts_in(&svg.parts, Some(owner), at, found);
                 }
                 self.tags_in(&element.tags, at, &mut Vec::new(), found);
                 for (line, child) in self.meter.each(element.children.iter().enumerate()) {
@@ -299,14 +296,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn parts_in(&self, parts: &[ElementDecl], at: &mut Vec<Step>, found: &mut HashMap<String, IdPlace>) {
+    fn parts_in(&self, parts: &[ElementDecl], owner: Option<usize>, at: &mut Vec<Step>, found: &mut HashMap<String, IdPlace>) {
         for (index, part) in self.meter.each(parts.iter().enumerate()) {
             at.push(Step::Part(index));
             if let Some(id) = &part.id {
-                found.entry(id.text.clone()).or_insert_with(|| IdPlace::Part { at: at.clone() });
+                found.entry(id.text.clone()).or_insert_with(|| IdPlace::Part { owner, at: at.clone() });
             }
             if let Some(drawn) = &part.part {
-                self.parts_in(&drawn.parts, at, found);
+                self.parts_in(&drawn.parts, owner, at, found);
             }
             at.pop();
         }
@@ -371,16 +368,25 @@ impl<'a> Checker<'a> {
                     self.raise(Raised { also, ..Raised::new(file, elem_span, ids::ANIMATION_TWO_DRIVERS, message, ids::ANIMATION_TWO_DRIVERS.remedy()) });
                 }
             }
-            let mut joins: Vec<(Vec<Step>, Animation, String)> = Vec::new();
+            let mut joins: Vec<(Vec<Step>, Animation, String, bool)> = Vec::new();
             for player in self.meter.each(players) {
                 self.heading_joins(component, &player, &mut resolved_host, &mut joins);
             }
             let file = self.components.get(component).map_or(0, |info| info.file);
-            for (at, animation, tag) in self.meter.each(joins) {
-                // An element a heading names is keyed as a box, an `svg`
-                // among them: the paints an `svg` passes to its parts are
-                // its own animation's.
-                if !self.animation_fits(file, &animation, &tag, KeyedOn::Box) {
+            for (at, animation, tag, is_part) in self.meter.each(joins) {
+                let fits = if is_part {
+                    let part_id = self
+                        .components
+                        .get(component)
+                        .and_then(|info| element_at(&info.view, &at))
+                        .and_then(|el| el.id.as_ref())
+                        .map(|id| id.text.clone());
+                    self.animation_fits_on(file, &animation, &tag, KeyedOn::Part, part_id.as_deref())
+                } else {
+                    let keyed_as = if tag == words::SVG { KeyedOn::Svg } else { KeyedOn::Box };
+                    self.animation_fits(file, &animation, &tag, keyed_as)
+                };
+                if !fits {
                     continue;
                 }
                 if self.overlaps(component, file, &at, &animation) {
@@ -726,7 +732,7 @@ impl<'a> Checker<'a> {
         component: usize,
         player: &Player,
         resolved_host: &mut HashSet<(usize, usize)>,
-        joins: &mut Vec<(Vec<Step>, Animation, String)>,
+        joins: &mut Vec<(Vec<Step>, Animation, String, bool)>,
     ) {
         let Some(block) = self.keyframes.get(player.animation.keyframes).and_then(|info| info.checked.as_ref()) else { return };
         let block_file = self.keyframes.get(player.animation.keyframes).map_or(0, |info| info.file);
@@ -773,7 +779,16 @@ impl<'a> Checker<'a> {
                     }
                     let Some(element) = self.components.get(component).and_then(|info| element_at(&info.view, &at)) else { continue };
                     let tag = element.tag.text.clone();
-                    joins.push((at, Animation { heading: Some(index), ..player.animation.clone() }, tag));
+                    joins.push((at, Animation { heading: Some(index), ..player.animation.clone() }, tag, false));
+                    continue;
+                }
+                Resolved::PartJoins(at) => {
+                    if !self.undefer_heading(player.animation.keyframes, index) {
+                        continue;
+                    }
+                    let Some(element) = self.components.get(component).and_then(|info| element_at(&info.view, &at)) else { continue };
+                    let tag = element.tag.text.clone();
+                    joins.push((at, Animation { heading: Some(index), ..player.animation.clone() }, tag, true));
                     continue;
                 }
                 // A recording reads the one block its root plays, the
@@ -799,20 +814,7 @@ impl<'a> Checker<'a> {
                     let fix = format!("Key `{quoted}` in the block the root of `{name}` plays, and keep `{block_name}` for the elements beneath this `{}`.", player.tag);
                     (ids::RECORDING_ANIMATION, message, Remedy::written(Written::RecordingAnimationInner, fix))
                 }
-                Resolved::Refused | Resolved::InDrawing => continue,
-                Resolved::Part { beneath } => (
-                    ids::KEYFRAMES_HEADING_PART,
-                    format!(
-                        "`{quoted}` is a part of the drawing of an `{svg}` {place} this `{tag}`: a heading names a part only in a block played on its `{svg}` or on a part that holds it",
-                        svg = words::SVG,
-                        place = if beneath { "beneath" } else { "outside" },
-                        tag = player.tag
-                    ),
-                    Remedy::written(
-                        Written::HeadingPart,
-                        format!("Name `{quoted}` in a block that `{}=` plays on the `{}` that draws it, and keep this block for the elements outside the drawing.", words::ANIMATION, words::SVG),
-                    ),
-                ),
+                Resolved::Refused => continue,
                 Resolved::Run => {
                     let ways = [
                         format!("animate the paragraph itself by its `{}`", words::ID),
@@ -1019,22 +1021,26 @@ impl<'a> Checker<'a> {
             }
             Some(IdPlace::HostTag { index, declared, at, .. }) if at.starts_with(player) => Resolved::HostTag { index: *index, declared: *declared },
             Some(IdPlace::HostTag { at, .. }) => Resolved::Outside { holder: holder_of(&info.view, at, player), host_tag: true },
-            // A part beneath a player of its own drawing, the `svg` or a
-            // part that holds it, joins that player's clock as the drawing
-            // is checked ([`Checker::part_joins`]); one beneath a player
-            // above the `svg` is refused.
-            Some(IdPlace::Part { at }) if at.starts_with(player) => {
-                let drawing = at.iter().take_while(|step| !matches!(step, Step::Part(_))).count(); // unmetered: a path of a view, bounded by its depth
-                if player.len() >= drawing { Resolved::InDrawing } else { Resolved::Part { beneath: true } }
-            }
-            // A part not beneath the player: a player within its drawing
-            // moves to a holder there; one outside the drawing cannot name
-            // it from any holder above the `svg`, so it is told to name the
-            // part in a block played on the `svg`.
-            Some(IdPlace::Part { at }) => {
-                let drawing = at.iter().take_while(|step| !matches!(step, Step::Part(_))).count(); // unmetered: a path of a view, bounded by its depth
-                let holder = holder_of(&info.view, at, player);
-                if holder.len() < drawing { Resolved::Part { beneath: false } } else { Resolved::Outside { holder, host_tag: false } }
+            // A part of an `svg` drawing beneath the player joins that player's
+            // clock whether played on the `svg`, an ancestor part, an outer
+            // element, or the component's `animator`, respecting inline `for`
+            // and slotted-use boundaries identically to elements.
+            Some(IdPlace::Part { owner, at }) => {
+                if at.strip_prefix(player).is_some_and(|rest| !rest.iter().any(Step::is_boundary)) {
+                    Resolved::PartJoins(at.clone())
+                } else if let Some(owner) = owner {
+                    let player_depth = player.iter().filter(|step| step.is_boundary()).count(); // unmetered: bounded by view depth
+                    let target_depth = at.iter().filter(|step| step.is_boundary()).count(); // unmetered: bounded by view depth
+                    let shared = at.iter().zip(player).take_while(|(one, two)| one == two).count(); // unmetered: bounded by view depth
+                    let shared_depth = at.iter().take(shared).filter(|step| step.is_boundary()).count(); // unmetered: bounded by view depth
+                    if player_depth == target_depth && shared_depth == player_depth {
+                        Resolved::Outside { holder: holder_of(&info.view, at, player), host_tag: false }
+                    } else {
+                        Resolved::Row(*owner)
+                    }
+                } else {
+                    Resolved::Outside { holder: holder_of(&info.view, at, player), host_tag: false }
+                }
             }
             Some(IdPlace::Run) => Resolved::Run,
             Some(IdPlace::Use(used)) => Resolved::Use(*used),
@@ -1131,7 +1137,9 @@ pub(super) fn element_at<'v>(view: &'v [ViewNode], at: &[Step]) -> Option<&'v El
 
 /// [`element_at`], to change.
 pub(super) fn element_at_mut<'v>(view: &'v mut [ViewNode], at: &[Step]) -> Option<&'v mut ElementDecl> {
-    let (Step::Line(first), rest) = at.split_first()? else { return None };
+    let drawing = at.iter().position(|step| matches!(step, Step::Part(_))).unwrap_or(at.len()); // unmetered: a path of a view, bounded by its depth
+    let (to_svg, in_drawing) = at.split_at(drawing);
+    let (Step::Line(first), rest) = to_svg.split_first()? else { return None };
     let mut node = view.get_mut(*first)?;
     for step in rest {
         // unmetered: a path of a view, bounded by its depth
@@ -1156,8 +1164,17 @@ pub(super) fn element_at_mut<'v>(view: &'v mut [ViewNode], at: &[Step]) -> Optio
             _ => return None,
         };
     }
-    match node {
-        ViewNode::Element(found) => Some(found),
-        _ => None,
+    let ViewNode::Element(held) = node else { return None };
+    let mut found: &mut ElementDecl = held;
+    for step in in_drawing {
+        // unmetered: as above
+        let Step::Part(index) = step else { return None };
+        let parts = match (&mut found.svg, &mut found.part) {
+            (Some(svg), _) => &mut svg.parts,
+            (None, Some(drawn)) => &mut drawn.parts,
+            (None, None) => return None,
+        };
+        found = parts.get_mut(*index)?;
     }
+    Some(found)
 }

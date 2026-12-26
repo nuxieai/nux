@@ -135,8 +135,11 @@ impl<'a> Checker<'a> {
         // headings, once its view is checked.
         self.animators();
         // Each block's headings, once every view is checked: a heading may
-        // name an element a use draws.
+        // name an element a use draws or an inner part of an `svg`.
         self.headings();
+        // Walk each `svg` drawing once every animation and `animator` state
+        // keying its parts has been joined.
+        self.finalize_svgs();
         // `motion.two_writers`: check every element across all `transition=`
         // attributes, own animations, enter animations, and joined headings /
         // animator states once headings are resolved.
@@ -3186,12 +3189,7 @@ impl<'a> Checker<'a> {
         // Its box, from its `width` and `height` as placed, its style's
         // among them, and the drawing's shape.
         let sized = drawing.and_then(|drawing| self.symbol_sized(file, element, drawing, &attributes));
-        let keyed = if drawing_read.is_some() {
-            animation.as_ref().map(|animation| self.keyed_properties(animation)).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let svg = drawing_read.and_then(|read| self.svg_decl(file, element, read, &attributes, (animation.as_ref(), &keyed)));
+        let svg = drawing_read.and_then(|read| self.svg_decl(component, file, element, read, &attributes));
         if let Some(first) = element.children.first().filter(|_| image) {
             let message = format!("this `{tag}` holds `{}` beneath it, and an `{tag}` holds nothing: it shows its picture", node_word(first).1);
             self.refuse(file, element.tag.span, ids::IMAGE_CHILDREN, message, ids::IMAGE_CHILDREN.remedy());

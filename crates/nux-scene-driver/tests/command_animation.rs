@@ -1302,3 +1302,603 @@ component Page
     assert_eq!(c.text_of("enters"), "m;a;", "the next trigger takes it on to `active`");
     assert!(near(c.opacity("pip"), 1.0), "active played: {}", c.opacity("pip"));
 }
+
+/// Real end-to-end runtime test: a single `<svg>` mascot rig with inner named
+/// `<g id="head">`, `<g id="wing_left">`, `<path id="mouth">`, and
+/// `<path id="scarf">` driven by a multi-layer component `animator`
+/// (`blend by=mood` + `mix` + `layer react additive=true` + `trigger boop`)
+/// animates transforms, additive translation around non-zero `transform-origin`
+/// without origin double-addition, fill/stroke color, path `d` vertices, and
+/// stroke trim live in `nux-engine`.
+#[test]
+fn single_svg_mascot_animator_blend_additive_trigger_and_morph_live() {
+    let page = r##"keyframes mood_calm
+  "head"
+    0ms rotate=0 translate="0 0"
+    200ms rotate=0 translate="0 0"
+  "mouth"
+    0ms d="M 38 42 Q 50 42 62 42" stroke=#0000ff
+    200ms d="M 38 42 Q 50 42 62 42" stroke=#0000ff
+
+keyframes mood_happy
+  "head"
+    0ms rotate=20 translate="0 -8"
+    200ms rotate=20 translate="0 -8"
+  "mouth"
+    0ms d="M 38 42 Q 50 62 62 42" stroke=#00ff00
+    200ms d="M 38 42 Q 50 62 62 42" stroke=#00ff00
+
+keyframes wing_a
+  "wing_left"
+    0ms rotate=0 opacity=0.4
+    200ms rotate=0 opacity=0.4
+  "scarf"
+    0ms trim-end=0.25
+    200ms trim-end=0.25
+
+keyframes wing_b
+  "wing_left"
+    0ms rotate=40 opacity=1
+    200ms rotate=40 opacity=1
+  "scarf"
+    0ms trim-end=0.75
+    200ms trim-end=0.75
+
+keyframes boop_react
+  "head"
+    0ms rotate=-15 translate="0 -6"
+    200ms rotate=-15 translate="0 -6"
+
+component Page
+  state mood = 0.0
+  state wing_w = 0.0
+
+  action set_half
+    mood = 0.5
+    wing_w = 0.5
+
+  action set_happy
+    mood = 1.0
+    wing_w = 1.0
+
+  action do_boop
+    fire boop
+
+  animator
+    trigger boop
+    layer body
+      entry
+        to mood_blend
+      blend mood_blend by=mood
+        0 animation="mood_calm infinite"
+        1 animation="mood_happy infinite"
+    layer wings
+      entry
+        to wing_mix
+      mix wing_mix
+        animation="wing_a infinite" weight=1
+        animation="wing_b infinite" weight=wing_w
+    layer react additive=true
+      entry
+        to rest
+      state rest
+        to booped on=boop
+      state booped animation="boop_react"
+        to rest exit-time=100%
+
+  view
+    column gap=8
+      svg id="mascot" viewBox="0 0 100 100" width=100 height=100
+        g id="wing_left" transform-origin="25 55"
+          path d="M 25 55 L 8 45 L 14 68 Z" fill=#f59e0b
+        g id="head" transform-origin="50 35"
+          circle cx=50 cy=35 r=22 fill=#fbbf24
+          path id="mouth" d="M 38 42 Q 50 42 62 42" fill="none" stroke=#0000ff stroke-width=3
+        path id="scarf" d="M 30 60 L 70 60" fill="none" stroke=#ea580c stroke-width=4 trim-start=0 trim-end=1
+      button id="half_btn" press=set_half
+        text "Half" font-size=14
+      button id="happy_btn" press=set_happy
+        text "Happy" font-size=14
+      button id="boop_btn" press=do_boop
+        text "Boop" font-size=14
+"##;
+    let files = [("main.pr", ROOT), ("page.pr", page)];
+    let (plan, names, scene) = compile_command(&files);
+    let mut c = Played::from_compiled(plan, names, scene);
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+
+    let mascot_bounds = c.layout_bounds("mascot");
+    let head_slot = common::find_slot_by_name(&c.player.scene, "head").expect("head node");
+    let wing_slot = common::find_slot_by_name(&c.player.scene, "wing_left").expect("wing_left node");
+    let mouth_slot = common::find_slot_by_name(&c.player.scene, "mouth").expect("mouth node");
+    let scarf_slot = common::find_slot_by_name(&c.player.scene, "scarf").expect("scarf node");
+
+    let head_rot = |played: &Played| played.player.scene.transforms.rotation[head_slot as usize].to_degrees();
+    let head_y = |played: &Played| played.player.scene.transforms.y[head_slot as usize];
+    let head_world_ty = |played: &Played| played.player.scene.transforms.world[head_slot as usize].ty();
+    let wing_rot = |played: &Played| played.player.scene.transforms.rotation[wing_slot as usize].to_degrees();
+    let wing_op = |played: &Played| played.player.scene.transforms.opacity[wing_slot as usize];
+    let mouth_color = |played: &Played| common::solid_color_in_subtree(&played.player.scene, mouth_slot).expect("mouth stroke color");
+    let first_shape_in = |played: &Played, root_slot: u32| -> nux::engine::ShapeId {
+        let mut stack = vec![root_slot];
+        while let Some(cur) = stack.pop() {
+            let node = nux::engine::NodeIdx(cur);
+            if played.player.scene.tree.kind(node) == nux::engine::NodeKind::Shape {
+                return nux::engine::ShapeId(played.player.scene.tree.payload(node));
+            }
+            stack.extend(played.player.scene.node_children(cur));
+        }
+        panic!("missing Shape under slot {root_slot}");
+    };
+    let mouth_shape_id = first_shape_in(&c, mouth_slot);
+    let scarf_shape_id = first_shape_in(&c, scarf_slot);
+    let mouth_bounds_max_y = |played: &mut Played| {
+        let _ = common::draw_stream(&mut played.player);
+        played.player.scene.shapes.shape(mouth_shape_id).expect("mouth shape").bounds.max_y
+    };
+    let scarf_trim_end = |played: &Played| -> f32 {
+        let shape = played.player.scene.shapes.shape(scarf_shape_id).expect("scarf shape");
+        shape
+            .paints
+            .iter()
+            .filter_map(|&pid| played.player.scene.shapes.paint(pid))
+            .find_map(|p| p.trim.as_ref().map(|t| t.end))
+            .expect("scarf trim spec")
+    };
+
+    // 1. Calm baseline (mood = 0.0, wing_w = 0.0).
+    assert!((head_rot(&c) - 0.0).abs() < 0.5, "calm head rotation ~0deg, got {}", head_rot(&c));
+    assert!((head_y(&c) - 0.0).abs() < 0.25, "calm head local translate y ~0, got {}", head_y(&c));
+    let expected_origin_ty = mascot_bounds[1] + 35.0;
+    assert!(
+        (head_world_ty(&c) - expected_origin_ty).abs() < 0.5,
+        "calm head world ty should match transform-origin y ({expected_origin_ty}), got {}",
+        head_world_ty(&c)
+    );
+    assert_eq!(mouth_color(&c), 0xFF00_00FF, "calm mouth stroke color is blue");
+    assert!((wing_rot(&c) - 0.0).abs() < 0.5, "wing_a rotation ~0deg, got {}", wing_rot(&c));
+    assert!((wing_op(&c) - 0.4).abs() < 0.05, "wing_a opacity ~0.4, got {}", wing_op(&c));
+    assert!((scarf_trim_end(&c) - 0.25).abs() < 0.05, "wing_a scarf trim-end ~0.25, got {}", scarf_trim_end(&c));
+    let calm_mouth_y = mouth_bounds_max_y(&mut c);
+
+    // 2. Blend halfway (mood = 0.5, wing_w = 0.5).
+    c.tap_id("half_btn");
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+    assert!((head_rot(&c) - 10.0).abs() < 0.5, "mood=0.5 head rotation ~10deg, got {}", head_rot(&c));
+    assert!((head_y(&c) - (-4.0)).abs() < 0.25, "mood=0.5 head translate y ~-4, got {}", head_y(&c));
+    assert!(
+        (head_world_ty(&c) - (expected_origin_ty - 4.0)).abs() < 0.5,
+        "mood=0.5 head world ty should be origin-4 ({}), got {}",
+        expected_origin_ty - 4.0,
+        head_world_ty(&c)
+    );
+    assert!((wing_rot(&c) - 20.0).abs() < 0.5, "wing_w=0.5 rotation ~20deg, got {}", wing_rot(&c));
+    assert!((wing_op(&c) - 0.7).abs() < 0.05, "wing_w=0.5 opacity ~0.7, got {}", wing_op(&c));
+    assert!((scarf_trim_end(&c) - 0.50).abs() < 0.05, "wing_w=0.5 scarf trim-end ~0.50, got {}", scarf_trim_end(&c));
+    let half_color = mouth_color(&c);
+    let half_g = (half_color >> 8) & 0xFF;
+    let half_b = half_color & 0xFF;
+    assert!(half_g > 100 && half_g < 160 && half_b > 100 && half_b < 160, "mouth color blended halfway: {half_color:#010x}");
+    let half_mouth_y = mouth_bounds_max_y(&mut c);
+    assert!(
+        half_mouth_y > calm_mouth_y + 2.0,
+        "mouth quadratic curve bends downward at mood=0.5 (calm={calm_mouth_y}, half={half_mouth_y})"
+    );
+
+    // 3. Full happy (mood = 1.0, wing_w = 1.0).
+    c.tap_id("happy_btn");
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+    assert!((head_rot(&c) - 20.0).abs() < 0.5, "mood=1.0 head rotation ~20deg, got {}", head_rot(&c));
+    assert!((head_y(&c) - (-8.0)).abs() < 0.25, "mood=1.0 head translate y ~-8, got {}", head_y(&c));
+    assert_eq!(mouth_color(&c), 0xFF00_FF00, "happy mouth stroke color is green");
+    assert!((wing_rot(&c) - 40.0).abs() < 0.5, "wing_w=1.0 rotation ~40deg, got {}", wing_rot(&c));
+    assert!((wing_op(&c) - 1.0).abs() < 0.05, "wing_w=1.0 opacity ~1.0, got {}", wing_op(&c));
+    assert!((scarf_trim_end(&c) - 0.75).abs() < 0.05, "wing_w=1.0 scarf trim-end ~0.75, got {}", scarf_trim_end(&c));
+    let happy_mouth_y = mouth_bounds_max_y(&mut c);
+    assert!(
+        happy_mouth_y > half_mouth_y + 2.0,
+        "mouth curve bends further downward at mood=1.0 (calm={calm_mouth_y}, half={half_mouth_y}, happy={happy_mouth_y})"
+    );
+    let mouth_stream_happy = common::draw_stream(&mut c.player);
+    assert!(mouth_stream_happy.contains("drawPath"), "rendered live vector drawPath commands");
+
+    // 4. Fire `trigger boop`: additive layer adds rotation (-15deg) and translate
+    //    y (-6) ON TOP of base (20deg, -8) WITHOUT double-adding transform-origin (50, 35)!
+    c.tap_id("boop_btn");
+    c.step_dt(FRAME);
+    assert!(
+        (head_rot(&c) - 5.0).abs() < 0.5,
+        "additive boop (-15deg) + happy (20deg) = ~5deg, got {}",
+        head_rot(&c)
+    );
+    assert!(
+        (head_y(&c) - (-14.0)).abs() < 0.25,
+        "additive boop (-6) + happy (-8) = ~-14, got {}",
+        head_y(&c)
+    );
+    assert!(
+        (head_world_ty(&c) - (expected_origin_ty - 14.0)).abs() < 0.5,
+        "world ty must be origin-14 ({}) with zero origin double-addition, got {}",
+        expected_origin_ty - 14.0,
+        head_world_ty(&c)
+    );
+
+    // 5. After boop's 200ms duration completes, additive layer returns to `rest`
+    //    and `head` returns cleanly to base `happy` pose (20deg, -8).
+    for _ in 0..20 {
+        c.step_dt(FRAME);
+    }
+    assert!(
+        (head_rot(&c) - 20.0).abs() < 0.5,
+        "after boop finishes, head returns to happy ~20deg, got {}",
+        head_rot(&c)
+    );
+    assert!(
+        (head_y(&c) - (-8.0)).abs() < 0.25,
+        "after boop finishes, head returns to happy y ~-8, got {}",
+        head_y(&c)
+    );
+}
+
+/// Real end-to-end runtime test: an ancestor `<column -primer-exit-animation=...>`
+/// targeting inner `<g id="head">` and `<path id="mouth">` inside `<svg>` animates
+/// the inner SVG parts while leaving and drops/settles cleanly.
+#[test]
+fn outer_exit_animation_on_svg_parts_plays_and_settles() {
+    let page = r##"keyframes leave_rig
+  "card"
+    0ms opacity=1
+    200ms opacity=0
+  "head"
+    0ms rotate=0
+    200ms rotate=40
+  "mouth"
+    0ms fill=#00ff00
+    200ms fill=#ff0000
+
+component Page
+  state show = true
+
+  action hide
+    show = false
+
+  view
+    column gap=8
+      button id="hide_btn" press=hide
+        text "Hide" font-size=14
+      if show
+        column id="card" -primer-exit-animation="leave_rig"
+          svg viewBox="0 0 100 100" width=100 height=100
+            g id="head" transform-origin="50 50"
+              circle cx=50 cy=50 r=20 fill=#fbbf24
+              path id="mouth" d="M 40 55 L 60 55 L 50 65 Z" fill=#00ff00
+"##;
+    let files = [("main.pr", ROOT), ("page.pr", page)];
+    let (plan, names, scene) = compile_command(&files);
+    assert!(!plan.tables().exit_animations.is_empty(), "exit animation emitted for outer column + inner SVG parts");
+    let mut c = Played::from_compiled(plan, names, scene);
+    c.settle(10);
+    let head_slot = common::find_slot_by_name(&c.player.scene, "head").expect("head node");
+    assert!((c.player.scene.transforms.rotation[head_slot as usize].to_degrees() - 0.0).abs() < 0.5);
+
+    // Hide card: advance halfway (~100ms) and verify inner `<g id="head">` rotated!
+    c.tap_id("hide_btn");
+    for _ in 0..6 {
+        c.step_dt(FRAME);
+    }
+    let mid_rot = c.player.scene.transforms.rotation[head_slot as usize].to_degrees();
+    assert!(mid_rot > 5.0 && mid_rot < 38.0, "inner SVG `<g id=\"head\">` rotates mid-exit, got {mid_rot}deg");
+
+    // Finish exit: drops cleanly and settles.
+    c.settle(30);
+    assert!(c.last_settled && !c.last_keep_going, "outer exit animation on SVG parts settles cleanly");
+}
+
+/// Real end-to-end runtime test: an `animator` with multiple states morphing a
+/// `<path id="blade">` `d` inside a `transform-box="fill-box"` `<g id="wing">`
+/// updates the `KeyedOrigin` wrapper node's pivot per state and restores the
+/// resting bbox pivot when transitioning back.
+#[test]
+fn svg_fill_box_keyed_origin_updates_across_animator_states() {
+    let page = r##"keyframes short_blade
+  "blade"
+    0ms d="M 0 0 L 20 0 L 20 20 L 0 20 Z"
+    200ms d="M 0 0 L 20 0 L 20 20 L 0 20 Z"
+  "wing"
+    0ms rotate=90
+    200ms rotate=90
+
+keyframes wide_blade
+  "blade"
+    0ms d="M 0 0 L 80 0 L 80 20 L 0 20 Z"
+    200ms d="M 0 0 L 80 0 L 80 20 L 0 20 Z"
+  "wing"
+    0ms rotate=90
+    200ms rotate=90
+
+component Page
+  state wide = false
+
+  action toggle
+    wide = not wide
+
+  animator
+    layer main
+      entry
+        to short
+      state short animation="short_blade infinite"
+        to wide when=wide
+      state wide animation="wide_blade infinite"
+        to short when=(not wide)
+
+  view
+    column gap=8
+      svg id="rig" viewBox="0 0 100 100" width=100 height=100
+        g id="wing" transform-box="fill-box" transform-origin="50% 50%"
+          path id="blade" d="M 0 0 L 20 0 L 20 20 L 0 20 Z" fill=#38bdf8
+      button id="toggle_btn" press=toggle
+        text "Toggle" font-size=14
+"##;
+    let files = [("main.pr", ROOT), ("page.pr", page)];
+    let (plan, names, scene) = compile_command(&files);
+    let mut c = Played::from_compiled(plan, names, scene);
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+
+    let rig_bounds = c.layout_bounds("rig");
+    let wing_slot = common::find_slot_by_name(&c.player.scene, "wing").expect("wing node");
+    let wing_world_tx = |played: &Played| played.player.scene.transforms.world[wing_slot as usize].tx();
+
+    // Resting/short_blade bbox is 0..20 => 50% pivot x = 10.
+    let expected_short_tx = rig_bounds[0] + 10.0;
+    assert!(
+        (wing_world_tx(&c) - expected_short_tx).abs() < 0.5,
+        "short_blade fill-box pivot world tx should be {expected_short_tx}, got {}",
+        wing_world_tx(&c)
+    );
+
+    // Switch to wide_blade: bbox is 0..80 => 50% pivot x = 40.
+    c.tap_id("toggle_btn");
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+    let expected_wide_tx = rig_bounds[0] + 40.0;
+    assert!(
+        (wing_world_tx(&c) - expected_wide_tx).abs() < 0.5,
+        "wide_blade fill-box pivot world tx should be {expected_wide_tx}, got {}",
+        wing_world_tx(&c)
+    );
+
+    // Switch back to short_blade: restores resting 50% pivot x = 10.
+    c.tap_id("toggle_btn");
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+    assert!(
+        (wing_world_tx(&c) - expected_short_tx).abs() < 0.5,
+        "returning to short_blade restores fill-box pivot world tx {expected_short_tx}, got {}",
+        wing_world_tx(&c)
+    );
+}
+
+/// Real end-to-end runtime test: a `fill-box` `<path>` with static percentage
+/// `translate="50% 0"` whose `d` is morphed in one animator state (width 20 -> 40)
+/// while a sibling state keys `translate="0 0"` preserves its live percentage
+/// translation (`50%` of width 40 = 20) during the morph-only state and shifts
+/// cleanly to `0` in the translate state.
+#[test]
+fn svg_fill_box_percent_translate_follows_morph_only_animator_state() {
+    let page = r##"keyframes morph_only
+  "box"
+    0ms d="M 0 0 L 40 0 L 40 20 L 0 20 Z"
+    200ms d="M 0 0 L 40 0 L 40 20 L 0 20 Z"
+
+keyframes move_only
+  "box"
+    0ms translate="0 0"
+    200ms translate="0 0"
+
+component Page
+  state shifted = false
+
+  action toggle
+    shifted = not shifted
+
+  animator
+    layer main
+      entry
+        to morph
+      state morph animation="morph_only infinite"
+        to shift when=shifted
+      state shift animation="move_only infinite"
+        to morph when=(not shifted)
+
+  view
+    column gap=8
+      svg id="rig" viewBox="0 0 100 100" width=100 height=100
+        path id="box" transform-box="fill-box" transform-origin="0 0" translate="50% 0" d="M 0 0 L 20 0 L 20 20 L 0 20 Z" fill=#38bdf8
+      button id="toggle_btn" press=toggle
+        text "Toggle" font-size=14
+"##;
+    let files = [("main.pr", ROOT), ("page.pr", page)];
+    let (plan, names, scene) = compile_command(&files);
+    let mut c = Played::from_compiled(plan, names, scene);
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+
+    let rig_bounds = c.layout_bounds("rig");
+    let box_slot = common::find_slot_by_name(&c.player.scene, "box").expect("box node");
+    let box_world_tx = |played: &Played| played.player.scene.transforms.world[box_slot as usize].tx();
+
+    // In `morph_only`, width is 40 so `translate="50% 0"` must resolve to +20 (not resting +10).
+    let expected_morph_tx = rig_bounds[0] + 20.0;
+    assert!(
+        (box_world_tx(&c) - expected_morph_tx).abs() < 0.5,
+        "morph_only state must translate 50% of morphed width 40 (+20 => {expected_morph_tx}), got {}",
+        box_world_tx(&c)
+    );
+
+    // Switch to `shift`: `translate="0 0"` moves node cleanly to +0.
+    c.tap_id("toggle_btn");
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+    let expected_shift_tx = rig_bounds[0];
+    assert!(
+        (box_world_tx(&c) - expected_shift_tx).abs() < 0.5,
+        "shift state must translate to 0 ({expected_shift_tx}), got {}",
+        box_world_tx(&c)
+    );
+
+    // Switch back to `morph`: returns to +20.
+    c.tap_id("toggle_btn");
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+    assert!(
+        (box_world_tx(&c) - expected_morph_tx).abs() < 0.5,
+        "returning to morph state restores +20 ({expected_morph_tx}), got {}",
+        box_world_tx(&c)
+    );
+}
+
+/// Real end-to-end runtime test: switching from an animator state with extended
+/// cubic Bézier handles back to a straight state (where resting `d` and the
+/// straight state both have zero-length handles) restores the straight curve
+/// without leaving stale handles behind.
+#[test]
+fn svg_animator_cubic_morph_restores_zero_handles_in_straight_state() {
+    let page = r##"keyframes straight_state
+  "lip"
+    0ms d="M 20 50 C 20 50 80 50 80 50"
+    200ms d="M 20 50 C 20 50 80 50 80 50"
+
+keyframes curved_state
+  "lip"
+    0ms d="M 20 50 C 35 90 65 90 80 50"
+    200ms d="M 20 50 C 35 90 65 90 80 50"
+
+component Page
+  state smiling = true
+
+  action toggle
+    smiling = not smiling
+
+  animator
+    layer face
+      entry
+        to curved
+      state curved animation="curved_state infinite"
+        to flat when=(not smiling)
+      state flat animation="straight_state infinite"
+        to curved when=smiling
+
+  view
+    column gap=8
+      svg id="rig" viewBox="0 0 100 100" width=100 height=100
+        path id="lip" d="M 20 50 C 20 50 80 50 80 50" fill="none" stroke=#ffffff stroke-width=3
+      button id="toggle_btn" press=toggle
+        text "Toggle" font-size=14
+"##;
+    let files = [("main.pr", ROOT), ("page.pr", page)];
+    let (plan, names, scene) = compile_command(&files);
+    let mut c = Played::from_compiled(plan, names, scene);
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+
+    let lip_slot = common::find_slot_by_name(&c.player.scene, "lip").expect("lip node");
+    let mut lip_shape_id = None;
+    let mut stack = vec![lip_slot];
+    while let Some(cur) = stack.pop() {
+        let node = nux::engine::NodeIdx(cur);
+        if c.player.scene.tree.kind(node) == nux::engine::NodeKind::Shape {
+            lip_shape_id = Some(nux::engine::ShapeId(c.player.scene.tree.payload(node)));
+            break;
+        }
+        stack.extend(c.player.scene.node_children(cur));
+    }
+    let lip_shape_id = lip_shape_id.expect("lip shape");
+    let lip_max_y = |played: &mut Played| {
+        let _ = common::draw_stream(&mut played.player);
+        played.player.scene.shapes.shape(lip_shape_id).expect("lip shape").bounds.max_y
+    };
+
+    // In `curved` state, cubic handles bend the lip down toward y=80.
+    let curved_y = lip_max_y(&mut c);
+    assert!(curved_y > 65.0, "curved state must extend cubic handles downward, got max_y={curved_y}");
+
+    // Switch to `flat` state: cubic handles must collapse back to zero length (max_y ~ 50).
+    c.tap_id("toggle_btn");
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+    let flat_y = lip_max_y(&mut c);
+    assert!(
+        (flat_y - 50.0).abs() < 2.0,
+        "switching to straight state must restore zero-length cubic handles (max_y ~50), got {flat_y}"
+    );
+}
+
+/// Real end-to-end runtime test: an exit animation keying `d` back to resting
+/// bounds on a rotated `fill-box` group whose pivot was shifted by an animator
+/// emits resting origin tracks so the exiting shape restores the resting pivot.
+#[test]
+fn svg_exit_morph_restores_fill_box_origin_after_shifted_animator() {
+    let page = r##"keyframes wide_blade
+  0ms d="M 0 0 L 80 0 L 80 20 L 0 20 Z"
+  200ms d="M 0 0 L 80 0 L 80 20 L 0 20 Z"
+
+keyframes exit_rest
+  "card"
+    0ms opacity=1
+    200ms opacity=0
+  "blade"
+    0ms d="M 0 0 L 20 0 L 20 20 L 0 20 Z"
+    200ms d="M 0 0 L 20 0 L 20 20 L 0 20 Z"
+
+component Page
+  state show = true
+
+  action hide
+    show = false
+
+  view
+    column gap=8
+      button id="hide_btn" press=hide
+        text "Hide" font-size=14
+      if show
+        column id="card" -primer-exit-animation="exit_rest"
+          svg id="rig" viewBox="0 0 100 100" width=100 height=100
+            g id="wing" transform-box="fill-box" transform-origin="50% 50%" rotate=90
+              rect x=0 y=0 width=10 height=10 fill=#ffffff
+              path id="blade" d="M 0 0 L 20 0 L 20 20 L 0 20 Z" fill=#38bdf8 animation="wide_blade infinite"
+"##;
+    let files = [("main.pr", ROOT), ("page.pr", page)];
+    let (plan, names, scene) = compile_command(&files);
+    let mut c = Played::from_compiled(plan, names, scene);
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+
+    let rig_bounds = c.layout_bounds("rig");
+    let wing_slot = common::find_slot_by_name(&c.player.scene, "wing").expect("wing node");
+    let wing_world_tx = |played: &Played| played.player.scene.transforms.world[wing_slot as usize].tx();
+
+    // While shown, `wide_state` puts fill-box 50% pivot at x = 40.
+    let expected_wide_tx = rig_bounds[0] + 40.0;
+    assert!(
+        (wing_world_tx(&c) - expected_wide_tx).abs() < 0.5,
+        "wide_state shifts pivot to {expected_wide_tx}, got {}",
+        wing_world_tx(&c)
+    );
+
+    // Trigger exit: `exit_rest` morphs `blade` back to 0..20 and restores pivot to x = 10.
+    c.tap_id("hide_btn");
+    c.step_dt(FRAME);
+    c.step_dt(FRAME);
+    let expected_rest_tx = rig_bounds[0] + 10.0;
+    assert!(
+        (wing_world_tx(&c) - expected_rest_tx).abs() < 0.5,
+        "exit animation restoring resting d must also restore resting fill-box pivot {expected_rest_tx}, got {}",
+        wing_world_tx(&c)
+    );
+    c.settle(30);
+    assert!(c.last_settled && !c.last_keep_going, "exit animation settles cleanly");
+}

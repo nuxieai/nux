@@ -266,19 +266,22 @@ pub struct SvgMoved {
     pub translate: (f64, f64),
     pub rotate: f64,
     pub scale: (f64, f64),
+    /// Whether this part's static origin (`Self::at`) sits on a dedicated
+    /// parent `NodeBase` so the part's own `NodeBase` carries pure `translate`
+    /// without baking `at` into `x`/`y` keyframes (preventing origin
+    /// double-addition under multi-layer `animator` `additive=true` / blend
+    /// states).
+    pub separate_origin: bool,
     /// Frame-by-frame node moves keyed on a descendant `path`'s `d` clock
     /// when a `fill-box` reference box changes with `d` (UNIV-8001).
     pub keyed_origin: Option<KeyedOrigin>,
 }
 
 /// How a moved part's origin, enclosing static `fill-box` offset, and static
-/// percent `translate` follow a keyed `d` frame by frame (UNIV-8001).
+/// percent `translate` follow one or more keyed `d` animations frame by frame
+/// (UNIV-8001).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyedOrigin {
-    /// The clock of the animation that keys `d` ([`Animation::clock`]).
-    pub clock: usize,
-    /// Whether that animation loops forever (no restore timeline).
-    pub infinite: bool,
     /// Whether `above[0]`'s `(x, y)` varies with `d`.
     pub keys_above: bool,
     /// Whether an origin wrapper node sits directly above this part's node,
@@ -292,8 +295,31 @@ pub struct KeyedOrigin {
     /// Whether an animation keys `translate` on this part (so the part's
     /// own node carries `translate`, not the origin wrapper).
     pub translate_keyed: bool,
+    /// Whether this part's static percent `translate` changes under a keyed `d`
+    /// while `translate` is keyed by at least one animation (so morph-only
+    /// clocks must also key the part node's resting `translate`).
+    pub keys_translate_rest: bool,
     /// Resting `(x, y)` of the origin wrapper node.
     pub rest_origin: (f64, f64),
+    /// Per-clock frame tracks (one per distinct `d` animation clock, e.g.
+    /// multiple `animator` states morphing `d` inside a `fill-box` group).
+    pub clocks: Vec<KeyedOriginClock>,
+}
+
+/// One `d` animation clock's origin keyframes within [`KeyedOrigin`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyedOriginClock {
+    /// The clock of the animation that keys `d` ([`Animation::clock`]).
+    pub clock: usize,
+    /// Whether that animation loops forever (no restore timeline).
+    pub infinite: bool,
+    /// The `animator` state that plays it, if any ([`Animation::state`]).
+    pub state: Option<(usize, usize)>,
+    /// Whether that animation is an exit animation ([`Animation::exit`]).
+    pub exit: bool,
+    /// Whether this part's own animation on this clock also keys `translate`
+    /// (in which case `part_tracks` emits the part node's `x`/`y` tracks).
+    pub keys_own_translate: bool,
     /// One entry for each landed frame of the `d` animation, earliest first.
     pub frames: Vec<OriginKey>,
 }
