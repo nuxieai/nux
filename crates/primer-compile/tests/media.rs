@@ -4686,4 +4686,110 @@ component Screen
             err.refusals
         );
     }
+
+    // Mixed runtime visual expression (`derive url = remote == "" ? clip : remote`) must also refuse.
+    let mixed_main = r#"use sfx from "media"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource click = sfx()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Screen(clip=click.address)
+
+component Screen
+  props
+    clip: string
+  state remote = ""
+  derive url = remote == "" ? clip : remote
+
+  view
+    image url width=100 height=100
+"#;
+    let mixed_files = [("main.pr", mixed_main), ("media.pr", media_pr)];
+    let mixed_err = check_in_with_media(&mixed_files, &assets, &[], &[], "main")
+        .expect_err("mixed runtime image with Audio.address branch must refuse");
+    assert_eq!(mixed_err.refusals[0].id, "asset.kind");
+}
+
+#[test]
+fn unreachable_play_audio_action_does_not_mark_media_used_or_bundle_assets() {
+    let media_pr = r#"use audio, Audio from "nuxie/media"
+
+source server sfx(prompt: string): Audio
+  let clip = audio(model="elevenlabs/sound-effects/v3", prompt=prompt)
+  clip
+"#;
+    let main_pr = r#"use sfx from "media"
+use play_audio from "nux/audio"
+
+event client opened()
+
+component App
+  resource used_sfx = sfx(prompt="active tap")
+  resource dead_sfx = sfx(prompt="unused chime")
+
+  on opened
+    play_used
+
+  action play_used
+    play_audio(src=used_sfx.address)
+
+  action never_called
+    play_audio(src=dead_sfx.address)
+    play_audio(src="sfx/dead.mp3")
+"#;
+    let assets = [Asset {
+        path: "sfx/dead.mp3",
+        kind: AssetKind::Audio,
+        bytes: 1024,
+    }];
+    let files = [("main.pr", main_pr), ("media.pr", media_pr)];
+    let checked = check_in_with_media(&files, &assets, &[], &[], "main")
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let used_idx = checked
+        .media_steps
+        .iter()
+        .position(|s| s.key == "used_sfx/clip")
+        .unwrap();
+    let dead_idx = checked
+        .media_steps
+        .iter()
+        .position(|s| s.key == "dead_sfx/clip")
+        .unwrap();
+    assert!(checked.used_media_steps.contains(&used_idx));
+    assert!(
+        !checked.used_media_steps.contains(&dead_idx),
+        "audio only referenced in unreachable action must remain unused: {:?}",
+        checked.used_media_steps
+    );
+    let host = emit_for_host(&checked, &files, &HEADER).unwrap();
+    assert!(
+        host.scene
+            .assets
+            .iter()
+            .any(|a| matches!(a, primer_plan::SceneAsset::Audio { path } if path == "media/used_sfx/clip.mp3")),
+        "expected used_sfx in scene.assets: {:?}",
+        host.scene.assets
+    );
+    assert!(
+        !host
+            .scene
+            .assets
+            .iter()
+            .any(|a| matches!(a, primer_plan::SceneAsset::Audio { path } if path == "media/dead_sfx/clip.mp3" || path == "sfx/dead.mp3")),
+        "unreachable action audio must not be bundled into scene.assets: {:?}",
+        host.scene.assets
+    );
 }

@@ -3693,7 +3693,7 @@ impl<'a> Checker<'a> {
                     action: scene3d_event_actions.remove(ev.name.as_str()),
                 });
             }
-            for input_name in self.meter.each(loaded.cached.analysis.audio_input_refs.iter()) {
+            for input_name in self.meter.each(loaded.cached.analysis.unique_audio_input_refs.iter()) {
                 if !scene3d_attempted_inputs.contains(input_name.as_str()) {
                     let message = format!(
                         "this `{tag}` script calls `scene:audio(self.{input_name})`, so `{input_name}=...` must be bound to an audio path or media audio address",
