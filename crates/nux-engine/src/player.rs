@@ -1943,6 +1943,10 @@ impl EnginePlayer {
                 if round_idx + 1 == MAX_DRIVER_ROUNDS {
                     settled = false;
                     self.undelivered_events.extend(round_events.drain(..));
+                    if !self.undelivered_events.is_empty() {
+                        owes_time = true;
+                        total_advance.owes_time = true;
+                    }
                 }
             }
             self.driver = Some(driver);
@@ -4580,11 +4584,29 @@ mod tests {
         let out = player.step(&EngineStepInput::default()).expect("bounded step");
         assert!(!out.settled, "ping-pong must cut off at MAX_DRIVER_ROUNDS");
         assert_eq!(out.rounds_run, MAX_DRIVER_ROUNDS);
+        assert!(
+            out.owes_time && out.advance.owes_time,
+            "deferred events at MAX_DRIVER_ROUNDS must keep owes_time true so the host schedules delivery"
+        );
         assert_eq!(ping_state.borrow().advance_dts.len(), MAX_DRIVER_ROUNDS);
         assert!(
             ping_state.borrow().advance_dts.iter().all(|&dt| dt == 0.0),
             "all settle advances must run at dt=0.0"
         );
+
+        // Stop emitting further pings and run the next step: the deferred final ping
+        // must be delivered to the driver, update stage, settle at dt=0.0, and go idle.
+        ping_state.borrow_mut().emit_every_advance = false;
+        let next = player.step_settle().expect("deliver deferred ping");
+        assert!(next.settled);
+        assert!(next.driver_wrote);
+        assert!(!next.owes_time);
+        assert_eq!(
+            ping_state.borrow().derived_stage,
+            (MAX_DRIVER_ROUNDS + 1) as f64,
+            "deferred ping from round MAX_DRIVER_ROUNDS must be delivered on next step"
+        );
+        assert_eq!(ping_state.borrow().advance_dts.len(), MAX_DRIVER_ROUNDS + 1);
     }
 
     #[test]

@@ -2138,14 +2138,20 @@ impl ScriptTable {
     /// Advance all live awake scripts by `dt` seconds via `advance(self, dt)`.
     /// Zero cost when `scripts.is_empty()`.
     pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> ScriptAdvanceStats {
-        self.advance_inner(dt, tree, false)
+        self.advance_inner(dt, tree, false, true)
     }
 
     /// Settle dirty (`needs_advance == true`) live awake scripts at `dt = 0.0`
     /// during driver/layout settle rounds without double-ticking untouched scripts.
     /// Untouched scripts retain their prior `last_owes_time` contribution.
     pub fn settle_dirty(&mut self, tree: &TreeTable) -> ScriptAdvanceStats {
-        self.advance_inner(0.0, tree, true)
+        self.advance_inner(0.0, tree, true, true)
+    }
+
+    /// Post-layout dirty settlement pass within the same scene advance; skips
+    /// `poll_audio()` so audio polling still runs at most once per scene advance.
+    pub(crate) fn settle_dirty_post_layout(&mut self, tree: &TreeTable) -> ScriptAdvanceStats {
+        self.advance_inner(0.0, tree, true, false)
     }
 
     /// Returns `true` when any live awake script with an `advance` handler has
@@ -2168,10 +2174,13 @@ impl ScriptTable {
         dt: f32,
         tree: &TreeTable,
         dirty_only: bool,
+        poll_audio: bool,
     ) -> ScriptAdvanceStats {
         self.release_sleeping_captures(tree);
         if let Some(backend) = self.external_backend.as_mut() {
-            backend.poll_audio();
+            if poll_audio {
+                backend.poll_audio();
+            }
         } else {
             return ScriptAdvanceStats::default();
         }
