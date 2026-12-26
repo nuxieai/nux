@@ -6946,37 +6946,15 @@ impl DrawOrder {
                     drew_any = true;
                 }
                 if let Some(sp_id) = shader_paint_id {
-                    let mut selected_stroke: Option<(PaintId, f32)> = None;
-                    let mut selected_stroke_visible = false;
-                    let mut has_fill_paint = false;
-                    for &paint_id in &shape.paints {
-                        if let Some(paint) = shapes.paint(paint_id) {
-                            match paint.kind {
-                                crate::shape::PaintKind::Fill { .. } => has_fill_paint = true,
-                                crate::shape::PaintKind::Stroke { thickness, .. } => {
-                                    if selected_stroke.is_none()
-                                        || (paint.visible && !selected_stroke_visible)
-                                    {
-                                        selected_stroke = Some((paint_id, thickness));
-                                        selected_stroke_visible = paint.visible;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let use_stroke_ribbon = shaders.paint_uses_stroke_uv(sp_id)
-                        || (selected_stroke.is_some() && !has_fill_paint);
-                    if use_stroke_ribbon {
-                        let thickness = match selected_stroke {
-                            Some((_, authored)) => authored,
-                            None => 2.0,
-                        };
+                    if let Some((selected_stroke_pid, thickness)) =
+                        shape_shader_paint_stroke_ribbon(shapes, shaders, shape_id, sp_id)
+                    {
                         if thickness.is_finite()
                             && thickness > 0.0
                             && let Some((stroke_bounds, verts)) = shapes
                                 .build_stroke_ribbon_for_paint(
                                     shape_id,
-                                    selected_stroke.map(|(pid, _)| pid),
+                                    selected_stroke_pid,
                                     thickness,
                                 )
                         {
@@ -8805,27 +8783,42 @@ fn compute_subtree_local_painted_bounds(
                 shape_local_paint_bounds(shapes, shape_id)
             {
                 if let Some(sp) = sp_id
-                    && shaders.paint_uses_stroke_uv(sp)
+                    && let Some((stroke_pid, thickness)) =
+                        shape_shader_paint_stroke_ribbon(shapes, shaders, shape_id, sp)
+                    && thickness.is_finite()
+                    && thickness > 0.0
+                    && let Some(shape) = shapes.shape(shape_id)
                 {
-                    let mut ribbon_thickness: Option<f32> = None;
-                    let mut selected_visible = false;
-                    if let Some(s) = shapes.shape(shape_id) {
-                        for &pid in &s.paints {
-                            if let Some(p) = shapes.paint(pid)
-                                && let PaintKind::Stroke { thickness, .. } = p.kind
-                                && (ribbon_thickness.is_none() || (p.visible && !selected_visible))
-                            {
-                                ribbon_thickness = Some(thickness);
-                                selected_visible = p.visible;
-                            }
-                        }
-                    }
-                    let thickness = ribbon_thickness.unwrap_or(2.0).max(0.0);
-                    let pad = thickness * 2.0;
-                    lx0 -= pad;
-                    ly0 -= pad;
-                    lx1 += pad;
-                    ly1 += pad;
+                    let (cap, join) = stroke_pid
+                        .and_then(|pid| shapes.paint(pid))
+                        .map_or(
+                            (
+                                nux_render_api::StrokeCap::Butt,
+                                nux_render_api::StrokeJoin::Miter,
+                            ),
+                            |p| match p.kind {
+                                PaintKind::Stroke { cap, join, .. } => (cap, join),
+                                PaintKind::Fill { .. } => (
+                                    nux_render_api::StrokeCap::Butt,
+                                    nux_render_api::StrokeJoin::Miter,
+                                ),
+                            },
+                        );
+                    let stroke_params = nux_render_api::StrokeParams {
+                        thickness,
+                        join,
+                        cap,
+                        position: nux_render_api::StrokePosition::Center,
+                    };
+                    let outset = nux_render_api::paint_outset::paint_bounds_outset(
+                        Some(&stroke_params),
+                        0.0,
+                    );
+                    let sb = shape.bounds;
+                    lx0 = lx0.min(sb.min_x - outset);
+                    ly0 = ly0.min(sb.min_y - outset);
+                    lx1 = lx1.max(sb.max_x + outset);
+                    ly1 = ly1.max(sb.max_y + outset);
                 }
                 let rel = inv_owner * transforms.world(node);
                 let m = rel.values();
@@ -9082,27 +9075,37 @@ fn compute_subtree_local_painted_bounds(
             && sub_bounds.0 <= sub_bounds.2
             && sub_bounds.1 <= sub_bounds.3
         {
-            // Expand the entire painted subtree of this filtered/shader-effect descendant
-            // by its halo scaled into owner-local space so nested blur/shadow/effect halos accumulate.
-            let scale_x = m[0].hypot(m[1]).max(1.0);
-            let scale_y = m[2].hypot(m[3]).max(1.0);
-            let sx0 = sub_bounds.0 - pl * scale_x;
-            let sy0 = sub_bounds.1 - pt * scale_y;
-            let sx1 = sub_bounds.2 + pr * scale_x;
-            let sy1 = sub_bounds.3 + pb * scale_y;
-            let (cx0, cx1) = match clip_x {
-                Some((lo, hi)) => (sx0.max(lo), sx1.min(hi)),
-                None => (sx0, sx1),
-            };
-            let (cy0, cy1) = match clip_y {
-                Some((lo, hi)) => (sy0.max(lo), sy1.min(hi)),
-                None => (sy0, sy1),
-            };
-            if cx0 < cx1 && cy0 < cy1 {
-                bounds.0 = bounds.0.min(cx0);
-                bounds.1 = bounds.1.min(cy0);
-                bounds.2 = bounds.2.max(cx1);
-                bounds.3 = bounds.3.max(cy1);
+            // Transform the local padding box `[-pl..+pr] x [-pt..+pb]` through
+            // `rel`'s linear part `m[0..4]` into owner-local axis-aligned extents
+            // (exact Minkowski sum under rotation, shear, and scale) so rotated or
+            // skewed filter and shader-effect halos are never clipped.
+            let pad_min_x = (-pl * m[0]).min(pr * m[0]) + (-pt * m[2]).min(pb * m[2]);
+            let pad_max_x = (-pl * m[0]).max(pr * m[0]) + (-pt * m[2]).max(pb * m[2]);
+            let pad_min_y = (-pl * m[1]).min(pr * m[1]) + (-pt * m[3]).min(pb * m[3]);
+            let pad_max_y = (-pl * m[1]).max(pr * m[1]) + (-pt * m[3]).max(pb * m[3]);
+            if pad_min_x.is_finite()
+                && pad_max_x.is_finite()
+                && pad_min_y.is_finite()
+                && pad_max_y.is_finite()
+            {
+                let sx0 = sub_bounds.0 + pad_min_x;
+                let sy0 = sub_bounds.1 + pad_min_y;
+                let sx1 = sub_bounds.2 + pad_max_x;
+                let sy1 = sub_bounds.3 + pad_max_y;
+                let (cx0, cx1) = match clip_x {
+                    Some((lo, hi)) => (sx0.max(lo), sx1.min(hi)),
+                    None => (sx0, sx1),
+                };
+                let (cy0, cy1) = match clip_y {
+                    Some((lo, hi)) => (sy0.max(lo), sy1.min(hi)),
+                    None => (sy0, sy1),
+                };
+                if cx0 < cx1 && cy0 < cy1 {
+                    bounds.0 = bounds.0.min(cx0);
+                    bounds.1 = bounds.1.min(cy0);
+                    bounds.2 = bounds.2.max(cx1);
+                    bounds.3 = bounds.3.max(cy1);
+                }
             }
         }
         true
@@ -9378,6 +9381,42 @@ fn composite_captured_canvas(
         capture.opacity,
     );
     renderer.restore();
+}
+
+/// Resolves whether a `Shape` with an awake `ShaderPaint` draws as a stroke
+/// ribbon, returning `(selected_stroke_paint, thickness)` when it does.
+/// Shared by `DrawOp::Shape`, `compute_subtree_local_painted_bounds`, and
+/// `subtree_needs_opacity_isolation` so draw, overlap, and capture bounds agree.
+fn shape_shader_paint_stroke_ribbon(
+    shapes: &ShapeTable,
+    shaders: &ShaderTable,
+    shape_id: ShapeId,
+    sp_id: ShaderId,
+) -> Option<(Option<PaintId>, f32)> {
+    let shape = shapes.shape(shape_id)?;
+    let mut selected_stroke: Option<(PaintId, f32)> = None;
+    let mut selected_stroke_visible = false;
+    let mut has_fill_paint = false;
+    for &paint_id in &shape.paints {
+        if let Some(paint) = shapes.paint(paint_id) {
+            match paint.kind {
+                PaintKind::Fill { .. } => has_fill_paint = true,
+                PaintKind::Stroke { thickness, .. } => {
+                    if selected_stroke.is_none() || (paint.visible && !selected_stroke_visible) {
+                        selected_stroke = Some((paint_id, thickness));
+                        selected_stroke_visible = paint.visible;
+                    }
+                }
+            }
+        }
+    }
+    let use_stroke_ribbon =
+        shaders.paint_uses_stroke_uv(sp_id) || (selected_stroke.is_some() && !has_fill_paint);
+    if !use_stroke_ribbon {
+        return None;
+    }
+    let thickness = selected_stroke.map_or(2.0, |(_, authored)| authored);
+    Some((selected_stroke.map(|(pid, _)| pid), thickness))
 }
 
 /// Local-space conservative painted bounds of a `NodeKind::Shape`, including
@@ -9862,7 +9901,9 @@ fn subtree_needs_opacity_isolation(
                         });
                     if let Some(sp_id) = shader_paint {
                         shape_paints = shape_paints.saturating_add(1);
-                        if shaders.paint_uses_stroke_uv(sp_id) {
+                        if shape_shader_paint_stroke_ribbon(shapes, shaders, shape_id, sp_id)
+                            .is_some()
+                        {
                             non_src_over = true;
                         }
                     }
@@ -11750,5 +11791,215 @@ mod perf_opt_tests {
             &t3, &l3, &tr3, &sh3, &texts, &media, &videos, &s3, &filters, &flights, o3, false,
             false,
         ));
+
+        // Implicit stroke-only Shape + ShaderPaint (invisible stroke supplying ribbon thickness,
+        // shader does NOT read stroke_uv): capture bounds MUST include ribbon outset and
+        // subtree_needs_opacity_isolation MUST isolate when interleaved ORE is supported.
+        let mut t4 = TreeTable::new(1);
+        let mut tr4 = TransformTable::new();
+        let mut l4 = LayoutTable::new();
+        let mut sh4 = ShapeTable::new();
+        let mut s4 = ShaderTable::new();
+        let o4 = t4
+            .create_node(NodeIdx::ROOT, None, NodeKind::Box, 409, 1, StackingCtxId::ROOT)
+            .idx;
+        let ob4 = l4.alloc_box(o4, CssRole::Box);
+        t4.set_payload(o4, ob4.0);
+        tr4.ensure_and_reset_slot(o4);
+        solve_box(&mut t4, &mut tr4, &mut l4, ob4, 20.0, 20.0);
+        let shape_node = t4
+            .create_node(o4, None, NodeKind::Shape, 3, 2, StackingCtxId::ROOT)
+            .idx;
+        let shape_id = sh4.alloc_shape(shape_node);
+        t4.set_payload(shape_node, shape_id.0);
+        let path_node = t4
+            .create_node(shape_node, None, NodeKind::Path, 4, 20, StackingCtxId::ROOT)
+            .idx;
+        let path_id = sh4.alloc_path(
+            shape_id,
+            path_node,
+            crate::shape::PathKind::Ellipse {
+                width: 20.0,
+                height: 20.0,
+                origin_x: 0.0,
+                origin_y: 0.0,
+            },
+        );
+        t4.set_payload(path_node, path_id.0);
+        let stroke_node = t4
+            .create_node(shape_node, None, NodeKind::Paint, 24, 3, StackingCtxId::ROOT)
+            .idx;
+        let stroke_id = sh4.alloc_paint(
+            PaintOwner::Shape(shape_id),
+            shape_node,
+            stroke_node,
+            PaintKind::Stroke {
+                thickness: 12.0,
+                cap: nux_render_api::StrokeCap::Round,
+                join: nux_render_api::StrokeJoin::Round,
+                transform_affects_stroke: true,
+            },
+        );
+        if let Some(p) = sh4.paint_mut(stroke_id) {
+            p.visible = false; // invisible authored stroke supplying implicit ribbon thickness
+        }
+        let sp4_node = t4
+            .create_node(shape_node, None, NodeKind::ShaderPaint, 63002, 4, StackingCtxId::ROOT)
+            .idx;
+        let sp4_id = s4.alloc_shader(sp4_node, shape_node, ShaderNodeRole::Paint);
+        t4.set_payload(sp4_node, sp4_id.0);
+        tr4.ensure_and_reset_slot(sp4_node);
+        let rigs4 = crate::rig::RigTable::new();
+        let mut fac4 = nux_render_api::NullFactory;
+        sh4.rebuild_dirty(&t4, &tr4, &rigs4, &mut fac4);
+
+        assert!(subtree_needs_opacity_isolation(
+            &t4, &l4, &tr4, &sh4, &texts, &media, &videos, &s4, &filters, &flights, o4, false,
+            true,
+        ));
+        let ribbon_bounds = compute_subtree_local_painted_bounds(
+            &t4,
+            &l4,
+            &tr4,
+            &sh4,
+            &texts,
+            &media,
+            &videos,
+            &s4,
+            &filters,
+            o4,
+            20.0,
+            20.0,
+            (false, false),
+            true,
+        )
+        .expect("implicit stroke ribbon shape must compute capture bounds");
+        assert!(
+            ribbon_bounds.0 <= -6.0
+                && ribbon_bounds.1 <= -6.0
+                && ribbon_bounds.2 >= 26.0
+                && ribbon_bounds.3 >= 26.0,
+            "implicit stroke ribbon capture bounds must include >= half-thickness (6pt) outset, got {ribbon_bounds:?}"
+        );
+
+        // Rotated 45-degree descendant with ShaderEffect (pad=10pt): owner-axis capture
+        // expansion must transform the padding box (~14.14pt per axis, NOT unrotated 10pt).
+        let mut t5 = TreeTable::new(1);
+        let mut tr5 = TransformTable::new();
+        let mut l5 = LayoutTable::new();
+        let sh5 = ShapeTable::new();
+        let mut s5 = ShaderTable::new();
+        {
+            use nux_render_api::shader_asset::{
+                NUX_INTERFACE_SECTION, RSTB_MAGIC, RSTB_VERSION, WGSL_BINDING_MAP_TARGET,
+                WGSL_SOURCE_TARGET,
+            };
+            use nux_render_api::{
+                Material3dFlags, ShaderGeometryKind, ShaderHookKind, ShaderInterface,
+                ShaderReadFlags, encode_shader_interface,
+            };
+            let iface = ShaderInterface {
+                hook_kind: ShaderHookKind::LayerEffect,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags::default(),
+            };
+            let nxif = encode_shader_interface(&iface).unwrap_or_default();
+            let mut rstb = vec![0u8];
+            rstb.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+            rstb.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+            rstb.push(2u8); // variants
+            rstb.push(1u8); // sections
+            rstb.push(WGSL_SOURCE_TARGET);
+            rstb.extend_from_slice(&0u32.to_le_bytes());
+            rstb.extend_from_slice(&4u32.to_le_bytes());
+            rstb.push(WGSL_BINDING_MAP_TARGET);
+            rstb.extend_from_slice(&4u32.to_le_bytes());
+            rstb.extend_from_slice(&2u32.to_le_bytes());
+            rstb.push(NUX_INTERFACE_SECTION);
+            rstb.extend_from_slice(&(nxif.len() as u16).to_le_bytes());
+            rstb.extend_from_slice(&nxif);
+            rstb.extend_from_slice(b"wgsl{}");
+            s5.register_shader_asset(1, "fx/blur.wgsl", rstb)
+                .expect("register layer effect");
+        }
+        let o5 = t5
+            .create_node(NodeIdx::ROOT, None, NodeKind::Box, 409, 1, StackingCtxId::ROOT)
+            .idx;
+        let ob5 = l5.alloc_box(o5, CssRole::Box);
+        t5.set_payload(o5, ob5.0);
+        tr5.ensure_and_reset_slot(o5);
+        solve_box(&mut t5, &mut tr5, &mut l5, ob5, 20.0, 20.0);
+        let rot_node = t5
+            .create_node(o5, None, NodeKind::Box, 409, 2, StackingCtxId::ROOT)
+            .idx;
+        let rot_box = l5.alloc_box(rot_node, CssRole::Box);
+        t5.set_payload(rot_node, rot_box.0);
+        tr5.ensure_and_reset_slot(rot_node);
+        l5.mark_children_dirty(ob5);
+        solve_box(&mut t5, &mut tr5, &mut l5, rot_box, 20.0, 20.0);
+        let eff_node = t5
+            .create_node(rot_node, None, NodeKind::ShaderEffect, 63001, 3, StackingCtxId::ROOT)
+            .idx;
+        let eff_id = s5.alloc_shader(eff_node, rot_node, ShaderNodeRole::Effect);
+        t5.set_payload(eff_node, eff_id.0);
+        s5.set_shader_property(
+            eff_id,
+            crate::shader::PROP_SHADER_EFFECT_ASSET_ID,
+            BorrowedValue::Unsigned(1),
+        );
+        s5.set_shader_property(
+            eff_id,
+            crate::shader::PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET,
+            BorrowedValue::Number(10.0),
+        );
+        tr5.ensure_and_reset_slot(eff_node);
+        assert!(s5.is_effect_active(eff_id));
+        let (sin45, cos45) = std::f32::consts::FRAC_PI_4.sin_cos();
+        if let Some(m) = tr5.world.get_mut(rot_node.as_usize()) {
+            *m = Mat2D::new(cos45, sin45, -sin45, cos45, 0.0, 0.0);
+        }
+        assert!(subtree_needs_opacity_isolation(
+            &t5, &l5, &tr5, &sh5, &texts, &media, &videos, &s5, &filters, &flights, o5, false,
+            true,
+        ));
+        assert!(!subtree_needs_opacity_isolation(
+            &t5, &l5, &tr5, &sh5, &texts, &media, &videos, &s5, &filters, &flights, o5, false,
+            false,
+        ));
+        let rot_bounds = compute_subtree_local_painted_bounds(
+            &t5,
+            &l5,
+            &tr5,
+            &sh5,
+            &texts,
+            &media,
+            &videos,
+            &s5,
+            &filters,
+            o5,
+            20.0,
+            20.0,
+            (false, false),
+            true,
+        )
+        .expect("rotated shader-effect descendant bounds");
+        // The 20x20 rotated square itself spans x in [-14.14..14.14], y in [0..28.28];
+        // adding rotated 10pt padding expands each side by another 10*sqrt(2) (~14.14pt).
+        let expected_min_x = -20.0 * sin45 - 10.0 * (cos45 + sin45);
+        let expected_max_x = 20.0 * cos45 + 10.0 * (cos45 + sin45);
+        let expected_min_y = -10.0 * (cos45 + sin45);
+        let expected_max_y = 20.0 * (cos45 + sin45) + 10.0 * (cos45 + sin45);
+        assert!(
+            rot_bounds.0 <= expected_min_x + 1e-3
+                && rot_bounds.1 <= expected_min_y + 1e-3
+                && rot_bounds.2 >= expected_max_x - 1e-3
+                && rot_bounds.3 >= expected_max_y - 1e-3,
+            "rotated 45-deg ShaderEffect padding must expand by ~14.14pt per axis: got {rot_bounds:?}, expected <= ({expected_min_x}, {expected_min_y}) .. >= ({expected_max_x}, {expected_max_y})"
+        );
     }
 }
