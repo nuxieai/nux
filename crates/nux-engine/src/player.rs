@@ -3951,11 +3951,15 @@ mod tests {
 
         let baked = BakedModel3d::from_glb(&glb).expect("bake EXT_texture_webp GLB");
         assert_eq!(baked.baked.images.len(), 1);
-        let decoded = baked.baked.images[0]
-            .as_ref()
-            .expect("decoded straight-alpha WebP texture");
-        assert_eq!((decoded.width, decoded.height), (2, 1));
-        assert_eq!(decoded.pixels, EXPECTED_RGBA);
+        if cfg!(any(target_vendor = "apple", feature = "software-decoders")) {
+            let decoded = baked.baked.images[0]
+                .as_ref()
+                .expect("decoded straight-alpha WebP texture");
+            assert_eq!((decoded.width, decoded.height), (2, 1));
+            assert_eq!(decoded.pixels, EXPECTED_RGBA);
+        } else {
+            assert_eq!(baked.baked.images[0], None);
+        }
 
         let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
         let (id, is_new) = file
