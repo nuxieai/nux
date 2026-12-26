@@ -157,38 +157,50 @@ pub fn look_rotation(forward: [f32; 3], up: [f32; 3]) -> Quat {
     from_basis_columns(s, u, [-f[0], -f[1], -f[2]])
 }
 
+#[inline]
+fn normalize3_scale_invariant([x, y, z]: [f32; 3]) -> Option<[f32; 3]> {
+    if !vec3_is_finite([x, y, z]) {
+        return None;
+    }
+    let max_abs = x.abs().max(y.abs()).max(z.abs());
+    if !(max_abs.is_finite() && max_abs > 0.0) {
+        return None;
+    }
+    let (sx, sy, sz) = (x / max_abs, y / max_abs, z / max_abs);
+    let len = (sx * sx + sy * sy + sz * sz).sqrt();
+    (len.is_finite() && len > 0.0).then_some([sx / len, sy / len, sz / len])
+}
+
 /// Extracts a unit rotation quaternion from the upper-left 3x3 of a column-major
-/// 4x4 affine matrix, removing scale and any shear via Gram-Schmidt
-/// orthonormalization.
+/// 4x4 affine matrix, removing scale and any shear via scale-invariant column
+/// normalization and Gram-Schmidt orthonormalization.
 ///
-/// Reflected matrices (negative upper-3x3 determinant) negate the X basis column
-/// before orthonormalization so the result is always a proper right-handed
-/// rotation (`det = +1`). Returns `None` if the upper-left 3x3 is singular
-/// (zero-scale or linearly dependent columns) or contains non-finite values.
+/// Reflected matrices (negative orientation) negate the X basis column before
+/// orthonormalization so the result is always a proper right-handed rotation
+/// (`det = +1`). Returns `None` if the upper-left 3x3 is singular (zero-scale
+/// or linearly dependent columns) or contains non-finite values.
 pub fn try_from_matrix(m: &Matrix) -> Option<Quat> {
-    let mut c0 = [m[0], m[1], m[2]];
+    let c0 = [m[0], m[1], m[2]];
     let c1 = [m[4], m[5], m[6]];
     let c2 = [m[8], m[9], m[10]];
-    if !vec3_is_finite(c0) || !vec3_is_finite(c1) || !vec3_is_finite(c2) {
+    // Normalize each column independently of scale first so tiny/huge uniform
+    // scales (e.g. 1e-7 or 1e+20) never underflow or trip fixed length cutoffs.
+    let u0 = normalize3_scale_invariant(c0)?;
+    let u1 = normalize3_scale_invariant(c1)?;
+    let u2 = normalize3_scale_invariant(c2)?;
+    let det_unit = dot3(u0, cross3(u1, u2));
+    if !det_unit.is_finite() || det_unit.abs() <= 1e-6 {
         return None;
     }
-    let det = math::determinant3(m);
-    if !det.is_finite() {
-        return None;
-    }
-    if det < 0.0 {
-        c0 = [-c0[0], -c0[1], -c0[2]];
-    }
-    // Verify all three columns are non-degenerate and linearly independent before extracting a basis.
-    let x = normalize3(c0)?;
-    let c2_dir = normalize3(c2)?;
-    let proj = dot3(c1, x);
-    let c1_orth = [c1[0] - proj * x[0], c1[1] - proj * x[1], c1[2] - proj * x[2]];
-    let y = normalize3(c1_orth)?;
+    let x = if det_unit < 0.0 {
+        [-u0[0], -u0[1], -u0[2]]
+    } else {
+        u0
+    };
+    let proj = dot3(u1, x);
+    let y_orth = [u1[0] - proj * x[0], u1[1] - proj * x[1], u1[2] - proj * x[2]];
+    let y = normalize3(y_orth)?;
     let z = cross3(x, y);
-    if dot3(c2_dir, z).abs() <= 1e-6 {
-        return None;
-    }
     Some(from_basis_columns(x, y, z))
 }
 
@@ -449,6 +461,9 @@ mod tests {
             (from_axis_angle([1.0, 0.0, 0.0], PI), [1.5, 1.5, 1.5]),
             (from_euler_yxz(0.6, -1.3, 0.8), [0.25, 4.0, 2.0]),
             (from_euler_yxz(-1.1, 2.4, -0.5), [-2.0, 2.0, 2.0]), // reflection
+            (from_euler_yxz(0.5, -0.9, 0.3), [1e-7, 1e-7, 1e-7]), // tiny uniform scale
+            (from_euler_yxz(-0.4, 1.2, -0.7), [1e-20, 1e-20, 1e-20]), // sub-det3 scale
+            (from_euler_yxz(0.3, 0.8, -0.5), [1e20, 1e20, 1e20]), // huge scale
         ];
         for (expected, scale) in cases {
             let m = math::trs([5.0, -3.0, 2.0], expected, scale);

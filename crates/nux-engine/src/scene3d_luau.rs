@@ -3784,11 +3784,13 @@ enum ParsedBoneQuery {
 #[inline(never)]
 fn arg_non_neg_exact_index(ctx: &HostCtx<'_>, i: isize) -> Option<usize> {
     if let Some(n) = ctx.arg_i64(i) {
-        return (n >= 0).then_some(n as usize);
+        return u32::try_from(n)
+            .ok()
+            .and_then(|v| usize::try_from(v).ok());
     }
     arg_f64_finite(ctx, i)
         .filter(|&n| n >= 0.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX))
-        .map(|n| n as usize)
+        .and_then(|n| usize::try_from(n as u32).ok())
 }
 
 #[inline(never)]
