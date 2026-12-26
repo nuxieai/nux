@@ -163,39 +163,40 @@ pub fn look_rotation(forward: [f32; 3], up: [f32; 3]) -> Quat {
 ///
 /// Reflected matrices (negative upper-3x3 determinant) negate the X basis column
 /// before orthonormalization so the result is always a proper right-handed
-/// rotation (`det = +1`). Returns [`IDENTITY`] if the upper-left 3x3 is
-/// degenerate (zero-scale or collinear columns) or contains non-finite values.
-pub fn from_matrix(m: &Matrix) -> Quat {
+/// rotation (`det = +1`). Returns `None` if the upper-left 3x3 is singular
+/// (zero-scale or linearly dependent columns) or contains non-finite values.
+pub fn try_from_matrix(m: &Matrix) -> Option<Quat> {
     let mut c0 = [m[0], m[1], m[2]];
     let c1 = [m[4], m[5], m[6]];
     let c2 = [m[8], m[9], m[10]];
     if !vec3_is_finite(c0) || !vec3_is_finite(c1) || !vec3_is_finite(c2) {
-        return IDENTITY;
+        return None;
     }
     let det = math::determinant3(m);
     if !det.is_finite() {
-        return IDENTITY;
+        return None;
     }
     if det < 0.0 {
         c0 = [-c0[0], -c0[1], -c0[2]];
     }
     // Verify all three columns are non-degenerate and linearly independent before extracting a basis.
-    let Some(x) = normalize3(c0) else {
-        return IDENTITY;
-    };
-    let Some(c2_dir) = normalize3(c2) else {
-        return IDENTITY;
-    };
+    let x = normalize3(c0)?;
+    let c2_dir = normalize3(c2)?;
     let proj = dot3(c1, x);
     let c1_orth = [c1[0] - proj * x[0], c1[1] - proj * x[1], c1[2] - proj * x[2]];
-    let Some(y) = normalize3(c1_orth) else {
-        return IDENTITY;
-    };
+    let y = normalize3(c1_orth)?;
     let z = cross3(x, y);
     if dot3(c2_dir, z).abs() <= 1e-6 {
-        return IDENTITY;
+        return None;
     }
-    from_basis_columns(x, y, z)
+    Some(from_basis_columns(x, y, z))
+}
+
+/// Extracts a unit rotation quaternion from the upper-left 3x3 of a column-major
+/// 4x4 affine matrix, falling back to [`IDENTITY`] if the matrix is singular or
+/// contains non-finite values.
+pub fn from_matrix(m: &Matrix) -> Quat {
+    try_from_matrix(m).unwrap_or(IDENTITY)
 }
 
 /// Spherical linear interpolation along the shortest arc from `a` to `b` for
@@ -458,6 +459,7 @@ mod tests {
 
         // Degenerate zero-scale, rank-deficient (coplanar), and NaN matrices fall back cleanly to IDENTITY.
         let zero_scale = math::trs([1.0, 2.0, 3.0], IDENTITY, [0.0, 1.0, 1.0]);
+        assert_eq!(try_from_matrix(&zero_scale), None);
         assert_eq!(from_matrix(&zero_scale), IDENTITY);
         let singular_coplanar: Matrix = [
             0.0, 1.0, 0.0, 0.0, // col 0 = (0, 1, 0)
@@ -465,9 +467,11 @@ mod tests {
             0.0, 1.0, 0.0, 0.0, // col 2 = (0, 1, 0) (dependent on col 0!)
             0.0, 0.0, 0.0, 1.0,
         ];
+        assert_eq!(try_from_matrix(&singular_coplanar), None);
         assert_eq!(from_matrix(&singular_coplanar), IDENTITY);
         let mut nan_mat = math::IDENTITY;
         nan_mat[5] = f32::NAN;
+        assert_eq!(try_from_matrix(&nan_mat), None);
         assert_eq!(from_matrix(&nan_mat), IDENTITY);
     }
 }
