@@ -21,6 +21,10 @@ pub const MAX_BAKED_DRAWS: usize = 4_096;
 pub const MAX_SUBMITTED_INDICES: usize = 12_000_000;
 /// Hard ceiling on aggregate decoded straight-alpha RGBA8 texture bytes per model.
 pub const MAX_DECODED_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+/// Whether this build includes a built-in encoded-image decoder for
+/// [`decode_model_images`] and [`try_bake_model`] (Apple ImageIO on Apple
+/// targets, or `nux-image-codec/software-decoders` elsewhere).
+pub const HAS_BUILT_IN_IMAGE_DECODER: bool = nux_image_codec::HAS_BUILT_IN_IMAGE_DECODER;
 /// Size in bytes of the packed `ModelGlobals` UBO (`model3d_pbr.wgsl`).
 pub const MODEL3D_UBO_BYTE_SIZE: usize = 368;
 

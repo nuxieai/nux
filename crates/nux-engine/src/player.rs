@@ -3951,7 +3951,7 @@ mod tests {
 
         let baked = BakedModel3d::from_glb(&glb).expect("bake EXT_texture_webp GLB");
         assert_eq!(baked.baked.images.len(), 1);
-        if cfg!(any(target_vendor = "apple", feature = "software-decoders")) {
+        if nux_model3d::bake::HAS_BUILT_IN_IMAGE_DECODER {
             let decoded = baked.baked.images[0]
                 .as_ref()
                 .expect("decoded straight-alpha WebP texture");
