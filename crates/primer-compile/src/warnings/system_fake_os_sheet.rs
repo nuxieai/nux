@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use primer_plan::Tables;
 
-use super::system_ui_shared::{Summary, TextPiece, TextSite, run_detector};
+use super::system_ui_shared::{Summary, TextKind, TextPiece, TextSite, run_detector};
 use super::{Example, Kind, Warned};
 use crate::check::meter::Meter;
 use crate::checked::Checked;
@@ -123,6 +123,9 @@ impl Summary for SheetSummary {
     type Hit = (TextSite, &'static str);
 
     fn feed(&mut self, piece: &TextPiece, _meter: &Meter) -> Option<Self::Hit> {
+        if piece.kind != TextKind::Content {
+            return None;
+        }
         let trimmed = piece.lower.trim();
         let depunct = trimmed.trim_end_matches(['.', '!']);
         for &phrase in EXACT_PURCHASE_LABELS {

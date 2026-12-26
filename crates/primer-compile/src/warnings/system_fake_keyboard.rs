@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use primer_plan::Tables;
 
-use super::system_ui_shared::{Summary, TextPiece, TextSite, run_detector};
+use super::system_ui_shared::{Summary, TextKind, TextPiece, TextSite, run_detector};
 use super::{Example, Kind, Warned};
 use crate::check::meter::Meter;
 use crate::checked::Checked;
@@ -129,19 +129,20 @@ pub(crate) const KIND: Kind = Kind {
 };
 
 const QWERTY_TOP_ROW: &[u8] = b"qwertyuiop";
+const QWERTY_SEQ_CAP: usize = 32;
 const TELEPHONE_SUBLABELS: &[&str] = &["abc", "def", "ghi", "jkl", "mno", "pqrs", "tuv", "wxyz"];
 
 /// Fixed-size O(1)-clonable keyboard detector summary.
 /// Tracks:
 /// - `letter_mask`: bitmask of distinct single ASCII letters seen (`a`..`z`),
-/// - `qwerty_seq`: first 16 top-row QWERTY letters seen in view order (enough to
-///   compute exact LCS against `qwertyuiop` in O(1)!),
+/// - `qwerty_seq`: first 32 deduplicated top-row QWERTY letters seen in view
+///   order (enough to compute exact LCS against `qwertyuiop` in O(1)!),
 /// - `phone_mask`: bitmask of distinct iOS telephone keypad sublabels (`abc`..`wxyz`),
 /// - `from_messages_site` + `has_otp_code`: OTP AutoFill bar evidence.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct KeyboardSummary {
     letter_mask: u32,
-    qwerty_seq: [u8; 16],
+    qwerty_seq: [u8; QWERTY_SEQ_CAP],
     qwerty_len: u8,
     first_qwerty_site: Option<TextSite>,
     phone_mask: u8,
@@ -153,6 +154,9 @@ struct KeyboardSummary {
 impl KeyboardSummary {
     fn push_qwerty_byte(&mut self, b: u8) {
         let len = usize::from(self.qwerty_len);
+        if len > 0 && self.qwerty_seq.get(len.saturating_sub(1)).copied() == Some(b) {
+            return;
+        }
         if let Some(slot) = self.qwerty_seq.get_mut(len) {
             *slot = b;
             self.qwerty_len = self.qwerty_len.saturating_add(1);
@@ -164,7 +168,7 @@ impl KeyboardSummary {
         let seq = self.qwerty_seq.get(..len).unwrap_or(&[]);
         let mut dp = [0usize; 11];
         for &b in seq {
-            // unmetered: fixed max 16-byte buffer
+            // unmetered: fixed max 32-byte buffer
             let mut prev = 0usize;
             for (idx, &t) in QWERTY_TOP_ROW.iter().enumerate() {
                 // unmetered: fixed 10-byte QWERTY_TOP_ROW
@@ -188,23 +192,29 @@ impl KeyboardSummary {
 impl Summary for KeyboardSummary {
     type Hit = (TextSite, &'static str);
 
+    fn wants_button_metadata() -> bool {
+        true
+    }
+
     fn feed(&mut self, piece: &TextPiece, _meter: &Meter) -> Option<Self::Hit> {
         let trimmed = piece.lower.trim();
-        if trimmed == "from messages"
-            || trimmed.starts_with("from messages\n")
-            || trimmed
-                .strip_prefix("from messages ")
-                .is_some_and(looks_like_otp_digits)
-        {
-            if self.from_messages_site.is_none() {
-                self.from_messages_site = Some(piece.site);
-            }
-            if looks_like_otp_digits(trimmed) {
+        if piece.kind == TextKind::Content {
+            if trimmed == "from messages"
+                || trimmed.starts_with("from messages\n")
+                || trimmed
+                    .strip_prefix("from messages ")
+                    .is_some_and(looks_like_otp_digits)
+            {
+                if self.from_messages_site.is_none() {
+                    self.from_messages_site = Some(piece.site);
+                }
+                if looks_like_otp_digits(trimmed) {
+                    self.has_otp_code = true;
+                    return Some((piece.site, "this view looks like a hand-drawn OS \"From Messages\" OTP AutoFill bar"));
+                }
+            } else if looks_like_otp_digits(trimmed) {
                 self.has_otp_code = true;
-                return Some((piece.site, "this view looks like a hand-drawn OS \"From Messages\" OTP AutoFill bar"));
             }
-        } else if looks_like_otp_digits(trimmed) {
-            self.has_otp_code = true;
         }
 
         if let [b] = trimmed.as_bytes() {
@@ -220,7 +230,7 @@ impl Summary for KeyboardSummary {
                     self.push_qwerty_byte(*b);
                 }
             }
-        } else {
+        } else if piece.kind == TextKind::Content {
             for (idx, &sub) in TELEPHONE_SUBLABELS.iter().enumerate() {
                 // unmetered: fixed 8-entry phone keypad table
                 if trimmed == sub {
@@ -244,7 +254,7 @@ impl Summary for KeyboardSummary {
         }
         let other_len = usize::from(other.qwerty_len);
         for &b in other.qwerty_seq.get(..other_len).unwrap_or(&[]) {
-            // unmetered: fixed max 16-byte buffer
+            // unmetered: fixed max 32-byte buffer
             combined.push_qwerty_byte(b);
         }
         combined.phone_mask |= other.phone_mask;

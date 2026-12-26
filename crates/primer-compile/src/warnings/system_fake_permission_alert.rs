@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use primer_plan::Tables;
 
-use super::system_ui_shared::{Summary, TextPiece, TextSite, contains_whole_word, run_detector};
+use super::system_ui_shared::{Summary, TextKind, TextPiece, TextSite, contains_whole_word, run_detector};
 use super::{Example, Kind, Warned};
 use crate::check::meter::Meter;
 use crate::checked::Checked;
@@ -158,6 +158,9 @@ impl Summary for PermissionSummary {
     type Hit = TextSite;
 
     fn feed(&mut self, piece: &TextPiece, _meter: &Meter) -> Option<Self::Hit> {
+        if piece.kind != TextKind::Content {
+            return None;
+        }
         let trimmed = piece.lower.trim();
         if trimmed == "ask app not to track" {
             return Some(piece.site);
