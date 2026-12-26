@@ -1750,3 +1750,378 @@ component Home
         "expected exact 0.0 silence after unmounting <scene3d>"
     );
 }
+
+struct InteractivePressDriver {
+    state: Rc<RefCell<MachineState>>,
+}
+
+impl EngineDriver for InteractivePressDriver {
+    fn drive(
+        &mut self,
+        round: EngineDriverRound<'_>,
+        scene: &mut EngineWriter<'_>,
+    ) -> Result<(), String> {
+        use nux::engine::{EnginePlayerEvent, EnginePressKind, ObjectRef};
+        use nux_scene_driver::{PressReport, PressTarget, surface_press_heard};
+
+        for ev in round.events {
+            if let EnginePlayerEvent::Press(press) = ev
+                && press.kind == EnginePressKind::Tap
+                && let Some(obj) = press.object
+            {
+                let target = match obj {
+                    ObjectRef::Loaded(id) => PressTarget::Loaded(id),
+                    ObjectRef::Id(id) => PressTarget::Created(id),
+                };
+                let mut st = self.state.borrow_mut();
+                let (instance, comp) = st.top();
+                if let Ok(kind) = surface_press_heard(
+                    &st.plan,
+                    &st.view,
+                    comp,
+                    instance,
+                    &PressReport { target, path: &[] },
+                ) {
+                    st.deliver(kind);
+                }
+            }
+        }
+        let ops = std::mem::take(&mut self.state.borrow_mut().pending);
+        for op in ops {
+            match &op {
+                Operation::Commands { path, buffer } => {
+                    if !path.is_empty() {
+                        return Err("nested artboard paths are unsupported".into());
+                    }
+                    scene
+                        .apply_command_buffer(buffer)
+                        .map_err(|why| format!("{op:?}: {why:?}"))?;
+                }
+                _ => common::write_operation(scene, &op)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn primer_canvas_tap_input_mutation_settles_same_frame_without_double_ticking_sibling() {
+    use nux::engine::EnginePointerEvent;
+
+    const MUTATED_SCRIPT: &str = r#"
+type Inputs = {
+    stage: Input<number>,
+}
+
+return function(): Node<Inputs>
+    return {
+        stage = 1,
+        derivedStage = 0,
+        advance = function(self, dt)
+            self.derivedStage = self.stage
+            return false
+        end,
+        draw = function(self, renderer)
+            local w = self.derivedStage * 40
+            local p = Path.new()
+            p:moveTo(Vector.xy(0, 0))
+            p:lineTo(Vector.xy(w, 0))
+            p:lineTo(Vector.xy(w, 20))
+            p:lineTo(Vector.xy(0, 20))
+            p:close()
+            renderer:drawPath(p, Paint.with({ style = "fill", color = 0xff22aa44 }))
+        end,
+    }
+end
+"#;
+
+    const SIBLING_SCRIPT: &str = r#"
+return function(): Node<{}>
+    return {
+        ticks = 0,
+        advance = function(self, dt)
+            self.ticks = self.ticks + 1
+            return true
+        end,
+        draw = function(self, renderer)
+            local w = self.ticks * 10
+            local p = Path.new()
+            p:moveTo(Vector.xy(0, 0))
+            p:lineTo(Vector.xy(w, 0))
+            p:lineTo(Vector.xy(w, 10))
+            p:lineTo(Vector.xy(0, 10))
+            p:close()
+            renderer:drawPath(p, Paint.with({ style = "fill", color = 0xffaa4422 }))
+        end,
+    }
+end
+"#;
+
+    const SETTLE_PR: &str = r#"
+use canvas from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  state stage = 1
+  action advance_stage
+    stage = 2
+  view
+    column width=300 height=300
+      button id="switch" width=120 height=60 press=advance_stage
+        text "Switch"
+      canvas "scripts/mutated.luau" id="mutated" width=120 height=40 stage=stage
+      canvas "scripts/sibling.luau" id="sibling" width=120 height=40
+"#;
+
+    let files = [
+        ("main.pr", SETTLE_PR),
+        ("scripts/mutated.luau", MUTATED_SCRIPT),
+        ("scripts/sibling.luau", SIBLING_SCRIPT),
+    ];
+    let (plan, names, scene) =
+        compile_with_scene_in(&files, &[], &[], "main", &HEADER).expect("compile");
+
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let script_host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    let file = common::open_empty_file(
+        300.0,
+        300.0,
+        &scene.assets,
+        &mut factory,
+        Some(&script_host),
+        |asset| match asset {
+            SceneAsset::PlatformFont { .. } | SceneAsset::Font { .. } => {
+                common::AssetBytes::Bytes(FONT)
+            }
+            SceneAsset::Script { path, .. } => {
+                let src = files.iter().find(|(p, _)| *p == path).expect("script").1;
+                common::AssetBytes::Owned(compile_script_payload(src))
+            }
+            _ => common::AssetBytes::Skip,
+        },
+    );
+    let script_factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        factory
+            .persistent_context()
+            .expect("PersistentFactory provides persistent_context"),
+    )));
+    let mut player = common::instantiate_player(&file, Some(&script_host), Some(&script_factory));
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    player.set_driver(Some(Box::new(InteractivePressDriver {
+        state: Rc::clone(&state),
+    })));
+
+    // Frame 0 mounts UI: mutated settles at stage=1 (w=40), sibling settles once (ticks=1, w=10).
+    let s0 = player.step(&EngineStepInput::default()).expect("frame 0");
+    assert!(s0.owes_time, "animating sibling keeps owes_time true");
+    let frame0 = common::draw_canonical_stream_with_factory(&mut player, &mut factory);
+    assert!(frame0.contains("(40,20)"), "frame 0 mutated should draw stage 1 (w=40): {frame0}");
+    assert!(frame0.contains("(10,10)"), "frame 0 sibling should draw ticks=1 (w=10): {frame0}");
+
+    // Tap the button via real pointer Down + Up inside Frame N (dt = 1/60):
+    // Primary advance runs both canvases once (sibling ticks -> 2), Press fires -> Driver Round 0
+    // mutates stage 1 -> 2 -> settle_dirty runs ONLY mutated at dt=0.0!
+    let btn = common::bounds_by_name(&player.scene, "switch").expect("switch button bounds");
+    let cx = btn[0] + btn[2] * 0.5;
+    let cy = btn[1] + btn[3] * 0.5;
+    let s_tap = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![
+                EnginePointerEvent::Down {
+                    x: cx,
+                    y: cy,
+                    pointer_id: 1,
+                },
+                EnginePointerEvent::Up {
+                    x: cx,
+                    y: cy,
+                    pointer_id: 1,
+                },
+            ],
+            ..EngineStepInput::default()
+        })
+        .expect("frame N tap");
+    assert!(s_tap.driver_wrote);
+    assert!(s_tap.owes_time);
+
+    // Draw Frame N BEFORE Frame N+1: mutated must ALREADY draw stage=2 (w=80), zero 1-frame flash,
+    // while sibling must draw ticks=2 (w=20), NOT ticks=3 (w=30) — zero double-tick!
+    let frame_n = common::draw_canonical_stream_with_factory(&mut player, &mut factory);
+    assert!(
+        frame_n.contains("(80,20)"),
+        "Frame N must draw updated stage=2 (w=80), never stale stage=1: {frame_n}"
+    );
+    assert!(
+        !frame_n.contains("(40,20)"),
+        "Frame N must not draw stale stage=1 (w=40): {frame_n}"
+    );
+    assert!(
+        frame_n.contains("(20,10)"),
+        "untouched sibling must stay at ticks=2 (w=20), no double-tick: {frame_n}"
+    );
+    assert!(
+        !frame_n.contains("(30,10)"),
+        "untouched sibling must NOT double-tick to ticks=3 (w=30): {frame_n}"
+    );
+}
+
+#[test]
+fn primer_canvas_if_branch_mount_on_tap_settles_layout_before_first_draw() {
+    use nux::engine::EnginePointerEvent;
+
+    const BOUQUET_SCRIPT: &str = r#"
+type Inputs = {
+    count: Input<number>,
+}
+
+return function(): Node<Inputs>
+    return {
+        count = 0,
+        layout = nil,
+        init = function(self, context)
+            -- Leave layout nil until advance() builds geometry (reproduces blank-flash pattern).
+            self.layout = nil
+            return true
+        end,
+        advance = function(self, dt)
+            self.layout = { w = self.count * 25, h = 30 }
+            return false
+        end,
+        draw = function(self, renderer)
+            if self.layout == nil then
+                return
+            end
+            local p = Path.new()
+            p:moveTo(Vector.xy(0, 0))
+            p:lineTo(Vector.xy(self.layout.w, 0))
+            p:lineTo(Vector.xy(self.layout.w, self.layout.h))
+            p:lineTo(Vector.xy(0, self.layout.h))
+            p:close()
+            renderer:drawPath(p, Paint.with({ style = "fill", color = 0xffee3377 }))
+        end,
+    }
+end
+"#;
+
+    const BRANCH_PR: &str = r#"
+use canvas from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  state show_flower = false
+  action reveal
+    show_flower = true
+  view
+    column width=300 height=300
+      button id="reveal" width=120 height=60 press=reveal
+        text "Reveal"
+      if show_flower
+        canvas "scripts/bouquet.luau" id="bouquet" width=120 height=60 count=3
+"#;
+
+    let files = [
+        ("main.pr", BRANCH_PR),
+        ("scripts/bouquet.luau", BOUQUET_SCRIPT),
+    ];
+    let (plan, names, scene) =
+        compile_with_scene_in(&files, &[], &[], "main", &HEADER).expect("compile");
+
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let script_host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    let file = common::open_empty_file(
+        300.0,
+        300.0,
+        &scene.assets,
+        &mut factory,
+        Some(&script_host),
+        |asset| match asset {
+            SceneAsset::PlatformFont { .. } | SceneAsset::Font { .. } => {
+                common::AssetBytes::Bytes(FONT)
+            }
+            SceneAsset::Script { path, .. } => {
+                let src = files.iter().find(|(p, _)| *p == path).expect("script").1;
+                common::AssetBytes::Owned(compile_script_payload(src))
+            }
+            _ => common::AssetBytes::Skip,
+        },
+    );
+    let script_factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        factory
+            .persistent_context()
+            .expect("PersistentFactory provides persistent_context"),
+    )));
+    let mut player = common::instantiate_player(&file, Some(&script_host), Some(&script_factory));
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    player.set_driver(Some(Box::new(InteractivePressDriver {
+        state: Rc::clone(&state),
+    })));
+
+    // Frame 0: `show_flower == false`, so bouquet canvas is NOT mounted yet.
+    let s0 = player.step(&EngineStepInput::default()).expect("frame 0");
+    assert!(!s0.owes_time);
+    let frame0 = common::draw_canonical_stream_with_factory(&mut player, &mut factory);
+    assert!(
+        !frame0.contains("ffee3377"),
+        "bouquet must not draw before branch is mounted: {frame0}"
+    );
+
+    // Frame N: tap #reveal -> if-branch mounts bouquet.luau -> settle_dirty runs advance(0.0)
+    // populating `self.layout = { w = 75, h = 30 }` BEFORE Frame N draws!
+    let btn = common::bounds_by_name(&player.scene, "reveal").expect("reveal button bounds");
+    let cx = btn[0] + btn[2] * 0.5;
+    let cy = btn[1] + btn[3] * 0.5;
+    let s_tap = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![
+                EnginePointerEvent::Down {
+                    x: cx,
+                    y: cy,
+                    pointer_id: 1,
+                },
+                EnginePointerEvent::Up {
+                    x: cx,
+                    y: cy,
+                    pointer_id: 1,
+                },
+            ],
+            ..EngineStepInput::default()
+        })
+        .expect("frame N reveal tap");
+    assert!(s_tap.driver_wrote);
+    assert!(!s_tap.owes_time, "mounted canvas returning false settled immediately");
+
+    // Draw Frame N BEFORE Frame N+1: must render populated 75x30 geometry (zero blank flash!).
+    let frame_n = common::draw_canonical_stream_with_factory(&mut player, &mut factory);
+    assert!(
+        frame_n.contains("ffee3377") && frame_n.contains("(75,30)"),
+        "Frame N draw of newly mounted if-branch canvas must contain populated 75x30 geometry: {frame_n}"
+    );
+}

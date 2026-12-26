@@ -1625,8 +1625,9 @@ impl EnginePlayer {
         self.step_inner(input, false)
     }
 
-    /// Settle pending driver writes, layout, and pixel-ratio resizes without
-    /// re-invoking per-frame Scene3D/canvas `advance(self, dt)` callbacks.
+    /// Settle pending driver writes, layout, pixel-ratio resizes, and dirty
+    /// `<canvas>` scripts (`dt = 0.0`) without re-invoking per-frame `advance(self, dt)`
+    /// callbacks on untouched scripts.
     pub fn step_settle(&mut self) -> Result<EngineStepOutput, PlayerError> {
         self.step_inner(&EngineStepInput::default(), true)
     }
@@ -1888,8 +1889,9 @@ impl EnginePlayer {
                 }
                 driver_wrote = true;
                 self.sync_assets();
-                // Settle driver writes within the same frame without replaying
-                // per-frame Scene3D `advance(self, dt)` simulation.
+                // Settle driver writes within the same frame: dirty `<canvas>` scripts
+                // reconcile at `dt = 0.0` without replaying per-frame simulation on
+                // untouched `<canvas>` or `<scene3d>` scripts.
                 let settle = self.scene.step_settle_deferred_audio();
                 owes_time = settle.owes_time;
                 total_advance.transforms_updated = total_advance
@@ -1903,6 +1905,11 @@ impl EnginePlayer {
                     .motion
                     .writes_emitted
                     .saturating_add(settle.advance.motion.writes_emitted);
+                total_advance.script.scripts_advanced = total_advance
+                    .script
+                    .scripts_advanced
+                    .saturating_add(settle.advance.script.scripts_advanced);
+                total_advance.script.owes_time = settle.advance.script.owes_time;
                 total_advance.scene3d.scenes_advanced = total_advance
                     .scene3d
                     .scenes_advanced
@@ -3973,5 +3980,589 @@ mod tests {
         assert!(!is_new_again);
         assert!(file.has_model3d("trellis.glb"));
         assert_eq!(file.model3d("trellis.glb").as_deref(), Some(glb.as_slice()));
+    }
+
+    #[derive(Default)]
+    struct MockCanvasState {
+        input_stage: f64,
+        derived_stage: f64,
+        advance_dts: Vec<f32>,
+        drawn_pairs: Vec<(f64, f64)>,
+        keep_going: bool,
+        emit_event_on_advance: Option<String>,
+        emit_every_advance: bool,
+        emitted_once: bool,
+    }
+
+    struct MockCanvasInstance {
+        state: std::rc::Rc<std::cell::RefCell<MockCanvasState>>,
+        pending_events: Vec<(String, crate::scene3d::ScriptEventPayload)>,
+    }
+
+    impl crate::script::ExternalScriptInstance for MockCanvasInstance {
+        fn set_number(&mut self, name: &str, value: f64) {
+            if name == "stage" {
+                self.state.borrow_mut().input_stage = value;
+            }
+        }
+        fn set_bool(&mut self, _name: &str, _value: bool) {}
+        fn set_string(&mut self, _name: &str, _value: &str) {}
+        fn set_color(&mut self, _name: &str, _value: nux_render_api::ColorInt) {}
+        fn set_artboard(
+            &mut self,
+            _name: &str,
+            _template: Option<crate::script::ScriptArtboardTemplate>,
+        ) {
+        }
+        fn init(&mut self) -> Result<bool, crate::script::ScriptError> {
+            // Simulate a canvas whose derived geometry/layout starts unpopulated
+            // after `init()` and is reconciled in `advance(self, dt)`.
+            self.state.borrow_mut().derived_stage = -1.0;
+            Ok(true)
+        }
+        fn advance(&mut self, dt: f32) -> Result<bool, crate::script::ScriptError> {
+            let mut st = self.state.borrow_mut();
+            st.advance_dts.push(dt);
+            st.derived_stage = st.input_stage;
+            if let Some(ev_name) = st.emit_event_on_advance.clone()
+                && (st.emit_every_advance || !st.emitted_once)
+            {
+                st.emitted_once = true;
+                self.pending_events.push((
+                    ev_name,
+                    crate::scene3d::ScriptEventPayload::Number(st.derived_stage),
+                ));
+            }
+            Ok(st.keep_going)
+        }
+        fn has_advance_handler(&self) -> bool {
+            true
+        }
+        fn drain_emitted_events(&mut self) -> Vec<(String, crate::scene3d::ScriptEventPayload)> {
+            std::mem::take(&mut self.pending_events)
+        }
+        fn draw(&mut self, _renderer: &mut dyn Renderer, _factory: &mut dyn Factory) {
+            let mut st = self.state.borrow_mut();
+            let pair = (st.input_stage, st.derived_stage);
+            st.drawn_pairs.push(pair);
+        }
+    }
+
+    struct MockCanvasBackend {
+        states: std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<MockCanvasState>>>,
+    }
+
+    impl crate::script::ExternalScriptBackend for MockCanvasBackend {
+        fn instantiate(
+            &mut self,
+            _asset_id: u32,
+            name: &str,
+            _bytecode: &[u8],
+            _protocol: crate::script::ScriptProtocol,
+        ) -> Result<Box<dyn crate::script::ExternalScriptInstance>, crate::script::ScriptError>
+        {
+            let state = self
+                .states
+                .get(name)
+                .cloned()
+                .ok_or_else(|| crate::script::ScriptError::Runtime(format!("missing {name}")))?;
+            Ok(Box::new(MockCanvasInstance {
+                state,
+                pending_events: Vec::new(),
+            }))
+        }
+    }
+
+    #[test]
+    fn canvas_input_mutation_on_tap_settles_at_zero_dt_without_double_ticking_sibling() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+
+        use nux_kernels::css_layout::keys as css_keys;
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            TYPE_SCRIPT_INPUT_NUMBER, TYPE_SCRIPTED_DRAWABLE,
+        };
+
+        let mutated_state = Rc::new(RefCell::new(MockCanvasState {
+            keep_going: false,
+            ..MockCanvasState::default()
+        }));
+        let sibling_state = Rc::new(RefCell::new(MockCanvasState {
+            keep_going: true,
+            ..MockCanvasState::default()
+        }));
+        let mut states = HashMap::new();
+        states.insert("mutated.luau".to_owned(), Rc::clone(&mutated_state));
+        states.insert("sibling.luau".to_owned(), Rc::clone(&sibling_state));
+
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        file.register_script("mutated.luau", vec![0]);
+        file.register_script("sibling.luau", vec![0]);
+        let mut player = file
+            .instantiate_with_script_backend(0, Some(Box::new(MockCanvasBackend { states })))
+            .expect("instantiate");
+
+        // Build initial scene: pressable button (10) + mutated canvas box (19 -> 20, input 21) + sibling canvas box (29 -> 30).
+        let mut init_b = NxcbBuilder::new();
+        init_b
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::PRESSABLE, 1)
+            .create(19, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(20, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(19)), None)
+            .set_asset(
+                ObjectRef::Id(20),
+                PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                "mutated.luau",
+            )
+            .create(21, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(20)), None)
+            .set_text(ObjectRef::Id(21), PROP_COMPONENT_NAME, "stage")
+            .set_number(ObjectRef::Id(21), PROP_CUSTOM_NUMBER_VALUE, 1.0)
+            .create(29, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(30, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(29)), None)
+            .set_asset(
+                ObjectRef::Id(30),
+                PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                "sibling.luau",
+            );
+        let init_batch = init_b.finish();
+
+        let mut mutate_b = NxcbBuilder::new();
+        mutate_b.set_number(ObjectRef::Id(21), PROP_CUSTOM_NUMBER_VALUE, 2.0);
+        let mutate_batch = mutate_b.finish();
+
+        struct TapMutateDriver {
+            init: Option<Vec<u8>>,
+            mutate: Vec<u8>,
+        }
+        impl EngineDriver for TapMutateDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if let Some(raw) = self.init.take() {
+                    writer
+                        .apply_command_buffer(&raw)
+                        .map_err(|e| format!("{e:?}"))?;
+                    return Ok(());
+                }
+                if round.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        EnginePlayerEvent::Press(p) if p.object == Some(ObjectRef::Id(10))
+                    )
+                }) {
+                    writer
+                        .apply_command_buffer(&self.mutate)
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                Ok(())
+            }
+        }
+
+        player.set_driver(Some(Box::new(TapMutateDriver {
+            init: Some(init_batch),
+            mutate: mutate_batch,
+        })));
+
+        // Frame 0 mounts both canvases: both run initial settle advance(0.0).
+        let s0 = player.step(&EngineStepInput::default()).expect("frame 0");
+        assert!(s0.settled);
+        assert!(s0.owes_time, "animating sibling must keep owes_time true");
+        assert_eq!(mutated_state.borrow().advance_dts, vec![0.0]);
+        assert_eq!(sibling_state.borrow().advance_dts, vec![0.0]);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = player.draw(&mut renderer, &mut factory);
+        assert_eq!(mutated_state.borrow().drawn_pairs, vec![(1.0, 1.0)]);
+
+        // Frame N (dt = 1/60): tap button -> driver mutates `mutated.stage` 1.0 -> 2.0.
+        let dt = 1.0 / 60.0;
+        let s_tap = player
+            .step(&EngineStepInput {
+                dt,
+                pointer_events: vec![
+                    EnginePointerEvent::Down {
+                        x: 50.0,
+                        y: 50.0,
+                        pointer_id: 1,
+                    },
+                    EnginePointerEvent::Up {
+                        x: 50.0,
+                        y: 50.0,
+                        pointer_id: 1,
+                    },
+                ],
+                ..EngineStepInput::default()
+            })
+            .expect("frame N tap");
+        assert!(s_tap.settled);
+        assert!(s_tap.driver_wrote);
+        assert!(
+            s_tap.owes_time,
+            "untouched animating sibling must preserve owes_time across settle"
+        );
+        assert_eq!(
+            s_tap.advance.script.scripts_advanced, 3,
+            "expected 2 primary advances + 1 dirty settle advance"
+        );
+        assert!(s_tap.advance.script.owes_time);
+        assert_eq!(
+            mutated_state.borrow().advance_dts,
+            vec![0.0, dt, 0.0],
+            "mutated canvas must settle at dt=0.0 on the exact same Frame N"
+        );
+        assert_eq!(
+            sibling_state.borrow().advance_dts,
+            vec![0.0, dt],
+            "untouched sibling must NOT double-tick during Frame N settle"
+        );
+
+        // Render Frame N BEFORE Frame N+1: draw() must see reconciled derived state (2.0), zero flash!
+        let _ = player.draw(&mut renderer, &mut factory);
+        assert_eq!(
+            mutated_state.borrow().drawn_pairs,
+            vec![(1.0, 1.0), (2.0, 2.0)],
+            "Frame N draw must see post-settle derived state 2.0, never stale 1.0"
+        );
+
+        // Subsequent clean step_settle() must not replay advance() on either canvas while keeping owes_time.
+        let s_clean = player.step_settle().expect("clean step_settle");
+        assert!(s_clean.owes_time);
+        assert_eq!(s_clean.advance.script.scripts_advanced, 0);
+        assert_eq!(mutated_state.borrow().advance_dts, vec![0.0, dt, 0.0]);
+        assert_eq!(sibling_state.borrow().advance_dts, vec![0.0, dt]);
+    }
+
+    #[test]
+    fn canvas_freshly_mounted_on_tap_settles_at_zero_dt_before_first_draw() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+
+        use nux_kernels::css_layout::keys as css_keys;
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            TYPE_SCRIPT_INPUT_NUMBER, TYPE_SCRIPTED_DRAWABLE,
+        };
+
+        let mounted_state = Rc::new(RefCell::new(MockCanvasState {
+            keep_going: false,
+            ..MockCanvasState::default()
+        }));
+        let mut states = HashMap::new();
+        states.insert("mounted.luau".to_owned(), Rc::clone(&mounted_state));
+
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        file.register_script("mounted.luau", vec![0]);
+        let mut player = file
+            .instantiate_with_script_backend(0, Some(Box::new(MockCanvasBackend { states })))
+            .expect("instantiate");
+
+        let mut init_b = NxcbBuilder::new();
+        init_b
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::PRESSABLE, 1);
+        let init_batch = init_b.finish();
+
+        let mut mount_b = NxcbBuilder::new();
+        mount_b
+            .create(19, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(20, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(19)), None)
+            .set_asset(
+                ObjectRef::Id(20),
+                PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                "mounted.luau",
+            )
+            .create(21, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(20)), None)
+            .set_text(ObjectRef::Id(21), PROP_COMPONENT_NAME, "stage")
+            .set_number(ObjectRef::Id(21), PROP_CUSTOM_NUMBER_VALUE, 42.0);
+        let mount_batch = mount_b.finish();
+
+        struct TapMountDriver {
+            init: Option<Vec<u8>>,
+            mount: Option<Vec<u8>>,
+        }
+        impl EngineDriver for TapMountDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if let Some(raw) = self.init.take() {
+                    writer
+                        .apply_command_buffer(&raw)
+                        .map_err(|e| format!("{e:?}"))?;
+                    return Ok(());
+                }
+                if round.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        EnginePlayerEvent::Press(p) if p.object == Some(ObjectRef::Id(10))
+                    )
+                }) && let Some(raw) = self.mount.take()
+                {
+                    writer
+                        .apply_command_buffer(&raw)
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                Ok(())
+            }
+        }
+
+        player.set_driver(Some(Box::new(TapMountDriver {
+            init: Some(init_batch),
+            mount: Some(mount_batch),
+        })));
+
+        let s0 = player.step(&EngineStepInput::default()).expect("frame 0");
+        assert!(!s0.owes_time);
+        assert!(mounted_state.borrow().advance_dts.is_empty());
+
+        // Frame N: tap mounts the new canvas -> must settle at dt=0.0 BEFORE Frame N draws!
+        let s_tap = player
+            .step(&EngineStepInput {
+                dt: 1.0 / 60.0,
+                pointer_events: vec![
+                    EnginePointerEvent::Down {
+                        x: 50.0,
+                        y: 50.0,
+                        pointer_id: 1,
+                    },
+                    EnginePointerEvent::Up {
+                        x: 50.0,
+                        y: 50.0,
+                        pointer_id: 1,
+                    },
+                ],
+                ..EngineStepInput::default()
+            })
+            .expect("frame N mount tap");
+        assert!(s_tap.settled);
+        assert!(s_tap.driver_wrote);
+        assert_eq!(s_tap.advance.script.scripts_advanced, 1);
+        assert!(
+            !s_tap.owes_time,
+            "freshly mounted canvas returning false from settle advance(0.0) is already idle"
+        );
+        assert_eq!(mounted_state.borrow().advance_dts, vec![0.0]);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = player.draw(&mut renderer, &mut factory);
+        assert_eq!(
+            mounted_state.borrow().drawn_pairs,
+            vec![(42.0, 42.0)],
+            "Frame N draw of freshly mounted canvas must see populated geometry (42.0), never uninitialized (-1.0)"
+        );
+    }
+
+    #[test]
+    fn canvas_asleep_mutation_defers_until_wake_and_settles_on_wake_frame() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::rc::Rc;
+
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            TYPE_SCRIPT_INPUT_NUMBER, TYPE_SCRIPTED_DRAWABLE,
+        };
+
+        let canvas_state = Rc::new(RefCell::new(MockCanvasState {
+            keep_going: false,
+            ..MockCanvasState::default()
+        }));
+        let mut states = HashMap::new();
+        states.insert("sleepy.luau".to_owned(), Rc::clone(&canvas_state));
+
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        file.register_script("sleepy.luau", vec![0]);
+        let mut player = file
+            .instantiate_with_script_backend(0, Some(Box::new(MockCanvasBackend { states })))
+            .expect("instantiate");
+
+        #[derive(Clone, Copy)]
+        enum Phase {
+            Init,
+            SleepAndMutate,
+            Wake,
+            Idle,
+        }
+        let phase = Rc::new(Cell::new(Phase::Init));
+
+        struct SleepWakeDriver {
+            phase: Rc<Cell<Phase>>,
+        }
+        impl EngineDriver for SleepWakeDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if round.index > 0 {
+                    return Ok(());
+                }
+                match self.phase.replace(Phase::Idle) {
+                    Phase::Init => {
+                        let mut b = NxcbBuilder::new();
+                        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                            .create(20, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(10)), None)
+                            .set_asset(
+                                ObjectRef::Id(20),
+                                PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                                "sleepy.luau",
+                            )
+                            .create(21, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(20)), None)
+                            .set_text(ObjectRef::Id(21), PROP_COMPONENT_NAME, "stage")
+                            .set_number(ObjectRef::Id(21), PROP_CUSTOM_NUMBER_VALUE, 1.0);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    Phase::SleepAndMutate => {
+                        let mut b = NxcbBuilder::new();
+                        b.sleep(true, &[ObjectRef::Id(10)])
+                            .set_number(ObjectRef::Id(21), PROP_CUSTOM_NUMBER_VALUE, 5.0);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    Phase::Wake => {
+                        let mut b = NxcbBuilder::new();
+                        b.sleep(false, &[ObjectRef::Id(10)]);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    Phase::Idle => {}
+                }
+                Ok(())
+            }
+        }
+
+        player.set_driver(Some(Box::new(SleepWakeDriver {
+            phase: Rc::clone(&phase),
+        })));
+
+        let s0 = player.step(&EngineStepInput::default()).expect("init");
+        assert!(!s0.owes_time);
+        assert_eq!(canvas_state.borrow().advance_dts, vec![0.0]);
+
+        // Sleep + mutate: must NOT advance while asleep and must NOT force owes_time.
+        phase.set(Phase::SleepAndMutate);
+        let s1 = player.step_settle().expect("sleep and mutate");
+        assert!(!s1.owes_time);
+        assert_eq!(s1.advance.script.scripts_advanced, 0);
+        assert_eq!(canvas_state.borrow().advance_dts, vec![0.0]);
+        assert_eq!(canvas_state.borrow().derived_stage, 1.0);
+
+        // Wake: deferred needs_advance settles immediately at dt=0.0 on the wake frame!
+        phase.set(Phase::Wake);
+        let s2 = player.step_settle().expect("wake");
+        assert!(!s2.owes_time);
+        assert_eq!(s2.advance.script.scripts_advanced, 1);
+        assert_eq!(canvas_state.borrow().advance_dts, vec![0.0, 0.0]);
+        assert_eq!(canvas_state.borrow().derived_stage, 5.0);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = player.draw(&mut renderer, &mut factory);
+        assert_eq!(canvas_state.borrow().drawn_pairs, vec![(5.0, 5.0)]);
+    }
+
+    #[test]
+    fn canvas_settle_dirty_event_ping_pong_terminates_at_max_driver_rounds() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            TYPE_SCRIPT_INPUT_NUMBER, TYPE_SCRIPTED_DRAWABLE,
+        };
+
+        let ping_state = Rc::new(RefCell::new(MockCanvasState {
+            keep_going: false,
+            emit_event_on_advance: Some("ping".to_owned()),
+            emit_every_advance: true,
+            ..MockCanvasState::default()
+        }));
+        let mut states = HashMap::new();
+        states.insert("ping.luau".to_owned(), Rc::clone(&ping_state));
+
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        file.register_script("ping.luau", vec![0]);
+        let mut player = file
+            .instantiate_with_script_backend(0, Some(Box::new(MockCanvasBackend { states })))
+            .expect("instantiate");
+
+        struct PingPongDriver {
+            mounted: bool,
+            next_val: f32,
+        }
+        impl EngineDriver for PingPongDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if !self.mounted {
+                    self.mounted = true;
+                    let mut b = NxcbBuilder::new();
+                    b.create(19, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                        .create(20, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(19)), None)
+                        .set_asset(
+                            ObjectRef::Id(20),
+                            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                            "ping.luau",
+                        )
+                        .create(21, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(20)), None)
+                        .set_text(ObjectRef::Id(21), PROP_COMPONENT_NAME, "stage")
+                        .set_number(ObjectRef::Id(21), PROP_CUSTOM_NUMBER_VALUE, 1.0);
+                    writer
+                        .apply_command_buffer(&b.finish())
+                        .map_err(|e| format!("{e:?}"))?;
+                    return Ok(());
+                }
+                if round.events.iter().any(|ev| {
+                    matches!(ev, EnginePlayerEvent::ScriptEvent(se) if se.name == "ping")
+                }) {
+                    self.next_val += 1.0;
+                    let mut b = NxcbBuilder::new();
+                    b.set_number(ObjectRef::Id(21), PROP_CUSTOM_NUMBER_VALUE, self.next_val);
+                    writer
+                        .apply_command_buffer(&b.finish())
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                Ok(())
+            }
+        }
+
+        player.set_driver(Some(Box::new(PingPongDriver {
+            mounted: false,
+            next_val: 1.0,
+        })));
+
+        let out = player.step(&EngineStepInput::default()).expect("bounded step");
+        assert!(!out.settled, "ping-pong must cut off at MAX_DRIVER_ROUNDS");
+        assert_eq!(out.rounds_run, MAX_DRIVER_ROUNDS);
+        assert_eq!(ping_state.borrow().advance_dts.len(), MAX_DRIVER_ROUNDS);
+        assert!(
+            ping_state.borrow().advance_dts.iter().all(|&dt| dt == 0.0),
+            "all settle advances must run at dt=0.0"
+        );
     }
 }

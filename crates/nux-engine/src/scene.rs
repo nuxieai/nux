@@ -5090,9 +5090,10 @@ impl Scene {
         self.step_inner(dt, true, false, false)
     }
 
-    /// Settle driver-emitted writes within the same frame without replaying
-    /// per-frame `<scene3d>` simulation (`advance(self, dt)`) and while
-    /// deferring audio publication until the full step succeeds.
+    /// Settle driver-emitted writes within the same frame: settles dirty `<canvas>`
+    /// scripts (`needs_advance == true`) at `dt = 0.0` and reactive `<scene3d>`
+    /// `update(self)` without replaying per-frame simulation on untouched scripts,
+    /// while deferring audio publication until the full step succeeds.
     pub(crate) fn step_settle_deferred_audio(&mut self) -> StepReport {
         self.step_inner(0.0, false, false, false)
     }
@@ -7104,7 +7105,9 @@ impl Scene {
             self.sync_live_drag_stacking_ctxs();
         }
         let video = self.videos.advance(dt, &self.tree);
-        self.instantiate_pending_canvas_scripts_with_layout();
+        if self.instantiate_pending_canvas_scripts_with_layout() > 0 {
+            self.revision = self.revision.saturating_add(1);
+        }
         self.scripts.sync_interactive_flags(&mut self.tree);
         if self.scene3d.instantiate_pending(&self.tree) > 0 {
             self.revision = self.revision.saturating_add(1);
@@ -7113,11 +7116,14 @@ impl Scene {
         // Record any Scene3D/canvas events emitted during pointer/wheel/init/resize
         // BEFORE motions advance so ordered reports preserve chronological order.
         self.drain_scene3d_events_ordered();
-        let script = if run_scene3d_advance {
+        let mut script = if run_scene3d_advance {
             self.scripts.advance(dt, &self.tree)
         } else {
-            self.scripts.settled_advance_stats(&self.tree)
+            self.scripts.settle_dirty(&self.tree)
         };
+        if !run_scene3d_advance && script.scripts_advanced > 0 {
+            self.revision = self.revision.saturating_add(1);
+        }
         self.drain_scene3d_events_ordered();
         let mut shader = self.shaders.advance(dt, self.reduce_motion, &self.tree);
         let mut model3d = self.models.advance(dt, &self.tree);
@@ -7584,6 +7590,22 @@ impl Scene {
             }
         }
         self.sync_script_drawable_sizes();
+        if !run_scene3d_advance {
+            if self.scripts.has_dirty_advance(&self.tree) {
+                let post_script = self.scripts.settle_dirty(&self.tree);
+                if post_script.scripts_advanced > 0 {
+                    self.revision = self.revision.saturating_add(1);
+                }
+                self.drain_scene3d_events_ordered();
+                self.videos.flush_script_video_commands();
+                script.scripts_advanced = script
+                    .scripts_advanced
+                    .saturating_add(post_script.scripts_advanced);
+                script.owes_time = post_script.owes_time;
+            }
+        } else if self.scripts.has_dirty_advance(&self.tree) {
+            script.owes_time = true;
+        }
         // Barriers 3 & 4 (Pose + Settle): sample awake flight endpoints and propagate lifted poses.
         if self.flights.has_active() {
             let lift_changed = self.flights.apply_pose_and_settle(

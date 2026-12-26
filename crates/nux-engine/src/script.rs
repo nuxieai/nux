@@ -1641,6 +1641,8 @@ impl ScriptTable {
         s.external = None;
         s.initialized = false;
         s.init_attempted = false;
+        s.last_owes_time = false;
+        s.needs_advance = false;
         s.last_error = None;
         self.stop_entry_haptics(id);
         self.captured_pointers
@@ -2084,6 +2086,7 @@ impl ScriptTable {
                     s.solved_height = solved_h;
                     s.staged_size = None;
                     s.pixel_ratio_dirty = false;
+                    s.last_owes_time = false;
                     s.needs_advance = s.can_advance();
                     s.last_error = None;
                 }
@@ -2135,6 +2138,37 @@ impl ScriptTable {
     /// Advance all live awake scripts by `dt` seconds via `advance(self, dt)`.
     /// Zero cost when `scripts.is_empty()`.
     pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> ScriptAdvanceStats {
+        self.advance_inner(dt, tree, false)
+    }
+
+    /// Settle dirty (`needs_advance == true`) live awake scripts at `dt = 0.0`
+    /// during driver/layout settle rounds without double-ticking untouched scripts.
+    /// Untouched scripts retain their prior `last_owes_time` contribution.
+    pub fn settle_dirty(&mut self, tree: &TreeTable) -> ScriptAdvanceStats {
+        self.advance_inner(0.0, tree, true)
+    }
+
+    /// Returns `true` when any live awake script with an `advance` handler has
+    /// un-settled mutations (`needs_advance == true`).
+    pub fn has_dirty_advance(&self, tree: &TreeTable) -> bool {
+        self.scripts.iter().any(|s| {
+            s.alive
+                && s.needs_advance
+                && s.can_advance()
+                && tree.is_idx_alive(s.node)
+                && !tree.any_in_ancestry_has_flag(
+                    s.node,
+                    NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
+                )
+        })
+    }
+
+    fn advance_inner(
+        &mut self,
+        dt: f32,
+        tree: &TreeTable,
+        dirty_only: bool,
+    ) -> ScriptAdvanceStats {
         self.release_sleeping_captures(tree);
         if let Some(backend) = self.external_backend.as_mut() {
             backend.poll_audio();
@@ -2147,7 +2181,9 @@ impl ScriptTable {
         let mut stats = ScriptAdvanceStats::default();
         for i in 0..self.scripts.len() {
             let ext_opt = {
-                let s = &mut self.scripts[i];
+                let Some(s) = self.scripts.get_mut(i) else {
+                    continue;
+                };
                 if !s.alive || !tree.is_idx_alive(s.node) || !s.can_advance() {
                     continue;
                 }
@@ -2155,6 +2191,12 @@ impl ScriptTable {
                     s.node,
                     NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
                 ) {
+                    continue;
+                }
+                if dirty_only && !s.needs_advance {
+                    if s.last_owes_time {
+                        stats.owes_time = true;
+                    }
                     continue;
                 }
                 s.external.take()
@@ -2199,23 +2241,6 @@ impl ScriptTable {
             }
         }
         stats
-    }
-
-    /// Return `owes_time` for zero-dt settlement rounds without re-invoking user `advance()`.
-    pub fn settled_advance_stats(&self, tree: &TreeTable) -> ScriptAdvanceStats {
-        let owes_time = self.scripts.iter().any(|s| {
-            s.alive
-                && (s.last_owes_time || s.needs_advance)
-                && tree.is_idx_alive(s.node)
-                && !tree.any_in_ancestry_has_flag(
-                    s.node,
-                    NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
-                )
-        });
-        ScriptAdvanceStats {
-            scripts_advanced: 0,
-            owes_time,
-        }
     }
 
     /// Call `evaluate(self) -> bool` on a `ScriptedTransitionCondition`.
