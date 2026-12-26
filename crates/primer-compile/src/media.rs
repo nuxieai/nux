@@ -52,6 +52,9 @@ pub struct ResolvedMedia<'a> {
     pub width: u32,
     pub height: u32,
     pub bytes: u64,
+    /// Verified clip duration in milliseconds for resolved audio or video clips
+    /// (`0` for pictures, 3D models, or when unavailable).
+    pub duration_ms: u64,
     /// Verified poster picture path and metadata for a resolved video clip when
     /// a retained poster exists; `None` for pictures or posterless clips.
     pub poster: Option<ResolvedPoster<'a>>,
@@ -114,13 +117,14 @@ pub struct MediaReference {
 }
 
 /// Whether a publish-time [`MediaStep`] generates a still picture, a video clip,
-/// or a binary glTF 3D model.
+/// a binary glTF 3D model, or an audio clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MediaKind {
     #[default]
     Picture,
     Video,
     Model3d,
+    Audio,
 }
 
 /// One publish-time media generation step discovered by compiling the folder.
@@ -165,7 +169,8 @@ pub struct MediaStep {
     pub poster_bytes: u64,
     pub width: u32,
     pub height: u32,
-    /// Duration in seconds for a [`MediaKind::Video`] step (`0.0` for pictures or stand-ins).
+    /// Duration in seconds for a [`MediaKind::Video`] or [`MediaKind::Audio`]
+    /// step (`0.0` for pictures, 3D models, or stand-ins).
     pub seconds: f64,
     /// Chosen result `"sha256:<64 hex>"` when resolved, `None` when standing in.
     pub chosen: Option<String>,
@@ -327,6 +332,12 @@ pub fn video_recipe(model: &str, settings: &BTreeMap<String, MediaSetting>, prom
 /// `["model3d", model, settings, prompt, [[field, from_revision], ...]]`.
 pub fn model3d_recipe(model: &str, settings: &BTreeMap<String, MediaSetting>, prompt: Option<&str>, references: &[MediaReference]) -> String {
     media_recipe("model3d", model, settings, prompt, references)
+}
+
+/// Canonical recipe hash for an audio step: SHA-256 of
+/// `["audio", model, settings, prompt, [[field, from_revision], ...]]`.
+pub fn audio_recipe(model: &str, settings: &BTreeMap<String, MediaSetting>, prompt: Option<&str>, references: &[MediaReference]) -> String {
+    media_recipe("audio", model, settings, prompt, references)
 }
 
 fn media_recipe(kind: &str, model: &str, settings: &BTreeMap<String, MediaSetting>, prompt: Option<&str>, references: &[MediaReference]) -> String {

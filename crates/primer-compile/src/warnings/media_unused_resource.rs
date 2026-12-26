@@ -96,8 +96,8 @@ component Home
 
 pub(crate) const KIND: Kind = Kind {
     id: "media.unused_resource",
-    rule: "A `nuxie/media` resource that no reachable view, shader, canvas, or 3D scene references is never shown and fails `--strict-media`.",
-    fix: "Wire the media resource into a reachable view (`image`, `video`, `model3d`, `canvas`, or `scene3d`) or remove the unused declaration.",
+    rule: "A `nuxie/media` resource that no reachable view, shader, canvas, 3D scene, or `play_audio` action references is never used and fails `--strict-media`.",
+    fix: "Wire the media resource into a reachable view (`image`, `video`, `model3d`, `canvas`, or `scene3d`) or `play_audio` action, or remove the unused declaration.",
     warned: Example {
         files: &[File { path: "main.pr", text: WARNED }],
         root: "main",
@@ -117,6 +117,7 @@ fn kind_word(kind: MediaKind) -> &'static str {
         MediaKind::Picture => "picture",
         MediaKind::Video => "video",
         MediaKind::Model3d => "3D model",
+        MediaKind::Audio => "audio clip",
     }
 }
 
@@ -251,11 +252,11 @@ pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Wa
         };
         let what = kind_word(step.kind);
         let message = format!(
-            "`{}` is a `nuxie/media` {what} that no reachable view, shader, canvas, or 3D scene references.",
+            "`{}` is a `nuxie/media` {what} that no reachable view, shader, canvas, 3D scene, or `play_audio` action references.",
             step.key
         );
         let fix = format!(
-            "Wire `{}` into a reachable view (`image`, `video`, `model3d`, `canvas`, or `scene3d`) or remove the unused declaration.",
+            "Wire `{}` into a reachable view (`image`, `video`, `model3d`, `canvas`, or `scene3d`) or `play_audio` action, or remove the unused declaration.",
             step.key
         );
         if !meter.charge(message.len().saturating_add(fix.len())) {

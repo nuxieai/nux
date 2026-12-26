@@ -1612,6 +1612,9 @@ impl<'a> Checker<'a> {
                 if !self.submitted(cx, send, call.span, arguments) {
                     return None;
                 }
+                if !self.audio_send_shape_check(cx, send, arguments) {
+                    return None;
+                }
                 let arguments: Vec<&'a syn::Argument> = self.meter.each(arguments.iter()).collect();
                 let bound = self.arguments(cx, span, Callee::Send(send), &arguments);
                 match self.sends.get(send).map(|info| info.place) {
@@ -2983,6 +2986,44 @@ impl<'a> Checker<'a> {
             }
         }
         true
+    }
+
+    /// Catches passing a `nuxie/media` `Audio` record directly to `nux/audio`'s
+    /// `play_audio` or `stop_audio` instead of `.address`, giving a targeted fix.
+    fn audio_send_shape_check(&mut self, cx: &mut Cx<'a>, send: usize, arguments: &'a [syn::Argument]) -> bool {
+        let send_name = if self.is_shipped(send, crate::library::PLAY_AUDIO) {
+            crate::library::PLAY_AUDIO.1
+        } else if self.is_shipped(send, crate::library::STOP_AUDIO) {
+            crate::library::STOP_AUDIO.1
+        } else {
+            return true;
+        };
+        let src_arg = self
+            .meter
+            .each(arguments)
+            .find(|arg| arg.name.as_ref().is_some_and(|n| n.text == "src"))
+            .or_else(|| arguments.first().filter(|arg| arg.name.is_none()));
+        let Some(src_arg) = src_arg else {
+            return true;
+        };
+        let before = self.refusals.len();
+        let checked = self.expr(cx, &src_arg.value, None);
+        if self.refusals.len() > before {
+            self.refusals.truncate(before);
+            return true;
+        }
+        let is_audio_record = self.is_media_audio_shape(&checked.ty)
+            || matches!(&checked.ty, Ty::Optional(inner) if self.is_media_audio_shape(inner));
+        if !is_audio_record {
+            return true;
+        }
+        let file = cx.file();
+        let label = self.written_at(file, src_arg.value.span).unwrap_or("clip");
+        let message = format!(
+            "`{send_name}` takes an audio path string, and `{label}` is an `Audio`: write `{send_name}(src={label}.address)`."
+        );
+        self.refuse(file, src_arg.value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+        false
     }
 
     /// `once` written where it does not limit how often an Experience

@@ -2787,7 +2787,7 @@ impl<'p> Emit<'p> {
                             self.picture_listed(&keys, asset_name_key, asset_key, &mut assets, &mut records, &picture);
                         }
                     }
-                    crate::media::MediaKind::Model3d => {}
+                    crate::media::MediaKind::Model3d | crate::media::MediaKind::Audio => {}
                 }
             }
             for picture in self.m().each(&self.program.runtime_folder_pictures) {
@@ -3024,6 +3024,16 @@ impl<'p> Emit<'p> {
                             assets.push(SceneAsset::Audio { path: audio_path.clone() });
                         }
                     }
+                }
+            }
+        }
+        if include_page {
+            for audio_path in self.m().each(&self.program.action_audio_assets) {
+                self.meter.charge(assets.len());
+                let shown = |asset: &SceneAsset| matches!(asset, SceneAsset::Audio { path } if path == audio_path);
+                if !assets.iter().any(shown) { // unmetered: charged above, one for each asset
+                    self.meter.charge(audio_path.len());
+                    assets.push(SceneAsset::Audio { path: audio_path.clone() });
                 }
             }
         }
@@ -7132,7 +7142,8 @@ impl<'p> Emit<'p> {
                                 "CustomPropertyBooleanBase::propertyValuePropertyKey",
                                 ValueKind::Bool,
                             ),
-                            crate::checked::Scene3dInputKind::String => (
+                            crate::checked::Scene3dInputKind::String
+                            | crate::checked::Scene3dInputKind::Audio => (
                                 "ScriptInputStringBase",
                                 "CustomPropertyStringBase::propertyValuePropertyKey",
                                 ValueKind::Text,

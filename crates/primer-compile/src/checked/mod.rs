@@ -221,6 +221,10 @@ pub struct Checked {
     /// bundled in `scene.assets` when a `video <expr>` falls back to runtime
     /// `VideoAsset` (`UNIV-8051`).
     pub runtime_folder_videos: Vec<VideoAsset>,
+    /// Audio asset paths (`AssetKind::Audio` folder files and publish-time
+    /// `MediaKind::Audio` addresses) referenced by `nux/audio` `play_audio`
+    /// sends in root actions, bundled into `scene.assets` as `SceneAsset::Audio`.
+    pub action_audio_assets: Vec<String>,
     /// Indices into `media_steps` of publish-time video steps whose `.poster`
     /// is explicitly reachable through a mixed runtime `image <expr>` or
     /// `video poster=<expr>` expression (for example `custom == "" ? film.poster : custom`),

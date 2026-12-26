@@ -1084,6 +1084,7 @@ pub enum Scene3dInputKind {
     Video,
     Model3d,
     Material3d,
+    Audio,
 }
 
 /// The checked value of one input attribute on a `scene3d`.

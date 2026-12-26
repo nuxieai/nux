@@ -793,6 +793,7 @@ pub(crate) struct OwnedResolvedMedia {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) bytes: u64,
+    pub(crate) duration_ms: u64,
     pub(crate) poster: Option<OwnedResolvedPoster>,
 }
 
@@ -805,6 +806,7 @@ impl OwnedResolvedMedia {
             width: self.width,
             height: self.height,
             bytes: self.bytes,
+            duration_ms: self.duration_ms,
             poster: self.poster.as_ref().map(|poster| ResolvedPoster {
                 path: poster.path.as_str(),
                 width: poster.width,
@@ -840,6 +842,9 @@ fn bytes_match_media_extension(path: &str, bytes: &[u8]) -> bool {
         "mp4" | "mov" => bytes.get(4..8) == Some(b"ftyp"),
         "webm" => bytes.get(0..4) == Some(&[0x1A, 0x45, 0xDF, 0xA3]),
         "glb" => bytes.get(0..4) == Some(b"glTF"),
+        "mp3" | "wav" | "ogg" | "m4a" | "aac" | "flac" => {
+            primer_folder::asset_kind(path, bytes) == AssetKind::Audio
+        }
         _ => false,
     }
 }
@@ -923,7 +928,10 @@ pub(crate) fn load_resolved_media(folder: &Path, assets: &[(String, AssetKind, u
                     path == preferred
                         && matches!(
                             kind,
-                            AssetKind::Picture { .. } | AssetKind::Video { .. } | AssetKind::Model3d
+                            AssetKind::Picture { .. }
+                                | AssetKind::Video { .. }
+                                | AssetKind::Model3d
+                                | AssetKind::Audio
                         )
                         && verify_media_asset(folder, path, Some(chosen_hash), &mut verified_cache)
                 })
@@ -933,7 +941,10 @@ pub(crate) fn load_resolved_media(folder: &Path, assets: &[(String, AssetKind, u
                     media_asset_hash(path) == Some(chosen_hash)
                         && matches!(
                             kind,
-                            AssetKind::Picture { .. } | AssetKind::Video { .. } | AssetKind::Model3d
+                            AssetKind::Picture { .. }
+                                | AssetKind::Video { .. }
+                                | AssetKind::Model3d
+                                | AssetKind::Audio
                         )
                         && verify_media_asset(folder, path, Some(chosen_hash), &mut verified_cache)
                 })
@@ -944,9 +955,14 @@ pub(crate) fn load_resolved_media(folder: &Path, assets: &[(String, AssetKind, u
         let (width, height, is_video) = match *asset_kind {
             AssetKind::Picture { width, height } => (width, height, false),
             AssetKind::Video { width, height } => (width, height, true),
-            AssetKind::Model3d => (0, 0, false),
+            AssetKind::Model3d | AssetKind::Audio => (0, 0, false),
             _ => continue,
         };
+        let duration_ms = raw
+            .get("durationMs")
+            .or_else(|| raw.get("duration_ms"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
         let poster = if is_video {
             let poster_hash = raw
                 .get("poster")
@@ -990,6 +1006,7 @@ pub(crate) fn load_resolved_media(folder: &Path, assets: &[(String, AssetKind, u
             width,
             height,
             bytes: *asset_bytes,
+            duration_ms,
             poster,
         });
     }
@@ -1911,6 +1928,158 @@ component Page
         let text_bad = String::from_utf8(out_bad).unwrap();
         assert_ne!(code_bad, CLEAN, "malformed WebP GLB must fail nux check:\n{text_bad}");
         assert!(text_bad.contains("assets/hero.glb"), "expected error for assets/hero.glb:\n{text_bad}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_extension_verification_and_strict_media_lock_resolution_work_end_to_end() {
+        // 1. Magic-byte extension checks across ID3 MP3, raw MPEG-1/2 sync MP3, WAV, M4A, FLAC.
+        assert!(bytes_match_media_extension(".nuxie/media/a.mp3", b"ID3\x03\x00\x00\x00"));
+        assert!(bytes_match_media_extension(".nuxie/media/a.mp3", &[0xFF, 0xFB, 0x90, 0x00]));
+        assert!(bytes_match_media_extension(".nuxie/media/a.mp3", &[0xFF, 0xFA, 0x90, 0x00]));
+        assert!(bytes_match_media_extension(".nuxie/media/a.mp3", &[0xFF, 0xF3, 0x48, 0x00]));
+        assert!(bytes_match_media_extension(".nuxie/media/a.mp3", &[0xFF, 0xF2, 0x48, 0x00]));
+        assert!(!bytes_match_media_extension(".nuxie/media/a.mp3", b"\x89PNG\r\n\x1a\n"));
+        assert!(!bytes_match_media_extension(".nuxie/media/a.mp3", &[0xFF, 0xF1, 0x50, 0x80]));
+        assert!(bytes_match_media_extension(".nuxie/media/a.wav", b"RIFF\x24\x00\x00\x00WAVEfmt "));
+        assert!(bytes_match_media_extension(".nuxie/media/a.m4a", b"\x00\x00\x00\x18ftypM4A "));
+        assert!(bytes_match_media_extension(".nuxie/media/a.flac", b"fLaC\x00\x00\x00\x22"));
+
+        let dir = std::env::temp_dir().join(format!("nux-cli-audio-media-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".nuxie/media")).unwrap();
+        let media = r#"use audio, Audio from "nuxie/media"
+
+shape SfxSettings
+  duration_seconds: number
+  loop: boolean
+
+source server sfx(prompt: string, seconds: number, loop: boolean): Audio
+  let clip = audio(
+    model="elevenlabs/sound-effects/v3",
+    prompt=prompt,
+    settings=SfxSettings(duration_seconds=seconds, loop=loop)
+  )
+  clip
+"#;
+        let main = r#"use sfx from "media"
+use play_audio, stop_audio from "nux/audio"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource crack = sfx(prompt="crisp wax seal crack", seconds=0.8, loop=false)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action break_seal
+    play_audio(src=crack.address, volume=0.9, pitch=1.0)
+
+  action hush
+    stop_audio()
+
+  view
+    for e in stack(nav) key=e.id
+      Page(break_seal=break_seal, hush=hush)
+
+component Page
+  props
+    break_seal: action
+    hush: action
+
+  view
+    column
+      button id="crack" press=break_seal
+        text "Crack"
+      button id="hush" press=hush
+        text "Hush"
+"#;
+        let test_pr = r#"test "tapping crack plays generated audio and hush stops all"
+  event opened
+  expect route home
+  tap "crack"
+  expect sent play_audio src="media/crack/clip.mp3" volume=0.9
+  tap "hush"
+  expect sent stop_audio
+"#;
+        fs::write(dir.join("media.pr"), media).unwrap();
+        fs::write(dir.join("main.pr"), main).unwrap();
+        fs::write(dir.join("main.test.pr"), test_pr).unwrap();
+
+        // 2. Stand-in passes plain `nux check` (including `.test.pr`!) and fails `--strict-media`.
+        let mut out = Vec::new();
+        let code = run(&[dir.as_os_str().to_os_string(), OsString::from("--json")], &mut out);
+        let json_text = String::from_utf8(out).unwrap();
+        assert_eq!(code, CLEAN, "stand-in audio must pass nux check:\n{json_text}");
+        let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        let recipe = parsed["media_steps"][0]["recipe"].as_str().unwrap().to_owned();
+        assert_eq!(parsed["media_steps"][0]["kind"], "audio");
+
+        let mut strict_out = Vec::new();
+        let strict_code = run(
+            &[dir.as_os_str().to_os_string(), OsString::from("--strict-media")],
+            &mut strict_out,
+        );
+        let strict_text = String::from_utf8(strict_out).unwrap();
+        assert_ne!(strict_code, CLEAN, "unresolved audio must fail --strict-media");
+        assert!(strict_text.contains("audio"), "strict-media report should name audio:\n{strict_text}");
+
+        // 3. Resolve via `media.lock` with raw-sync MP3 bytes + `durationMs: 850` -> passes `--strict-media`!
+        let mp3_bytes = [0xFFu8, 0xFB, 0x90, 0x00, 0x11, 0x22, 0x33, 0x44];
+        let hash = sha256_hex(&mp3_bytes);
+        let blob_rel = media_asset_path(&hash, "audio/mpeg");
+        assert!(blob_rel.ends_with(".mp3"));
+        fs::write(dir.join(&blob_rel), mp3_bytes).unwrap();
+        let lock_json = format!(
+            "{{\"schema\":\"nuxie.media-lock.v1\",\"entries\":{{\"{recipe}\":{{\"chosen\":\"sha256:{hash}\",\"contentType\":\"audio/mpeg\",\"durationMs\":850}}}}}}"
+        );
+        fs::write(dir.join(MEDIA_LOCK_PATH), lock_json).unwrap();
+
+        let mut resolved_out = Vec::new();
+        let resolved_code = run(
+            &[
+                dir.as_os_str().to_os_string(),
+                OsString::from("--strict-media"),
+                OsString::from("--json"),
+            ],
+            &mut resolved_out,
+        );
+        let resolved_text = String::from_utf8(resolved_out).unwrap();
+        assert_eq!(resolved_code, CLEAN, "resolved audio must pass --strict-media:\n{resolved_text}");
+        let resolved_json: serde_json::Value = serde_json::from_str(&resolved_text).unwrap();
+        assert_eq!(resolved_json["media_steps"][0]["address"], blob_rel);
+        assert_eq!(resolved_json["media_steps"][0]["seconds"], 0.85);
+        assert_eq!(resolved_json["missing_media"], serde_json::json!([]));
+        assert_eq!(resolved_json["unused_media_resources"], serde_json::json!([]));
+
+        // 4. Adding an unused audio resource fails `--strict-media` cleanly.
+        let unused_main = main.replace(
+            "  resource crack = sfx(prompt=\"crisp wax seal crack\", seconds=0.8, loop=false)",
+            "  resource crack = sfx(prompt=\"crisp wax seal crack\", seconds=0.8, loop=false)\n  resource unused_sfx = sfx(prompt=\"never wired\", seconds=0.4, loop=false)",
+        );
+        fs::write(dir.join("main.pr"), unused_main).unwrap();
+        let mut unused_out = Vec::new();
+        let unused_code = run(
+            &[
+                dir.as_os_str().to_os_string(),
+                OsString::from("--strict-media"),
+                OsString::from("--json"),
+            ],
+            &mut unused_out,
+        );
+        let unused_text = String::from_utf8(unused_out).unwrap();
+        assert_ne!(unused_code, CLEAN, "unused audio resource must fail --strict-media");
+        let unused_json: serde_json::Value = serde_json::from_str(&unused_text).unwrap();
+        assert_eq!(unused_json["unused_media_resources"][0]["key"], "unused_sfx/clip");
+        assert_eq!(unused_json["unused_media_resources"][0]["kind"], "audio");
 
         let _ = fs::remove_dir_all(&dir);
     }

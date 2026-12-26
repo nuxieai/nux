@@ -74,7 +74,7 @@ pub use luau::{LuauScriptInspection, inspect as inspect_luau};
 pub use drawing::Drawing;
 pub use media::{
     MEDIA_RUNTIME_INPUT_ID, MEDIA_STANDIN_PREFIX, MediaKind, MediaReference, MediaSetting, MediaStep, MediaSummaryRow, MediaValue, MediaWhen, ResolvedMedia,
-    ResolvedPoster, UnusedMediaResource, model3d_recipe, picture_recipe, picture_revision, video_recipe,
+    ResolvedPoster, UnusedMediaResource, audio_recipe, model3d_recipe, picture_recipe, picture_revision, video_recipe,
 };
 pub use warnings::{SvgMetrics, UnusedComponent};
 

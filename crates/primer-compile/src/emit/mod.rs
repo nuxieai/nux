@@ -4657,6 +4657,7 @@ fn covered(program: &Checked) {
         media_only_steps: _, // omitted from the server program (`steps::server`)
         runtime_folder_pictures: _, // listed in `scene.assets` by `emit/scene.rs` when `has_runtime_picture`
         runtime_folder_videos: _, // listed in `scene.assets` by `emit/scene.rs` when `has_runtime_video`
+        action_audio_assets: _, // listed in `scene.assets` by `emit/scene.rs` when `include_page`
         runtime_video_poster_steps: _, // listed in `scene.assets` by `emit/scene.rs` when `has_runtime_picture`
         previews: _,     // never emitted to the plan; evaluated for the editor map (`preview_values`)
         people: _,       // never emitted to the plan; carried for the editor map (`Map::people`)

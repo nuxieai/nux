@@ -2093,6 +2093,8 @@ impl<'a> Checker<'a> {
         let mut scene3d_resolution_scale: Option<Shown> = None;
         let mut scene3d_reduce_motion: u32 = 0;
         let mut scene3d_inputs: Vec<Scene3dInput> = Vec::new();
+        let mut scene3d_attempted_inputs: HashSet<&'a str> = HashSet::new();
+        let mut scene3d_extra_audio: Vec<String> = Vec::new();
         let mut scene3d_event_actions: HashMap<String, Press> = HashMap::new();
         let mut canvas_event_actions: HashMap<String, Press> = HashMap::new();
         let mut drawing = None;
@@ -2688,7 +2690,8 @@ impl<'a> Checker<'a> {
                     .and_then(|loaded| loaded.cached.analysis.input_by_name(name))
                     .cloned()
             {
-                if let Some(value) = self.scene3d_input_value(component, file, &decl, &attribute.value) {
+                scene3d_attempted_inputs.insert(name);
+                if let Some(value) = self.scene3d_input_value(component, file, &decl, &attribute.value, &mut scene3d_extra_audio) {
                     scene3d_inputs.push(Scene3dInput {
                         span: attribute.span,
                         name: attribute.name.clone(),
@@ -3690,6 +3693,26 @@ impl<'a> Checker<'a> {
                     action: scene3d_event_actions.remove(ev.name.as_str()),
                 });
             }
+            for input_name in self.meter.each(loaded.cached.analysis.audio_input_refs.iter()) {
+                if !scene3d_attempted_inputs.contains(input_name.as_str()) {
+                    let message = format!(
+                        "this `{tag}` script calls `scene:audio(self.{input_name})`, so `{input_name}=...` must be bound to an audio path or media audio address",
+                    );
+                    self.refuse(file, element.span, ids::SCENE3D_INPUT_VALUE, message, ids::SCENE3D_INPUT_VALUE.remedy());
+                }
+            }
+            let audio: Arc<[String]> = if scene3d_extra_audio.is_empty() {
+                Arc::clone(&loaded.cached.audio)
+            } else {
+                let mut merged: Vec<String> = self.meter.each(loaded.cached.audio.iter()).cloned().collect();
+                let mut seen: HashSet<String> = self.meter.each(&merged).cloned().collect();
+                for path in self.meter.each(scene3d_extra_audio) {
+                    if seen.insert(path.clone()) {
+                        merged.push(path);
+                    }
+                }
+                merged.into()
+            };
             Box::new(Scene3d {
                 script: loaded.script,
                 paused: scene3d_paused,
@@ -3705,7 +3728,7 @@ impl<'a> Checker<'a> {
                 models: Arc::clone(&loaded.cached.models),
                 materials: Arc::clone(&loaded.cached.materials),
                 images: loaded.cached.images.clone(),
-                audio: Arc::clone(&loaded.cached.audio),
+                audio,
                 audio_processors: Arc::clone(&loaded.cached.audio_processors),
                 has_haptics: loaded.cached.analysis.has_haptics,
             })
@@ -4239,6 +4262,12 @@ impl<'a> Checker<'a> {
                     self.refuse(file, written.span, ids::IMAGE_SOURCE, message, ids::IMAGE_SOURCE.remedy());
                     return None;
                 }
+                if self.is_media_audio_shape(&checked.ty) {
+                    let label = self.written_at(file, written.span).unwrap_or("clip");
+                    let message = format!("`{label}` is an `Audio`, and an `{}` shows a picture", words::IMAGE);
+                    self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                    return None;
+                }
                 if let Some(candidates) = self.resolve_media_images(component, &checked) {
                     self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Image);
                     let mut resolved: Vec<(String, u32, u32)> = Vec::new();
@@ -4284,6 +4313,11 @@ impl<'a> Checker<'a> {
                         _ => Some(CheckedPicture::Choices(checked, resolved)),
                     };
                 }
+                if let Some(audio_path) = self.audio_candidate_in_expr(component, &checked) {
+                    let message = format!("`{audio_path}` is an audio clip, and an `{}` shows a picture", words::IMAGE);
+                    self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                    return None;
+                }
                 if checked.ty == Ty::Text {
                     if !self.runtime_media_limits_checked && !self.media_steps.is_empty() {
                         self.runtime_media_limits_checked = true;
@@ -4303,7 +4337,7 @@ impl<'a> Checker<'a> {
                                         .then(|| step.poster.clone())
                                         .flatten()
                                         .map(|poster| (poster, step.poster_width, step.poster_height, step.poster_bytes)),
-                                    crate::media::MediaKind::Model3d => None,
+                                    crate::media::MediaKind::Model3d | crate::media::MediaKind::Audio => None,
                                 }
                             }) else {
                                 continue;
@@ -4359,6 +4393,7 @@ impl<'a> Checker<'a> {
             let message = match row.kind {
                 crate::AssetKind::Font => format!("`{path}` is a font, and {shown} shows a picture"),
                 crate::AssetKind::Video { .. } => format!("`{path}` is a video, and {shown} shows a picture"),
+                crate::AssetKind::Audio => format!("`{path}` is an audio file, and {shown} shows a picture"),
                 _ => format!("`{path}` is no PNG, JPEG or WebP file whose size the phone reads"),
             };
             self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
@@ -4427,6 +4462,12 @@ impl<'a> Checker<'a> {
                     self.refuse(file, written.span, ids::VIDEO_SOURCE, message, ids::VIDEO_SOURCE.remedy());
                     return None;
                 }
+                if self.is_media_audio_shape(&checked.ty) {
+                    let label = self.written_at(file, written.span).unwrap_or("clip");
+                    let message = format!("`{label}` is an `Audio`, and a `{}` plays a video", words::VIDEO);
+                    self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                    return None;
+                }
                 if let Some(candidates) = self.resolve_media_videos(component, &checked) {
                     self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Video);
                     let mut resolved: Vec<VideoAsset> = Vec::new();
@@ -4453,6 +4494,11 @@ impl<'a> Checker<'a> {
                         1 => resolved.pop().map(VideoSource::One),
                         _ => Some(VideoSource::Choices(checked, resolved)),
                     };
+                }
+                if let Some(audio_path) = self.audio_candidate_in_expr(component, &checked) {
+                    let message = format!("`{audio_path}` is an audio clip, and a `{}` plays a video", words::VIDEO);
+                    self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                    return None;
                 }
                 if checked.ty == Ty::Text {
                     if !self.runtime_video_media_limits_checked && !self.media_steps.is_empty() {
@@ -4522,6 +4568,12 @@ impl<'a> Checker<'a> {
                     self.refuse(file, written.span, ids::VIDEO_POSTER, message, ids::VIDEO_POSTER.remedy());
                     return None;
                 }
+                if self.is_media_audio_shape(&checked.ty) {
+                    let label = self.written_at(file, written.span).unwrap_or("clip");
+                    let message = format!("`{label}` is an `Audio`, and `{}` shows a picture", words::POSTER);
+                    self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                    return None;
+                }
                 if let Some(candidates) = self.resolve_media_images(component, &checked) {
                     self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Image);
                     let mut resolved: Vec<Picture> = Vec::new();
@@ -4567,6 +4619,11 @@ impl<'a> Checker<'a> {
                         _ => Some(VideoPoster::Choices(checked, resolved)),
                     };
                 }
+                if let Some(audio_path) = self.audio_candidate_in_expr(component, &checked) {
+                    let message = format!("`{audio_path}` is an audio clip, and `{}` shows a picture", words::POSTER);
+                    self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                    return None;
+                }
                 if checked.ty == Ty::Text {
                     if !self.runtime_media_limits_checked && !self.media_steps.is_empty() {
                         self.runtime_media_limits_checked = true;
@@ -4586,7 +4643,7 @@ impl<'a> Checker<'a> {
                                         .then(|| step.poster.clone())
                                         .flatten()
                                         .map(|poster| (poster, step.poster_width, step.poster_height, step.poster_bytes)),
-                                    crate::media::MediaKind::Model3d => None,
+                                    crate::media::MediaKind::Model3d | crate::media::MediaKind::Audio => None,
                                 }
                             }) else {
                                 continue;
@@ -4633,6 +4690,7 @@ impl<'a> Checker<'a> {
             let message = match row.kind {
                 crate::AssetKind::Picture { .. } => format!("`{path}` is a picture, and a `{}` plays a video", words::VIDEO),
                 crate::AssetKind::Font => format!("`{path}` is a font, and a `{}` plays a video", words::VIDEO),
+                crate::AssetKind::Audio => format!("`{path}` is an audio file, and a `{}` plays a video", words::VIDEO),
                 _ => format!("`{path}` is no MP4, MOV or WebM file whose size the phone reads"),
             };
             self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
@@ -5496,7 +5554,7 @@ impl<'a> Checker<'a> {
         })
     }
 
-    fn count_shown_asset_bytes(&mut self, file: usize, span: Span, path: &str, bytes: u64) -> bool {
+    pub(in crate::check) fn count_shown_asset_bytes(&mut self, file: usize, span: Span, path: &str, bytes: u64) -> bool {
         let counted = self.shown_paths.contains(path);
         let together = if counted { self.shown_bytes } else { self.shown_bytes.saturating_add(bytes) };
         let over = if bytes > MAX_ASSET_BYTES {
@@ -5599,7 +5657,7 @@ impl<'a> Checker<'a> {
                 }
                 crate::luau::Scene3dProblem::UnsupportedInput { span, name, found } => {
                     let message = format!(
-                        "input `{name}` uses `Input<{found}>`, and a `scene3d` supports `number`, `boolean`, `string`, `Color`, `Trigger`, `Image`, `Video`, `Model3d`, and `Material3d`"
+                        "input `{name}` uses `Input<{found}>`, and a `scene3d` supports `number`, `boolean`, `string`, `Color`, `Trigger`, `Image`, `Video`, `Model3d`, `Material3d`, and `Audio`"
                     );
                     self.refuse(script_file, *span, ids::SCENE3D_SCRIPT_KIND, message, ids::SCENE3D_SCRIPT_KIND.remedy());
                 }
@@ -5795,6 +5853,7 @@ impl<'a> Checker<'a> {
         file: usize,
         decl: &crate::luau::Scene3dDeclaredInput,
         value: &'a syn::Expr,
+        extra_audio: &mut Vec<String>,
     ) -> Option<Scene3dInputValue> {
         if decl.kind == Scene3dInputKind::Image {
             if let syn::ExprKind::Text(path) = &value.kind {
@@ -6031,6 +6090,106 @@ impl<'a> Checker<'a> {
             let _wgsl = self.validate_material3d_shader(file, value.span, path)?;
             return Some(Scene3dInputValue::Material3d(path.clone()));
         }
+        if decl.kind == Scene3dInputKind::Audio {
+            if let syn::ExprKind::Text(path) = &value.kind {
+                let row = self.asset_row(file, value.span, path)?;
+                if row.kind != crate::AssetKind::Audio {
+                    let message = match row.kind {
+                        crate::AssetKind::Picture { .. } => format!("`{path}` is a picture, and `{}` takes an audio file (`Input<Audio>`)", decl.name),
+                        crate::AssetKind::Font => format!("`{path}` is a font, and `{}` takes an audio file (`Input<Audio>`)", decl.name),
+                        crate::AssetKind::Video { .. } => format!("`{path}` is a video, and `{}` takes an audio file (`Input<Audio>`)", decl.name),
+                        crate::AssetKind::Shader => format!("`{path}` is a shader, and `{}` takes an audio file (`Input<Audio>`)", decl.name),
+                        crate::AssetKind::Model3d => format!("`{path}` is a 3D model, and `{}` takes an audio file (`Input<Audio>`)", decl.name),
+                        _ => format!("`{path}` is not a supported audio file (`.wav`, `.mp3`, `.ogg`, `.m4a`, `.aac`, or `.flac`)"),
+                    };
+                    self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                    return None;
+                }
+                if !self.count_shown_asset_bytes(file, value.span, path, row.bytes) {
+                    return None;
+                }
+                extra_audio.push(path.clone());
+                let fixed_expr = out::Expr {
+                    span: value.span,
+                    ty: Ty::Text,
+                    kind: out::ExprKind::Text(path.clone()),
+                };
+                return Some(Scene3dInputValue::Value(Shown::Fixed(fixed_expr)));
+            }
+            if !matches!(&value.kind, syn::ExprKind::Template(_)) {
+                let before = self.refusals.len();
+                let mut cx = self.cx(Site::Component(component));
+                let checked = self.expr(&mut cx, value, None);
+                if self.refusals.len() == before {
+                    if self.is_media_audio_shape(&checked.ty) {
+                        let label = self.written_at(file, value.span).unwrap_or("clip");
+                        let message = format!(
+                            "`{}` takes an audio path in quotes or a media audio address (`Input<Audio>`). `{label}` is an `Audio`: write `{}={label}.address`.",
+                            decl.name,
+                            decl.name,
+                        );
+                        self.refuse(file, value.span, ids::SCENE3D_INPUT_VALUE, message, ids::SCENE3D_INPUT_VALUE.remedy());
+                        return None;
+                    }
+                    if let Some(candidates) = self.resolve_media_audios(component, &checked) {
+                        self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Audio);
+                        let mut resolved: Vec<String> = Vec::new();
+                        for candidate in self.meter.each(candidates) {
+                            let path = match candidate {
+                                super::media::ResolvedAudioCandidate::MediaStep(step_idx) => {
+                                    let (address, is_chosen, bytes) = self
+                                        .media_steps
+                                        .get(step_idx)
+                                        .and_then(|step| {
+                                            self.meter
+                                                .charge(step.address.len().max(1))
+                                                .then(|| (step.address.clone(), step.chosen.is_some(), step.bytes))
+                                        })?;
+                                    if is_chosen
+                                        && !self.count_shown_asset_bytes(file, value.span, &address, bytes)
+                                    {
+                                        return None;
+                                    }
+                                    address
+                                }
+                                super::media::ResolvedAudioCandidate::FolderAsset { path, bytes } => {
+                                    if !self.count_shown_asset_bytes(file, value.span, &path, bytes) {
+                                        return None;
+                                    }
+                                    path
+                                }
+                            };
+                            extra_audio.push(path.clone());
+                            resolved.push(path);
+                        }
+                        if resolved.len() == 1 {
+                            let single_path = resolved.pop()?;
+                            let fixed_expr = out::Expr {
+                                span: value.span,
+                                ty: Ty::Text,
+                                kind: out::ExprKind::Text(single_path),
+                            };
+                            return Some(Scene3dInputValue::Value(Shown::Fixed(fixed_expr)));
+                        }
+                        if resolved.len() > 1 {
+                            return Some(Scene3dInputValue::Value(Shown::Bound(checked)));
+                        }
+                    }
+                } else {
+                    self.refusals.truncate(before);
+                }
+            }
+            let what = match &value.kind {
+                syn::ExprKind::Template(_) => "a template, worked out as the view runs",
+                _ => "a value",
+            };
+            let message = format!(
+                "`{}` takes an audio path in quotes or a media audio address (`Input<Audio>` in this scene3d's script), and this is {what}",
+                decl.name,
+            );
+            self.refuse(file, value.span, ids::SCENE3D_INPUT_VALUE, message, ids::SCENE3D_INPUT_VALUE.remedy());
+            return None;
+        }
         if decl.kind == Scene3dInputKind::Color {
             return self
                 .look_value(file, Within::Tag(component), &decl.name, words::Takes::Color, value)
@@ -6044,7 +6203,8 @@ impl<'a> Checker<'a> {
             | Scene3dInputKind::Image
             | Scene3dInputKind::Video
             | Scene3dInputKind::Model3d
-            | Scene3dInputKind::Material3d => Ty::Text,
+            | Scene3dInputKind::Material3d
+            | Scene3dInputKind::Audio => Ty::Text,
         };
         let mut cx = self.cx(Site::Component(component));
         let expr = self.expr(&mut cx, value, Some(Want::Hint(&want)));
@@ -6063,6 +6223,7 @@ impl<'a> Checker<'a> {
                 Scene3dInputKind::Video => "a quoted video path",
                 Scene3dInputKind::Model3d => "a quoted `.glb` model path",
                 Scene3dInputKind::Material3d => "a quoted `.wgsl` material path",
+                Scene3dInputKind::Audio => "a quoted audio path",
             };
             let message = format!(
                 "`{}` takes {expected_label} (declared in this scene3d's script), and this is {} `{got}`",
@@ -6527,6 +6688,14 @@ impl<'a> Checker<'a> {
                             self.refuse(file, value.span, ids::CANVAS_INPUT_VALUE, message, ids::CANVAS_INPUT_VALUE.remedy());
                             return None;
                         }
+                        if self.is_media_audio_shape(&checked.ty) {
+                            let label = self.written_at(file, value.span).unwrap_or("clip");
+                            let message = format!(
+                                "`{label}` is an `Audio`, and `{tex_name}` takes a picture or video for this `{tag}` texture binding",
+                            );
+                            self.refuse(file, value.span, ids::CANVAS_INPUT_VALUE, message, ids::CANVAS_INPUT_VALUE.remedy());
+                            return None;
+                        }
                         if let Some((candidates, dynamic_needed)) = self.resolve_shader_media_images(component, &checked) {
                             self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Image);
                             let mut resolved: Vec<Picture> = Vec::new();
@@ -6634,6 +6803,13 @@ impl<'a> Checker<'a> {
                         if self.resolve_media_model3d(component, &checked).is_some() {
                             let message = format!(
                                 "`{tex_name}` takes a picture or video for this `{tag}` texture binding, not a 3D model",
+                            );
+                            self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                            return None;
+                        }
+                        if self.audio_candidate_in_expr(component, &checked).is_some() {
+                            let message = format!(
+                                "`{tex_name}` takes a picture or video for this `{tag}` texture binding, not an audio clip",
                             );
                             self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                             return None;
@@ -7040,6 +7216,12 @@ impl<'a> Checker<'a> {
                     self.refuse(file, written.span, ids::CANVAS_SOURCE, message, ids::CANVAS_SOURCE.remedy());
                     return None;
                 }
+                if self.is_media_audio_shape(&checked.ty) {
+                    let label = self.written_at(file, written.span).unwrap_or("clip");
+                    let message = format!("`{label}` is an `Audio`, and a `{}` shows a 3D model", crate::library::MODEL3D);
+                    self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                    return None;
+                }
                 if let Some(candidates) = self.resolve_media_model3d(component, &checked) {
                     self.record_view_media_expr(component, &checked, super::media::ViewMediaAccept::Model3d);
                     let mut resolved: Vec<String> = Vec::new();
@@ -7085,6 +7267,11 @@ impl<'a> Checker<'a> {
                         self.refuse(file, written.span, ids::CANVAS_SOURCE, message, ids::CANVAS_SOURCE.remedy());
                         return None;
                     }
+                }
+                if let Some(audio_path) = self.audio_candidate_in_expr(component, &checked) {
+                    let message = format!("`{audio_path}` is an audio clip, and a `{}` shows a 3D model", crate::library::MODEL3D);
+                    self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                    return None;
                 }
             } else {
                 self.refusals.truncate(before);

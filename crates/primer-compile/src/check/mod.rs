@@ -772,6 +772,9 @@ fn check_once(
     if !meter.out() {
         checker.views();
     }
+    if !meter.out() {
+        checker.check_audio_sends();
+    }
     checker.in_non_production = true;
     if !meter.out() {
         checker.previews();
@@ -1019,6 +1022,7 @@ fn empty_starter_checked(
         media_only_steps: Vec::new(),
         runtime_folder_pictures: Vec::new(),
         runtime_folder_videos: Vec::new(),
+        action_audio_assets: Vec::new(),
         runtime_video_poster_steps: std::collections::BTreeSet::new(),
         goal: None,
         assets: assets
@@ -2780,6 +2784,8 @@ pub(crate) struct Checker<'a> {
     folder_videos: HashMap<&'a str, usize>,
     /// Index of folder 3D model assets (`AssetKind::Model3d`) by path.
     folder_model3ds: HashMap<&'a str, usize>,
+    /// Index of folder audio assets (`AssetKind::Audio`) by path.
+    folder_audios: HashMap<&'a str, usize>,
     /// Production-only folder picture asset indices flowing into `(component, prop)`
     /// keyed by checked field-projection path (used to retain production folder
     /// pictures when an `image <expr>` falls back to runtime `ImageAsset`, without
@@ -2798,6 +2804,11 @@ pub(crate) struct Checker<'a> {
     /// Production-referenced folder videos flowing into a runtime
     /// `video <expr>`, retained for `scene.assets` (`UNIV-8051`).
     runtime_folder_videos: Vec<crate::checked::VideoAsset>,
+    /// Deduplication set of audio paths already added to `action_audio_assets`.
+    action_audio_asset_set: HashSet<String>,
+    /// Verified audio asset paths referenced by `nux/audio` `play_audio` sends
+    /// in root actions, retained for `scene.assets` (`SceneAsset::Audio`).
+    action_audio_assets: Vec<String>,
     /// Indices into `media_steps` of video steps whose `.poster` is explicitly
     /// reachable through a mixed runtime `image`/`poster` expression.
     runtime_video_poster_steps: std::collections::BTreeSet<usize>,
@@ -3255,11 +3266,14 @@ impl<'a> Checker<'a> {
             folder_pictures: HashMap::new(),
             folder_videos: HashMap::new(),
             folder_model3ds: HashMap::new(),
+            folder_audios: HashMap::new(),
             prop_folder_pictures: std::collections::BTreeMap::new(),
             runtime_folder_picture_indices: HashSet::new(),
             runtime_folder_pictures: Vec::new(),
             runtime_folder_video_indices: HashSet::new(),
             runtime_folder_videos: Vec::new(),
+            action_audio_asset_set: HashSet::new(),
+            action_audio_assets: Vec::new(),
             runtime_video_poster_steps: std::collections::BTreeSet::new(),
             runtime_media_limits_checked: false,
             runtime_video_media_limits_checked: false,
@@ -7459,6 +7473,7 @@ impl<'a> Checker<'a> {
             media_only_steps: self.media_only_steps,
             runtime_folder_pictures: self.runtime_folder_pictures,
             runtime_folder_videos: self.runtime_folder_videos,
+            action_audio_assets: self.action_audio_assets,
             runtime_video_poster_steps: self.runtime_video_poster_steps,
             goal: self.goal,
             assets: self

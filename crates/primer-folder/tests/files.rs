@@ -300,7 +300,12 @@ fn audio_assets_are_detected_by_extension_and_header_magic() {
     for (path, valid_header) in [
         ("sfx/hit.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ".as_slice()),
         ("sfx/bgm.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00".as_slice()),
-        ("sfx/sync.mp3", &[0xFF, 0xFB, 0x90, 0x00]),
+        ("sfx/sync_m1_nocrc.mp3", &[0xFF, 0xFB, 0x90, 0x00]),
+        ("sfx/sync_m1_crc.mp3", &[0xFF, 0xFA, 0x90, 0x00]),
+        ("sfx/sync_m2_nocrc.mp3", &[0xFF, 0xF3, 0x48, 0x00]),
+        ("sfx/sync_m2_crc.mp3", &[0xFF, 0xF2, 0x48, 0x00]),
+        ("sfx/sync_m25_nocrc.mp3", &[0xFF, 0xE3, 0x48, 0x00]),
+        ("sfx/sync_m25_crc.mp3", &[0xFF, 0xE2, 0x48, 0x00]),
         ("sfx/loop.ogg", b"OggS\x00\x02".as_slice()),
         ("sfx/voice.m4a", b"\x00\x00\x00\x18ftypM4A ".as_slice()),
         ("sfx/ping.aac", &[0xFF, 0xF1, 0x50, 0x80]),
@@ -309,6 +314,21 @@ fn audio_assets_are_detected_by_extension_and_header_magic() {
         assert!(primer_folder::reads_header(path), "{path} must read header");
         assert_eq!(asset_kind(path, valid_header), AssetKind::Audio, "{path}");
         assert_eq!(asset_kind(path, b"not valid audio bytes"), AssetKind::Other, "{path} rejects bad header");
+    }
+    // Raw MP3 header validation must reject non-Layer-III headers (ADTS AAC, reserved version,
+    // invalid bitrate/sample-rate, and 0xFF garbage).
+    for invalid_mp3 in [
+        [0xFFu8, 0xFF, 0x00, 0x00].as_slice(),
+        [0xFFu8, 0xF1, 0x50, 0x80].as_slice(),
+        [0xFFu8, 0xEA, 0x90, 0x00].as_slice(),
+        [0xFFu8, 0xFB, 0xF0, 0x00].as_slice(),
+        [0xFFu8, 0xFB, 0x9C, 0x00].as_slice(),
+    ] {
+        assert_eq!(
+            asset_kind("sfx/bad.mp3", invalid_mp3),
+            AssetKind::Other,
+            "invalid mp3 sync bytes {invalid_mp3:02X?} must be rejected"
+        );
     }
 }
 
@@ -322,6 +342,22 @@ fn media_asset_path_and_video_poster_hash_handle_video_types() {
     assert_eq!(primer_folder::media_asset_path(&hash, "video/quicktime"), format!(".nuxie/media/{hash}.mov"));
     assert_eq!(primer_folder::media_asset_path(&hash, "video/webm"), format!(".nuxie/media/{hash}.webm"));
     assert_eq!(primer_folder::media_asset_path(&hash, "model/gltf-binary"), format!(".nuxie/media/{hash}.glb"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/mpeg"), format!(".nuxie/media/{hash}.mp3"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/mpeg; charset=binary"), format!(".nuxie/media/{hash}.mp3"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/mp3"), format!(".nuxie/media/{hash}.mp3"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/mp4"), format!(".nuxie/media/{hash}.m4a"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/x-m4a"), format!(".nuxie/media/{hash}.m4a"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/m4a"), format!(".nuxie/media/{hash}.m4a"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/aac"), format!(".nuxie/media/{hash}.aac"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/wav"), format!(".nuxie/media/{hash}.wav"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/x-wav"), format!(".nuxie/media/{hash}.wav"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/wave"), format!(".nuxie/media/{hash}.wav"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/flac"), format!(".nuxie/media/{hash}.flac"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/x-flac"), format!(".nuxie/media/{hash}.flac"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "audio/ogg"), format!(".nuxie/media/{hash}.ogg"));
+
+    let mp3_path = primer_folder::media_asset_path(&hash, "audio/mpeg");
+    assert_eq!(primer_folder::media_asset_hash(&mp3_path), Some(hash.as_str()));
 
     let glb_path = primer_folder::media_asset_path(&hash, "model/gltf-binary");
     assert_eq!(primer_folder::media_asset_hash(&glb_path), Some(hash.as_str()));

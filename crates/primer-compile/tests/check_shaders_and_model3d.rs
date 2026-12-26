@@ -1759,6 +1759,7 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         width: 1024,
         height: 1024,
         bytes: 4096,
+        duration_ms: 0,
         poster: None,
     }];
     let mid_checked = check_in_with_media(&files, &[], &[], &partial_media, "main")
@@ -1774,6 +1775,7 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
             width: 512,
             height: 512,
             bytes: 2048,
+            duration_ms: 0,
             poster: None,
         },
         ResolvedMedia {
@@ -1783,6 +1785,7 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
             width: 512,
             height: 512,
             bytes: 2048,
+            duration_ms: 0,
             poster: None,
         },
         ResolvedMedia {
@@ -1792,6 +1795,7 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
             width: 512,
             height: 512,
             bytes: 2048,
+            duration_ms: 0,
             poster: None,
         },
         ResolvedMedia {
@@ -1801,6 +1805,7 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
             width: 640,
             height: 360,
             bytes: 8192,
+            duration_ms: 0,
             poster: Some(ResolvedPoster {
                 path: poster_path,
                 width: 640,
@@ -2703,4 +2708,239 @@ component Home
             err.refusals.iter().map(|r| (&r.id, &r.message)).collect::<Vec<_>>()
         );
     }
+}
+
+#[test]
+fn scene3d_audio_input_binds_folder_and_nuxie_media_audio_and_rejects_bare_audio() {
+    let media_pr = r#"use audio, Audio from "nuxie/media"
+
+source server crack_sfx(): Audio
+  let clip = audio(model="elevenlabs/sound-effects/v3", prompt="crisp wax seal crack")
+  clip
+
+source server mood_sfx(mood: enum<"calm", "hype">): Audio
+  let prompt = mood == "calm" ? "soft glass chime" : "bright chime burst"
+  let clip = audio(model="elevenlabs/sound-effects/v3", prompt=prompt)
+  clip
+"#;
+    let scene_luau = r#"
+type Inputs = {
+  static_sfx: Input<Audio>,
+  crack: Input<Audio>,
+  chime: Input<Audio>,
+}
+
+return function(scene: Scene3D<Inputs>)
+  return {
+    init = function(self)
+      local a = scene:audio(self.static_sfx)
+      local b = scene:audio(self.crack)
+      local c = scene:audio(self.chime)
+      a:play({ volume = 0.5 })
+      b:play({ volume = 0.9 })
+      c:play({ volume = 0.7 })
+      return true
+    end,
+  }
+end
+"#;
+    let main_pr = r#"use crack_sfx, mood_sfx from "media"
+use scene3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state mood: enum<"calm", "hype"> = "calm"
+  resource crack = crack_sfx()
+  resource chime = mood_sfx(mood=mood)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Stage(crack=crack.address, chime=chime.address)
+
+component Stage
+  props
+    crack: string
+    chime: string
+
+  view
+    scene3d "scripts/stage.luau" width=320 height=240 static_sfx="assets/hit.wav" crack=crack chime=chime
+"#;
+    let files = [
+        ("main.pr", main_pr),
+        ("media.pr", media_pr),
+        ("scripts/stage.luau", scene_luau),
+    ];
+    let assets = [Asset {
+        path: "assets/hit.wav",
+        kind: AssetKind::Audio,
+        bytes: 4096,
+    }];
+    let checked = check_in_with_media(&files, &assets, &[], &[], "main")
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    assert_eq!(checked.media_steps.len(), 3);
+    assert_eq!(
+        checked.used_media_steps.len(),
+        3,
+        "all 3 media audio steps bound to scene3d Input<Audio> must be marked used: {:?}",
+        checked.used_media_steps
+    );
+    let host = emit_for_host(&checked, &files, &HEADER)
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let audio_assets: Vec<&str> = host
+        .scene
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            SceneAsset::Audio { path } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        "assets/hit.wav",
+        "media/crack/clip.mp3",
+        "media/chime/calm/clip.mp3",
+        "media/chime/hype/clip.mp3",
+    ] {
+        assert!(
+            audio_assets.contains(&expected),
+            "expected `{expected}` in scene.assets, got {audio_assets:?}"
+        );
+    }
+
+    // Passing a bare `Audio` record (missing `.address`) to `Input<Audio>` is refused cleanly.
+    let bad_main = r#"use crack_sfx from "media"
+use Audio from "nuxie/media"
+use scene3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource crack = crack_sfx()
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Stage(crack=crack)
+
+component Stage
+  props
+    crack: Audio
+  view
+    scene3d "scripts/stage.luau" width=320 height=240 static_sfx="assets/hit.wav" crack=crack chime="assets/hit.wav"
+"#;
+    let bad_files = [
+        ("main.pr", bad_main),
+        ("media.pr", media_pr),
+        ("scripts/stage.luau", scene_luau),
+    ];
+    let bad_err = check_in_with_media(&bad_files, &assets, &[], &[], "main")
+        .expect_err("bare Audio record on scene3d Input<Audio> must be refused");
+    assert_eq!(bad_err.refusals[0].id, "scene3d.input_value");
+    assert!(
+        bad_err.refusals[0].message.contains("crack=crack.address"),
+        "expected .address hint, got: {}",
+        bad_err.refusals[0].message
+    );
+
+    // Omitting an `Input<Audio>` attribute that the script passes to `scene:audio(self.<name>)`
+    // is refused at compile time instead of failing at runtime.
+    let unbound_main = r#"use scene3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Stage()
+
+component Stage
+  view
+    scene3d "scripts/stage.luau" width=320 height=240 static_sfx="assets/hit.wav" chime="assets/hit.wav"
+"#;
+    let unbound_files = [("main.pr", unbound_main), ("scripts/stage.luau", scene_luau)];
+    let unbound_err = check_in_with_media(&unbound_files, &assets, &[], &[], "main")
+        .expect_err("unbound scene:audio(self.<input>) must be refused");
+    assert_eq!(unbound_err.refusals[0].id, "scene3d.input_value");
+    assert!(
+        unbound_err.refusals.iter().any(|r| r.message.contains("crack=...")),
+        "expected missing crack binding message, got: {:?}",
+        unbound_err.refusals
+    );
+
+    // Folder-only audio assets (with zero `media_steps` and zero images/videos/models)
+    // still flow through child component props into `scene3d` `Input<Audio>`.
+    let folder_only_luau = r#"
+type Inputs = {
+  hit: Input<Audio>,
+}
+return function(scene: Scene3D<Inputs>)
+  return {
+    init = function(self)
+      scene:audio(self.hit):play()
+      return true
+    end,
+  }
+end
+"#;
+    let folder_only_main = r#"use scene3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Stage(sfx="assets/hit.wav")
+
+component Stage
+  props
+    sfx: string
+  view
+    scene3d "scripts/folder_only.luau" width=320 height=240 hit=sfx
+"#;
+    let folder_only_files = [
+        ("main.pr", folder_only_main),
+        ("scripts/folder_only.luau", folder_only_luau),
+    ];
+    let folder_checked = check_in_with_media(&folder_only_files, &assets, &[], &[], "main")
+        .unwrap_or_else(|r| panic!("{}", r.text(&folder_only_files)));
+    let folder_host = emit_for_host(&folder_checked, &folder_only_files, &HEADER)
+        .unwrap_or_else(|r| panic!("{}", r.text(&folder_only_files)));
+    assert!(
+        folder_host
+            .scene
+            .assets
+            .iter()
+            .any(|a| matches!(a, SceneAsset::Audio { path } if path == "assets/hit.wav")),
+        "expected folder audio prop in scene.assets: {:?}",
+        folder_host.scene.assets
+    );
 }

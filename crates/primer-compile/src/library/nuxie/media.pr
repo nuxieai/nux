@@ -13,6 +13,11 @@ shape Video
 shape Model3D
   address: string
 
+shape Audio
+  address: string
+  seconds: number
+
 source server picture(model: string, prompt: option<string>, settings?, references?): Picture
 source server video(model: string, prompt: option<string>, settings?, references?): Video
 source server model3d(model: string, prompt: option<string>, settings?, references?): Model3D
+source server audio(model: string, prompt: option<string>, settings?, references?): Audio
