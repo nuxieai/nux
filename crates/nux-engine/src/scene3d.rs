@@ -446,10 +446,27 @@ impl CrossfadeState {
     }
 }
 
-/// Preserved named bone override entry for GLB hot-reload rebinding.
+/// Owned bone selector retained across model hot-reloads so both named and
+/// indexed bone overrides (including unnamed or duplicate-named joints) rebind cleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnedBoneSelector {
+    Name(String),
+    Index(usize),
+}
+
+impl OwnedBoneSelector {
+    pub fn resolve(&self, model: &nux_model3d::Model) -> Option<usize> {
+        match self {
+            Self::Name(name) => model.find_bone_node_by_name(name),
+            Self::Index(idx) => model.joint_node_at(*idx),
+        }
+    }
+}
+
+/// Preserved bone override entry for GLB hot-reload rebinding.
 #[derive(Clone, Debug, PartialEq)]
-pub struct NamedBoneOverride {
-    pub name: String,
+pub struct SavedBoneOverride {
+    pub selector: OwnedBoneSelector,
     pub rotation: Quat,
     pub mode: nux_model3d::BoneOverrideMode,
     pub weight: f32,
@@ -510,8 +527,8 @@ pub struct EntityAnimState {
     pub playing: bool,
     pub crossfade: Option<CrossfadeState>,
     pub bone_overrides: Vec<nux_model3d::BoneRotationOverride>,
-    /// Preserves named bone overrides so GLB hot-reloads rebind indices safely.
-    pub named_bone_overrides: Vec<NamedBoneOverride>,
+    /// Preserves named and indexed bone overrides so GLB hot-reloads rebind safely.
+    pub saved_bone_overrides: Vec<SavedBoneOverride>,
     pub morph_overrides: Vec<nux_model3d::MorphWeightOverride>,
 }
 
@@ -3246,30 +3263,20 @@ impl Scene3dWorld {
         };
         let clamped_weight = weight.clamp(0.0, 1.0);
         let i = handle.slot as usize;
-        let resolved = match self.source[i] {
+        let owned_selector = match bone {
+            BoneQuery::Name(name) => OwnedBoneSelector::Name(name.to_owned()),
+            BoneQuery::Index(idx) => OwnedBoneSelector::Index(idx),
+        };
+        let resolved_node = match self.source[i] {
             EntityGeometrySource::Model { asset_id, .. } => {
                 let reg = self.registry.borrow();
-                reg.models_by_id.get(&asset_id).and_then(|a| {
-                    let ni = match bone {
-                        BoneQuery::Name(name) => a.model.find_bone_node_by_name(name)?,
-                        BoneQuery::Index(idx) => a.model.joint_node_at(idx)?,
-                    };
-                    let resolved_name = match bone {
-                        BoneQuery::Name(name) => Some(name.to_owned()),
-                        BoneQuery::Index(_) => a
-                            .model
-                            .nodes
-                            .get(ni)
-                            .and_then(|n| n.name.as_deref())
-                            .filter(|name| a.model.find_bone_node_by_name(name) == Some(ni))
-                            .map(str::to_owned),
-                    };
-                    Some((ni, resolved_name))
-                })
+                reg.models_by_id
+                    .get(&asset_id)
+                    .and_then(|a| owned_selector.resolve(&a.model))
             }
             _ => None,
         };
-        let Some((ni, resolved_name)) = resolved else {
+        let Some(ni) = resolved_node else {
             return;
         };
         let ov = nux_model3d::BoneRotationOverride {
@@ -3278,29 +3285,36 @@ impl Scene3dWorld {
             mode,
             weight: clamped_weight,
         };
+        let saved = SavedBoneOverride {
+            selector: owned_selector.clone(),
+            rotation: norm_rot,
+            mode,
+            weight: clamped_weight,
+        };
+        // Remove any prior saved selector currently aliasing the same node index
+        // so overwriting a bone by name vs index leaves one canonical entry.
+        let model_opt = match self.source[i] {
+            EntityGeometrySource::Model { asset_id, .. } => self
+                .registry
+                .borrow()
+                .models_by_id
+                .get(&asset_id)
+                .map(|a| std::sync::Arc::clone(&a.model)),
+            _ => None,
+        };
         let anim = self.anim_state[i].get_or_insert_with(EntityAnimState::default);
         if let Some(slot) = anim.bone_overrides.iter_mut().find(|o| o.node == ni) {
             *slot = ov;
         } else {
             anim.bone_overrides.push(ov);
         }
-        if let Some(bname) = resolved_name {
-            let named = NamedBoneOverride {
-                name: bname.clone(),
-                rotation: norm_rot,
-                mode,
-                weight: clamped_weight,
-            };
-            if let Some(slot) = anim
-                .named_bone_overrides
-                .iter_mut()
-                .find(|entry| entry.name == bname)
-            {
-                *slot = named;
-            } else {
-                anim.named_bone_overrides.push(named);
-            }
-        }
+        anim.saved_bone_overrides.retain(|entry| {
+            entry.selector != owned_selector
+                && model_opt
+                    .as_deref()
+                    .is_none_or(|m| entry.selector.resolve(m) != Some(ni))
+        });
+        anim.saved_bone_overrides.push(saved);
         self.dirty_world[i] = true;
         self.anim_bounds_dirty[i] = true;
         self.dirty_transforms = true;
@@ -3317,7 +3331,7 @@ impl Scene3dWorld {
         let Some(bone_query) = bone else {
             if let Some(anim) = self.anim_state[i].as_mut() {
                 anim.bone_overrides.clear();
-                anim.named_bone_overrides.clear();
+                anim.saved_bone_overrides.clear();
                 self.dirty_world[i] = true;
                 self.anim_bounds_dirty[i] = true;
                 self.dirty_transforms = true;
@@ -3325,40 +3339,34 @@ impl Scene3dWorld {
             }
             return;
         };
-        let resolved = match self.source[i] {
-            EntityGeometrySource::Model { asset_id, .. } => {
-                let reg = self.registry.borrow();
-                reg.models_by_id.get(&asset_id).map(|a| {
-                    let ni = match bone_query {
-                        BoneQuery::Name(name) => a.model.find_bone_node_by_name(name),
-                        BoneQuery::Index(idx) => a.model.joint_node_at(idx),
-                    };
-                    let bname = match bone_query {
-                        BoneQuery::Name(name) => Some(name.to_owned()),
-                        BoneQuery::Index(_) => ni.and_then(|idx| {
-                            a.model
-                                .nodes
-                                .get(idx)
-                                .and_then(|n| n.name.as_deref())
-                                .filter(|name| a.model.find_bone_node_by_name(name) == Some(idx))
-                                .map(str::to_owned)
-                        }),
-                    };
-                    (ni, bname)
-                })
-            }
+        let query_selector = match bone_query {
+            BoneQuery::Name(name) => OwnedBoneSelector::Name(name.to_owned()),
+            BoneQuery::Index(idx) => OwnedBoneSelector::Index(idx),
+        };
+        let model_opt = match self.source[i] {
+            EntityGeometrySource::Model { asset_id, .. } => self
+                .registry
+                .borrow()
+                .models_by_id
+                .get(&asset_id)
+                .map(|a| std::sync::Arc::clone(&a.model)),
             _ => None,
         };
+        let ni_opt = model_opt
+            .as_deref()
+            .and_then(|m| query_selector.resolve(m));
         if let Some(anim) = self.anim_state[i].as_mut() {
-            if let Some((ni_opt, name_opt)) = resolved {
-                if let Some(name) = name_opt.as_deref() {
-                    anim.named_bone_overrides.retain(|entry| entry.name != name);
-                }
-                if let Some(ni) = ni_opt {
-                    anim.bone_overrides.retain(|o| o.node != ni);
-                }
-            } else if let BoneQuery::Name(name) = bone_query {
-                anim.named_bone_overrides.retain(|entry| entry.name != name);
+            if let Some(ni) = ni_opt {
+                anim.bone_overrides.retain(|o| o.node != ni);
+                anim.saved_bone_overrides.retain(|entry| {
+                    entry.selector != query_selector
+                        && model_opt
+                            .as_deref()
+                            .is_none_or(|m| entry.selector.resolve(m) != Some(ni))
+                });
+            } else {
+                anim.saved_bone_overrides
+                    .retain(|entry| entry.selector != query_selector);
             }
             self.dirty_world[i] = true;
             self.anim_bounds_dirty[i] = true;
@@ -4860,19 +4868,32 @@ impl Scene3dTable {
                             }
                         }
                         anim.bone_overrides.clear();
-                        let mut kept_named = Vec::with_capacity(anim.named_bone_overrides.len());
-                        for entry in std::mem::take(&mut anim.named_bone_overrides) {
-                            if let Some(&new_idx) = new_node_indices.get(&entry.name) {
-                                anim.bone_overrides.push(nux_model3d::BoneRotationOverride {
+                        let mut kept_saved = Vec::with_capacity(anim.saved_bone_overrides.len());
+                        for entry in std::mem::take(&mut anim.saved_bone_overrides) {
+                            let resolved_idx = match &entry.selector {
+                                OwnedBoneSelector::Name(name) => {
+                                    new_node_indices.get(name).copied()
+                                }
+                                OwnedBoneSelector::Index(jidx) => new_model.joint_node_at(*jidx),
+                            };
+                            if let Some(new_idx) = resolved_idx {
+                                let ov = nux_model3d::BoneRotationOverride {
                                     node: new_idx,
                                     rotation: entry.rotation,
                                     mode: entry.mode,
                                     weight: entry.weight,
-                                });
-                                kept_named.push(entry);
+                                };
+                                if let Some(slot) =
+                                    anim.bone_overrides.iter_mut().find(|o| o.node == new_idx)
+                                {
+                                    *slot = ov;
+                                } else {
+                                    anim.bone_overrides.push(ov);
+                                }
+                                kept_saved.push(entry);
                             }
                         }
-                        anim.named_bone_overrides = kept_named;
+                        anim.saved_bone_overrides = kept_saved;
                         w.dirty_world[idx] = true;
                     }
                 }
@@ -19822,6 +19843,9 @@ end
             out.extend_from_slice(&bin);
             out
         };
+        // Duplicate joint names:
+        // (a) An uncleared indexed override on the second "Head" (joint 1 -> node 2) MUST survive reload.
+        // (b) Clearing the second "Head" by index preserves the first "Head"'s named override across reload.
         let mut s2 = Scene::with_size(300.0, 300.0);
         s2.register_model3d_asset(21, "dup.glb", &dup_glb)
             .expect("dup glb");
@@ -19833,10 +19857,12 @@ end
                 return function(scene)
                     local e = scene:spawn(scene:model("dup.glb"))
                     e:setBoneEuler("Head", 0, math.pi * 0.5, 0, { additive = true, weight = 0.75 })
-                    e:setBoneEuler(1, 0.2, 0, 0)
-                    -- Clearing second "Head" (joint index 1) must NOT remove first "Head"'s named override!
-                    e:clearBoneOverride(1)
-                    return {}
+                    e:setBoneEuler(1, 0.2, 0, 0, { additive = true, weight = 0.5 })
+                    return {
+                        clearSecond = function(self)
+                            e:clearBoneOverride(1)
+                        end,
+                    }
                 end
                 "#,
             ),
@@ -19844,8 +19870,31 @@ end
         s2.apply_command_buffer(&build_scene3d_box_batch(1, false))
             .expect("apply");
         let _ = s2.step(0.016);
+        // Reload BEFORE clearing: BOTH node 1 (named "Head") and node 2 (indexed joint 1) survive!
         s2.register_model3d_asset(21, "dup.glb", &dup_glb)
-            .expect("reload dup glb");
+            .expect("reload dup glb while both active");
+        {
+            let w = s2.scene3d.entry(Scene3dId(0)).unwrap().world.borrow();
+            let anim = w.anim_state[0].as_ref().expect("anim after first reload");
+            assert_eq!(
+                anim.bone_overrides.len(),
+                2,
+                "indexed override on second duplicate-name joint must survive model reload"
+            );
+            assert!(anim.bone_overrides.iter().any(|o| o.node == 1));
+            assert!(anim.bone_overrides.iter().any(|o| o.node == 2 && (o.weight - 0.5).abs() < 1e-5));
+        }
+        // Now clear second "Head" (joint index 1) and reload again: first "Head" survives!
+        {
+            let mut w = s2.scene3d.entry(Scene3dId(0)).unwrap().world.borrow_mut();
+            let h = Entity3dHandle {
+                slot: 0,
+                generation: w.generation[0],
+            };
+            w.clear_bone_override(h, Some(BoneQuery::Index(1)));
+        }
+        s2.register_model3d_asset(21, "dup.glb", &dup_glb)
+            .expect("reload dup glb after clear");
         {
             let w = s2.scene3d.entry(Scene3dId(0)).unwrap().world.borrow();
             let anim = w.anim_state[0].as_ref().expect("anim after dup reload");
