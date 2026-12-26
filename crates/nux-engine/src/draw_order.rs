@@ -5720,6 +5720,10 @@ impl DrawOrder {
                     let dpi = self.pixel_ratio.max(1.0);
                     let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
                     let owner_clip_axes = box_clip_axes(tree, layout, node);
+                    let host_opt = factory.canvas_content_host();
+                    let allow_interleaved_ore = host_opt
+                        .as_ref()
+                        .is_some_and(|h| h.borrow().supports_interleaved_ore());
                     let painted_bounds = compute_subtree_local_painted_bounds(
                         tree,
                         layout,
@@ -5734,6 +5738,7 @@ impl DrawOrder {
                         base_w,
                         base_h,
                         owner_clip_axes,
+                        allow_interleaved_ore,
                     );
                     let mut capture_target = None;
                     let next_backdrop_depth =
@@ -5755,7 +5760,7 @@ impl DrawOrder {
                         if allow_capture
                             && w > 0.0
                             && h > 0.0
-                            && let Some(host) = factory.canvas_content_host()
+                            && let Some(host) = host_opt
                         {
                             let max_dim = host.borrow().max_canvas_dim().max(1);
                             let req_w = (w * dpi * res_scale).ceil();
@@ -5857,8 +5862,9 @@ impl DrawOrder {
                 let inside_active_capture = top_cap.is_some();
                 // Single-leaf zero-overhead optimization: only isolate into an offscreen
                 // group target when effective opacity is strictly in (0, 1) and the subtree
-                // contains >= 2 painted primitives (with no `fade_outside == 2` escape and
-                // no ORE-dependent draws before Phase 2 interleaved ORE replay).
+                // contains >= 2 potentially overlapping painted primitives (with no
+                // `fade_outside == 2` escape, and no ORE-dependent draws when the host does
+                // not support interleaved ORE flushing inside offscreen captures).
                 let mut bucket_clip_px = None;
                 let host_opt = factory.canvas_content_host();
                 let allow_nested_filters = host_opt
@@ -5898,6 +5904,7 @@ impl DrawOrder {
                         base_w,
                         base_h,
                         owner_clip_axes,
+                        allow_nested_filters,
                     );
                     let final_bounds = if inside_active_capture {
                         raw_bounds
@@ -6008,6 +6015,7 @@ impl DrawOrder {
                         base_w,
                         base_h,
                         owner_clip_axes,
+                        supports_interleaved,
                     )
                     .map(|(x0, y0, x1, y1)| (x0 - pad_l, y0 - pad_t, x1 + pad_r, y1 + pad_b));
                     let final_bounds = if inside_active_capture {
@@ -6162,6 +6170,7 @@ impl DrawOrder {
                         base_w,
                         base_h,
                         owner_clip_axes,
+                        true,
                     ) {
                         let cw = max_x - min_x;
                         let ch = max_y - min_y;
@@ -8711,6 +8720,7 @@ fn compute_subtree_local_painted_bounds(
     base_w: f32,
     base_h: f32,
     owner_clip_axes: (bool, bool),
+    allow_interleaved_ore: bool,
 ) -> Option<(f32, f32, f32, f32)> {
     let mut bounds =
         box_local_paint_bounds_with_shadows(tree, layout, shapes, owner, base_w, base_h);
@@ -8745,6 +8755,7 @@ fn compute_subtree_local_painted_bounds(
         videos: &VideoTable,
         shaders: &ShaderTable,
         filters: &FilterTable,
+        allow_interleaved_ore: bool,
         inv_owner: Mat2D,
         node: NodeIdx,
         clip_x: Option<(f32, f32)>,
@@ -8784,12 +8795,38 @@ fn compute_subtree_local_painted_bounds(
             return false;
         }
         if kind == NodeKind::Shape && tree.node_is_css_visible(node) {
-            if shaders.owner_paint_awake(node, tree).is_some() {
+            let sp_id = shaders.owner_paint_awake(node, tree);
+            if !allow_interleaved_ore && sp_id.is_some() {
                 // Avoid capturing ORE-backed shapes before deferred ORE passes run.
                 return false;
             }
             let shape_id = ShapeId(tree.payload(node));
-            if let Some((lx0, ly0, lx1, ly1)) = shape_local_paint_bounds(shapes, shape_id) {
+            if let Some((mut lx0, mut ly0, mut lx1, mut ly1)) =
+                shape_local_paint_bounds(shapes, shape_id)
+            {
+                if let Some(sp) = sp_id
+                    && shaders.paint_uses_stroke_uv(sp)
+                {
+                    let mut ribbon_thickness: Option<f32> = None;
+                    let mut selected_visible = false;
+                    if let Some(s) = shapes.shape(shape_id) {
+                        for &pid in &s.paints {
+                            if let Some(p) = shapes.paint(pid)
+                                && let PaintKind::Stroke { thickness, .. } = p.kind
+                                && (ribbon_thickness.is_none() || (p.visible && !selected_visible))
+                            {
+                                ribbon_thickness = Some(thickness);
+                                selected_visible = p.visible;
+                            }
+                        }
+                    }
+                    let thickness = ribbon_thickness.unwrap_or(2.0).max(0.0);
+                    let pad = thickness * 2.0;
+                    lx0 -= pad;
+                    ly0 -= pad;
+                    lx1 += pad;
+                    ly1 += pad;
+                }
                 let rel = inv_owner * transforms.world(node);
                 let m = rel.values();
                 let mut nmin_x = f32::INFINITY;
@@ -8826,8 +8863,21 @@ fn compute_subtree_local_painted_bounds(
             let mut ch = tree.first_child(node);
             while ch.is_some() {
                 if !visit(
-                    tree, layout, transforms, shapes, texts, media, videos, shaders, filters,
-                    inv_owner, ch, clip_x, clip_y, bounds,
+                    tree,
+                    layout,
+                    transforms,
+                    shapes,
+                    texts,
+                    media,
+                    videos,
+                    shaders,
+                    filters,
+                    allow_interleaved_ore,
+                    inv_owner,
+                    ch,
+                    clip_x,
+                    clip_y,
+                    bounds,
                 ) {
                     return false;
                 }
@@ -8901,12 +8951,7 @@ fn compute_subtree_local_painted_bounds(
                     (0.0, 0.0)
                 }
             }
-            NodeKind::Image
-            | NodeKind::Video
-            | NodeKind::TextInput
-            | NodeKind::ScriptedLayout
-            | NodeKind::ShaderDrawable
-            | NodeKind::Model3d => {
+            NodeKind::Image | NodeKind::Video | NodeKind::TextInput | NodeKind::ScriptedLayout => {
                 let r = layout.leaf_solved_rect(node);
                 if r.width > 0.0 || r.height > 0.0 {
                     (r.width, r.height)
@@ -8917,6 +8962,9 @@ fn compute_subtree_local_painted_bounds(
                         transforms.height.get(ni).copied().unwrap_or(0.0),
                     )
                 }
+            }
+            NodeKind::ShaderDrawable | NodeKind::Model3d => {
+                shader_node_dimensions(tree, layout, transforms, node)
             }
             NodeKind::Scene3d => {
                 crate::scene3d::resolve_scene3d_dimensions(tree, layout, transforms, node)
@@ -8929,13 +8977,25 @@ fn compute_subtree_local_painted_bounds(
             .active_element_filter_for(node, tree, None)
             .and_then(|fid| filters.entry(fid))
             .map(|e| e.element_halo_outset_pt(None));
+        let effect_pad: f32 = collect_direct_shader_effects(tree, shaders, node)
+            .into_iter()
+            .map(|sid| shaders.effect_sample_offset(sid).max(0.0))
+            .sum();
+        let node_halo_pad = match (node_filter_pad, effect_pad > 0.0) {
+            (Some((l, t, r, b)), true) => {
+                Some((l + effect_pad, t + effect_pad, r + effect_pad, b + effect_pad))
+            }
+            (Some(pad), false) => Some(pad),
+            (None, true) => Some((effect_pad, effect_pad, effect_pad, effect_pad)),
+            (None, false) => None,
+        };
         let mut sub_bounds = (
             f32::INFINITY,
             f32::INFINITY,
             f32::NEG_INFINITY,
             f32::NEG_INFINITY,
         );
-        let dst_bounds: &mut (f32, f32, f32, f32) = if node_filter_pad.is_some() {
+        let dst_bounds: &mut (f32, f32, f32, f32) = if node_halo_pad.is_some() {
             &mut sub_bounds
         } else {
             bounds
@@ -9005,6 +9065,7 @@ fn compute_subtree_local_painted_bounds(
                         videos,
                         shaders,
                         filters,
+                        allow_interleaved_ore,
                         inv_owner,
                         child,
                         next_clip_x,
@@ -9017,12 +9078,12 @@ fn compute_subtree_local_painted_bounds(
                 }
             }
         }
-        if let Some((pl, pt, pr, pb)) = node_filter_pad
+        if let Some((pl, pt, pr, pb)) = node_halo_pad
             && sub_bounds.0 <= sub_bounds.2
             && sub_bounds.1 <= sub_bounds.3
         {
-            // Expand the entire painted subtree of this filtered descendant by its
-            // halo scaled into owner-local space so nested blur/shadow halos accumulate.
+            // Expand the entire painted subtree of this filtered/shader-effect descendant
+            // by its halo scaled into owner-local space so nested blur/shadow/effect halos accumulate.
             let scale_x = m[0].hypot(m[1]).max(1.0);
             let scale_y = m[2].hypot(m[3]).max(1.0);
             let sx0 = sub_bounds.0 - pl * scale_x;
@@ -9058,6 +9119,7 @@ fn compute_subtree_local_painted_bounds(
             videos,
             shaders,
             filters,
+            allow_interleaved_ore,
             inv_owner,
             child,
             initial_clip_x,
@@ -9644,22 +9706,24 @@ fn subtree_needs_opacity_isolation(
                     return false;
                 }
             }
-            // Until Phase 2 interleaved ORE replay lands, DeferredReplayer executes
-            // all canvas segments before `open_screen_and_ore`, so capturing any
-            // ORE-backed subtree into an isolation canvas would sample stale/uninitialized
-            // output. Bypass opacity capture for subtrees with ORE-dependent draws.
+            // When the host does not support interleaved ORE replay, canvas segments
+            // execute before `open_screen_and_ore`, so capturing an ORE-backed subtree
+            // into an isolation canvas would sample stale/uninitialized output.
+            // Interleaved ORE hosts flush ORE segments before sampling inside captures.
             let flight_ov = flights.render_override(node);
             let flight_filter_blur = flight_ov.and_then(|o| o.filter_blur);
             let flight_backdrop_blur = flight_ov.and_then(|o| o.backdrop_blur);
             let has_flight_shadow = flight_ov.is_some_and(|o| o.shadow.is_some());
-            if shaders.owner_paint_awake(node, tree).is_some()
-                || !collect_direct_shader_effects(tree, shaders, node).is_empty()
-                || (!allow_nested_filters
-                    && filters
-                        .active_element_filter_for(node, tree, flight_filter_blur)
-                        .is_some())
-            {
+            let has_shader_paint = shaders.owner_paint_awake(node, tree).is_some();
+            let has_shader_effect = !collect_direct_shader_effects(tree, shaders, node).is_empty();
+            let has_elem_filter = filters
+                .active_element_filter_for(node, tree, flight_filter_blur)
+                .is_some();
+            if !allow_nested_filters && (has_shader_paint || has_shader_effect || has_elem_filter) {
                 return false;
+            }
+            if has_shader_effect || has_elem_filter {
+                has_overlap = true;
             }
             if tree.node_is_css_visible(node) {
                 let mut box_paint_count = 0u32;
@@ -9683,6 +9747,9 @@ fn subtree_needs_opacity_isolation(
                         }
                     }
                 }
+                if has_shader_paint {
+                    box_paint_count = box_paint_count.saturating_add(1);
+                }
                 if !has_solid_fill
                     && (layout.press_bg_color(box_id).is_some()
                         || layout.hover_bg_color(box_id).is_some())
@@ -9698,13 +9765,9 @@ fn subtree_needs_opacity_isolation(
                 if has_backdrop {
                     box_paint_count = box_paint_count.saturating_add(1);
                 }
-                let has_elem_filter = filters
-                    .active_element_filter_for(node, tree, flight_filter_blur)
-                    .is_some();
                 if box_paint_count >= 2
                     || non_src_over
                     || has_backdrop
-                    || has_elem_filter
                     || has_flight_shadow
                 {
                     has_overlap = true;
@@ -9719,7 +9782,10 @@ fn subtree_needs_opacity_isolation(
             }
         } else if kind == NodeKind::ShaderEffect {
             if shaders.is_effect_active(ShaderId(tree.payload(node))) {
-                return false;
+                if !allow_nested_filters {
+                    return false;
+                }
+                has_overlap = true;
             }
         } else if matches!(
             kind,
@@ -9728,7 +9794,43 @@ fn subtree_needs_opacity_isolation(
                 | NodeKind::Model3d
                 | NodeKind::Scene3d
         ) {
-            return false;
+            if !allow_nested_filters {
+                return false;
+            }
+            if tree.node_is_css_visible(node) && !has_overlap {
+                match kind {
+                    NodeKind::ShaderDrawable | NodeKind::Model3d => {
+                        let (sw, sh) = shader_node_dimensions(tree, layout, transforms, node);
+                        if sw > 0.0 && sh > 0.0 {
+                            push_world_aabb(
+                                &mut aabbs,
+                                &mut has_overlap,
+                                transforms.world(node),
+                                (0.0, 0.0, sw, sh),
+                                0.5,
+                            );
+                        }
+                    }
+                    NodeKind::Scene3d => {
+                        let (sw, sh) = crate::scene3d::resolve_scene3d_dimensions(
+                            tree, layout, transforms, node,
+                        );
+                        if sw > 0.0 && sh > 0.0 {
+                            push_world_aabb(
+                                &mut aabbs,
+                                &mut has_overlap,
+                                transforms.world(node),
+                                (0.0, 0.0, sw, sh),
+                                0.5,
+                            );
+                        }
+                    }
+                    NodeKind::ShaderPaint => {
+                        // Accounted for on its owning `Box`, `Shape`, or `Text` node.
+                    }
+                    _ => {}
+                }
+            }
         } else if tree.node_is_css_visible(node) {
             match kind {
                 NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout | NodeKind::TextInput => {
@@ -9737,8 +9839,12 @@ fn subtree_needs_opacity_isolation(
                     has_overlap = true;
                 }
                 NodeKind::Shape => {
+                    let shader_paint = shaders.owner_paint_awake(node, tree);
+                    if !allow_nested_filters && shader_paint.is_some() {
+                        return false;
+                    }
                     let shape_id = ShapeId(tree.payload(node));
-                    let (shape_paints, non_src_over) =
+                    let (mut shape_paints, mut non_src_over) =
                         shapes.shape(shape_id).map_or((0u32, false), |s| {
                             let mut count = 0u32;
                             let mut non_so = false;
@@ -9754,6 +9860,12 @@ fn subtree_needs_opacity_isolation(
                             }
                             (count, non_so)
                         });
+                    if let Some(sp_id) = shader_paint {
+                        shape_paints = shape_paints.saturating_add(1);
+                        if shaders.paint_uses_stroke_uv(sp_id) {
+                            non_src_over = true;
+                        }
+                    }
                     if shape_paints >= 2 || non_src_over {
                         has_overlap = true;
                     } else if shape_paints == 1 && !has_overlap {
@@ -9771,12 +9883,17 @@ fn subtree_needs_opacity_isolation(
                     }
                 }
                 NodeKind::Text => {
+                    let has_shader_paint = shaders.owner_paint_awake(node, tree).is_some();
+                    if !allow_nested_filters && has_shader_paint {
+                        return false;
+                    }
                     let tid = TextId(tree.payload(node));
                     let (max_style_paints, requires_iso) =
                         texts.text(tid).map_or((1u32, false), |t| {
                             let mut max_p = 1u32;
-                            let mut force =
-                                !t.modifier_groups.is_empty() || t.render_styles.len() >= 2;
+                            let mut force = !t.modifier_groups.is_empty()
+                                || t.render_styles.len() >= 2
+                                || has_shader_paint;
                             for &sid in &t.styles {
                                 if let Some(st) = texts.style(sid) {
                                     let mut p_cnt = 0u32;
@@ -10804,6 +10921,7 @@ fn backdrop_painted_capture_rect(
         rect.width,
         rect.height,
         owner_clip_axes,
+        true,
     )?;
     let xform = capture_xform * box_effective_world(transforms, layout, node, box_id);
     let m = xform.values();
@@ -11401,5 +11519,236 @@ mod perf_opt_tests {
             mesh_log.contains("drawImageMesh"),
             "oversized backing must use clamped drawImageMesh: {mesh_log}"
         );
+    }
+
+    #[test]
+    fn subtree_needs_opacity_isolation_gates_ore_draws_on_allow_nested_filters() {
+        use crate::shader::ShaderNodeRole;
+        use crate::shape::PaintOwner;
+        use nux_kernels::css_layout::{CssRole, keys};
+
+        let solve_box = |tree: &mut TreeTable,
+                         transforms: &mut TransformTable,
+                         layout: &mut LayoutTable,
+                         box_id: BoxId,
+                         w: f32,
+                         h: f32| {
+            let mut texts = TextTable::new();
+            let mut media = MediaTable::new();
+            let mut videos = VideoTable::new();
+            let mut scripts = ScriptTable::new();
+            let input = InputTable::new();
+            layout.mark_children_dirty(BoxId::ROOT);
+            layout.set_css_property(box_id, keys::DISPLAY, BorrowedValue::Unsigned(1));
+            layout.set_css_property(box_id, keys::WIDTH_KIND, BorrowedValue::Unsigned(1));
+            layout.set_css_property(
+                box_id,
+                keys::WIDTH_KIND.saturating_add(1),
+                BorrowedValue::Number(w),
+            );
+            layout.set_css_property(box_id, keys::HEIGHT_KIND, BorrowedValue::Unsigned(1));
+            layout.set_css_property(
+                box_id,
+                keys::HEIGHT_KIND.saturating_add(1),
+                BorrowedValue::Number(h),
+            );
+            let _ = layout.solve(
+                tree,
+                transforms,
+                &mut texts,
+                &mut media,
+                &mut videos,
+                &mut scripts,
+                &input,
+            );
+        };
+
+        let mut tree = TreeTable::new(1);
+        let mut transforms = TransformTable::new();
+        let mut layout = LayoutTable::new();
+        let mut shapes = ShapeTable::new();
+        let texts = TextTable::new();
+        let media = MediaTable::new();
+        let videos = VideoTable::new();
+        let mut shaders = ShaderTable::new();
+        let filters = FilterTable::new();
+        let flights = FlightTable::new();
+
+        // Translucent container box (200x200) with a lone ShaderDrawable (no fill):
+        // single-leaf fast path must skip isolation even when interleaved ORE is supported.
+        let owner_node = tree
+            .create_node(
+                NodeIdx::ROOT,
+                None,
+                NodeKind::Box,
+                409,
+                1,
+                StackingCtxId::ROOT,
+            )
+            .idx;
+        let owner_box = layout.alloc_box(owner_node, CssRole::Box);
+        tree.set_payload(owner_node, owner_box.0);
+        transforms.ensure_and_reset_slot(owner_node);
+        solve_box(&mut tree, &mut transforms, &mut layout, owner_box, 200.0, 200.0);
+
+        let shader_node = tree
+            .create_node(
+                owner_node,
+                None,
+                NodeKind::ShaderDrawable,
+                63000,
+                2,
+                StackingCtxId::ROOT,
+            )
+            .idx;
+        let sid = shaders.alloc_shader(shader_node, owner_node, ShaderNodeRole::Surface);
+        tree.set_payload(shader_node, sid.0);
+        transforms.ensure_and_reset_slot(shader_node);
+        if let Some(w) = transforms.width.get_mut(shader_node.as_usize()) {
+            *w = 200.0;
+        }
+        if let Some(h) = transforms.height.get_mut(shader_node.as_usize()) {
+            *h = 100.0;
+        }
+        if let Some(m) = transforms.world.get_mut(shader_node.as_usize()) {
+            *m = Mat2D::from_translate(0.0, 50.0);
+        }
+
+        assert!(
+            !subtree_needs_opacity_isolation(
+                &tree, &layout, &transforms, &shapes, &texts, &media, &videos, &shaders, &filters,
+                &flights, owner_node, false, true,
+            ),
+            "lone ShaderDrawable without overlapping layers must keep zero-overhead fast path"
+        );
+
+        // Adding a dark fill on the container overlaps the partial ShaderDrawable ->
+        // must isolate when allow_nested_filters==true and stay skipped when false.
+        let fill_node = tree
+            .create_node(
+                owner_node,
+                None,
+                NodeKind::Paint,
+                20,
+                3,
+                StackingCtxId::ROOT,
+            )
+            .idx;
+        let fill_id = shapes.alloc_paint(
+            PaintOwner::Box(owner_box),
+            owner_node,
+            fill_node,
+            PaintKind::Fill {
+                fill_rule: FillRule::NonZero,
+            },
+        );
+        layout.attach_box_paint(owner_box, fill_id);
+        transforms.ensure_and_reset_slot(fill_node);
+
+        assert!(
+            subtree_needs_opacity_isolation(
+                &tree, &layout, &transforms, &shapes, &texts, &media, &videos, &shaders, &filters,
+                &flights, owner_node, false, true,
+            ),
+            "fill + overlapping ShaderDrawable must isolate when interleaved ORE is supported"
+        );
+        assert!(
+            !subtree_needs_opacity_isolation(
+                &tree, &layout, &transforms, &shapes, &texts, &media, &videos, &shaders, &filters,
+                &flights, owner_node, false, false,
+            ),
+            "fill + overlapping ShaderDrawable must stay bypassed when interleaved ORE is unsupported"
+        );
+
+        // Same gating for Model3d and Scene3d.
+        for kind in [NodeKind::Model3d, NodeKind::Scene3d] {
+            let mut t2 = TreeTable::new(1);
+            let mut tr2 = TransformTable::new();
+            let mut l2 = LayoutTable::new();
+            let mut sh2 = ShapeTable::new();
+            let o2 = t2
+                .create_node(NodeIdx::ROOT, None, NodeKind::Box, 409, 1, StackingCtxId::ROOT)
+                .idx;
+            let ob2 = l2.alloc_box(o2, CssRole::Box);
+            t2.set_payload(o2, ob2.0);
+            tr2.ensure_and_reset_slot(o2);
+            solve_box(&mut t2, &mut tr2, &mut l2, ob2, 120.0, 120.0);
+            let p2_node = t2
+                .create_node(o2, None, NodeKind::Paint, 20, 2, StackingCtxId::ROOT)
+                .idx;
+            let p2 = sh2.alloc_paint(
+                PaintOwner::Box(ob2),
+                o2,
+                p2_node,
+                PaintKind::Fill {
+                    fill_rule: FillRule::NonZero,
+                },
+            );
+            l2.attach_box_paint(ob2, p2);
+            let ore_node = t2
+                .create_node(o2, None, kind, 63014, 3, StackingCtxId::ROOT)
+                .idx;
+            tr2.ensure_and_reset_slot(ore_node);
+            if let Some(w) = tr2.width.get_mut(ore_node.as_usize()) {
+                *w = 80.0;
+            }
+            if let Some(h) = tr2.height.get_mut(ore_node.as_usize()) {
+                *h = 80.0;
+            }
+            assert!(
+                subtree_needs_opacity_isolation(
+                    &t2, &l2, &tr2, &sh2, &texts, &media, &videos, &shaders, &filters, &flights,
+                    o2, false, true,
+                ),
+                "{kind:?} overlapping fill must isolate when allow_nested_filters=true"
+            );
+            assert!(
+                !subtree_needs_opacity_isolation(
+                    &t2, &l2, &tr2, &sh2, &texts, &media, &videos, &shaders, &filters, &flights,
+                    o2, false, false,
+                ),
+                "{kind:?} must bypass isolation when allow_nested_filters=false"
+            );
+        }
+
+        // Box with both solid fill AND awake ShaderPaint must isolate only when allow_nested_filters=true.
+        let mut t3 = TreeTable::new(1);
+        let mut tr3 = TransformTable::new();
+        let mut l3 = LayoutTable::new();
+        let mut sh3 = ShapeTable::new();
+        let mut s3 = ShaderTable::new();
+        let o3 = t3
+            .create_node(NodeIdx::ROOT, None, NodeKind::Box, 409, 1, StackingCtxId::ROOT)
+            .idx;
+        let ob3 = l3.alloc_box(o3, CssRole::Box);
+        t3.set_payload(o3, ob3.0);
+        tr3.ensure_and_reset_slot(o3);
+        solve_box(&mut t3, &mut tr3, &mut l3, ob3, 100.0, 100.0);
+        let p3_node = t3
+            .create_node(o3, None, NodeKind::Paint, 20, 2, StackingCtxId::ROOT)
+            .idx;
+        let p3 = sh3.alloc_paint(
+            PaintOwner::Box(ob3),
+            o3,
+            p3_node,
+            PaintKind::Fill {
+                fill_rule: FillRule::NonZero,
+            },
+        );
+        l3.attach_box_paint(ob3, p3);
+        let sp_node = t3
+            .create_node(o3, None, NodeKind::ShaderPaint, 63002, 3, StackingCtxId::ROOT)
+            .idx;
+        let sp_id = s3.alloc_shader(sp_node, o3, ShaderNodeRole::Paint);
+        t3.set_payload(sp_node, sp_id.0);
+        tr3.ensure_and_reset_slot(sp_node);
+        assert!(subtree_needs_opacity_isolation(
+            &t3, &l3, &tr3, &sh3, &texts, &media, &videos, &s3, &filters, &flights, o3, false,
+            true,
+        ));
+        assert!(!subtree_needs_opacity_isolation(
+            &t3, &l3, &tr3, &sh3, &texts, &media, &videos, &s3, &filters, &flights, o3, false,
+            false,
+        ));
     }
 }

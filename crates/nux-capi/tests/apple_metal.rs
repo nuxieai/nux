@@ -719,3 +719,328 @@ fn every_dual_output_renderer_api_rejects_aliasing_before_mutation() {
     assert_alias_rejected!(unsafe { nux_renderer_reattach(renderer, 2, 2, slot.cast(), slot) });
     assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
 }
+
+fn apply_nxcb_batch(player: *mut NuxPlayer, bytes: Vec<u8>) {
+    struct ApplyOnce {
+        bytes: Vec<u8>,
+        applied: bool,
+    }
+
+    unsafe extern "C" fn drive(
+        context: *mut c_void,
+        round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *context.cast::<ApplyOnce>() };
+        if unsafe { (*round).index } != 0 || state.applied {
+            return NuxStatus::Ok;
+        }
+        state.applied = true;
+        let mut root: NuxSceneObject = unsafe { std::mem::zeroed() };
+        root.struct_size = std::mem::size_of::<NuxSceneObject>() as u32;
+        root.object_kind = NUX_SCENE_COMMAND_OBJECT_LOADED;
+        root.local_id = 0;
+        let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+        outcome.struct_size = std::mem::size_of::<NuxSceneCommandOutcome>() as u32;
+        let status = unsafe {
+            nux_scene_writer_apply_commands(
+                writer,
+                &root,
+                state.bytes.as_ptr(),
+                state.bytes.len(),
+                &mut outcome,
+            )
+        };
+        assert_eq!(status, NuxStatus::Ok);
+        assert_eq!(outcome.refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+        NuxStatus::Ok
+    }
+
+    let mut state = ApplyOnce {
+        bytes,
+        applied: false,
+    };
+    let driver = NuxPlayerDriver {
+        struct_size: std::mem::size_of::<NuxPlayerDriver>() as u32,
+        context: ptr::from_mut(&mut state).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    assert_eq!(
+        unsafe { nux_player_driver_set(player, &driver) },
+        NuxStatus::Ok
+    );
+    let _ = scheduling(player, 0.0);
+    assert_eq!(unsafe { nux_player_driver_clear(player) }, NuxStatus::Ok);
+    assert!(state.applied);
+}
+
+fn render_and_readback_bgra(
+    renderer: *mut NuxRenderer,
+    player: *mut NuxPlayer,
+    size: u32,
+    clear_color: u32,
+) -> (Vec<u8>, usize) {
+    let surface = readable_layer(renderer, size, size);
+    let drawable = surface
+        .nextDrawable()
+        .expect("live Metal drawable for readback");
+    let device = surface.device().expect("Metal device");
+    let stride = 512usize;
+    let length = stride * size as usize;
+    let buffer = device
+        .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+        .expect("shared readback buffer");
+    let mut request = operation(
+        NUX_METAL_DRAWABLE_STATE_AVAILABLE,
+        Retained::as_ptr(&drawable).cast_mut().cast(),
+    );
+    request.clear_color = clear_color;
+    request.readback_buffer = Retained::as_ptr(&buffer).cast_mut().cast();
+    request.readback_bytes_per_row = stride;
+    let outcome = unsafe { render(renderer, player, request, NuxStatus::Ok) };
+    assert_eq!(outcome.disposition, NUX_RENDERER_DISPOSITION_PRESENTED);
+    let pixels =
+        unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), length) }
+            .to_vec();
+    (pixels, stride)
+}
+
+#[cfg(feature = "apple-authored-msl")]
+#[test]
+fn translucent_container_with_partial_shader_isolates_group_opacity_on_metal() {
+    use primer_folder::{ShaderGeometryKind, ShaderHookKind, compile_hook_shader_asset};
+    use runtime_test_support::nxcb_wire::{WireCommandBuffer, WireObjectRef};
+
+    const LAYOUT_COMPONENT: u16 = 409;
+    const LAYOUT_CSS_STYLE: u16 = 61000;
+    const DISPLAY: u16 = 61000;
+    const POSITION: u16 = 61002;
+    const WIDTH_KIND: u16 = 61021;
+    const HEIGHT_KIND: u16 = 61024;
+    const INSET_TOP_KIND: u16 = 61051;
+    const PROP_OPACITY: u16 = 18;
+    const FILL: u16 = 20;
+    const SOLID_COLOR: u16 = 18;
+    const SOLID_COLOR_VALUE: u16 = 37;
+    const TYPE_SHADER_DRAWABLE: u16 = 63000;
+    const PROP_SHADER_DRAWABLE_ASSET_ID: u16 = 63000;
+
+    // Left half outputs the exact opaque red of the container fill (testing zero edge
+    // discontinuity across the shader boundary); right half outputs distinct opaque green
+    // (proving the ORE shader executed cleanly inside PushIsolation without double-blending red).
+    const BAND_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    if (in.uv.x < 0.5) {
+        return vec4<f32>(200.0 / 255.0, 0.0, 0.0, 1.0);
+    }
+    return vec4<f32>(0.0, 200.0 / 255.0, 0.0, 1.0);
+}
+"#;
+
+    let shader_rstb =
+        compile_hook_shader_asset(BAND_WGSL, ShaderHookKind::Surface, ShaderGeometryKind::Quad)
+            .expect("compile band.wgsl");
+
+    autoreleasepool(|_| {
+        let renderer = renderer(ARTBOARD_SIZE, ARTBOARD_SIZE);
+        let mut file = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_new_empty_metal(
+                    renderer,
+                    ARTBOARD_SIZE as f32,
+                    ARTBOARD_SIZE as f32,
+                    &raw mut file,
+                    &raw mut result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(result, NuxStatus::Ok) };
+
+        let name = "shaders/band.wgsl";
+        let name_view = NuxStringView {
+            data: name.as_ptr().cast(),
+            len: name.len(),
+        };
+        assert_eq!(
+            unsafe {
+                nux_file_register_shader_with_trusted_native_shaders(
+                    file,
+                    name_view,
+                    shader_rstb.as_ptr(),
+                    shader_rstb.len(),
+                )
+            },
+            NuxStatus::Ok
+        );
+
+        let mut artboard = ptr::null_mut();
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &raw mut artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &raw mut player) },
+            NuxStatus::Ok
+        );
+
+        let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+            .set_number(WireObjectRef::Id(1), PROP_OPACITY, 0.5)
+            .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+            .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+            .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+            .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, ARTBOARD_SIZE as f32)
+            .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+            .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, ARTBOARD_SIZE as f32)
+            .create(3, FILL, Some(WireObjectRef::Id(1)), None)
+            .create(4, SOLID_COLOR, Some(WireObjectRef::Id(3)), None)
+            .set_color(WireObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFFC8_0000)
+            // Partial-height ShaderDrawable covering y in [20..44] over the red fill.
+            .create(10, LAYOUT_COMPONENT, Some(WireObjectRef::Id(1)), None)
+            .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+            .set_unsigned(WireObjectRef::Id(11), DISPLAY, 1)
+            .set_unsigned(WireObjectRef::Id(11), POSITION, 1) // Absolute
+            .set_unsigned(WireObjectRef::Id(11), INSET_TOP_KIND, 1)
+            .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 20.0)
+            .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+            .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, ARTBOARD_SIZE as f32)
+            .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+            .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 24.0)
+            .create(12, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(10)), None)
+            .set_asset(
+                WireObjectRef::Id(12),
+                PROP_SHADER_DRAWABLE_ASSET_ID,
+                "shaders/band.wgsl",
+            );
+        apply_nxcb_batch(player, b.finish());
+
+        // Clear to opaque white (0xFFFF_FFFF):
+        // - Outside shader (16, 10): 0.5 * (200, 0, 0) + 0.5 * (255, 255, 255) = RGB(228, 128, 128)
+        // - Left inside shader (16, 32): identical RGB(228, 128, 128) (ZERO seam!)
+        //   (without group isolation, double-compositing drops this to RGB(214, 64, 64)!)
+        // - Right inside shader (48, 32): 0.5 * (0, 200, 0) + 0.5 * (255, 255, 255) = RGB(128, 228, 128)
+        let (pixels, stride) =
+            render_and_readback_bgra(renderer, player, ARTBOARD_SIZE, 0xFFFF_FFFF);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = y * stride + x * 4;
+            [pixels[o], pixels[o + 1], pixels[o + 2], pixels[o + 3]]
+        };
+        let above = px(16, 10);
+        let left_in = px(16, 32);
+        let right_in = px(48, 32);
+
+        for c in 0..4 {
+            assert!(
+                above[c].abs_diff(left_in[c]) <= 1,
+                "zero edge discontinuity across shader boundary on left half: above={above:?}, inside={left_in:?}"
+            );
+        }
+        // BGRA8Unorm order: [B, G, R, A]
+        assert!(
+            left_in[0].abs_diff(128) <= 2
+                && left_in[1].abs_diff(128) <= 2
+                && left_in[2].abs_diff(228) <= 2,
+            "isolated left shader band must blend once over white, got BGRA={left_in:?}"
+        );
+        assert!(
+            right_in[0].abs_diff(128) <= 2
+                && right_in[1].abs_diff(228) <= 2
+                && right_in[2].abs_diff(128) <= 2,
+            "isolated right green shader must render cleanly without double-blending red behind it, got BGRA={right_in:?}"
+        );
+
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+    });
+}
+
+#[test]
+fn uncollapsing_display_none_child_in_translated_ancestor_renders_in_place_on_metal() {
+    use runtime_test_support::nxcb_wire::{WireCommandBuffer, WireObjectRef};
+
+    const LAYOUT_COMPONENT: u16 = 409;
+    const LAYOUT_CSS_STYLE: u16 = 61000;
+    const DISPLAY: u16 = 61000;
+    const WIDTH_KIND: u16 = 61021;
+    const HEIGHT_KIND: u16 = 61024;
+    const NODE_X: u16 = 13;
+    const NODE_Y: u16 = 14;
+    const FILL: u16 = 20;
+    const SOLID_COLOR: u16 = 18;
+    const SOLID_COLOR_VALUE: u16 = 37;
+
+    autoreleasepool(|_| {
+        let renderer = renderer(ARTBOARD_SIZE, ARTBOARD_SIZE);
+        let player = player_retaining_released_empty_owners(
+            renderer,
+            ARTBOARD_SIZE as f32,
+            ARTBOARD_SIZE as f32,
+        );
+
+        // Frame 0: ancestor translated to (24, 20), child starts DISPLAY_NONE at local (0, 0).
+        let mut b0 = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b0.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+            .set_number(WireObjectRef::Id(1), NODE_X, 24.0)
+            .set_number(WireObjectRef::Id(1), NODE_Y, 20.0)
+            .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+            .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+            .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+            .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, 32.0)
+            .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+            .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, 24.0)
+            .create(10, LAYOUT_COMPONENT, Some(WireObjectRef::Id(1)), None)
+            .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+            .set_unsigned(WireObjectRef::Id(11), DISPLAY, 3) // None
+            .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+            .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 32.0)
+            .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+            .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 24.0)
+            .create(12, FILL, Some(WireObjectRef::Id(10)), None)
+            .create(13, SOLID_COLOR, Some(WireObjectRef::Id(12)), None)
+            .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, FILL_ARGB);
+        apply_nxcb_batch(player, b0.finish());
+
+        let (p0, s0) = render_and_readback_bgra(renderer, player, ARTBOARD_SIZE, 0xFF00_0000);
+        let px0 = |x: usize, y: usize| -> [u8; 4] {
+            let o = y * s0 + x * 4;
+            [p0[o], p0[o + 1], p0[o + 2], p0[o + 3]]
+        };
+        assert_eq!(px0(40, 32), [0x00, 0x00, 0x00, 0xff]);
+        assert_eq!(px0(8, 8), [0x00, 0x00, 0x00, 0xff]);
+
+        // Frame 1: un-collapse child to DISPLAY_FLEX; must render at (24..56, 20..44), NOT (0..32, 0..24).
+        let mut b1 = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b1.set_unsigned(WireObjectRef::Id(11), DISPLAY, 1); // Flex
+        apply_nxcb_batch(player, b1.finish());
+
+        let (p1, s1) = render_and_readback_bgra(renderer, player, ARTBOARD_SIZE, 0xFF00_0000);
+        let px1 = |x: usize, y: usize| -> [u8; 4] {
+            let o = y * s1 + x * 4;
+            [p1[o], p1[o + 1], p1[o + 2], p1[o + 3]]
+        };
+        assert_eq!(
+            px1(40, 32),
+            [0x40, 0xc0, 0x20, 0xff],
+            "un-collapsed child must paint at translated ancestor coordinates (40, 32)"
+        );
+        assert_eq!(
+            px1(8, 8),
+            [0x00, 0x00, 0x00, 0xff],
+            "un-collapsed child must NOT remain stuck at Mat2D::IDENTITY origin (8, 8)"
+        );
+
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+    });
+}

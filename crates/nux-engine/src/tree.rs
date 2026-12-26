@@ -544,6 +544,26 @@ impl TreeTable {
         }
     }
 
+    /// Mark `bits` on `idx` and unconditionally bubble `SUBTREE_DIRTY` all the
+    /// way to the root without stopping at an existing `SUBTREE_DIRTY` bit.
+    ///
+    /// Required when waking an `ASLEEP` or `COLLAPSED` node whose own (or
+    /// ancestor's) `SUBTREE_DIRTY` bit may have been stranded from an earlier
+    /// frame while skipped by `TransformTable::update_dirty`.
+    pub fn mark_dirty_force_bubble(&mut self, idx: NodeIdx, bits: DirtyBits) {
+        if let Some(slot) = self.dirty.get_mut(idx.as_usize()) {
+            slot.insert(bits);
+        }
+        let mut cursor = self.parent(idx);
+        while cursor.is_some() {
+            let Some(slot) = self.dirty.get_mut(cursor.as_usize()) else {
+                break;
+            };
+            slot.insert(DirtyBits::SUBTREE_DIRTY);
+            cursor = self.parent(cursor);
+        }
+    }
+
     /// Bubble `LAYOUT_SUBTREE` from `idx` up to the root in O(depth) so
     /// `LayoutTable::solve` can prune clean subtrees during rect writeback.
     pub fn mark_layout_subtree_dirty(&mut self, mut cursor: NodeIdx) {
@@ -554,6 +574,20 @@ impl TreeTable {
             if slot.contains(DirtyBits::LAYOUT_SUBTREE) {
                 break;
             }
+            slot.insert(DirtyBits::LAYOUT_SUBTREE);
+            cursor = self.parent(cursor);
+        }
+    }
+
+    /// Unconditionally bubble `LAYOUT_SUBTREE` from `idx` all the way to the
+    /// root without stopping at an existing `LAYOUT_SUBTREE` bit (which may be
+    /// stranded on a previously `ASLEEP` or `COLLAPSED` node skipped by
+    /// `LayoutTable::write_back_subtree`).
+    pub fn mark_layout_subtree_dirty_force_bubble(&mut self, mut cursor: NodeIdx) {
+        while cursor.is_some() {
+            let Some(slot) = self.dirty.get_mut(cursor.as_usize()) else {
+                break;
+            };
             slot.insert(DirtyBits::LAYOUT_SUBTREE);
             cursor = self.parent(cursor);
         }
@@ -611,7 +645,9 @@ impl TreeTable {
     }
 
     /// Toggle the `ASLEEP` flag on `idx` in O(1). Waking marks the subtree dirty
-    /// so its transforms and visuals refresh on the next advance.
+    /// and force-bubbles `SUBTREE_DIRTY` and `LAYOUT_SUBTREE` to the root so
+    /// stranded dirty bits from while the node was asleep cannot leave
+    /// descendant transforms or layout rects stale.
     pub fn set_sleep(&mut self, idx: NodeIdx, asleep: bool) {
         if let Some(flags) = self.flags.get_mut(idx.as_usize()) {
             let was_asleep = flags.contains(NodeFlags::ASLEEP);
@@ -619,14 +655,43 @@ impl TreeTable {
                 return;
             }
             flags.set(NodeFlags::ASLEEP, asleep);
+        } else {
+            return;
         }
         if !asleep {
-            self.mark_dirty(
+            self.mark_dirty_force_bubble(
                 idx,
                 DirtyBits::LOCAL_TRANSFORM
                     .union(DirtyBits::WORLD_TRANSFORM)
                     .union(DirtyBits::OPACITY),
             );
+            self.mark_layout_subtree_dirty_force_bubble(idx);
+        }
+    }
+
+    /// Toggle the `COLLAPSED` (`display: none`) flag on `idx` in O(1).
+    /// Un-collapsing marks the subtree dirty and force-bubbles `SUBTREE_DIRTY`
+    /// and `LAYOUT_SUBTREE` to the root so stranded dirty bits from while the
+    /// node was collapsed cannot leave descendant transforms or layout rects
+    /// stuck at `Mat2D::IDENTITY` / stale sizes.
+    pub fn set_collapsed(&mut self, idx: NodeIdx, collapsed: bool) {
+        if let Some(flags) = self.flags.get_mut(idx.as_usize()) {
+            let was_collapsed = flags.contains(NodeFlags::COLLAPSED);
+            if was_collapsed == collapsed {
+                return;
+            }
+            flags.set(NodeFlags::COLLAPSED, collapsed);
+        } else {
+            return;
+        }
+        if !collapsed {
+            self.mark_dirty_force_bubble(
+                idx,
+                DirtyBits::LOCAL_TRANSFORM
+                    .union(DirtyBits::WORLD_TRANSFORM)
+                    .union(DirtyBits::OPACITY),
+            );
+            self.mark_layout_subtree_dirty_force_bubble(idx);
         }
     }
 
