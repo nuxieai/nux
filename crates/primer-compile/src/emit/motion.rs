@@ -732,8 +732,11 @@ impl<'p> Emit<'p> {
             waiting.extend(meter.each(drawn.parts.iter().rev()));
             animated.push((part, &drawn.keyed));
         }
-        // Each animation of each, its own and each it joins.
-        let animated: Vec<(&'p ElementDecl, &'p Animation, &'p [KeyedPaint])> = meter.each(animated).flat_map(|(one, paints)| one.keying().map(move |animation| (one, animation, paints))).collect();
+        // Each animation of each: its own, its enter/exit animations, and each it joins.
+        let animated: Vec<(&'p ElementDecl, &'p Animation, &'p [KeyedPaint])> = meter
+            .each(animated)
+            .flat_map(|(one, paints)| one.keying().chain(one.enter_animation.iter()).map(move |animation| (one, animation, paints)))
+            .collect();
         for (one, animation, paints) in meter.each(animated) {
             let Some(block) = program.keyframes.get(animation.keyframes) else { continue };
             // The paints this one keys: each paint of a part is keyed by
@@ -741,16 +744,36 @@ impl<'p> Emit<'p> {
             let keys = keyed(meter, animation.keyed(block));
             for paint in meter.each(paints).filter(|paint| keys.iter().any(|(name, _, _)| *name == paint.property)) { // unmetered: what a block keys, charged as it was gathered
                 // A shape the walk drew in the current color, at rest or
-                // under a key: a part that writes `color` gave it its own.
+                // under a value this animation keys: a part that writes
+                // `color` gave it its own.
                 let current = |drawn: &ShapePaint| matches!(drawn, ShapePaint::Paint(paint) if paint.current);
-                let follows_svg = meter.each(&paint.shapes).any(|target| current(&target.rest) || meter.each(&target.keyed).any(current));
+                let mut anim_value_indices: Vec<usize> = Vec::new();
+                for frame in meter.each(animation.keyed(block)) {
+                    for key in meter.each(&frame.keys) {
+                        if key.property == paint.property
+                            && let KeyValue::Part(val) = &key.value
+                            && let Some(nth) = meter.each(&paint.values).position(|known| known == val)
+                        {
+                            meter.charge(anim_value_indices.len());
+                            if !anim_value_indices.contains(&nth) { // unmetered: charged above
+                                anim_value_indices.push(nth);
+                            }
+                        }
+                    }
+                }
+                let follows_svg = meter.each(&paint.shapes).any(|target| {
+                    current(&target.rest)
+                        || meter.each(&anim_value_indices).any(|&nth| target.keyed.get(nth).is_some_and(current))
+                });
                 if !follows_svg {
                     continue;
                 }
                 let (name, tag, property) = (block.name.text.as_str(), one.tag.text.as_str(), paint.property.as_str());
                 // One it joins is refused at its player's `animation=`, so
                 // the part is named by its heading.
-                let joined = !one.animation.as_ref().is_some_and(|own| core::ptr::eq(own, animation));
+                let joined = !one.animation.as_ref().is_some_and(|own| core::ptr::eq(own, animation))
+                    && !one.enter_animation.as_ref().is_some_and(|own| core::ptr::eq(own, animation))
+                    && !one.exit_animation.as_ref().is_some_and(|own| core::ptr::eq(own, animation));
                 let on = match (&one.id, joined) {
                     (Some(id), true) => format!("`{}{}{}`, a `{tag}`", words::QUOTE, id.text, words::QUOTE),
                     _ => format!("this `{tag}`"),
@@ -2326,8 +2349,23 @@ impl<'p> Emit<'p> {
         if let Some(animation) = &element.animation
             && !svg.keyed.is_empty()
         {
-            let one = PartMotion { element, animation, part: None, ends: None, cue: None, paints: &svg.keyed, joined: false };
+            // Join the `svg` element's own motion (already pushed by
+            // `animated`) so paint tracks attach to its one player and a
+            // box-only own animation does not emit a second empty player.
+            let one = PartMotion { element, animation, part: None, ends: None, cue: None, paints: &svg.keyed, joined: true };
             self.part_animated(board, keys, viewed, one, records, current, inherits, None)?;
+        }
+        if let Some(animation) = &element.enter_animation
+            && !svg.keyed.is_empty()
+        {
+            let one = PartMotion { element, animation, part: None, ends: None, cue: None, paints: &svg.keyed, joined: true };
+            self.part_animated(board, keys, viewed, one, records, current, inherits, None)?;
+        }
+        for animation in self.m().each(&element.joins) {
+            if !svg.keyed.is_empty() {
+                let one = PartMotion { element, animation, part: None, ends: None, cue: None, paints: &svg.keyed, joined: true };
+                self.part_animated(board, keys, viewed, one, records, current, inherits, None)?;
+            }
         }
         let mut waiting: Vec<&'p ElementDecl> = self.m().each(svg.parts.iter().rev()).collect();
         while let Some(part) = waiting.pop() {
@@ -2335,9 +2373,10 @@ impl<'p> Emit<'p> {
             waiting.extend(self.m().each(drawn.parts.iter().rev()));
             if let Some(moved) = &drawn.moved
                 && let Some(keyed) = &moved.keyed_origin
-                && let Some(&nodes) = records.origins.get(&part.span)
             {
-                self.origin_animated(board, keys, part, moved, keyed, nodes, None)?;
+                let nodes = records.origins.get(&part.span).copied().unwrap_or_default();
+                let part_node = records.nodes.get(&part.span).copied();
+                self.origin_animated(board, keys, part, moved, keyed, nodes, part_node, None)?;
             }
             if part.animation.is_none() && part.joins.is_empty() {
                 continue;
@@ -2403,6 +2442,12 @@ impl<'p> Emit<'p> {
             let one = PartMotion { element, animation, part: None, ends: None, cue: None, paints: &svg.keyed, joined: true };
             self.part_animated(board, keys, viewed, one, records, current, inherits, made_ctx)?;
         }
+        if let Some(animation) = &element.enter_animation
+            && !svg.keyed.is_empty()
+        {
+            let one = PartMotion { element, animation, part: None, ends: None, cue: None, paints: &svg.keyed, joined: true };
+            self.part_animated(board, keys, viewed, one, records, current, inherits, made_ctx)?;
+        }
         for animation in self.m().each(&element.joins) {
             if !svg.keyed.is_empty() {
                 let one = PartMotion { element, animation, part: None, ends: None, cue: None, paints: &svg.keyed, joined: true };
@@ -2415,9 +2460,10 @@ impl<'p> Emit<'p> {
             waiting.extend(self.m().each(drawn.parts.iter().rev()));
             if let Some(moved) = &drawn.moved
                 && let Some(keyed) = &moved.keyed_origin
-                && let Some(&nodes) = records.origins.get(&part.span)
             {
-                self.origin_animated(board, keys, part, moved, keyed, nodes, made_ctx)?;
+                let nodes = records.origins.get(&part.span).copied().unwrap_or_default();
+                let part_node = records.nodes.get(&part.span).copied();
+                self.origin_animated(board, keys, part, moved, keyed, nodes, part_node, made_ctx)?;
             }
             if part.animation.is_none() && part.joins.is_empty() {
                 continue;
@@ -2456,7 +2502,7 @@ impl<'p> Emit<'p> {
 
     /// Keys the origin wrapper nodes of `element`, a moved part whose
     /// `fill-box` reference box changes with a keyed `d` (UNIV-8001), on
-    /// that `d`'s clock.
+    /// each non-exit `d` clock.
     #[allow(clippy::too_many_arguments)]
     fn origin_animated(
         &mut self,
@@ -2466,81 +2512,201 @@ impl<'p> Emit<'p> {
         moved: &'p SvgMoved,
         keyed: &'p KeyedOrigin,
         nodes: OriginNodes,
+        part_node: Option<u32>,
         made: Option<(usize, Option<ArmId>, u32)>,
     ) -> Gen {
         let meter = self.m();
         let (x_key, y_key) = (keys.get("NodeBase::xPropertyKey"), keys.get("NodeBase::yPropertyKey"));
-        let mut tracks = Vec::new();
-        let mut push_xy = |local_id: u32, rest: (f64, f64), pick: fn(&OriginKey) -> (f64, f64)| -> Result<(), ()> {
-            let aimed = match made {
-                None => Aimed::Record(local_id),
-                Some((made_idx, _, base)) => Aimed::Made { made: made_idx, position: local_id.checked_sub(base).ok_or(())? },
-            };
-            let mut xs = Vec::new();
-            let mut ys = Vec::new();
-            for frame in meter.each(&keyed.frames) {
-                let (x, y) = pick(frame);
-                let interp = interpolation(frame.curve);
-                xs.push((frame.at, V::Double(stored(x)), interp.clone()));
-                ys.push((frame.at, V::Double(stored(y)), interp));
+        let origin_separated = moved.separate_origin || keyed.keys_origin;
+        let translate_base = if origin_separated { (0.0, 0.0) } else { moved.at };
+        for clock_entry in meter.each(&keyed.clocks) {
+            if clock_entry.exit {
+                continue;
             }
-            tracks.push(Track {
-                element,
-                object: aimed,
-                key: x_key,
-                keys: xs,
-                own: (!keyed.infinite).then(|| V::Double(stored(rest.0))),
-            });
-            tracks.push(Track {
-                element,
-                object: aimed,
-                key: y_key,
-                keys: ys,
-                own: (!keyed.infinite).then(|| V::Double(stored(rest.1))),
-            });
-            Ok(())
-        };
-        if let Some(above) = nodes.above {
-            let rest = moved.above.first().map_or((0.0, 0.0), |node| (node.x, node.y));
-            if push_xy(above, rest, |frame| frame.above).is_err() {
+            let puts_back = !clock_entry.infinite && clock_entry.state.is_none();
+            let mut tracks = Vec::new();
+            let mut push_xy = |local_id: u32, rest: (f64, f64), pick: &dyn Fn(&OriginKey) -> (f64, f64)| -> Result<(), ()> {
+                let aimed = match made {
+                    None => Aimed::Record(local_id),
+                    Some((made_idx, _, base)) => Aimed::Made { made: made_idx, position: local_id.checked_sub(base).ok_or(())? },
+                };
+                let mut xs = Vec::new();
+                let mut ys = Vec::new();
+                for frame in meter.each(&clock_entry.frames) {
+                    let (x, y) = pick(frame);
+                    let interp = interpolation(frame.curve);
+                    xs.push((frame.at, V::Double(stored(x)), interp.clone()));
+                    ys.push((frame.at, V::Double(stored(y)), interp));
+                }
+                tracks.push(Track {
+                    element,
+                    object: aimed,
+                    key: x_key,
+                    keys: xs,
+                    own: puts_back.then(|| V::Double(stored(rest.0))),
+                });
+                tracks.push(Track {
+                    element,
+                    object: aimed,
+                    key: y_key,
+                    keys: ys,
+                    own: puts_back.then(|| V::Double(stored(rest.1))),
+                });
+                Ok(())
+            };
+            if let Some(above) = nodes.above {
+                let rest = moved.above.first().map_or((0.0, 0.0), |node| (node.x, node.y));
+                if push_xy(above, rest, &|frame| frame.above).is_err() {
+                    return Err(self.fault("a keyed origin node outside its made svg"));
+                }
+            }
+            if let Some(origin) = nodes.origin
+                && push_xy(origin, keyed.rest_origin, &|frame| frame.origin).is_err()
+            {
                 return Err(self.fault("a keyed origin node outside its made svg"));
             }
+            if let Some(inverse) = nodes.inverse
+                && push_xy(inverse, (0.0, 0.0), &|frame| frame.inverse).is_err()
+            {
+                return Err(self.fault("a keyed origin node outside its made svg"));
+            }
+            if keyed.keys_translate_rest
+                && !clock_entry.keys_own_translate
+                && let Some(node) = part_node
+            {
+                let rest = (translate_base.0 + moved.translate.0, translate_base.1 + moved.translate.1);
+                if push_xy(node, rest, &|frame| (translate_base.0 + frame.translate.0, translate_base.1 + frame.translate.1)).is_err() {
+                    return Err(self.fault("a keyed origin translate node outside its made svg"));
+                }
+            }
+            if tracks.is_empty() {
+                continue;
+            }
+            board.motions.push(Motion {
+                clock: clock_entry.clock,
+                joined: true,
+                authored_block: None,
+                duration: 0.0,
+                delay: 0.0,
+                infinite: clock_entry.infinite,
+                alternate: false,
+                work: None,
+                fps: 1000.0,
+                speed: 1.0,
+                quantize: false,
+                tracks,
+                haptics: Vec::new(),
+                haptic_owner: None,
+                ends: None,
+                cue: None,
+                state: clock_entry.state,
+                follow: None,
+                made_arm: None,
+                made_player: false,
+            });
         }
-        if let Some(origin) = nodes.origin
-            && push_xy(origin, keyed.rest_origin, |frame| frame.origin).is_err()
-        {
-            return Err(self.fault("a keyed origin node outside its made svg"));
+        Ok(())
+    }
+
+    /// Exit-animation joins on inner parts of a command-made `svg` (including
+    /// any exit `KeyedOrigin` tracks for morphed `d` inside `fill-box` groups).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn parts_exit_made(
+        &mut self,
+        keys: &Keys,
+        viewed: &Viewed<'p>,
+        svg: &'p Svg,
+        records: &PartRecords,
+        made: usize,
+        base: u32,
+        current: Option<u32>,
+        inherits: Inherits<'_>,
+        exit_joined: &mut Vec<(usize, Vec<MadeExitTrack>)>,
+    ) -> Gen {
+        let (x_key, y_key) = (keys.get("NodeBase::xPropertyKey"), keys.get("NodeBase::yPropertyKey"));
+        let mut waiting: Vec<&'p ElementDecl> = self.m().each(svg.parts.iter().rev()).collect();
+        while let Some(part) = waiting.pop() {
+            let Some(drawn) = &part.part else { continue };
+            waiting.extend(self.m().each(drawn.parts.iter().rev()));
+            if let Some(moved) = &drawn.moved
+                && let Some(keyed) = &moved.keyed_origin
+            {
+                let nodes = records.origins.get(&part.span).copied().unwrap_or_default();
+                let part_node = records.nodes.get(&part.span).copied();
+                let origin_separated = moved.separate_origin || keyed.keys_origin;
+                let translate_base = if origin_separated { (0.0, 0.0) } else { moved.at };
+                for clock_entry in self.m().each(&keyed.clocks) {
+                    if !clock_entry.exit {
+                        continue;
+                    }
+                    let mut tracks = Vec::new();
+                    let mut push_xy = |local_id: u32, rest: (f64, f64), pick: &dyn Fn(&OriginKey) -> (f64, f64)| -> Result<(), ()> {
+                        let position = local_id.checked_sub(base).ok_or(())?;
+                        let mut xs = Vec::new();
+                        let mut ys = Vec::new();
+                        for frame in self.m().each(&clock_entry.frames) {
+                            let (x, y) = pick(frame);
+                            let interp = interpolation(frame.curve);
+                            xs.push((frame.at, V::Double(stored(x)), interp.clone()));
+                            ys.push((frame.at, V::Double(stored(y)), interp));
+                        }
+                        tracks.push(MadeExitTrack { position, key: x_key, keys: xs, resting: Some(V::Double(stored(rest.0))) });
+                        tracks.push(MadeExitTrack { position, key: y_key, keys: ys, resting: Some(V::Double(stored(rest.1))) });
+                        Ok(())
+                    };
+                    if let Some(above) = nodes.above {
+                        let rest = moved.above.first().map_or((0.0, 0.0), |node| (node.x, node.y));
+                        if push_xy(above, rest, &|frame| frame.above).is_err() {
+                            return Err(self.fault("a keyed exit origin node outside its made svg"));
+                        }
+                    }
+                    if let Some(origin) = nodes.origin
+                        && push_xy(origin, keyed.rest_origin, &|frame| frame.origin).is_err()
+                    {
+                        return Err(self.fault("a keyed exit origin node outside its made svg"));
+                    }
+                    if let Some(inverse) = nodes.inverse
+                        && push_xy(inverse, (0.0, 0.0), &|frame| frame.inverse).is_err()
+                    {
+                        return Err(self.fault("a keyed exit origin node outside its made svg"));
+                    }
+                    if keyed.keys_translate_rest
+                        && !clock_entry.keys_own_translate
+                        && let Some(node) = part_node
+                    {
+                        let rest = (translate_base.0 + moved.translate.0, translate_base.1 + moved.translate.1);
+                        if push_xy(node, rest, &|frame| (translate_base.0 + frame.translate.0, translate_base.1 + frame.translate.1)).is_err() {
+                            return Err(self.fault("a keyed exit origin translate node outside its made svg"));
+                        }
+                    }
+                    if !tracks.is_empty() {
+                        exit_joined.push((clock_entry.clock, tracks));
+                    }
+                }
+            }
+            if part.exit_joins.is_empty() {
+                continue;
+            }
+            let Some(node) = records.nodes.get(&part.span).copied() else {
+                return Err(self.fault("a part with an exit animation and no node"));
+            };
+            for animation in self.m().each(&part.exit_joins) {
+                let Some(block) = self.program.keyframes.get(animation.keyframes) else {
+                    return Err(self.fault("an exit animation of no `keyframes` block"));
+                };
+                let tracks = self.part_tracks(keys, viewed, part, animation, block, Some((drawn, node)), &drawn.keyed, records, current, inherits, Some((made, None, base)))?;
+                let mut exit_tracks = Vec::with_capacity(tracks.len());
+                for track in self.m().each(tracks) {
+                    let Aimed::Made { position, .. } = track.object else {
+                        return Err(self.fault("a part exit track targeting outside its made svg"));
+                    };
+                    exit_tracks.push(MadeExitTrack { position, key: track.key, keys: track.keys, resting: track.own });
+                }
+                if !exit_tracks.is_empty() {
+                    exit_joined.push((animation.clock, exit_tracks));
+                }
+            }
         }
-        if let Some(inverse) = nodes.inverse
-            && push_xy(inverse, (0.0, 0.0), |frame| frame.inverse).is_err()
-        {
-            return Err(self.fault("a keyed origin node outside its made svg"));
-        }
-        if tracks.is_empty() {
-            return Ok(());
-        }
-        board.motions.push(Motion {
-            clock: keyed.clock,
-            joined: true,
-            authored_block: None,
-            duration: 0.0,
-            delay: 0.0,
-            infinite: keyed.infinite,
-            alternate: false,
-            work: None,
-            fps: 1000.0,
-            speed: 1.0,
-            quantize: false,
-            tracks,
-            haptics: Vec::new(),
-            haptic_owner: None,
-            ends: None,
-            cue: None,
-            state: None,
-            follow: None,
-            made_arm: None,
-            made_player: false,
-        });
         Ok(())
     }
 
@@ -2564,6 +2730,74 @@ impl<'p> Emit<'p> {
         let Some(block) = program.keyframes.get(animation.keyframes) else {
             return Err(self.fault("an animation of no `keyframes` block"));
         };
+        let frames = animation.frames(block);
+        let duration = frames.duration;
+        let tracks = self.part_tracks(keys, viewed, element, animation, block, part, paints, records, current, inherits, made)?;
+        let haptics = if !joined && part.is_some() { haptic_beats(self.m(), animation, block) } else { Vec::new() };
+        if part.is_none() && joined && tracks.is_empty() && ends.is_none() && cue.is_none() && haptics.is_empty() {
+            return Ok(());
+        }
+        let follow = (!joined).then_some(animation.follow.as_ref()).flatten().map(|follow| FollowLink {
+            source: follow.source,
+            axis: follow.axis,
+            unit: follow.unit,
+            range_start: follow.range_start,
+            range_end: follow.range_end,
+            record: None,
+        });
+        let (made_arm, made_player) = match made {
+            Some((_, arm, _)) => ((!joined).then_some(arm).flatten(), !joined),
+            None => (None, false),
+        };
+        let haptic_owner = if !haptics.is_empty() {
+            part.and_then(|(_, node)| match made {
+                Some((made_idx, _, base)) => node.checked_sub(base).map(|position| Aimed::Made { made: made_idx, position }),
+                None => Some(Aimed::Record(node)),
+            })
+        } else {
+            None
+        };
+        board.motions.push(Motion {
+            clock: animation.clock,
+            joined,
+            authored_block: (!joined && part.is_some()).then(|| block.name.text.clone()),
+            duration,
+            delay: frames.delay,
+            infinite: animation.infinite,
+            alternate: animation.alternate,
+            work: frames.work,
+            fps: frames.fps,
+            speed: frames.speed,
+            quantize: block.quantize,
+            tracks,
+            haptics,
+            haptic_owner,
+            ends,
+            cue,
+            state: animation.state,
+            follow,
+            made_arm,
+            made_player,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn part_tracks(
+        &mut self,
+        keys: &Keys,
+        viewed: &Viewed<'p>,
+        element: &'p ElementDecl,
+        animation: &'p Animation,
+        block: &'p KeyframesDecl,
+        part: Option<(&'p SvgPart, u32)>,
+        paints: &'p [KeyedPaint],
+        records: &PartRecords,
+        current: Option<u32>,
+        inherits: Inherits<'_>,
+        made: Option<(usize, Option<ArmId>, u32)>,
+    ) -> Result<Vec<Track<'p>>, Stop> {
+        let program = self.program;
         let meter = self.m();
         let tag = element.tag.text.as_str();
         let end = block.length().unwrap_or(100.0);
@@ -2616,7 +2850,7 @@ impl<'p> Emit<'p> {
                                 };
                                 let Some(value) = value else {
                                     if self.stopped() {
-                                        return Ok(());
+                                        return Ok(Vec::new());
                                     }
                                     return Err(self.fault("a part's frame value that is not worked out"));
                                 };
@@ -2641,14 +2875,18 @@ impl<'p> Emit<'p> {
                     let Some(property) = look::property(name) else {
                         return Err(self.fault("a part's move the look does not hold"));
                     };
-                    let origin_separated = moved.keyed_origin.as_ref().is_some_and(|keyed| keyed.keys_origin);
+                    let origin_separated = moved.separate_origin || moved.keyed_origin.as_ref().is_some_and(|keyed| keyed.keys_origin);
                     let from = if name == "translate" && !origin_separated { [moved.at.0, moved.at.1] } else { [0.0, 0.0] };
                     let rests = match name {
                         "rotate" => vec![moved.rotate.to_radians()],
                         "scale" => vec![moved.scale.0, moved.scale.1],
                         _ => vec![from[0] + moved.translate.0, from[1] + moved.translate.1],
                     };
-                    let same_clock_origin = moved.keyed_origin.as_ref().filter(|keyed| keyed.clock == animation.clock);
+                    let same_clock_origin = moved.keyed_origin.as_ref().and_then(|keyed| {
+                        meter
+                            .each(&keyed.clocks)
+                            .find(|c| c.clock == animation.clock && c.state == animation.state && c.exit == animation.exit)
+                    });
                     for (nth, aim) in meter.each(property.aims.iter().enumerate()) {
                         let (Some(rest), Some(from)) = (rests.get(nth).copied(), from.get(nth).copied()) else {
                             return Err(self.fault("a part's move with an aim it does not rest at"));
@@ -2664,7 +2902,7 @@ impl<'p> Emit<'p> {
                                     };
                                     let Some(value) = value else {
                                         if self.stopped() {
-                                            return Ok(());
+                                            return Ok(Vec::new());
                                         }
                                         return Err(self.fault("a part's move that is not worked out"));
                                     };
@@ -2709,7 +2947,7 @@ impl<'p> Emit<'p> {
                         };
                         let Some((dash, gap)) = ids.dashes else {
                             if self.stopped() {
-                                return Ok(());
+                                return Ok(Vec::new());
                             }
                             return Err(self.fault("a keyed dash's stroke with no dash object"));
                         };
@@ -2804,7 +3042,7 @@ impl<'p> Emit<'p> {
                         let Some((resting, rests_none)) = drawn(target.rest) else {
                             // Refused where the plan is written.
                             if self.stopped() {
-                                return Ok(());
+                                return Ok(Vec::new());
                             }
                             return Err(self.fault("a keyed paint that rests at no color"));
                         };
@@ -2817,7 +3055,7 @@ impl<'p> Emit<'p> {
                                     let walked = meter.each(&paint.values).position(|one| one == value).and_then(|nth| target.keyed.get(nth));
                                     match walked.copied().and_then(drawn) {
                                         Some(drawn) => drawn,
-                                        None if self.stopped() => return Ok(()),
+                                        None if self.stopped() => return Ok(Vec::new()),
                                         None => return Err(self.fault("a keyed paint of no color")),
                                     }
                                 }
@@ -2865,7 +3103,7 @@ impl<'p> Emit<'p> {
                     }
                     let handled = |vertex: &SymbolVertex| vertex.in_distance.abs() > f64::EPSILON || vertex.out_distance.abs() > f64::EPSILON;
                     for (nth, resting) in meter.each(rest.iter().enumerate()) {
-                        let curved = handled(resting) || meter.each(&frames).any(|(_, vertices, _)| vertices.get(nth).is_some_and(handled));
+                        let curved = handled(resting) || meter.each(&walked).any(|vertices| vertices.get(nth).is_some_and(handled));
                         let mut numbers: Vec<(&str, f64, Vec<f64>)> = Vec::new();
                         let along = |pick: fn(&SymbolVertex) -> f64| -> Vec<f64> { meter.each(&frames).map(|(_, vertices, _)| vertices.get(nth).map_or(0.0, pick)).collect() };
                         numbers.push(("VertexBase::xPropertyKey", resting.x, along(|vertex| vertex.x)));
@@ -2907,54 +3145,11 @@ impl<'p> Emit<'p> {
                     Some(kind) => bounded(meter, kind, played),
                     None => meter.each(played).map(|(at, value, curve)| (at, value, interpolation(curve))).collect(),
                 };
-                let own = animation.puts_back().then_some(resting);
+                let own = (animation.puts_back() || animation.exit).then_some(resting);
                 tracks.push(Track { element, object: aimed, key, keys, own });
             }
         }
-        let follow = (!joined).then(|| animation.follow.as_ref()).flatten().map(|follow| FollowLink {
-            source: follow.source,
-            axis: follow.axis,
-            unit: follow.unit,
-            range_start: follow.range_start,
-            range_end: follow.range_end,
-            record: None,
-        });
-        let (made_arm, made_player) = match made {
-            Some((_, arm, _)) => ((!joined).then_some(arm).flatten(), !joined),
-            None => (None, false),
-        };
-        let haptics = if !joined && part.is_some() { haptic_beats(self.m(), animation, block) } else { Vec::new() };
-        let haptic_owner = if !haptics.is_empty() {
-            part.and_then(|(_, node)| match made {
-                Some((made_idx, _, base)) => node.checked_sub(base).map(|position| Aimed::Made { made: made_idx, position }),
-                None => Some(Aimed::Record(node)),
-            })
-        } else {
-            None
-        };
-        board.motions.push(Motion {
-            clock: animation.clock,
-            joined,
-            authored_block: (!joined && part.is_some()).then(|| block.name.text.clone()),
-            duration,
-            delay: frames.delay,
-            infinite: animation.infinite,
-            alternate: animation.alternate,
-            work: frames.work,
-            fps: frames.fps,
-            speed: frames.speed,
-            quantize: block.quantize,
-            tracks,
-            haptics,
-            haptic_owner,
-            ends,
-            cue,
-            state: animation.state,
-            follow,
-            made_arm,
-            made_player,
-        });
-        Ok(())
+        Ok(tracks)
     }
 
     /// The event each animation with `animationend=` fires when it ends,

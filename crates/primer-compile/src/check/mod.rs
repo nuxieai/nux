@@ -2576,6 +2576,12 @@ pub(crate) struct Checker<'a> {
     /// Host-tag attributes of type `element-id` waiting for every route's
     /// view to be checked ([`Checker::check_host_element_ids`]).
     pending_host_targets: Vec<tags::PendingElementId<'a>>,
+    /// Inline `svg` drawings whose box sizing succeeded during `views()`,
+    /// deferred until after `animators()` and `headings()` so outer
+    /// animations and component `animator` states can target inner parts
+    /// before walking shapes, transforms, paints, and morphed paths
+    /// ([`Checker::finalize_svgs`]).
+    pending_svgs: Vec<svg::PendingSvg<'a>>,
     /// The tag of the element whose lines a view is being read beneath,
     /// none at the top of a view: where a library's tag stands.
     view_holder: Option<&'a str>,
@@ -3172,6 +3178,7 @@ impl<'a> Checker<'a> {
             holder_branch_depth: 0,
             placed_host_ids: Vec::new(),
             pending_host_targets: Vec::new(),
+            pending_svgs: Vec::new(),
             view_holder: None,
             view_parents: Vec::new(),
             view_steps: Vec::new(),

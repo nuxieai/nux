@@ -19,7 +19,7 @@
 //! runs (`svg.not_written_out`). The `svg`'s box is sized as a `symbol`'s
 //! is ([`Checker::drawing_sized`], `svg.size`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rive_compiler_svg::{ComputedStroke, SvgElement, SvgLayer, SvgRefusal, SvgUnsupported, VectorContour, WalkOptions, path_data_error, walk_editable_svg_with};
 
@@ -33,8 +33,9 @@ use super::scope::Site;
 use super::symbol::{Sizing, spelled};
 use super::view::{Named, node_word};
 use crate::checked::{
-    Animation, AttributeDecl, AttributeFrom, Curve, DashPattern, ElementDecl, FaceDecl, KeyValue, KeyedOrigin, KeyedPaint, KeyedShape, KeyframesDecl, NodeMove, OriginKey, PaintTarget, PartPaint,
-    PartValue, Press, ShapeDash, ShapePaint, StyleLines, Svg, SvgFade, SvgFit, SvgMoved, SvgPart, SvgPlaced, SymbolContour, SymbolPaint, SymbolShape, SymbolStroke, SymbolTrim,
+    Animation, AttributeDecl, AttributeFrom, Curve, DashPattern, ElementDecl, FaceDecl, KeyValue, KeyedOrigin, KeyedOriginClock, KeyedPaint, KeyedShape, KeyframesDecl, NodeMove, OriginKey,
+    PaintTarget, PartPaint, PartValue, Press, ShapeDash, ShapePaint, StyleLines, Svg, SvgFade, SvgFit, SvgMoved, SvgPart, SvgPlaced, SymbolContour, SymbolPaint, SymbolShape, SymbolStroke,
+    SymbolTrim, ViewNode,
 };
 use crate::drawing::symbol_shape;
 use crate::refusals::{self as ids, Edit, Raised, Remedy, Written};
@@ -44,6 +45,18 @@ use crate::words;
 /// The color a drawing is read in: each paint left to the current color is
 /// marked so, and keeps its own opacity in its color.
 const READ_IN: u32 = 0xff00_0000;
+
+/// An `svg` whose box sizing succeeded during `views()`, waiting until after
+/// `animators()` and `headings()` so outer animations and `animator` states
+/// can join its parts before the drawing is walked into shapes, moved nodes,
+/// keyed paints, and morphed paths ([`Checker::finalize_svgs`]).
+pub(super) struct PendingSvg<'a> {
+    component: usize,
+    file: usize,
+    span: Span,
+    read: SvgRead<'a>,
+    view_box: (f64, f64, f64, f64),
+}
 
 /// What an `svg` writes of its drawing, read before its box is sized: its
 /// `viewBox` and `preserveAspectRatio`, the paint it passes to its parts,
@@ -103,10 +116,13 @@ struct ReadPart<'a> {
     animationcue: Option<Press>,
     /// Each property its animation keys, and each animation it joins.
     keyed: Vec<String>,
-    /// The animations of the `svg` and the parts above it whose blocks
-    /// name it in a heading ([`Checker::part_joins`]), as
+    /// The animations of the `svg`, the parts above it, outer elements, or
+    /// the component's `animator` whose blocks name it in a heading, as
     /// [`ElementDecl::joins`].
     joins: Vec<Animation>,
+    /// Exit animations whose blocks name it in a heading, as
+    /// [`ElementDecl::exit_joins`].
+    exit_joins: Vec<Animation>,
     /// Whether this static `fill-box` group holds a keyed-`d` `path` beside
     /// another shape (or a second keyed-`d` `path`), so it takes its own
     /// moved node and `keyed_origin` wrapper nodes (UNIV-8097).
@@ -495,15 +511,15 @@ impl<'a> Checker<'a> {
         read
     }
 
-    /// The drawing `read` of `element`, an `svg` in `file`, in its box,
-    /// sized by `attributes` as placed ([`Self::drawing_sized`] when fixed
-    /// points, or runtime `ViewBoxFit` when responsive with a `viewBox` /
-    /// implicit box): none when any of it is refused.
-    /// `keyed` is each property the `svg`'s own animation keys: its paint
-    /// among them passes to its parts ([`Svg::keyed`]).
-    pub(super) fn svg_decl(&mut self, file: usize, element: &'a syn::Element, mut read: SvgRead<'a>, attributes: &[AttributeDecl], keyed: (Option<&Animation>, &[String])) -> Option<Svg> {
-        self.part_joins(file, &mut read, keyed.0);
-        self.mark_fill_box_groups(&mut read);
+    /// The drawing `read` of `element`, an `svg` in `component`'s view in
+    /// `file`, in its box, sized by `attributes` as placed
+    /// ([`Self::drawing_sized`] when fixed points, or runtime `ViewBoxFit`
+    /// when responsive with a `viewBox` / implicit box): none when any of it
+    /// is refused. The drawing's parts are returned as a skeleton tree here
+    /// and walked into shapes, moved nodes, keyed paints, and morphed paths
+    /// in [`Self::finalize_svgs`] once `animators()` and `headings()` have
+    /// joined every animation targeting its parts.
+    pub(super) fn svg_decl(&mut self, component: usize, file: usize, element: &'a syn::Element, read: SvgRead<'a>, attributes: &[AttributeDecl]) -> Option<Svg> {
         let view = read.view_box.ok()?;
         let mut has_width = false;
         let mut has_height = false;
@@ -577,7 +593,7 @@ impl<'a> Checker<'a> {
         let has_sizing_attr = has_width || has_height || has_flex_size || has_min_size;
         let can_static_box = all_sides_fixed && all_held_pad_border_fixed;
         let is_static_fixed = can_static_box && !has_flex_size && !has_aspect_ratio;
-        match view {
+        let (placed, view_box, responsive, has_ar, size, least, written) = match view {
             None => {
                 // Without an explicit `viewBox`, the drawing's coordinate space is
                 // its CSS content box (compile-time fixed points, padding, border,
@@ -606,19 +622,7 @@ impl<'a> Checker<'a> {
                 }
                 let view_box = (0.0, 0.0, fitted.size.0, fitted.size.1);
                 let placed = self.svg_placed(file, element, &read, view_box, fitted.size)?;
-                let (parts, keyed) = self.svg_drawn(file, &read, view_box, keyed)?;
-                Some(Svg {
-                    placed,
-                    view_box,
-                    fit: read.fit,
-                    responsive: false,
-                    has_aspect_ratio: false,
-                    size: fitted.size,
-                    least: fitted.least,
-                    written: fitted.written,
-                    parts,
-                    keyed,
-                })
+                (placed, view_box, false, false, fitted.size, fitted.least, fitted.written)
             }
             Some(view_box @ (_, _, vw, vh)) => {
                 if !has_sizing_attr {
@@ -636,37 +640,288 @@ impl<'a> Checker<'a> {
                         return None;
                     }
                     let placed = self.svg_placed(file, element, &read, view_box, fitted.size)?;
-                    let (parts, keyed) = self.svg_drawn(file, &read, view_box, keyed)?;
-                    return Some(Svg {
-                        placed,
-                        view_box,
-                        fit: read.fit,
-                        responsive: false,
-                        has_aspect_ratio: false,
-                        size: fitted.size,
-                        least: fitted.least,
-                        written: fitted.written,
-                        parts,
-                        keyed,
-                    });
+                    (placed, view_box, false, false, fitted.size, fitted.least, fitted.written)
+                } else {
+                    if !read.whole || vw <= 0.0 || vh <= 0.0 {
+                        return None;
+                    }
+                    let placed = SvgPlaced { x: 0.0, y: 0.0, scale_x: 1.0, scale_y: 1.0 };
+                    (placed, view_box, true, has_aspect_ratio, (vw, vh), (None, None), (has_width, has_height))
                 }
-                if !read.whole || vw <= 0.0 || vh <= 0.0 {
-                    return None;
+            }
+        };
+        let fit = read.fit;
+        let parts = self.svg_skeleton_parts(&read);
+        self.pending_svgs.push(PendingSvg { component, file, span: element.span, read, view_box });
+        Some(Svg {
+            placed,
+            view_box,
+            fit,
+            responsive,
+            has_aspect_ratio: has_ar,
+            size,
+            least,
+            written,
+            parts,
+            keyed: Vec::new(),
+        })
+    }
+
+    /// Skeleton `ElementDecl` hierarchy for `read`'s parts so `scroll_timelines`,
+    /// `places`, and `headings` see every part's `id`, `animation`, and position
+    /// before [`Self::finalize_svgs`] walks the drawing.
+    fn svg_skeleton_parts(&self, read: &SvgRead<'a>) -> Vec<ElementDecl> {
+        // unmetered: each part once, charged as it was read
+        read.roots.iter().filter_map(|&root| self.skeleton_part(read, root)).collect()
+    }
+
+    fn skeleton_part(&self, read: &SvgRead<'a>, at: usize) -> Option<ElementDecl> {
+        let part = read.parts.get(at)?;
+        self.meter.charge(1);
+        // unmetered: each part once
+        let parts = part.children.iter().filter_map(|&child| self.skeleton_part(read, child)).collect();
+        let drawn = SvgPart {
+            opacity: part.opacity.as_ref().map_or(1.0, |(faded, _, _)| *faded),
+            faded: None,
+            shapes: Vec::new(),
+            parts,
+            moved: None,
+            keyed: Vec::new(),
+            shaped: None,
+            frame: IDENTITY,
+        };
+        Some(ElementDecl {
+            span: part.element.span,
+            tag: part.element.tag.clone(),
+            id: part.id.clone(),
+            shared_element: None,
+            content: None,
+            attributes: Vec::new(),
+            class: None,
+            disabled: None,
+            press: None,
+            swiperight: None,
+            swipeleft: None,
+            swipeup: None,
+            swipedown: None,
+            swipe_mode: crate::checked::SwipeMode::Tug,
+            swipe_threshold: None,
+            drag_cross_axis: None,
+            scroll_axis: crate::checked::ScrollAxis::Y,
+            scroll: None,
+            input: None,
+            toggle: None,
+            slider: None,
+            select: None,
+            option: None,
+            progress: None,
+            appearance: None,
+            scheme: None,
+            status_bar: None,
+            home_bar: None,
+            picture: None,
+            picture_placeholder: false,
+            picture_choices: None,
+            runtime_picture: None,
+            video: None,
+            canvas: None,
+            shader: None,
+            shader_effects: Vec::new(),
+            shader_paint: None,
+            model3d: None,
+            scene3d: None,
+            symbol: None,
+            svg: None,
+            part: Some(drawn),
+            face: FaceDecl::Platform { italic: false },
+            face_from: Vec::new(),
+            animation: part.animation.clone(),
+            enter_animation: None,
+            exit_animation: None,
+            animationend: part.animationend.clone(),
+            animationcue: part.animationcue.clone(),
+            transitionend: None,
+            scroll_timeline: None,
+            drag_timeline: None,
+            roles: 0,
+            run: false,
+            joins: Vec::new(),
+            exit_joins: Vec::new(),
+            graphics_keys: Vec::new(),
+            children: Vec::new(),
+            tags: Vec::new(),
+            app: None,
+        })
+    }
+
+    /// Walks every deferred `svg` drawing once `animators()` and `headings()`
+    /// have joined all animations targeting its `<svg>` element and inner parts.
+    pub(super) fn finalize_svgs(&mut self) {
+        let pending = std::mem::take(&mut self.pending_svgs);
+        if pending.is_empty() {
+            return;
+        }
+        // Group pending SVGs by component (preserving source order) so each
+        // component's view is walked at most twice in O(view) linear time.
+        let mut by_component: Vec<(usize, Vec<PendingSvg<'a>>)> = Vec::new();
+        let mut comp_to_group: HashMap<usize, usize> = HashMap::new();
+        for item in self.meter.each(pending) {
+            if let Some(&group_idx) = comp_to_group.get(&item.component)
+                && let Some((_, list)) = by_component.get_mut(group_idx)
+            {
+                list.push(item);
+            } else {
+                let group_idx = by_component.len();
+                comp_to_group.insert(item.component, group_idx);
+                by_component.push((item.component, vec![item]));
+            }
+        }
+        for (component, mut items) in self.meter.each(by_component) {
+            let mut span_to_idx: HashMap<Span, usize> = HashMap::new();
+            for (idx, item) in self.meter.each(items.iter().enumerate()) {
+                span_to_idx.insert(item.span, idx);
+            }
+            // Pass 1: read resolved animations/joins from each skeleton `<svg>`
+            // and its parts back into `items[idx].read`.
+            let mut svg_anims_all: Vec<Vec<Animation>> = vec![Vec::new(); items.len()]; // unmetered: one slot per pending svg
+            if let Some(info) = self.components.get(component) {
+                let mut stack: Vec<&ViewNode> = info.view.iter().rev().collect(); // unmetered: charged as popped
+                while let Some(node) = stack.pop() {
+                    self.meter.charge(1);
+                    match node {
+                        ViewNode::Element(el) => {
+                            if let Some(&idx) = span_to_idx.get(&el.span)
+                                && let Some(svg) = &el.svg
+                                && let Some(item) = items.get_mut(idx)
+                            {
+                                let mut svg_anims = Vec::new();
+                                if let Some(a) = &el.animation {
+                                    svg_anims.push(a.clone());
+                                }
+                                if let Some(a) = &el.enter_animation {
+                                    svg_anims.push(a.clone());
+                                }
+                                svg_anims.extend(self.meter.each(&el.joins).cloned());
+                                if let Some(a) = &el.exit_animation {
+                                    svg_anims.push(a.clone());
+                                }
+                                svg_anims.extend(self.meter.each(&el.exit_joins).cloned());
+                                if let Some(slot) = svg_anims_all.get_mut(idx) {
+                                    *slot = svg_anims;
+                                }
+                                sync_part_animations(&svg.parts, &item.read.roots, &mut item.read.parts, self.meter);
+                            }
+                            for child in self.meter.each(el.children.iter().rev()) {
+                                stack.push(child);
+                            }
+                        }
+                        ViewNode::If { then, otherwise, .. } => {
+                            if let Some(otherwise) = otherwise {
+                                stack.push(otherwise);
+                            }
+                            stack.push(then);
+                        }
+                        ViewNode::Match { cases, .. } => {
+                            for case in self.meter.each(cases.iter().rev()) {
+                                stack.push(&case.shows);
+                            }
+                        }
+                        ViewNode::Use(used) => {
+                            for child in self.meter.each(used.children.iter().rev()) {
+                                stack.push(child);
+                            }
+                        }
+                        ViewNode::For(row) => {
+                            let children = if row.inline { &row.body } else { &row.row.children };
+                            for child in self.meter.each(children.iter().rev()) {
+                                stack.push(child);
+                            }
+                        }
+                        ViewNode::Children { .. } => {}
+                    }
                 }
-                let placed = SvgPlaced { x: 0.0, y: 0.0, scale_x: 1.0, scale_y: 1.0 };
-                let (parts, keyed) = self.svg_drawn(file, &read, view_box, keyed)?;
-                Some(Svg {
-                    placed,
-                    view_box,
-                    fit: read.fit,
-                    responsive: true,
-                    has_aspect_ratio,
-                    size: (vw, vh),
-                    least: (None, None),
-                    written: (has_width, has_height),
-                    parts,
-                    keyed,
-                })
+            }
+            // Pass 2: recompute `part.keyed`, mark `fill-box` groups, and walk
+            // each drawing into finalized `(parts, svg_keyed)`.
+            self.meter.charge(items.len());
+            let mut results: Vec<Option<(Vec<ElementDecl>, Vec<KeyedPaint>)>> = Vec::with_capacity(items.len()); // unmetered: charged above
+            for (idx, item) in self.meter.each(items.iter_mut().enumerate()) {
+                for at in self.meter.each(0..item.read.parts.len()) {
+                    let anims: Vec<Animation> = item
+                        .read
+                        .parts
+                        .get(at)
+                        .map(|part| part.animation.iter().chain(&part.joins).chain(&part.exit_joins).cloned().collect()) // unmetered: charged as joined
+                        .unwrap_or_default();
+                    let mut keyed = Vec::new();
+                    for anim in self.meter.each(&anims) {
+                        for prop in self.meter.each(self.keyed_properties(anim)) {
+                            if !keyed.contains(&prop) { // unmetered: few properties per part
+                                keyed.push(prop);
+                            }
+                        }
+                    }
+                    if let Some(part) = item.read.parts.get_mut(at) {
+                        part.keyed = keyed;
+                    }
+                }
+                self.mark_fill_box_groups(&mut item.read);
+                let svg_anims = svg_anims_all.get(idx).map_or(&[][..], Vec::as_slice);
+                let drawn = self.svg_drawn(item.file, &item.read, item.view_box, svg_anims);
+                results.push(drawn);
+            }
+            // Pass 3: write finalized `(parts, svg_keyed)` back into each `<svg>`
+            // in `info.view` (or clear `el.svg` if the walk refused it).
+            if let Some(info) = self.components.get_mut(component) {
+                let mut stack: Vec<&mut ViewNode> = info.view.iter_mut().rev().collect(); // unmetered: charged as popped
+                while let Some(node) = stack.pop() {
+                    self.meter.charge(1);
+                    match node {
+                        ViewNode::Element(el) => {
+                            if let Some(&idx) = span_to_idx.get(&el.span)
+                                && let Some(slot) = results.get_mut(idx)
+                            {
+                                match slot.take() {
+                                    Some((parts, keyed)) => {
+                                        if let Some(svg) = &mut el.svg {
+                                            svg.parts = parts;
+                                            svg.keyed = keyed;
+                                        }
+                                    }
+                                    None => {
+                                        el.svg = None;
+                                    }
+                                }
+                            }
+                            for child in self.meter.each(el.children.iter_mut().rev()) {
+                                stack.push(child);
+                            }
+                        }
+                        ViewNode::If { then, otherwise, .. } => {
+                            if let Some(otherwise) = otherwise {
+                                stack.push(otherwise);
+                            }
+                            stack.push(then);
+                        }
+                        ViewNode::Match { cases, .. } => {
+                            for case in self.meter.each(cases.iter_mut().rev()) {
+                                stack.push(&mut case.shows);
+                            }
+                        }
+                        ViewNode::Use(used) => {
+                            for child in self.meter.each(used.children.iter_mut().rev()) {
+                                stack.push(child);
+                            }
+                        }
+                        ViewNode::For(row) => {
+                            let children = if row.inline { &mut row.body } else { &mut row.row.children };
+                            for child in self.meter.each(children.iter_mut().rev()) {
+                                stack.push(child);
+                            }
+                        }
+                        ViewNode::Children { .. } => {}
+                    }
+                }
             }
         }
     }
@@ -712,75 +967,6 @@ impl<'a> Checker<'a> {
                 && (other_sub > 0 || d_sub > 1)
             {
                 part.fill_box_moved = true;
-            }
-        }
-    }
-
-    /// Each heading of a block the `svg` (its animation `svg_animation`)
-    /// or a part of `read` plays that names a part beneath that player:
-    /// the part joins the player's clock, keyed by the heading's frames
-    /// (D:1970, UNIV-7858). The drawing is walked with every animation that
-    /// keys a part, so this is done as the drawing is read, before it is
-    /// walked. A heading's animation that keys what a part does not take
-    /// (`svg.part_property`), or a property another animation of the part
-    /// keys (`keyframes.heading_overlap`), is refused at its player and
-    /// keys nothing. Any other heading is the view's to resolve
-    /// ([`Checker::headings`]).
-    fn part_joins(&mut self, file: usize, read: &mut SvgRead<'a>, svg_animation: Option<&Animation>) {
-        // unmetered: each part once, charged as it was read
-        let players: Vec<(Option<usize>, Animation)> = std::iter::once((None, svg_animation.cloned()))
-            .chain(read.parts.iter().enumerate().map(|(at, part)| (Some(at), part.animation.clone()))) // unmetered: as above
-            .filter_map(|(player, animation)| animation.map(|animation| (player, animation)))
-            .collect();
-        if players.is_empty() {
-            return;
-        }
-        // Each part's `id`, read once, so a heading finds its part in one
-        // lookup; the first part of an `id` is the one a heading names.
-        let mut by_id: HashMap<String, usize> = HashMap::new();
-        for (at, part) in self.meter.each(read.parts.iter().enumerate()) {
-            if let Some(id) = &part.id {
-                by_id.entry(id.text.clone()).or_insert(at);
-            }
-        }
-        for (player, animation) in self.meter.each(players) {
-            let Some(block) = self.keyframes.get(animation.keyframes).and_then(|info| info.checked.as_ref()) else { continue };
-            // unmetered: each heading once, charged as it was checked
-            let headings: Vec<(usize, String)> = block.headings.iter().enumerate().map(|(at, heading)| (at, heading.id.text.clone())).collect();
-            for (index, id) in self.meter.each(headings) {
-                if animation.heading == Some(index) {
-                    continue;
-                }
-                let Some(&named) = by_id.get(&id) else { continue };
-                // Beneath the player: the `svg` holds every part.
-                let mut above = read.parts.get(named).and_then(|part| part.parent);
-                let mut beneath = player.is_none();
-                while let (false, Some(at)) = (beneath, above) {
-                    self.meter.charge(1);
-                    beneath = Some(at) == player;
-                    above = read.parts.get(at).and_then(|part| part.parent);
-                }
-                if !beneath {
-                    continue;
-                }
-                if !self.undefer_heading(animation.keyframes, index) {
-                    continue;
-                }
-                let joined = Animation { heading: Some(index), ..animation.clone() };
-                let Some(part) = read.parts.get(named) else { continue };
-                let tag = part.tag;
-                let (own, joins) = (part.animation.clone(), part.joins.clone());
-                if !self.animation_fits_on(file, &joined, tag, KeyedOn::Part, Some(&id)) || self.overlap_refused(file, &id, own.as_ref(), &joins, &joined) {
-                    continue;
-                }
-                let properties = self.keyed_properties(&joined);
-                let Some(part) = read.parts.get_mut(named) else { continue };
-                for property in self.meter.each(properties) {
-                    if !part.keyed.contains(&property) { // unmetered: what a part's blocks key, charged as they were read
-                        part.keyed.push(property);
-                    }
-                }
-                part.joins.push(joined);
             }
         }
     }
@@ -861,7 +1047,7 @@ impl<'a> Checker<'a> {
     /// is in its points, and no inverse of it is taken. Every other part is
     /// walked with every move above it in its points, as it rests. Each
     /// part is walked once.
-    pub(super) fn svg_drawn(&mut self, file: usize, read: &SvgRead<'a>, view_box: (f64, f64, f64, f64), (svg_animation, keyed): (Option<&Animation>, &[String])) -> Option<(Vec<ElementDecl>, Vec<KeyedPaint>)> {
+    pub(super) fn svg_drawn(&mut self, file: usize, read: &SvgRead<'a>, view_box: (f64, f64, f64, f64), svg_anims: &[Animation]) -> Option<(Vec<ElementDecl>, Vec<KeyedPaint>)> {
         if read.roots.is_empty() {
             return Some((Vec::new(), Vec::new()));
         }
@@ -890,9 +1076,28 @@ impl<'a> Checker<'a> {
                 let above = moves_above(&read.parts, &composed, at, self.meter);
                 let (nodes, offset) = decomposed(above);
                 let (translate, rotate, scale) = (own.translate, own.rotate, own.scale);
+                let at_xy = (offset.0 + own.origin.0, offset.1 + own.origin.1);
+                // When an `animator` state keys `translate` on a moved part
+                // whose origin is non-zero, keep `at_xy` on a parent origin
+                // node so the part's own `NodeBase` carries pure `translate`
+                // and multi-layer `additive=true` / blend math never adds
+                // `at_xy` twice.
+                let separate_origin = (at_xy.0 != 0.0 || at_xy.1 != 0.0)
+                    && self.meter.each(&part.joins).any(|anim| {
+                        anim.state.is_some() && self.keyed_properties(anim).iter().any(|prop| prop == words::TRANSLATE) // unmetered: charged as read
+                    });
                 frame = product(&[parent, above, translation(own.origin.0 + translate.0, own.origin.1 + translate.1), turn(rotate.to_radians()), scaling(scale.0, scale.1)]);
                 if let Some(slot) = moved.get_mut(at) {
-                    *slot = Some(SvgMoved { above: nodes, at: (offset.0 + own.origin.0, offset.1 + own.origin.1), reference: own.reference, translate, rotate, scale, keyed_origin: None });
+                    *slot = Some(SvgMoved {
+                        above: nodes,
+                        at: at_xy,
+                        reference: own.reference,
+                        translate,
+                        rotate,
+                        scale,
+                        separate_origin,
+                        keyed_origin: None,
+                    });
                 }
             }
             if let Some(slot) = frames.get_mut(at) {
@@ -905,8 +1110,10 @@ impl<'a> Checker<'a> {
         let mut svg_keyed = Vec::new();
         let mut part_keyed: Vec<Vec<KeyedPaint>> = vec![Vec::new(); count]; // unmetered: as above
         // Each shape's paint a key reaches, by the part and the paint: the
-        // element whose animation keys it, the `svg` as none.
-        let mut keyed_on: HashMap<(usize, &'static str), (Option<usize>, &Animation)> = HashMap::new();
+        // animations keying it (multiple `animator` states or normal+exit
+        // may share a shape; any other pair is refused as `svg.paint_keyed_twice`).
+        type KeyedPaintWriters<'k> = HashMap<(usize, &'static str), Vec<(Option<usize>, &'k Animation)>>;
+        let mut keyed_on: KeyedPaintWriters<'_> = HashMap::new();
         let mut twice = false;
         // Each shape's paints as written, which a held record never changes.
         let as_written = drawn.clone(); // unmetered: one slot for each part read, each charged as it was walked
@@ -914,11 +1121,11 @@ impl<'a> Checker<'a> {
         // `svg`'s, then each part's own and each it joins, a part before the
         // parts beneath it.
         let mut elements: Vec<(Option<usize>, &Animation, Vec<String>)> = Vec::new();
-        if let Some(animation) = svg_animation {
-            elements.push((None, animation, keyed.to_vec())); // unmetered: what a block keys, charged as the block was read
+        for animation in self.meter.each(svg_anims) {
+            elements.push((None, animation, self.keyed_properties(animation)));
         }
         for (at, part) in self.meter.each(read.parts.iter().enumerate()) {
-            for animation in self.meter.each(part.animation.iter().chain(&part.joins)) {
+            for animation in self.meter.each(part.animation.iter().chain(&part.joins).chain(&part.exit_joins)) {
                 elements.push((Some(at), animation, self.keyed_properties(animation)));
             }
         }
@@ -927,23 +1134,35 @@ impl<'a> Checker<'a> {
         // on it beside each walk of the other, so a key that brings in a
         // stroke, its own element's or one above or beneath it, is walked
         // with the other half it draws with.
-        let mut strokes = Vec::new();
-        let mut widths = Vec::new();
+        let mut strokes: Vec<(Option<usize>, &'static str, String)> = Vec::new();
+        let mut widths: Vec<(Option<usize>, &'static str, String)> = Vec::new();
+        let mut seen_stroke: HashSet<Option<usize>> = HashSet::new();
+        let mut seen_width: HashSet<Option<usize>> = HashSet::new();
         for &(element, animation, _) in self.meter.each(&elements) {
-            // unmetered: the values, charged as they were found
-            let stroke = self.paint_values(animation, "stroke").into_iter().filter(|value| *value != PartValue::Paint(PartPaint::None)).find_map(attribute_text);
-            // unmetered: as above
-            let width = self.paint_values(animation, "stroke-width").into_iter().filter(|value| matches!(value, PartValue::Width(width) if *width > 0.0)).find_map(attribute_text);
-            strokes.extend(stroke.map(|text| (element, "stroke", text))); // unmetered: one at most
-            widths.extend(width.map(|text| (element, "stroke-width", text))); // unmetered: one at most
+            if !seen_stroke.contains(&element) {
+                // unmetered: the values, charged as they were found
+                let stroke = self.paint_values(animation, "stroke").into_iter().filter(|value| *value != PartValue::Paint(PartPaint::None)).find_map(attribute_text);
+                if let Some(text) = stroke {
+                    seen_stroke.insert(element);
+                    strokes.push((element, "stroke", text));
+                }
+            }
+            if !seen_width.contains(&element) {
+                // unmetered: as above
+                let width = self.paint_values(animation, "stroke-width").into_iter().filter(|value| matches!(value, PartValue::Width(width) if *width > 0.0)).find_map(attribute_text);
+                if let Some(text) = width {
+                    seen_width.insert(element);
+                    widths.push((element, "stroke-width", text));
+                }
+            }
         }
         // A dash is walked beside both, so a dash keyed with the stroke it
         // dashes brought in by a key still reaches its shape, and is
         // refused there rather than dropped (`keyframes.dash_stroke_keyed`).
         let both: Vec<(Option<usize>, &'static str, String)> = strokes.iter().chain(&widths).cloned().collect(); // unmetered: two for each element at most
-        let has_dash_key = elements.iter().any(|(_, _, props)| {
-            props.iter().any(|p| matches!(p.as_str(), "stroke-dasharray" | "stroke-dashoffset" | "trim-start" | "trim-end" | "trim-offset"))
-        }); // unmetered: charged as read
+        let has_dash_key = self.meter.each(&elements).any(|(_, _, props)| {
+            self.meter.each(props).any(|p| matches!(p.as_str(), "stroke-dasharray" | "stroke-dashoffset" | "trim-start" | "trim-end" | "trim-offset"))
+        });
         let with_both = if has_dash_key && !both.is_empty() {
             let mut root_both = root.to_vec(); // unmetered: the svg's own attributes, charged as they were read
             let mut set_both = Vec::new();
@@ -960,143 +1179,199 @@ impl<'a> Checker<'a> {
         } else {
             None
         };
-        let mut has_keyed_trim = vec![false; count]; // unmetered: one slot for each part read, each charged as it was read
+        // Group paint animations by `(element, property)` in order of first
+        // appearance so multiple `animator` states (or normal + exit) on the
+        // same element merge into one `KeyedPaint` and share unique value walks.
+        let mut groups: Vec<(Option<usize>, &'static str, Vec<&Animation>)> = Vec::new();
+        let mut group_index: HashMap<(Option<usize>, &'static str), usize> = HashMap::new();
         for (element, animation, properties) in self.meter.each(&elements) {
             let (element, animation) = (*element, *animation);
-            // unmetered: what a block keys, charged as the block was read
-            for property in properties.iter() {
+            for property in self.meter.each(properties) {
                 let Some(&property) = words::PART_PAINT_KEYED.iter().find(|paint| **paint == property.as_str()) else { continue }; // unmetered: a fixed list
-                let values = self.paint_values(animation, property);
-                let dash = matches!(property, "stroke-dasharray" | "stroke-dashoffset");
-                let trim = matches!(property, "trim-start" | "trim-end" | "trim-offset");
-                let companions: &[(Option<usize>, &'static str, String)] = match property {
-                    "stroke" => &widths,
-                    "stroke-width" => &strokes,
-                    "stroke-dasharray" | "stroke-dashoffset" => &both,
-                    _ => &[],
-                };
-                // For fill, stroke and stroke-width, walk twice with two
-                // distinct marks to see which shapes the key reaches. For
-                // dashes (`stroke-dasharray` / `stroke-dashoffset`) and stroke
-                // trim (`trim-start` / `trim-end` / `trim-offset`), decide
-                // reach directly from stroked shapes without synthetic stand-in
-                // walks (UNIV-8101).
-                let mut reach = Vec::new();
-                if !dash && !trim {
-                    let marks = match property {
-                        "stroke-width" => ["0.37", "0.73"],
-                        _ => ["#010203", "#030201"],
-                    };
-                    for mark in marks { // unmetered: two walks, each charged as it was walked
-                        reach.push(self.keyed_walk(file, read, &shaped, &root, element, (property, mark.to_owned()), companions)?);
+                if let Some(&idx) = group_index.get(&(element, property))
+                    && let Some((_, _, anims)) = groups.get_mut(idx)
+                {
+                    anims.push(animation);
+                } else {
+                    let idx = groups.len();
+                    group_index.insert((element, property), idx);
+                    groups.push((element, property, vec![animation]));
+                }
+            }
+        }
+        let mut has_keyed_trim = vec![false; count]; // unmetered: one slot for each part read, each charged as it was read
+        for (element, property, anims) in self.meter.each(groups) {
+            let mut values: Vec<PartValue> = Vec::new();
+            for &animation in self.meter.each(&anims) {
+                for value in self.meter.each(self.paint_values(animation, property)) {
+                    self.meter.charge(values.len());
+                    if !values.contains(&value) { // unmetered: charged above
+                        values.push(value);
                     }
                 }
-                let mut walks = Vec::new();
-                if !trim {
-                    for value in self.meter.each(&values) {
-                        let Some(text) = attribute_text(*value) else { continue };
-                        walks.push(self.keyed_walk(file, read, &shaped, &root, element, (property, text), companions)?);
-                    }
-                }
-                // Each shape from the element down the key reaches: refused
-                // where a key above it reaches it too, and a target otherwise,
-                // whatever its values.
-                let mut shapes = Vec::new();
-                let mut said = false;
-                let mut waiting: Vec<usize> = match element {
-                    Some(at) => vec![at],
-                    None => read.roots.iter().rev().copied().collect(), // unmetered: the parts at the top, charged as they were read
+            }
+            let dash = matches!(property, "stroke-dasharray" | "stroke-dashoffset");
+            let trim = matches!(property, "trim-start" | "trim-end" | "trim-offset");
+            let companions: &[(Option<usize>, &'static str, String)] = match property {
+                "stroke" => &widths,
+                "stroke-width" => &strokes,
+                "stroke-dasharray" | "stroke-dashoffset" => &both,
+                _ => &[],
+            };
+            // For fill, stroke and stroke-width, walk twice with two
+            // distinct marks to see which shapes the key reaches. For
+            // dashes (`stroke-dasharray` / `stroke-dashoffset`) and stroke
+            // trim (`trim-start` / `trim-end` / `trim-offset`), decide
+            // reach directly from stroked shapes without synthetic stand-in
+            // walks (UNIV-8101).
+            let mut reach = Vec::new();
+            if !dash && !trim {
+                let marks = match property {
+                    "stroke-width" => ["0.37", "0.73"],
+                    _ => ["#010203", "#030201"],
                 };
-                while let Some(at) = waiting.pop() {
-                    self.meter.charge(walks.len().saturating_add(1));
-                    let Some(part) = read.parts.get(at) else { continue };
-                    waiting.extend(part.children.iter().rev()); // unmetered: each part once
-                    let stroked = |walk: &[Option<Walked>]| {
-                        walk.get(at).and_then(Option::as_ref).and_then(|walked| walked.shape.as_ref()).is_some_and(|shape| shape.stroke.is_some())
-                    };
-                    let reached = if trim {
-                        part.tag != words::SVG_GROUP && (stroked(&as_written) || with_both.as_ref().is_some_and(|walk| stroked(walk)))
-                    } else if dash {
-                        (stroked(&as_written) || with_both.as_ref().is_some_and(|walk| stroked(walk))) && inherits_dash(&read.parts, element, at, property, self.meter)
-                    } else {
-                        let marked = painted_by(&reach, at, property);
-                        marked.first() != marked.last()
-                    };
-                    if !reached {
-                        continue;
-                    }
-                    // Keyed by an animation above it too: said once for
-                    // each paint this animation keys, whatever the values.
-                    if let Some(&above) = keyed_on.get(&(at, property)) {
-                        if !said {
+                for mark in marks { // unmetered: two walks, each charged as it was walked
+                    reach.push(self.keyed_walk(file, read, &shaped, &root, element, (property, mark.to_owned()), companions)?);
+                }
+            }
+            let mut walks = Vec::new();
+            if !trim {
+                for value in self.meter.each(&values) {
+                    let Some(text) = attribute_text(*value) else { continue };
+                    walks.push(self.keyed_walk(file, read, &shaped, &root, element, (property, text), companions)?);
+                }
+            }
+            // Each shape from the element down the key reaches: refused
+            // where an incompatible key above it reaches it too, and a
+            // target otherwise, whatever its values.
+            let mut shapes = Vec::new();
+            let mut said = vec![false; anims.len()]; // unmetered: one flag per animation in group
+            let mut waiting: Vec<usize> = match element {
+                Some(at) => vec![at],
+                None => read.roots.iter().rev().copied().collect(), // unmetered: the parts at the top, charged as they were read
+            };
+            while let Some(at) = waiting.pop() {
+                self.meter.charge(walks.len().saturating_add(1));
+                let Some(part) = read.parts.get(at) else { continue };
+                waiting.extend(part.children.iter().rev()); // unmetered: each part once
+                let stroked = |walk: &[Option<Walked>]| {
+                    walk.get(at).and_then(Option::as_ref).and_then(|walked| walked.shape.as_ref()).is_some_and(|shape| shape.stroke.is_some())
+                };
+                let reached = if trim {
+                    part.tag != words::SVG_GROUP && (stroked(&as_written) || with_both.as_ref().is_some_and(|walk| stroked(walk)))
+                } else if dash {
+                    (stroked(&as_written) || with_both.as_ref().is_some_and(|walk| stroked(walk))) && inherits_dash(&read.parts, element, at, property, self.meter)
+                } else {
+                    let marked = painted_by(&reach, at, property);
+                    marked.first() != marked.last()
+                };
+                if !reached {
+                    continue;
+                }
+                // Check against every animation already keying `(at, property)`:
+                // distinct `animator` clocks (or normal + exit) may share a
+                // shape; two writers on the same clock (e.g. a group and its
+                // child in one state block) or non-animator pairs are refused.
+                let mut ok_anims: Vec<usize> = Vec::new();
+                for (anim_i, &animation) in self.meter.each(anims.iter().enumerate()) {
+                    let conflict = keyed_on.get(&(at, property)).and_then(|existing| {
+                        self.meter
+                            .each(existing)
+                            .find(|&&(_, above_anim)| {
+                                above_anim.exit == animation.exit
+                                    && (above_anim.clock == animation.clock || !(above_anim.state.is_some() && animation.state.is_some()))
+                            })
+                            .copied()
+                    });
+                    if let Some(above) = conflict {
+                        if let Some(flag) = said.get_mut(anim_i)
+                            && !*flag
+                        {
                             self.keyed_twice(file, read, (element, animation), above, property);
-                        }
-                        said = true;
-                        twice = true;
-                        continue;
-                    }
-                    keyed_on.insert((at, property), (element, animation));
-                    if trim {
-                        let rest_num = match property {
-                            "trim-start" => part.trim.map_or(0.0, |t| t.start),
-                            "trim-end" => part.trim.map_or(1.0, |t| t.end),
-                            _ => part.trim.map_or(0.0, |t| t.offset),
-                        };
-                        let rest = ShapePaint::Trim(rest_num);
-                        if let Some(flag) = has_keyed_trim.get_mut(at) {
                             *flag = true;
                         }
-                        // The trim emitter reads landed keys directly; leave `keyed` empty so we do not allocate a shapes-by-keys matrix.
-                        shapes.push(PaintTarget { part: part.element.span, shape: 0, rest, keyed: Vec::new() });
-                        continue;
+                        twice = true;
+                    } else {
+                        ok_anims.push(anim_i);
+                        keyed_on.entry((at, property)).or_default().push((element, animation));
                     }
-                    let rest = resting_paint(as_written.get(at).and_then(Option::as_ref), property);
-                    let keyed = painted_by(&walks, at, property);
-                    if matches!(property, "stroke-dasharray" | "stroke-dashoffset") {
-                        let tag = part.tag;
-                        let written = as_written.get(at).and_then(Option::as_ref).and_then(|walked| walked.shape.as_ref()).and_then(|shape| shape.stroke);
-                        // Reached only beside a key that brings the stroke
-                        // in: the dashes would key a stroke the part does
-                        // not draw as written.
-                        let Some(written) = written else {
-                            self.dash_stroke_keyed(file, read, (element, animation), property);
-                            twice = true;
-                            continue;
-                        };
-                        let cap = written.cap;
-                        let other = if property == "stroke-dasharray" { "stroke-dashoffset" } else { "stroke-dasharray" };
-                        let refused = if keyed_on.contains_key(&(at, other)) {
+                }
+                if ok_anims.is_empty() {
+                    continue;
+                }
+                if trim {
+                    let rest_num = match property {
+                        "trim-start" => part.trim.map_or(0.0, |t| t.start),
+                        "trim-end" => part.trim.map_or(1.0, |t| t.end),
+                        _ => part.trim.map_or(0.0, |t| t.offset),
+                    };
+                    let rest = ShapePaint::Trim(rest_num);
+                    if let Some(flag) = has_keyed_trim.get_mut(at) {
+                        *flag = true;
+                    }
+                    // The trim emitter reads landed keys directly; leave `keyed` empty so we do not allocate a shapes-by-keys matrix.
+                    shapes.push(PaintTarget { part: part.element.span, shape: 0, rest, keyed: Vec::new() });
+                    continue;
+                }
+                let rest = resting_paint(as_written.get(at).and_then(Option::as_ref), property);
+                let keyed = painted_by(&walks, at, property);
+                if matches!(property, "stroke-dasharray" | "stroke-dashoffset") {
+                    let tag = part.tag;
+                    let written = as_written.get(at).and_then(Option::as_ref).and_then(|walked| walked.shape.as_ref()).and_then(|shape| shape.stroke);
+                    // Reached only beside a key that brings the stroke
+                    // in: the dashes would key a stroke the part does
+                    // not draw as written.
+                    let Some(written) = written else {
+                        for &anim_i in self.meter.each(&ok_anims) {
+                            if let Some(&animation) = anims.get(anim_i) {
+                                self.dash_stroke_keyed(file, read, (element, animation), property);
+                            }
+                        }
+                        twice = true;
+                        continue;
+                    };
+                    let cap = written.cap;
+                    let other = if property == "stroke-dasharray" { "stroke-dashoffset" } else { "stroke-dasharray" };
+                    let mut dash_refused = false;
+                    for &anim_i in self.meter.each(&ok_anims) {
+                        let Some(&animation) = anims.get(anim_i) else { continue };
+                        let other_conflict = keyed_on.get(&(at, other)).is_some_and(|existing| !existing.is_empty());
+                        let refused = if other_conflict {
                             Some(format!("`{other}` is keyed on the same `{tag}` too, and a line's keyed dashes key one of the two"))
                         } else {
-                            // unmetered: one for each value, each charged as it was walked
-                            let frames = keyed.iter().zip(&values).map(|(paint, value)| {
+                            let anim_values = self.paint_values(animation, property);
+                            let frames = self.meter.each(&anim_values).filter_map(|value| {
+                                let paint = self.meter.each(&values).position(|known| known == value).and_then(|nth| keyed.get(nth))?;
                                 let text = attribute_text(*value).unwrap_or_default();
                                 let text = if text.contains(' ') { format!("\"{text}\"") } else { text };
-                                (*paint, format!("at `{property}={text}`"))
+                                Some((*paint, format!("at `{property}={text}`")))
                             });
                             // The values a curve eases past its keys to, between them.
                             let block = self.keyframes.get(animation.keyframes).and_then(|info| info.checked.as_ref());
-                            let eased = block.map(|block| eased_past(&self.meter, animation, block, property, (&values, &keyed), rest)).unwrap_or_default();
+                            let eased = block.map(|block| eased_past(self.meter, animation, block, property, (&values, &keyed), rest)).unwrap_or_default();
                             dash_unkeyable(std::iter::once((rest, "as the part is written".to_owned())).chain(frames).chain(eased), cap)
                         };
                         if let Some(why) = refused {
                             self.dash_not_keyable(file, read, (element, animation), property, &why);
                             twice = true;
-                            continue;
-                        }
-                        if let Some(shape) = drawn.get_mut(at).and_then(Option::as_mut).and_then(|walked| walked.shape.as_mut()) {
-                            shape.stroke_contours = None;
-                            shape.dash_keyed = true;
+                            dash_refused = true;
                         }
                     }
-                    held_drawn(&mut drawn, &as_written, &walks, at, property);
-                    shapes.push(PaintTarget { part: part.element.span, shape: 0, rest, keyed });
+                    if dash_refused {
+                        continue;
+                    }
+                    if let Some(shape) = drawn.get_mut(at).and_then(Option::as_mut).and_then(|walked| walked.shape.as_mut()) {
+                        shape.stroke_contours = None;
+                        shape.dash_keyed = true;
+                    }
                 }
-                let paint = KeyedPaint { property: property.to_owned(), values, shapes };
-                match element.and_then(|at| part_keyed.get_mut(at)) {
-                    Some(slot) => slot.push(paint),
-                    None => svg_keyed.push(paint),
-                }
+                held_drawn(&mut drawn, &as_written, &walks, at, property);
+                shapes.push(PaintTarget { part: part.element.span, shape: 0, rest, keyed });
+            }
+            let paint = KeyedPaint { property: property.to_owned(), values, shapes };
+            match element.and_then(|at| part_keyed.get_mut(at)) {
+                Some(slot) => slot.push(paint),
+                None => svg_keyed.push(paint),
             }
         }
         if twice {
@@ -1158,6 +1433,9 @@ impl<'a> Checker<'a> {
             at: usize,
             clock: usize,
             infinite: bool,
+            state: Option<(usize, usize)>,
+            exit: bool,
+            span: Span,
             own: String,
             landed: Vec<(f32, Option<String>, Curve)>,
         }
@@ -1170,94 +1448,119 @@ impl<'a> Checker<'a> {
             if part.tag != "path" || !part.keyed.iter().any(|property| property == words::PATH_DATA) { // unmetered: what its block keys, charged as the block was read
                 continue;
             }
-            let animation = self.meter.each(part.animation.iter().chain(&part.joins)).find(|animation| {
-                self.keyframes.get(animation.keyframes).and_then(|info| info.checked.as_ref()).is_some_and(|block| {
-                    self.meter.each(animation.keyed(block)).any(|frame| self.meter.each(&frame.keys).any(|key| key.property == words::PATH_DATA))
+            let animations: Vec<Animation> = self
+                .meter
+                .each(part.animation.iter().chain(&part.joins).chain(&part.exit_joins))
+                .filter(|animation| {
+                    self.keyframes.get(animation.keyframes).and_then(|info| info.checked.as_ref()).is_some_and(|block| {
+                        self.meter.each(animation.keyed(block)).any(|frame| self.meter.each(&frame.keys).any(|key| key.property == words::PATH_DATA))
+                    })
                 })
-            });
-            let Some(animation) = animation.cloned() else { continue };
-            let Some(block) = self.keyframes.get(animation.keyframes).and_then(|info| info.checked.as_ref()) else { continue };
-            let (name, timed) = (block.name.text.clone(), block.timed);
-            // Each `d` its frames key, its heading's in a block of
-            // headings, once each, with the first frame that keys it; and
-            // its landed timeline frames for keying any enclosing fill-box
-            // origin on the same clock.
-            let mut values: Vec<(String, f64)> = Vec::new();
-            let mut written: Vec<(f32, Option<String>, Curve)> = Vec::new();
-            let (mut first, mut last) = (f64::INFINITY, f64::NEG_INFINITY);
-            for frame in self.meter.each(animation.keyed(block)) {
-                for key in self.meter.each(&frame.keys) {
-                    if let KeyValue::Path(text) = &key.value {
-                        first = first.min(frame.at);
-                        last = last.max(frame.at);
-                        written.push((animation.key(block, frame.at), Some(text.clone()), frame.curve.unwrap_or(animation.curve)));
-                        self.meter.charge(values.len());
-                        if !values.iter().any(|(value, _)| value == text) { // unmetered: charged above
-                            values.push((text.clone(), frame.at));
-                        }
-                    }
-                }
-            }
-            if values.is_empty() {
+                .cloned()
+                .collect();
+            if animations.is_empty() {
                 continue;
-            }
-            let end = block.length().unwrap_or(100.0);
-            let duration = animation.frames(block).duration;
-            if first > 0.0 {
-                written.insert(0, (0.0, None, animation.curve));
-            }
-            if last < end {
-                written.push((duration, None, Curve::Linear));
-            }
-            let mut landed: Vec<(f32, Option<String>, Curve)> = Vec::new();
-            for key in self.meter.each(written) {
-                match landed.last_mut() {
-                    Some(prev) if prev.0 == key.0 => *prev = key,
-                    _ => landed.push(key),
-                }
             }
             let own = part.given.iter().find(|given| given.name == words::PATH_DATA).map(|given| given.value.clone()).unwrap_or_default(); // unmetered: a part's attributes, charged as they were read
             self.meter.charge(own.len());
             // The shape as it is drawn, with any paint a key brings in.
             let resting = painted.get(at).and_then(Option::as_ref).and_then(|walked| walked.shape.as_ref());
-            // Dashed as written, its dashes laid along the path, or by keys
-            // of its dashes, which are judged against the line it rests as.
-            if resting.is_some_and(|shape| shape.stroke_contours.is_some() || shape.dash.is_some() || shape.dash_keyed) {
-                let message = format!("`{name}` keys `d` on this `path`, whose stroke is dashed, by `stroke-dasharray` or by keys of its dashes: its dashes are measured along the resting `d` when the file compiles");
-                self.refuse(file, animation.span, ids::KEYFRAMES_D_DASHED, message, ids::KEYFRAMES_D_DASHED.remedy());
-                refused = true;
-                continue;
-            }
-            // Each `d` is held to the `path`'s own twice: its commands, then
-            // which of its commands draws each point. With the commands
-            // alike, only an arc draws a number of points of its own, one
-            // to each quarter of its ellipse it turns through and none when
-            // its ends meet, so a contour then draws other points, or none.
             let commands = rive_compiler_svg::path_commands(&own).unwrap_or_default();
             let order = rive_compiler_svg::path_point_order(&own);
-            let mut differ = false;
-            for (text, frame) in self.meter.each(&values) {
-                self.meter.charge(text.len());
-                let theirs = rive_compiler_svg::path_commands(text).unwrap_or_default();
-                let when = super::motion::spelled_at(*frame, timed);
-                let message = if theirs != commands {
-                    commands_differ(&name, &when, &commands, &theirs)
-                } else if rive_compiler_svg::path_point_order(text) != order {
-                    format!(
-                        "`{name}` keys `d` at `{when}` with the commands of this `path`'s own, and an arc in one turns through more quarters of its ellipse than in the other, so the two draw a different number of points"
-                    )
-                } else {
+            // Unique `d` strings across all animations keying `d` on this `path`,
+            // carrying the first animation's metadata for diagnostics.
+            let mut unique_values: Vec<(String, f64, String, bool, Span)> = Vec::new();
+            let mut any_valid = false;
+            for animation in self.meter.each(&animations) {
+                let Some(block) = self.keyframes.get(animation.keyframes).and_then(|info| info.checked.as_ref()) else { continue };
+                let (name, timed) = (block.name.text.clone(), block.timed);
+                let mut anim_values: Vec<(String, f64)> = Vec::new();
+                let mut written: Vec<(f32, Option<String>, Curve)> = Vec::new();
+                let (mut first, mut last) = (f64::INFINITY, f64::NEG_INFINITY);
+                for frame in self.meter.each(animation.keyed(block)) {
+                    for key in self.meter.each(&frame.keys) {
+                        if let KeyValue::Path(text) = &key.value {
+                            first = first.min(frame.at);
+                            last = last.max(frame.at);
+                            written.push((animation.key(block, frame.at), Some(text.clone()), frame.curve.unwrap_or(animation.curve)));
+                            self.meter.charge(anim_values.len());
+                            if !anim_values.iter().any(|(value, _)| value == text) { // unmetered: charged above
+                                anim_values.push((text.clone(), frame.at));
+                            }
+                        }
+                    }
+                }
+                if anim_values.is_empty() {
                     continue;
-                };
-                self.refuse(file, animation.span, ids::KEYFRAMES_D_COMMANDS, message, ids::KEYFRAMES_D_COMMANDS.remedy());
-                refused = true;
-                differ = true;
-                break;
+                }
+                let end = block.length().unwrap_or(100.0);
+                let duration = animation.frames(block).duration;
+                if first > 0.0 {
+                    written.insert(0, (0.0, None, animation.curve));
+                }
+                if last < end {
+                    written.push((duration, None, Curve::Linear));
+                }
+                let mut landed: Vec<(f32, Option<String>, Curve)> = Vec::new();
+                for key in self.meter.each(written) {
+                    match landed.last_mut() {
+                        Some(prev) if prev.0 == key.0 => *prev = key,
+                        _ => landed.push(key),
+                    }
+                }
+                // Dashed as written, its dashes laid along the path, or by keys
+                // of its dashes, which are judged against the line it rests as.
+                if resting.is_some_and(|shape| shape.stroke_contours.is_some() || shape.dash.is_some() || shape.dash_keyed) {
+                    let message = format!("`{name}` keys `d` on this `path`, whose stroke is dashed, by `stroke-dasharray` or by keys of its dashes: its dashes are measured along the resting `d` when the file compiles");
+                    self.refuse(file, animation.span, ids::KEYFRAMES_D_DASHED, message, ids::KEYFRAMES_D_DASHED.remedy());
+                    refused = true;
+                    continue;
+                }
+                // Each `d` is held to the `path`'s own twice: its commands, then
+                // which of its commands draws each point.
+                let mut differ = false;
+                for (text, frame) in self.meter.each(&anim_values) {
+                    self.meter.charge(text.len());
+                    let theirs = rive_compiler_svg::path_commands(text).unwrap_or_default();
+                    let when = super::motion::spelled_at(*frame, timed);
+                    let message = if theirs != commands {
+                        commands_differ(&name, &when, &commands, &theirs)
+                    } else if rive_compiler_svg::path_point_order(text) != order {
+                        format!(
+                            "`{name}` keys `d` at `{when}` with the commands of this `path`'s own, and an arc in one turns through more quarters of its ellipse than in the other, so the two draw a different number of points"
+                        )
+                    } else {
+                        continue;
+                    };
+                    self.refuse(file, animation.span, ids::KEYFRAMES_D_COMMANDS, message, ids::KEYFRAMES_D_COMMANDS.remedy());
+                    refused = true;
+                    differ = true;
+                    break;
+                }
+                if differ {
+                    continue;
+                }
+                any_valid = true;
+                keyed_paths.push(KeyedPath {
+                    at,
+                    clock: animation.clock,
+                    infinite: animation.infinite,
+                    state: animation.state,
+                    exit: animation.exit,
+                    span: animation.span,
+                    own: own.clone(),
+                    landed,
+                });
+                for (text, frame) in self.meter.each(anim_values) {
+                    self.meter.charge(unique_values.len());
+                    if !unique_values.iter().any(|(existing, _, _, _, _)| existing == &text) { // unmetered: charged above
+                        unique_values.push((text, frame, name.clone(), timed, animation.span));
+                    }
+                }
             }
-            if differ {
+            if !any_valid || unique_values.is_empty() {
                 continue;
             }
-            keyed_paths.push(KeyedPath { at, clock: animation.clock, infinite: animation.infinite, own, landed });
             // A `path` that draws nothing, at rest or keyed, has no shape
             // to key.
             let Some(resting) = resting else { continue };
@@ -1292,8 +1595,9 @@ impl<'a> Checker<'a> {
             // unmetered: the parts above the `path`, charged as they were found
             let placed = line.iter().position(|&index| read.parts.get(index).is_some_and(ReadPart::moved)).and_then(|from| line.get(from..)).unwrap_or_default();
             let mut drawn = Vec::new();
-            for (text, frame) in self.meter.each(&values) {
-                let when = super::motion::spelled_at(*frame, timed);
+            let mut walk_failed = false;
+            for (text, frame, name, timed, anim_span) in self.meter.each(&unique_values) {
+                let when = super::motion::spelled_at(*frame, *timed);
                 let (parts, mut moves) = with_d(&read.parts, &read.roots, view_box, (at, text), self.meter);
                 for &index in self.meter.each(placed) {
                     if let (Some(written), Some(now)) = (composed.get(index), moves.get_mut(index)) {
@@ -1306,15 +1610,16 @@ impl<'a> Checker<'a> {
                     let message = format!(
                         "`{name}` keys `d` at `{when}` with the commands of this `path`'s own, and an arc in one turns through more quarters of its ellipse than in the other, so the two draw a different number of points"
                     );
-                    self.refuse(file, animation.span, ids::KEYFRAMES_D_COMMANDS, message, ids::KEYFRAMES_D_COMMANDS.remedy());
+                    self.refuse(file, *anim_span, ids::KEYFRAMES_D_COMMANDS, message, ids::KEYFRAMES_D_COMMANDS.remedy());
                     refused = true;
+                    walk_failed = true;
                     break;
                 }
                 drawn.push(contours);
             }
-            if let Some(slot) = keyed.get_mut(at) {
+            if !walk_failed && let Some(slot) = keyed.get_mut(at) {
                 // unmetered: the values, charged as they were found
-                *slot = Some(KeyedShape { values: values.into_iter().map(|(text, _)| text).collect(), contours: drawn });
+                *slot = Some(KeyedShape { values: unique_values.into_iter().map(|(text, _, _, _, _)| text).collect(), contours: drawn });
             }
         }
         if refused {
@@ -1324,17 +1629,101 @@ impl<'a> Checker<'a> {
         // offset, or static percent `translate` changes under a keyed `d`
         // (UNIV-8001), grouped by the `d` animation's clock.
         if !keyed_paths.is_empty() && self.meter.each(moved.iter()).any(Option::is_some) {
-            let mut clocks: Vec<(usize, bool, Vec<usize>)> = Vec::new();
+            struct ClockGroup {
+                clock: usize,
+                infinite: bool,
+                state: Option<(usize, usize)>,
+                exit: bool,
+                span: Span,
+                group: Vec<usize>,
+            }
+            let mut clocks: Vec<ClockGroup> = Vec::new();
             for (idx, kp) in self.meter.each(keyed_paths.iter().enumerate()) {
                 self.meter.charge(clocks.len());
-                match clocks.iter_mut().find(|(clock, _, _)| *clock == kp.clock) { // unmetered: charged above
-                    Some((_, _, group)) => group.push(idx),
-                    None => clocks.push((kp.clock, kp.infinite, vec![idx])),
+                match clocks.iter_mut().find(|c| c.clock == kp.clock && c.state == kp.state && c.exit == kp.exit) { // unmetered: charged above
+                    Some(existing) => existing.group.push(idx),
+                    None => clocks.push(ClockGroup {
+                        clock: kp.clock,
+                        infinite: kp.infinite,
+                        state: kp.state,
+                        exit: kp.exit,
+                        span: kp.span,
+                        group: vec![idx],
+                    }),
                 }
             }
-            for (clock, infinite, group) in self.meter.each(clocks) {
+            struct PerClockOrigin {
+                entry: KeyedOriginClock,
+                changed: bool,
+                paths: Vec<usize>,
+                span: Span,
+            }
+            struct MovedOriginMeta {
+                top: usize,
+                has_above: bool,
+                rest_above0: (f64, f64),
+                turned: bool,
+                translate_keyed: bool,
+                linear: [f64; 4],
+                rest_origin: (f64, f64),
+                own_rest_origin: (f64, f64),
+                own_rest_translate: (f64, f64),
+                any_keys_above: bool,
+                any_keys_origin: bool,
+                any_keys_inverse: bool,
+                any_keys_translate_rest: bool,
+                per_clock: Vec<PerClockOrigin>,
+            }
+            let mut meta: Vec<Option<MovedOriginMeta>> = Vec::with_capacity(count); // unmetered: one slot per part, charged below
+            for m in self.meter.each(0..count) {
+                let entry = (|| {
+                    let part = read.parts.get(m)?;
+                    let svg_moved = moved.get(m).and_then(Option::as_ref)?;
+                    if svg_moved.keyed_origin.is_some() {
+                        return None;
+                    }
+                    let top = top_fill_box_ancestor(&read.parts, m, self.meter)?;
+                    let own_rest = composed.get(m)?;
+                    let above_rest = moves_above(&read.parts, composed, m, self.meter);
+                    let (nodes_rest, offset_rest) = decomposed(above_rest);
+                    let rest_above0 = nodes_rest.first().map_or((0.0, 0.0), |node| (node.x, node.y));
+                    let turned = has_effective_turn(part);
+                    let translate_keyed = part.keyed.iter().any(|property| property == words::TRANSLATE); // unmetered: as above
+                    let linear = part.moves.transform.as_deref().map_or([1.0, 0.0, 0.0, 1.0], |written| {
+                        let [a, b, c, d, _, _] = matrix_of(written);
+                        [a, b, c, d]
+                    });
+                    let rest_origin = if translate_keyed {
+                        (offset_rest.0 + own_rest.origin.0, offset_rest.1 + own_rest.origin.1)
+                    } else {
+                        (offset_rest.0 + own_rest.origin.0 + own_rest.translate.0, offset_rest.1 + own_rest.origin.1 + own_rest.translate.1)
+                    };
+                    Some(MovedOriginMeta {
+                        top,
+                        has_above: !nodes_rest.is_empty(),
+                        rest_above0,
+                        turned,
+                        translate_keyed,
+                        linear,
+                        rest_origin,
+                        own_rest_origin: own_rest.origin,
+                        own_rest_translate: own_rest.translate,
+                        any_keys_above: false,
+                        any_keys_origin: false,
+                        any_keys_inverse: false,
+                        any_keys_translate_rest: false,
+                        per_clock: Vec::new(),
+                    })
+                })();
+                meta.push(entry);
+            }
+            let clean = |value: f64| if value == 0.0 { 0.0 } else { value };
+            // Process one clock at a time so `composed_at` (`Vec<Composed>` per
+            // frame) is dropped before moving to the next clock, bounding peak
+            // memory to a single clock regardless of how many clocks exist.
+            for cg in self.meter.each(&clocks) {
                 let mut times: Vec<f32> = Vec::new();
-                for &idx in self.meter.each(&group) {
+                for &idx in self.meter.each(&cg.group) {
                     let Some(kp) = keyed_paths.get(idx) else { continue };
                     for &(t, _, _) in self.meter.each(&kp.landed) {
                         self.meter.charge(times.len());
@@ -1345,12 +1734,10 @@ impl<'a> Checker<'a> {
                 }
                 self.meter.charge(times.len());
                 times.sort_by(f32::total_cmp); // unmetered: charged above
-                // Compose the drawing once per unique frame time of this clock,
-                // with every keyed `path` on this clock at its `d` in force at `t`.
                 let mut composed_at: Vec<(f32, Vec<Composed>)> = Vec::new();
                 for &t in self.meter.each(&times) {
                     let mut overrides: Vec<(usize, &str)> = Vec::new();
-                    for &idx in self.meter.each(&group) {
+                    for &idx in self.meter.each(&cg.group) {
                         let Some(kp) = keyed_paths.get(idx) else { continue };
                         let active = kp.landed.iter().take_while(|(at, _, _)| *at <= t).last().and_then(|(_, d, _)| d.as_deref()).unwrap_or(kp.own.as_str()); // unmetered: charged as landed
                         overrides.push((kp.at, active));
@@ -1360,22 +1747,25 @@ impl<'a> Checker<'a> {
                 }
                 for m in self.meter.each(0..count) {
                     let Some(part) = read.parts.get(m) else { continue };
-                    let Some(svg_moved) = moved.get_mut(m).and_then(Option::as_mut) else { continue };
-                    if svg_moved.keyed_origin.is_some() {
-                        continue;
-                    }
-                    let top = top_box_ancestor(&read.parts, m, self.meter);
+                    let Some(info) = meta.get_mut(m).and_then(Option::as_mut) else { continue };
                     let mut relevant: Vec<usize> = Vec::new();
-                    for &idx in self.meter.each(&group) {
+                    let mut relevant_paths: Vec<usize> = Vec::new();
+                    for &idx in self.meter.each(&cg.group) {
                         if let Some(kp) = keyed_paths.get(idx)
-                            && is_under(&read.parts, top, kp.at, self.meter)
+                            && is_under(&read.parts, info.top, kp.at, self.meter)
                         {
                             relevant.push(idx);
+                            self.meter.charge(relevant_paths.len());
+                            if !relevant_paths.contains(&kp.at) { // unmetered: charged above
+                                relevant_paths.push(kp.at);
+                            }
                         }
                     }
                     if relevant.is_empty() {
                         continue;
                     }
+                    self.meter.charge(relevant_paths.len());
+                    relevant_paths.sort_unstable(); // unmetered: charged above
                     let mut m_times: Vec<(f32, Curve)> = Vec::new();
                     for &idx in self.meter.each(&relevant) {
                         let Some(kp) = keyed_paths.get(idx) else { continue };
@@ -1388,25 +1778,6 @@ impl<'a> Checker<'a> {
                     }
                     self.meter.charge(m_times.len());
                     m_times.sort_by(|a, b| a.0.total_cmp(&b.0)); // unmetered: charged above
-                    let Some(own_rest) = composed.get(m) else { continue };
-                    let above_rest = moves_above(&read.parts, composed, m, self.meter);
-                    let (nodes_rest, offset_rest) = decomposed(above_rest);
-                    let rest_above0 = nodes_rest.first().map_or((0.0, 0.0), |node| (node.x, node.y));
-                    let turned = part.moves.rotate.is_some()
-                        || part.moves.scale.is_some()
-                        || part.moves.transform.is_some()
-                        || part.keyed.iter().any(|property| matches!(property.as_str(), "rotate" | "scale")); // unmetered: what its block keys, charged as the block was read
-                    let translate_keyed = part.keyed.iter().any(|property| property == words::TRANSLATE); // unmetered: as above
-                    let linear = part.moves.transform.as_deref().map_or([1.0, 0.0, 0.0, 1.0], |written| {
-                        let [a, b, c, d, _, _] = matrix_of(written);
-                        [a, b, c, d]
-                    });
-                    let rest_origin = if translate_keyed {
-                        (offset_rest.0 + own_rest.origin.0, offset_rest.1 + own_rest.origin.1)
-                    } else {
-                        (offset_rest.0 + own_rest.origin.0 + own_rest.translate.0, offset_rest.1 + own_rest.origin.1 + own_rest.translate.1)
-                    };
-                    let clean = |value: f64| if value == 0.0 { 0.0 } else { value };
                     let mut frames: Vec<OriginKey> = Vec::new();
                     for &(t, curve) in self.meter.each(&m_times) {
                         let Some((_, moves_t)) = composed_at.iter().find(|(at, _)| *at == t) else { continue }; // unmetered: bounded by times.len()
@@ -1414,28 +1785,186 @@ impl<'a> Checker<'a> {
                         let above_t = moves_above_resting_parent(&read.parts, composed, moves_t, m, self.meter);
                         let (nodes_t, offset_t) = decomposed(above_t);
                         let above0_t = nodes_t.first().map_or((0.0, 0.0), |node| (node.x, node.y));
-                        let eff_origin = if turned { own_t.origin } else { own_rest.origin };
-                        let delta_o = (eff_origin.0 - own_rest.origin.0, eff_origin.1 - own_rest.origin.1);
+                        let eff_origin = if info.turned { own_t.origin } else { info.own_rest_origin };
+                        let delta_o = (eff_origin.0 - info.own_rest_origin.0, eff_origin.1 - info.own_rest_origin.1);
                         let inv_t = (
-                            clean(-(linear[0] * delta_o.0 + linear[2] * delta_o.1)),
-                            clean(-(linear[1] * delta_o.0 + linear[3] * delta_o.1)),
+                            clean(-(info.linear[0] * delta_o.0 + info.linear[2] * delta_o.1)),
+                            clean(-(info.linear[1] * delta_o.0 + info.linear[3] * delta_o.1)),
                         );
-                        let origin_t = if translate_keyed {
+                        let origin_t = if info.translate_keyed {
                             (offset_t.0 + eff_origin.0, offset_t.1 + eff_origin.1)
                         } else {
                             (offset_t.0 + eff_origin.0 + own_t.translate.0, offset_t.1 + eff_origin.1 + own_t.translate.1)
                         };
                         frames.push(OriginKey { at: t, curve, above: above0_t, origin: origin_t, inverse: inv_t, translate: own_t.translate });
                     }
-                    let keys_above = !nodes_rest.is_empty() && self.meter.each(&frames).any(|frame| !same_xy(frame.above, rest_above0));
+                    let keys_above = info.has_above && self.meter.each(&frames).any(|frame| !same_xy(frame.above, info.rest_above0));
                     let keys_inverse = self.meter.each(&frames).any(|frame| !same_xy(frame.inverse, (0.0, 0.0)));
-                    let keys_origin = keys_inverse || self.meter.each(&frames).any(|frame| !same_xy(frame.origin, rest_origin));
-                    let keys_translate_rest = translate_keyed && self.meter.each(&frames).any(|frame| !same_xy(frame.translate, own_rest.translate));
-                    if keys_above || keys_origin || keys_inverse || keys_translate_rest {
-                        svg_moved.keyed_origin = Some(KeyedOrigin { clock, infinite, keys_above, keys_origin, keys_inverse, translate_keyed, rest_origin, frames });
-                    }
+                    let keys_origin = keys_inverse || self.meter.each(&frames).any(|frame| !same_xy(frame.origin, info.rest_origin));
+                    let keys_translate_rest = info.translate_keyed && self.meter.each(&frames).any(|frame| !same_xy(frame.translate, info.own_rest_translate));
+                    let changed = keys_above || keys_origin || keys_inverse || keys_translate_rest;
+                    let keys_own_translate = info.translate_keyed
+                        && self
+                            .meter
+                            .each(part.animation.iter().chain(&part.joins).chain(&part.exit_joins))
+                            .any(|anim| {
+                                anim.clock == cg.clock
+                                    && anim.state == cg.state
+                                    && anim.exit == cg.exit
+                                    && self.keyed_properties(anim).iter().any(|prop| prop == words::TRANSLATE) // unmetered: charged as read
+                            });
+                    info.any_keys_above |= keys_above;
+                    info.any_keys_origin |= keys_origin;
+                    info.any_keys_inverse |= keys_inverse;
+                    info.any_keys_translate_rest |= keys_translate_rest;
+                    info.per_clock.push(PerClockOrigin {
+                        entry: KeyedOriginClock {
+                            clock: cg.clock,
+                            infinite: cg.infinite,
+                            state: cg.state,
+                            exit: cg.exit,
+                            keys_own_translate,
+                            frames,
+                        },
+                        changed,
+                        paths: relevant_paths,
+                        span: cg.span,
+                    });
                 }
             }
+            let mut origin_refused_spans: Vec<Span> = Vec::new();
+            for (m, entry) in self.meter.each(meta.into_iter().enumerate()) {
+                let Some(info) = entry else { continue };
+                let Some(part) = read.parts.get(m) else { continue };
+                let Some(svg_moved) = moved.get_mut(m).and_then(Option::as_mut) else { continue };
+                if info.per_clock.is_empty() {
+                    continue;
+                }
+                let has_any_change = info.any_keys_above || info.any_keys_origin || info.any_keys_inverse || info.any_keys_translate_rest;
+                // Conservative, sound multi-clock conflict rule for `fill-box`
+                // boxes with an effective box-dependent transform: refuse any
+                // two co-playing clocks keying `d` under `info.top` (keeping
+                // mutually exclusive states on the same animator layer,
+                // same-layer/same-path blends, and a separate exit clock).
+                let mut origin_conflict = false;
+                let mut keep_clock = vec![false; info.per_clock.len()]; // unmetered: bounded by per_clock.len()
+                for is_exit in self.meter.each([false, true]) {
+                    let group_indices: Vec<usize> = self
+                        .meter
+                        .each(info.per_clock.iter().enumerate())
+                        .filter_map(|(idx, p)| (p.entry.exit == is_exit).then_some(idx))
+                        .collect();
+                    if group_indices.is_empty() {
+                        continue;
+                    }
+                    let can_coplay = |idx_a: usize, idx_b: usize| -> bool {
+                        if idx_a == idx_b {
+                            return false;
+                        }
+                        if is_exit {
+                            return true;
+                        }
+                        let (Some(a), Some(b)) = (info.per_clock.get(idx_a), info.per_clock.get(idx_b)) else {
+                            return true;
+                        };
+                        match (a.entry.state, b.entry.state) {
+                            (Some((la, pa)), Some((lb, pb))) if la == lb => pa == pb && a.paths != b.paths,
+                            _ => true,
+                        }
+                    };
+                    for (pos_a, &ia) in self.meter.each(group_indices.iter().enumerate()) {
+                        for &ib in self.meter.each(group_indices.get(pos_a.saturating_add(1)..).unwrap_or_default()) {
+                            if can_coplay(ia, ib) {
+                                origin_conflict = true;
+                                refused = true;
+                                let offender_span = info.per_clock.get(ib).map_or(part.element.span, |p| p.span);
+                                self.meter.charge(origin_refused_spans.len());
+                                if !origin_refused_spans.contains(&offender_span) { // unmetered: charged above
+                                    origin_refused_spans.push(offender_span);
+                                    let message = format!(
+                                        "two independent `d` animations move the bounding box of `{}` (`transform-box=\"fill-box\"`), so their origins would overwrite each other",
+                                        part.tag
+                                    );
+                                    self.refuse(file, offender_span, ids::KEYFRAMES_HEADING_OVERLAP, message, ids::KEYFRAMES_HEADING_OVERLAP.remedy());
+                                }
+                            }
+                        }
+                    }
+                    if !origin_conflict && has_any_change {
+                        for &g_idx in self.meter.each(&group_indices) {
+                            if let Some(p) = info.per_clock.get(g_idx)
+                                && (p.changed || p.entry.state.is_some() || p.entry.exit)
+                                && let Some(slot) = keep_clock.get_mut(g_idx)
+                            {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+                if !origin_conflict && has_any_change && info.any_keys_translate_rest {
+                    // A morph-only `d` clock whose `fill-box` percentage
+                    // `translate` changes must write the part node's x/y;
+                    // refuse if an independent (non-animator or different
+                    // animator layer) clock also keys `translate` on this
+                    // part so the two writers cannot overwrite each other.
+                    let translate_anims: Vec<&Animation> = self
+                        .meter
+                        .each(part.animation.iter().chain(&part.joins).chain(&part.exit_joins))
+                        .filter(|anim| self.keyed_properties(anim).iter().any(|prop| prop == words::TRANSLATE)) // unmetered: charged as read
+                        .collect();
+                    for (idx, p) in self.meter.each(info.per_clock.iter().enumerate()) {
+                        if !keep_clock.get(idx).copied().unwrap_or(false) || p.entry.keys_own_translate {
+                            continue;
+                        }
+                        let conflicts_translate = self.meter.each(&translate_anims).any(|t_anim| {
+                            if t_anim.exit != p.entry.exit {
+                                return false;
+                            }
+                            let same_layer = !p.entry.exit
+                                && matches!(
+                                    (p.entry.state, t_anim.state),
+                                    (Some((layer_a, _)), Some((layer_b, _))) if layer_a == layer_b
+                                );
+                            !same_layer
+                        });
+                        if conflicts_translate {
+                            origin_conflict = true;
+                            refused = true;
+                            self.meter.charge(origin_refused_spans.len());
+                            if !origin_refused_spans.contains(&p.span) { // unmetered: charged above
+                                origin_refused_spans.push(p.span);
+                                let message = format!(
+                                    "an independent `d` animation moves the percentage `translate` of `{}` (`transform-box=\"fill-box\"`) while another animation keys `translate` on it",
+                                    part.tag
+                                );
+                                self.refuse(file, p.span, ids::KEYFRAMES_HEADING_OVERLAP, message, ids::KEYFRAMES_HEADING_OVERLAP.remedy());
+                            }
+                        }
+                    }
+                }
+                if origin_conflict || !has_any_change {
+                    continue;
+                }
+                let active_clocks: Vec<KeyedOriginClock> = self
+                    .meter
+                    .each(info.per_clock.into_iter().enumerate())
+                    .filter_map(|(idx, p)| keep_clock.get(idx).copied().unwrap_or(false).then_some(p.entry))
+                    .collect();
+                if !active_clocks.is_empty() {
+                    svg_moved.keyed_origin = Some(KeyedOrigin {
+                        keys_above: info.any_keys_above,
+                        keys_origin: info.any_keys_origin,
+                        keys_inverse: info.any_keys_inverse,
+                        translate_keyed: info.translate_keyed,
+                        keys_translate_rest: info.any_keys_translate_rest,
+                        rest_origin: info.rest_origin,
+                        clocks: active_clocks,
+                    });
+                }
+            }
+        }
+        if refused {
+            return None;
         }
         Some(keyed)
     }
@@ -1535,8 +2064,17 @@ impl<'a> Checker<'a> {
             Some(id) => format!("`{}{}{}`", words::QUOTE, id.text, words::QUOTE),
             None => format!("this `{tag}`"),
         };
-        let message = format!("`{name}` keys `{property}` on {this}, and `{above_name}` keys `{property}` on the `{above_tag}` above it, which passes it down to {this}: two animations key one paint");
-        let fix = format!("Key `{property}` in one place: on {this} or on the `{above_tag}` above it. A part that writes its own `{property}` takes nothing from above, so its own animation alone keys it.");
+        let (message, fix) = if element == above {
+            (
+                format!("`{name}` keys `{property}` on {this}, and `{above_name}` already keys `{property}` on it: two animations key one paint"),
+                format!("Key `{property}` in one of the two animations on {this}."),
+            )
+        } else {
+            (
+                format!("`{name}` keys `{property}` on {this}, and `{above_name}` keys `{property}` on the `{above_tag}` above it, which passes it down to {this}: two animations key one paint"),
+                format!("Key `{property}` in one place: on {this} or on the `{above_tag}` above it. A part that writes its own `{property}` takes nothing from above, so its own animation alone keys it."),
+            )
+        };
         self.refuse(file, animation.span, ids::SVG_PAINT_KEYED_TWICE, message, Remedy::written(Written::SvgPaintKeyedTwice, fix));
     }
 
@@ -1673,7 +2211,7 @@ impl<'a> Checker<'a> {
             roles: 0,
             run: false,
             joins: part.joins.clone(),
-            exit_joins: Vec::new(),
+            exit_joins: part.exit_joins.clone(),
             graphics_keys: Vec::new(),
             children: Vec::new(),
             tags: Vec::new(),
@@ -1805,6 +2343,7 @@ impl<'a> Checker<'a> {
             animationcue: None,
             keyed: Vec::new(),
             joins: Vec::new(),
+            exit_joins: Vec::new(),
             fill_box_moved: false,
         };
         let (mut animation_at, mut animationend, mut animationcue, mut scroll_timeline_at, mut drag_timeline_at, mut animation_timeline_at, mut animation_range_at) = (None, None, None, None, None, None, None);
@@ -2505,17 +3044,53 @@ fn same_xy(a: (f64, f64), b: (f64, f64)) -> bool {
     a.0 == b.0 && a.1 == b.1
 }
 
-/// The highest part at or above `at` with no moved part strictly between it
-/// and `at`: any keyed `d` beneath it can affect `at`'s `above`, `origin`,
-/// or `translate`.
-fn top_box_ancestor(parts: &[ReadPart<'_>], at: usize, meter: &Meter) -> usize {
-    let mut top = at;
-    while let Some(parent) = parts.get(top).and_then(|part| part.parent) {
+/// Whether `part` has a non-identity linear transform (`rotate`, `scale`, or
+/// `transform` with non-identity linear part, or keyed `rotate`/`scale`) whose
+/// effect depends on `part`'s `transform-origin`.
+fn has_effective_turn(part: &ReadPart<'_>) -> bool {
+    let eps = 1e-9;
+    let rotated = part.moves.rotate.is_some_and(|deg| (deg % 360.0).abs() > eps);
+    let scaled = part.moves.scale.is_some_and(|(sx, sy)| (sx - 1.0).abs() > eps || (sy - 1.0).abs() > eps);
+    let transformed = part.moves.transform.as_deref().is_some_and(|written| {
+        let [a, b, c, d, _, _] = matrix_of(written);
+        (a - 1.0).abs() > eps || b.abs() > eps || c.abs() > eps || (d - 1.0).abs() > eps
+    });
+    rotated
+        || scaled
+        || transformed
+        || part.keyed.iter().any(|property| matches!(property.as_str(), "rotate" | "scale")) // unmetered: few properties on a part
+}
+
+/// Whether `part` uses `transform-box="fill-box"` with a move whose effective
+/// transform depends on its bounding box (non-identity turn/scale/matrix or
+/// non-zero percentage `translate`).
+fn has_box_dependent_move(part: &ReadPart<'_>) -> bool {
+    if !part.moves.fill_box {
+        return false;
+    }
+    let percent_translate = part.moves.translate.is_some_and(|(tx, ty)| {
+        matches!(tx, Length::Percent(p) if p != 0.0) || matches!(ty, Length::Percent(p) if p != 0.0)
+    });
+    has_effective_turn(part) || percent_translate
+}
+
+/// The highest part at or above `at` (stopping before any moved ancestor)
+/// whose `fill-box` reference box actually contributes to an effective move on
+/// `at` or an unmoved ancestor above it: only a keyed `d` beneath this part
+/// can affect `at`'s `above`, `origin`, or `translate`.
+fn top_fill_box_ancestor(parts: &[ReadPart<'_>], at: usize, meter: &Meter) -> Option<usize> {
+    let mut top = parts.get(at).filter(|part| has_box_dependent_move(part)).map(|_| at);
+    let mut cur = at;
+    while let Some(parent) = parts.get(cur).and_then(|part| part.parent) {
         meter.charge(1);
-        if parts.get(parent).is_some_and(ReadPart::moved) {
+        let Some(p) = parts.get(parent) else { break };
+        if p.moved() {
             break;
         }
-        top = parent;
+        if p.moves.any() && has_box_dependent_move(p) {
+            top = Some(parent);
+        }
+        cur = parent;
     }
     top
 }
@@ -3013,6 +3588,7 @@ fn held_drawn(drawn: &mut [Option<Walked>], written: &[Option<Walked>], walks: &
     let faded_above = slot.as_ref().is_some_and(|walked| walked.faded_above);
     let computed = written.map(|walked| walked.computed).unwrap_or_default();
     let resting = slot.as_ref().and_then(|walked| walked.shape.clone());
+    let resting_has_stroke = resting.as_ref().is_some_and(|shape| shape.stroke.is_some());
     let clear = SymbolPaint { color: 0, current: false };
     let shape = match (property, resting) {
         ("fill", Some(shape)) if shape.fill.is_some() => return,
@@ -3026,8 +3602,9 @@ fn held_drawn(drawn: &mut [Option<Walked>], written: &[Option<Walked>], walks: &
             shape.fill = Some(clear);
             shape
         }
-        // A stroke the walk as written draws rests as drawn.
-        _ if written.and_then(|walked| walked.shape.as_ref()).is_some_and(|shape| shape.stroke.is_some()) => return,
+        // A stroke the walk as written draws, or already added by an earlier
+        // animation on the same shape, rests as drawn.
+        _ if written.and_then(|walked| walked.shape.as_ref()).is_some_and(|shape| shape.stroke.is_some()) || resting_has_stroke => return,
         (_, resting) => {
             // unmetered: one for each walk, each charged as it was walked
             let Some(mut shape) = walks.iter().filter_map(shape_of).find(|shape| shape.stroke.is_some()) else { return };
@@ -3312,6 +3889,25 @@ fn faded_above(tree: &[Node], at: usize) -> bool {
         above = node.parent;
     }
     false
+}
+
+/// Copies resolved `animation`, `joins`, and `exit_joins` from the checked
+/// skeleton `ElementDecl` part hierarchy back into `ReadPart` slots before
+/// [`Checker::svg_drawn`] walks the drawing.
+fn sync_part_animations(skeleton: &[ElementDecl], indices: &[usize], read_parts: &mut [ReadPart<'_>], meter: &Meter) {
+    for (el, &idx) in meter.each(skeleton.iter().zip(indices.iter())) {
+        let child_indices = if let Some(part) = read_parts.get_mut(idx) {
+            part.animation = el.animation.clone();
+            part.joins = el.joins.clone();
+            part.exit_joins = el.exit_joins.clone();
+            part.children.clone()
+        } else {
+            continue;
+        };
+        if let Some(drawn) = &el.part {
+            sync_part_animations(&drawn.parts, &child_indices, read_parts, meter);
+        }
+    }
 }
 
 /// Whether the part at `at` of `parts`, or any part beneath it, writes its

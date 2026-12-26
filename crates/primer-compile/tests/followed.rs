@@ -1070,8 +1070,6 @@ fn place(by: Written) -> Case {
             .or(&[("    column\n      text \"Welcome\" id=\"title\" animation=\"arrive\"\n", "    column animation=\"arrive\"\n      text \"Welcome\" id=\"title\"\n")])
             .away()
             .into(),
-        // One way: the block that names the part plays on its `svg`.
-        W::HeadingPart => kind_row("keyframes.heading_part").or(&[("      column animation=\"draw\"\n", "      column\n"), ("width=24\n", "width=24 animation=\"draw\"\n")]).away().into(),
         // Two ways: animate the paragraph itself by its `id`, or make
         // the run a `text` of its own beside the paragraph.
         W::HeadingRun => Row::main(
