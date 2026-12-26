@@ -32,21 +32,22 @@ use nux_render_api::compact_hash_map::{
     CompactStringHashMap as SharedStringMap, CompactU64HashMap as SharedU64Map,
 };
 use nux_render_api::{
-    BlendMode, Factory, ImageSampler, MAX_SCENE3D_AGGREGATE_GPU_BYTES, MAX_SCENE3D_DRAWS_PER_FRAME,
-    MAX_SCENE3D_TARGET_DIMENSION, Mat2D as RenderMat2D, Material3dFlags, Model3dAddressMode,
-    Model3dFilterMode, Model3dImageData, Model3dMeshPrimitiveData, Model3dSamplerSpec,
-    Model3dTextureData, RenderImage, Renderer, SCENE3D_INSTANCE_STRIDE,
-    SCENE3D_SHADOW_UBO_BYTE_SIZE, SCENE3D_UBO_BYTE_SIZE, Scene3dAssetUpload, Scene3dGeometryRef,
-    Scene3dBlendMode, Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw, Scene3dPassParams,
+    BlendMode, CustomMaterialPrepareSpec, CustomMaterialVariantSpec, Factory, ImageSampler,
+    MAX_SCENE3D_AGGREGATE_GPU_BYTES, MAX_SCENE3D_DRAWS_PER_FRAME, MAX_SCENE3D_TARGET_DIMENSION,
+    Mat2D as RenderMat2D, Material3dFlags, Material3dPrewarmSpec, Model3dAddressMode, Model3dFilterMode,
+    Model3dImageData, Model3dMeshPrimitiveData, Model3dSamplerSpec, Model3dTextureData,
+    RenderImage, Renderer, SCENE3D_INSTANCE_STRIDE, SCENE3D_SHADOW_UBO_BYTE_SIZE,
+    SCENE3D_UBO_BYTE_SIZE, Scene3dAssetUpload, Scene3dBlendMode, Scene3dGeometryRef,
+    Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw, Scene3dPassParams,
     Scene3dSurfaceState, ShaderHookKind, ShaderHookTextureBinding, ShaderUniformValue,
-    SharedModel3dAssetCache, estimate_scene3d_target_bytes_with_samples,
-    material3d_artifact_supports_instancing,
+    SharedModel3dAssetCache, WeakOreContextHandle, estimate_scene3d_target_bytes_with_samples,
+    material3d_artifact_supports_instancing, resolve_prewarm_ore,
 };
 
 use crate::haptic::{ScriptHapticRequest, push_coalesced_script_haptic};
 use crate::compact_map::{
-    CompactFastU64U32Map, CompactKeyHashMap, CompactStringHashMap, CompactStringU32Map,
-    CompactU64HashMap, CompactU64HashSet,
+    CompactFastU64HashSet, CompactFastU64U32Map, CompactKeyHashMap, CompactStringHashMap,
+    CompactStringU32Map, CompactU64HashMap, CompactU64HashSet,
 };
 use crate::id::{BoxId, NodeIdx, ObjectRef, Scene3dId, VideoId};
 use crate::layout::LayoutTable;
@@ -3860,6 +3861,10 @@ pub struct Scene3dEntry {
     /// Last rendered video frame `(image_identity, frame_revision)` tracked
     /// strictly for videos bound on rendered `owned_draws` materials.
     pub last_video_frames: SharedU64Map<VideoId, (Option<usize>, u64)>,
+    /// Shared GPU cache custom-material failure generation observed when this
+    /// surface last rendered cleanly, so lazy eviction in a sibling `<scene3d>`
+    /// invalidates this cached canvas on its next draw.
+    pub last_custom_material_failure_generation: u64,
     pub world: Rc<RefCell<Scene3dWorld>>,
     #[cfg(feature = "scripting-luau")]
     vm_state: Option<luau_bindings::Scene3dVmState>,
@@ -3910,6 +3915,15 @@ pub struct Scene3dTable {
     event_slots: Vec<Scene3dEventSlotEntry>,
     free_event_slots: Vec<u32>,
     gpu: Scene3dGpuCache,
+    /// Packed `(u64::from(asset_id) << 12) | (u64::from(blend_mode as u8) << 4) | u64::from(sample_count.min(15))`
+    /// keys admitted to background prewarm on `last_prewarm_ore`, so multiple
+    /// materials sharing one shader with distinct blend modes or budget-selected
+    /// MSAA sample counts each warm their respective PSO once.
+    prewarmed_materials: CompactFastU64HashSet<u64>,
+    /// `true` once every registered shader's canonical `(default_blend, device_msaa)`
+    /// variant has been admitted on `last_prewarm_ore` (O(1) steady-state skip).
+    deferred_prewarm_done: bool,
+    last_prewarm_ore: Option<WeakOreContextHandle>,
     step_budget: Rc<Cell<u64>>,
     batch_seq: u64,
     pixel_ratio: f32,
@@ -3981,6 +3995,9 @@ impl Scene3dTable {
             event_slots: Vec::new(),
             free_event_slots: Vec::new(),
             gpu: Scene3dGpuCache::new_with_shared_assets(shared_assets),
+            prewarmed_materials: CompactFastU64HashSet::new(),
+            deferred_prewarm_done: false,
+            last_prewarm_ore: None,
             step_budget: Rc::new(Cell::new(DEFAULT_SCRIPT_STEP_BUDGET)),
             batch_seq: 0,
             pixel_ratio: 1.0,
@@ -5092,6 +5109,144 @@ impl Scene3dTable {
         affected
     }
 
+    /// Enqueues asynchronous background compilation for registered `Material3d`
+    /// shader assets not yet prewarmed on the active GPU context (mounted scene
+    /// materials first, followed by deferred route materials), eliminating cold
+    /// mid-transition shader compilation stalls on Apple Metal without blocking
+    /// Frame 0. No-op on backends without background shader prewarm.
+    pub fn prewarm_registered_materials(&mut self, factory: &mut dyn Factory) {
+        let reg = self.registry.borrow();
+        if reg.shaders_by_id.is_empty() {
+            return;
+        }
+        let Some(target_ore) = resolve_prewarm_ore(factory) else {
+            return;
+        };
+        if !target_ore.borrow().supportsShaderPrewarm() {
+            return;
+        }
+        let identity_ore: WeakOreContextHandle = target_ore
+            .borrow()
+            .inlineReplayContext()
+            .unwrap_or_else(|| Rc::downgrade(&target_ore));
+        let same_ore = self
+            .last_prewarm_ore
+            .as_ref()
+            .is_some_and(|w| w.upgrade().is_some() && std::rc::Weak::ptr_eq(w, &identity_ore));
+        if !same_ore {
+            self.prewarmed_materials.clear();
+            self.deferred_prewarm_done = false;
+            self.last_prewarm_ore = Some(identity_ore);
+        }
+        if !target_ore.borrow().hasShaderPrewarmCapacity() {
+            return;
+        }
+        let device_msaa = if target_ore.borrow().features().maxSamples >= 4 {
+            4u32
+        } else {
+            1u32
+        };
+        let pack_prewarm_key = |aid: u32, bm: Scene3dBlendMode, samples: u32| -> u64 {
+            (u64::from(aid) << 12) | (u64::from(bm as u8) << 4) | u64::from(samples.min(15))
+        };
+
+        // 1. Prioritize live mounted `<scene3d>` materials so active Frame-0
+        //    shaders compile first (and in parallel across background workers),
+        //    using each surface's budget-selected `last_sample_count` when known.
+        let mut ordered_specs: Vec<(u32, Scene3dBlendMode, bool, u32)> = Vec::new();
+        let mut seen_keys: CompactFastU64HashSet<u64> = CompactFastU64HashSet::new();
+        for entry in &self.entries {
+            if !entry.alive {
+                continue;
+            }
+            let Ok(w) = entry.world.try_borrow() else {
+                continue;
+            };
+            let target_samples = entry
+                .surface
+                .last_sample_count()
+                .unwrap_or(device_msaa)
+                .min(device_msaa)
+                .max(1);
+            for m in &w.materials {
+                if !m.alive || m.shader_asset_id == u32::MAX {
+                    continue;
+                }
+                let aid = m.shader_asset_id;
+                if !reg.shaders_by_id.contains_key(&aid) {
+                    continue;
+                }
+                let blend_mode = Scene3dBlendMode::from_alpha_mode(
+                    m.alpha_mode_override.unwrap_or(m.shader_flags.alpha_mode),
+                );
+                let double_sided = m
+                    .double_sided_override
+                    .unwrap_or(m.shader_flags.double_sided);
+                let key = pack_prewarm_key(aid, blend_mode, target_samples);
+                if !self.prewarmed_materials.contains(&key) && seen_keys.insert(key) {
+                    ordered_specs.push((aid, blend_mode, double_sided, target_samples));
+                }
+            }
+        }
+
+        // 2. Append canonical `(default_blend_mode, device_msaa)` variants for
+        //    all registered `Material3d` shaders (deduplicated strictly by
+        //    packed variant key, so mounted overrides never hide canonical
+        //    defaults for other routes). Skipped in O(1) once all canonical
+        //    variants have been admitted.
+        let check_deferred = !self.deferred_prewarm_done;
+        if check_deferred {
+            let mut deferred_ids: Vec<u32> = reg.shaders_by_id.keys().collect();
+            deferred_ids.sort_unstable();
+            for aid in deferred_ids {
+                if let Some(sh) = reg.shaders_by_id.get(&aid) {
+                    let flags = sh.interface.material_flags;
+                    let blend_mode = Scene3dBlendMode::from_alpha_mode(flags.alpha_mode);
+                    let key = pack_prewarm_key(aid, blend_mode, device_msaa);
+                    if !self.prewarmed_materials.contains(&key) && seen_keys.insert(key) {
+                        ordered_specs.push((aid, blend_mode, flags.double_sided, device_msaa));
+                    }
+                }
+            }
+        }
+
+        if !ordered_specs.is_empty() {
+            let specs: Vec<Material3dPrewarmSpec<'_>> = ordered_specs
+                .iter()
+                .filter_map(|&(aid, blend_mode, double_sided, sample_count)| {
+                    let sh = reg.shaders_by_id.get(&aid)?;
+                    Some(Material3dPrewarmSpec {
+                        asset_id: aid,
+                        artifact_bytes: &sh.artifact_bytes,
+                        provenance: sh.provenance.as_ref(),
+                        blend_mode,
+                        double_sided,
+                        sample_count,
+                    })
+                })
+                .collect();
+            let admitted = self.gpu.prewarm_custom_materials(&target_ore, &specs);
+            for (spec, was_admitted) in specs.iter().zip(admitted) {
+                if was_admitted {
+                    self.prewarmed_materials.insert(pack_prewarm_key(
+                        spec.asset_id,
+                        spec.blend_mode,
+                        spec.sample_count,
+                    ));
+                }
+            }
+        }
+
+        if check_deferred {
+            self.deferred_prewarm_done = reg.shaders_by_id.iter().all(|(aid, sh)| {
+                let default_bm =
+                    Scene3dBlendMode::from_alpha_mode(sh.interface.material_flags.alpha_mode);
+                self.prewarmed_materials
+                    .contains(&pack_prewarm_key(aid, default_bm, device_msaa))
+            });
+        }
+    }
+
     pub fn sync_shader_asset(&mut self, asset: RegisteredShaderAsset) -> bool {
         let aid = asset.asset_id;
         let name = asset.name.clone();
@@ -5136,6 +5291,17 @@ impl Scene3dTable {
         }
         drop(reg);
         self.gpu.invalidate_shader_asset(aid);
+        self.deferred_prewarm_done = false;
+        for bm in [
+            Scene3dBlendMode::Opaque,
+            Scene3dBlendMode::AlphaBlend,
+            Scene3dBlendMode::Additive,
+        ] {
+            for samples in [1u32, 2u32, 4u32] {
+                let key = (u64::from(aid) << 12) | (u64::from(bm as u8) << 4) | u64::from(samples);
+                self.prewarmed_materials.remove(&key);
+            }
+        }
         let mut affected = false;
         let mut failed_ids: Vec<Scene3dId> = Vec::new();
         for (entry_idx, e) in self.entries.iter_mut().enumerate() {
@@ -5567,6 +5733,7 @@ impl Scene3dTable {
             inputs: SharedStringMap::new(),
             slot_videos: SharedStringMap::new(),
             last_video_frames: SharedU64Map::new(),
+            last_custom_material_failure_generation: 0,
             world: Rc::new(RefCell::new(world)),
             #[cfg(feature = "scripting-luau")]
             vm_state: None,
@@ -7721,9 +7888,13 @@ impl Scene3dTable {
                         let cur_rev = videos.frame_revision(vid);
                         cur_id != last_id || cur_rev != last_rev
                     });
+            let material_failures_changed = !w.materials.is_empty()
+                && e.last_custom_material_failure_generation
+                    != self.gpu.custom_material_failure_generation();
             if !w.dirty_render
                 && !video_frame_changed
                 && !msaa_capabilities_changed
+                && !material_failures_changed
                 && let Some(canvas) = e.surface.current_canvas()
             {
                 let img = canvas.borrow().render_image();
@@ -7999,33 +8170,6 @@ impl Scene3dTable {
             } else {
                 1
             };
-            let mut mat_ids: Vec<u32> = Vec::new();
-            let mut mat_specs: Vec<(
-                u32,
-                &[u8],
-                Option<&nux_render_api::GpuCanvasShaderProvenance>,
-            )> = Vec::new();
-            for m in &w.materials {
-                if m.alive
-                    && m.shader_asset_id != u32::MAX
-                    && !mat_ids.contains(&m.shader_asset_id)
-                    && let Some(sh) = reg.shaders_by_id.get(&m.shader_asset_id)
-                {
-                    mat_ids.push(m.shader_asset_id);
-                    mat_specs.push((
-                        m.shader_asset_id,
-                        &sh.artifact_bytes,
-                        sh.provenance.as_ref(),
-                    ));
-                }
-            }
-            if !mat_specs.is_empty() {
-                self.gpu.prepare_custom_materials_for_samples(
-                    factory,
-                    &mat_specs,
-                    sample_count,
-                );
-            }
             (procedural_mesh_bytes, active_instance_bytes, sample_count)
         };
 
@@ -8088,12 +8232,6 @@ impl Scene3dTable {
         // the exact shadow frustum from the draws/deformed bounds emitted below and
         // patch `ubo[128..192]` and `shadow_ubo[0..64]` once without rebaking poses.
         let shadow_view_proj = model_math::IDENTITY;
-        let mut shadow_min = [f32::INFINITY; 3];
-        let mut shadow_max = [f32::NEG_INFINITY; 3];
-        let mut any_shadow_caster = false;
-        let mut receiver_min = [f32::INFINITY; 3];
-        let mut receiver_max = [f32::NEG_INFINITY; 3];
-        let mut any_shadow_receiver = false;
 
         let (key_color, fill_color, rim_color) = studio_rig_colors(w.environment);
         let clear_color = w.background.unwrap_or([0.0, 0.0, 0.0, 0.0]);
@@ -8229,20 +8367,46 @@ impl Scene3dTable {
         // referenced procedural mesh buffers, and base active instance buffers so deformed
         // glTF streams, sorted/split instance buffers, and contact-shadow streams stay
         // strictly inside 64 MiB.
+        // Wrapped in a bounded convergence loop (at most 3 passes: slot override
+        // -> default custom material -> built-in PBR) so if any lazy custom
+        // `Material3d` variant (e.g. `mirrored = true` or a glTF-inherited blend
+        // mode) fails GPU compilation — including on a newly exposed fallback
+        // default material — we evict the failed material and rebuild draw
+        // packets with exact PBR fallback alpha modes, culling, UBOs, and shadow
+        // eligibility before `execute_pass`.
         let target_bytes = estimate_scene3d_target_bytes_with_samples(
             pixel_w,
             pixel_h,
             use_directional_shadow,
             sample_count,
         );
+        let contact_shadow_quad_bytes = (self.contact_shadow_quad_vb.len() as u64)
+            .saturating_add(self.contact_shadow_quad_ib.len() as u64);
+        // Each invalidation strictly eliminates either instancing or the full
+        // shader for at least one live material (`MAX_SCENE3D_MATERIALS == 128`),
+        // so `2 * w.materials.len() + 1` guarantees convergence with zero stale
+        // fallback draw packets ever reaching `execute_pass`.
+        let max_rebuilds = w.materials.len().saturating_mul(2).saturating_add(1);
+        let mut rebuild_attempt = 0usize;
+        let (
+            referenced_model_ids,
+            dyn_streams,
+            custom_instance_streams,
+            owned_draws,
+            entity_deform_fallbacks,
+        ) = loop {
+        let mut shadow_min = [f32::INFINITY; 3];
+        let mut shadow_max = [f32::NEG_INFINITY; 3];
+        let mut any_shadow_caster = false;
+        let mut receiver_min = [f32::INFINITY; 3];
+        let mut receiver_max = [f32::NEG_INFINITY; 3];
+        let mut any_shadow_receiver = false;
         let mut remaining_extra_bytes = MAX_SCENE3D_AGGREGATE_GPU_BYTES
             .saturating_sub(target_bytes)
             .saturating_sub(procedural_mesh_bytes)
             .saturating_sub(active_instance_bytes);
         let mut remaining_dynamic_vertices =
             (remaining_extra_bytes / (PbrVertex::STRIDE_BYTES as u64)) as usize;
-        let contact_shadow_quad_bytes = (self.contact_shadow_quad_vb.len() as u64)
-            .saturating_add(self.contact_shadow_quad_ib.len() as u64);
         let mut contact_shadow_quad_reserved = false;
         let mut entity_deform_fallbacks: Vec<(usize, Vec<usize>)> = Vec::new();
 
@@ -9375,6 +9539,63 @@ impl Scene3dTable {
             }
         }
 
+        let mut draw_variants_by_asset: Vec<(u32, Vec<CustomMaterialVariantSpec>)> = Vec::new();
+        for d in &owned_draws {
+            let Some(mslot) = d.material_slot else {
+                continue;
+            };
+            let Some(mat) = w.materials.get(mslot) else {
+                continue;
+            };
+            let instanced = (d.custom_instance_slot.is_some() || d.batch_slot.is_some())
+                && d.instance_count > 0;
+            let variant = CustomMaterialVariantSpec {
+                blend_mode: d.blend_mode,
+                double_sided: d.double_sided,
+                mirrored: d.mirrored,
+                instanced,
+            };
+            if let Some((_, list)) = draw_variants_by_asset
+                .iter_mut()
+                .find(|(aid, _)| *aid == mat.shader_asset_id)
+            {
+                if !list.contains(&variant) {
+                    list.push(variant);
+                }
+            } else {
+                draw_variants_by_asset.push((mat.shader_asset_id, vec![variant]));
+            }
+        }
+        let draw_specs: Vec<CustomMaterialPrepareSpec<'_>> = draw_variants_by_asset
+            .into_iter()
+            .filter_map(|(aid, required_variants)| {
+                let sh = reg.shaders_by_id.get(&aid)?;
+                Some(CustomMaterialPrepareSpec {
+                    asset_id: aid,
+                    artifact_bytes: &sh.artifact_bytes,
+                    provenance: sh.provenance.as_ref(),
+                    required_variants,
+                })
+            })
+            .collect();
+        if !draw_specs.is_empty()
+            && self
+                .gpu
+                .prepare_custom_materials_for_samples(factory, &draw_specs, sample_count)
+            && rebuild_attempt < max_rebuilds
+        {
+            rebuild_attempt = rebuild_attempt.saturating_add(1);
+            continue;
+        }
+        break (
+            referenced_model_ids,
+            dyn_streams,
+            custom_instance_streams,
+            owned_draws,
+            entity_deform_fallbacks,
+        );
+        };
+
         // Build borrowed GPU upload views for all referenced GLB assets.
         let map_wrap = |wrap: GlWrap| match wrap {
             GlWrap::Repeat => Model3dAddressMode::Repeat,
@@ -9667,9 +9888,11 @@ impl Scene3dTable {
                 for b in &mut w_mut.batches {
                     b.dirty = false;
                 }
+                let failure_gen = self.gpu.custom_material_failure_generation();
                 if let Some(e_mut) = self.entries.get_mut(id.as_usize()) {
                     e_mut.draw_count = e_mut.draw_count.saturating_add(1);
                     e_mut.last_video_frames = observed_video_frames;
+                    e_mut.last_custom_material_failure_generation = failure_gen;
                 }
             }
         } else if let Some(e_mut) = self.entries.get_mut(id.as_usize()) {
@@ -20052,5 +20275,563 @@ end
                 assert!((anim.bone_overrides[0].rotation[k] - expected[k]).abs() < 1e-4);
             }
         }
+    }
+
+    #[test]
+    fn prewarm_registered_materials_prioritizes_mounted_then_deferred_and_resets_on_ore_switch() {
+        use nux_ore_metal::context::{
+            Context, ContextApi, FrameDescriptor, ShaderPrewarmPipelineHint, ShaderTarget,
+        };
+        use nux_ore_metal::gpu_resource::AnyResourceHandle;
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc, RenderPassDesc,
+            SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use nux_render_api::{
+            ColorInt, NullFactory, OreContextHandle, RenderBuffer, RenderBufferFlags,
+            RenderBufferType, RenderImage, RenderPaint, RenderPath, RenderShader, ShaderGeometryKind,
+            ShaderInterface, ShaderReadFlags,
+        };
+        use std::ffi::c_void;
+
+        struct PrewarmStubOre {
+            base: Context,
+            calls: Rc<RefCell<Vec<usize>>>,
+            admit_limit: Rc<Cell<usize>>,
+        }
+        impl ContextApi for PrewarmStubOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, m: &str) {
+                self.base.setLastError(m);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makePipeline(
+                &mut self,
+                _: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+            fn supportsShaderPrewarm(&self) -> bool {
+                true
+            }
+            fn prewarmShaderSource(
+                &mut self,
+                _code: &[u8],
+                hint: Option<&ShaderPrewarmPipelineHint>,
+            ) -> bool {
+                let remaining = self.admit_limit.get();
+                if remaining == 0 {
+                    return false;
+                }
+                self.admit_limit.set(remaining - 1);
+                let blend_enabled = hint.is_some_and(|h| h.color_targets[0].blendEnabled);
+                self.calls.borrow_mut().push(usize::from(blend_enabled));
+                true
+            }
+        }
+
+        struct OreFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for OreFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(
+                &mut self,
+                p: nux_render_api::RawPath,
+                fr: nux_render_api::FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                b: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+
+        let make_mat_asset = |id: u32, name: &str, alpha_mode: u8| RegisteredShaderAsset {
+            asset_id: id,
+            name: name.to_owned(),
+            artifact_bytes: std::sync::Arc::from(scene3d_pbr_shader_rstb()),
+            provenance: None,
+            interface: ShaderInterface {
+                hook_kind: ShaderHookKind::Material3d,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags {
+                    alpha_mode,
+                    ..Material3dFlags::default()
+                },
+            },
+        };
+
+        let mut tbl = Scene3dTable::new();
+        tbl.sync_shader_asset(make_mat_asset(
+            10,
+            "deferred_a.wgsl",
+            Material3dFlags::ALPHA_OPAQUE,
+        ));
+        tbl.sync_shader_asset(make_mat_asset(
+            20,
+            "mounted_b.wgsl",
+            Material3dFlags::ALPHA_BLEND,
+        ));
+
+        // Mount a `<scene3d>` referencing asset 20 (blendEnabled=true) while asset 10
+        // (blendEnabled=false) remains deferred.
+        let sid = tbl.alloc_scene3d(NodeIdx(1), None);
+        {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            w.materials.push(MaterialInstanceEntry {
+                generation: 1,
+                alive: true,
+                shader_asset_id: 20,
+                shader_ref: ScriptAssetRef::Id(20),
+                uniform_values: SharedStringMap::new(),
+                ubo_bytes: Vec::new(),
+                alpha_mode_override: None,
+                double_sided_override: None,
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
+                shader_flags: Material3dFlags {
+                    alpha_mode: Material3dFlags::ALPHA_BLEND,
+                    ..Material3dFlags::default()
+                },
+                uses_time: false,
+                supports_instancing: true,
+            });
+        }
+
+        let calls1 = Rc::new(RefCell::new(Vec::new()));
+        let limit1 = Rc::new(Cell::new(1)); // Admit only 1 slot first to verify bounded-capacity retry.
+        let mut feats1 = Features::default();
+        feats1.maxSamples = 1;
+        let ore1: OreContextHandle = Rc::new(RefCell::new(PrewarmStubOre {
+            base: nux_ore_metal::new_context_backend_base(feats1, None),
+            calls: Rc::clone(&calls1),
+            admit_limit: Rc::clone(&limit1),
+        }));
+        let mut fac1 = OreFactory {
+            inner: NullFactory,
+            ore: Rc::clone(&ore1),
+        };
+        let pack_key = |aid: u32, bm: Scene3dBlendMode, samples: u32| {
+            (u64::from(aid) << 12) | (u64::from(bm as u8) << 4) | u64::from(samples.min(15))
+        };
+        // First call: only mounted asset 20 fits; deferred asset 10 is declined and NOT marked prewarmed.
+        tbl.prewarm_registered_materials(&mut fac1);
+        assert_eq!(
+            *calls1.borrow(),
+            vec![1],
+            "mounted Material3d asset (blend=1) must enqueue first when capacity admits 1"
+        );
+        assert!(
+            tbl.prewarmed_materials
+                .contains(&pack_key(20, Scene3dBlendMode::AlphaBlend, 1))
+        );
+        assert!(!tbl.deferred_prewarm_done);
+
+        // Once capacity opens up, the next frame retries and admits deferred asset 10.
+        limit1.set(usize::MAX);
+        tbl.prewarm_registered_materials(&mut fac1);
+        assert_eq!(
+            *calls1.borrow(),
+            vec![1, 0],
+            "declined deferred Material3d asset must be retried on a subsequent frame"
+        );
+        assert!(
+            tbl.prewarmed_materials
+                .contains(&pack_key(10, Scene3dBlendMode::Opaque, 1))
+        );
+        assert!(tbl.deferred_prewarm_done);
+
+        // Second call on same ORE context is a zero-work no-op.
+        tbl.prewarm_registered_materials(&mut fac1);
+        assert_eq!(calls1.borrow().len(), 2);
+
+        // Creating a second material sharing mounted shader asset 20 with a
+        // different blend mode (Opaque) enqueues that distinct PSO variant.
+        {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            w.materials.push(MaterialInstanceEntry {
+                generation: 1,
+                alive: true,
+                shader_asset_id: 20,
+                shader_ref: ScriptAssetRef::Id(20),
+                uniform_values: SharedStringMap::new(),
+                ubo_bytes: Vec::new(),
+                alpha_mode_override: Some(Material3dFlags::ALPHA_OPAQUE),
+                double_sided_override: None,
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
+                shader_flags: Material3dFlags {
+                    alpha_mode: Material3dFlags::ALPHA_BLEND,
+                    ..Material3dFlags::default()
+                },
+                uses_time: false,
+                supports_instancing: true,
+            });
+        }
+        tbl.prewarm_registered_materials(&mut fac1);
+        assert_eq!(
+            *calls1.borrow(),
+            vec![1, 0, 0],
+            "distinct blend mode sharing shader asset 20 must enqueue its own PSO hint"
+        );
+        assert!(
+            tbl.prewarmed_materials
+                .contains(&pack_key(20, Scene3dBlendMode::Opaque, 1))
+        );
+
+        // Updating asset 10 invalidates ONLY asset 10 and re-warms it on next call.
+        tbl.sync_shader_asset(make_mat_asset(
+            10,
+            "deferred_a.wgsl",
+            Material3dFlags::ALPHA_OPAQUE,
+        ));
+        assert!(!tbl.deferred_prewarm_done);
+        assert!(
+            !tbl.prewarmed_materials
+                .contains(&pack_key(10, Scene3dBlendMode::Opaque, 1))
+        );
+        assert!(
+            tbl.prewarmed_materials
+                .contains(&pack_key(20, Scene3dBlendMode::AlphaBlend, 1))
+        );
+        tbl.prewarm_registered_materials(&mut fac1);
+        assert_eq!(*calls1.borrow(), vec![1, 0, 0, 0]);
+        assert!(tbl.deferred_prewarm_done);
+
+        // Mounting an opaque asset (30) with an AlphaBlend override must enqueue
+        // the mounted AlphaBlend variant first AND still warm its canonical
+        // Opaque deferred variant, reaching `deferred_prewarm_done == true`.
+        tbl.sync_shader_asset(make_mat_asset(
+            30,
+            "overridden_c.wgsl",
+            Material3dFlags::ALPHA_OPAQUE,
+        ));
+        {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            w.materials.push(MaterialInstanceEntry {
+                generation: 1,
+                alive: true,
+                shader_asset_id: 30,
+                shader_ref: ScriptAssetRef::Id(30),
+                uniform_values: SharedStringMap::new(),
+                ubo_bytes: Vec::new(),
+                alpha_mode_override: Some(Material3dFlags::ALPHA_BLEND),
+                double_sided_override: None,
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
+                shader_flags: Material3dFlags {
+                    alpha_mode: Material3dFlags::ALPHA_OPAQUE,
+                    ..Material3dFlags::default()
+                },
+                uses_time: false,
+                supports_instancing: true,
+            });
+        }
+        tbl.prewarm_registered_materials(&mut fac1);
+        assert_eq!(*calls1.borrow(), vec![1, 0, 0, 0, 1, 0]);
+        assert!(
+            tbl.prewarmed_materials
+                .contains(&pack_key(30, Scene3dBlendMode::AlphaBlend, 1))
+        );
+        assert!(
+            tbl.prewarmed_materials
+                .contains(&pack_key(30, Scene3dBlendMode::Opaque, 1))
+        );
+        assert!(tbl.deferred_prewarm_done);
+
+        // Switching to a new 4x-MSAA-capable ORE context resets memoization and
+        // warms mounted variants first, then deferred canonical 4x variants.
+        let calls2 = Rc::new(RefCell::new(Vec::new()));
+        let limit2 = Rc::new(Cell::new(usize::MAX));
+        let mut feats4 = Features::default();
+        feats4.maxSamples = 4;
+        let ore2: OreContextHandle = Rc::new(RefCell::new(PrewarmStubOre {
+            base: nux_ore_metal::new_context_backend_base(feats4, None),
+            calls: Rc::clone(&calls2),
+            admit_limit: Rc::clone(&limit2),
+        }));
+        let mut fac2 = OreFactory {
+            inner: NullFactory,
+            ore: Rc::clone(&ore2),
+        };
+        tbl.prewarm_registered_materials(&mut fac2);
+        // Mounted: (20, Blend, 4), (20, Opaque, 4), (30, Blend, 4);
+        // Deferred canonical: (10, Opaque, 4), (30, Opaque, 4).
+        assert_eq!(*calls2.borrow(), vec![1, 0, 1, 0, 0]);
+        assert!(tbl.deferred_prewarm_done);
+
+        // Ephemeral wrapper returning a stable `inlineReplayContext()` must NOT
+        // clear prewarmed admission state across frames (matching `OwnedContext`).
+        struct EphemeralWrapperOre {
+            base: Context,
+            inner: OreContextHandle,
+        }
+        impl ContextApi for EphemeralWrapperOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn inlineReplayContext(&self) -> Option<WeakOreContextHandle> {
+                Some(Rc::downgrade(&self.inner))
+            }
+            fn features(&self) -> Features {
+                self.inner.borrow().features()
+            }
+            fn lastError(&self) -> String {
+                String::new()
+            }
+            fn clearLastError(&self) {}
+            fn setLastError(&self, _: &str) {}
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makePipeline(
+                &mut self,
+                _: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                self.inner.borrow().shaderTarget()
+            }
+            fn supportsShaderPrewarm(&self) -> bool {
+                self.inner.borrow().supportsShaderPrewarm()
+            }
+            fn hasShaderPrewarmCapacity(&self) -> bool {
+                self.inner.borrow().hasShaderPrewarmCapacity()
+            }
+            fn prewarmShaderSource(
+                &mut self,
+                code: &[u8],
+                hint: Option<&ShaderPrewarmPipelineHint>,
+            ) -> bool {
+                self.inner.borrow_mut().prewarmShaderSource(code, hint)
+            }
+        }
+        struct EphemeralOreFactory {
+            inner: NullFactory,
+            underlying: OreContextHandle,
+        }
+        impl Factory for EphemeralOreFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                let feats = self.underlying.borrow().features();
+                Some(Rc::new(RefCell::new(EphemeralWrapperOre {
+                    base: nux_ore_metal::new_context_backend_base(feats, None),
+                    inner: Rc::clone(&self.underlying),
+                })))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[nux_render_api::ColorInt],
+                s: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, s)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[nux_render_api::ColorInt],
+                s: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, s)
+            }
+            fn make_render_path(
+                &mut self,
+                p: nux_render_api::RawPath,
+                r: nux_render_api::FillRule,
+            ) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_render_path(p, r)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                b: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+        let mut fac_ephemeral = EphemeralOreFactory {
+            inner: NullFactory,
+            underlying: Rc::clone(&ore2),
+        };
+        tbl.prewarm_registered_materials(&mut fac_ephemeral);
+        tbl.prewarm_registered_materials(&mut fac_ephemeral);
+        assert_eq!(
+            calls2.borrow().len(),
+            5,
+            "ephemeral wrapper over the same underlying ORE context must not re-prewarm"
+        );
     }
 }

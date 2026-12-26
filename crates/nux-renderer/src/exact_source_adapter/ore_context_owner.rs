@@ -216,4 +216,19 @@ impl ContextApi for OwnedContext {
     fn shaderTarget(&self) -> ShaderTarget {
         self.context.borrow().shaderTarget()
     }
+    fn supportsShaderPrewarm(&self) -> bool {
+        self.context.borrow().supportsShaderPrewarm()
+    }
+    fn hasShaderPrewarmCapacity(&self) -> bool {
+        self.context.borrow().hasShaderPrewarmCapacity()
+    }
+    fn prewarmShaderSource(
+        &mut self,
+        code: &[u8],
+        pipeline_hint: Option<&nux_ore_metal::context::ShaderPrewarmPipelineHint>,
+    ) -> bool {
+        self.context
+            .borrow_mut()
+            .prewarmShaderSource(code, pipeline_hint)
+    }
 }

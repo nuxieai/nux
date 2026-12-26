@@ -28,8 +28,10 @@ use crate::mechanical_port::source::renderer::src::ore::metal::ore_buffer_metal_
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+use std::thread::JoinHandle;
 
 use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_resource_hpp::AnyResourceHandle;
 
@@ -43,7 +45,10 @@ use objc2::rc::Retained;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 use objc2::runtime::ProtocolObject;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice};
+use objc2_metal::{
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice, MTLLibrary,
+    MTLRenderPipelineState,
+};
 
 /// Default ring depth for in-flight Metal frames, matching
 /// `RenderContextMetalImpl`'s `kBufferRingSize` (= 3) and triple-buffered
@@ -616,6 +621,189 @@ pub struct ContextMetalMembers {
     pub(crate) m_completedSerial: ManuallyDrop<Arc<AtomicU64>>,
 }
 
+/// Maximum cached prewarmed Metal shader libraries per `ContextMetal`.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) const MAX_PREWARMED_METAL_LIBRARIES: usize = 64;
+
+/// Maximum cached prewarmed Metal render pipelines per `ContextMetal`.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) const MAX_PREWARMED_METAL_PIPELINES: usize = 64;
+
+/// Maximum concurrent background worker threads compiling Metal shader
+/// libraries and canonical PSOs per `ContextMetal`.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) const MAX_PREWARM_METAL_WORKERS: usize = 4;
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) struct SendSyncMetalDevice(pub(crate) Retained<ProtocolObject<dyn MTLDevice>>);
+// SAFETY: Apple's Metal specification guarantees `MTLDevice` factory methods
+// (`newLibraryWithSource:options:error:` and
+// `newRenderPipelineStateWithDescriptor:error:`) are thread-safe.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+unsafe impl Send for SendSyncMetalDevice {}
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+unsafe impl Sync for SendSyncMetalDevice {}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) struct SendSyncMetalLibrary(pub(crate) Retained<ProtocolObject<dyn MTLLibrary>>);
+// SAFETY: `MTLLibrary` is immutable once compiled and safe to retain/clone/drop
+// across threads (matching `ShaderModuleMetal`).
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+unsafe impl Send for SendSyncMetalLibrary {}
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+unsafe impl Sync for SendSyncMetalLibrary {}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) struct SendSyncMetalPipeline(
+    pub(crate) Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+);
+// SAFETY: `MTLRenderPipelineState` is immutable once compiled and safe to
+// retain/clone/drop across threads (matching `PipelineMetal`).
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+unsafe impl Send for SendSyncMetalPipeline {}
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+unsafe impl Sync for SendSyncMetalPipeline {}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) type MetalPrewarmVertexAttrKey = (u32, u32, u8);
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) type MetalPrewarmVertexBufferKey = (u32, u8, Vec<MetalPrewarmVertexAttrKey>);
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) type MetalPrewarmColorTargetKey = (u8, u8, bool, u8, u8, u8, u8, u8, u8);
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MetalPrewarmHintKey {
+    pub(crate) vertex_entry: String,
+    pub(crate) fragment_entry: Option<String>,
+    pub(crate) vertex_buffers: Vec<MetalPrewarmVertexBufferKey>,
+    pub(crate) color_targets: Vec<MetalPrewarmColorTargetKey>,
+    pub(crate) depth_format: u8,
+    pub(crate) sample_count: u32,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MetalPrewarmPsoKey {
+    pub(crate) vertex_library_ptr: usize,
+    pub(crate) fragment_library_ptr: usize,
+    pub(crate) vertex_entry: String,
+    pub(crate) fragment_entry: Option<String>,
+    pub(crate) vertex_buffers: Vec<MetalPrewarmVertexBufferKey>,
+    pub(crate) color_targets: Vec<MetalPrewarmColorTargetKey>,
+    pub(crate) depth_format: u8,
+    pub(crate) sample_count: u32,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) enum MetalPrewarmLibraryState {
+    Pending,
+    Compiling,
+    Ready(Result<SendSyncMetalLibrary, String>),
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) enum MetalPrewarmPipelineState {
+    Pending,
+    Compiling,
+    Ready(Result<SendSyncMetalPipeline, String>),
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) enum MetalPrewarmJob {
+    Library(Arc<str>),
+    Pipeline {
+        source: Arc<str>,
+        hint: ShaderPrewarmPipelineHint,
+        key: MetalPrewarmPsoKey,
+    },
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) struct MetalShaderPrewarmerInner {
+    pub(crate) libraries: HashMap<Arc<str>, MetalPrewarmLibraryState>,
+    pub(crate) library_lru: VecDeque<Arc<str>>,
+    pub(crate) pending_hints: HashMap<Arc<str>, Vec<ShaderPrewarmPipelineHint>>,
+    pub(crate) pipelines: HashMap<MetalPrewarmPsoKey, MetalPrewarmPipelineState>,
+    pub(crate) pipeline_lru: VecDeque<MetalPrewarmPsoKey>,
+    pub(crate) queue: VecDeque<MetalPrewarmJob>,
+    pub(crate) shutdown: bool,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) struct MetalShaderPrewarmerState {
+    pub(crate) device: SendSyncMetalDevice,
+    pub(crate) inner: Mutex<MetalShaderPrewarmerInner>,
+    pub(crate) cv: Condvar,
+}
+
+/// Bounded lazy background compiler for `MTLLibrary` and canonical
+/// `MTLRenderPipelineState` objects owned by a [`ContextMetal`].
+///
+/// Spawns zero threads until [`ContextApi::prewarmShaderSource`] is called,
+/// keeps libraries strongly retained while any dependent PSO key is cached to
+/// prevent pointer ABA, and joins all workers cleanly on `Drop`.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) struct MetalShaderPrewarmer {
+    pub(crate) active: AtomicBool,
+    pub(crate) state: Option<Arc<MetalShaderPrewarmerState>>,
+    pub(crate) workers: Vec<JoinHandle<()>>,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+impl MetalShaderPrewarmer {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            state: None,
+            workers: Vec::new(),
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        if let Some(ref state) = self.state {
+            {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inner.shutdown = true;
+                inner.queue.clear();
+                inner.pending_hints.clear();
+                inner.pipelines.clear();
+                inner.pipeline_lru.clear();
+                inner.libraries.clear();
+                inner.library_lru.clear();
+            }
+            state.cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+        self.state = None;
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+impl Drop for MetalShaderPrewarmer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+pub(crate) struct MetalShaderPrewarmer;
+
+#[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+impl MetalShaderPrewarmer {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    pub(crate) fn shutdown(&mut self) {}
+}
+
 #[repr(C)]
 pub struct ContextMetal {
     pub(crate) base: ManuallyDrop<Context>,
@@ -632,6 +820,7 @@ pub struct ContextMetal {
     pub(crate) m_pendingExternalCommands: ManuallyDrop<VecDeque<(u64, RetainedMetalCommandBuffer)>>,
     pub(crate) m_lastSubmission: ManuallyDrop<Option<MetalSubmissionCompletion>>,
     pub(crate) m_external_command_buffer: bool,
+    pub(crate) m_shaderPrewarmer: ManuallyDrop<MetalShaderPrewarmer>,
 }
 
 impl Deref for ContextMetal {
@@ -650,6 +839,9 @@ impl DerefMut for ContextMetal {
 
 impl Drop for ContextMetal {
     fn drop(&mut self) {
+        // Cancel pending prewarm jobs and join background compiler workers
+        // before draining GPU submissions and releasing `m_mtlDevice`.
+        self.m_shaderPrewarmer.shutdown();
         // Drain every committed in-flight command buffer AND force-commit any
         // orphaned uncommitted external command buffers before tearing down the
         // Metal queue/device so GPU completion handlers always retire cleanly.
@@ -671,6 +863,7 @@ impl Drop for ContextMetal {
             // the Rust safety adapters first because they are declared after
             // the exact source aggregate, then tear that aggregate down in
             // reverse.
+            ManuallyDrop::drop(&mut self.m_shaderPrewarmer);
             ManuallyDrop::drop(&mut self.m_lastSubmission);
             ManuallyDrop::drop(&mut self.m_pendingExternalCommands);
             ManuallyDrop::drop(&mut self.m_inFlightCommands);
@@ -946,6 +1139,7 @@ impl ContextMetal {
             m_pendingExternalCommands: ManuallyDrop::new(VecDeque::new()),
             m_lastSubmission: ManuallyDrop::new(None),
             m_external_command_buffer: false,
+            m_shaderPrewarmer: ManuallyDrop::new(MetalShaderPrewarmer::new()),
         }
     }
 

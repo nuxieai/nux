@@ -18,7 +18,9 @@ use crate::compact_hash_map::{CompactU64HashMap, CompactU64HashSet, SliceSlotInt
 use std::rc::Rc;
 
 use nux_ore_metal::bind_group_layout::{bindingMapForStages, makeBindGroupLayoutFromBindingMap};
-use nux_ore_metal::context::ContextApi;
+use nux_ore_metal::context::{
+    ContextApi, ShaderPrewarmPipelineHint, ShaderPrewarmVertexBufferHint,
+};
 use nux_ore_metal::gpu_resource::AnyResourceHandle;
 use nux_ore_metal::ore_cmd::ore_deferred_render_pass::beginRecordedRenderPass;
 use nux_ore_metal::types::{
@@ -590,6 +592,7 @@ pub struct Scene3dGpuCache {
     shadow_pipelines: Option<CompiledShadowPipelines>,
     custom_materials: CompactU64HashMap<(u32, u32), CompiledScene3dPipelines>,
     failed_custom_materials: CompactU64HashSet<(u32, u32)>,
+    custom_material_failure_generation: u64,
     uploaded_assets: SharedModel3dAssetCache,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
@@ -607,6 +610,51 @@ fn draw_casts_directional_shadow(draw: &Scene3dPassDraw<'_>) -> bool {
             .custom_material
             .as_ref()
             .is_some_and(|m| m.interface.material_flags.has_vertex_hook)
+}
+
+/// One exact `(blend_mode, double_sided, mirrored, instanced)` pipeline variant
+/// needed for a custom `Material3d` shader on an upcoming frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustomMaterialVariantSpec {
+    pub blend_mode: Scene3dBlendMode,
+    pub double_sided: bool,
+    pub mirrored: bool,
+    pub instanced: bool,
+}
+
+/// Descriptor passed to [`Scene3dGpuCache::prepare_custom_materials_for_samples`]
+/// so only the exact PSO variant(s) needed by live materials are pre-validated
+/// instead of eagerly compiling all 16 permutations.
+pub struct CustomMaterialPrepareSpec<'a> {
+    pub asset_id: u32,
+    pub artifact_bytes: &'a [u8],
+    pub provenance: Option<&'a GpuCanvasShaderProvenance>,
+    pub required_variants: Vec<CustomMaterialVariantSpec>,
+}
+
+/// Descriptor passed to [`Scene3dGpuCache::prewarm_custom_materials`] to kick off
+/// asynchronous background compilation of `Material3d` shader libraries and their
+/// canonical render pipelines off the render/transition critical path.
+pub struct Material3dPrewarmSpec<'a> {
+    pub asset_id: u32,
+    pub artifact_bytes: &'a [u8],
+    pub provenance: Option<&'a GpuCanvasShaderProvenance>,
+    pub blend_mode: Scene3dBlendMode,
+    pub double_sided: bool,
+    /// Target MSAA sample count (`1` or `4`) to prewarm for this material;
+    /// clamped cleanly to the ORE device's confirmed `maxSamples`.
+    pub sample_count: u32,
+}
+
+/// Resolves the concrete immediate ORE context suitable for asynchronous shader
+/// prewarming: prefers `factory.render_context()`'s live ORE context when `factory`
+/// is a deferred recording session (e.g. Apple Metal CAPI) and falls back to
+/// `factory.ore()`.
+pub fn resolve_prewarm_ore(factory: &mut dyn Factory) -> Option<OreContextHandle> {
+    factory
+        .render_context()
+        .and_then(|rc| rc.try_with_factory(|f| f.ore()).flatten())
+        .or_else(|| factory.ore())
 }
 
 impl Scene3dGpuCache {
@@ -667,6 +715,13 @@ impl Scene3dGpuCache {
         )
     }
 
+    /// Monotonic counter incremented whenever a custom `Material3d` shader
+    /// fails validation or drops instanced support, allowing cached sibling
+    /// `<scene3d>` surfaces sharing that shader to invalidate cleanly.
+    pub fn custom_material_failure_generation(&self) -> u64 {
+        self.custom_material_failure_generation
+    }
+
     /// Returns `true` if custom material `asset_id` permanently failed GPU
     /// pipeline compilation for `sample_count`.
     pub fn is_custom_material_failed_for_samples(&self, asset_id: u32, sample_count: u32) -> bool {
@@ -687,20 +742,29 @@ impl Scene3dGpuCache {
             .map(|p| p.instanced.is_some())
     }
 
-    /// Pre-compile any uncompiled custom `Material3d` shaders referenced by the
-    /// upcoming frame for `sample_count` on the active ORE backend BEFORE
-    /// `Scene3dTable::draw_scene3d` prepares draw packets.
+    /// Pre-compile any uncompiled custom `Material3d` shaders and exact variants
+    /// referenced by the upcoming frame for `sample_count` on the active ORE
+    /// backend BEFORE `Scene3dTable::draw_scene3d` executes the pass.
+    ///
+    /// Compiles each shader module once and validates ONLY the exact requested
+    /// `(blend_mode, double_sided, mirrored, instanced)` variants (typically 1
+    /// PSO per material instead of all 16 permutations).
+    ///
+    /// Returns `true` if any custom material was newly evicted (or lost
+    /// instanced pipeline support) during this call, signaling callers that
+    /// already constructed draw packets to rebuild them with accurate fallback
+    /// alpha modes, culling, UBOs, and shadow eligibility.
     pub fn prepare_custom_materials_for_samples(
         &mut self,
         factory: &mut dyn Factory,
-        materials: &[(u32, &[u8], Option<&GpuCanvasShaderProvenance>)],
+        materials: &[CustomMaterialPrepareSpec<'_>],
         sample_count: u32,
-    ) {
+    ) -> bool {
         if materials.is_empty() {
-            return;
+            return false;
         }
         let Some(ore) = factory.ore() else {
-            return;
+            return false;
         };
         let (profile, target_format, max_samples) = {
             let ctx = ore.borrow();
@@ -716,19 +780,153 @@ impl Scene3dGpuCache {
         } else {
             1
         };
-        for &(asset_id, artifact_bytes, provenance) in materials {
-            self.ensure_custom_material_compiled(
+        let mut invalidated_any = false;
+        for spec in materials {
+            if self.ensure_custom_material_compiled(
                 &ore,
-                asset_id,
-                artifact_bytes,
-                provenance.cloned(),
+                spec.asset_id,
+                spec.artifact_bytes,
+                spec.provenance.cloned(),
                 profile,
                 target_format,
                 samples,
-            );
+                &spec.required_variants,
+            ) {
+                invalidated_any = true;
+            }
         }
+        invalidated_any
     }
 
+    /// Enqueues asynchronous background compilation for registered `Material3d`
+    /// shader modules (and their canonical non-instanced PSO) when `ore` supports
+    /// background prewarming (e.g. Apple Metal `ContextMetal`). Returns a
+    /// per-spec admission vector (`true` when admitted or non-retryable, `false`
+    /// when declined by bounded cache capacity so callers may retry later).
+    pub fn prewarm_custom_materials(
+        &self,
+        ore: &OreContextHandle,
+        specs: &[Material3dPrewarmSpec<'_>],
+    ) -> Vec<bool> {
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        let (supports, has_capacity, profile, target_format, max_samples) = {
+            let ctx = ore.borrow();
+            (
+                ctx.supportsShaderPrewarm(),
+                ctx.hasShaderPrewarmCapacity(),
+                profile_for_target(ctx.shaderTarget()),
+                ctx.canvasTargetFormat(),
+                ore_confirmed_max_samples(&*ctx),
+            )
+        };
+        if !supports || !has_capacity {
+            return vec![false; specs.len()];
+        }
+        let max_supported_samples = if max_samples >= SCENE3D_MSAA_SAMPLES {
+            SCENE3D_MSAA_SAMPLES
+        } else {
+            1
+        };
+        let v_attrs: Vec<(u32, u32, VertexFormat)> = pbr_vertex_attributes()
+            .into_iter()
+            .map(|a| (a.shaderSlot, a.offset, a.format))
+            .collect();
+        let vb_hint = ShaderPrewarmVertexBufferHint {
+            stride: SCENE3D_VERTEX_STRIDE,
+            step_mode: VertexStepMode::vertex,
+            attributes: v_attrs,
+        };
+        let mut admitted = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let sample_count = if spec.sample_count >= SCENE3D_MSAA_SAMPLES
+                && max_supported_samples >= SCENE3D_MSAA_SAMPLES
+            {
+                SCENE3D_MSAA_SAMPLES
+            } else {
+                1
+            };
+            let Ok(artifact) = decode_hook_artifact(
+                spec.asset_id,
+                spec.artifact_bytes,
+                spec.provenance.cloned(),
+                profile,
+            ) else {
+                // Corrupt or unsupported artifacts are not retryable.
+                admitted.push(true);
+                continue;
+            };
+            let source_bytes: &[u8] = match &artifact {
+                GpuCanvasShaderArtifact::TrustedAppleMetal(s) => s.source().as_bytes(),
+                GpuCanvasShaderArtifact::WebGpu(s) => s.source.as_bytes(),
+                GpuCanvasShaderArtifact::TrustedVulkanSpirV(s) => s.code(),
+                GpuCanvasShaderArtifact::WebGl2(_) => {
+                    admitted.push(true);
+                    continue;
+                }
+            };
+            let vs_entry = artifact
+                .entries()
+                .iter()
+                .find(|e| {
+                    e.stage == GpuCanvasShaderStage::Vertex && e.logical_entry_point == "vs_main"
+                })
+                .or_else(|| {
+                    artifact
+                        .entries()
+                        .iter()
+                        .find(|e| e.stage == GpuCanvasShaderStage::Vertex)
+                })
+                .map(|e| e.physical_entry_point.clone());
+            let fs_entry = artifact
+                .entries()
+                .iter()
+                .find(|e| {
+                    e.stage == GpuCanvasShaderStage::Fragment && e.logical_entry_point == "fs_main"
+                })
+                .or_else(|| {
+                    artifact
+                        .entries()
+                        .iter()
+                        .find(|e| e.stage == GpuCanvasShaderStage::Fragment)
+                })
+                .map(|e| e.physical_entry_point.clone());
+            let pipeline_hint = vs_entry.map(|vertex_entry| {
+                let transparent = spec.blend_mode.is_transparent();
+                ShaderPrewarmPipelineHint {
+                    vertex_entry,
+                    fragment_entry: fs_entry,
+                    vertex_buffers: vec![vb_hint.clone()],
+                    color_targets: vec![ColorTargetState {
+                        format: target_format,
+                        blendEnabled: transparent,
+                        blend: scene3d_blend_state(spec.blend_mode),
+                        writeMask: ColorWriteMask::all,
+                    }],
+                    depth_format: TextureFormat::depth32float,
+                    sample_count,
+                    label: Some("nuxie.scene3d.material".to_owned()),
+                }
+            });
+            let (ok, still_has_capacity) = {
+                let mut ctx = ore.borrow_mut();
+                let ok = ctx.prewarmShaderSource(source_bytes, pipeline_hint.as_ref());
+                let cap = ok || ctx.hasShaderPrewarmCapacity();
+                (ok, cap)
+            };
+            admitted.push(ok);
+            if !still_has_capacity {
+                admitted.resize(specs.len(), false);
+                break;
+            }
+        }
+        admitted
+    }
+
+    /// Compiles/validates the requested variants for `(asset_id, sample_count)`.
+    /// Returns `true` iff this call newly evicted the material into
+    /// `failed_custom_materials` or dropped `instanced = None`.
     #[allow(clippy::too_many_arguments)]
     fn ensure_custom_material_compiled(
         &mut self,
@@ -739,25 +937,69 @@ impl Scene3dGpuCache {
         profile: GpuCanvasShaderProfile,
         target_format: TextureFormat,
         sample_count: u32,
-    ) {
+        required_variants: &[CustomMaterialVariantSpec],
+    ) -> bool {
         let key = (asset_id, sample_count);
-        if !self.custom_materials.contains_key(&key) && !self.failed_custom_materials.contains(&key)
-        {
-            match compile_custom_material_pipelines(
-                ore,
-                asset_id,
-                artifact_bytes,
-                provenance,
-                profile,
-                target_format,
-                sample_count,
-            ) {
-                Ok(compiled) => {
-                    self.custom_materials.insert(key, compiled);
+        if self.failed_custom_materials.contains(&key) {
+            return false;
+        }
+        if let Some(pipes) = self.custom_materials.get_mut(&key) {
+            let mut ctx = ore.borrow_mut();
+            let mut invalidated = false;
+            for &v in required_variants {
+                if v.instanced {
+                    if let Some(inst) = pipes.instanced.as_mut()
+                        && inst
+                            .ensure_variant(&mut *ctx, v.blend_mode, v.double_sided, v.mirrored)
+                            .is_err()
+                    {
+                        pipes.instanced = None;
+                        self.custom_material_failure_generation =
+                            self.custom_material_failure_generation.wrapping_add(1);
+                        invalidated = true;
+                    }
+                } else if pipes
+                    .non_instanced
+                    .ensure_variant(&mut *ctx, v.blend_mode, v.double_sided, v.mirrored)
+                    .is_err()
+                {
+                    drop(ctx);
+                    self.custom_materials.remove(&key);
+                    if self.failed_custom_materials.insert(key) {
+                        self.custom_material_failure_generation =
+                            self.custom_material_failure_generation.wrapping_add(1);
+                    }
+                    return true;
                 }
-                Err(_) => {
-                    self.failed_custom_materials.insert(key);
+            }
+            return invalidated;
+        }
+        let requested_instanced = required_variants.iter().any(|v| v.instanced);
+        match compile_custom_material_pipelines(
+            ore,
+            asset_id,
+            artifact_bytes,
+            provenance,
+            profile,
+            target_format,
+            sample_count,
+            required_variants,
+        ) {
+            Ok(compiled) => {
+                let dropped_instanced = requested_instanced && compiled.instanced.is_none();
+                if dropped_instanced {
+                    self.custom_material_failure_generation =
+                        self.custom_material_failure_generation.wrapping_add(1);
                 }
+                self.custom_materials.insert(key, compiled);
+                dropped_instanced
+            }
+            Err(_) => {
+                if self.failed_custom_materials.insert(key) {
+                    self.custom_material_failure_generation =
+                        self.custom_material_failure_generation.wrapping_add(1);
+                }
+                true
             }
         }
     }
@@ -1143,29 +1385,14 @@ impl Scene3dGpuCache {
             )?);
         }
 
-        // Compile any referenced custom Material3D shaders (gracefully falling
-        // back to built-in PBR if an untrusted/corrupted artifact fails).
-        for draw in params.draws {
-            if let Some(ref mat) = draw.custom_material {
-                self.ensure_custom_material_compiled(
-                    &ore,
-                    mat.asset_id,
-                    mat.artifact_bytes,
-                    mat.provenance.clone(),
-                    profile,
-                    target_format,
-                    sample_count,
-                );
-            }
-        }
-
-        // Lazily compile ONLY the exact built-in PBR, custom Material3d
-        // `Additive`, and directional shadow pipeline variants referenced by
-        // this frame's drawable submissions BEFORE releasing/allocating any
-        // render targets or uploading new geometry so a compilation failure
-        // never leaves an unrendered replacement canvas or excess retained GPU
-        // allocations, while target replacement still precedes geometry uploads
-        // to stay strictly within the 64 MiB Scene3D GPU memory budget.
+        // Lazily compile ONLY the exact built-in PBR, custom Material3d, and
+        // directional shadow pipeline variants referenced by this frame's
+        // resolved drawable submissions BEFORE releasing/allocating any render
+        // targets or uploading new geometry so a compilation failure never
+        // leaves an unrendered replacement canvas or excess retained GPU
+        // allocations (and unresolved draws can never evict a working shared
+        // custom material), while target replacement still precedes geometry
+        // uploads to stay strictly within the 64 MiB Scene3D GPU memory budget.
         let shadow_casters: Vec<(usize, usize)> = if want_shadow {
             ordered_indices
                 .iter()
@@ -1182,77 +1409,119 @@ impl Scene3dGpuCache {
             Vec::new()
         };
         if !ordered_indices.is_empty() {
-            let uploaded_assets = self.uploaded_assets.0.borrow();
-            let mut frame_assets_by_id: CompactU64HashMap<u32, &Scene3dAssetUpload<'_>> =
-                CompactU64HashMap::with_capacity(params.assets.len());
-            for asset in params.assets {
-                let _ = frame_assets_by_id.get_or_insert_with(asset.asset_id, || asset);
-            }
-            let draw_will_resolve = |draw: &Scene3dPassDraw<'_>| -> bool {
-                match draw.geometry {
-                    Scene3dGeometryRef::ProceduralMesh {
-                        mesh_id,
-                        vertex_bytes,
-                        index_bytes,
-                        index_count,
-                        ..
-                    } => {
-                        (!vertex_bytes.is_empty() && !index_bytes.is_empty() && index_count > 0)
-                            || unique_proc_meshes.contains_key(&mesh_id)
-                            || state.procedural_meshes.contains_key(&mesh_id)
-                    }
-                    Scene3dGeometryRef::ModelPrimitive {
-                        asset_id,
-                        primitive_index,
-                        ..
-                    } => {
-                        if let Some(asset) = uploaded_assets.get(&asset_id) {
-                            asset
-                                .primitives
-                                .get(primitive_index)
-                                .is_some_and(Option::is_some)
-                        } else {
-                            frame_assets_by_id
-                                .get(&asset_id)
-                                .and_then(|a| a.primitives.get(primitive_index))
-                                .is_some_and(|p| {
-                                    !p.vertex_bytes.is_empty()
-                                        && !p.index_bytes.is_empty()
-                                        && p.index_count > 0
-                                })
+            let (resolved_draws, resolved_shadow_draws) = {
+                let uploaded_assets = self.uploaded_assets.0.borrow();
+                let mut frame_assets_by_id: CompactU64HashMap<u32, &Scene3dAssetUpload<'_>> =
+                    CompactU64HashMap::with_capacity(params.assets.len());
+                for asset in params.assets {
+                    let _ = frame_assets_by_id.get_or_insert_with(asset.asset_id, || asset);
+                }
+                let draw_will_resolve = |draw: &Scene3dPassDraw<'_>| -> bool {
+                    match draw.geometry {
+                        Scene3dGeometryRef::ProceduralMesh {
+                            mesh_id,
+                            vertex_bytes,
+                            index_bytes,
+                            index_count,
+                            ..
+                        } => {
+                            (!vertex_bytes.is_empty()
+                                && !index_bytes.is_empty()
+                                && index_count > 0)
+                                || unique_proc_meshes.contains_key(&mesh_id)
+                                || state.procedural_meshes.contains_key(&mesh_id)
+                        }
+                        Scene3dGeometryRef::ModelPrimitive {
+                            asset_id,
+                            primitive_index,
+                            ..
+                        } => {
+                            if let Some(asset) = uploaded_assets.get(&asset_id) {
+                                asset
+                                    .primitives
+                                    .get(primitive_index)
+                                    .is_some_and(Option::is_some)
+                            } else {
+                                frame_assets_by_id
+                                    .get(&asset_id)
+                                    .and_then(|a| a.primitives.get(primitive_index))
+                                    .is_some_and(|p| {
+                                        !p.vertex_bytes.is_empty()
+                                            && !p.index_bytes.is_empty()
+                                            && p.index_count > 0
+                                    })
+                            }
                         }
                     }
-                }
+                };
+                let resolved_draws: Vec<usize> = ordered_indices
+                    .iter()
+                    .copied()
+                    .filter(|&draw_idx| params.draws.get(draw_idx).is_some_and(&draw_will_resolve))
+                    .collect();
+                let resolved_shadow_draws: Vec<usize> = if want_shadow && !shadow_casters.is_empty()
+                {
+                    shadow_casters
+                        .iter()
+                        .map(|&(_, draw_idx)| draw_idx)
+                        .filter(|&draw_idx| {
+                            params.draws.get(draw_idx).is_some_and(&draw_will_resolve)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (resolved_draws, resolved_shadow_draws)
             };
-            let mut ctx = ore.borrow_mut();
-            for &draw_idx in &ordered_indices {
-                let draw = &params.draws[draw_idx];
-                if !draw_will_resolve(draw) {
+            // Pass 1: Compile any uncompiled custom Material3d shaders and ONLY
+            // the exact `(blend_mode, double_sided, mirrored, instanced)`
+            // variants referenced by resolved draws. If an instanced custom
+            // variant fails, drop `instanced` so instanced draws fall back to
+            // built-in PBR; if a non-instanced custom variant fails, evict the
+            // custom material so ALL resolved draws sharing it (including
+            // earlier draws in this frame) fall back cleanly to built-in PBR in
+            // Pass 2.
+            for &draw_idx in &resolved_draws {
+                let Some(draw) = params.draws.get(draw_idx) else {
                     continue;
+                };
+                if let Some(ref mat) = draw.custom_material {
+                    let wants_inst = effective_draw_instance_count(draw) > 0;
+                    let variant = CustomMaterialVariantSpec {
+                        blend_mode: draw.blend_mode,
+                        double_sided: draw.double_sided,
+                        mirrored: draw.mirrored,
+                        instanced: wants_inst,
+                    };
+                    self.ensure_custom_material_compiled(
+                        &ore,
+                        mat.asset_id,
+                        mat.artifact_bytes,
+                        mat.provenance.clone(),
+                        profile,
+                        target_format,
+                        sample_count,
+                        &[variant],
+                    );
                 }
+            }
+            let mut ctx = ore.borrow_mut();
+            // Pass 2: Ensure built-in PBR variants for every resolved draw not
+            // backed by a surviving custom material (including any earlier
+            // draws whose shared custom material was evicted in Pass 1).
+            for &draw_idx in &resolved_draws {
+                let Some(draw) = params.draws.get(draw_idx) else {
+                    continue;
+                };
                 let wants_inst = effective_draw_instance_count(draw) > 0;
-                let custom_mat_id =
-                    draw.custom_material
-                        .as_ref()
-                        .map(|m| m.asset_id)
-                        .filter(|&aid| {
-                            self.custom_materials
-                                .get(&(aid, sample_count))
-                                .is_some_and(|p| !wants_inst || p.instanced.is_some())
-                        });
-                if let Some(aid) = custom_mat_id {
-                    if draw.blend_mode == Scene3dBlendMode::Additive
-                        && let Some(pipes) = self.custom_materials.get_mut(&(aid, sample_count))
-                    {
-                        let use_inst = wants_inst && pipes.instanced.is_some();
-                        pipes.variants_mut(use_inst).ensure_variant(
-                            &mut *ctx,
-                            Scene3dBlendMode::Additive,
-                            draw.double_sided,
-                            draw.mirrored,
-                        )?;
-                    }
-                } else if let Some(pbr_pipes) = self.pbr_pipelines.get_mut(&sample_count) {
+                let has_surviving_custom = draw.custom_material.as_ref().is_some_and(|m| {
+                    self.custom_materials
+                        .get(&(m.asset_id, sample_count))
+                        .is_some_and(|p| !wants_inst || p.instanced.is_some())
+                });
+                if !has_surviving_custom
+                    && let Some(pbr_pipes) = self.pbr_pipelines.get_mut(&sample_count)
+                {
                     let use_inst = wants_inst && pbr_pipes.instanced.is_some();
                     pbr_pipes.variants_mut(use_inst).ensure_variant(
                         &mut *ctx,
@@ -1263,14 +1532,13 @@ impl Scene3dGpuCache {
                 }
             }
             if want_shadow
-                && !shadow_casters.is_empty()
+                && !resolved_shadow_draws.is_empty()
                 && let Some(ref mut shadow_pipes) = self.shadow_pipelines
             {
-                for &(_, draw_idx) in &shadow_casters {
-                    let draw = &params.draws[draw_idx];
-                    if !draw_will_resolve(draw) {
+                for &draw_idx in &resolved_shadow_draws {
+                    let Some(draw) = params.draws.get(draw_idx) else {
                         continue;
-                    }
+                    };
                     let wants_inst = effective_draw_instance_count(draw) > 0;
                     let use_inst = wants_inst && shadow_pipes.instanced.is_some();
                     shadow_pipes.variants_mut(use_inst).ensure_variant(
@@ -2570,6 +2838,7 @@ fn compile_scene3d_pbr_pipelines(
     compile_scene3d_color_shader(ore, &artifact, profile, format, sample_count, SCENE3D_LABEL)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_custom_material_pipelines(
     ore: &OreContextHandle,
     asset_id: u32,
@@ -2578,6 +2847,7 @@ fn compile_custom_material_pipelines(
     profile: GpuCanvasShaderProfile,
     format: TextureFormat,
     sample_count: u32,
+    required_variants: &[CustomMaterialVariantSpec],
 ) -> Result<CompiledScene3dPipelines, String> {
     let artifact = decode_hook_artifact(asset_id, artifact_bytes, provenance, profile)?;
     let mut compiled = compile_scene3d_color_shader(
@@ -2588,43 +2858,25 @@ fn compile_custom_material_pipelines(
         sample_count,
         "nuxie.scene3d.material",
     )?;
-    // Validate custom Material3d shaders eagerly across `Opaque` and
-    // `AlphaBlend` inside `prepare_custom_materials_for_samples` BEFORE
-    // `draw_scene3d` bakes alpha mode, culling, UBOs, and shadow eligibility
-    // into draw packets or caches surfaces (leaving `Additive` lazy until an
-    // additive draw requests it, and keeping built-in PBR and Shadow 100%
-    // lazy). If only the instanced entry fails pipeline validation, drop
-    // `instanced` so instancing fallback is decided before packet construction.
+    // Compile the shader module once and validate ONLY the exact variants
+    // required by live materials (typically 1 PSO per material instead of all
+    // 16 permutations). Any additional `(blend_mode, double_sided, mirrored)`
+    // variant encountered later is validated before packet execution or lazily
+    // on demand inside `execute_pass`, with automatic PBR fallback on failure.
     let mut ctx = ore.borrow_mut();
-    for blend_mode in [Scene3dBlendMode::Opaque, Scene3dBlendMode::AlphaBlend] {
-        for double_sided in [false, true] {
-            for mirrored in [false, true] {
-                compiled.non_instanced.ensure_variant(
-                    &mut *ctx,
-                    blend_mode,
-                    double_sided,
-                    mirrored,
-                )?;
+    for &v in required_variants {
+        if v.instanced {
+            if let Some(inst) = compiled.instanced.as_mut()
+                && inst
+                    .ensure_variant(&mut *ctx, v.blend_mode, v.double_sided, v.mirrored)
+                    .is_err()
+            {
+                compiled.instanced = None;
             }
-        }
-    }
-    if let Some(inst) = compiled.instanced.as_mut() {
-        let mut inst_ok = true;
-        'inst_validate: for blend_mode in [Scene3dBlendMode::Opaque, Scene3dBlendMode::AlphaBlend] {
-            for double_sided in [false, true] {
-                for mirrored in [false, true] {
-                    if inst
-                        .ensure_variant(&mut *ctx, blend_mode, double_sided, mirrored)
-                        .is_err()
-                    {
-                        inst_ok = false;
-                        break 'inst_validate;
-                    }
-                }
-            }
-        }
-        if !inst_ok {
-            compiled.instanced = None;
+        } else {
+            compiled
+                .non_instanced
+                .ensure_variant(&mut *ctx, v.blend_mode, v.double_sided, v.mirrored)?;
         }
     }
     Ok(compiled)
@@ -3806,6 +4058,7 @@ mod tests {
             fail_custom_blend_enabled: bool,
             fail_all_custom: bool,
             fail_custom_instanced: bool,
+            custom_pipeline_compiles: usize,
         }
 
         impl SelectiveFailOreContext {
@@ -3815,6 +4068,7 @@ mod tests {
                     fail_custom_blend_enabled: false,
                     fail_all_custom: false,
                     fail_custom_instanced: false,
+                    custom_pipeline_compiles: 0,
                 }
             }
         }
@@ -3873,6 +4127,9 @@ mod tests {
                 error: Option<&mut String>,
             ) -> Option<AnyResourceHandle> {
                 let is_custom = desc.label == Some("nuxie.scene3d.material");
+                if is_custom {
+                    self.custom_pipeline_compiles += 1;
+                }
                 if is_custom
                     && (self.fail_all_custom
                         || (self.fail_custom_instanced && desc.vertexBufferCount == 2)
@@ -3915,15 +4172,22 @@ mod tests {
             }
         }
 
-        // 1. Eager validation inside `compile_custom_material_pipelines` rejects
-        //    non-compilable custom shaders up front and drops failing instanced
-        //    entry points before draw packets are constructed.
+        // 1. Canonical validation inside `compile_custom_material_pipelines`
+        //    rejects non-compilable custom shaders up front and drops failing
+        //    instanced entry points while compiling ONLY the exact requested
+        //    canonical variant(s) instead of all 16 permutations.
         let ctx_fail_all = Rc::new(RefCell::new({
             let mut c = SelectiveFailOreContext::new();
             c.fail_all_custom = true;
             c
         }));
         let ore_fail_all: OreContextHandle = ctx_fail_all.clone();
+        let v_opaque = |double_sided, instanced| CustomMaterialVariantSpec {
+            blend_mode: Scene3dBlendMode::Opaque,
+            double_sided,
+            mirrored: false,
+            instanced,
+        };
         assert!(
             compile_custom_material_pipelines(
                 &ore_fail_all,
@@ -3933,10 +4197,12 @@ mod tests {
                 GpuCanvasShaderProfile::WebGpu,
                 TextureFormat::rgba8unorm,
                 1,
+                &[v_opaque(false, false)],
             )
             .is_err(),
             "custom material whose canonical pipeline fails must fail prepare up front"
         );
+        assert_eq!(ctx_fail_all.borrow().custom_pipeline_compiles, 1);
 
         let ctx_fail_inst = Rc::new(RefCell::new({
             let mut c = SelectiveFailOreContext::new();
@@ -3952,26 +4218,33 @@ mod tests {
             GpuCanvasShaderProfile::WebGpu,
             TextureFormat::rgba8unorm,
             1,
+            &[v_opaque(true, false), v_opaque(true, true)],
         )
         .expect("non-instanced custom material should still succeed");
         assert!(
             compiled_no_inst.instanced.is_none(),
             "instanced variant set must be dropped up front when its canonical pipeline fails"
         );
+        // Exactly 2 pipeline attempts: 1 canonical non-instanced + 1 canonical instanced.
+        assert_eq!(ctx_fail_inst.borrow().custom_pipeline_compiles, 2);
         assert!(
             compiled_no_inst
                 .non_instanced
-                .pipeline_for(Scene3dBlendMode::Opaque, false, false)
+                .pipeline_for(Scene3dBlendMode::Opaque, true, false)
                 .is_some()
                 && compiled_no_inst
                     .non_instanced
-                    .pipeline_for(Scene3dBlendMode::AlphaBlend, false, false)
-                    .is_some()
+                    .pipeline_for(Scene3dBlendMode::Opaque, false, false)
+                    .is_none()
+                && compiled_no_inst
+                    .non_instanced
+                    .pipeline_for(Scene3dBlendMode::AlphaBlend, true, false)
+                    .is_none()
                 && compiled_no_inst
                     .non_instanced
                     .pipeline_for(Scene3dBlendMode::Additive, false, false)
                     .is_none(),
-            "custom material preflight should compile Opaque + AlphaBlend (8 variants) and keep Additive lazy"
+            "custom material preflight must compile ONLY the exact requested canonical variant and keep all other permutations lazy"
         );
         compiled_no_inst
             .non_instanced
@@ -3988,17 +4261,27 @@ mod tests {
                 .pipeline_for(Scene3dBlendMode::Additive, false, false)
                 .is_some()
         );
+        assert_eq!(ctx_fail_inst.borrow().custom_pipeline_compiles, 3);
 
-        // 2. When a non-default variant (e.g. AlphaBlend) of a custom material
-        //    fails pipeline compilation, `compile_custom_material_pipelines`
-        //    rejects the custom material up front during prepare (before any
-        //    draw packets, shadows, or retained surfaces are built).
+        // 2. When two materials share one shader with Opaque + AlphaBlend and
+        //    AlphaBlend fails, requesting both variants evicts the shader up
+        //    front during prepare; when only Opaque is requested, preparing
+        //    succeeds in 1 PSO and does not touch AlphaBlend or instanced
+        //    permutations. If a later draw demands AlphaBlend,
+        //    `validate_custom_material_variants_for_samples` evicts it and
+        //    signals the caller to rebuild PBR fallback packets.
         let ctx_blend_fail = Rc::new(RefCell::new({
             let mut c = SelectiveFailOreContext::new();
             c.fail_custom_blend_enabled = true;
             c
         }));
         let ore_blend_fail: OreContextHandle = ctx_blend_fail.clone();
+        let v_alpha = CustomMaterialVariantSpec {
+            blend_mode: Scene3dBlendMode::AlphaBlend,
+            double_sided: false,
+            mirrored: false,
+            instanced: false,
+        };
         assert!(
             compile_custom_material_pipelines(
                 &ore_blend_fail,
@@ -4008,9 +4291,280 @@ mod tests {
                 GpuCanvasShaderProfile::WebGpu,
                 TextureFormat::rgba8unorm,
                 1,
+                &[v_opaque(false, false), v_alpha],
             )
             .is_err(),
-            "custom material failing any blend/cull variant must fail up front before packet construction"
+            "shared shader failing any required AlphaBlend variant must fail prepare up front"
         );
+        let compiled_opaque = compile_custom_material_pipelines(
+            &ore_blend_fail,
+            43,
+            nux_model3d::RAW_SCENE3D_PBR_RSTB,
+            None,
+            GpuCanvasShaderProfile::WebGpu,
+            TextureFormat::rgba8unorm,
+            1,
+            &[v_opaque(true, false)],
+        )
+        .expect("Opaque-only material must compile only its Opaque double-sided PSO");
+        assert!(
+            compiled_opaque
+                .non_instanced
+                .pipeline_for(Scene3dBlendMode::Opaque, true, false)
+                .is_some()
+                && compiled_opaque
+                    .instanced
+                    .as_ref()
+                    .is_some_and(|i| i.variants.iter().all(Option::is_none)),
+            "instanced PSOs must remain completely uncompiled when not requested"
+        );
+        // Verify `prepare_custom_materials_for_samples` returns `false` for
+        // already-compiled variants and returns `true` + evicts asset 43 when
+        // an AlphaBlend draw fails lazy compilation (including newly-compiled
+        // fallback shaders).
+        let mut cache_validate = Scene3dGpuCache::new();
+        cache_validate.custom_materials.insert((43, 1), compiled_opaque);
+        struct OreOnlyFactory {
+            inner: crate::NullFactory,
+            ore: OreContextHandle,
+        }
+        impl crate::Factory for OreOnlyFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: crate::RenderBufferType,
+                f: crate::RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn crate::RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[crate::ColorInt],
+                s: &[f32],
+            ) -> Box<dyn crate::RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, s)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[crate::ColorInt],
+                s: &[f32],
+            ) -> Box<dyn crate::RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, s)
+            }
+            fn make_render_path(
+                &mut self,
+                raw: crate::RawPath,
+                fill: crate::FillRule,
+            ) -> Box<dyn crate::RenderPath> {
+                self.inner.make_render_path(raw, fill)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn crate::RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn crate::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn crate::RenderImage>, crate::ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+        }
+        let mut fac_validate = OreOnlyFactory {
+            inner: crate::NullFactory,
+            ore: Rc::clone(&ore_blend_fail),
+        };
+        assert!(
+            !cache_validate.prepare_custom_materials_for_samples(
+                &mut fac_validate,
+                &[CustomMaterialPrepareSpec {
+                    asset_id: 43,
+                    artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    provenance: None,
+                    required_variants: vec![v_opaque(true, false)],
+                }],
+                1,
+            ),
+            "already-compiled variant must not trigger rebuild"
+        );
+        assert!(
+            cache_validate.prepare_custom_materials_for_samples(
+                &mut fac_validate,
+                &[CustomMaterialPrepareSpec {
+                    asset_id: 43,
+                    artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    provenance: None,
+                    required_variants: vec![v_alpha],
+                }],
+                1,
+            ),
+            "failing lazy variant must evict custom material and request packet rebuild"
+        );
+        assert!(
+            cache_validate.is_custom_material_failed_for_samples(43, 1),
+            "evicted material must report failed so rebuilt packets fall back to PBR"
+        );
+        // A newly exposed fallback shader (asset 44, not yet in cache) that fails
+        // AlphaBlend must also compile-on-demand, mark failed, and return `true`.
+        assert!(
+            cache_validate.prepare_custom_materials_for_samples(
+                &mut fac_validate,
+                &[CustomMaterialPrepareSpec {
+                    asset_id: 44,
+                    artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    provenance: None,
+                    required_variants: vec![v_alpha],
+                }],
+                1,
+            ),
+            "uncached fallback shader failing compilation must also request packet rebuild"
+        );
+        assert!(cache_validate.is_custom_material_failed_for_samples(44, 1));
+
+        // 3. `prewarm_custom_materials` forwards raw backend source + canonical
+        //    pipeline hint ONLY when `supportsShaderPrewarm()` is true.
+        struct PrewarmSpyOre {
+            base: Context,
+            supports: bool,
+            enqueued: Vec<(usize, Option<String>, u32, bool)>,
+        }
+        impl ContextApi for PrewarmSpyOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, m: &str) {
+                self.base.setLastError(m);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makePipeline(
+                &mut self,
+                _: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+            fn supportsShaderPrewarm(&self) -> bool {
+                self.supports
+            }
+            fn prewarmShaderSource(
+                &mut self,
+                code: &[u8],
+                hint: Option<&ShaderPrewarmPipelineHint>,
+            ) -> bool {
+                self.enqueued.push((
+                    code.len(),
+                    hint.map(|h| h.vertex_entry.clone()),
+                    hint.map_or(0, |h| h.sample_count),
+                    hint.is_some_and(|h| h.color_targets[0].blendEnabled),
+                ));
+                self.supports
+            }
+        }
+
+        let cache = Scene3dGpuCache::new();
+        let specs = [Material3dPrewarmSpec {
+            asset_id: 7,
+            artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+            provenance: None,
+            blend_mode: Scene3dBlendMode::AlphaBlend,
+            double_sided: true,
+            sample_count: 4,
+        }];
+        let spy_off = Rc::new(RefCell::new(PrewarmSpyOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            supports: false,
+            enqueued: Vec::new(),
+        }));
+        let ore_off: OreContextHandle = spy_off.clone();
+        let admitted_off = cache.prewarm_custom_materials(&ore_off, &specs);
+        assert_eq!(admitted_off, vec![false]);
+        assert!(
+            spy_off.borrow().enqueued.is_empty(),
+            "backends with supportsShaderPrewarm == false must not enqueue prewarm jobs"
+        );
+
+        let mut feats = Features::default();
+        feats.maxSamples = 4;
+        let spy_on = Rc::new(RefCell::new(PrewarmSpyOre {
+            base: nux_ore_metal::new_context_backend_base(feats, None),
+            supports: true,
+            enqueued: Vec::new(),
+        }));
+        let ore_on: OreContextHandle = spy_on.clone();
+        let admitted_on = cache.prewarm_custom_materials(&ore_on, &specs);
+        assert_eq!(admitted_on, vec![true]);
+        assert_eq!(spy_on.borrow().enqueued.len(), 1);
+        let (code_len, vs_entry, samples, blend_enabled) = &spy_on.borrow().enqueued[0];
+        assert!(*code_len > 0);
+        assert_eq!(vs_entry.as_deref(), Some("vs_main"));
+        assert_eq!(*samples, 4);
+        assert!(*blend_enabled);
     }
 }

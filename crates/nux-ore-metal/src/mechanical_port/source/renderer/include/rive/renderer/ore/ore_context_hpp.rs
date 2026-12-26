@@ -51,6 +51,30 @@ pub struct GpuPassTiming {
     pub milliseconds: f64,
 }
 
+/// Optional vertex-buffer layout hint attached to [`ShaderPrewarmPipelineHint`].
+#[derive(Clone, Debug)]
+pub struct ShaderPrewarmVertexBufferHint {
+    pub stride: u32,
+    pub step_mode: VertexStepMode,
+    /// `(shader_slot, byte_offset, format)` triples matching `VertexAttribute`.
+    pub attributes: Vec<(u32, u32, VertexFormat)>,
+}
+
+/// Optional canonical render-pipeline hint attached to [`ContextApi::prewarmShaderSource`].
+/// Backends with thread-safe pipeline compilation (e.g. Apple Metal) may compile
+/// the matching `MTLRenderPipelineState` off-thread immediately after compiling
+/// the shader library so first draw hits both library and PSO caches.
+#[derive(Clone)]
+pub struct ShaderPrewarmPipelineHint {
+    pub vertex_entry: String,
+    pub fragment_entry: Option<String>,
+    pub vertex_buffers: Vec<ShaderPrewarmVertexBufferHint>,
+    pub color_targets: Vec<ColorTargetState>,
+    pub depth_format: TextureFormat,
+    pub sample_count: u32,
+    pub label: Option<String>,
+}
+
 pub const kGpuProfileReportFrames: u32 = 120;
 
 fn profile_env_enabled() -> bool {
@@ -501,6 +525,30 @@ pub trait ContextApi {
         height: u32,
     ) -> Option<AnyResourceHandle>;
     fn shaderTarget(&self) -> ShaderTarget;
+    /// Returns `true` when this backend implements asynchronous background
+    /// shader/pipeline prewarming via [`Self::prewarmShaderSource`].
+    fn supportsShaderPrewarm(&self) -> bool {
+        false
+    }
+    /// Returns `true` when the backend's bounded background prewarm queue can
+    /// accept new shader/pipeline work without decoding artifacts only to drop
+    /// them under cache pressure.
+    fn hasShaderPrewarmCapacity(&self) -> bool {
+        self.supportsShaderPrewarm()
+    }
+    /// Schedules asynchronous background pre-compilation of raw backend shader
+    /// source bytes (and an optional canonical render pipeline hint) when
+    /// supported by the backend. Returns `true` when the request was admitted
+    /// (or is already cached/in-flight/permanently failed) and `false` when
+    /// declined (e.g. backend unsupported or bounded cache slots are currently
+    /// full with in-flight work, so callers may retry on a later frame).
+    fn prewarmShaderSource(
+        &mut self,
+        _code: &[u8],
+        _pipeline_hint: Option<&ShaderPrewarmPipelineHint>,
+    ) -> bool {
+        false
+    }
 }
 
 // Backend-agnostic Ore graphics context.

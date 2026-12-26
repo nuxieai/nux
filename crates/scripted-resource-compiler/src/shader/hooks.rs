@@ -136,15 +136,16 @@ const GROUP0_PREV_BINDINGS: &str = r#"@group(0) @binding(1) var nux_prev: textur
 @group(0) @binding(2) var nux_sampler: sampler;
 "#;
 
-const NUX_PROCEDURALS_PRELUDE: &str = r#"// --- Nuxie Deterministic Procedural Prelude (nux_procedurals) ---
-const NUX_PI: f32 = 3.141592653589793;
-const NUX_TAU: f32 = 6.283185307179586;
+const NUX_PROC_HEADER: &str = "// --- Nuxie Deterministic Procedural Prelude (nux_procedurals) ---\n";
+const NUX_PROC_PI: &str = "const NUX_PI: f32 = 3.141592653589793;\n";
+const NUX_PROC_TAU: &str = "const NUX_TAU: f32 = 6.283185307179586;\n";
 
-fn nux_rotl(x: u32, k: u32) -> u32 {
+const NUX_PROC_ROTL: &str = r#"fn nux_rotl(x: u32, k: u32) -> u32 {
     return (x << k) | (x >> (32u - k));
 }
+"#;
 
-// Bob Jenkins lookup3 finalizer — deterministic integer hash across Metal/Vulkan/WebGPU/WebGL2.
+const NUX_PROC_HASH: &str = r#"// Bob Jenkins lookup3 finalizer — deterministic integer hash across Metal/Vulkan/WebGPU/WebGL2.
 fn nux_hash(x: u32, y: u32, z: u32) -> u32 {
     var a: u32 = 0xdeadbeefu + 13u + x;
     var b: u32 = 0xdeadbeefu + 13u + y;
@@ -158,20 +159,23 @@ fn nux_hash(x: u32, y: u32, z: u32) -> u32 {
     c = c ^ b; c = c - nux_rotl(b, 24u);
     return c;
 }
+"#;
 
-fn nux_random(p: vec3<i32>) -> f32 {
+const NUX_PROC_RANDOM: &str = r#"fn nux_random(p: vec3<i32>) -> f32 {
     return f32(nux_hash(u32(p.x), u32(p.y), u32(p.z))) / 4294967295.0;
 }
+"#;
 
-fn nux_random3(p: vec3<i32>) -> vec3<f32> {
+const NUX_PROC_RANDOM3: &str = r#"fn nux_random3(p: vec3<i32>) -> vec3<f32> {
     return vec3<f32>(
         nux_random(p),
         nux_random(p.yzx + vec3<i32>(19, 47, 101)),
         nux_random(p.zxy + vec3<i32>(73, 11, 29))
     );
 }
+"#;
 
-fn nux_grad3(h_in: u32, p: vec3<f32>) -> f32 {
+const NUX_PROC_GRAD3: &str = r#"fn nux_grad3(h_in: u32, p: vec3<f32>) -> f32 {
     let h = h_in & 15u;
     let u = select(p.y, p.x, h < 8u);
     let v = select(select(p.z, p.x, h == 12u || h == 14u), p.y, h < 4u);
@@ -179,8 +183,9 @@ fn nux_grad3(h_in: u32, p: vec3<f32>) -> f32 {
     let sv = select(v, -v, (h & 2u) != 0u);
     return su + sv;
 }
+"#;
 
-// Quintic-interpolated 3D Perlin noise in roughly [-1, 1].
+const NUX_PROC_NOISE3D: &str = r#"// Quintic-interpolated 3D Perlin noise in roughly [-1, 1].
 fn nux_noise3d(p: vec3<f32>) -> f32 {
     let cell = vec3<i32>(floor(p));
     let f = fract(p);
@@ -215,8 +220,9 @@ fn nux_noise3d(p: vec3<f32>) -> f32 {
     let c1 = mix(c01, c11, t.y);
     return 0.982 * mix(c0, c1, t.z);
 }
+"#;
 
-fn nux_grad2(h_in: u32, px: f32, py: f32) -> f32 {
+const NUX_PROC_GRAD2: &str = r#"fn nux_grad2(h_in: u32, px: f32, py: f32) -> f32 {
     let h = h_in & 15u;
     let u = select(py, px, h < 8u);
     let v = select(select(0.0, px, h == 12u || h == 14u), py, h < 4u);
@@ -224,8 +230,9 @@ fn nux_grad2(h_in: u32, px: f32, py: f32) -> f32 {
     let sv = select(v, -v, (h & 2u) != 0u);
     return su + sv;
 }
+"#;
 
-fn nux_noise2d(p: vec2<f32>) -> f32 {
+const NUX_PROC_NOISE2D: &str = r#"fn nux_noise2d(p: vec2<f32>) -> f32 {
     let cell = vec2<i32>(floor(p));
     let f = fract(p);
     let t = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
@@ -245,8 +252,9 @@ fn nux_noise2d(p: vec2<f32>) -> f32 {
     );
     return 0.982 * mix(c00, c10, t.y);
 }
+"#;
 
-fn nux_fbm2d(p_in: vec2<f32>) -> f32 {
+const NUX_PROC_FBM2D: &str = r#"fn nux_fbm2d(p_in: vec2<f32>) -> f32 {
     let p0 = p_in;
     let p1 = p0 * 2.02 + vec2<f32>(17.3, 31.7);
     let p2 = p1 * 2.02 + vec2<f32>(17.3, 31.7);
@@ -255,8 +263,9 @@ fn nux_fbm2d(p_in: vec2<f32>) -> f32 {
         + 0.125 * nux_noise2d(p2))
         + 0.0625 * nux_noise2d(p3);
 }
+"#;
 
-// 2D Voronoi returning vec2(nearest_dist, cell_hash_0_to_1).
+const NUX_PROC_VORONOI2D: &str = r#"// 2D Voronoi returning vec2(nearest_dist, cell_hash_0_to_1).
 fn nux_voronoi2d(p: vec2<f32>) -> vec2<f32> {
     let base = vec2<i32>(floor(p));
     let f = fract(p);
@@ -276,26 +285,30 @@ fn nux_voronoi2d(p: vec2<f32>) -> vec2<f32> {
     }
     return vec2<f32>(sqrt(best_d), best_id);
 }
+"#;
 
-fn nux_srgb_channel_to_linear(c: f32) -> f32 {
+const NUX_PROC_SRGB_CH_TO_LIN: &str = r#"fn nux_srgb_channel_to_linear(c: f32) -> f32 {
     let x = max(c, 0.0);
     return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
 }
+"#;
 
-fn nux_srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+const NUX_PROC_SRGB_TO_LIN: &str = r#"fn nux_srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
         nux_srgb_channel_to_linear(c.r),
         nux_srgb_channel_to_linear(c.g),
         nux_srgb_channel_to_linear(c.b)
     );
 }
+"#;
 
-fn nux_linear_channel_to_srgb(c: f32) -> f32 {
+const NUX_PROC_LIN_CH_TO_SRGB: &str = r#"fn nux_linear_channel_to_srgb(c: f32) -> f32 {
     let x = max(c, 0.0);
     return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
 }
+"#;
 
-fn nux_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+const NUX_PROC_LIN_TO_SRGB: &str = r#"fn nux_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
         nux_linear_channel_to_srgb(c.r),
         nux_linear_channel_to_srgb(c.g),
@@ -303,6 +316,91 @@ fn nux_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     );
 }
 "#;
+
+/// Emits only the `nux_procedurals` constants and helper functions transitively
+/// referenced by comment-stripped `code`, avoiding dead WGSL/MSL helper bloat
+/// (~130 lines / ~9.7 KB MSL) on shaders that never invoke procedural helpers.
+fn append_used_procedurals_prelude(out: &mut String, code: &str) {
+    let need_pi = contains_ident(code, "NUX_PI");
+    let need_tau = contains_ident(code, "NUX_TAU");
+    let need_voronoi2d = contains_ident(code, "nux_voronoi2d");
+    let need_fbm2d = contains_ident(code, "nux_fbm2d");
+    let need_noise2d = need_fbm2d || contains_ident(code, "nux_noise2d");
+    let need_grad2 = need_noise2d || contains_ident(code, "nux_grad2");
+    let need_noise3d = contains_ident(code, "nux_noise3d");
+    let need_grad3 = need_noise3d || contains_ident(code, "nux_grad3");
+    let need_random3 = need_voronoi2d || contains_ident(code, "nux_random3");
+    let need_random = need_random3 || contains_ident(code, "nux_random");
+    let need_hash = need_random || need_noise2d || need_noise3d || contains_ident(code, "nux_hash");
+    let need_rotl = need_hash || contains_ident(code, "nux_rotl");
+    let need_srgb_to_lin = contains_ident(code, "nux_srgb_to_linear");
+    let need_srgb_ch_to_lin =
+        need_srgb_to_lin || contains_ident(code, "nux_srgb_channel_to_linear");
+    let need_lin_to_srgb = contains_ident(code, "nux_linear_to_srgb");
+    let need_lin_ch_to_srgb =
+        need_lin_to_srgb || contains_ident(code, "nux_linear_channel_to_srgb");
+
+    let any = need_pi
+        || need_tau
+        || need_rotl
+        || need_grad3
+        || need_grad2
+        || need_srgb_ch_to_lin
+        || need_lin_ch_to_srgb;
+    if !any {
+        return;
+    }
+
+    out.push_str(NUX_PROC_HEADER);
+    if need_pi {
+        out.push_str(NUX_PROC_PI);
+    }
+    if need_tau {
+        out.push_str(NUX_PROC_TAU);
+    }
+    if need_rotl {
+        out.push_str(NUX_PROC_ROTL);
+    }
+    if need_hash {
+        out.push_str(NUX_PROC_HASH);
+    }
+    if need_random {
+        out.push_str(NUX_PROC_RANDOM);
+    }
+    if need_random3 {
+        out.push_str(NUX_PROC_RANDOM3);
+    }
+    if need_grad3 {
+        out.push_str(NUX_PROC_GRAD3);
+    }
+    if need_noise3d {
+        out.push_str(NUX_PROC_NOISE3D);
+    }
+    if need_grad2 {
+        out.push_str(NUX_PROC_GRAD2);
+    }
+    if need_noise2d {
+        out.push_str(NUX_PROC_NOISE2D);
+    }
+    if need_fbm2d {
+        out.push_str(NUX_PROC_FBM2D);
+    }
+    if need_voronoi2d {
+        out.push_str(NUX_PROC_VORONOI2D);
+    }
+    if need_srgb_ch_to_lin {
+        out.push_str(NUX_PROC_SRGB_CH_TO_LIN);
+    }
+    if need_srgb_to_lin {
+        out.push_str(NUX_PROC_SRGB_TO_LIN);
+    }
+    if need_lin_ch_to_srgb {
+        out.push_str(NUX_PROC_LIN_CH_TO_SRGB);
+    }
+    if need_lin_to_srgb {
+        out.push_str(NUX_PROC_LIN_TO_SRGB);
+    }
+}
 
 const QUAD_AUTO_VERTEX: &str = r#"@vertex
 fn vs_main(@builtin(vertex_index) idx: u32) -> NuxVert {
@@ -410,7 +508,7 @@ fn fs_main(in: NuxPaintVert) -> @location(0) vec4<f32> {
 }
 "#;
 
-const MATERIAL3D_PRELUDE: &str = r#"// --- Nuxie Engine Material3D Group 0 Prelude (720B NuxScene3d UBO, bindings 0..=12) ---
+const MATERIAL3D_CORE_STRUCTS_PRELUDE: &str = r#"// --- Nuxie Engine Material3D Group 0 Prelude (720B NuxScene3d UBO, bindings 0..=12) ---
 struct NuxLight3d {
     pos_type: vec4<f32>,
     dir_range: vec4<f32>,
@@ -446,20 +544,9 @@ struct NuxScene3d {
 };
 
 @group(0) @binding(0) var<uniform> nux: NuxScene3d;
-@group(0) @binding(1) var nux_base_color_tex: texture_2d<f32>;
-@group(0) @binding(2) var nux_mr_tex: texture_2d<f32>;
-@group(0) @binding(3) var nux_emissive_tex: texture_2d<f32>;
-@group(0) @binding(4) var nux_normal_tex: texture_2d<f32>;
-@group(0) @binding(5) var nux_occlusion_tex: texture_2d<f32>;
-@group(0) @binding(6) var nux_shadow_tex: texture_2d<f32>;
-@group(0) @binding(7) var nux_base_color_sampler: sampler;
-@group(0) @binding(8) var nux_mr_sampler: sampler;
-@group(0) @binding(9) var nux_emissive_sampler: sampler;
-@group(0) @binding(10) var nux_normal_sampler: sampler;
-@group(0) @binding(11) var nux_occlusion_sampler: sampler;
-@group(0) @binding(12) var nux_shadow_sampler: sampler;
+"#;
 
-struct NuxVertexIn3d {
+const MATERIAL3D_IO_AND_VERTEX_PRELUDE: &str = r#"struct NuxVertexIn3d {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
@@ -519,16 +606,6 @@ struct NuxMaterialOut {
     unlit: f32,
 };
 
-var<private> _nux_base_sample: vec4<f32>;
-var<private> _nux_mr_sample: vec4<f32>;
-var<private> _nux_em_sample: vec4<f32>;
-var<private> _nux_normal_sample: vec4<f32>;
-var<private> _nux_occ_sample: vec4<f32>;
-var<private> _nux_dp1: vec3<f32>;
-var<private> _nux_dp2: vec3<f32>;
-var<private> _nux_duv1: vec2<f32>;
-var<private> _nux_duv2: vec2<f32>;
-
 fn _nux_reconstruct_instance_model(
     row0: vec4<f32>,
     row1: vec4<f32>,
@@ -560,6 +637,17 @@ fn _nux_transform_normal(model: mat4x4<f32>, local_normal: vec3<f32>) -> vec3<f3
     let wn_len = length(wn);
     return select(vec3<f32>(0.0, 1.0, 0.0), wn / wn_len, wn_len > 1e-6);
 }
+"#;
+
+const MATERIAL3D_PBR_DEFAULT_PRELUDE: &str = r#"var<private> _nux_base_sample: vec4<f32>;
+var<private> _nux_mr_sample: vec4<f32>;
+var<private> _nux_em_sample: vec4<f32>;
+var<private> _nux_normal_sample: vec4<f32>;
+var<private> _nux_occ_sample: vec4<f32>;
+var<private> _nux_dp1: vec3<f32>;
+var<private> _nux_dp2: vec3<f32>;
+var<private> _nux_duv1: vec2<f32>;
+var<private> _nux_duv2: vec2<f32>;
 
 fn _nux_select_uv(uv0: vec2<f32>, uv1: vec2<f32>, set_idx: f32) -> vec2<f32> {
     return select(uv0, uv1, set_idx > 0.5);
@@ -619,7 +707,105 @@ fn _nux_perturb_normal(
     return select(n, perturbed / plen, plen > 1e-6);
 }
 
-fn _nux_unpack_depth(rgb: vec3<f32>) -> f32 {
+fn nux_pbr_default(frag: NuxFrag3d) -> NuxMaterialOut {
+    let base = vec4<f32>(_nux_pbr_srgb_to_linear(_nux_base_sample.rgb), _nux_base_sample.a)
+        * nux.base_color * frag.color * frag.instance_color;
+    var n = normalize(frag.world_normal);
+    n = _nux_perturb_normal(n, _nux_dp1, _nux_dp2, _nux_duv1, _nux_duv2, _nux_normal_sample.rgb, nux.pbr_extra.y);
+    if !frag.front_facing {
+        n = -n;
+    }
+    let metallic = clamp(nux.emissive_mr.w * _nux_mr_sample.b, 0.0, 1.0);
+    let roughness = clamp(nux.surface.x * _nux_mr_sample.g, 0.06, 1.0);
+    let ao = mix(1.0, _nux_occ_sample.r, clamp(nux.pbr_extra.z, 0.0, 1.0));
+    let emissive = _nux_pbr_srgb_to_linear(_nux_em_sample.rgb) * nux.emissive_mr.xyz;
+    return NuxMaterialOut(base.rgb, base.a, metallic, roughness, emissive, n, ao, 0.0);
+}
+"#;
+
+const MATERIAL3D_TONEMAP_AND_UNLIT_PRELUDE: &str = r#"fn _nux_tonemap_aces(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn _nux_tonemap_agx(color: vec3<f32>) -> vec3<f32> {
+    // Blender AgX minimal log2 + 6th-order polynomial contrast approximation
+    // (returns linear display-referred RGB for the shared 1/2.2 sRGB output stage).
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    let agx_mat = mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
+    );
+    let agx_mat_inv = mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
+    );
+    var v = agx_mat * max(color, vec3<f32>(0.0));
+    v = clamp(log2(max(v, vec3<f32>(1e-10))), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    let x = (v - vec3<f32>(min_ev)) / (max_ev - min_ev);
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let poly = 15.5 * x4 * x2
+        - 40.14 * x4 * x
+        + 31.96 * x4
+        - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - vec3<f32>(0.00232);
+    let srgb_out = clamp(agx_mat_inv * poly, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(
+        vec3<f32>(0.0),
+        pow(max(srgb_out, vec3<f32>(1e-6)), vec3<f32>(2.2)),
+        srgb_out > vec3<f32>(0.0),
+    );
+}
+
+fn nux_unlit(rgb: vec3<f32>, alpha: f32) -> NuxMaterialOut {
+    return NuxMaterialOut(
+        rgb,
+        alpha,
+        0.0,
+        1.0,
+        vec3<f32>(0.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        1.0,
+        1.0,
+    );
+}
+"#;
+
+const MATERIAL3D_SHADE_UNLIT_PRELUDE: &str = r#"fn _nux_shade_material_unlit(mat: NuxMaterialOut) -> vec4<f32> {
+    let alpha_mode = nux.surface.w;
+    let cutoff = nux.surface.y;
+    if alpha_mode > 0.5 && alpha_mode < 1.5 && mat.alpha < cutoff {
+        discard;
+    }
+
+    let color = mat.albedo + mat.emissive;
+    let exposed = color * nux.camera_pos.w;
+    let tm = nux.surface.z;
+    var mapped: vec3<f32>;
+    if tm < 0.5 {
+        mapped = _nux_tonemap_agx(exposed);
+    } else if tm < 1.5 {
+        mapped = _nux_tonemap_aces(exposed);
+    } else {
+        mapped = clamp(exposed, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let srgb = pow(max(mapped, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+    let out_alpha = select(1.0, clamp(mat.alpha, 0.0, 1.0), alpha_mode >= 1.5);
+    return vec4<f32>(srgb, out_alpha);
+}
+"#;
+
+const MATERIAL3D_LIGHTING_AND_SHADE_PRELUDE: &str = r#"fn _nux_unpack_depth(rgb: vec3<f32>) -> f32 {
     return dot(rgb, vec3<f32>(1.0, 1.0 / 255.0, 1.0 / 65025.0));
 }
 
@@ -698,78 +884,6 @@ fn _nux_eval_light(
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     let diff = kd * albedo / 3.14159265;
     return (diff + spec) * radiance * ndotl;
-}
-
-fn _nux_tonemap_aces(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn _nux_tonemap_agx(color: vec3<f32>) -> vec3<f32> {
-    // Blender AgX minimal log2 + 6th-order polynomial contrast approximation
-    // (returns linear display-referred RGB for the shared 1/2.2 sRGB output stage).
-    let min_ev = -12.47393;
-    let max_ev = 4.026069;
-    let agx_mat = mat3x3<f32>(
-        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
-        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
-        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
-    );
-    let agx_mat_inv = mat3x3<f32>(
-        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
-        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
-        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
-    );
-    var v = agx_mat * max(color, vec3<f32>(0.0));
-    v = clamp(log2(max(v, vec3<f32>(1e-10))), vec3<f32>(min_ev), vec3<f32>(max_ev));
-    let x = (v - vec3<f32>(min_ev)) / (max_ev - min_ev);
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    let poly = 15.5 * x4 * x2
-        - 40.14 * x4 * x
-        + 31.96 * x4
-        - 6.868 * x2 * x
-        + 0.4298 * x2
-        + 0.1191 * x
-        - vec3<f32>(0.00232);
-    let srgb_out = clamp(agx_mat_inv * poly, vec3<f32>(0.0), vec3<f32>(1.0));
-    return select(
-        vec3<f32>(0.0),
-        pow(max(srgb_out, vec3<f32>(1e-6)), vec3<f32>(2.2)),
-        srgb_out > vec3<f32>(0.0),
-    );
-}
-
-fn nux_pbr_default(frag: NuxFrag3d) -> NuxMaterialOut {
-    let base = vec4<f32>(_nux_pbr_srgb_to_linear(_nux_base_sample.rgb), _nux_base_sample.a)
-        * nux.base_color * frag.color * frag.instance_color;
-    var n = normalize(frag.world_normal);
-    n = _nux_perturb_normal(n, _nux_dp1, _nux_dp2, _nux_duv1, _nux_duv2, _nux_normal_sample.rgb, nux.pbr_extra.y);
-    if !frag.front_facing {
-        n = -n;
-    }
-    let metallic = clamp(nux.emissive_mr.w * _nux_mr_sample.b, 0.0, 1.0);
-    let roughness = clamp(nux.surface.x * _nux_mr_sample.g, 0.06, 1.0);
-    let ao = mix(1.0, _nux_occ_sample.r, clamp(nux.pbr_extra.z, 0.0, 1.0));
-    let emissive = _nux_pbr_srgb_to_linear(_nux_em_sample.rgb) * nux.emissive_mr.xyz;
-    return NuxMaterialOut(base.rgb, base.a, metallic, roughness, emissive, n, ao, 0.0);
-}
-
-fn nux_unlit(rgb: vec3<f32>, alpha: f32) -> NuxMaterialOut {
-    return NuxMaterialOut(
-        rgb,
-        alpha,
-        0.0,
-        1.0,
-        vec3<f32>(0.0, 0.0, 0.0),
-        vec3<f32>(0.0, 1.0, 0.0),
-        1.0,
-        1.0,
-    );
 }
 
 fn _nux_shade_material(world_pos: vec3<f32>, mat: NuxMaterialOut, shadow_vis: f32) -> vec4<f32> {
@@ -963,9 +1077,17 @@ fn vs_main_instanced(in: NuxVertexIn3d, inst: NuxInstanceIn3d) -> NuxVertexOut3d
 }
 "#;
 
-const MATERIAL3D_FRAGMENT_WRAPPER: &str = r#"@fragment
-fn fs_main(in: NuxVertexOut3d, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    let base_uv = _nux_transform_uv(_nux_select_uv(in.uv, in.uv1, nux.uv_sets.x), nux.base_uv_xform, nux.uv_rotations.x);
+fn append_material3d_fragment_wrapper(
+    out: &mut String,
+    uses_pbr_default: bool,
+    statically_unlit: bool,
+) {
+    out.push_str(
+        "@fragment\nfn fs_main(in: NuxVertexOut3d, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {\n",
+    );
+    if uses_pbr_default {
+        out.push_str(
+            r#"    let base_uv = _nux_transform_uv(_nux_select_uv(in.uv, in.uv1, nux.uv_sets.x), nux.base_uv_xform, nux.uv_rotations.x);
     let mr_uv = _nux_transform_uv(_nux_select_uv(in.uv, in.uv1, nux.uv_sets.y), nux.mr_uv_xform, nux.uv_rotations.y);
     let em_uv = _nux_transform_uv(_nux_select_uv(in.uv, in.uv1, nux.uv_sets.z), nux.emissive_uv_xform, nux.uv_rotations.z);
     let normal_uv = _nux_transform_uv(_nux_select_uv(in.uv, in.uv1, nux.uv_sets.w), nux.normal_uv_xform, nux.uv_rotations.w);
@@ -982,8 +1104,14 @@ fn fs_main(in: NuxVertexOut3d, @builtin(front_facing) is_front: bool) -> @locati
     _nux_duv1 = dpdx(normal_uv);
     _nux_duv2 = dpdy(normal_uv);
 
-    let shadow_vis = _nux_sample_shadow(in.world_pos);
-    let frag = NuxFrag3d(
+"#,
+        );
+    }
+    if !statically_unlit {
+        out.push_str("    let shadow_vis = _nux_sample_shadow(in.world_pos);\n");
+    }
+    out.push_str(
+        r#"    let frag = NuxFrag3d(
         in.world_pos,
         in.world_normal,
         in.uv,
@@ -995,9 +1123,84 @@ fn fs_main(in: NuxVertexOut3d, @builtin(front_facing) is_front: bool) -> @locati
         is_front,
     );
     let mat = fs_material(frag);
-    return _nux_shade_material(in.world_pos, mat, shadow_vis);
+"#,
+    );
+    if statically_unlit {
+        out.push_str("    return _nux_shade_material_unlit(mat);\n}\n");
+    } else {
+        out.push_str("    return _nux_shade_material(in.world_pos, mat, shadow_vis);\n}\n");
+    }
 }
-"#;
+
+/// WGSL `blankspace` (Unicode `Pattern_White_Space`) per WGSL spec §16.2 / Naga lexer.
+#[inline]
+const fn is_wgsl_blankspace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0020}'
+            | '\u{0009}'..='\u{000d}'
+            | '\u{0085}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// WGSL `line_break` (comment terminators for `//`) per WGSL spec §16.2 / Naga lexer.
+#[inline]
+const fn is_wgsl_line_break(c: char) -> bool {
+    matches!(c, '\u{000a}'..='\u{000d}' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Conservatively checks whether comment-stripped authored `Material3d` WGSL
+/// could construct a `NuxMaterialOut` with `unlit != 1.0` or overwrite `.unlit`.
+///
+/// Returns `false` only when every occurrence of `NuxMaterialOut` sits in a
+/// return-type position (`-> NuxMaterialOut`) and `.unlit` is never accessed,
+/// which together with `!contains_ident(code, "nux_pbr_default")` and
+/// `contains_ident(code, "nux_unlit")` guarantees every `fs_material` return
+/// carries `mat.unlit == 1.0`.
+fn code_can_produce_lit_material_out(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    let target_ty = b"NuxMaterialOut";
+    let mut i = 0;
+    while i + target_ty.len() <= bytes.len() {
+        if &bytes[i..i + target_ty.len()] == target_ty {
+            let left_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let right_ok =
+                i + target_ty.len() == bytes.len() || !is_ident(bytes[i + target_ty.len()]);
+            if left_ok && right_ok {
+                let prefix = code[..i].trim_end_matches(is_wgsl_blankspace);
+                if !prefix.ends_with("->") {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let target_field = b"unlit";
+    let mut j = 0;
+    while j + target_field.len() <= bytes.len() {
+        if &bytes[j..j + target_field.len()] == target_field {
+            let left_ok = j == 0 || !is_ident(bytes[j - 1]);
+            let right_ok =
+                j + target_field.len() == bytes.len() || !is_ident(bytes[j + target_field.len()]);
+            if left_ok && right_ok {
+                let prefix = code[..j].trim_end_matches(is_wgsl_blankspace);
+                if prefix.ends_with('.') {
+                    return true;
+                }
+            }
+        }
+        j += 1;
+    }
+
+    false
+}
 
 /// Strip `//` line comments and `/* ... */` block comments (preserving newlines)
 /// so lightweight structural probes cannot be fooled by commented-out declarations.
@@ -1015,21 +1218,27 @@ pub(crate) fn strip_wgsl_comments(source: &str) -> String {
                 block_depth -= 1;
                 i += 2;
             } else {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
+                let ch = source[i..].chars().next().unwrap_or('\0');
+                if is_wgsl_line_break(ch) {
+                    out.push(ch);
                 }
-                i += 1;
+                i += ch.len_utf8();
             }
             continue;
         }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+            while i < bytes.len() {
+                let ch = source[i..].chars().next().unwrap_or('\0');
+                if is_wgsl_line_break(ch) {
+                    break;
+                }
+                i += ch.len_utf8();
             }
             continue;
         }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             block_depth = 1;
+            out.push(' ');
             i += 2;
             continue;
         }
@@ -2268,9 +2477,7 @@ pub(crate) fn prepare_hook_wgsl(
     }
 
     let (directives, authored_body) = split_leading_wgsl_directives(authored);
-    let mut out = String::with_capacity(
-        authored.len() + GROUP0_FRAME_STRUCT_PRELUDE.len() + NUX_PROCEDURALS_PRELUDE.len() + 1024,
-    );
+    let mut out = String::with_capacity(authored.len() + GROUP0_FRAME_STRUCT_PRELUDE.len() + 2048);
     let directive_range_in_expanded = 0..directives.len();
     if !directives.is_empty() {
         out.push_str(directives);
@@ -2373,7 +2580,7 @@ pub(crate) fn prepare_hook_wgsl(
         }
     }
 
-    out.push_str(NUX_PROCEDURALS_PRELUDE);
+    append_used_procedurals_prelude(&mut out, &code);
 
     if hook == ShaderHookKind::Paint {
         out.push_str(PAINT_PRELUDE);
@@ -2512,9 +2719,43 @@ fn prepare_material3d_hook_wgsl(
     let group1_textures = find_group1_textures(code);
     let has_vs_material = has_fn_decl(code, "vs_material");
 
+    let uses_pbr_default = [
+        "nux_pbr_default",
+        "_nux_base_sample",
+        "_nux_mr_sample",
+        "_nux_em_sample",
+        "_nux_normal_sample",
+        "_nux_occ_sample",
+        "_nux_dp1",
+        "_nux_dp2",
+        "_nux_duv1",
+        "_nux_duv2",
+        "_nux_select_uv",
+        "_nux_transform_uv",
+        "_nux_pbr_srgb_to_linear",
+        "_nux_perturb_normal",
+    ]
+    .iter()
+    .any(|helper| contains_ident(code, helper));
+    let uses_lighting_helpers = [
+        "_nux_unpack_depth",
+        "_nux_sample_shadow",
+        "_nux_ggx_distribution",
+        "_nux_schlick_fresnel",
+        "_nux_smith_g1",
+        "_nux_eval_light",
+        "_nux_shade_material",
+    ]
+    .iter()
+    .any(|helper| contains_ident(code, helper));
+    let statically_unlit = !uses_pbr_default
+        && !uses_lighting_helpers
+        && contains_ident(code, "nux_unlit")
+        && !code_can_produce_lit_material_out(code);
+
     let (directives, authored_body) = split_leading_wgsl_directives(authored);
     let mut out = String::with_capacity(
-        authored.len() + MATERIAL3D_PRELUDE.len() + NUX_PROCEDURALS_PRELUDE.len() + 2048,
+        authored.len() + MATERIAL3D_CORE_STRUCTS_PRELUDE.len() + MATERIAL3D_IO_AND_VERTEX_PRELUDE.len() + 4096,
     );
     let directive_range_in_expanded = 0..directives.len();
     if !directives.is_empty() {
@@ -2523,8 +2764,43 @@ fn prepare_material3d_hook_wgsl(
             out.push('\n');
         }
     }
-    out.push_str(MATERIAL3D_PRELUDE);
-    out.push_str(NUX_PROCEDURALS_PRELUDE);
+    out.push_str(MATERIAL3D_CORE_STRUCTS_PRELUDE);
+    for (binding, name, ty) in [
+        (1, "nux_base_color_tex", "texture_2d<f32>"),
+        (2, "nux_mr_tex", "texture_2d<f32>"),
+        (3, "nux_emissive_tex", "texture_2d<f32>"),
+        (4, "nux_normal_tex", "texture_2d<f32>"),
+        (5, "nux_occlusion_tex", "texture_2d<f32>"),
+        (7, "nux_base_color_sampler", "sampler"),
+        (8, "nux_mr_sampler", "sampler"),
+        (9, "nux_emissive_sampler", "sampler"),
+        (10, "nux_normal_sampler", "sampler"),
+        (11, "nux_occlusion_sampler", "sampler"),
+    ] {
+        if uses_pbr_default || contains_ident(code, name) {
+            out.push_str(&format!("@group(0) @binding({binding}) var {name}: {ty};\n"));
+        }
+    }
+    for (binding, name, ty) in [
+        (6, "nux_shadow_tex", "texture_2d<f32>"),
+        (12, "nux_shadow_sampler", "sampler"),
+    ] {
+        if !statically_unlit || contains_ident(code, name) {
+            out.push_str(&format!("@group(0) @binding({binding}) var {name}: {ty};\n"));
+        }
+    }
+    out.push('\n');
+    out.push_str(MATERIAL3D_IO_AND_VERTEX_PRELUDE);
+    if uses_pbr_default {
+        out.push_str(MATERIAL3D_PBR_DEFAULT_PRELUDE);
+    }
+    out.push_str(MATERIAL3D_TONEMAP_AND_UNLIT_PRELUDE);
+    if statically_unlit {
+        out.push_str(MATERIAL3D_SHADE_UNLIT_PRELUDE);
+    } else {
+        out.push_str(MATERIAL3D_LIGHTING_AND_SHADE_PRELUDE);
+    }
+    append_used_procedurals_prelude(&mut out, code);
 
     out.push_str("\n// --- Authored Material3D Hook WGSL ---\n");
     let body_start = out.len();
@@ -2557,7 +2833,7 @@ fn prepare_material3d_hook_wgsl(
         out.push_str(MATERIAL3D_VERTEX_WRAPPERS_NO_VS);
     }
     out.push('\n');
-    out.push_str(MATERIAL3D_FRAGMENT_WRAPPER);
+    append_material3d_fragment_wrapper(&mut out, uses_pbr_default, statically_unlit);
 
     Ok(PreparedHookWgsl {
         wgsl: out,

@@ -6855,6 +6855,7 @@ impl Scene {
         factory: &mut dyn Factory,
     ) -> Vec<InterleavedDrawOp> {
         self.shaders.prewarm_registered_assets(factory);
+        self.scene3d.prewarm_registered_materials(factory);
         let _ = self
             .shapes
             .rebuild_dirty(&self.tree, &self.transforms, &self.rigs, factory);

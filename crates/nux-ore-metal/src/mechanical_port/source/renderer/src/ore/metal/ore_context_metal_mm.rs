@@ -31,7 +31,9 @@ use super::*;
 use core::ffi::c_void;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::bind_group_layout::LayoutSlots;
 use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_resource_hpp::{
@@ -464,6 +466,975 @@ fn mtlFormatToOre(value: objc2_metal::MTLPixelFormat) -> TextureFormat {
     }
 }
 
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn mtl_library_identity(library: &ProtocolObject<dyn objc2_metal::MTLLibrary>) -> usize {
+    (library as *const ProtocolObject<dyn objc2_metal::MTLLibrary>).cast::<()>() as usize
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn normalize_color_target_key(
+    target: &ColorTargetState,
+) -> (u8, u8, bool, u8, u8, u8, u8, u8, u8) {
+    if target.blendEnabled {
+        (
+            target.format as u8,
+            target.writeMask.bits(),
+            true,
+            target.blend.srcColor as u8,
+            target.blend.dstColor as u8,
+            target.blend.colorOp as u8,
+            target.blend.srcAlpha as u8,
+            target.blend.dstAlpha as u8,
+            target.blend.alphaOp as u8,
+        )
+    } else {
+        (
+            target.format as u8,
+            target.writeMask.bits(),
+            false,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+const MAX_PENDING_HINTS_PER_LIBRARY: usize = 8;
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+const METAL_MAX_VERTEX_ATTRIBUTES: u32 = 31;
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+const METAL_MAX_BUFFER_SLOTS: usize = 31;
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+const METAL_MAX_COLOR_TARGETS: usize = 4;
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn is_valid_prewarm_hint(hint: &crate::context::ShaderPrewarmPipelineHint) -> bool {
+    if hint.vertex_entry.is_empty()
+        || hint.fragment_entry.as_deref().is_some_and(str::is_empty)
+        || hint.vertex_buffers.len() > kMaxVertexBufferSlots as usize
+        || hint
+            .vertex_buffers
+            .len()
+            .saturating_add(kMetalVertexBufferBase as usize)
+            > METAL_MAX_BUFFER_SLOTS
+        || hint.color_targets.len() > METAL_MAX_COLOR_TARGETS
+        || hint.sample_count == 0
+        || hint.sample_count > 8
+        || !hint.sample_count.is_power_of_two()
+    {
+        return false;
+    }
+    hint.vertex_buffers.iter().all(|vb| {
+        vb.attributes
+            .iter()
+            .all(|&(slot, _, _)| slot < METAL_MAX_VERTEX_ATTRIBUTES)
+    })
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn pso_hint_key(hint: &crate::context::ShaderPrewarmPipelineHint) -> MetalPrewarmHintKey {
+    let vertex_buffers = hint
+        .vertex_buffers
+        .iter()
+        .map(|vb| {
+            let attrs = vb
+                .attributes
+                .iter()
+                .map(|&(slot, offset, fmt)| (slot, offset, fmt as u8))
+                .collect();
+            (vb.stride, vb.step_mode as u8, attrs)
+        })
+        .collect();
+    let color_targets = hint
+        .color_targets
+        .iter()
+        .map(normalize_color_target_key)
+        .collect();
+    MetalPrewarmHintKey {
+        vertex_entry: hint.vertex_entry.clone(),
+        fragment_entry: hint.fragment_entry.clone(),
+        vertex_buffers,
+        color_targets,
+        depth_format: hint.depth_format as u8,
+        sample_count: hint.sample_count,
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn pso_key_from_hint(
+    library: &ProtocolObject<dyn objc2_metal::MTLLibrary>,
+    hint: &crate::context::ShaderPrewarmPipelineHint,
+) -> MetalPrewarmPsoKey {
+    let lib_ptr = mtl_library_identity(library);
+    let hint_key = pso_hint_key(hint);
+    MetalPrewarmPsoKey {
+        vertex_library_ptr: lib_ptr,
+        fragment_library_ptr: if hint_key.fragment_entry.is_some() {
+            lib_ptr
+        } else {
+            0
+        },
+        vertex_entry: hint_key.vertex_entry,
+        fragment_entry: hint_key.fragment_entry,
+        vertex_buffers: hint_key.vertex_buffers,
+        color_targets: hint_key.color_targets,
+        depth_format: hint_key.depth_format,
+        sample_count: hint_key.sample_count,
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn pso_key_from_pipeline_desc(
+    desc: &PipelineDesc<'_>,
+    vertex_lib: &ProtocolObject<dyn objc2_metal::MTLLibrary>,
+    fragment_lib: Option<&ProtocolObject<dyn objc2_metal::MTLLibrary>>,
+) -> Option<MetalPrewarmPsoKey> {
+    let vertex_entry = desc.vertexEntryPoint?.to_owned();
+    let fragment_entry = if fragment_lib.is_some() {
+        Some(desc.fragmentEntryPoint?.to_owned())
+    } else {
+        None
+    };
+    let mut vertex_buffers = Vec::new();
+    if let Some(vbs) = desc
+        .vertexBuffers
+        .and_then(|buffers| buffers.get(..desc.vertexBufferCount as usize))
+    {
+        vertex_buffers.reserve(vbs.len());
+        for vb in vbs {
+            let attrs = vb
+                .attributes
+                .unwrap_or(&[])
+                .get(..vb.attributeCount as usize)?;
+            let attr_keys = attrs
+                .iter()
+                .map(|a| (a.shaderSlot, a.offset, a.format as u8))
+                .collect();
+            vertex_buffers.push((vb.stride, vb.stepMode as u8, attr_keys));
+        }
+    }
+    let color_count = desc.colorCount as usize;
+    let color_slice = desc.colorTargets.get(..color_count)?;
+    let color_targets = color_slice.iter().map(normalize_color_target_key).collect();
+    Some(MetalPrewarmPsoKey {
+        vertex_library_ptr: mtl_library_identity(vertex_lib),
+        fragment_library_ptr: fragment_lib.map_or(0, mtl_library_identity),
+        vertex_entry,
+        fragment_entry,
+        vertex_buffers,
+        color_targets,
+        depth_format: desc.depthStencil.format as u8,
+        sample_count: desc.sampleCount,
+    })
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn compile_mtl_library_with_device(
+    device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+    source: &str,
+) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLLibrary>>, String> {
+    let ns_source = NSString::from_str(source);
+    let mut error: Option<Retained<NSError>> = None;
+    let options: Option<&objc2_metal::MTLCompileOptions> = None;
+    let library: Option<Retained<ProtocolObject<dyn objc2_metal::MTLLibrary>>> = unsafe {
+        msg_send![device,
+            newLibraryWithSource: &*ns_source,
+            options: options,
+            error: &mut error
+        ]
+    };
+    if error.is_some() || library.is_none() {
+        let message = error
+            .as_ref()
+            .map(|error| error.localizedDescription().to_string())
+            .unwrap_or_else(|| "<nil>".to_owned());
+        return Err(message);
+    }
+    library.ok_or_else(|| "<nil>".to_owned())
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn compile_mtl_pipeline_state_with_device(
+    device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+    descriptor: &MTLRenderPipelineDescriptor,
+) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>, String> {
+    #[cfg(feature = "rive-objc-exceptions")]
+    let (native_pipeline, pipeline_error) = match objc2::exception::catch(|| {
+        let mut error: Option<Retained<NSError>> = None;
+        let pipeline: Option<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>> = unsafe {
+            msg_send![device,
+                newRenderPipelineStateWithDescriptor: descriptor,
+                error: &mut error
+            ]
+        };
+        (pipeline, error)
+    }) {
+        Ok(result) => result,
+        Err(exception) => {
+            let message = exception
+                .as_deref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "unknown Metal exception".to_owned());
+            return Err(message);
+        }
+    };
+    #[cfg(not(feature = "rive-objc-exceptions"))]
+    let (native_pipeline, pipeline_error) = unsafe {
+        let mut error: Option<Retained<NSError>> = None;
+        let pipeline: Option<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>> = msg_send![device,
+            newRenderPipelineStateWithDescriptor: descriptor,
+            error: &mut error
+        ];
+        (pipeline, error)
+    };
+    if pipeline_error.is_some() || native_pipeline.is_none() {
+        let message = pipeline_error
+            .as_ref()
+            .map(|error| error.localizedDescription().to_string())
+            .unwrap_or_else(|| "nil pipeline, no error details".to_owned());
+        return Err(message);
+    }
+    native_pipeline.ok_or_else(|| "nil pipeline, no error details".to_owned())
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn compile_mtl_pipeline_from_hint(
+    device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+    library: &ProtocolObject<dyn objc2_metal::MTLLibrary>,
+    hint: &crate::context::ShaderPrewarmPipelineHint,
+) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>, String> {
+    if !is_valid_prewarm_hint(hint) {
+        return Err("invalid Metal prewarm pipeline hint".to_owned());
+    }
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    let vertex_function = library
+        .newFunctionWithName(&NSString::from_str(&hint.vertex_entry))
+        .ok_or_else(|| {
+            format!(
+                "vertex entry point '{}' not found in shader library",
+                hint.vertex_entry
+            )
+        })?;
+    descriptor.setVertexFunction(Some(&vertex_function));
+
+    if let Some(ref frag_entry) = hint.fragment_entry {
+        let fragment_function = library
+            .newFunctionWithName(&NSString::from_str(frag_entry))
+            .ok_or_else(|| {
+                format!("fragment entry point '{frag_entry}' not found in shader library")
+            })?;
+        descriptor.setFragmentFunction(Some(&fragment_function));
+    }
+
+    if !hint.vertex_buffers.is_empty() {
+        let vertex_descriptor = objc2_metal::MTLVertexDescriptor::new();
+        for (buf_idx, layout) in hint.vertex_buffers.iter().enumerate() {
+            let mtl_buf_idx = buf_idx.saturating_add(kMetalVertexBufferBase as usize);
+            let native_layout = unsafe {
+                vertex_descriptor
+                    .layouts()
+                    .objectAtIndexedSubscript(mtl_buf_idx)
+            };
+            unsafe {
+                native_layout.setStride(layout.stride as usize);
+                native_layout.setStepRate(1);
+            }
+            native_layout.setStepFunction(if layout.step_mode == VertexStepMode::instance {
+                MTLVertexStepFunction::PerInstance
+            } else {
+                MTLVertexStepFunction::PerVertex
+            });
+            for &(slot, offset, format) in &layout.attributes {
+                let native_attr = unsafe {
+                    vertex_descriptor
+                        .attributes()
+                        .objectAtIndexedSubscript(slot as usize)
+                };
+                native_attr.setFormat(oreVertexFormatToMTL(format));
+                unsafe {
+                    native_attr.setOffset(offset as usize);
+                    native_attr.setBufferIndex(mtl_buf_idx);
+                }
+            }
+        }
+        descriptor.setVertexDescriptor(Some(&vertex_descriptor));
+    }
+
+    let attachments = descriptor.colorAttachments();
+    for (i, target) in hint.color_targets.iter().enumerate() {
+        let attachment = unsafe { attachments.objectAtIndexedSubscript(i) };
+        attachment.setPixelFormat(oreFormatToMTL(target.format));
+        attachment.setWriteMask(oreColorWriteMaskToMTL(target.writeMask));
+        if target.blendEnabled {
+            attachment.setBlendingEnabled(true);
+            attachment.setSourceRGBBlendFactor(oreBlendFactorToMTL(target.blend.srcColor));
+            attachment.setDestinationRGBBlendFactor(oreBlendFactorToMTL(target.blend.dstColor));
+            attachment.setRgbBlendOperation(oreBlendOpToMTL(target.blend.colorOp));
+            attachment.setSourceAlphaBlendFactor(oreBlendFactorToMTL(target.blend.srcAlpha));
+            attachment.setDestinationAlphaBlendFactor(oreBlendFactorToMTL(target.blend.dstAlpha));
+            attachment.setAlphaBlendOperation(oreBlendOpToMTL(target.blend.alphaOp));
+        }
+    }
+
+    if hint.depth_format != TextureFormat::rgba8unorm {
+        descriptor.setDepthAttachmentPixelFormat(oreFormatToMTL(hint.depth_format));
+        if matches!(
+            hint.depth_format,
+            TextureFormat::depth24plusStencil8 | TextureFormat::depth32floatStencil8
+        ) {
+            descriptor.setStencilAttachmentPixelFormat(oreFormatToMTL(hint.depth_format));
+        }
+    }
+    descriptor.setRasterSampleCount(hint.sample_count as usize);
+    if let Some(ref label) = hint.label {
+        descriptor.setLabel(Some(&NSString::from_str(label)));
+    }
+    compile_mtl_pipeline_state_with_device(device, &descriptor)
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn evict_ready_library_if_full(inner: &mut MetalShaderPrewarmerInner) {
+    while inner.libraries.len() >= MAX_PREWARMED_METAL_LIBRARIES {
+        let len = inner.library_lru.len();
+        let mut evicted = false;
+        for _ in 0..len {
+            let Some(candidate) = inner.library_lru.pop_front() else {
+                break;
+            };
+            let can_evict_ptr = match inner.libraries.get(&candidate) {
+                Some(MetalPrewarmLibraryState::Ready(Ok(lib))) => {
+                    let ptr = mtl_library_identity(&lib.0);
+                    let in_use_by_active_pso = inner.pipelines.iter().any(|(k, v)| {
+                        matches!(
+                            v,
+                            MetalPrewarmPipelineState::Pending
+                                | MetalPrewarmPipelineState::Compiling
+                        ) && (k.vertex_library_ptr == ptr || k.fragment_library_ptr == ptr)
+                    });
+                    if in_use_by_active_pso {
+                        None
+                    } else {
+                        Some(Some(ptr))
+                    }
+                }
+                Some(MetalPrewarmLibraryState::Ready(Err(_))) => Some(None),
+                _ => None,
+            };
+            if let Some(evicted_ptr) = can_evict_ptr {
+                inner.libraries.remove(&candidate);
+                inner.pending_hints.remove(&candidate);
+                if let Some(ptr) = evicted_ptr {
+                    inner
+                        .pipelines
+                        .retain(|k, _| k.vertex_library_ptr != ptr && k.fragment_library_ptr != ptr);
+                    inner
+                        .pipeline_lru
+                        .retain(|k| k.vertex_library_ptr != ptr && k.fragment_library_ptr != ptr);
+                }
+                evicted = true;
+                break;
+            }
+            inner.library_lru.push_back(candidate);
+        }
+        if !evicted {
+            break;
+        }
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn reserved_pipeline_slots(inner: &MetalShaderPrewarmerInner) -> usize {
+    inner
+        .pipelines
+        .len()
+        .saturating_add(inner.pending_hints.values().map(Vec::len).sum::<usize>())
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn evict_ready_pipeline_if_full(inner: &mut MetalShaderPrewarmerInner) {
+    while reserved_pipeline_slots(inner) >= MAX_PREWARMED_METAL_PIPELINES {
+        let len = inner.pipeline_lru.len();
+        let mut evicted = false;
+        for _ in 0..len {
+            let Some(candidate) = inner.pipeline_lru.pop_front() else {
+                break;
+            };
+            if matches!(
+                inner.pipelines.get(&candidate),
+                Some(MetalPrewarmPipelineState::Ready(_))
+            ) {
+                inner.pipelines.remove(&candidate);
+                evicted = true;
+                break;
+            }
+            inner.pipeline_lru.push_back(candidate);
+        }
+        if !evicted {
+            break;
+        }
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn enqueue_pending_hint_for_source(
+    inner: &mut MetalShaderPrewarmerInner,
+    source: &Arc<str>,
+    hint: &crate::context::ShaderPrewarmPipelineHint,
+) -> bool {
+    let needle = pso_hint_key(hint);
+    if let Some(existing) = inner.pending_hints.get(source) {
+        if existing.iter().any(|h| pso_hint_key(h) == needle) {
+            return true;
+        }
+        if existing.len() >= MAX_PENDING_HINTS_PER_LIBRARY {
+            return false;
+        }
+    }
+    evict_ready_pipeline_if_full(inner);
+    if reserved_pipeline_slots(inner) >= MAX_PREWARMED_METAL_PIPELINES {
+        return false;
+    }
+    inner
+        .pending_hints
+        .entry(Arc::clone(source))
+        .or_default()
+        .push(hint.clone());
+    true
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+enum ReadyPsoEnqueue {
+    AlreadyTracked,
+    Enqueued,
+    AtCapacity,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn enqueue_ready_pso_job(
+    inner: &mut MetalShaderPrewarmerInner,
+    source: &Arc<str>,
+    lib: &ProtocolObject<dyn objc2_metal::MTLLibrary>,
+    hint: &crate::context::ShaderPrewarmPipelineHint,
+) -> ReadyPsoEnqueue {
+    let key = pso_key_from_hint(lib, hint);
+    if inner.pipelines.contains_key(&key) {
+        return ReadyPsoEnqueue::AlreadyTracked;
+    }
+    evict_ready_pipeline_if_full(inner);
+    if reserved_pipeline_slots(inner) >= MAX_PREWARMED_METAL_PIPELINES {
+        return ReadyPsoEnqueue::AtCapacity;
+    }
+    inner
+        .pipelines
+        .insert(key.clone(), MetalPrewarmPipelineState::Pending);
+    inner.pipeline_lru.push_back(key.clone());
+    inner.queue.push_back(MetalPrewarmJob::Pipeline {
+        source: Arc::clone(source),
+        hint: hint.clone(),
+        key,
+    });
+    ReadyPsoEnqueue::Enqueued
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+struct LibraryCompileGuard {
+    state: Arc<MetalShaderPrewarmerState>,
+    source: Arc<str>,
+    finished: bool,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+type ClaimedPsoCompile = (
+    Retained<ProtocolObject<dyn objc2_metal::MTLLibrary>>,
+    crate::context::ShaderPrewarmPipelineHint,
+    MetalPrewarmPsoKey,
+);
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+impl LibraryCompileGuard {
+    /// Atomically publishes the compiled `MTLLibrary` and reserves all queued
+    /// PSO keys under a single lock acquisition before waking waiting threads,
+    /// so a render thread waking on the ready library never misses an in-flight
+    /// or pending PSO and duplicates compilation.
+    fn finish_atomic(
+        mut self,
+        result: Result<SendSyncMetalLibrary, String>,
+        claim_first_pso: bool,
+    ) -> Option<ClaimedPsoCompile> {
+        self.finished = true;
+        let mut inner = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let pending_hints = inner.pending_hints.remove(&self.source).unwrap_or_default();
+        if inner.shutdown {
+            self.state.cv.notify_all();
+            return None;
+        }
+        let compiled_lib = result.as_ref().ok().map(|l| l.0.clone());
+        inner
+            .libraries
+            .insert(Arc::clone(&self.source), MetalPrewarmLibraryState::Ready(result));
+        let mut claimed: Option<ClaimedPsoCompile> = None;
+        if let Some(lib) = compiled_lib {
+            for hint in pending_hints {
+                let key = pso_key_from_hint(&lib, &hint);
+                if inner.pipelines.contains_key(&key) {
+                    continue;
+                }
+                evict_ready_pipeline_if_full(&mut inner);
+                if inner.pipelines.len() >= MAX_PREWARMED_METAL_PIPELINES {
+                    break;
+                }
+                if claim_first_pso && claimed.is_none() {
+                    inner
+                        .pipelines
+                        .insert(key.clone(), MetalPrewarmPipelineState::Compiling);
+                    inner.pipeline_lru.push_back(key.clone());
+                    claimed = Some((lib.clone(), hint, key));
+                } else {
+                    inner
+                        .pipelines
+                        .insert(key.clone(), MetalPrewarmPipelineState::Pending);
+                    inner.pipeline_lru.push_back(key.clone());
+                    inner.queue.push_back(MetalPrewarmJob::Pipeline {
+                        source: Arc::clone(&self.source),
+                        hint,
+                        key,
+                    });
+                }
+            }
+        }
+        self.state.cv.notify_all();
+        claimed
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+impl Drop for LibraryCompileGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut inner = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            inner.pending_hints.remove(&self.source);
+            if !inner.shutdown {
+                inner.libraries.insert(
+                    Arc::clone(&self.source),
+                    MetalPrewarmLibraryState::Ready(Err(
+                        "Metal shader prewarm worker aborted".to_owned(),
+                    )),
+                );
+            }
+            self.state.cv.notify_all();
+        }
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+struct PipelineCompileGuard {
+    state: Arc<MetalShaderPrewarmerState>,
+    key: MetalPrewarmPsoKey,
+    finished: bool,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+impl PipelineCompileGuard {
+    fn finish(mut self, result: Result<SendSyncMetalPipeline, String>) {
+        self.finished = true;
+        let mut inner = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !inner.shutdown {
+            inner
+                .pipelines
+                .insert(self.key.clone(), MetalPrewarmPipelineState::Ready(result));
+        }
+        self.state.cv.notify_all();
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+impl Drop for PipelineCompileGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut inner = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !inner.shutdown {
+                inner.pipelines.insert(
+                    self.key.clone(),
+                    MetalPrewarmPipelineState::Ready(Err(
+                        "Metal pipeline prewarm worker aborted".to_owned(),
+                    )),
+                );
+            }
+            self.state.cv.notify_all();
+        }
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn metal_prewarm_worker_main(state: Arc<MetalShaderPrewarmerState>) {
+    loop {
+        enum WorkerTask {
+            Library(Arc<str>),
+            Pipeline {
+                lib: Retained<ProtocolObject<dyn objc2_metal::MTLLibrary>>,
+                hint: crate::context::ShaderPrewarmPipelineHint,
+                key: MetalPrewarmPsoKey,
+            },
+        }
+
+        let task = {
+            let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if inner.shutdown {
+                    return;
+                }
+                if let Some(job) = inner.queue.pop_front() {
+                    match job {
+                        MetalPrewarmJob::Pipeline { source, hint, key } => {
+                            if let Some(MetalPrewarmLibraryState::Ready(Ok(lib))) =
+                                inner.libraries.get(&source)
+                                && matches!(
+                                    inner.pipelines.get(&key),
+                                    Some(MetalPrewarmPipelineState::Pending)
+                                )
+                            {
+                                let lib_clone = lib.0.clone();
+                                inner
+                                    .pipelines
+                                    .insert(key.clone(), MetalPrewarmPipelineState::Compiling);
+                                break WorkerTask::Pipeline {
+                                    lib: lib_clone,
+                                    hint,
+                                    key,
+                                };
+                            }
+                            continue;
+                        }
+                        MetalPrewarmJob::Library(source) => {
+                            if matches!(
+                                inner.libraries.get(&source),
+                                Some(MetalPrewarmLibraryState::Pending)
+                            ) {
+                                inner.libraries.insert(
+                                    Arc::clone(&source),
+                                    MetalPrewarmLibraryState::Compiling,
+                                );
+                                break WorkerTask::Library(source);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                inner = state.cv.wait(inner).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+
+        match task {
+            WorkerTask::Library(source) => {
+                let guard = LibraryCompileGuard {
+                    state: Arc::clone(&state),
+                    source: Arc::clone(&source),
+                    finished: false,
+                };
+                let result = objc2::rc::autoreleasepool(|_| {
+                    compile_mtl_library_with_device(&state.device.0, &source)
+                        .map(SendSyncMetalLibrary)
+                });
+                if let Some((lib, hint, key)) = guard.finish_atomic(result, true) {
+                    let pso_guard = PipelineCompileGuard {
+                        state: Arc::clone(&state),
+                        key,
+                        finished: false,
+                    };
+                    let pso_result = objc2::rc::autoreleasepool(|_| {
+                        compile_mtl_pipeline_from_hint(&state.device.0, &lib, &hint)
+                            .map(SendSyncMetalPipeline)
+                    });
+                    pso_guard.finish(pso_result);
+                }
+            }
+            WorkerTask::Pipeline { lib, hint, key } => {
+                let pso_guard = PipelineCompileGuard {
+                    state: Arc::clone(&state),
+                    key: key.clone(),
+                    finished: false,
+                };
+                let pso_result = objc2::rc::autoreleasepool(|_| {
+                    compile_mtl_pipeline_from_hint(&state.device.0, &lib, &hint)
+                        .map(SendSyncMetalPipeline)
+                });
+                pso_guard.finish(pso_result);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+impl MetalShaderPrewarmer {
+    fn is_active(&self) -> bool {
+        self.active.load(AtomicOrdering::Acquire)
+    }
+
+    fn has_capacity(&self) -> bool {
+        let Some(ref state) = self.state else {
+            return true;
+        };
+        let inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.shutdown {
+            return false;
+        }
+        let lib_has_room = inner.libraries.len() < MAX_PREWARMED_METAL_LIBRARIES
+            || inner.libraries.values().any(|v| match v {
+                MetalPrewarmLibraryState::Ready(Ok(lib)) => {
+                    let ptr = mtl_library_identity(&lib.0);
+                    !inner.pipelines.iter().any(|(k, p)| {
+                        matches!(
+                            p,
+                            MetalPrewarmPipelineState::Pending
+                                | MetalPrewarmPipelineState::Compiling
+                        ) && (k.vertex_library_ptr == ptr || k.fragment_library_ptr == ptr)
+                    })
+                }
+                MetalPrewarmLibraryState::Ready(Err(_)) => true,
+                MetalPrewarmLibraryState::Pending | MetalPrewarmLibraryState::Compiling => false,
+            });
+        let pso_has_room = reserved_pipeline_slots(&inner) < MAX_PREWARMED_METAL_PIPELINES
+            || inner
+                .pipelines
+                .values()
+                .any(|p| matches!(p, MetalPrewarmPipelineState::Ready(_)));
+        lib_has_room && pso_has_room
+    }
+
+    fn enqueue(
+        &mut self,
+        device: Retained<ProtocolObject<dyn objc2_metal::MTLDevice>>,
+        source: &str,
+        pipeline_hint: Option<&crate::context::ShaderPrewarmPipelineHint>,
+    ) -> bool {
+        if self.state.is_none() {
+            let state = Arc::new(MetalShaderPrewarmerState {
+                device: SendSyncMetalDevice(device),
+                inner: Mutex::new(MetalShaderPrewarmerInner {
+                    libraries: HashMap::new(),
+                    library_lru: VecDeque::new(),
+                    pending_hints: HashMap::new(),
+                    pipelines: HashMap::new(),
+                    pipeline_lru: VecDeque::new(),
+                    queue: VecDeque::new(),
+                    shutdown: false,
+                }),
+                cv: Condvar::new(),
+            });
+            let worker_count = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(2)
+                .clamp(1, MAX_PREWARM_METAL_WORKERS);
+            for idx in 0..worker_count {
+                let worker_state = Arc::clone(&state);
+                if let Ok(handle) = std::thread::Builder::new()
+                    .name(format!("nux-mtl-prewarm-{idx}"))
+                    .spawn(move || metal_prewarm_worker_main(worker_state))
+                {
+                    self.workers.push(handle);
+                }
+            }
+            if self.workers.is_empty() {
+                return false;
+            }
+            self.state = Some(state);
+            self.active.store(true, AtomicOrdering::Release);
+        }
+
+        let valid_hint = pipeline_hint.filter(|h| is_valid_prewarm_hint(h));
+        let Some(ref state) = self.state else {
+            return false;
+        };
+        let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.shutdown {
+            return false;
+        }
+        if let Some((existing_key, existing_state)) = inner.libraries.get_key_value(source) {
+            let existing_arc = Arc::clone(existing_key);
+            let Some(hint) = valid_hint else {
+                return true;
+            };
+            return match existing_state {
+                MetalPrewarmLibraryState::Pending | MetalPrewarmLibraryState::Compiling => {
+                    enqueue_pending_hint_for_source(&mut inner, &existing_arc, hint)
+                }
+                MetalPrewarmLibraryState::Ready(Ok(lib)) => {
+                    let lib_clone = lib.0.clone();
+                    match enqueue_ready_pso_job(&mut inner, &existing_arc, &lib_clone, hint) {
+                        ReadyPsoEnqueue::AlreadyTracked => true,
+                        ReadyPsoEnqueue::Enqueued => {
+                            drop(inner);
+                            state.cv.notify_one();
+                            true
+                        }
+                        ReadyPsoEnqueue::AtCapacity => false,
+                    }
+                }
+                MetalPrewarmLibraryState::Ready(Err(_)) => true,
+            };
+        }
+        evict_ready_library_if_full(&mut inner);
+        if inner.libraries.len() >= MAX_PREWARMED_METAL_LIBRARIES {
+            return false;
+        }
+        if valid_hint.is_some() {
+            evict_ready_pipeline_if_full(&mut inner);
+            if reserved_pipeline_slots(&inner) >= MAX_PREWARMED_METAL_PIPELINES {
+                return false;
+            }
+        }
+        let arc_source: Arc<str> = Arc::from(source);
+        inner
+            .libraries
+            .insert(Arc::clone(&arc_source), MetalPrewarmLibraryState::Pending);
+        inner.library_lru.push_back(Arc::clone(&arc_source));
+        if let Some(hint) = valid_hint {
+            let admitted_hint = enqueue_pending_hint_for_source(&mut inner, &arc_source, hint);
+            debug_assert!(admitted_hint);
+        }
+        inner.queue.push_back(MetalPrewarmJob::Library(arc_source));
+        drop(inner);
+        state.cv.notify_one();
+        true
+    }
+
+    /// Resolves a prewarmed `MTLLibrary` for `source`, stealing a `Pending` job
+    /// onto the calling thread or joining an in-flight `Compiling` worker.
+    /// Returns `None` if `source` was never enqueued for prewarming.
+    fn get_or_compile_library(
+        &self,
+        device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+        source: &str,
+    ) -> Option<Result<Retained<ProtocolObject<dyn objc2_metal::MTLLibrary>>, String>> {
+        if !self.is_active() {
+            return None;
+        }
+        let state = self.state.as_ref()?;
+        let stolen_source: Option<Arc<str>> = {
+            let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                match inner.libraries.get(source) {
+                    None => return None,
+                    Some(MetalPrewarmLibraryState::Ready(Ok(lib))) => {
+                        return Some(Ok(lib.0.clone()));
+                    }
+                    Some(MetalPrewarmLibraryState::Ready(Err(err))) => {
+                        return Some(Err(err.clone()));
+                    }
+                    Some(MetalPrewarmLibraryState::Pending) => {
+                        let key = inner
+                            .libraries
+                            .get_key_value(source)
+                            .map(|(k, _)| Arc::clone(k))
+                            .unwrap_or_else(|| Arc::from(source));
+                        inner
+                            .libraries
+                            .insert(Arc::clone(&key), MetalPrewarmLibraryState::Compiling);
+                        inner.queue.retain(|job| {
+                            !matches!(job, MetalPrewarmJob::Library(s) if s.as_ref() == source)
+                        });
+                        break Some(key);
+                    }
+                    Some(MetalPrewarmLibraryState::Compiling) => {
+                        if inner.shutdown {
+                            return None;
+                        }
+                        inner = state.cv.wait(inner).unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+            }
+        };
+        let key = stolen_source?;
+        let guard = LibraryCompileGuard {
+            state: Arc::clone(state),
+            source: key,
+            finished: false,
+        };
+        let result = compile_mtl_library_with_device(device, source);
+        let out = result.clone();
+        // Atomically publish the stolen library and reserve any queued PSO hints
+        // as `Pending` for background workers before waking any waiters.
+        let _ = guard.finish_atomic(result.map(SendSyncMetalLibrary), false);
+        Some(out)
+    }
+
+    /// Resolves a prewarmed `MTLRenderPipelineState` for `key`, waiting if a
+    /// worker is currently compiling it. If the PSO is only `Pending` in the
+    /// queue behind other work, steals ownership (`Pending -> Compiling`) and
+    /// removes the queued job so the calling thread compiles it immediately
+    /// without head-of-line blocking and publishes the compiled PSO back to the
+    /// cache via the returned `PipelineCompileGuard`.
+    fn claim_or_get_pipeline(&self, key: &MetalPrewarmPsoKey) -> PrewarmPipelineLookup {
+        if !self.is_active() {
+            return PrewarmPipelineLookup::NotTracked;
+        }
+        let Some(state) = self.state.as_ref() else {
+            return PrewarmPipelineLookup::NotTracked;
+        };
+        let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match inner.pipelines.get(key) {
+                None => return PrewarmPipelineLookup::NotTracked,
+                Some(MetalPrewarmPipelineState::Pending) => {
+                    if inner.shutdown {
+                        return PrewarmPipelineLookup::NotTracked;
+                    }
+                    inner
+                        .pipelines
+                        .insert(key.clone(), MetalPrewarmPipelineState::Compiling);
+                    inner.queue.retain(|job| {
+                        !matches!(job, MetalPrewarmJob::Pipeline { key: k, .. } if k == key)
+                    });
+                    return PrewarmPipelineLookup::Stolen(PipelineCompileGuard {
+                        state: Arc::clone(state),
+                        key: key.clone(),
+                        finished: false,
+                    });
+                }
+                Some(MetalPrewarmPipelineState::Ready(Ok(pso))) => {
+                    return PrewarmPipelineLookup::Ready(Ok(pso.0.clone()));
+                }
+                Some(MetalPrewarmPipelineState::Ready(Err(err))) => {
+                    return PrewarmPipelineLookup::Ready(Err(err.clone()));
+                }
+                Some(MetalPrewarmPipelineState::Compiling) => {
+                    if inner.shutdown {
+                        return PrewarmPipelineLookup::NotTracked;
+                    }
+                    inner = state.cv.wait(inner).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+enum PrewarmPipelineLookup {
+    NotTracked,
+    Ready(Result<Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>, String>),
+    Stolen(PipelineCompileGuard),
+}
+
 // ============================================================================
 // Metal implementation helpers (inline)
 // Shared between metal-only and metal+gl builds.
@@ -812,7 +1783,7 @@ impl ContextMetal {
         )
     }
 
-    // inline rcp<ShaderModule> ContextMetal::mtlMakeShaderModule(
+        // inline rcp<ShaderModule> ContextMetal::mtlMakeShaderModule(
     //     const ShaderModuleDesc& desc)
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     fn mtlMakeShaderModule(&mut self, desc: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
@@ -820,28 +1791,17 @@ impl ContextMetal {
         let code_size = desc.codeSize().ok()? as usize;
         let code = desc.code?.get(..code_size)?;
         let source = std::str::from_utf8(code).ok()?;
-        let source = NSString::from_str(source);
         let device = self.m_mtlDevice.as_deref()?;
-        let mut error: Option<Retained<NSError>> = None;
-        let options: Option<&objc2_metal::MTLCompileOptions> = None;
-        let library: Option<Retained<ProtocolObject<dyn objc2_metal::MTLLibrary>>> = unsafe {
-            msg_send![device,
-                newLibraryWithSource: &*source,
-                options: options,
-                error: &mut error
-            ]
-        };
-        if error.is_some() || library.is_none() {
-            let message = error
-                .as_ref()
-                .map(|error| error.localizedDescription().to_string())
-                .unwrap_or_else(|| "<nil>".to_owned());
-            eprintln!("RIVE ORE: makeShaderModule error: {message}");
-            return None;
-        }
-        let library = match library {
-            Some(library) => library,
-            None => return None,
+        let library = match self
+            .m_shaderPrewarmer
+            .get_or_compile_library(device, source)
+            .unwrap_or_else(|| compile_mtl_library_with_device(device, source))
+        {
+            Ok(library) => library,
+            Err(message) => {
+                eprintln!("RIVE ORE: makeShaderModule error: {message}");
+                return None;
+            }
         };
         *module.m_mtlLibrary = Some(library);
         module.base.applyBindingMapFromDesc(desc);
@@ -926,30 +1886,8 @@ impl ContextMetal {
             }
             return None;
         }
-        let descriptor = MTLRenderPipelineDescriptor::new();
-        let vertex_entry = desc.vertexEntryPoint?;
-        let vertex_function = vertexModule
-            .m_mtlLibrary
-            .as_ref()?
-            .newFunctionWithName(&NSString::from_str(vertex_entry));
-        let vertex_function = match vertex_function {
-            Some(value) => value,
-            None => {
-                let message = format!(
-                    "vertex entry point '{}' not found in shader library",
-                    vertex_entry
-                );
-                eprintln!("RIVE ORE: makePipeline: {message}");
-                if let Some(out) = outError.as_deref_mut() {
-                    *out = message;
-                }
-                return None;
-            }
-        };
-        descriptor.setVertexFunction(Some(&vertex_function));
-
-        // Depth-only pipelines intentionally leave fragmentFunction nil.
-        if let Some(fragment_module) = desc.fragmentModule {
+        let vertex_library = vertexModule.m_mtlLibrary.as_deref()?;
+        let fragment_library = if let Some(fragment_module) = desc.fragmentModule {
             let fragmentModule = fragment_module.downcast_ref::<ShaderModuleMetal>();
             debug_assert!(fragmentModule.is_some());
             let fragmentModule = fragmentModule?;
@@ -959,18 +1897,49 @@ impl ContextMetal {
                 }
                 return None;
             }
-            let fragment_entry = desc.fragmentEntryPoint?;
-            let fragment_function = fragmentModule
-                .m_mtlLibrary
-                .as_ref()?
-                .newFunctionWithName(&NSString::from_str(fragment_entry));
-            let fragment_function = match fragment_function {
+            Some(fragmentModule.m_mtlLibrary.as_deref()?)
+        } else {
+            None
+        };
+
+        let (prewarmed_pipeline, stolen_pipeline_guard) = if self.m_shaderPrewarmer.is_active() {
+            match pso_key_from_pipeline_desc(desc, vertex_library, fragment_library)
+                .map(|key| self.m_shaderPrewarmer.claim_or_get_pipeline(&key))
+            {
+                Some(PrewarmPipelineLookup::Ready(res)) => (Some(res), None),
+                Some(PrewarmPipelineLookup::Stolen(guard)) => (None, Some(guard)),
+                Some(PrewarmPipelineLookup::NotTracked) | None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let native_pipeline = if let Some(cached) = prewarmed_pipeline {
+            match cached {
+                Ok(native_pipeline) => native_pipeline,
+                Err(message) => {
+                    eprintln!("RIVE ORE: makePipeline error: {message}");
+                    if let Some(out) = outError {
+                        *out = message;
+                    }
+                    return None;
+                }
+            }
+        } else {
+            let descriptor = MTLRenderPipelineDescriptor::new();
+            let vertex_entry = desc.vertexEntryPoint?;
+            let vertex_function =
+                vertex_library.newFunctionWithName(&NSString::from_str(vertex_entry));
+            let vertex_function = match vertex_function {
                 Some(value) => value,
                 None => {
                     let message = format!(
-                        "fragment entry point '{}' not found in shader library",
-                        fragment_entry
+                        "vertex entry point '{}' not found in shader library",
+                        vertex_entry
                     );
+                    if let Some(guard) = stolen_pipeline_guard {
+                        guard.finish(Err(message.clone()));
+                    }
                     eprintln!("RIVE ORE: makePipeline: {message}");
                     if let Some(out) = outError.as_deref_mut() {
                         *out = message;
@@ -978,19 +1947,43 @@ impl ContextMetal {
                     return None;
                 }
             };
-            descriptor.setFragmentFunction(Some(&fragment_function));
-        }
+            descriptor.setVertexFunction(Some(&vertex_function));
 
-        // Vertex descriptor. Metal buffer index 0..15 is reserved for uniform
-        // buffers; authored vertex buffer order remains unchanged.
-        if let Some(vertex_buffers) = desc
-            .vertexBuffers
-            .and_then(|buffers| buffers.get(..desc.vertexBufferCount as usize))
-        {
-            if !vertex_buffers.is_empty() {
+            // Depth-only pipelines intentionally leave fragmentFunction nil.
+            if let Some(fragment_library) = fragment_library {
+                let fragment_entry = desc.fragmentEntryPoint?;
+                let fragment_function =
+                    fragment_library.newFunctionWithName(&NSString::from_str(fragment_entry));
+                let fragment_function = match fragment_function {
+                    Some(value) => value,
+                    None => {
+                        let message = format!(
+                            "fragment entry point '{}' not found in shader library",
+                            fragment_entry
+                        );
+                        if let Some(guard) = stolen_pipeline_guard {
+                            guard.finish(Err(message.clone()));
+                        }
+                        eprintln!("RIVE ORE: makePipeline: {message}");
+                        if let Some(out) = outError.as_deref_mut() {
+                            *out = message;
+                        }
+                        return None;
+                    }
+                };
+                descriptor.setFragmentFunction(Some(&fragment_function));
+            }
+
+            // Vertex descriptor. Metal buffer index 0..15 is reserved for uniform
+            // buffers; authored vertex buffer order remains unchanged.
+            if let Some(vertex_buffers) = desc
+                .vertexBuffers
+                .and_then(|buffers| buffers.get(..desc.vertexBufferCount as usize))
+                && !vertex_buffers.is_empty()
+            {
                 let vertex_descriptor = objc2_metal::MTLVertexDescriptor::new();
                 for (bufIdx, layout) in vertex_buffers.iter().enumerate() {
-                    let mtlBufIdx = bufIdx + kMetalVertexBufferBase as usize;
+                    let mtlBufIdx = bufIdx.saturating_add(kMetalVertexBufferBase as usize);
                     let native_layout = unsafe {
                         vertex_descriptor
                             .layouts()
@@ -1000,11 +1993,13 @@ impl ContextMetal {
                         native_layout.setStride(layout.stride as usize);
                         native_layout.setStepRate(1);
                     }
-                    native_layout.setStepFunction(if layout.stepMode == VertexStepMode::instance {
-                        MTLVertexStepFunction::PerInstance
-                    } else {
-                        MTLVertexStepFunction::PerVertex
-                    });
+                    native_layout.setStepFunction(
+                        if layout.stepMode == VertexStepMode::instance {
+                            MTLVertexStepFunction::PerInstance
+                        } else {
+                            MTLVertexStepFunction::PerVertex
+                        },
+                    );
                     let attributes = layout
                         .attributes
                         .unwrap_or(&[])
@@ -1024,115 +2019,71 @@ impl ContextMetal {
                 }
                 descriptor.setVertexDescriptor(Some(&vertex_descriptor));
             }
-        }
 
-        // Color attachments.
-        let attachments = descriptor.colorAttachments();
-        for i in 0..desc.colorCount as usize {
-            let target = &desc.colorTargets[i];
-            let attachment = unsafe { attachments.objectAtIndexedSubscript(i) };
-            attachment.setPixelFormat(oreFormatToMTL(target.format));
-            attachment.setWriteMask(oreColorWriteMaskToMTL(target.writeMask));
-            if target.blendEnabled {
-                attachment.setBlendingEnabled(true);
-                attachment.setSourceRGBBlendFactor(oreBlendFactorToMTL(target.blend.srcColor));
-                attachment.setDestinationRGBBlendFactor(oreBlendFactorToMTL(target.blend.dstColor));
-                attachment.setRgbBlendOperation(oreBlendOpToMTL(target.blend.colorOp));
-                attachment.setSourceAlphaBlendFactor(oreBlendFactorToMTL(target.blend.srcAlpha));
-                attachment
-                    .setDestinationAlphaBlendFactor(oreBlendFactorToMTL(target.blend.dstAlpha));
-                attachment.setAlphaBlendOperation(oreBlendOpToMTL(target.blend.alphaOp));
-            }
-        }
-
-        // The rgba8unorm format sentinel is the sole source of truth for
-        // whether a depth/stencil attachment exists.
-        let hasDepthStencil = desc.depthStencil.format != TextureFormat::rgba8unorm;
-        if hasDepthStencil {
-            descriptor.setDepthAttachmentPixelFormat(oreFormatToMTL(desc.depthStencil.format));
-            if matches!(
-                desc.depthStencil.format,
-                TextureFormat::depth24plusStencil8 | TextureFormat::depth32floatStencil8
-            ) {
-                descriptor
-                    .setStencilAttachmentPixelFormat(oreFormatToMTL(desc.depthStencil.format));
-            }
-        }
-        descriptor.setRasterSampleCount(desc.sampleCount as usize);
-        if let Some(label) = desc.label {
-            descriptor.setLabel(Some(&NSString::from_str(label)));
-        }
-
-        // #if RIVE_OBJC_EXCEPTIONS
-        // @try {
-        //     pipeline->m_mtlPipeline =
-        //         [m_mtlDevice newRenderPipelineStateWithDescriptor:rpd
-        //                                                     error:&pipelineErr];
-        // }
-        // @catch (NSException* e) {
-        //     NSString* msg = e.reason ?: @"unknown Metal exception";
-        //     NSLog(@"RIVE ORE: makePipeline exception: %@", msg);
-        //     if (outError) *outError = msg.UTF8String;
-        //     return nullptr;
-        // }
-        // #else
-        // pipeline->m_mtlPipeline = [m_mtlDevice
-        //     newRenderPipelineStateWithDescriptor:rpd error:&pipelineErr];
-        // #endif
-        // Both branches publish only after the native call returns a nonnil
-        // state. Exception text is preserved as the source's outError route.
-        let device = self.m_mtlDevice.as_deref()?;
-        #[cfg(feature = "rive-objc-exceptions")]
-        let (native_pipeline, pipeline_error) = match objc2::exception::catch(|| {
-            let mut error: Option<Retained<NSError>> = None;
-            let pipeline: Option<
-                Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>,
-            > = unsafe {
-                msg_send![device,
-                    newRenderPipelineStateWithDescriptor: &*descriptor,
-                    error: &mut error
-                ]
-            };
-            (pipeline, error)
-        }) {
-            Ok(result) => result,
-            Err(exception) => {
-                let message = exception
-                    .as_deref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "unknown Metal exception".to_owned());
-                eprintln!("RIVE ORE: makePipeline exception: {message}");
-                if let Some(out) = outError.as_deref_mut() {
-                    *out = message;
+            // Color attachments.
+            let attachments = descriptor.colorAttachments();
+            for (i, target) in desc
+                .colorTargets
+                .iter()
+                .enumerate()
+                .take(desc.colorCount as usize)
+            {
+                let attachment = unsafe { attachments.objectAtIndexedSubscript(i) };
+                attachment.setPixelFormat(oreFormatToMTL(target.format));
+                attachment.setWriteMask(oreColorWriteMaskToMTL(target.writeMask));
+                if target.blendEnabled {
+                    attachment.setBlendingEnabled(true);
+                    attachment
+                        .setSourceRGBBlendFactor(oreBlendFactorToMTL(target.blend.srcColor));
+                    attachment
+                        .setDestinationRGBBlendFactor(oreBlendFactorToMTL(target.blend.dstColor));
+                    attachment.setRgbBlendOperation(oreBlendOpToMTL(target.blend.colorOp));
+                    attachment
+                        .setSourceAlphaBlendFactor(oreBlendFactorToMTL(target.blend.srcAlpha));
+                    attachment.setDestinationAlphaBlendFactor(oreBlendFactorToMTL(
+                        target.blend.dstAlpha,
+                    ));
+                    attachment.setAlphaBlendOperation(oreBlendOpToMTL(target.blend.alphaOp));
                 }
-                return None;
             }
-        };
-        #[cfg(not(feature = "rive-objc-exceptions"))]
-        let (native_pipeline, pipeline_error) = unsafe {
-            let mut error: Option<Retained<NSError>> = None;
-            let pipeline: Option<
-                Retained<ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>,
-            > = msg_send![device,
-                newRenderPipelineStateWithDescriptor: &*descriptor,
-                error: &mut error
-            ];
-            (pipeline, error)
-        };
-        if pipeline_error.is_some() || native_pipeline.is_none() {
-            let message = pipeline_error
-                .as_ref()
-                .map(|error| error.localizedDescription().to_string())
-                .unwrap_or_else(|| "nil pipeline, no error details".to_owned());
-            eprintln!("RIVE ORE: makePipeline error: {message}");
-            if let Some(out) = outError.as_deref_mut() {
-                *out = message;
+
+            // The rgba8unorm format sentinel is the sole source of truth for
+            // whether a depth/stencil attachment exists.
+            let hasDepthStencil = desc.depthStencil.format != TextureFormat::rgba8unorm;
+            if hasDepthStencil {
+                descriptor.setDepthAttachmentPixelFormat(oreFormatToMTL(desc.depthStencil.format));
+                if matches!(
+                    desc.depthStencil.format,
+                    TextureFormat::depth24plusStencil8 | TextureFormat::depth32floatStencil8
+                ) {
+                    descriptor
+                        .setStencilAttachmentPixelFormat(oreFormatToMTL(desc.depthStencil.format));
+                }
             }
-            return None;
-        }
-        let native_pipeline = match native_pipeline {
-            Some(native_pipeline) => native_pipeline,
-            None => return None,
+            descriptor.setRasterSampleCount(desc.sampleCount as usize);
+            if let Some(label) = desc.label {
+                descriptor.setLabel(Some(&NSString::from_str(label)));
+            }
+
+            let device = self.m_mtlDevice.as_deref()?;
+            match compile_mtl_pipeline_state_with_device(device, &descriptor) {
+                Ok(native_pipeline) => {
+                    if let Some(guard) = stolen_pipeline_guard {
+                        guard.finish(Ok(SendSyncMetalPipeline(native_pipeline.clone())));
+                    }
+                    native_pipeline
+                }
+                Err(message) => {
+                    if let Some(guard) = stolen_pipeline_guard {
+                        guard.finish(Err(message.clone()));
+                    }
+                    eprintln!("RIVE ORE: makePipeline error: {message}");
+                    if let Some(out) = outError {
+                        *out = message;
+                    }
+                    return None;
+                }
+            }
         };
         *pipeline.m_mtlPipeline = Some(native_pipeline);
 
@@ -2217,6 +3168,29 @@ impl ContextApi for ContextMetal {
 
     fn shaderTarget(&self) -> ShaderTarget {
         ContextMetal::shaderTarget(self)
+    }
+
+    fn supportsShaderPrewarm(&self) -> bool {
+        self.m_mtlDevice.is_some()
+    }
+
+    fn hasShaderPrewarmCapacity(&self) -> bool {
+        self.m_mtlDevice.is_some() && self.m_shaderPrewarmer.has_capacity()
+    }
+
+    fn prewarmShaderSource(
+        &mut self,
+        code: &[u8],
+        pipeline_hint: Option<&crate::context::ShaderPrewarmPipelineHint>,
+    ) -> bool {
+        let Some(device) = self.m_mtlDevice.as_ref().cloned() else {
+            return false;
+        };
+        let Ok(source) = std::str::from_utf8(code) else {
+            return true;
+        };
+        self.m_shaderPrewarmer
+            .enqueue(device, source, pipeline_hint)
     }
 }
 
@@ -3729,5 +4703,358 @@ fragment float4 fs_main(texture2d<float> tex [[texture(0)]], sampler samp [[samp
             assert_eq!(submission.result(), Some(Ok(())));
             assert_eq!(buffer_state.completedSerial(), 1);
         }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[test]
+    fn metal_shader_prewarmer_hits_library_and_pso_and_cancels_cleanly_on_drop() {
+        use crate::context::{ShaderPrewarmPipelineHint, ShaderPrewarmVertexBufferHint};
+
+        let Some(mut context) = live_context() else {
+            return;
+        };
+        assert!(context.supportsShaderPrewarm());
+
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct VIn { float3 pos [[attribute(0)]]; };
+struct VOut { float4 pos [[position]]; };
+vertex VOut vs_main(VIn in [[stage_in]]) {
+    VOut out;
+    out.pos = float4(in.pos, 1.0);
+    return out;
+}
+fragment float4 fs_main(VOut in [[stage_in]]) {
+    return float4(0.25, 0.5, 0.75, 1.0);
+}
+"#;
+        let hint = ShaderPrewarmPipelineHint {
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            vertex_buffers: vec![ShaderPrewarmVertexBufferHint {
+                stride: 12,
+                step_mode: VertexStepMode::vertex,
+                attributes: vec![(0, 0, VertexFormat::float3)],
+            }],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::rgba8unorm,
+                blendEnabled: false,
+                blend: BlendState::default(),
+                writeMask: ColorWriteMask::all,
+            }],
+            depth_format: TextureFormat::depth32float,
+            sample_count: 1,
+            label: Some("prewarm-test".to_owned()),
+        };
+
+        // Enqueue background prewarm for the shader + canonical opaque PSO.
+        context.prewarmShaderSource(msl.as_bytes(), Some(&hint));
+        // Duplicate enqueue for the same source must be a safe idempotent no-op.
+        context.prewarmShaderSource(msl.as_bytes(), Some(&hint));
+
+        // Wait until worker finishes both library and PSO to verify cache-hit identity.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let state = context
+            .m_shaderPrewarmer
+            .state
+            .as_ref()
+            .expect("prewarmer state initialized")
+            .clone();
+        loop {
+            let ready = {
+                let inner = state.inner.lock().unwrap();
+                matches!(
+                    inner.libraries.get(msl),
+                    Some(MetalPrewarmLibraryState::Ready(Ok(_)))
+                ) && inner
+                    .pipelines
+                    .values()
+                    .any(|p| matches!(p, MetalPrewarmPipelineState::Ready(Ok(_))))
+            };
+            if ready || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let expected_lib_ptr = {
+            let inner = state.inner.lock().unwrap();
+            match inner.libraries.get(msl) {
+                Some(MetalPrewarmLibraryState::Ready(Ok(lib))) => mtl_library_identity(&*lib.0),
+                _ => panic!("prewarmed library did not become ready"),
+            }
+        };
+
+        let empty_binding_map = [3, 2, 14, 0, 0, 0, 0, 0, 9, 0, 0, 0];
+        let mod_handle = context
+            .makeShaderModule(&ShaderModuleDesc {
+                code: Some(msl.as_bytes()),
+                codeSize: msl.len() as u32,
+                bindingMapBytes: Some(&empty_binding_map),
+                bindingMapSize: empty_binding_map.len() as u32,
+                language: ShaderLanguage::glsl,
+                stage: ShaderStage::autoDetect,
+                ..ShaderModuleDesc::default()
+            })
+            .expect("makeShaderModule should hit prewarmed MTLLibrary");
+        let shader_mod = mod_handle
+            .downcast_ref::<ShaderModuleMetal>()
+            .expect("ShaderModuleMetal");
+        let actual_lib_ptr =
+            mtl_library_identity(shader_mod.mtlLibrary().expect("MTLLibrary"));
+        assert_eq!(
+            actual_lib_ptr, expected_lib_ptr,
+            "makeShaderModule must reuse the exact prewarmed MTLLibrary instance"
+        );
+
+        let attrs = [VertexAttribute {
+            offset: 0,
+            shaderSlot: 0,
+            format: VertexFormat::float3,
+            pad: [0; 3],
+        }];
+        let vbs = [VertexBufferLayout {
+            stride: 12,
+            stepMode: VertexStepMode::vertex,
+            attributes: Some(&attrs),
+            attributeCount: 1,
+        }];
+        let mut pdesc = PipelineDesc {
+            vertexModule: Some(&mod_handle),
+            vertexEntryPoint: Some("vs_main"),
+            fragmentModule: Some(&mod_handle),
+            fragmentEntryPoint: Some("fs_main"),
+            vertexBuffers: Some(&vbs),
+            vertexBufferCount: 1,
+            cullMode: CullMode::none,
+            winding: FaceWinding::clockwise,
+            colorCount: 1,
+            depthStencil: DepthStencilState {
+                format: TextureFormat::depth32float,
+                depthCompare: CompareFunction::less,
+                depthWriteEnabled: true,
+                ..DepthStencilState::default()
+            },
+            sampleCount: 1,
+            label: Some("prewarm-test".into()),
+            ..PipelineDesc::default()
+        };
+        // Intentionally supply different ignored blend factors while blendEnabled == false
+        // to prove normalization still hits the prewarmed PSO.
+        pdesc.colorTargets[0] = ColorTargetState {
+            format: TextureFormat::rgba8unorm,
+            blendEnabled: false,
+            blend: BlendState {
+                srcColor: BlendFactor::srcAlpha,
+                dstColor: BlendFactor::oneMinusSrcAlpha,
+                colorOp: BlendOp::add,
+                srcAlpha: BlendFactor::one,
+                dstAlpha: BlendFactor::oneMinusSrcAlpha,
+                alphaOp: BlendOp::add,
+            },
+            writeMask: ColorWriteMask::all,
+        };
+        let key = pso_key_from_pipeline_desc(
+            &pdesc,
+            shader_mod.mtlLibrary().unwrap(),
+            Some(shader_mod.mtlLibrary().unwrap()),
+        )
+        .expect("pso key");
+        let expected_pso_ptr = {
+            let inner = state.inner.lock().unwrap();
+            match inner.pipelines.get(&key) {
+                Some(MetalPrewarmPipelineState::Ready(Ok(pso))) => {
+                    (&*pso.0 as *const ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>)
+                        .cast::<()>() as usize
+                }
+                _ => panic!("prewarmed PSO key mismatch or not ready"),
+            }
+        };
+        let pipe_handle = context
+            .makePipeline(&pdesc, None)
+            .expect("makePipeline should hit prewarmed MTLRenderPipelineState");
+        let pipe_metal = pipe_handle
+            .downcast_ref::<PipelineMetal>()
+            .expect("PipelineMetal");
+        let actual_pso_ptr = (&**pipe_metal
+            .m_mtlPipeline
+            .as_ref()
+            .expect("MTLRenderPipelineState")
+            as *const ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>)
+            .cast::<()>() as usize;
+        assert_eq!(
+            actual_pso_ptr, expected_pso_ptr,
+            "makePipeline must reuse the exact prewarmed MTLRenderPipelineState instance"
+        );
+
+        // Enqueue a SECOND distinct PSO hint (alpha-blended) for the SAME MSL source
+        // after the library is already Ready: must reuse the same library and prewarm
+        // the second distinct PSO.
+        let mut blend_hint = hint.clone();
+        blend_hint.color_targets[0] = ColorTargetState {
+            format: TextureFormat::rgba8unorm,
+            blendEnabled: true,
+            blend: BlendState {
+                srcColor: BlendFactor::srcAlpha,
+                dstColor: BlendFactor::oneMinusSrcAlpha,
+                colorOp: BlendOp::add,
+                srcAlpha: BlendFactor::one,
+                dstAlpha: BlendFactor::oneMinusSrcAlpha,
+                alphaOp: BlendOp::add,
+            },
+            writeMask: ColorWriteMask::all,
+        };
+        context.prewarmShaderSource(msl.as_bytes(), Some(&blend_hint));
+        let mut blend_pdesc = pdesc.clone();
+        blend_pdesc.colorTargets[0] = blend_hint.color_targets[0];
+        let blend_key = pso_key_from_pipeline_desc(
+            &blend_pdesc,
+            shader_mod.mtlLibrary().unwrap(),
+            Some(shader_mod.mtlLibrary().unwrap()),
+        )
+        .expect("blend pso key");
+        assert_ne!(blend_key, key);
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ready = {
+                let inner = state.inner.lock().unwrap();
+                matches!(
+                    inner.pipelines.get(&blend_key),
+                    Some(MetalPrewarmPipelineState::Ready(Ok(_)))
+                )
+            };
+            if ready || std::time::Instant::now() >= deadline2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let expected_blend_pso_ptr = {
+            let inner = state.inner.lock().unwrap();
+            match inner.pipelines.get(&blend_key) {
+                Some(MetalPrewarmPipelineState::Ready(Ok(pso))) => {
+                    (&*pso.0 as *const ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>)
+                        .cast::<()>() as usize
+                }
+                _ => panic!("second distinct PSO hint sharing library was not prewarmed"),
+            }
+        };
+        let blend_pipe_handle = context
+            .makePipeline(&blend_pdesc, None)
+            .expect("makePipeline should hit second prewarmed PSO");
+        let blend_pipe_metal = blend_pipe_handle
+            .downcast_ref::<PipelineMetal>()
+            .expect("PipelineMetal");
+        let actual_blend_pso_ptr = (&**blend_pipe_metal
+            .m_mtlPipeline
+            .as_ref()
+            .expect("MTLRenderPipelineState")
+            as *const ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>)
+            .cast::<()>() as usize;
+        assert_eq!(
+            actual_blend_pso_ptr, expected_blend_pso_ptr,
+            "second distinct PSO hint must reuse its exact prewarmed MTLRenderPipelineState"
+        );
+
+        // Stealing a `Pending` PSO onto the render thread must publish the
+        // compiled `MTLRenderPipelineState` back to the cache so a subsequent
+        // pipeline sharing the same Metal PSO key (e.g. mirrored winding / cull)
+        // reuses it without compiling a second time.
+        let mut stolen_pdesc = pdesc.clone();
+        stolen_pdesc.colorTargets[0] = ColorTargetState {
+            format: TextureFormat::rgba8unorm,
+            blendEnabled: true,
+            blend: BlendState {
+                srcColor: BlendFactor::srcAlpha,
+                dstColor: BlendFactor::one,
+                colorOp: BlendOp::add,
+                srcAlpha: BlendFactor::one,
+                dstAlpha: BlendFactor::one,
+                alphaOp: BlendOp::add,
+            },
+            writeMask: ColorWriteMask::all,
+        };
+        let stolen_key = pso_key_from_pipeline_desc(
+            &stolen_pdesc,
+            shader_mod.mtlLibrary().unwrap(),
+            Some(shader_mod.mtlLibrary().unwrap()),
+        )
+        .expect("stolen pso key");
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner
+                .pipelines
+                .insert(stolen_key.clone(), MetalPrewarmPipelineState::Pending);
+            inner.pipeline_lru.push_back(stolen_key.clone());
+        }
+        let stolen_pipe1 = context
+            .makePipeline(&stolen_pdesc, None)
+            .expect("stealing Pending PSO must compile synchronously");
+        let stolen_ptr1 = (&**stolen_pipe1
+            .downcast_ref::<PipelineMetal>()
+            .expect("PipelineMetal")
+            .m_mtlPipeline
+            .as_ref()
+            .expect("MTLRenderPipelineState")
+            as *const ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>)
+            .cast::<()>() as usize;
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(
+                matches!(
+                    inner.pipelines.get(&stolen_key),
+                    Some(MetalPrewarmPipelineState::Ready(Ok(_)))
+                ),
+                "stolen Pending PSO must be published back to the prewarm cache as Ready"
+            );
+        }
+        let mut stolen_pdesc_mirrored = stolen_pdesc.clone();
+        stolen_pdesc_mirrored.cullMode = CullMode::front;
+        stolen_pdesc_mirrored.winding = FaceWinding::counterClockwise;
+        let stolen_pipe2 = context
+            .makePipeline(&stolen_pdesc_mirrored, None)
+            .expect("mirrored draw sharing stolen PSO key must hit cached PSO");
+        let stolen_ptr2 = (&**stolen_pipe2
+            .downcast_ref::<PipelineMetal>()
+            .expect("PipelineMetal")
+            .m_mtlPipeline
+            .as_ref()
+            .expect("MTLRenderPipelineState")
+            as *const ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>)
+            .cast::<()>() as usize;
+        assert_eq!(
+            stolen_ptr2, stolen_ptr1,
+            "subsequent draw sharing stolen Metal PSO key must reuse published PSO"
+        );
+
+        // Out-of-range descriptor indices in a prewarm hint must be rejected
+        // safely before touching Metal's indexed descriptor accessors.
+        let mut bad_hint = hint.clone();
+        bad_hint.vertex_buffers[0].attributes.push((99, 0, VertexFormat::float3));
+        assert!(!is_valid_prewarm_hint(&bad_hint));
+        let mut bad_color_hint = hint.clone();
+        bad_color_hint.color_targets = vec![hint.color_targets[0]; METAL_MAX_COLOR_TARGETS + 1];
+        assert!(!is_valid_prewarm_hint(&bad_color_hint));
+        assert!(context.prewarmShaderSource(b"// bad_hint_only\nvoid main() {}", Some(&bad_hint)));
+
+        // Enqueue more than MAX_PREWARMED_METAL_LIBRARIES distinct shaders in one burst
+        // and verify cache bounds (including combined pending + compiled PSO slots)
+        // are strictly enforced before dropping ContextMetal cleanly.
+        for i in 0..(MAX_PREWARMED_METAL_LIBRARIES + 16) {
+            let extra = format!("// cap_test_{i}\n{msl}");
+            let _ = context.prewarmShaderSource(extra.as_bytes(), Some(&hint));
+            let inner = state.inner.lock().unwrap();
+            assert!(
+                inner.libraries.len() <= MAX_PREWARMED_METAL_LIBRARIES,
+                "library cache length {} exceeded MAX_PREWARMED_METAL_LIBRARIES ({MAX_PREWARMED_METAL_LIBRARIES})",
+                inner.libraries.len()
+            );
+            assert!(
+                reserved_pipeline_slots(&inner) <= MAX_PREWARMED_METAL_PIPELINES,
+                "reserved pipeline slots {} exceeded MAX_PREWARMED_METAL_PIPELINES ({MAX_PREWARMED_METAL_PIPELINES})",
+                reserved_pipeline_slots(&inner)
+            );
+        }
+        drop(context);
     }
 }
