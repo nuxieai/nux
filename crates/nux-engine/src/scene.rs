@@ -7104,7 +7104,7 @@ impl Scene {
         if scroll.offsets_applied > 0 {
             self.sync_live_drag_stacking_ctxs();
         }
-        let video = self.videos.advance(dt, &self.tree);
+        let mut video = self.videos.advance(dt, &self.tree);
         if self.instantiate_pending_canvas_scripts_with_layout() > 0 {
             self.revision = self.revision.saturating_add(1);
         }
@@ -7133,7 +7133,10 @@ impl Scene {
         {
             self.revision = self.revision.saturating_add(1);
         }
-        self.videos.flush_script_video_commands();
+        if self.videos.flush_script_video_commands() {
+            video = self.videos.advance(0.0, &self.tree);
+            let _ = self.videos.flush_script_video_commands();
+        }
 
         self.motions
             .unbind_dead_follow_sources(&self.tree, &mut self.haptics);
@@ -7597,7 +7600,10 @@ impl Scene {
                     self.revision = self.revision.saturating_add(1);
                 }
                 self.drain_scene3d_events_ordered();
-                self.videos.flush_script_video_commands();
+                if self.videos.flush_script_video_commands() {
+                    video = self.videos.advance(0.0, &self.tree);
+                    let _ = self.videos.flush_script_video_commands();
+                }
                 script.scripts_advanced = script
                     .scripts_advanced
                     .saturating_add(post_script.scripts_advanced);

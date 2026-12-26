@@ -2154,12 +2154,12 @@ impl ScriptTable {
         self.scripts.iter().any(|s| {
             s.alive
                 && s.needs_advance
-                && s.can_advance()
                 && tree.is_idx_alive(s.node)
                 && !tree.any_in_ancestry_has_flag(
                     s.node,
                     NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
                 )
+                && s.can_advance()
         })
     }
 
@@ -2184,7 +2184,7 @@ impl ScriptTable {
                 let Some(s) = self.scripts.get_mut(i) else {
                     continue;
                 };
-                if !s.alive || !tree.is_idx_alive(s.node) || !s.can_advance() {
+                if !s.alive || !tree.is_idx_alive(s.node) {
                     continue;
                 }
                 if tree.any_in_ancestry_has_flag(
@@ -2197,6 +2197,11 @@ impl ScriptTable {
                     if s.last_owes_time {
                         stats.owes_time = true;
                     }
+                    continue;
+                }
+                if !s.can_advance() {
+                    s.needs_advance = false;
+                    s.last_owes_time = false;
                     continue;
                 }
                 s.external.take()
