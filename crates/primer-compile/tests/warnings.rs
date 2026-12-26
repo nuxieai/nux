@@ -1482,6 +1482,195 @@ component Home
 }
 
 #[test]
+fn fake_keyboard_resolves_constant_lists_derives_labels_and_ids() {
+    let compile = |extra: &str| -> Warnings {
+        let src = format!(
+            "routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  on started\n    begin\n  action begin\n    nav = push(nav, path(\"home\"))\n  action leave\n    exit\n  view\n    for e in stack(nav) key=e.id\n      Home(close=leave)\n\n{extra}\n"
+        );
+        let files = [("main.pr", src.as_str())];
+        let program = check_in(&files, &[], &[], "main")
+            .unwrap_or_else(|refused| panic!("refused:\n{}", refused.text(&files)));
+        let (written, warnings) = emit_with_warnings(&program, &files, &HEADER);
+        written.unwrap_or_else(|refused| panic!("emit refused:\n{}", refused.text(&files)));
+        warnings
+    };
+
+    // 1. Top-level fact (`Read::Fact`) + `for` over derived constant QWERTY list.
+    let fact_for = "\
+derive QWERTY = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\"]
+component Home
+  props
+    close: action
+  view
+    column
+      for k in QWERTY key=k
+        button press=close
+          text k
+";
+    let w = compile(fact_for);
+    assert!(w.warnings.iter().any(|i| i.id == "system.fake_keyboard"), "fact list for-loop must warn: {w:#?}");
+
+    // 2. Derived multi-mode QWERTY keymap + pure `fn entry` helper + `button label=` + `KeyPreview` duplicates.
+    let qwerty_chars = ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "a", "s", "d", "f", "g", "h"];
+    let derives: String = qwerty_chars.iter().enumerate()
+        .map(|(i, c)| format!("  derive key_{c} = entry(keymap, {i})\n"))
+        .collect();
+    let keys: String = qwerty_chars.iter()
+        .map(|c| format!("      button id=\"k_{c}\" label=key_{c} press=close\n        KeyFace(glyph=key_{c}, raised=raised)\n"))
+        .collect();
+    let wax_like = format!(
+        "\
+fn entry(values: string[], index: number): string = match values.at(index) {{ case some(v) => v, case none => \"\" }}
+component Home
+  props
+    close: action
+  state keypad = 0
+  state shift = false
+  state raised = false
+  derive digits = [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\", \"0\", \"-\", \"/\", \":\", \";\", \"(\", \")\"]
+  derive letters = shift ? [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\"] : [\"q\", \"w\", \"e\", \"r\", \"t\", \"y\", \"u\", \"i\", \"o\", \"p\", \"a\", \"s\", \"d\", \"f\", \"g\", \"h\"]
+  derive keymap = keypad == 1 ? digits : letters
+{derives}  view
+    column
+{keys}
+component KeyFace
+  props
+    glyph: string
+    raised: boolean
+  view
+    stack
+      text glyph
+      if raised
+        text glyph
+"
+    );
+    let w = compile(&wax_like);
+    assert!(w.warnings.iter().any(|i| i.id == "system.fake_keyboard"), "wax-like derived keymap must warn: {w:#?}");
+
+    // 3. Direct `button label="Q"` keys without visible text children.
+    let label_keys: String = qwerty_chars.iter()
+        .map(|c| format!("      button label=\"{}\" press=close\n", c.to_ascii_uppercase()))
+        .collect();
+    let label_only = format!("component Home\n  props\n    close: action\n  view\n    column\n{label_keys}");
+    let w = compile(&label_only);
+    assert!(w.warnings.iter().any(|i| i.id == "system.fake_keyboard"), "button label= keyboard must warn: {w:#?}");
+
+    // 4. Textless `button id="key_<c>"` / `"key-<c>"` / `"<c>_key"` with dynamic state text and no `label=`.
+    let id_keys: String = qwerty_chars.iter().enumerate()
+        .map(|(i, c)| {
+            let id = match i % 3 { 0 => format!("key_{c}"), 1 => format!("key-{c}"), _ => format!("{c}_key") };
+            format!("      button id=\"{id}\" press=close\n        text dyn\n")
+        })
+        .collect();
+    let id_only = format!("component Home\n  props\n    close: action\n  state dyn = \"\"\n  view\n    column\n{id_keys}");
+    let w = compile(&id_only);
+    assert!(w.warnings.iter().any(|i| i.id == "system.fake_keyboard"), "textless button id= keyboard must warn: {w:#?}");
+
+    // 5. Static text inside `button id="key_<c>"` suppresses `ButtonId` fallback.
+    let id_with_digits: String = qwerty_chars.iter().enumerate()
+        .map(|(i, c)| format!("      button id=\"key_{c}\" press=close\n        text \"{i}\"\n"))
+        .collect();
+    let id_suppressed = format!("component Home\n  props\n    close: action\n  view\n    column\n{id_with_digits}");
+    let w = compile(&id_suppressed);
+    assert!(w.is_empty(), "button with static non-letter child text must not fall back to ButtonId: {w:#?}");
+
+    // 6. Negative tests: alphabetical derive list, calculator, PIN pad, avatar initials, real input, and button label= non-keyboard copy.
+    for (label, extra) in [
+        ("alphabet_derive", "derive ALPHA = [\"A\", \"B\", \"C\", \"D\", \"E\", \"F\", \"G\", \"H\", \"I\", \"J\", \"K\", \"L\", \"M\", \"N\", \"O\", \"P\", \"Q\", \"R\", \"S\", \"T\", \"U\", \"V\", \"W\", \"X\", \"Y\", \"Z\"]\ncomponent Home\n  props\n    close: action\n  view\n    column\n      for k in ALPHA key=k\n        button press=close\n          text k"),
+        ("calculator", "derive CALC = [\"AC\", \"C\", \"%\", \"÷\", \"7\", \"8\", \"9\", \"×\", \"4\", \"5\", \"6\", \"-\", \"1\", \"2\", \"3\", \"+\", \"0\", \".\", \"=\"]\ncomponent Home\n  props\n    close: action\n  view\n    column\n      for k in CALC key=k\n        button press=close\n          text k"),
+        ("pin_pad", "derive PIN = [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\", \"0\", \"⌫\"]\ncomponent Home\n  props\n    close: action\n  view\n    column\n      for k in PIN key=k\n        button press=close\n          text k"),
+        ("avatar_initials", "derive INITIALS = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\"]\ncomponent Home\n  props\n    close: action\n  view\n    row\n      for ch in INITIALS key=ch\n        text ch\n      button press=close\n        text \"Done\""),
+        ("real_input", "component Home\n  props\n    close: action\n  state query = \"\"\n  action edit(v: string)\n    query = v\n  view\n    column padding-bottom=\"env(bottom-inset)\"\n      input id=\"q\" label=\"Search\" value=query change=edit autofocus=true autocomplete=\"one-time-code\" return-key=\"done\""),
+        ("button_label_non_keyboard_only", "component Home\n  props\n    close: action\n  view\n    column\n      button label=\"Ask App Not to Track\" press=close\n      button label=\"Double Click to Pay\" press=close\n      button label=\"From Messages 482910\" press=close"),
+        ("in_bounds_match_ignores_none", "fn at_or_track(xs: string[], i: number): string = match xs.at(i) { case some(v) => v, case none => \"Ask App Not to Track\" }\ncomponent Home\n  props\n    close: action\n  derive xs = [\"Hello\"]\n  view\n    column\n      text at_or_track(xs, 0)\n      button press=close\n        text \"Done\""),
+        ("nested_list_keeps_outer_guard", "component Home\n  props\n    close: action\n  state ok = false\n  state mode = false\n  derive top = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\"]\n  derive digs = [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\"]\n  derive keys = ok ? (mode ? top : digs) : digs\n  derive rest = [\"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\", \"K\"]\n  view\n    column\n      for k in keys key=k\n        button press=close\n          text k\n      if not ok\n        column\n          for k in rest key=k\n            button press=close\n              text k"),
+        ("const_bool_helper_arg", "fn pick(letters: boolean): string[] = letters ? [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\"] : [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\"]\ncomponent Home\n  props\n    close: action\n  derive disabled = false\n  view\n    column\n      for k in pick(false) key=k\n        button press=close\n          text k\n      for k in pick(disabled) key=k\n        button press=close\n          text k"),
+        ("mode_keymap_no_cross_mix", "fn entry(values: string[], index: number): string = match values.at(index) { case some(v) => v, case none => \"\" }\ncomponent Home\n  props\n    close: action\n  state mode = 0\n  derive a = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\"]\n  derive b = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\", \"K\"]\n  derive km = mode == 1 ? a : b\n  view\n    column\n      text entry(km, 0)\n      text entry(km, 1)\n      text entry(km, 2)\n      text entry(km, 3)\n      text entry(km, 4)\n      text entry(km, 5)\n      text entry(km, 6)\n      text entry(km, 7)\n      text entry(km, 8)\n      text entry(km, 9)\n      text entry(km, 10)\n      text entry(km, 11)\n      text entry(km, 12)\n      text entry(km, 13)\n      text entry(km, 14)\n      text entry(km, 15)\n      button press=close\n        text \"Done\""),
+        ("list_match_skips_unreachable_none", "component Home\n  props\n    close: action\n  derive xs = [\"Hello\"]\n  derive rows = match xs.at(0) { case some(v) => [v], case none => [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\"] }\n  view\n    column\n      for k in rows key=k\n        button press=close\n          text k"),
+        ("optional_list_none_element", "component Home\n  props\n    close: action\n  derive xs = [some(\"Hello\"), none]\n  derive label = match xs.at(1) { case some(_) => \"Ask App Not to Track\", case none => \"Done\" }\n  view\n    column\n      button press=close\n        text label"),
+        ("enclosing_guard_blocks_standalone", "component Home\n  props\n    close: action\n  state ok = false\n  derive keys = ok ? [\"Ask App Not to Track\"] : [\"Done\"]\n  view\n    column\n      if not ok\n        column\n          for k in keys key=k\n            button press=close\n              text k"),
+        ("template_empty_string_no_space", "component Home\n  props\n    close: action\n  state ok = false\n  view\n    column\n      text `Ask App Not to${ok ? \"\" : \"x\"}Track`\n      button press=close\n        text \"Done\""),
+        ("nested_component_keymap_guards", "fn entry(values: string[], index: number): string = match values.at(index) { case some(v) => v, case none => \"\" }\ncomponent Home\n  props\n    close: action\n  view\n    column\n      ChildPad(close=close)\ncomponent ChildPad\n  props\n    close: action\n  state mode = 0\n  derive a = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\"]\n  derive b = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\", \"K\"]\n  derive km = mode == 1 ? a : b\n  view\n    column\n      text entry(km, 0)\n      text entry(km, 1)\n      text entry(km, 2)\n      text entry(km, 3)\n      text entry(km, 4)\n      text entry(km, 5)\n      text entry(km, 6)\n      text entry(km, 7)\n      text entry(km, 8)\n      text entry(km, 9)\n      text entry(km, 10)\n      text entry(km, 11)\n      text entry(km, 12)\n      text entry(km, 13)\n      text entry(km, 14)\n      text entry(km, 15)\n      button press=close\n        text \"Done\""),
+        ("const_false_prop_suppresses_keys", "component Home\n  props\n    close: action\n  derive qs = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\"]\n  view\n    column\n      for k in qs key=k\n        HiddenKey(letter=k, show=false)\n      button press=close\n        text \"Done\"\ncomponent HiddenKey\n  props\n    letter: string\n    show: boolean\n  view\n    if show\n      text letter"),
+        ("negated_derive_guard_polarity", "component Home\n  props\n    close: action\n  state ok = false\n  derive off = not ok\n  derive keys = off ? [\"Ask App Not to Track\"] : [\"Done\"]\n  view\n    column\n      if ok\n        column\n          for k in keys key=k\n            button press=close\n              text k"),
+        ("explicit_some_state_skips_none", "component Home\n  props\n    close: action\n  state name = \"Hello\"\n  derive xs = [some(name), none]\n  derive a = match xs.at(0) { case some(v) => v, case none => \"Ask App Not to Track\" }\n  derive b = match some(\"Hello\") { case some(v) => v, case none => \"Ask App Not to Track\" }\n  view\n    column\n      text a\n      text b\n      button press=close\n        text \"Done\""),
+    ] {
+        let w = compile(extra);
+        assert!(w.is_empty(), "{label} should emit zero warnings, got {w:#?}");
+    }
+
+    // 7. Boolean-guarded `keymap = numeric ? digits : letters` with `fn entry` still warns.
+    let bool_keymap = format!(
+        "\
+fn entry(values: string[], index: number): string = match values.at(index) {{ case some(v) => v, case none => \"\" }}
+component Home
+  props
+    close: action
+  state numeric = false
+  derive digits = [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\", \"0\", \"-\", \"/\", \":\", \";\", \"(\", \")\"]
+  derive letters = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\"]
+  derive keymap = numeric ? digits : letters
+{derives}  view
+    column
+{keys}
+component KeyFace
+  props
+    glyph: string
+    raised: boolean
+  view
+    text glyph
+"
+    ).replace("raised=raised", "raised=false");
+    let w = compile(&bool_keymap);
+    assert!(w.warnings.iter().any(|i| i.id == "system.fake_keyboard"), "boolean-guarded keymap must warn: {w:#?}");
+
+    // 8. Conditional list with empty literal + state fallback still warns on static body content.
+    let cond_state_list = "\
+component Home
+  props
+    close: action
+  state ok = false
+  state vals = [\"x\"]
+  derive keys = ok ? [] : vals
+  view
+    column
+      for _ in keys key=\"row\"
+        button press=close
+          text \"Ask App Not to Track\"
+";
+    let w = compile(cond_state_list);
+    assert!(w.warnings.iter().any(|i| i.id == "system.fake_permission_alert"), "state branch of conditional list must still inspect loop body: {w:#?}");
+
+    // 9. Partially dynamic button `label=` does not prune sibling permission-alert branches.
+    let partial_label = "\
+component Home
+  props
+    close: action
+  state ok = false
+  state dyn = \"\"
+  view
+    column
+      text \"Camera access\"
+      button label=(ok ? \"Enabled\" : dyn) press=close
+        text \"Allow\"
+      if not ok
+        button press=close
+          text \"Don't Allow\"
+";
+    let w = compile(partial_label);
+    assert!(w.warnings.iter().any(|i| i.id == "system.fake_permission_alert"), "partial button label must not prune permission alert warning: {w:#?}");
+
+    // 10. Large derived list with long static row copy does not starve later warnings.
+    let items: String = (0..100).map(|i| format!("\"k{i}\"")).collect::<Vec<_>>().join(", ");
+    let filler = "a".repeat(1300);
+    let big_list_src = format!(
+        "component Home\n  props\n    close: action\n  state flag = false\n  derive big = flag ? [{items}] : [\"x\"]\n  view\n    column\n      for k in big key=k\n        text \"{filler}\"\n      text \"From Messages 123456\"\n      button press=close\n        text \"Done\"\n"
+    );
+    let w = compile(&big_list_src);
+    assert!(w.warnings.iter().any(|i| i.id == "system.fake_keyboard"), "large derived list must not starve later warnings: {w:#?}");
+}
+
+#[test]
 fn target_web_only_warns_only_on_native_only_targets() {
     let src = "\
 routes nav
