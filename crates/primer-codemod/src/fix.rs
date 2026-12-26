@@ -90,9 +90,8 @@ const FIX_HEADER: Header<'static> = Header { app: "app", experience: "fix", vers
 /// Runs multi-pass compiler-driven auto-fixes against `files` (`(rel_path, source)`).
 pub fn fix_folder(files: &[(String, String)], options: &FixOptions<'_>) -> FixReport {
     let max_passes = options.max_passes.max(1);
-    let originals: BTreeMap<String, String> = files.iter().cloned().collect();
     let mut current: Vec<(String, String)> = files.to_vec();
-    let mut applied_per_file: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    let mut applied_per_index: BTreeMap<usize, (usize, Vec<String>)> = BTreeMap::new();
     let mut passes = 0usize;
     let mut total_edits = 0usize;
     let mut still_refused: Option<Refused> = None;
@@ -119,7 +118,7 @@ pub fn fix_folder(files: &[(String, String)], options: &FixOptions<'_>) -> FixRe
             preview_empty_root: false,
         };
 
-        let mut edits_by_file: BTreeMap<String, Vec<FileEdit>> = BTreeMap::new();
+        let mut edits_by_index: BTreeMap<usize, Vec<FileEdit>> = BTreeMap::new();
 
         match check_with_options(&handed, check_opts, options.root) {
             Err(refused) => {
@@ -127,9 +126,9 @@ pub fn fix_folder(files: &[(String, String)], options: &FixOptions<'_>) -> FixRe
                     let Some(edit) = &refusal.write else {
                         continue;
                     };
-                    if let Some(target_path) = resolve_file_path(&current, &refusal.file) {
-                        edits_by_file
-                            .entry(target_path)
+                    if let Some(target_idx) = resolve_file_index(&current, &refusal.file) {
+                        edits_by_index
+                            .entry(target_idx)
                             .or_default()
                             .push(FileEdit::from(edit).with_label(refusal.id));
                     }
@@ -138,43 +137,62 @@ pub fn fix_folder(files: &[(String, String)], options: &FixOptions<'_>) -> FixRe
                 remaining_warnings = 0;
             }
             Ok(checked) => {
-                still_refused = None;
-                if options.include_warnings {
-                    let (emit_result, warnings) =
-                        emit_with_warnings(&checked, &handed, &FIX_HEADER);
-                    if let Err(refused) = emit_result {
-                        still_refused = Some(refused);
-                        remaining_warnings = 0;
-                    } else {
-                        remaining_warnings = warnings
-                            .warnings
-                            .len()
-                            .saturating_add(warnings.more);
-                        for warning in &warnings.warnings {
-                            let Some(edit) = &warning.write else {
+                // Always run emission so emission refusals (such as
+                // `template.not_text`) are caught even when `--no-warnings`
+                // disables warning fixes.
+                let (emit_result, warnings) =
+                    emit_with_warnings(&checked, &handed, &FIX_HEADER);
+                match emit_result {
+                    Err(refused) => {
+                        for refusal in &refused.refusals {
+                            let Some(edit) = &refusal.write else {
                                 continue;
                             };
-                            if let Some(target_path) = resolve_file_path(&current, &warning.file) {
-                                edits_by_file
-                                    .entry(target_path)
+                            if let Some(target_idx) = resolve_file_index(&current, &refusal.file) {
+                                edits_by_index
+                                    .entry(target_idx)
                                     .or_default()
-                                    .push(FileEdit::from(edit).with_label(warning.id));
+                                    .push(FileEdit::from(edit).with_label(refusal.id));
                             }
                         }
+                        still_refused = Some(refused);
+                        remaining_warnings = 0;
                     }
-                } else {
-                    remaining_warnings = 0;
+                    Ok(_) => {
+                        still_refused = None;
+                        if options.include_warnings {
+                            remaining_warnings = warnings
+                                .warnings
+                                .len()
+                                .saturating_add(warnings.more);
+                            for warning in &warnings.warnings {
+                                let Some(edit) = &warning.write else {
+                                    continue;
+                                };
+                                if let Some(target_idx) =
+                                    resolve_file_index(&current, &warning.file)
+                                {
+                                    edits_by_index
+                                        .entry(target_idx)
+                                        .or_default()
+                                        .push(FileEdit::from(edit).with_label(warning.id));
+                                }
+                            }
+                        } else {
+                            remaining_warnings = 0;
+                        }
+                    }
                 }
             }
         }
 
-        if edits_by_file.is_empty() {
+        if edits_by_index.is_empty() {
             break;
         }
 
         let mut pass_edits = 0usize;
-        for (path, text) in &mut current {
-            let Some(file_edits) = edits_by_file.get(path) else {
+        for (idx, (_, text)) in current.iter_mut().enumerate() {
+            let Some(file_edits) = edits_by_index.get(&idx) else {
                 continue;
             };
             let outcome = apply_edits_best_effort(text, file_edits);
@@ -182,7 +200,7 @@ pub fn fix_folder(files: &[(String, String)], options: &FixOptions<'_>) -> FixRe
                 *text = outcome.text;
                 pass_edits = pass_edits.saturating_add(outcome.applied);
                 total_edits = total_edits.saturating_add(outcome.applied);
-                let entry = applied_per_file.entry(path.clone()).or_default();
+                let entry = applied_per_index.entry(idx).or_default();
                 entry.0 = entry.0.saturating_add(outcome.applied);
                 entry.1.extend(outcome.applied_labels);
             }
@@ -219,36 +237,40 @@ pub fn fix_folder(files: &[(String, String)], options: &FixOptions<'_>) -> FixRe
                 remaining_warnings = 0;
             }
             Ok(checked) => {
-                still_refused = None;
-                if options.include_warnings {
-                    let (emit_result, warnings) =
-                        emit_with_warnings(&checked, &handed, &FIX_HEADER);
-                    if let Err(refused) = emit_result {
+                let (emit_result, warnings) =
+                    emit_with_warnings(&checked, &handed, &FIX_HEADER);
+                match emit_result {
+                    Err(refused) => {
                         still_refused = Some(refused);
                         remaining_warnings = 0;
-                    } else {
-                        remaining_warnings = warnings
-                            .warnings
-                            .len()
-                            .saturating_add(warnings.more);
                     }
-                } else {
-                    remaining_warnings = 0;
+                    Ok(_) => {
+                        still_refused = None;
+                        remaining_warnings = if options.include_warnings {
+                            warnings
+                                .warnings
+                                .len()
+                                .saturating_add(warnings.more)
+                        } else {
+                            0
+                        };
+                    }
                 }
             }
         }
     }
 
     let mut changed_files = Vec::new();
-    for (path, after) in current {
-        let Some(before) = originals.get(&path) else {
+    for (index, (path, after)) in current.into_iter().enumerate() {
+        let Some((_, before)) = files.get(index) else {
             continue;
         };
         if before != &after {
-            let (edits_applied, labels) = applied_per_file
-                .remove(&path)
+            let (edits_applied, labels) = applied_per_index
+                .remove(&index)
                 .unwrap_or_else(|| (0, Vec::new()));
             changed_files.push(FileChange {
+                index,
                 path,
                 before: before.clone(),
                 after,
@@ -257,7 +279,7 @@ pub fn fix_folder(files: &[(String, String)], options: &FixOptions<'_>) -> FixRe
             });
         }
     }
-    changed_files.sort_by(|a, b| a.path.cmp(&b.path));
+    changed_files.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.index.cmp(&b.index)));
 
     let remaining_refusals = still_refused.as_ref().map_or(0, |r| {
         r.refusals
@@ -276,15 +298,19 @@ pub fn fix_folder(files: &[(String, String)], options: &FixOptions<'_>) -> FixRe
     }
 }
 
-fn resolve_file_path(files: &[(String, String)], compiler_file: &str) -> Option<String> {
-    if files.iter().any(|(path, _)| path == compiler_file) {
-        return Some(compiler_file.to_owned());
+/// Resolves a compiler module name (`refusal.file` / `warning.file`, which
+/// omits the trailing `.pr` extension) strictly against the compiler-normalized
+/// stems of `files`, returning `None` if zero or multiple files match.
+fn resolve_file_index(files: &[(String, String)], compiler_file: &str) -> Option<usize> {
+    let mut matches = files.iter().enumerate().filter(|(_, (path, _))| {
+        let stem = path.strip_suffix(".pr").unwrap_or(path.as_str());
+        stem == compiler_file
+    });
+    let (first_idx, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
     }
-    let with_ext = format!("{compiler_file}.pr");
-    if files.iter().any(|(path, _)| path == &with_ext) {
-        return Some(with_ext);
-    }
-    None
+    Some(first_idx)
 }
 
 #[cfg(test)]
@@ -365,5 +391,56 @@ component Home
         assert!(report.is_clean(), "still refused: {:?}", report.still_refused);
         assert!(report.files.is_empty());
         assert_eq!(report.total_edits, 0);
+    }
+
+    #[test]
+    fn resolves_module_stems_without_corrupting_main_when_main_pr_pr_exists() {
+        let files = vec![
+            ("main.pr".to_owned(), VALID_EXPERIENCE.to_owned()),
+            (
+                "main.pr.pr".to_owned(),
+                "-- note\ncomponent Helper\n  view\n    text \"h\"\n".to_owned(),
+            ),
+        ];
+        let report = fix_folder(&files, &FixOptions::default());
+        assert!(report.is_clean(), "still refused: {:?}", report.still_refused);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].path, "main.pr.pr");
+        assert!(report.files[0].after.starts_with("// note\n"));
+    }
+
+    #[test]
+    fn no_warnings_still_catches_emission_refusals() {
+        // Template interpolating a boolean passes check_with_options and fails emission.
+        let src = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component Main
+  state flag = true
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home(flag=flag)
+
+component Home
+  props
+    flag: boolean
+  view
+    text `flag is ${flag}`
+";
+        let files = vec![("main.pr".to_owned(), src.to_owned())];
+        let opts = FixOptions { include_warnings: false, ..FixOptions::default() };
+        let report = fix_folder(&files, &opts);
+        assert!(!report.is_clean(), "emission refusal must fail even with include_warnings=false");
+        assert!(report.remaining_refusals > 0);
     }
 }

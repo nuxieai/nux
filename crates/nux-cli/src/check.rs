@@ -1213,7 +1213,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
 /// and recording artboards) using the full `nux_model3d::read` parser so
 /// structurally valid `.glb` containers with corrupt glTF JSON, accessors, or
 /// buffers fail `nux check` immediately.
-fn validate_model3d_assets(
+pub(crate) fn validate_model3d_assets(
     folder: &Path,
     built: &primer_folder::Built,
     folder_assets: &[(String, AssetKind, u64)],

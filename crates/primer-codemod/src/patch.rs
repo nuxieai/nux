@@ -326,10 +326,13 @@ fn split_lines_preserve(text: &str) -> Vec<&str> {
 
 fn write_diff_line(out: &mut String, sigil: char, line: &str) {
     out.push(sigil);
-    let stripped = line.strip_suffix('\n').unwrap_or(line);
-    let stripped = stripped.strip_suffix('\r').unwrap_or(stripped);
-    out.push_str(stripped);
-    out.push('\n');
+    if let Some(stripped) = line.strip_suffix('\n') {
+        out.push_str(stripped);
+        out.push('\n');
+    } else {
+        out.push_str(line);
+        out.push_str("\n\\ No newline at end of file\n");
+    }
 }
 
 #[cfg(test)]
@@ -406,5 +409,17 @@ mod tests {
         assert!(diff.contains("+++ b/main.pr\n"));
         assert!(diff.contains("-b\n"));
         assert!(diff.contains("+B\n"));
+    }
+
+    #[test]
+    fn unified_diff_preserves_crlf_and_missing_eof_newline() {
+        let crlf_diff = unified_diff("main.pr", "-- test\r\n", "// test\r\n");
+        assert!(crlf_diff.contains("--- a/main.pr\n"));
+        assert!(crlf_diff.contains("--- test\r\n"));
+        assert!(crlf_diff.contains("+// test\r\n"));
+
+        let no_nl_diff = unified_diff("main.pr", "-- test", "// test");
+        assert!(no_nl_diff.contains("--- test\n\\ No newline at end of file\n"));
+        assert!(no_nl_diff.contains("+// test\n\\ No newline at end of file\n"));
     }
 }

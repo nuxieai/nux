@@ -141,3 +141,77 @@ fn nux_migrate_reports_unknown_codemod_and_missing_paths() {
     assert_eq!(code3, REFUSED);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nux_migrate_verify_catches_new_parser_refusals_in_pr_and_markdown() {
+    let dir = temp_dir("verify-new-refusals");
+    let pr = dir.join("main.pr");
+    let md = dir.join("GUIDE.md");
+    // Replacing `if ready then 123` swaps `line.if_then` for `syntax.expected` (same count 1 -> 1).
+    let bad_pr = "component Main\n  view\n    if ready then 123\n";
+    let bad_md = "# Guide\n\n```primer\ncomponent Main\n  view\n    if ready then 123 else 456\n```\n";
+    fs::write(&pr, bad_pr).expect("write pr");
+    fs::write(&md, bad_md).expect("write md");
+
+    let pr_str = pr.to_str().expect("path");
+    let (code, out) = invoke(&["migrate", "syntax-fixes", pr_str, "--verify", "--write"]);
+    assert_eq!(code, REFUSED, "must reject newly introduced parser refusal:\n{out}");
+    assert!(out.contains("introduced parser refusal"));
+    assert_eq!(fs::read_to_string(&pr).expect("read"), bad_pr, "must not write failed verify");
+
+    let md_str = md.to_str().expect("path");
+    let (md_code, md_out) = invoke(&[
+        "migrate",
+        "syntax-fixes",
+        md_str,
+        "--markdown",
+        "--verify",
+        "--write",
+    ]);
+    assert_eq!(md_code, REFUSED, "must verify markdown fences:\n{md_out}");
+    assert!(md_out.contains("introduced parser refusal"));
+    assert_eq!(fs::read_to_string(&md).expect("read"), bad_md, "must not write failed md verify");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn nux_migrate_writes_distinct_files_even_when_display_paths_collide() {
+    let dir = temp_dir("backslash-collision");
+    let sub = dir.join("d");
+    fs::create_dir_all(&sub).expect("mkdir d");
+    let nested = sub.join("t.pr");
+    let literal_backslash = dir.join("d\\t.pr");
+    fs::write(&nested, "-- nested\n").expect("write nested");
+    fs::write(&literal_backslash, "-- backslash\n").expect("write backslash");
+
+    let dir_str = dir.to_str().expect("dir");
+    let (code, out) = invoke(&["migrate", "syntax-fixes", dir_str, "--write"]);
+    assert_eq!(code, CLEAN, "migrate output:\n{out}");
+    assert_eq!(fs::read_to_string(&nested).expect("read nested"), "// nested\n");
+    assert_eq!(
+        fs::read_to_string(&literal_backslash).expect("read backslash"),
+        "// backslash\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nux_fix_no_warnings_still_refuses_emission_errors() {
+    let dir = temp_dir("emit-refusal");
+    fs::write(
+        dir.join("main.pr"),
+        "routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent Main\n  state flag = true\n\n  on started\n    open\n\n  action open\n    nav = push(nav, path(\"home\"))\n\n  view\n    for e in stack(nav) key=e.id\n      Home(flag=flag)\n\ncomponent Home\n  props\n    flag: boolean\n  view\n    text `flag is ${flag}`\n",
+    )
+    .expect("write");
+
+    let (code, out) = invoke(&["fix", dir.to_str().expect("path"), "--no-warnings", "--json"]);
+    assert_eq!(code, REFUSED, "output:\n{out}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(parsed["clean"], false);
+    assert!(parsed["remaining_refusals"].as_u64().unwrap_or(0) >= 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

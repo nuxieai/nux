@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use primer_codemod::fix::{DEFAULT_MAX_FIX_PASSES, FixOptions, FixReport, fix_folder};
 use primer_compile::json_string;
 use primer_compile::{Asset, ResolvedMedia};
-use primer_folder::{AdmissionBudget, CatalogSpec, HostFeatures, ROOT};
+use primer_folder::{AdmissionBudget, CatalogSpec, CompileOptions, Compiled, Folder, HostFeatures, ROOT};
 
 use crate::check::{
-    LIB_FLAG, Loaded, OwnedResolvedMedia, PLATFORM_FLAG, ROOT_FLAG, STANDALONE_FLAG, ensure_folder,
-    is_flag, load_excluding, load_external_libraries, load_resolved_media, parse_lib_arg,
-    parse_platform_arg, resolve_cli_platform, twice,
+    HEADER, LIB_FLAG, Loaded, OwnedResolvedMedia, PLATFORM_FLAG, ROOT_FLAG, STANDALONE_FLAG,
+    ensure_folder, is_flag, load_excluding, load_external_libraries, load_resolved_media,
+    parse_lib_arg, parse_platform_arg, resolve_cli_platform, twice, validate_model3d_assets,
 };
 use crate::manifest_config::{ProjectKind, TargetPlatform};
 use crate::said::{self, Said};
@@ -150,7 +150,58 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         declared_capabilities: cap_refs,
     };
 
-    let report = fix_folder(&files, &options);
+    let mut report = fix_folder(&files, &options);
+
+    let mut updated_files = files.clone();
+    for change in &report.files {
+        if let Some((_, text)) = updated_files.get_mut(change.index) {
+            *text = change.after.clone();
+        }
+    }
+
+    // Run full folder validation (shaders, scripts, drawings, model3d assets)
+    // matching `nux check` without executing tests before reporting clean.
+    if report.is_clean() {
+        let handed: Vec<(&str, &str)> = updated_files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let folder_input = Folder {
+            root: &root_name,
+            header: HEADER,
+            files: &handed,
+            assets: &rows,
+            drawings: &drawings,
+        };
+        let compile_outcome = primer_folder::compile_with_options(
+            &folder_input,
+            CompileOptions {
+                media: &resolved_media,
+                packages: external,
+                catalog,
+                budget,
+                host_features: HostFeatures {
+                    allow_hatches,
+                    allow_host_modules: !module_tags.is_empty(),
+                    host_modules: &module_tags,
+                },
+                targets: &target_refs,
+                declared_capabilities: cap_refs,
+            },
+        );
+        let extra_refused = match compile_outcome {
+            Compiled::Refused(refused) => Some(refused),
+            Compiled::Built(built) => validate_model3d_assets(&asked.folder, &built, &assets),
+        };
+        if let Some(refused) = extra_refused {
+            report.remaining_refusals = refused
+                .refusals
+                .len()
+                .saturating_add(refused.faults.len())
+                .saturating_add(refused.more);
+            report.still_refused = Some(refused);
+        }
+    }
 
     if asked.write {
         for change in &report.files {
@@ -164,12 +215,6 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         let json = render_json(&report, asked.write);
         let _ = writeln!(out, "{json}");
     } else {
-        let mut updated_files = files.clone();
-        for change in &report.files {
-            if let Some((_, text)) = updated_files.iter_mut().find(|(p, _)| p == &change.path) {
-                *text = change.after.clone();
-            }
-        }
         let text = render_text(&report, &updated_files, &libraries.module_texts(), asked.write, asked.diff);
         let _ = out.write_all(text.as_bytes());
     }
