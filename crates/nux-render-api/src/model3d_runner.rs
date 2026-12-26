@@ -47,16 +47,16 @@ const ROW_ALIGNMENT: u32 = 256;
 /// matching one of these exact digests are granted built-in native Metal/Vulkan
 /// provenance.
 const BUILTIN_MODEL3D_PBR_SHA256: [u8; 32] = [
-    0x73, 0x2e, 0x80, 0x59, 0x7d, 0xa0, 0x57, 0x43, 0x70, 0x20, 0x12, 0xc9, 0xc6, 0x10, 0xb1, 0x36,
-    0x41, 0x7d, 0xde, 0x7b, 0xba, 0x11, 0xf9, 0x6b, 0x57, 0xdc, 0x7a, 0x2e, 0x6b, 0x69, 0x87, 0x2a,
+    0x4b, 0xeb, 0x4b, 0xf3, 0x7e, 0x9a, 0x8a, 0x0e, 0xfd, 0x98, 0x23, 0x48, 0x12, 0x36, 0x5d, 0x5b,
+    0xde, 0x56, 0xf6, 0x2c, 0x4c, 0x71, 0xa5, 0xe2, 0x74, 0x39, 0x09, 0xc3, 0x18, 0x5d, 0xca, 0x42,
 ];
 const BUILTIN_MODEL3D_PBR_APPLE_METAL_SHA256: [u8; 32] = [
-    0x76, 0x0c, 0x75, 0xfb, 0x09, 0x4d, 0x44, 0xf1, 0x94, 0x06, 0x8d, 0x68, 0xc9, 0xf2, 0xa7, 0xe5,
-    0x60, 0x8d, 0x45, 0xcd, 0xe7, 0x6c, 0xaf, 0x3e, 0xee, 0x82, 0x41, 0xb4, 0xe2, 0x04, 0x38, 0xc9,
+    0x90, 0x56, 0x9f, 0xa3, 0xff, 0x16, 0x5f, 0x66, 0x27, 0xc6, 0x1f, 0x34, 0xbe, 0x30, 0x4e, 0x1c,
+    0x98, 0xc6, 0x63, 0x53, 0xb8, 0x70, 0x26, 0x7e, 0x04, 0x03, 0xcf, 0x60, 0xa4, 0xe4, 0xe9, 0x16,
 ];
 const BUILTIN_MODEL3D_PBR_ANDROID_VULKAN_SHA256: [u8; 32] = [
-    0xb7, 0xff, 0x63, 0xb3, 0x47, 0x10, 0xc0, 0x4c, 0x9b, 0x80, 0xa6, 0x7c, 0xa3, 0x0d, 0x3c, 0x7c,
-    0xd0, 0xb2, 0x37, 0xfd, 0xbf, 0xfe, 0xbe, 0x1d, 0x6c, 0x88, 0xa4, 0xcf, 0x9b, 0x15, 0x7f, 0x02,
+    0x89, 0x32, 0x14, 0x5a, 0x5c, 0x74, 0xe2, 0x34, 0x09, 0xbc, 0x54, 0x0b, 0x21, 0xc2, 0xfe, 0x26,
+    0xc5, 0x83, 0xc6, 0xf4, 0xf3, 0xbe, 0xe0, 0x38, 0x04, 0x84, 0x0c, 0xf2, 0xca, 0x7f, 0xc5, 0x9a,
 ];
 
 /// glTF texture address mode mapped to ORE `WrapMode`.
@@ -1019,10 +1019,26 @@ fn map_filter_mode(mode: Model3dFilterMode) -> Filter {
     }
 }
 
-fn sampler_desc_for_spec(spec: Model3dSamplerSpec) -> SamplerDesc<'static> {
+/// Maximum anisotropic filtering tap count enabled on trilinear 3D texture
+/// samplers (`Linear` min/mag/mipmap) when supported by the active ORE backend.
+pub(crate) const MODEL3D_TRILINEAR_MAX_ANISOTROPY: u32 = 8;
+
+fn sampler_desc_for_spec(
+    spec: Model3dSamplerSpec,
+    anisotropic_filtering: bool,
+) -> SamplerDesc<'static> {
     let (mipmap_filter, max_lod) = match spec.mipmap_filter {
         Some(filter) => (map_filter_mode(filter), 32.0),
         None => (Filter::nearest, 0.0),
+    };
+    // Metal/WebGPU require all three filters to be Linear whenever maxAnisotropy > 1.
+    let is_trilinear = spec.min_filter == Model3dFilterMode::Linear
+        && spec.mag_filter == Model3dFilterMode::Linear
+        && spec.mipmap_filter == Some(Model3dFilterMode::Linear);
+    let max_anisotropy = if anisotropic_filtering && is_trilinear {
+        MODEL3D_TRILINEAR_MAX_ANISOTROPY
+    } else {
+        1
     };
     SamplerDesc {
         minFilter: map_filter_mode(spec.min_filter),
@@ -1031,6 +1047,7 @@ fn sampler_desc_for_spec(spec: Model3dSamplerSpec) -> SamplerDesc<'static> {
         wrapU: map_wrap_mode(spec.wrap_u),
         wrapV: map_wrap_mode(spec.wrap_v),
         maxLod: max_lod,
+        maxAnisotropy: max_anisotropy,
         ..SamplerDesc::default()
     }
 }
@@ -1040,7 +1057,8 @@ pub(crate) fn make_model3d_sampler(
     spec: Model3dSamplerSpec,
 ) -> Result<AnyResourceHandle, String> {
     ctx.clearLastError();
-    let desc = sampler_desc_for_spec(spec);
+    let allow_anisotropy = !ctx.featuresKnown() || ctx.features().anisotropicFiltering;
+    let desc = sampler_desc_for_spec(spec, allow_anisotropy);
     ctx.makeSampler(&desc)
         .ok_or_else(|| format!("model3d sampler failed: {}", ctx.lastError()))
 }
@@ -1622,50 +1640,508 @@ mod tests {
 
     #[test]
     fn maps_all_gltf_mipmap_sampler_modes_accurately() {
-        let non_mip = sampler_desc_for_spec(Model3dSamplerSpec {
-            wrap_u: Model3dAddressMode::ClampToEdge,
-            wrap_v: Model3dAddressMode::MirroredRepeat,
-            min_filter: Model3dFilterMode::Nearest,
-            mag_filter: Model3dFilterMode::Linear,
-            mipmap_filter: None,
-        });
+        let non_mip = sampler_desc_for_spec(
+            Model3dSamplerSpec {
+                wrap_u: Model3dAddressMode::ClampToEdge,
+                wrap_v: Model3dAddressMode::MirroredRepeat,
+                min_filter: Model3dFilterMode::Nearest,
+                mag_filter: Model3dFilterMode::Linear,
+                mipmap_filter: None,
+            },
+            true,
+        );
         assert!(matches!(non_mip.minFilter, Filter::nearest));
         assert!(matches!(non_mip.magFilter, Filter::linear));
         assert!(matches!(non_mip.mipmapFilter, Filter::nearest));
         assert_eq!(non_mip.maxLod, 0.0);
+        assert_eq!(non_mip.maxAnisotropy, 1);
         assert!(matches!(non_mip.wrapU, WrapMode::clampToEdge));
         assert!(matches!(non_mip.wrapV, WrapMode::mirrorRepeat));
 
-        let trilinear = sampler_desc_for_spec(Model3dSamplerSpec {
+        let linear_non_mip = sampler_desc_for_spec(
+            Model3dSamplerSpec {
+                min_filter: Model3dFilterMode::Linear,
+                mag_filter: Model3dFilterMode::Linear,
+                mipmap_filter: None,
+                ..Model3dSamplerSpec::default()
+            },
+            true,
+        );
+        assert_eq!(linear_non_mip.maxLod, 0.0);
+        assert_eq!(
+            linear_non_mip.maxAnisotropy, 1,
+            "non-mipmapped linear samplers map mipmapFilter=Nearest and must stay at 1x"
+        );
+
+        let trilinear_spec = Model3dSamplerSpec {
             wrap_u: Model3dAddressMode::Repeat,
             wrap_v: Model3dAddressMode::Repeat,
             min_filter: Model3dFilterMode::Linear,
             mag_filter: Model3dFilterMode::Linear,
             mipmap_filter: Some(Model3dFilterMode::Linear),
-        });
+        };
+        let trilinear = sampler_desc_for_spec(trilinear_spec, true);
         assert!(matches!(trilinear.minFilter, Filter::linear));
+        assert!(matches!(trilinear.magFilter, Filter::linear));
         assert!(matches!(trilinear.mipmapFilter, Filter::linear));
         assert_eq!(trilinear.maxLod, 32.0);
+        assert_eq!(trilinear.maxAnisotropy, MODEL3D_TRILINEAR_MAX_ANISOTROPY);
+        assert_eq!(trilinear.maxAnisotropy, 8);
+        let mut guard_err = String::new();
+        assert!(
+            nux_ore_metal::script_guards::validateSamplerDesc(
+                None,
+                &trilinear,
+                Some(&mut guard_err)
+            ),
+            "trilinear 8x sampler must satisfy ORE sampler guards: {guard_err}"
+        );
 
-        let nearest_mip_linear = sampler_desc_for_spec(Model3dSamplerSpec {
-            min_filter: Model3dFilterMode::Nearest,
-            mag_filter: Model3dFilterMode::Nearest,
-            mipmap_filter: Some(Model3dFilterMode::Linear),
-            ..Model3dSamplerSpec::default()
-        });
+        let trilinear_no_aniso = sampler_desc_for_spec(trilinear_spec, false);
+        assert_eq!(
+            trilinear_no_aniso.maxAnisotropy, 1,
+            "trilinear sampler must degrade to 1x when backend lacks anisotropicFiltering"
+        );
+
+        let nearest_mip_linear = sampler_desc_for_spec(
+            Model3dSamplerSpec {
+                min_filter: Model3dFilterMode::Nearest,
+                mag_filter: Model3dFilterMode::Nearest,
+                mipmap_filter: Some(Model3dFilterMode::Linear),
+                ..Model3dSamplerSpec::default()
+            },
+            true,
+        );
         assert!(matches!(nearest_mip_linear.minFilter, Filter::nearest));
         assert!(matches!(nearest_mip_linear.mipmapFilter, Filter::linear));
         assert_eq!(nearest_mip_linear.maxLod, 32.0);
+        assert_eq!(nearest_mip_linear.maxAnisotropy, 1);
 
-        let linear_mip_nearest = sampler_desc_for_spec(Model3dSamplerSpec {
-            min_filter: Model3dFilterMode::Linear,
-            mag_filter: Model3dFilterMode::Linear,
-            mipmap_filter: Some(Model3dFilterMode::Nearest),
-            ..Model3dSamplerSpec::default()
-        });
+        let linear_mip_nearest = sampler_desc_for_spec(
+            Model3dSamplerSpec {
+                min_filter: Model3dFilterMode::Linear,
+                mag_filter: Model3dFilterMode::Linear,
+                mipmap_filter: Some(Model3dFilterMode::Nearest),
+                ..Model3dSamplerSpec::default()
+            },
+            true,
+        );
         assert!(matches!(linear_mip_nearest.minFilter, Filter::linear));
         assert!(matches!(linear_mip_nearest.mipmapFilter, Filter::nearest));
         assert_eq!(linear_mip_nearest.maxLod, 32.0);
+        assert_eq!(linear_mip_nearest.maxAnisotropy, 1);
+
+        for mixed in [
+            Model3dSamplerSpec {
+                min_filter: Model3dFilterMode::Linear,
+                mag_filter: Model3dFilterMode::Nearest,
+                mipmap_filter: Some(Model3dFilterMode::Linear),
+                ..Model3dSamplerSpec::default()
+            },
+            Model3dSamplerSpec {
+                min_filter: Model3dFilterMode::Nearest,
+                mag_filter: Model3dFilterMode::Linear,
+                mipmap_filter: Some(Model3dFilterMode::Linear),
+                ..Model3dSamplerSpec::default()
+            },
+        ] {
+            let desc = sampler_desc_for_spec(mixed, true);
+            assert_eq!(
+                desc.maxAnisotropy, 1,
+                "mixed nearest/linear sampler must keep maxAnisotropy=1 for WebGPU/Metal legality"
+            );
+            assert!(nux_ore_metal::script_guards::validateSamplerDesc(
+                None, &desc, None
+            ));
+        }
+    }
+
+    #[test]
+    fn make_model3d_sampler_respects_context_anisotropy_feature_flag() {
+        use nux_ore_metal::context::{Context, ContextApi, FrameDescriptor, ShaderTarget};
+        use nux_ore_metal::gpu_resource::ResourceHandle;
+        use nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredSampler;
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc, RenderPassDesc,
+            SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use std::ffi::c_void;
+
+        struct RecordingSamplerContext {
+            base: Context,
+            features_known: bool,
+            recorded_max_anisotropy: Vec<u32>,
+        }
+
+        impl RecordingSamplerContext {
+            fn new(features_known: bool, anisotropic_filtering: bool) -> Self {
+                let mut features = Features::default();
+                features.anisotropicFiltering = anisotropic_filtering;
+                Self {
+                    base: nux_ore_metal::new_context_backend_base(features, None),
+                    features_known,
+                    recorded_max_anisotropy: Vec::new(),
+                }
+            }
+        }
+
+        impl ContextApi for RecordingSamplerContext {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn featuresKnown(&self) -> bool {
+                self.features_known
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, message: &str) {
+                self.base.setLastError(message);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                _: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, desc: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                let mut guard_err = String::new();
+                assert!(
+                    nux_ore_metal::script_guards::validateSamplerDesc(
+                        Some(self),
+                        desc,
+                        Some(&mut guard_err)
+                    ),
+                    "sampler failed ORE guard: {guard_err}"
+                );
+                self.recorded_max_anisotropy.push(desc.maxAnisotropy);
+                Some(ResourceHandle::new(None, DeferredSampler::new(0, 0, None, None)).erase())
+            }
+            fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makePipeline(
+                &mut self,
+                _: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::msl
+            }
+            fn canvasTargetFormat(&self) -> TextureFormat {
+                TextureFormat::bgra8unorm
+            }
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+        }
+
+        let trilinear = Model3dSamplerSpec::default();
+        let nearest = Model3dSamplerSpec {
+            min_filter: Model3dFilterMode::Nearest,
+            mag_filter: Model3dFilterMode::Nearest,
+            mipmap_filter: None,
+            ..Model3dSamplerSpec::default()
+        };
+
+        // Backend with known anisotropicFiltering=true enables 8x on trilinear only.
+        let mut supported = RecordingSamplerContext::new(true, true);
+        assert!(make_model3d_sampler(&mut supported, trilinear).is_ok());
+        assert!(make_model3d_sampler(&mut supported, nearest).is_ok());
+        assert_eq!(supported.recorded_max_anisotropy, vec![8, 1]);
+
+        // Backend with known anisotropicFiltering=false stays at 1x on trilinear too.
+        let mut unsupported = RecordingSamplerContext::new(true, false);
+        assert!(make_model3d_sampler(&mut unsupported, trilinear).is_ok());
+        assert!(make_model3d_sampler(&mut unsupported, nearest).is_ok());
+        assert_eq!(unsupported.recorded_max_anisotropy, vec![1, 1]);
+
+        // Deferred pre-replay context (!featuresKnown) records 8x for trilinear;
+        // each concrete replay backend clamps/gates anisotropy safely.
+        let mut deferred = RecordingSamplerContext::new(false, false);
+        assert!(make_model3d_sampler(&mut deferred, trilinear).is_ok());
+        assert!(make_model3d_sampler(&mut deferred, nearest).is_ok());
+        assert_eq!(deferred.recorded_max_anisotropy, vec![8, 1]);
+    }
+
+    #[test]
+    fn builtin_pbr_shaders_compile_specular_aa_and_preserve_monotonic_ggx() {
+        // Verify both built-in PBR shader artifacts emit Tokuyoshi & Kaplanyan
+        // specular AA + rough-surface Fresnel across WGSL, MSL, and GLSL.
+        for (name, raw, is_scene3d) in [
+            ("model3d_pbr.rstb", nux_model3d::RAW_MODEL3D_PBR_RSTB, false),
+            ("scene3d_pbr.rstb", nux_model3d::RAW_SCENE3D_PBR_RSTB, true),
+        ] {
+            for (profile, expected_deriv) in [
+                (GpuCanvasShaderProfile::WebGpu, "dpdx"),
+                (GpuCanvasShaderProfile::WebGl2, "dFdx"),
+                (GpuCanvasShaderProfile::TrustedAppleMetal, "dfdx"),
+            ] {
+                let art = if is_scene3d {
+                    crate::scene3d_runner::decode_builtin_scene3d_pbr_artifact(raw, profile)
+                } else {
+                    decode_builtin_pbr_artifact(raw, profile)
+                }
+                .unwrap_or_else(|e| panic!("{name} failed to decode on {profile:?}: {e}"));
+                let src = match &art {
+                    GpuCanvasShaderArtifact::WebGpu(shader) => shader.source.as_str(),
+                    GpuCanvasShaderArtifact::WebGl2(shader) => {
+                        let frag_idx = shader
+                            .entries
+                            .iter()
+                            .position(|e| e.stage == GpuCanvasShaderStage::Fragment)
+                            .expect("WebGL2 PBR shader must include fragment entry");
+                        shader
+                            .source_for_entry(frag_idx)
+                            .expect("WebGL2 PBR fragment source")
+                    }
+                    GpuCanvasShaderArtifact::TrustedAppleMetal(shader) => shader.source(),
+                    GpuCanvasShaderArtifact::TrustedVulkanSpirV(_) => unreachable!(),
+                };
+                assert!(
+                    src.contains("filter_roughness"),
+                    "{name} {profile:?} missing filter_roughness"
+                );
+                assert!(
+                    src.contains("schlick_fresnel_roughness"),
+                    "{name} {profile:?} missing schlick_fresnel_roughness"
+                );
+                assert!(
+                    src.contains(expected_deriv),
+                    "{name} {profile:?} missing screen-space derivative `{expected_deriv}`"
+                );
+                if profile == GpuCanvasShaderProfile::WebGpu {
+                    // Assert the exact WGSL math bodies baked into the artifact so reverting
+                    // the monotonic GGX denominator, alpha^2 specular AA kernel, tangent-frame
+                    // gating, or rough-surface Fresnel immediately fails this test.
+                    let expected_ggx = "\
+fn ggx_distribution(ndoth: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let d = (ndoth * ndoth) * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * d * d, 1e-12);
+}";
+                    let expected_filter = "\
+fn filter_roughness(
+    base_roughness: f32,
+    dndu: vec3<f32>,
+    dndv: vec3<f32>,
+    dmn_du: vec3<f32>,
+    dmn_dv: vec3<f32>,
+    normal_map_applied: bool,
+) -> f32 {
+    let geom_var = dot(dndu, dndu) + dot(dndv, dndv);
+    let map_var = select(0.0, dot(dmn_du, dmn_du) + dot(dmn_dv, dmn_dv), normal_map_applied);
+    let variance = max(0.15 * (geom_var + map_var), 0.0);
+    let kernel_roughness2 = clamp(2.0 * variance, 0.0, 0.18);
+    let r = clamp(base_roughness, 0.05, 1.0);
+    let alpha = r * r;
+    let filtered_alpha2 = clamp(alpha * alpha + kernel_roughness2, 6.25e-6, 1.0);
+    return sqrt(sqrt(filtered_alpha2));
+}";
+                    let expected_fresnel_rough = "\
+fn schlick_fresnel_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let t = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let t2 = t * t;
+    let f90 = max(vec3<f32>(1.0 - roughness), f0);
+    return f0 + (f90 - f0) * (t2 * t2 * t);
+}";
+                    assert!(
+                        src.contains(expected_ggx),
+                        "{name} WGSL ggx_distribution diverged from monotonic formula"
+                    );
+                    assert!(
+                        src.contains(expected_filter),
+                        "{name} WGSL filter_roughness diverged from expected Tokuyoshi-Kaplanyan implementation"
+                    );
+                    assert!(
+                        src.contains(expected_fresnel_rough),
+                        "{name} WGSL schlick_fresnel_roughness diverged from expected implementation"
+                    );
+                    assert!(
+                        src.contains("let normal_map_applied = perturbed.w > 0.5;"),
+                        "{name} WGSL must gate normal-map variance on tangent-frame validity"
+                    );
+                    let geom_deriv_pos = src
+                        .rfind("dpdy(n_geom_sided)")
+                        .expect("WGSL must compute dpdy(n_geom_sided)");
+                    let map_deriv_pos = src
+                        .rfind("dpdy(map_n)")
+                        .expect("WGSL must compute dpdy(map_n)");
+                    let discard_pos = src.find("discard;").expect("WGSL must retain mask discard");
+                    let perturb_call_pos = src
+                        .rfind("perturb_normal(")
+                        .expect("WGSL must call perturb_normal in fs_main");
+                    assert!(
+                        geom_deriv_pos < discard_pos && map_deriv_pos < discard_pos,
+                        "{name} WGSL must compute normal derivatives in uniform control flow before discard"
+                    );
+                    assert!(
+                        geom_deriv_pos < perturb_call_pos && map_deriv_pos < perturb_call_pos,
+                        "{name} WGSL must compute first-order normal derivatives before perturb_normal (no higher-order derivatives)"
+                    );
+                }
+            }
+            let spv = if is_scene3d {
+                crate::scene3d_runner::decode_builtin_scene3d_pbr_artifact(
+                    raw,
+                    GpuCanvasShaderProfile::TrustedVulkanSpirV,
+                )
+            } else {
+                decode_builtin_pbr_artifact(raw, GpuCanvasShaderProfile::TrustedVulkanSpirV)
+            }
+            .unwrap_or_else(|e| panic!("{name} failed to decode Vulkan SPIR-V: {e}"));
+            match spv {
+                GpuCanvasShaderArtifact::TrustedVulkanSpirV(shader) => {
+                    assert!(!shader.code().is_empty(), "{name} SPIR-V must be non-empty");
+                }
+                other => panic!("expected TrustedVulkanSpirV, got {other:?}"),
+            }
+        }
+
+        // Verify numerical properties of the exact WGSL formulas locked above.
+        let filter_roughness = |base_r: f32,
+                                dndu: [f32; 3],
+                                dndv: [f32; 3],
+                                dmn_du: [f32; 3],
+                                dmn_dv: [f32; 3],
+                                normal_map_applied: bool|
+         -> f32 {
+            let dot = |a: [f32; 3]| a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+            let geom_var = dot(dndu) + dot(dndv);
+            let map_var = if normal_map_applied {
+                dot(dmn_du) + dot(dmn_dv)
+            } else {
+                0.0
+            };
+            let variance = (0.15f32 * (geom_var + map_var)).max(0.0);
+            let kernel_roughness2 = (2.0f32 * variance).clamp(0.0, 0.18);
+            let r = base_r.clamp(0.05, 1.0);
+            let alpha = r * r;
+            let filtered_alpha2 = (alpha * alpha + kernel_roughness2).clamp(6.25e-6, 1.0);
+            filtered_alpha2.sqrt().sqrt()
+        };
+        let ggx_peak = |r: f32| -> f32 {
+            let a = r * r;
+            let a2 = a * a;
+            a2 / (std::f32::consts::PI * a2 * a2).max(1e-12)
+        };
+
+        // 1. Flat surface (zero normal & normal-map derivatives) leaves roughness unchanged,
+        //    and degenerate tangent frames (`normal_map_applied = false`) ignore map variance.
+        for r in [0.05f32, 0.06, 0.14, 0.35, 0.70, 1.0] {
+            let out = filter_roughness(r, [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3], true);
+            assert!(
+                (out - r).abs() < 1e-6,
+                "flat surface roughness {r} drifted to {out}"
+            );
+            let out_unapplied =
+                filter_roughness(r, [0.0; 3], [0.0; 3], [1.0, 0.0, 0.0], [0.0; 3], false);
+            assert!(
+                (out_unapplied - r).abs() < 1e-6,
+                "degenerate tangent frame must ignore normal-map variance: {r} -> {out_unapplied}"
+            );
+        }
+
+        // 2. Peak GGX strictly decreases as roughness increases across [0.05, 1.0].
+        let mut prev_peak = f32::INFINITY;
+        for step in 5..=100 {
+            let r = (step as f32) * 0.01;
+            let peak = ggx_peak(r);
+            assert!(peak.is_finite() && peak > 0.0);
+            assert!(
+                peak < prev_peak,
+                "ggx_distribution peak must decrease monotonically: r={r}, peak={peak}, prev={prev_peak}"
+            );
+            prev_peak = peak;
+        }
+
+        // 3. Sub-pixel normal or applied normal-map spikes on glossy surfaces (r=0.06) are crushed
+        //    by >4000x and kernel variance saturates cleanly at 0.18 with no NaN.
+        let r_flat = filter_roughness(0.06, [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3], true);
+        let r_spike = filter_roughness(0.06, [0.5, 0.0, 0.0], [0.0; 3], [0.0; 3], [0.0; 3], true);
+        let r_map_spike =
+            filter_roughness(0.06, [0.0; 3], [0.0; 3], [0.5, 0.0, 0.0], [0.0; 3], true);
+        let r_seam = filter_roughness(
+            0.06,
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0; 3],
+            [0.0; 3],
+            true,
+        );
+        let r_huge = filter_roughness(
+            0.06,
+            [100.0, 0.0, 0.0],
+            [0.0, 100.0, 0.0],
+            [100.0, 0.0, 0.0],
+            [0.0, 100.0, 0.0],
+            true,
+        );
+        assert!(r_spike > 0.50 && r_spike < 0.55, "r_spike={r_spike}");
+        assert!(
+            (r_spike - r_map_spike).abs() < 1e-6,
+            "tangent-space normal-map variance must filter identically to geometric variance"
+        );
+        assert!(r_seam > 0.64 && r_seam < 0.66, "r_seam={r_seam}");
+        assert!(
+            (r_seam - r_huge).abs() < 1e-6,
+            "variance kernel must clamp at 0.18"
+        );
+        assert!(
+            ggx_peak(r_flat) / ggx_peak(r_spike) > 4000.0,
+            "specular AA must crush sub-pixel GGX firefly spikes"
+        );
+
+        // 4. Matte surfaces (r=0.70) barely change under normal curvature.
+        let r_matte_curved =
+            filter_roughness(0.70, [0.1, 0.0, 0.0], [0.0; 3], [0.0; 3], [0.0; 3], true);
+        assert!(
+            (r_matte_curved - 0.70).abs() < 0.003,
+            "matte surface shifted too much: {r_matte_curved}"
+        );
     }
 
     #[test]
