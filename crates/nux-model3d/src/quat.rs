@@ -179,19 +179,22 @@ pub fn from_matrix(m: &Matrix) -> Quat {
     if det < 0.0 {
         c0 = [-c0[0], -c0[1], -c0[2]];
     }
-    // Verify all three columns are non-degenerate before extracting a basis.
+    // Verify all three columns are non-degenerate and linearly independent before extracting a basis.
     let Some(x) = normalize3(c0) else {
         return IDENTITY;
     };
-    if normalize3(c2).is_none() {
+    let Some(c2_dir) = normalize3(c2) else {
         return IDENTITY;
-    }
+    };
     let proj = dot3(c1, x);
     let c1_orth = [c1[0] - proj * x[0], c1[1] - proj * x[1], c1[2] - proj * x[2]];
     let Some(y) = normalize3(c1_orth) else {
         return IDENTITY;
     };
     let z = cross3(x, y);
+    if dot3(c2_dir, z).abs() <= 1e-6 {
+        return IDENTITY;
+    }
     from_basis_columns(x, y, z)
 }
 
@@ -453,9 +456,16 @@ mod tests {
             assert_mat_close(to_matrix(extracted), to_matrix(expected), 1e-4);
         }
 
-        // Degenerate zero-scale and NaN matrices fall back cleanly to IDENTITY.
+        // Degenerate zero-scale, rank-deficient (coplanar), and NaN matrices fall back cleanly to IDENTITY.
         let zero_scale = math::trs([1.0, 2.0, 3.0], IDENTITY, [0.0, 1.0, 1.0]);
         assert_eq!(from_matrix(&zero_scale), IDENTITY);
+        let singular_coplanar: Matrix = [
+            0.0, 1.0, 0.0, 0.0, // col 0 = (0, 1, 0)
+            -1.0, 0.0, 0.0, 0.0, // col 1 = (-1, 0, 0)
+            0.0, 1.0, 0.0, 0.0, // col 2 = (0, 1, 0) (dependent on col 0!)
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        assert_eq!(from_matrix(&singular_coplanar), IDENTITY);
         let mut nan_mat = math::IDENTITY;
         nan_mat[5] = f32::NAN;
         assert_eq!(from_matrix(&nan_mat), IDENTITY);

@@ -381,6 +381,24 @@ impl CrossfadeEasing {
     }
 }
 
+/// Owned clip selector retained across model hot-reloads so named and numeric
+/// clip selections preserve their exact resolution semantics without conflating
+/// out-of-range numeric indices with the empty-string default clip selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnedClipSelector {
+    Name(String),
+    Index(usize),
+}
+
+impl OwnedClipSelector {
+    pub fn resolve(&self, model: &nux_model3d::Model) -> Option<usize> {
+        match self {
+            Self::Name(name) => resolve_model_clip_index(model, name),
+            Self::Index(idx) => (*idx < model.animations.len()).then_some(*idx),
+        }
+    }
+}
+
 /// Source pose for an active clip-to-clip crossfade.
 #[derive(Clone, Debug)]
 pub enum CrossfadeFrom {
@@ -388,7 +406,7 @@ pub enum CrossfadeFrom {
     Rest,
     /// Blending from a previously selected clip (advancing while `playing`).
     Clip {
-        clip_name: Option<String>,
+        clip_selector: Option<OwnedClipSelector>,
         clip_index: Option<usize>,
         time: f32,
         speed: f32,
@@ -482,9 +500,9 @@ pub enum MorphClearTarget<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct EntityAnimState {
     /// `None` when no clip was ever selected (rest pose + manual bone/morph overrides).
-    /// `Some("")` when the default clip was explicitly requested.
-    /// `Some(name)` when a named clip was requested.
-    pub clip_name: Option<String>,
+    /// `Some(OwnedClipSelector::Name(""))` when the default clip was explicitly requested.
+    /// `Some(OwnedClipSelector::Name(name))` / `Some(OwnedClipSelector::Index(idx))` otherwise.
+    pub clip_selector: Option<OwnedClipSelector>,
     pub clip_index: Option<usize>,
     pub time: f32,
     pub speed: f32,
@@ -3125,28 +3143,15 @@ impl Scene3dWorld {
         } else {
             0.0
         };
-        let (clip_index, clip_name, snapshot_pose) = match self.source[i] {
+        let owned_selector = match selector {
+            ClipSelector::Name(name) => OwnedClipSelector::Name(name.to_owned()),
+            ClipSelector::Index(idx) => OwnedClipSelector::Index(idx),
+        };
+        let (clip_index, snapshot_pose) = match self.source[i] {
             EntityGeometrySource::Model { asset_id, .. } => {
                 let reg = self.registry.borrow();
                 if let Some(asset) = reg.models_by_id.get(&asset_id) {
-                    let (ci, cname) = match selector {
-                        ClipSelector::Name(name) => (
-                            resolve_model_clip_index(&asset.model, name),
-                            name.to_owned(),
-                        ),
-                        ClipSelector::Index(idx) => {
-                            let ci = (idx < asset.model.animations.len()).then_some(idx);
-                            let cname = ci
-                                .map(|c| {
-                                    asset.model.animations[c]
-                                        .name
-                                        .clone()
-                                        .unwrap_or_else(|| format!("clip_{c}"))
-                                })
-                                .unwrap_or_default();
-                            (ci, cname)
-                        }
-                    };
+                    let ci = owned_selector.resolve(&asset.model);
                     let snap = if duration.is_finite()
                         && duration > 0.0
                         && ci.is_some()
@@ -3157,31 +3162,17 @@ impl Scene3dWorld {
                     } else {
                         None
                     };
-                    (ci, cname, snap)
+                    (ci, snap)
                 } else {
-                    (
-                        None,
-                        match selector {
-                            ClipSelector::Name(name) => name.to_owned(),
-                            ClipSelector::Index(_) => String::new(),
-                        },
-                        None,
-                    )
+                    (None, None)
                 }
             }
-            _ => (
-                None,
-                match selector {
-                    ClipSelector::Name(name) => name.to_owned(),
-                    ClipSelector::Index(_) => String::new(),
-                },
-                None,
-            ),
+            _ => (None, None),
         };
 
         if !duration.is_finite() || duration <= 0.0 || clip_index.is_none() {
             let existing = self.anim_state[i].get_or_insert_with(EntityAnimState::default);
-            existing.clip_name = Some(clip_name);
+            existing.clip_selector = Some(owned_selector);
             existing.clip_index = clip_index;
             existing.time = start_time;
             existing.speed = speed;
@@ -3206,7 +3197,7 @@ impl Scene3dWorld {
             && prev.clip_index.is_some()
         {
             CrossfadeFrom::Clip {
-                clip_name: prev.clip_name.clone(),
+                clip_selector: prev.clip_selector.clone(),
                 clip_index: prev.clip_index,
                 time: prev.time,
                 speed: prev.speed,
@@ -3218,7 +3209,7 @@ impl Scene3dWorld {
         };
 
         let existing = self.anim_state[i].get_or_insert_with(EntityAnimState::default);
-        existing.clip_name = Some(clip_name);
+        existing.clip_selector = Some(owned_selector);
         existing.clip_index = clip_index;
         existing.time = start_time;
         existing.speed = speed;
@@ -3344,9 +3335,14 @@ impl Scene3dWorld {
                     };
                     let bname = match bone_query {
                         BoneQuery::Name(name) => Some(name.to_owned()),
-                        BoneQuery::Index(_) => {
-                            ni.and_then(|idx| a.model.nodes.get(idx).and_then(|n| n.name.clone()))
-                        }
+                        BoneQuery::Index(_) => ni.and_then(|idx| {
+                            a.model
+                                .nodes
+                                .get(idx)
+                                .and_then(|n| n.name.as_deref())
+                                .filter(|name| a.model.find_bone_node_by_name(name) == Some(idx))
+                                .map(str::to_owned)
+                        }),
                     };
                     (ni, bname)
                 })
@@ -4728,13 +4724,13 @@ impl Scene3dTable {
         // then fall back to remaining named nodes in encounter order.
         for skin in &asset.model.skins {
             for &joint_idx in &skin.joints {
-                if let Some(ref bname) = asset
+                if let Some(bname) = asset
                     .model
                     .nodes
                     .get(joint_idx)
                     .and_then(|n| n.name.as_ref())
                 {
-                    let _ = new_node_indices.get_or_insert_with((*bname).clone(), || joint_idx);
+                    let _ = new_node_indices.get_or_insert_with(bname.clone(), || joint_idx);
                 }
             }
         }
@@ -4815,9 +4811,9 @@ impl Scene3dTable {
                     }
                     if let Some(anim) = w.anim_state[idx].as_mut() {
                         let resolved = anim
-                            .clip_name
-                            .as_deref()
-                            .and_then(|cname| resolve_model_clip_index(&new_model, cname));
+                            .clip_selector
+                            .as_ref()
+                            .and_then(|sel| sel.resolve(&new_model));
                         anim.clip_index = resolved;
                         if let Some(ci) = resolved {
                             let dur = new_anims[ci].1;
@@ -4840,14 +4836,14 @@ impl Scene3dTable {
                                         anim.crossfade = None;
                                     }
                                     CrossfadeFrom::Clip {
-                                        clip_name,
+                                        clip_selector,
                                         clip_index,
                                         time,
                                         ..
                                     } => {
-                                        let from_res = clip_name.as_deref().and_then(|cname| {
-                                            resolve_model_clip_index(&new_model, cname)
-                                        });
+                                        let from_res = clip_selector
+                                            .as_ref()
+                                            .and_then(|sel| sel.resolve(&new_model));
                                         if let Some(fci) = from_res {
                                             *clip_index = Some(fci);
                                             let fdur = new_anims[fci].1;
@@ -19737,6 +19733,133 @@ end
             assert!(anim.crossfade.is_none(), "completed crossfade must be cleared");
             assert!(anim.bone_overrides.is_empty(), "clearBoneOverride must clear additive override");
             assert!(anim.morph_overrides.is_empty(), "clearMorphWeight() must clear all morph overrides");
+        }
+    }
+
+    #[test]
+    fn review_round1_regressions_indexed_clip_reload_dup_joint_clear_and_fractional_morph_clear() {
+        use std::f32::consts::FRAC_PI_2;
+        use crate::scene::Scene;
+
+        let glb = build_rigged_morphed_mascot_glb();
+        let luau = r#"
+            return function(scene)
+                local m = scene:model("mascot.glb")
+                local e = scene:spawn(m)
+                -- Out-of-range indexed clip must stay None after reload (never snap to clip 0!)
+                e:crossfadeClip(99, 0.3)
+                -- Fractional morph index 0.9 must NOT clear target 0!
+                e:setMorphWeight(0, 0.7)
+                e:clearMorphWeight(0.9)
+                return {}
+            end
+        "#;
+        let mut s = Scene::with_size(300.0, 300.0);
+        s.register_model3d_asset(20, "mascot.glb", &glb)
+            .expect("mascot glb");
+        s.register_script_bytecode(1, "r1.luau", compile_luau(luau));
+        s.apply_command_buffer(&build_scene3d_box_batch(1, false))
+            .expect("apply");
+        let _ = s.step(0.016);
+        {
+            let w = s.scene3d.entry(Scene3dId(0)).unwrap().world.borrow();
+            let anim = w.anim_state[0].as_ref().expect("anim");
+            assert_eq!(anim.clip_index, None);
+            assert_eq!(anim.clip_selector, Some(OwnedClipSelector::Index(99)));
+            assert_eq!(
+                anim.morph_overrides.len(),
+                1,
+                "fractional clearMorphWeight(0.9) must not clear morph index 0"
+            );
+        }
+        // Reload same model: clip 99 must remain None (not resolve to clip 0)!
+        s.register_model3d_asset(20, "mascot.glb", &glb)
+            .expect("reload mascot glb");
+        {
+            let w = s.scene3d.entry(Scene3dId(0)).unwrap().world.borrow();
+            let anim = w.anim_state[0].as_ref().expect("anim after reload");
+            assert_eq!(
+                anim.clip_index, None,
+                "out-of-range indexed clip selector must not become clip 0 on reload"
+            );
+            assert!(!anim.playing);
+        }
+
+        // Duplicate joint names: clearing second "Head" by index must preserve first "Head"'s
+        // saved named override across reload.
+        let dup_glb = {
+            let mut bin = Vec::new();
+            for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+            bin.extend_from_slice(&[0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            for f in [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+            for _ in 0..2 {
+                for f in model_math::IDENTITY {
+                    bin.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            let json_str = format!(
+                r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":12}},{{"buffer":0,"byteOffset":48,"byteLength":48}},{{"buffer":0,"byteOffset":96,"byteLength":128}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5121,"count":3,"type":"VEC4"}},{{"bufferView":2,"componentType":5126,"count":3,"type":"VEC4"}},{{"bufferView":3,"componentType":5126,"count":2,"type":"MAT4"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}}}}]}}],"skins":[{{"joints":[1,2],"inverseBindMatrices":3}}],"nodes":[{{"mesh":0,"skin":0}},{{"name":"Head"}},{{"name":"Head"}}],"scenes":[{{"nodes":[0,1,2]}}],"scene":0}}"#,
+                bin.len()
+            );
+            let mut json = json_str.into_bytes();
+            while json.len() % 4 != 0 {
+                json.push(b' ');
+            }
+            let total = 12 + 8 + json.len() + 8 + bin.len();
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(b"glTF");
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&(total as u32).to_le_bytes());
+            out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+            out.extend_from_slice(&json);
+            out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+            out.extend_from_slice(&bin);
+            out
+        };
+        let mut s2 = Scene::with_size(300.0, 300.0);
+        s2.register_model3d_asset(21, "dup.glb", &dup_glb)
+            .expect("dup glb");
+        s2.register_script_bytecode(
+            1,
+            "dup.luau",
+            compile_luau(
+                r#"
+                return function(scene)
+                    local e = scene:spawn(scene:model("dup.glb"))
+                    e:setBoneEuler("Head", 0, math.pi * 0.5, 0, { additive = true, weight = 0.75 })
+                    e:setBoneEuler(1, 0.2, 0, 0)
+                    -- Clearing second "Head" (joint index 1) must NOT remove first "Head"'s named override!
+                    e:clearBoneOverride(1)
+                    return {}
+                end
+                "#,
+            ),
+        );
+        s2.apply_command_buffer(&build_scene3d_box_batch(1, false))
+            .expect("apply");
+        let _ = s2.step(0.016);
+        s2.register_model3d_asset(21, "dup.glb", &dup_glb)
+            .expect("reload dup glb");
+        {
+            let w = s2.scene3d.entry(Scene3dId(0)).unwrap().world.borrow();
+            let anim = w.anim_state[0].as_ref().expect("anim after dup reload");
+            assert_eq!(anim.bone_overrides.len(), 1);
+            assert_eq!(anim.bone_overrides[0].node, 1);
+            assert_eq!(
+                anim.bone_overrides[0].mode,
+                nux_model3d::BoneOverrideMode::Additive
+            );
+            assert!((anim.bone_overrides[0].weight - 0.75).abs() < 1e-5);
+            let expected = quat::from_euler_yxz(0.0, FRAC_PI_2, 0.0);
+            for k in 0..4 {
+                assert!((anim.bone_overrides[0].rotation[k] - expected[k]).abs() < 1e-4);
+            }
         }
     }
 }
