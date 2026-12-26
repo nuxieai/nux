@@ -4833,6 +4833,7 @@ impl Scene3dTable {
             .iter()
             .map(|c| (c.name.clone(), c.duration))
             .collect();
+        let new_joint_nodes = asset.model.unique_joint_nodes();
         let mut new_node_indices: CompactStringHashMap<usize> = CompactStringHashMap::new();
         // Match `Model::find_bone_node_by_name`: prefer skin joint nodes first,
         // then fall back to remaining named nodes in encounter order.
@@ -4975,14 +4976,19 @@ impl Scene3dTable {
                             }
                         }
                         anim.bone_overrides.clear();
+                        let saved_prev = std::mem::take(&mut anim.saved_bone_overrides);
                         let mut kept_saved: Vec<SavedBoneOverride> =
-                            Vec::with_capacity(anim.saved_bone_overrides.len());
-                        for mut entry in std::mem::take(&mut anim.saved_bone_overrides) {
+                            Vec::with_capacity(saved_prev.len());
+                        let mut node_to_slot: CompactU64HashMap<usize, usize> =
+                            CompactU64HashMap::new();
+                        for mut entry in saved_prev {
                             let resolved_idx = match &entry.selector {
                                 OwnedBoneSelector::Name(name) => {
                                     new_node_indices.get(name).copied()
                                 }
-                                OwnedBoneSelector::Index(jidx) => new_model.joint_node_at(*jidx),
+                                OwnedBoneSelector::Index(jidx) => {
+                                    new_joint_nodes.get(*jidx).copied()
+                                }
                             };
                             if let Some(new_idx) = resolved_idx {
                                 let ov = nux_model3d::BoneRotationOverride {
@@ -4991,16 +4997,20 @@ impl Scene3dTable {
                                     mode: entry.mode,
                                     weight: entry.weight,
                                 };
-                                if let Some(slot) =
-                                    anim.bone_overrides.iter_mut().find(|o| o.node == new_idx)
-                                {
-                                    *slot = ov;
-                                } else {
-                                    anim.bone_overrides.push(ov);
-                                }
-                                kept_saved.retain(|e| e.resolved_node != Some(new_idx));
                                 entry.resolved_node = Some(new_idx);
-                                kept_saved.push(entry);
+                                if let Some(&slot) = node_to_slot.get(&new_idx) {
+                                    if let Some(dst_ov) = anim.bone_overrides.get_mut(slot) {
+                                        *dst_ov = ov;
+                                    }
+                                    if let Some(dst_saved) = kept_saved.get_mut(slot) {
+                                        *dst_saved = entry;
+                                    }
+                                } else {
+                                    let slot = anim.bone_overrides.len();
+                                    node_to_slot.insert(new_idx, slot);
+                                    anim.bone_overrides.push(ov);
+                                    kept_saved.push(entry);
+                                }
                             }
                         }
                         anim.saved_bone_overrides = kept_saved;
