@@ -96,6 +96,10 @@ pub const MAX_SCENE3D_MATERIALS: usize = 128;
 pub const MAX_SCENE3D_EMITS_PER_CALLBACK: usize = 16;
 pub const MAX_SCENE3D_RAYCAST_ALL_HITS: usize = 16;
 pub const MAX_SCENE3D_ENTITY_TAG_BYTES: usize = 256;
+/// Maximum aggregate CPU bytes retained across active interrupted-crossfade pose
+/// snapshots in one [`Scene3dWorld`] (prevents many entities on large rigs from
+/// retaining unbounded memory outside the Luau heap).
+pub const MAX_SCENE3D_CROSSFADE_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum animated vertices deformed per spatial query (`raycast_all`, `overlap_sphere`,
 /// `overlap_aabb`) before falling back to O(1) precomputed primitive rest bounds.
 pub const MAX_SCENE3D_SPATIAL_QUERY_DEFORM_VERTICES: usize = 65_536;
@@ -418,7 +422,45 @@ pub enum CrossfadeFrom {
     Snapshot {
         snapshot_id: u64,
         pose: nux_model3d::SampledPose,
+        bytes: usize,
     },
+}
+
+fn estimate_model_snapshot_bytes(model: &nux_model3d::Model) -> usize {
+    let node_count = model.nodes.len();
+    let parts_bytes = node_count.saturating_mul(std::mem::size_of::<Option<nux_model3d::NodeTrs>>());
+    let weights_outer = node_count.saturating_mul(std::mem::size_of::<Vec<f32>>());
+    let mut weights_inner = 0usize;
+    for node in &model.nodes {
+        if let Some(mesh) = node.mesh.and_then(|mi| model.meshes.get(mi)) {
+            weights_inner = weights_inner.saturating_add(
+                mesh.morph_target_count
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            );
+        }
+    }
+    parts_bytes
+        .saturating_add(weights_outer)
+        .saturating_add(weights_inner)
+}
+
+fn sampled_pose_bytes(pose: &nux_model3d::SampledPose) -> usize {
+    let parts_bytes = pose
+        .parts
+        .len()
+        .saturating_mul(std::mem::size_of::<Option<nux_model3d::NodeTrs>>());
+    let weights_outer = pose
+        .weights
+        .len()
+        .saturating_mul(std::mem::size_of::<Vec<f32>>());
+    let mut weights_inner = 0usize;
+    for w in &pose.weights {
+        weights_inner =
+            weights_inner.saturating_add(w.len().saturating_mul(std::mem::size_of::<f32>()));
+    }
+    parts_bytes
+        .saturating_add(weights_outer)
+        .saturating_add(weights_inner)
 }
 
 /// Active skeletal clip crossfade state on an entity.
@@ -1124,6 +1166,7 @@ pub struct Scene3dWorld {
     pub live_video_tokens: SharedU64Map<u64, VideoId>,
     pub input_video_tokens: SharedStringMap<u64>,
     pub next_crossfade_snapshot_id: u64,
+    pub total_crossfade_snapshot_bytes: usize,
 
     // Shared immutable view of registered models/shaders/images for O(1) lookup from Luau
     pub registry: Rc<RefCell<Scene3dAssetRegistry>>,
@@ -1209,6 +1252,7 @@ impl Scene3dWorld {
             live_video_tokens: SharedU64Map::new(),
             input_video_tokens: SharedStringMap::new(),
             next_crossfade_snapshot_id: 1,
+            total_crossfade_snapshot_bytes: 0,
             registry,
         }
     }
@@ -1428,6 +1472,7 @@ impl Scene3dWorld {
         self.parent[i] = u32::MAX;
         self.slot_materials[i].clear();
         self.named_slot_materials[i].clear();
+        self.clear_entity_crossfade(i);
         self.anim_state[i] = None;
         self.anim_bounds_dirty[i] = false;
         self.deform_fallback_draws[i] = Vec::new();
@@ -3139,6 +3184,18 @@ impl Scene3dWorld {
         out
     }
 
+    /// Clears any active crossfade on entity slot `i`, reclaiming any retained
+    /// interrupted-crossfade snapshot bytes from [`Self::total_crossfade_snapshot_bytes`].
+    pub(crate) fn clear_entity_crossfade(&mut self, i: usize) {
+        if let Some(anim) = self.anim_state.get_mut(i).and_then(Option::as_mut)
+            && let Some(cf) = anim.crossfade.take()
+            && let CrossfadeFrom::Snapshot { bytes, .. } = cf.from
+        {
+            self.total_crossfade_snapshot_bytes =
+                self.total_crossfade_snapshot_bytes.saturating_sub(bytes);
+        }
+    }
+
     /// Smoothly crossfades an entity from its current clip/blended pose (or rest
     /// pose) into `selector` over `duration` seconds. Non-positive or non-finite
     /// `duration` behaves identically to an immediate `playClip`.
@@ -3167,6 +3224,13 @@ impl Scene3dWorld {
             ClipSelector::Name(name) => OwnedClipSelector::Name(name.to_owned()),
             ClipSelector::Index(idx) => OwnedClipSelector::Index(idx),
         };
+        let existing_snap_bytes = self.anim_state[i]
+            .as_ref()
+            .and_then(|a| a.crossfade.as_ref())
+            .map_or(0, |cf| match cf.from {
+                CrossfadeFrom::Snapshot { bytes, .. } => bytes,
+                _ => 0,
+            });
         let (clip_index, snapshot_pose) = match self.source[i] {
             EntityGeometrySource::Model { asset_id, .. } => {
                 let reg = self.registry.borrow();
@@ -3178,7 +3242,23 @@ impl Scene3dWorld {
                         && let Some(prev) = self.anim_state[i].as_ref()
                         && prev.crossfade.is_some()
                     {
-                        Some(evaluate_entity_clip_pose(&asset.model, prev))
+                        let estimated = estimate_model_snapshot_bytes(&asset.model);
+                        let projected = self
+                            .total_crossfade_snapshot_bytes
+                            .saturating_sub(existing_snap_bytes)
+                            .saturating_add(estimated);
+                        if projected <= MAX_SCENE3D_CROSSFADE_SNAPSHOT_BYTES {
+                            let pose_snap = evaluate_entity_clip_pose(&asset.model, prev);
+                            let actual_bytes = sampled_pose_bytes(&pose_snap);
+                            let actual_projected = self
+                                .total_crossfade_snapshot_bytes
+                                .saturating_sub(existing_snap_bytes)
+                                .saturating_add(actual_bytes);
+                            (actual_projected <= MAX_SCENE3D_CROSSFADE_SNAPSHOT_BYTES)
+                                .then_some((pose_snap, actual_bytes))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -3191,6 +3271,7 @@ impl Scene3dWorld {
         };
 
         if !duration.is_finite() || duration <= 0.0 || clip_index.is_none() {
+            self.clear_entity_crossfade(i);
             let existing = self.anim_state[i].get_or_insert_with(EntityAnimState::default);
             existing.clip_selector = Some(owned_selector);
             existing.clip_index = clip_index;
@@ -3198,7 +3279,6 @@ impl Scene3dWorld {
             existing.speed = speed;
             existing.looping = opts.looping;
             existing.playing = clip_index.is_some();
-            existing.crossfade = None;
             self.dirty_world[i] = true;
             self.anim_bounds_dirty[i] = true;
             self.dirty_transforms = true;
@@ -3206,26 +3286,60 @@ impl Scene3dWorld {
             return;
         }
 
-        let from = if let Some(pose_snap) = snapshot_pose {
+        let from = if let Some((pose_snap, bytes)) = snapshot_pose {
+            self.clear_entity_crossfade(i);
+            self.total_crossfade_snapshot_bytes =
+                self.total_crossfade_snapshot_bytes.saturating_add(bytes);
             let snapshot_id = self.next_crossfade_snapshot_id.max(1);
             self.next_crossfade_snapshot_id = snapshot_id.wrapping_add(1).max(1);
             CrossfadeFrom::Snapshot {
                 snapshot_id,
                 pose: pose_snap,
-            }
-        } else if let Some(prev) = self.anim_state[i].as_ref()
-            && prev.clip_index.is_some()
-        {
-            CrossfadeFrom::Clip {
-                clip_selector: prev.clip_selector.clone(),
-                clip_index: prev.clip_index,
-                time: prev.time,
-                speed: prev.speed,
-                looping: prev.looping,
-                playing: prev.playing,
+                bytes,
             }
         } else {
-            CrossfadeFrom::Rest
+            // Either starting from a single clip/rest pose, OR snapshot budget would
+            // be exceeded during interruption: fall back deterministically to the
+            // dominant non-snapshot source clip (zero extra heap retention).
+            let prev_cf = self.anim_state[i]
+                .as_mut()
+                .and_then(|a| a.crossfade.take());
+            if let Some(cf) = prev_cf {
+                let alpha = cf.alpha();
+                if let CrossfadeFrom::Snapshot { bytes, .. } = cf.from {
+                    self.total_crossfade_snapshot_bytes =
+                        self.total_crossfade_snapshot_bytes.saturating_sub(bytes);
+                }
+                if alpha < 0.5 && !matches!(cf.from, CrossfadeFrom::Snapshot { .. }) {
+                    cf.from
+                } else if let Some(prev) = self.anim_state[i].as_ref()
+                    && prev.clip_index.is_some()
+                {
+                    CrossfadeFrom::Clip {
+                        clip_selector: prev.clip_selector.clone(),
+                        clip_index: prev.clip_index,
+                        time: prev.time,
+                        speed: prev.speed,
+                        looping: prev.looping,
+                        playing: prev.playing,
+                    }
+                } else {
+                    CrossfadeFrom::Rest
+                }
+            } else if let Some(prev) = self.anim_state[i].as_ref()
+                && prev.clip_index.is_some()
+            {
+                CrossfadeFrom::Clip {
+                    clip_selector: prev.clip_selector.clone(),
+                    clip_index: prev.clip_index,
+                    time: prev.time,
+                    speed: prev.speed,
+                    looping: prev.looping,
+                    playing: prev.playing,
+                }
+            } else {
+                CrossfadeFrom::Rest
+            }
         };
 
         let existing = self.anim_state[i].get_or_insert_with(EntityAnimState::default);
@@ -3655,8 +3769,12 @@ impl Scene3dWorld {
                     entity_changed = true;
                 }
             }
-            if finish_crossfade {
-                anim.crossfade = None;
+            if finish_crossfade
+                && let Some(cf) = anim.crossfade.take()
+                && let CrossfadeFrom::Snapshot { bytes, .. } = cf.from
+            {
+                self.total_crossfade_snapshot_bytes =
+                    self.total_crossfade_snapshot_bytes.saturating_sub(bytes);
             }
 
             if entity_changed {
@@ -4527,11 +4645,11 @@ impl Scene3dTable {
                     w.dirty_world[idx] = true;
                     w.anim_bounds_dirty[idx] = true;
                     w.deform_fallback_draws[idx].clear();
+                    w.clear_entity_crossfade(idx);
                     if let Some(anim) = w.anim_state[idx].as_mut() {
                         anim.clip_index = None;
                         anim.playing = false;
                         anim.time = 0.0;
-                        anim.crossfade = None;
                         anim.bone_overrides.clear();
                         for entry in &mut anim.saved_bone_overrides {
                             entry.resolved_node = None;
@@ -4805,6 +4923,7 @@ impl Scene3dTable {
                         }
                         w.named_slot_materials[idx] = rebound;
                     }
+                    let mut drop_crossfade = false;
                     if let Some(anim) = w.anim_state[idx].as_mut() {
                         let resolved = anim
                             .clip_selector
@@ -4824,12 +4943,12 @@ impl Scene3dTable {
                         }
                         if let Some(cf) = anim.crossfade.as_mut() {
                             if resolved.is_none() {
-                                anim.crossfade = None;
+                                drop_crossfade = true;
                             } else {
                                 match &mut cf.from {
                                     CrossfadeFrom::Rest => {}
                                     CrossfadeFrom::Snapshot { .. } => {
-                                        anim.crossfade = None;
+                                        drop_crossfade = true;
                                     }
                                     CrossfadeFrom::Clip {
                                         clip_selector,
@@ -4849,7 +4968,7 @@ impl Scene3dTable {
                                                 0.0
                                             };
                                         } else {
-                                            anim.crossfade = None;
+                                            drop_crossfade = true;
                                         }
                                     }
                                 }
@@ -4886,6 +5005,9 @@ impl Scene3dTable {
                         }
                         anim.saved_bone_overrides = kept_saved;
                         w.dirty_world[idx] = true;
+                    }
+                    if drop_crossfade {
+                        w.clear_entity_crossfade(idx);
                     }
                 }
                 w.dirty_transforms = true;
@@ -19471,10 +19593,29 @@ end
             assert!((mid2.weights[0][0] - 0.4).abs() < 1e-4);
             assert!((mid2.weights[0][1] - 0.3).abs() < 1e-4);
         }
-        // Complete crossfade -> crossfade drops cleanly (`None`), hands off to "Jump".
+        // Complete crossfade -> crossfade drops cleanly (`None`), hands off to "Jump",
+        // and snapshot bytes drop back to 0.
+        assert!(w.total_crossfade_snapshot_bytes > 0);
         assert!(w.advance_clips(0.25));
         assert!(w.anim_state[slot].as_ref().unwrap().crossfade.is_none());
+        assert_eq!(w.total_crossfade_snapshot_bytes, 0);
         assert_eq!(w.anim_state[slot].as_ref().unwrap().clip_index, Some(2));
+
+        // Exhausted snapshot budget falls back deterministically to CrossfadeFrom::Clip without allocating.
+        w.crossfade_clip(e, ClipSelector::Name("Idle"), 0.0, CrossfadeClipOptions::default());
+        w.crossfade_clip(e, ClipSelector::Name("Wave"), 0.4, CrossfadeClipOptions::default());
+        assert!(w.advance_clips(0.2));
+        w.total_crossfade_snapshot_bytes = MAX_SCENE3D_CROSSFADE_SNAPSHOT_BYTES;
+        w.crossfade_clip(e, ClipSelector::Name("Jump"), 0.4, CrossfadeClipOptions::default());
+        assert!(
+            matches!(
+                w.anim_state[slot].as_ref().unwrap().crossfade.as_ref().unwrap().from,
+                CrossfadeFrom::Clip { .. }
+            ),
+            "interrupted crossfade past snapshot byte budget must fall back to Clip without retaining Snapshot"
+        );
+        assert_eq!(w.total_crossfade_snapshot_bytes, MAX_SCENE3D_CROSSFADE_SNAPSHOT_BYTES);
+        w.total_crossfade_snapshot_bytes = 0;
 
         // Non-positive / NaN duration switches immediately with no crossfade.
         w.crossfade_clip(e, ClipSelector::Name("Wave"), f32::NAN, CrossfadeClipOptions::default());

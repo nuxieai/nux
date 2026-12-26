@@ -3147,13 +3147,14 @@ fn entity_op(ctx: &mut HostCtx<'_>, op: u8) -> Result<usize, HostError> {
             let mut w = state.world.borrow_mut();
             if w.entity_alive(h) {
                 let i = h.slot as usize;
-                let anim = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
                 if op == 25 {
+                    w.clear_entity_crossfade(i);
+                    let anim = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
                     anim.time = val.max(0.0);
-                    anim.crossfade = None;
                     w.anim_bounds_dirty[i] = true;
                     mark_entity_transform_dirty(&mut w, i);
                 } else {
+                    let anim = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
                     anim.speed = val;
                 }
             }
@@ -3398,6 +3399,7 @@ fn entity_play_clip(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
         }
         _ => None,
     };
+    w.clear_entity_crossfade(i);
     let existing = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
     existing.clip_selector = Some(OwnedClipSelector::Name(clip_name));
     existing.clip_index = clip_index;
@@ -3405,7 +3407,6 @@ fn entity_play_clip(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     existing.speed = speed;
     existing.looping = looping;
     existing.playing = clip_index.is_some();
-    existing.crossfade = None;
     w.dirty_world[i] = true;
     w.anim_bounds_dirty[i] = true;
     w.dirty_transforms = true;
