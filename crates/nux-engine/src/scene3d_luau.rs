@@ -21,7 +21,7 @@ use super::{
     Batch3dHandle, BoneQuery, CameraProjection, ClipSelector, ColliderKind, CrossfadeClipOptions,
     CrossfadeEasing, CrossfadeFrom, Entity3dHandle, EntityAnimState, EntityGeometrySource,
     Light3dEntry, Light3dHandle, Light3dKind, Material3dHandle, Mesh3dHandle, MorphClearTarget,
-    Scene3dAudioCommand, Scene3dShadowMode, Scene3dWorld, ScriptEventPayload,
+    OwnedClipSelector, Scene3dAudioCommand, Scene3dShadowMode, Scene3dWorld, ScriptEventPayload,
     color_int_to_linear_rgb, color_int_to_linear_rgba, color_int_to_rgba_f32,
 };
 use crate::id::{NodeIdx, VideoId};
@@ -3399,7 +3399,7 @@ fn entity_play_clip(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
         _ => None,
     };
     let existing = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
-    existing.clip_name = Some(clip_name);
+    existing.clip_selector = Some(OwnedClipSelector::Name(clip_name));
     existing.clip_index = clip_index;
     existing.time = start_time;
     existing.speed = speed;
@@ -3571,7 +3571,7 @@ fn entity_clear_morph_weight(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> 
         state.world.borrow_mut().clear_morph_weight(h, None);
         return Ok(0);
     }
-    if let Some(idx) = arg_non_neg_usize(ctx, 2) {
+    if let Some(idx) = arg_non_neg_exact_index(ctx, 2) {
         state
             .world
             .borrow_mut()
