@@ -4721,6 +4721,102 @@ component Screen
     let mixed_err = check_in_with_media(&mixed_files, &assets, &[], &[], "main")
         .expect_err("mixed runtime image with Audio.address branch must refuse");
     assert_eq!(mixed_err.refusals[0].id, "asset.kind");
+
+    // Statically dead audio branch (`false ? "sfx/hit.wav" : remote`) must NOT false-positive.
+    let dead_branch_main = r#"routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Screen()
+
+component Screen
+  state remote = ""
+  derive url = false ? "sfx/hit.wav" : remote
+  view
+    image url width=100 height=100
+"#;
+    let dead_files = [("main.pr", dead_branch_main)];
+    check_in_with_media(&dead_files, &assets, &[], &[], "main")
+        .unwrap_or_else(|r| panic!("dead audio branch should compile: {}", r.text(&dead_files)));
+}
+
+#[test]
+fn two_audio_steps_sharing_same_resolved_blob_both_stay_marked_used() {
+    let media_pr = r#"use audio, Audio from "nuxie/media"
+
+source server sfx(prompt: string): Audio
+  let clip = audio(model="elevenlabs/sound-effects/v3", prompt=prompt)
+  clip
+"#;
+    let main_pr = r#"use sfx from "media"
+use play_audio from "nux/audio"
+
+event client opened()
+
+component App
+  state alt = false
+  resource foo = sfx(prompt="soft click a")
+  resource bar = sfx(prompt="soft click b")
+
+  on opened
+    go
+
+  action go
+    play_audio(src=alt ? foo.address : bar.address)
+"#;
+    let files = [("main.pr", main_pr), ("media.pr", media_pr)];
+    let discovered = check_in_with_media(&files, &[], &[], &[], "main")
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    assert_eq!(discovered.media_steps.len(), 2);
+    let shared_hash = "3333333333333333333333333333333333333333333333333333333333333333";
+    let shared_path = format!(".nuxie/media/{shared_hash}.mp3");
+    let shared_chosen = format!("sha256:{shared_hash}");
+    let resolved = [
+        ResolvedMedia {
+            recipe: &discovered.media_steps[0].recipe,
+            chosen: &shared_chosen,
+            path: &shared_path,
+            width: 0,
+            height: 0,
+            bytes: 1024,
+            duration_ms: 500,
+            poster: None,
+        },
+        ResolvedMedia {
+            recipe: &discovered.media_steps[1].recipe,
+            chosen: &shared_chosen,
+            path: &shared_path,
+            width: 0,
+            height: 0,
+            bytes: 1024,
+            duration_ms: 500,
+            poster: None,
+        },
+    ];
+    let checked = check_in_with_media(&files, &[], &[], &resolved, "main")
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    assert_eq!(
+        checked.used_media_steps.len(),
+        2,
+        "both distinct audio steps sharing one content-addressed blob must be marked used: {:?}",
+        checked.used_media_steps
+    );
+    let host = emit_for_host(&checked, &files, &HEADER).unwrap();
+    let audio_count = host
+        .scene
+        .assets
+        .iter()
+        .filter(|a| matches!(a, primer_plan::SceneAsset::Audio { path } if path == &shared_path))
+        .count();
+    assert_eq!(audio_count, 1, "shared audio blob must be deduplicated in scene.assets");
 }
 
 #[test]
