@@ -1851,8 +1851,7 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                     state.pixel_height,
                     true,
                 ));
-            let needs_pixel_ratio_step = if let Some(engine_cell) = player.artboard.engine.as_ref()
-            {
+            if let Some(engine_cell) = player.artboard.engine.as_ref() {
                 let mut engine = engine_cell.try_borrow_mut().map_err(|_| {
                     ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
                 })?;
@@ -1879,8 +1878,13 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                     .map(|t| t.0[0].hypot(t.0[1]).max(t.0[2].hypot(t.0[3])))
                     .filter(|s| s.is_finite() && *s > 0.0)
                     .unwrap_or(1.0);
+                // Sync the effective surface pixel ratio before drawing so offscreen
+                // targets and `context:pixelRatio()` observe it immediately, while
+                // any pending script `resize` callback runs on the next `nux_player_step`
+                // (which advances `render_revision` itself). Do not invalidate the
+                // occurrence after `acknowledge_presented`, or immediate post-present
+                // semantic captures fail with `HandleMismatch`.
                 let _ = engine.player.set_pixel_ratio(pixel_ratio);
-                let needs_pixel_ratio_step = engine.player.has_pending_pixel_ratio_resize();
                 session.record_ore_replay_marker();
                 let mut recording = session.make_screen_renderer(0);
                 recording.save();
@@ -1891,13 +1895,12 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                 recording.restore();
                 drop(recording);
                 drop(engine);
-                needs_pixel_ratio_step
             } else {
                 return Err(ApiFailure::new(
                     NuxStatus::RuntimeError,
                     "player occurrence has no nux-engine artboard",
                 ));
-            };
+            }
             // Source takeFrame snapshots every retained resource before
             // resetting the producer. The consumer's resident tables persist
             // across presentations in this exact renderer generation.
@@ -1922,9 +1925,6 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                         "presented player revision no longer matches the rendered occurrence",
                     )
                 })?;
-            if needs_pixel_ratio_step {
-                let _ = player.artboard.invalidate_render();
-            }
             write_outcome(
                 out_outcome,
                 &outcome(&state, NUX_RENDERER_DISPOSITION_PRESENTED, Some(inventory)),

@@ -139,3 +139,78 @@ fn layout_size_accepts_large_finite_dimensions() {
     scene.step();
     assert_eq!(scene.size(), (300.0, 600.0));
 }
+
+#[test]
+fn pixel_ratio_set_validates_inputs_and_invalidates_only_on_change() {
+    let scene = LayoutHandles::new();
+    let initial_revision = scene.step().render_revision;
+
+    // Null handle check.
+    assert_eq!(
+        unsafe { nux_player_pixel_ratio_set(ptr::null_mut(), 2.0) },
+        NuxStatus::NullArgument
+    );
+
+    // Non-positive or non-finite values are rejected without bumping revision.
+    for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            unsafe { nux_player_pixel_ratio_set(scene.player, invalid) },
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(scene.step().render_revision, initial_revision);
+    }
+
+    // Setting the default 1.0 ratio is a no-op and preserves the presented revision.
+    assert_eq!(
+        unsafe { nux_player_pixel_ratio_set(scene.player, 1.0) },
+        NuxStatus::Ok
+    );
+    let unchanged = scene.step();
+    assert!(!unchanged.render_required);
+    assert_eq!(unchanged.render_revision, initial_revision);
+
+    // Changing 1.0 -> 3.0 invalidates the rendered frame cleanly.
+    assert_eq!(
+        unsafe { nux_player_pixel_ratio_set(scene.player, 3.0) },
+        NuxStatus::Ok
+    );
+    let mut snap = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_semantic_snapshot(scene.player, &mut snap) },
+        NuxStatus::HandleMismatch
+    );
+    let after_3x = scene.step();
+    assert!(after_3x.render_required);
+    assert!(after_3x.render_revision > initial_revision);
+    // After step + acknowledge_presented, semantic capture succeeds again.
+    assert_eq!(
+        unsafe { nux_player_semantic_snapshot(scene.player, &mut snap) },
+        NuxStatus::Ok
+    );
+    assert_eq!(unsafe { nux_semantic_snapshot_free(snap) }, NuxStatus::Ok);
+
+    // Repeating 3.0 is idempotent and preserves the presented snapshot.
+    assert_eq!(
+        unsafe { nux_player_pixel_ratio_set(scene.player, 3.0) },
+        NuxStatus::Ok
+    );
+    assert_eq!(
+        unsafe { nux_player_semantic_snapshot(scene.player, &mut snap) },
+        NuxStatus::Ok
+    );
+    assert_eq!(unsafe { nux_semantic_snapshot_free(snap) }, NuxStatus::Ok);
+
+    // Mid-session switch 3.0 -> 2.0 invalidates and settles cleanly.
+    assert_eq!(
+        unsafe { nux_player_pixel_ratio_set(scene.player, 2.0) },
+        NuxStatus::Ok
+    );
+    let after_2x = scene.step();
+    assert!(after_2x.render_required);
+    assert!(after_2x.render_revision > after_3x.render_revision);
+    assert_eq!(
+        unsafe { nux_player_semantic_snapshot(scene.player, &mut snap) },
+        NuxStatus::Ok
+    );
+    assert_eq!(unsafe { nux_semantic_snapshot_free(snap) }, NuxStatus::Ok);
+}

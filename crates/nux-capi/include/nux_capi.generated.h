@@ -3171,6 +3171,16 @@ NuxStatus nux_player_new_static_with_result(struct NuxArtboardInstance *instance
                                             struct NuxCapiResult **out_result);
 
 /**
+ * Set the player's display pixel ratio (surface pixels per artboard point).
+ * The ratio must be finite and positive. Call alongside
+ * `nux_player_layout_size_set` before the initial `nux_player_step` and
+ * whenever the display scale changes, then step by zero before drawing so
+ * `<canvas>` and `<scene3d>` scripts observe the updated scale cleanly.
+ * A changed pixel ratio invalidates the rendered frame.
+ */
+NuxStatus nux_player_pixel_ratio_set(struct NuxPlayer *player, float pixel_ratio);
+
+/**
  * Queue an authored semantic listener action: 0 tap, 1 increase, 2 decrease.
  * The host must subsequently step its occurrence's players and handle their
  * normal output journals. This does not execute a host command directly.
