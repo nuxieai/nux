@@ -553,16 +553,48 @@ impl Model {
     /// in deterministic encounter order (matching [`Model::bone_names`]).
     /// Returns `None` when the model has no skins or `index` is out of bounds.
     pub fn joint_node_at(&self, index: usize) -> Option<usize> {
-        let mut seen = Vec::new();
+        if self.skins.is_empty() {
+            return None;
+        }
+        let node_count = self.nodes.len();
+        let mut count = 0usize;
+        if node_count <= 256 {
+            let mut seen = [0u64; 4];
+            for skin in &self.skins {
+                for &joint_idx in &skin.joints {
+                    if joint_idx >= node_count {
+                        continue;
+                    }
+                    let word = joint_idx >> 6;
+                    let bit = 1u64 << (joint_idx & 63);
+                    if let Some(slot) = seen.get_mut(word) {
+                        if (*slot & bit) != 0 {
+                            continue;
+                        }
+                        *slot |= bit;
+                    }
+                    if count == index {
+                        return Some(joint_idx);
+                    }
+                    count = count.saturating_add(1);
+                }
+            }
+            return None;
+        }
+        let mut seen = vec![false; node_count];
         for skin in &self.skins {
             for &joint_idx in &skin.joints {
-                if joint_idx >= self.nodes.len() || seen.contains(&joint_idx) {
+                let Some(flag) = seen.get_mut(joint_idx) else {
+                    continue;
+                };
+                if *flag {
                     continue;
                 }
-                if seen.len() == index {
+                *flag = true;
+                if count == index {
                     return Some(joint_idx);
                 }
-                seen.push(joint_idx);
+                count = count.saturating_add(1);
             }
         }
         None
@@ -1855,6 +1887,32 @@ mod tests {
         // Falls back to non-joint helper socket nodes by name.
         assert_eq!(model.find_bone_node_by_name("HatSocket"), Some(3));
         assert_eq!(model.find_bone_node_by_name("Missing"), None);
+
+        // Large rig (> 256 nodes) exercises the Vec<bool> linear-time path cleanly.
+        let large_nodes: Vec<Node> = (0..300).map(|i| node(&format!("J{i}"))).collect();
+        let large_model = Model {
+            images: Vec::new(),
+            textures: Vec::new(),
+            materials: Vec::new(),
+            meshes: Vec::new(),
+            nodes: large_nodes,
+            scene: vec![0],
+            skins: vec![Skin {
+                name: None,
+                joints: vec![299, 10, 299, 270],
+                inverse_bind_matrices: vec![math::IDENTITY; 4],
+                skeleton: Some(0),
+            }],
+            animations: Vec::new(),
+            draws: Vec::new(),
+            bounds: Bounds::EMPTY,
+            skipped: Vec::new(),
+            order: (0..300).collect(),
+        };
+        assert_eq!(large_model.joint_node_at(0), Some(299));
+        assert_eq!(large_model.joint_node_at(1), Some(10));
+        assert_eq!(large_model.joint_node_at(2), Some(270));
+        assert_eq!(large_model.joint_node_at(3), None);
     }
 
     #[test]

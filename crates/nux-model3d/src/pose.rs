@@ -325,7 +325,7 @@ pub fn blend_sampled(from: &SampledPose, to: &SampledPose, alpha: f32) -> Sample
     SampledPose { parts, weights }
 }
 
-fn decompose_matrix_node(m: &Matrix) -> NodeTrs {
+fn decompose_matrix_node_translation_scale(m: &Matrix) -> ([f32; 3], [f32; 3]) {
     let translation = [m[12], m[13], m[14]];
     let mut sx = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
     let sy = (m[4] * m[4] + m[5] * m[5] + m[6] * m[6]).sqrt();
@@ -339,11 +339,7 @@ fn decompose_matrix_node(m: &Matrix) -> NodeTrs {
         if sy.is_finite() { sy } else { 1.0 },
         if sz.is_finite() { sz } else { 1.0 },
     ];
-    NodeTrs {
-        translation,
-        rotation: crate::quat::from_matrix(m),
-        scale,
-    }
+    (translation, scale)
 }
 
 fn apply_bone_overrides_to_parts(
@@ -372,7 +368,24 @@ fn apply_bone_overrides_to_parts(
                     continue;
                 };
                 let m = node.transform.matrix();
-                *slot = Some(decompose_matrix_node(&m));
+                let needs_base_rotation =
+                    ov.mode == BoneOverrideMode::Additive || weight < 1.0;
+                let base_rot = if needs_base_rotation {
+                    // Preserve the original matrix intact when a singular/zero-scale
+                    // matrix-backed bone cannot have its base rotation reliably recovered.
+                    let Some(q) = crate::quat::try_from_matrix(&m) else {
+                        continue;
+                    };
+                    q
+                } else {
+                    norm_rot
+                };
+                let (translation, scale) = decompose_matrix_node_translation_scale(&m);
+                *slot = Some(NodeTrs {
+                    translation,
+                    rotation: base_rot,
+                    scale,
+                });
                 match slot.as_mut() {
                     Some(p) => p,
                     None => continue,
@@ -1173,5 +1186,43 @@ mod tests {
         for i in 0..16 {
             assert!((p_rep.locals[0][i] - expected_rep[i]).abs() < 1e-5);
         }
+
+        // Singular matrix-backed node (rotated with one zero-scale axis): additive identity
+        // must preserve the original matrix instead of overwriting orientation with IDENTITY.
+        let singular_rot_matrix = math::trs(
+            [1.0, 2.0, 3.0],
+            quat::from_axis_angle([0.0, 0.0, 1.0], FRAC_PI_2),
+            [0.0, 2.0, 1.0],
+        );
+        let singular_model = Model {
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            textures: Vec::new(),
+            images: Vec::new(),
+            nodes: vec![Node {
+                name: Some("FlatCard".to_owned()),
+                parent: None,
+                children: Vec::new(),
+                transform: Transform::Matrix(singular_rot_matrix),
+                mesh: None,
+                skin: None,
+                weights: None,
+            }],
+            scene: vec![0],
+            skins: Vec::new(),
+            animations: Vec::new(),
+            draws: Vec::new(),
+            bounds: Bounds::EMPTY,
+            skipped: Vec::new(),
+            order: vec![0],
+        };
+        let p_sing_add = evaluate_with_bone_overrides(
+            &singular_model,
+            None,
+            0.0,
+            &[BoneRotationOverride::additive(0, quat::IDENTITY, 1.0)],
+            &[],
+        );
+        assert_eq!(p_sing_add.locals[0], singular_rot_matrix);
     }
 }
