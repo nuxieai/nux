@@ -654,7 +654,7 @@ end
 }
 
 #[test]
-fn settlement_input_change_schedules_advance_without_replaying_same_frame() {
+fn settlement_input_change_settles_dirty_at_zero_dt_without_replaying_clean_settle() {
     let script_bytes = compile_luau_envelope(
         br#"
 return function(context)
@@ -668,7 +668,7 @@ return function(context)
         advance = function(self, dt)
             advances = advances + 1
             if self.progress > 0 then
-                context:emit("tick", advances)
+                context:emit("tick", advances * 100 + (dt == 0 and 0 or 1))
                 return true
             end
             return false
@@ -815,13 +815,15 @@ end
         update: update_batch,
     })));
 
-    // Initial step installs script -> schedules follow-up frame since it has advance().
+    // Initial step installs script -> settle_dirty runs advance(0.0) once (advances=1),
+    // sees progress == 0, returns false -> already settled idle on frame 0.
     let s0 = player.step(&EngineStepInput::default()).expect("step 0");
     assert!(
-        s0.owes_time,
-        "newly instantiated script with advance() must schedule a frame"
+        !s0.owes_time,
+        "newly instantiated idle script settles at dt=0 on frame 0"
     );
-    // Idle frame: progress == 0 -> advance returns false -> settles idle.
+    assert!(!s0.script_events.iter().any(|ev| ev.name == "tick"));
+    // Idle frame: progress == 0 -> advance(1/60) runs (advances=2), returns false -> stays idle.
     let s1 = player
         .step(&EngineStepInput {
             dt: 1.0 / 60.0,
@@ -830,8 +832,10 @@ end
         .expect("step 1");
     assert!(!s1.owes_time);
 
-    // PointerDown emits `activate` -> driver sets progress = 0.5 during settlement.
-    // Must schedule follow-up frame (`owes_time == true`) WITHOUT replaying advance in this step!
+    // PointerDown emits `activate` -> primary advance(1/60) sees progress == 0 (advances=3),
+    // then driver sets progress = 0.5 during settlement -> settle_dirty reconciles the mutated
+    // canvas at dt=0.0 on the VERY SAME frame (advances=4, dt==0 -> payload 400) AND returns true
+    // so the next frame is scheduled (`owes_time == true`).
     let s_down = player
         .step(&EngineStepInput {
             dt: 1.0 / 60.0,
@@ -845,20 +849,27 @@ end
         .expect("pointer down");
     assert!(
         s_down.owes_time,
-        "settlement input mutation must schedule next advance frame"
+        "settlement input mutation returning true must schedule next advance frame"
     );
     assert!(
-        !s_down.script_events.iter().any(|ev| ev.name == "tick"),
-        "advance must not replay during same-frame settlement: {:?}",
+        s_down
+            .script_events
+            .iter()
+            .any(|ev| ev.name == "tick" && ev.payload == ScriptEventPayload::Number(400.0)),
+        "dirty canvas must settle once at dt=0.0 during same-frame settlement: {:?}",
         s_down.script_events
     );
 
-    // Settle-only step must NOT run advance either.
+    // Clean settle-only step (no new mutations) must NOT replay advance(), while preserving owes_time!
     let s_settle = player.step_settle().expect("settle only");
     assert!(s_settle.owes_time);
-    assert!(!s_settle.script_events.iter().any(|ev| ev.name == "tick"));
+    assert!(
+        !s_settle.script_events.iter().any(|ev| ev.name == "tick"),
+        "clean step_settle must not replay advance(): {:?}",
+        s_settle.script_events
+    );
 
-    // Next real frame advances once and sees progress == 0.5!
+    // Next real frame advances once with non-zero dt (advances=5, dt>0 -> payload 501)!
     let s_next = player
         .step(&EngineStepInput {
             dt: 1.0 / 60.0,
@@ -866,7 +877,14 @@ end
         })
         .expect("next frame");
     assert!(s_next.owes_time);
-    assert!(s_next.script_events.iter().any(|ev| ev.name == "tick"));
+    assert!(
+        s_next
+            .script_events
+            .iter()
+            .any(|ev| ev.name == "tick" && ev.payload == ScriptEventPayload::Number(501.0)),
+        "expected next real frame advance(dt>0) payload 501: {:?}",
+        s_next.script_events
+    );
 }
 
 #[test]
