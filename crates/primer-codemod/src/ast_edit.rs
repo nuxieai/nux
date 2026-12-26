@@ -61,8 +61,11 @@ pub fn whole_line_range_span(source: &str, start: u32, end: u32) -> Option<Span>
             Pos::new(prev_line, prev_len.saturating_add(1)),
             Pos::new(end, end_len.saturating_add(1)),
         ))
+    } else if source.ends_with('\n') {
+        // Covers the entire file including its trailing line break.
+        Some(Span::new(Pos::new(1, 1), Pos::new(end.saturating_add(1), 1)))
     } else {
-        // Covers the entire file from line 1 to the last line.
+        // Covers the entire file from line 1 to the last line (no trailing newline).
         Some(Span::new(Pos::new(1, 1), Pos::new(end, end_len.saturating_add(1))))
     }
 }
@@ -374,6 +377,10 @@ mod tests {
         assert_eq!(edits2.len(), 1);
         let out2 = apply_edits(without_nl, &edits2).expect("without nl");
         assert_eq!(out2.text, "use a from \"m\"");
+
+        let all = "a\nb\n";
+        let all_edits = delete_lines(all, &[1, 2], None);
+        assert_eq!(apply_edits(all, &all_edits).expect("all").text, "");
     }
 
     #[test]

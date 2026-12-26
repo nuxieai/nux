@@ -50,7 +50,7 @@ pub fn extract_primer_blocks(markdown: &str, options: MarkdownOptions) -> Vec<Ma
         let stripped = stripped.strip_suffix('\r').unwrap_or(stripped);
 
         if let Some(active) = &open {
-            if is_closing_fence(stripped, active.fence_char, active.fence_count) {
+            if is_closing_fence(stripped, active.fence_char, active.fence_count, active.indent.len()) {
                 if active.eligible {
                     let raw_body = markdown
                         .get(active.content_start..line_start)
@@ -67,15 +67,17 @@ pub fn extract_primer_blocks(markdown: &str, options: MarkdownOptions) -> Vec<Ma
                 }
                 open = None;
             }
-        } else if let Some((indent, fence_char, fence_count, info)) = parse_opening_fence(stripped)
+        } else if let Some((indent, fence_char, fence_count, info, in_blockquote)) =
+            parse_opening_fence(stripped)
         {
-            let eligible = fence_char == b'`' && is_eligible_primer_info(info, options);
+            let eligible =
+                !in_blockquote && fence_char == b'`' && is_eligible_primer_info(info, options);
             open = Some(OpenFence {
                 start_line: line_no.saturating_add(1),
                 content_start: offset,
                 fence_char,
                 fence_count,
-                indent: indent.to_owned(),
+                indent,
                 info: info.to_owned(),
                 eligible,
             });
@@ -138,10 +140,15 @@ struct OpenFence {
     eligible: bool,
 }
 
-fn parse_opening_fence(line: &str) -> Option<(&str, u8, usize, &str)> {
-    let trimmed_start = line.trim_start_matches(' ');
-    let indent_len = line.len().saturating_sub(trimmed_start.len());
-    let indent = line.get(..indent_len)?;
+fn parse_opening_fence(line: &str) -> Option<(String, u8, usize, &str, bool)> {
+    let (container_indent, rest, in_blockquote) = strip_container_prefix(line);
+    let trimmed_start = rest.trim_start_matches(' ');
+    let extra_spaces = rest.len().saturating_sub(trimmed_start.len());
+    // CommonMark fenced code blocks allow at most 3 spaces of indentation
+    // beyond the enclosing list/blockquote container.
+    if extra_spaces > 3 {
+        return None;
+    }
     let first = *trimmed_start.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
@@ -154,18 +161,102 @@ fn parse_opening_fence(line: &str) -> Option<(&str, u8, usize, &str)> {
     if first == b'`' && info.contains('`') {
         return None;
     }
-    Some((indent, first, fence_count, info))
+    let total_indent = " ".repeat(container_indent.saturating_add(extra_spaces));
+    Some((total_indent, first, fence_count, info, in_blockquote))
 }
 
-fn is_closing_fence(line: &str, fence_char: u8, min_count: usize) -> bool {
-    let trimmed = line.trim_start_matches(' ');
+fn is_closing_fence(line: &str, fence_char: u8, min_count: usize, container_indent: usize) -> bool {
+    let (prefix_indent, rest, _) = strip_blockquote_prefix(line);
+    let trimmed = rest.trim_start_matches(' ');
+    let leading_spaces = prefix_indent.saturating_add(rest.len().saturating_sub(trimmed.len()));
+    // Reject over-indented literal fence examples (CommonMark allows at most
+    // 3 spaces past the opening fence's container indent).
+    if leading_spaces > container_indent.saturating_add(3) {
+        return false;
+    }
     let count = trimmed.bytes().take_while(|&b| b == fence_char).count();
     if count < min_count {
         return false;
     }
     trimmed
         .get(count..)
-        .is_some_and(|rest| rest.trim().is_empty())
+        .is_some_and(|tail| tail.trim().is_empty())
+}
+
+/// Strips optional leading blockquote (`> `) and list markers (`- `, `* `,
+/// `+ `, `1. `, `1) `) from `line`, returning `(content_indent_columns, rest,
+/// saw_blockquote)`.
+fn strip_container_prefix(line: &str) -> (usize, &str, bool) {
+    let mut rest = line;
+    let mut indent = 0usize;
+    let mut saw_blockquote = false;
+
+    loop {
+        let trimmed = rest.trim_start_matches(' ');
+        let spaces = rest.len().saturating_sub(trimmed.len());
+        if let Some(after_gt) = trimmed.strip_prefix('>') {
+            saw_blockquote = true;
+            indent = indent.saturating_add(spaces).saturating_add(1);
+            if let Some(after_sp) = after_gt.strip_prefix(' ') {
+                indent = indent.saturating_add(1);
+                rest = after_sp;
+            } else {
+                rest = after_gt;
+            }
+            continue;
+        }
+        // Unordered list marker: `- `, `* `, `+ `
+        if let Some(after_bullet) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+        {
+            indent = indent.saturating_add(spaces).saturating_add(2);
+            rest = after_bullet;
+            continue;
+        }
+        // Ordered list marker: `<digits>. ` or `<digits>) `
+        let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && let Some(after_digits) = trimmed.get(digits..)
+            && let Some(after_marker) = after_digits
+                .strip_prefix(". ")
+                .or_else(|| after_digits.strip_prefix(") "))
+        {
+            indent = indent
+                .saturating_add(spaces)
+                .saturating_add(digits)
+                .saturating_add(2);
+            rest = after_marker;
+            continue;
+        }
+        break;
+    }
+
+    (indent, rest, saw_blockquote)
+}
+
+fn strip_blockquote_prefix(line: &str) -> (usize, &str, bool) {
+    let mut rest = line;
+    let mut indent = 0usize;
+    let mut saw_blockquote = false;
+    loop {
+        let trimmed = rest.trim_start_matches(' ');
+        let spaces = rest.len().saturating_sub(trimmed.len());
+        if let Some(after_gt) = trimmed.strip_prefix('>') {
+            saw_blockquote = true;
+            indent = indent.saturating_add(spaces).saturating_add(1);
+            if let Some(after_sp) = after_gt.strip_prefix(' ') {
+                indent = indent.saturating_add(1);
+                rest = after_sp;
+            } else {
+                rest = after_gt;
+            }
+        } else {
+            break;
+        }
+    }
+    (indent, rest, saw_blockquote)
 }
 
 fn is_eligible_primer_info(info: &str, options: MarkdownOptions) -> bool {
@@ -268,6 +359,43 @@ Write a Primer snippet like this:
         let blocks = extract_primer_blocks(md, MarkdownOptions::default());
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].source.contains("-- real block"));
+    }
+
+    #[test]
+    fn rejects_over_indented_closing_fences_inside_outer_fence() {
+        let md = "\
+~~~markdown
+Indented literal tilde example must NOT close outer fence:
+    ~~~
+
+```primer
+-- literal inside tilde markdown fence
+```
+~~~
+
+```primer
+-- real block after tilde fence
+```
+";
+        let blocks = extract_primer_blocks(md, MarkdownOptions::default());
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].source.contains("-- real block after tilde fence"));
+    }
+
+    #[test]
+    fn tracks_fences_opened_directly_after_list_markers() {
+        let md = "\
+- ```rust
+  let x = 1;
+  ```
+
+```primer
+-- real block after list
+```
+";
+        let blocks = extract_primer_blocks(md, MarkdownOptions::default());
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].source.contains("-- real block after list"));
     }
 
     #[test]

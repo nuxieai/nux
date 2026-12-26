@@ -10,12 +10,12 @@ use primer_compile::read;
 use primer_compile::syntax::{Pos, Span, Use};
 
 use crate::ast_edit::{delete_lines, format_use_line, format_use_name, line_char_len, line_count};
-use crate::codemod::{Codemod, FileContext, FileTransform};
+use crate::codemod::{Codemod, FileContext, FileTransform, ManualReview};
 use crate::patch::{FileEdit, apply_edits_best_effort};
 
-/// Maximum internal passes for [`SyntaxFixes`] when parser edits overlap (for
-/// example, a multi-line tab-indentation edit enclosing a `--` comment edit).
-const MAX_SYNTAX_FIX_PASSES: usize = 4;
+/// Safety ceiling on iterative passes for [`SyntaxFixes`] (combined with a
+/// cycle guard so sequential single-fix-per-line passes converge cleanly).
+const MAX_SYNTAX_FIX_PASSES: usize = 64;
 
 /// Applies every machine-applicable parser-level fix offered by
 /// `primer_compile::read` on a single `.pr` file or Markdown fence (e.g.
@@ -70,10 +70,16 @@ impl Codemod for SyntaxFixes {
             }
         }
 
-        // Multi-pass resolution for overlapping parser edits (such as tab
-        // indentation spanning a `--` comment): converge iteratively and emit
-        // one whole-file replacement span so strict patching stays conflict-free.
+        // Multi-pass resolution for overlapping or sequential parser edits
+        // (such as tab indentation spanning a `--` comment, or multiple
+        // single-quoted attributes on one line): iterate until stable with a
+        // cycle guard, emitting a ManualReview if convergence fails.
+        let mut seen = BTreeSet::new();
+        seen.insert(ctx.source.to_owned());
         let mut current = first_pass.text;
+        seen.insert(current.clone());
+        let mut converged = false;
+
         for _ in 1..MAX_SYNTAX_FIX_PASSES {
             let parsed = read(&current);
             let pass_edits: Vec<FileEdit> = parsed
@@ -87,13 +93,44 @@ impl Codemod for SyntaxFixes {
                 })
                 .collect();
             if pass_edits.is_empty() {
+                converged = true;
                 break;
             }
             let outcome = apply_edits_best_effort(&current, &pass_edits);
             if !outcome.changed {
+                converged = true;
+                break;
+            }
+            if !seen.insert(outcome.text.clone()) {
                 break;
             }
             current = outcome.text;
+        }
+        if !converged {
+            let remaining = read(&current)
+                .refusals
+                .into_iter()
+                .any(|r| r.write.is_some());
+            if !remaining {
+                converged = true;
+            }
+        }
+
+        if !converged {
+            return FileTransform {
+                edits: Vec::new(),
+                reviews: vec![ManualReview {
+                    file: ctx.path.to_owned(),
+                    at: Span::new(Pos::new(1, 1), Pos::new(1, 1)),
+                    code: "syntax-fixes.non_convergent",
+                    message: format!(
+                        "`syntax-fixes` did not converge within {MAX_SYNTAX_FIX_PASSES} passes (or hit an edit cycle)"
+                    ),
+                    suggestion: Some(
+                        "Inspect remaining syntax refusals manually with `nux check`.".to_owned(),
+                    ),
+                }],
+            };
         }
 
         if current == ctx.source {
@@ -273,6 +310,25 @@ mod tests {
         assert_eq!(
             report.files[0].after,
             "component Main\n  view\n    // inside tabbed block\n    text \"ok\"\n"
+        );
+    }
+
+    #[test]
+    fn syntax_fixes_converges_across_more_than_four_sequential_fixes() {
+        let codemod = find_codemod("syntax-fixes").expect("registered");
+        let src = "component Main\n\tview\n\t\ttext \"ok\" color='ink' size='14' weight='bold' align='left'\n";
+        let files = vec![("main.pr".to_owned(), src.to_owned())];
+        let report = run_codemod(
+            codemod,
+            &files,
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("must converge past 4 passes cleanly");
+        assert!(report.reviews.is_empty());
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(
+            report.files[0].after,
+            "component Main\n  view\n    text \"ok\" color=\"ink\" size=\"14\" weight=\"bold\" align=\"left\"\n"
         );
     }
 
