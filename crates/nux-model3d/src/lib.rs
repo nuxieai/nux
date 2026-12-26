@@ -40,7 +40,12 @@ pub use model::{
     MAX_MORPH_TARGETS_PER_PRIMITIVE, Material, Mesh, Model, MorphTarget, Node, Primitive, Sampler,
     Skin, SkipReason, SkippedPrimitive, Texture, TextureRef, TextureTransform, Transform, Wrap,
 };
-pub use pose::{MorphWeightOverride, Pose, evaluate_with_morph_overrides, evaluate_with_overrides};
+pub use pose::{
+    BoneOverrideMode, BoneRotationOverride, MorphWeightOverride, NodeTrs, Pose, SampledPose,
+    apply_bone_overrides_to_locals, apply_overrides_and_finalize, blend_sampled,
+    evaluate_with_bone_overrides, evaluate_with_morph_overrides, evaluate_with_overrides,
+    sample_pose, sample_pose_transforms,
+};
 pub use primitive::{
     MAX_PROCEDURAL_INDICES, MAX_PROCEDURAL_VERTICES, build_box, build_capsule, build_cylinder,
     build_from_data, build_plane, build_sphere, compute_mesh_bounds, pack_baked_mesh_bytes,

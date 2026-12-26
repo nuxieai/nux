@@ -100,15 +100,30 @@ pub const MAX_SCENE3D_ENTITY_TAG_BYTES: usize = 256;
 /// `overlap_aabb`) before falling back to O(1) precomputed primitive rest bounds.
 pub const MAX_SCENE3D_SPATIAL_QUERY_DEFORM_VERTICES: usize = 65_536;
 
-type SpatialPoseCacheKey = (
-    u32,
-    bool,
-    Option<usize>,
-    u32,
-    Vec<(usize, [u32; 4])>,
-    Vec<(Option<usize>, String, u32)>,
-    Vec<usize>,
-);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SpatialCrossfadeFromKey {
+    Rest,
+    Clip(Option<usize>, u32),
+    Snapshot(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SpatialCrossfadeKey {
+    from: SpatialCrossfadeFromKey,
+    alpha_bits: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SpatialPoseCacheKey {
+    asset_id: u32,
+    normalize: bool,
+    clip_index: Option<usize>,
+    time_bits: u32,
+    crossfade: Option<SpatialCrossfadeKey>,
+    bone_overrides: Vec<(usize, [u32; 4], u8, u32)>,
+    morph_overrides: Vec<(Option<usize>, String, u32)>,
+    fallback_draws: Vec<usize>,
+}
 pub const MAX_SCENE3D_OVERLAP_RESULTS: usize = 64;
 pub const MAX_SCENE3D_MESH_COLLIDER_TRIANGLES: usize = 4_096;
 pub const MAX_SCENE3D_AUDIO_CMDS_PER_CALLBACK: usize = 16;
@@ -329,6 +344,141 @@ pub enum EntityGeometrySource {
     Mesh(Mesh3dHandle),
 }
 
+/// Easing curve applied to skeletal clip crossfade progress `u in [0, 1]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CrossfadeEasing {
+    #[default]
+    Smoothstep,
+    Linear,
+    EaseIn,
+    EaseOut,
+}
+
+impl CrossfadeEasing {
+    #[inline]
+    pub fn evaluate(self, u: f32) -> f32 {
+        let t = if u.is_finite() {
+            u.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        match self {
+            Self::Linear => t,
+            Self::Smoothstep => t * t * (3.0 - 2.0 * t),
+            Self::EaseIn => t * t,
+            Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "linear" => Some(Self::Linear),
+            "smoothstep" | "easeInOut" | "ease-in-out" => Some(Self::Smoothstep),
+            "easeIn" | "ease-in" => Some(Self::EaseIn),
+            "easeOut" | "ease-out" => Some(Self::EaseOut),
+            _ => None,
+        }
+    }
+}
+
+/// Source pose for an active clip-to-clip crossfade.
+#[derive(Clone, Debug)]
+pub enum CrossfadeFrom {
+    /// Blending from the model's rest pose.
+    Rest,
+    /// Blending from a previously selected clip (advancing while `playing`).
+    Clip {
+        clip_name: Option<String>,
+        clip_index: Option<usize>,
+        time: f32,
+        speed: f32,
+        looping: bool,
+        playing: bool,
+    },
+    /// Blending from a frozen pre-override TRS + morph snapshot captured when
+    /// interrupting an already-active crossfade mid-flight.
+    Snapshot {
+        snapshot_id: u64,
+        pose: nux_model3d::SampledPose,
+    },
+}
+
+/// Active skeletal clip crossfade state on an entity.
+#[derive(Clone, Debug)]
+pub struct CrossfadeState {
+    pub from: CrossfadeFrom,
+    pub elapsed: f32,
+    pub duration: f32,
+    pub easing: CrossfadeEasing,
+    pub paused: bool,
+}
+
+impl CrossfadeState {
+    #[inline]
+    pub fn alpha(&self) -> f32 {
+        if !self.duration.is_finite() || self.duration <= 0.0 {
+            return 1.0;
+        }
+        let u = if self.elapsed.is_finite() {
+            (self.elapsed / self.duration).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.easing.evaluate(u)
+    }
+}
+
+/// Preserved named bone override entry for GLB hot-reload rebinding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedBoneOverride {
+    pub name: String,
+    pub rotation: Quat,
+    pub mode: nux_model3d::BoneOverrideMode,
+    pub weight: f32,
+}
+
+/// Selector for `Scene3dWorld::crossfade_clip`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipSelector<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+
+/// Options for `Scene3dWorld::crossfade_clip`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrossfadeClipOptions {
+    pub looping: bool,
+    pub speed: f32,
+    pub start_time: f32,
+    pub easing: CrossfadeEasing,
+}
+
+impl Default for CrossfadeClipOptions {
+    fn default() -> Self {
+        Self {
+            looping: true,
+            speed: 1.0,
+            start_time: 0.0,
+            easing: CrossfadeEasing::Smoothstep,
+        }
+    }
+}
+
+/// Bone identifier accepted by `setBoneRotation`, `setBoneEuler`,
+/// `clearBoneOverride`, `boneWorldPosition`, and `boneWorldRotation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoneQuery<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+
+/// Target selector accepted by `Scene3dWorld::clear_morph_weight`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MorphClearTarget<'a> {
+    Index(usize),
+    Name(&'a str),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct EntityAnimState {
     /// `None` when no clip was ever selected (rest pose + manual bone/morph overrides).
@@ -340,10 +490,105 @@ pub struct EntityAnimState {
     pub speed: f32,
     pub looping: bool,
     pub playing: bool,
-    pub bone_overrides: Vec<(usize, Quat)>,
+    pub crossfade: Option<CrossfadeState>,
+    pub bone_overrides: Vec<nux_model3d::BoneRotationOverride>,
     /// Preserves named bone overrides so GLB hot-reloads rebind indices safely.
-    pub named_bone_overrides: Vec<(String, Quat)>,
+    pub named_bone_overrides: Vec<NamedBoneOverride>,
     pub morph_overrides: Vec<nux_model3d::MorphWeightOverride>,
+}
+
+/// Evaluates the entity's pre-override clip (or active crossfade) pose.
+pub(crate) fn evaluate_entity_clip_pose(
+    model: &nux_model3d::Model,
+    anim: &EntityAnimState,
+) -> nux_model3d::SampledPose {
+    let to_pose = pose::sample_pose(model, anim.clip_index, anim.time);
+    let Some(ref cf) = anim.crossfade else {
+        return to_pose;
+    };
+    let alpha = cf.alpha();
+    if alpha >= 1.0 {
+        return to_pose;
+    }
+    match &cf.from {
+        CrossfadeFrom::Rest => {
+            let from_pose = pose::sample_pose(model, None, 0.0);
+            pose::blend_sampled(&from_pose, &to_pose, alpha)
+        }
+        CrossfadeFrom::Clip {
+            clip_index, time, ..
+        } => {
+            let from_pose = pose::sample_pose(model, *clip_index, *time);
+            pose::blend_sampled(&from_pose, &to_pose, alpha)
+        }
+        CrossfadeFrom::Snapshot { pose: snap, .. } => pose::blend_sampled(snap, &to_pose, alpha),
+    }
+}
+
+/// Evaluates the entity's full final pose (clip/crossfade + bone & morph overrides).
+pub(crate) fn evaluate_entity_pose(
+    model: &nux_model3d::Model,
+    anim: &EntityAnimState,
+) -> pose::Pose {
+    let sampled = evaluate_entity_clip_pose(model, anim);
+    pose::apply_overrides_and_finalize(model, sampled, &anim.bone_overrides, &anim.morph_overrides)
+}
+
+/// Evaluates only local 4x4 node matrices for the entity (skipping morph channels).
+fn evaluate_entity_pose_locals(
+    model: &nux_model3d::Model,
+    anim: &EntityAnimState,
+) -> Vec<Matrix> {
+    let to_pose = pose::sample_pose_transforms(model, anim.clip_index, anim.time);
+    let sampled = match anim.crossfade.as_ref() {
+        Some(cf) if cf.alpha() < 1.0 => {
+            let alpha = cf.alpha();
+            match &cf.from {
+                CrossfadeFrom::Rest => {
+                    let from_pose = pose::sample_pose_transforms(model, None, 0.0);
+                    pose::blend_sampled(&from_pose, &to_pose, alpha)
+                }
+                CrossfadeFrom::Clip {
+                    clip_index, time, ..
+                } => {
+                    let from_pose = pose::sample_pose_transforms(model, *clip_index, *time);
+                    pose::blend_sampled(&from_pose, &to_pose, alpha)
+                }
+                CrossfadeFrom::Snapshot { pose: snap, .. } => {
+                    pose::blend_sampled(snap, &to_pose, alpha)
+                }
+            }
+        }
+        _ => to_pose,
+    };
+    pose::apply_bone_overrides_to_locals(model, sampled, &anim.bone_overrides)
+}
+
+fn advance_clip_clock(
+    time: &mut f32,
+    playing: &mut bool,
+    speed: f32,
+    looping: bool,
+    duration: f32,
+    dt: f32,
+) -> bool {
+    if duration > 1e-6 {
+        *time += dt * speed;
+        if looping {
+            *time = time.rem_euclid(duration);
+        } else if speed > 0.0 && *time >= duration {
+            *time = duration;
+            *playing = false;
+        } else if speed < 0.0 && *time <= 0.0 {
+            *time = 0.0;
+            *playing = false;
+        }
+        true
+    } else {
+        *time = 0.0;
+        *playing = false;
+        false
+    }
 }
 
 /// Single source of truth for resolving `<scene3d>` logical dimensions across
@@ -840,6 +1085,7 @@ pub struct Scene3dWorld {
     pub next_video_token: u64,
     pub live_video_tokens: SharedU64Map<u64, VideoId>,
     pub input_video_tokens: SharedStringMap<u64>,
+    pub next_crossfade_snapshot_id: u64,
 
     // Shared immutable view of registered models/shaders/images for O(1) lookup from Luau
     pub registry: Rc<RefCell<Scene3dAssetRegistry>>,
@@ -924,6 +1170,7 @@ impl Scene3dWorld {
             next_video_token: 1,
             live_video_tokens: SharedU64Map::new(),
             input_video_tokens: SharedStringMap::new(),
+            next_crossfade_snapshot_id: 1,
             registry,
         }
     }
@@ -1912,22 +2159,43 @@ impl Scene3dWorld {
                 v.to_bits()
             }
         };
-        let bone_bits: Vec<(usize, [u32; 4])> = anim
+        let crossfade = anim.crossfade.as_ref().map(|cf| {
+            let from = match &cf.from {
+                CrossfadeFrom::Rest => SpatialCrossfadeFromKey::Rest,
+                CrossfadeFrom::Clip {
+                    clip_index, time, ..
+                } => SpatialCrossfadeFromKey::Clip(*clip_index, f32_bits(*time)),
+                CrossfadeFrom::Snapshot { snapshot_id, .. } => {
+                    SpatialCrossfadeFromKey::Snapshot(*snapshot_id)
+                }
+            };
+            SpatialCrossfadeKey {
+                from,
+                alpha_bits: f32_bits(cf.alpha()),
+            }
+        });
+        let bone_overrides: Vec<(usize, [u32; 4], u8, u32)> = anim
             .bone_overrides
             .iter()
-            .map(|&(ni, q)| {
+            .map(|ov| {
+                let mode_tag = match ov.mode {
+                    nux_model3d::BoneOverrideMode::Replace => 0u8,
+                    nux_model3d::BoneOverrideMode::Additive => 1u8,
+                };
                 (
-                    ni,
+                    ov.node,
                     [
-                        f32_bits(q[0]),
-                        f32_bits(q[1]),
-                        f32_bits(q[2]),
-                        f32_bits(q[3]),
+                        f32_bits(ov.rotation[0]),
+                        f32_bits(ov.rotation[1]),
+                        f32_bits(ov.rotation[2]),
+                        f32_bits(ov.rotation[3]),
                     ],
+                    mode_tag,
+                    f32_bits(ov.weight),
                 )
             })
             .collect();
-        let morph_bits: Vec<(Option<usize>, String, u32)> = anim
+        let morph_overrides: Vec<(Option<usize>, String, u32)> = anim
             .morph_overrides
             .iter()
             .map(|m| match m {
@@ -1937,15 +2205,16 @@ impl Scene3dWorld {
                 nux_model3d::MorphWeightOverride::Named(n, w) => (None, n.clone(), f32_bits(*w)),
             })
             .collect();
-        (
+        SpatialPoseCacheKey {
             asset_id,
             normalize,
-            anim.clip_index,
-            f32_bits(anim.time),
-            bone_bits,
-            morph_bits,
-            fallback_draws.to_vec(),
-        )
+            clip_index: anim.clip_index,
+            time_bits: f32_bits(anim.time),
+            crossfade,
+            bone_overrides,
+            morph_overrides,
+            fallback_draws: fallback_draws.to_vec(),
+        }
     }
 
     pub fn entity_world_aabb(&mut self, idx: usize) -> ([f32; 3], [f32; 3]) {
@@ -2165,13 +2434,7 @@ impl Scene3dWorld {
         };
         let anim = self.anim_state[idx].as_ref()?;
         let asset = reg.models_by_id.get(&asset_id)?;
-        let p = pose::evaluate_with_morph_overrides(
-            &asset.model,
-            anim.clip_index,
-            anim.time,
-            &anim.bone_overrides,
-            &anim.morph_overrides,
-        );
+        let p = evaluate_entity_pose(&asset.model, anim);
         let worlds = asset.model.world_matrices(&p.locals);
         let has_skin = asset.baked.draws.iter().any(|d| d.skin.is_some());
         let skins: Vec<Vec<Matrix>> = if has_skin {
@@ -2507,13 +2770,7 @@ impl Scene3dWorld {
                         Self::spatial_pose_cache_key(asset_id, normalize, anim, fallback_draws);
                     if !pose_mesh_cache.contains_key(&key) {
                         let built = (|| {
-                            let p = pose::evaluate_with_morph_overrides(
-                                &asset.model,
-                                anim.clip_index,
-                                anim.time,
-                                &anim.bone_overrides,
-                                &anim.morph_overrides,
-                            );
+                            let p = evaluate_entity_pose(&asset.model, anim);
                             let worlds = asset.model.world_matrices(&p.locals);
                             let has_skin = asset.baked.draws.iter().any(|d| d.skin.is_some());
                             let skins: Vec<Vec<Matrix>> = if has_skin {
@@ -2844,27 +3101,396 @@ impl Scene3dWorld {
         out
     }
 
+    /// Smoothly crossfades an entity from its current clip/blended pose (or rest
+    /// pose) into `selector` over `duration` seconds. Non-positive or non-finite
+    /// `duration` behaves identically to an immediate `playClip`.
+    pub fn crossfade_clip(
+        &mut self,
+        handle: Entity3dHandle,
+        selector: ClipSelector<'_>,
+        duration: f32,
+        opts: CrossfadeClipOptions,
+    ) {
+        if !self.entity_alive(handle) {
+            return;
+        }
+        let i = handle.slot as usize;
+        let speed = if opts.speed.is_finite() {
+            opts.speed
+        } else {
+            1.0
+        };
+        let start_time = if opts.start_time.is_finite() {
+            opts.start_time.max(0.0)
+        } else {
+            0.0
+        };
+        let (clip_index, clip_name, snapshot_pose) = match self.source[i] {
+            EntityGeometrySource::Model { asset_id, .. } => {
+                let reg = self.registry.borrow();
+                if let Some(asset) = reg.models_by_id.get(&asset_id) {
+                    let (ci, cname) = match selector {
+                        ClipSelector::Name(name) => (
+                            resolve_model_clip_index(&asset.model, name),
+                            name.to_owned(),
+                        ),
+                        ClipSelector::Index(idx) => {
+                            let ci = (idx < asset.model.animations.len()).then_some(idx);
+                            let cname = ci
+                                .map(|c| {
+                                    asset.model.animations[c]
+                                        .name
+                                        .clone()
+                                        .unwrap_or_else(|| format!("clip_{c}"))
+                                })
+                                .unwrap_or_default();
+                            (ci, cname)
+                        }
+                    };
+                    let snap = if duration.is_finite()
+                        && duration > 0.0
+                        && ci.is_some()
+                        && let Some(prev) = self.anim_state[i].as_ref()
+                        && prev.crossfade.is_some()
+                    {
+                        Some(evaluate_entity_clip_pose(&asset.model, prev))
+                    } else {
+                        None
+                    };
+                    (ci, cname, snap)
+                } else {
+                    (
+                        None,
+                        match selector {
+                            ClipSelector::Name(name) => name.to_owned(),
+                            ClipSelector::Index(_) => String::new(),
+                        },
+                        None,
+                    )
+                }
+            }
+            _ => (
+                None,
+                match selector {
+                    ClipSelector::Name(name) => name.to_owned(),
+                    ClipSelector::Index(_) => String::new(),
+                },
+                None,
+            ),
+        };
+
+        if !duration.is_finite() || duration <= 0.0 || clip_index.is_none() {
+            let existing = self.anim_state[i].get_or_insert_with(EntityAnimState::default);
+            existing.clip_name = Some(clip_name);
+            existing.clip_index = clip_index;
+            existing.time = start_time;
+            existing.speed = speed;
+            existing.looping = opts.looping;
+            existing.playing = clip_index.is_some();
+            existing.crossfade = None;
+            self.dirty_world[i] = true;
+            self.anim_bounds_dirty[i] = true;
+            self.dirty_transforms = true;
+            self.dirty_render = true;
+            return;
+        }
+
+        let from = if let Some(pose_snap) = snapshot_pose {
+            let snapshot_id = self.next_crossfade_snapshot_id.max(1);
+            self.next_crossfade_snapshot_id = snapshot_id.wrapping_add(1).max(1);
+            CrossfadeFrom::Snapshot {
+                snapshot_id,
+                pose: pose_snap,
+            }
+        } else if let Some(prev) = self.anim_state[i].as_ref()
+            && prev.clip_index.is_some()
+        {
+            CrossfadeFrom::Clip {
+                clip_name: prev.clip_name.clone(),
+                clip_index: prev.clip_index,
+                time: prev.time,
+                speed: prev.speed,
+                looping: prev.looping,
+                playing: prev.playing,
+            }
+        } else {
+            CrossfadeFrom::Rest
+        };
+
+        let existing = self.anim_state[i].get_or_insert_with(EntityAnimState::default);
+        existing.clip_name = Some(clip_name);
+        existing.clip_index = clip_index;
+        existing.time = start_time;
+        existing.speed = speed;
+        existing.looping = opts.looping;
+        existing.playing = true;
+        existing.crossfade = Some(CrossfadeState {
+            from,
+            elapsed: 0.0,
+            duration,
+            easing: opts.easing,
+            paused: false,
+        });
+        self.dirty_world[i] = true;
+        self.anim_bounds_dirty[i] = true;
+        self.dirty_transforms = true;
+        self.dirty_render = true;
+    }
+
+    /// Sets a local bone rotation override (either absolute replacement or
+    /// weighted additive delta layered on top of the active clip pose).
+    pub fn set_bone_override(
+        &mut self,
+        handle: Entity3dHandle,
+        bone: BoneQuery<'_>,
+        rotation: Quat,
+        mode: nux_model3d::BoneOverrideMode,
+        weight: f32,
+    ) {
+        if !self.entity_alive(handle) || !weight.is_finite() {
+            return;
+        }
+        let Some(norm_rot) = quat::try_normalize(rotation) else {
+            return;
+        };
+        let clamped_weight = weight.clamp(0.0, 1.0);
+        let i = handle.slot as usize;
+        let resolved = match self.source[i] {
+            EntityGeometrySource::Model { asset_id, .. } => {
+                let reg = self.registry.borrow();
+                reg.models_by_id.get(&asset_id).and_then(|a| {
+                    let ni = match bone {
+                        BoneQuery::Name(name) => a.model.find_bone_node_by_name(name)?,
+                        BoneQuery::Index(idx) => a.model.joint_node_at(idx)?,
+                    };
+                    let resolved_name = match bone {
+                        BoneQuery::Name(name) => Some(name.to_owned()),
+                        BoneQuery::Index(_) => a
+                            .model
+                            .nodes
+                            .get(ni)
+                            .and_then(|n| n.name.as_deref())
+                            .filter(|name| a.model.find_bone_node_by_name(name) == Some(ni))
+                            .map(str::to_owned),
+                    };
+                    Some((ni, resolved_name))
+                })
+            }
+            _ => None,
+        };
+        let Some((ni, resolved_name)) = resolved else {
+            return;
+        };
+        let ov = nux_model3d::BoneRotationOverride {
+            node: ni,
+            rotation: norm_rot,
+            mode,
+            weight: clamped_weight,
+        };
+        let anim = self.anim_state[i].get_or_insert_with(EntityAnimState::default);
+        if let Some(slot) = anim.bone_overrides.iter_mut().find(|o| o.node == ni) {
+            *slot = ov;
+        } else {
+            anim.bone_overrides.push(ov);
+        }
+        if let Some(bname) = resolved_name {
+            let named = NamedBoneOverride {
+                name: bname.clone(),
+                rotation: norm_rot,
+                mode,
+                weight: clamped_weight,
+            };
+            if let Some(slot) = anim
+                .named_bone_overrides
+                .iter_mut()
+                .find(|entry| entry.name == bname)
+            {
+                *slot = named;
+            } else {
+                anim.named_bone_overrides.push(named);
+            }
+        }
+        self.dirty_world[i] = true;
+        self.anim_bounds_dirty[i] = true;
+        self.dirty_transforms = true;
+        self.dirty_render = true;
+    }
+
+    /// Clears a single bone override (absolute or additive) or all bone overrides
+    /// when `bone` is `None`.
+    pub fn clear_bone_override(&mut self, handle: Entity3dHandle, bone: Option<BoneQuery<'_>>) {
+        if !self.entity_alive(handle) {
+            return;
+        }
+        let i = handle.slot as usize;
+        let Some(bone_query) = bone else {
+            if let Some(anim) = self.anim_state[i].as_mut() {
+                anim.bone_overrides.clear();
+                anim.named_bone_overrides.clear();
+                self.dirty_world[i] = true;
+                self.anim_bounds_dirty[i] = true;
+                self.dirty_transforms = true;
+                self.dirty_render = true;
+            }
+            return;
+        };
+        let resolved = match self.source[i] {
+            EntityGeometrySource::Model { asset_id, .. } => {
+                let reg = self.registry.borrow();
+                reg.models_by_id.get(&asset_id).map(|a| {
+                    let ni = match bone_query {
+                        BoneQuery::Name(name) => a.model.find_bone_node_by_name(name),
+                        BoneQuery::Index(idx) => a.model.joint_node_at(idx),
+                    };
+                    let bname = match bone_query {
+                        BoneQuery::Name(name) => Some(name.to_owned()),
+                        BoneQuery::Index(_) => {
+                            ni.and_then(|idx| a.model.nodes.get(idx).and_then(|n| n.name.clone()))
+                        }
+                    };
+                    (ni, bname)
+                })
+            }
+            _ => None,
+        };
+        if let Some(anim) = self.anim_state[i].as_mut() {
+            if let Some((ni_opt, name_opt)) = resolved {
+                if let Some(name) = name_opt.as_deref() {
+                    anim.named_bone_overrides.retain(|entry| entry.name != name);
+                }
+                if let Some(ni) = ni_opt {
+                    anim.bone_overrides.retain(|o| o.node != ni);
+                }
+            } else if let BoneQuery::Name(name) = bone_query {
+                anim.named_bone_overrides.retain(|entry| entry.name != name);
+            }
+            self.dirty_world[i] = true;
+            self.anim_bounds_dirty[i] = true;
+            self.dirty_transforms = true;
+            self.dirty_render = true;
+        }
+    }
+
+    /// Clears a single morph target override (0-based index or name) or all morph
+    /// overrides when `target` is `None`.
+    pub fn clear_morph_weight(
+        &mut self,
+        handle: Entity3dHandle,
+        target: Option<MorphClearTarget<'_>>,
+    ) {
+        if !self.entity_alive(handle) {
+            return;
+        }
+        let i = handle.slot as usize;
+        let Some(anim) = self.anim_state[i].as_mut() else {
+            return;
+        };
+        match target {
+            None => anim.morph_overrides.clear(),
+            Some(MorphClearTarget::Index(idx)) => {
+                anim.morph_overrides.retain(
+                    |ov| !matches!(ov, nux_model3d::MorphWeightOverride::Index(k, _) if *k == idx),
+                );
+            }
+            Some(MorphClearTarget::Name(name)) => {
+                anim.morph_overrides.retain(
+                    |ov| !matches!(ov, nux_model3d::MorphWeightOverride::Named(n, _) if n == name),
+                );
+            }
+        }
+        self.dirty_world[i] = true;
+        self.anim_bounds_dirty[i] = true;
+        self.dirty_transforms = true;
+        self.dirty_render = true;
+    }
+
+    /// Evaluates the up-to-date world-space `(position, rotation)` of `bone` on
+    /// `handle`, composing entity hierarchy world transform, optional model
+    /// normalization matrix, and the bone's evaluated model-space global matrix
+    /// (including active clip/crossfade + absolute/additive bone overrides).
+    /// Returns `None` if the entity is dead, has no model/skeleton, or the bone
+    /// does not exist.
+    pub fn bone_world_transform(
+        &mut self,
+        handle: Entity3dHandle,
+        bone: BoneQuery<'_>,
+    ) -> Option<([f32; 3], Quat)> {
+        if !self.entity_alive(handle) {
+            return None;
+        }
+        self.update_world_transforms();
+        let i = handle.slot as usize;
+        let EntityGeometrySource::Model {
+            asset_id,
+            normalize,
+        } = self.source[i]
+        else {
+            return None;
+        };
+        let reg = self.registry.borrow();
+        let asset = reg.models_by_id.get(&asset_id)?;
+        let node_idx = match bone {
+            BoneQuery::Name(name) => asset.model.find_bone_node_by_name(name)?,
+            BoneQuery::Index(idx) => asset.model.joint_node_at(idx)?,
+        };
+        let locals = match self.anim_state[i].as_ref() {
+            Some(anim) => evaluate_entity_pose_locals(&asset.model, anim),
+            None => asset.model.rest_locals(),
+        };
+        let mut chain = Vec::with_capacity(16);
+        let mut cur = Some(node_idx);
+        while let Some(ni) = cur {
+            if chain.len() >= asset.model.nodes.len() {
+                break;
+            }
+            chain.push(ni);
+            cur = asset.model.nodes.get(ni).and_then(|n| n.parent);
+        }
+        let mut bone_model_world = model_math::IDENTITY;
+        for &ni in chain.iter().rev() {
+            let local = locals.get(ni).copied().unwrap_or(model_math::IDENTITY);
+            bone_model_world = model_math::multiply(&bone_model_world, &local);
+        }
+        let entity_world = self.world_matrix[i];
+        let base_world = if normalize {
+            model_math::multiply(&entity_world, &asset.baked.normalization_matrix())
+        } else {
+            entity_world
+        };
+        let bone_world = model_math::multiply(&base_world, &bone_model_world);
+        let pos = [bone_world[12], bone_world[13], bone_world[14]];
+        if !pos.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let rot = quat::from_matrix(&bone_world);
+        Some((pos, rot))
+    }
+
     pub fn has_playing_clips(&self) -> bool {
         let reg = self.registry.borrow();
         for i in 0..self.alive.len() {
             if self.alive[i]
                 && self.visible[i]
                 && let Some(anim) = self.anim_state[i].as_ref()
-                && anim.playing
-                && anim.speed.is_finite()
-                && anim.speed != 0.0
+                && let EntityGeometrySource::Model { asset_id, .. } = self.source[i]
+                && let Some(asset) = reg.models_by_id.get(&asset_id)
             {
-                let duration = match self.source[i] {
-                    EntityGeometrySource::Model { asset_id, .. } => reg
-                        .models_by_id
-                        .get(&asset_id)
-                        .and_then(|a| anim.clip_index.and_then(|ci| a.model.animations.get(ci)))
-                        .map(|c| c.duration)
-                        .unwrap_or(0.0),
-                    _ => 0.0,
-                };
-                if duration > 1e-6 {
+                if anim
+                    .crossfade
+                    .as_ref()
+                    .is_some_and(|cf| !cf.paused && cf.duration.is_finite() && cf.duration > 0.0)
+                {
                     return true;
+                }
+                if anim.playing && anim.speed.is_finite() && anim.speed != 0.0 {
+                    let duration = anim
+                        .clip_index
+                        .and_then(|ci| asset.model.animations.get(ci))
+                        .map(|c| c.duration)
+                        .unwrap_or(0.0);
+                    if duration > 1e-6 {
+                        return true;
+                    }
                 }
             }
         }
@@ -2984,34 +3610,70 @@ impl Scene3dWorld {
             let Some(anim) = self.anim_state[i].as_mut() else {
                 continue;
             };
-            if !anim.playing || !anim.speed.is_finite() || anim.speed == 0.0 {
+            let EntityGeometrySource::Model { asset_id, .. } = self.source[i] else {
                 continue;
-            }
-            let duration = match self.source[i] {
-                EntityGeometrySource::Model { asset_id, .. } => reg
-                    .models_by_id
-                    .get(&asset_id)
-                    .and_then(|a| anim.clip_index.and_then(|ci| a.model.animations.get(ci)))
-                    .map(|c| c.duration)
-                    .unwrap_or(0.0),
-                _ => 0.0,
             };
-            if duration > 1e-6 {
-                anim.time += dt * anim.speed;
-                if anim.looping {
-                    anim.time = anim.time.rem_euclid(duration);
-                } else if anim.speed > 0.0 && anim.time >= duration {
-                    anim.time = duration;
-                    anim.playing = false;
-                } else if anim.speed < 0.0 && anim.time <= 0.0 {
-                    anim.time = 0.0;
-                    anim.playing = false;
+            let Some(asset) = reg.models_by_id.get(&asset_id) else {
+                continue;
+            };
+            let mut entity_changed = false;
+
+            if anim.playing && anim.speed.is_finite() && anim.speed != 0.0 {
+                let duration = anim
+                    .clip_index
+                    .and_then(|ci| asset.model.animations.get(ci))
+                    .map(|c| c.duration)
+                    .unwrap_or(0.0);
+                if advance_clip_clock(
+                    &mut anim.time,
+                    &mut anim.playing,
+                    anim.speed,
+                    anim.looping,
+                    duration,
+                    dt,
+                ) {
+                    entity_changed = true;
                 }
+            }
+
+            let mut finish_crossfade = false;
+            if let Some(cf) = anim.crossfade.as_mut()
+                && !cf.paused
+            {
+                cf.elapsed += dt;
+                if !cf.duration.is_finite() || cf.duration <= 0.0 || cf.elapsed >= cf.duration {
+                    finish_crossfade = true;
+                    entity_changed = true;
+                } else {
+                    if let CrossfadeFrom::Clip {
+                        clip_index,
+                        time,
+                        speed,
+                        looping,
+                        playing,
+                        ..
+                    } = &mut cf.from
+                        && *playing
+                        && speed.is_finite()
+                        && *speed != 0.0
+                    {
+                        let from_dur = clip_index
+                            .and_then(|ci| asset.model.animations.get(ci))
+                            .map(|c| c.duration)
+                            .unwrap_or(0.0);
+                        let _ = advance_clip_clock(time, playing, *speed, *looping, from_dur, dt);
+                    }
+                    entity_changed = true;
+                }
+            }
+            if finish_crossfade {
+                anim.crossfade = None;
+            }
+
+            if entity_changed {
                 self.dirty_world[i] = true;
+                self.anim_bounds_dirty[i] = true;
                 any = true;
-            } else {
-                anim.time = 0.0;
-                anim.playing = false;
             }
         }
         if any {
@@ -3880,6 +4542,7 @@ impl Scene3dTable {
                         anim.clip_index = None;
                         anim.playing = false;
                         anim.time = 0.0;
+                        anim.crossfade = None;
                         anim.bone_overrides.clear();
                     }
                 }
@@ -4061,9 +4724,22 @@ impl Scene3dTable {
             .map(|c| (c.name.clone(), c.duration))
             .collect();
         let mut new_node_indices: CompactStringHashMap<usize> = CompactStringHashMap::new();
+        // Match `Model::find_bone_node_by_name`: prefer skin joint nodes first,
+        // then fall back to remaining named nodes in encounter order.
+        for skin in &asset.model.skins {
+            for &joint_idx in &skin.joints {
+                if let Some(ref bname) = asset
+                    .model
+                    .nodes
+                    .get(joint_idx)
+                    .and_then(|n| n.name.as_ref())
+                {
+                    let _ = new_node_indices.get_or_insert_with((*bname).clone(), || joint_idx);
+                }
+            }
+        }
         for (ni, n) in asset.model.nodes.iter().enumerate() {
             if let Some(ref bname) = n.name {
-                // Match `Model::find_node_by_name` first-match semantics for duplicate names.
                 let _ = new_node_indices.get_or_insert_with(bname.clone(), || ni);
             }
         }
@@ -4154,12 +4830,50 @@ impl Scene3dTable {
                             anim.playing = false;
                             anim.time = 0.0;
                         }
+                        if let Some(cf) = anim.crossfade.as_mut() {
+                            if resolved.is_none() {
+                                anim.crossfade = None;
+                            } else {
+                                match &mut cf.from {
+                                    CrossfadeFrom::Rest => {}
+                                    CrossfadeFrom::Snapshot { .. } => {
+                                        anim.crossfade = None;
+                                    }
+                                    CrossfadeFrom::Clip {
+                                        clip_name,
+                                        clip_index,
+                                        time,
+                                        ..
+                                    } => {
+                                        let from_res = clip_name.as_deref().and_then(|cname| {
+                                            resolve_model_clip_index(&new_model, cname)
+                                        });
+                                        if let Some(fci) = from_res {
+                                            *clip_index = Some(fci);
+                                            let fdur = new_anims[fci].1;
+                                            *time = if fdur > 1e-6 {
+                                                time.clamp(0.0, fdur)
+                                            } else {
+                                                0.0
+                                            };
+                                        } else {
+                                            anim.crossfade = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         anim.bone_overrides.clear();
                         let mut kept_named = Vec::with_capacity(anim.named_bone_overrides.len());
-                        for (bname, q) in std::mem::take(&mut anim.named_bone_overrides) {
-                            if let Some(&new_idx) = new_node_indices.get(&bname) {
-                                anim.bone_overrides.push((new_idx, q));
-                                kept_named.push((bname, q));
+                        for entry in std::mem::take(&mut anim.named_bone_overrides) {
+                            if let Some(&new_idx) = new_node_indices.get(&entry.name) {
+                                anim.bone_overrides.push(nux_model3d::BoneRotationOverride {
+                                    node: new_idx,
+                                    rotation: entry.rotation,
+                                    mode: entry.mode,
+                                    weight: entry.weight,
+                                });
+                                kept_named.push(entry);
                             }
                         }
                         anim.named_bone_overrides = kept_named;
@@ -7550,13 +8264,7 @@ impl Scene3dTable {
                     // skin palettes are prepared lazily ONLY for skins referenced by
                     // rendered primitives so unused skins and over-budget frames stay bounded.
                     let evaluated = w.anim_state[i].as_ref().map(|anim| {
-                        let p = pose::evaluate_with_morph_overrides(
-                            &asset.model,
-                            anim.clip_index,
-                            anim.time,
-                            &anim.bone_overrides,
-                            &anim.morph_overrides,
-                        );
+                        let p = evaluate_entity_pose(&asset.model, anim);
                         let worlds = asset.model.world_matrices(&p.locals);
                         (worlds, p.weights)
                     });
@@ -15486,7 +16194,7 @@ mod tests {
             // unskinned bind verts [0..1, 0..1, 0] rotate to [10, 0..1, -1..0],
             // whereas double-skinned baked verts [10..11, 0..1, 0] would land at Z=[-11..-10]!
             w.anim_state[slot] = Some(EntityAnimState {
-                bone_overrides: vec![(
+                bone_overrides: vec![nux_model3d::BoneRotationOverride::replace(
                     1usize,
                     nux_model3d::quat::from_axis_angle(
                         [0.0, 1.0, 0.0],
@@ -16085,7 +16793,7 @@ mod tests {
                 world.local_pos[slot] = [0.0, 0.0, -(idx as f32) * 2.0];
                 world.collider[slot] = ColliderKind::Mesh;
                 world.anim_state[slot] = Some(EntityAnimState {
-                    bone_overrides: vec![(
+                    bone_overrides: vec![nux_model3d::BoneRotationOverride::replace(
                         1usize,
                         nux_model3d::quat::from_axis_angle([0.0, 0.0, 1.0], angle),
                     )],
@@ -18484,5 +19192,551 @@ end
             "teardown Stop for dropped active owner must survive driver fault: {:?}",
             after_fault.haptic_commands
         );
+    }
+
+    /// Builds a rigged + multi-clip + named-morph-target GLB fixture for mascot engine tests:
+    /// - Node 0: skinned + morphed triangle (`Blink`, `Smile`)
+    /// - Node 1: `Root` joint at `(0, 1, 0)`, child `[2]`
+    /// - Node 2: `Head` joint at `(0, 2, 0)` (model-space rest `(0, 3, 0)`)
+    /// - Clips (duration 1.0s each):
+    ///   - 0 `"Idle"`: Head T=(0,2,0), R=IDENTITY, S=(1,1,1), morphs=[0.0, 0.2]
+    ///   - 1 `"Wave"`: Head T=(0,4,0), R=-quat(Y,+90deg) (negated!), S=(3,3,3), morphs=[0.8, 1.0]
+    ///   - 2 `"Jump"`: Head T=(2,6,0), R=quat(X,+90deg), S=(1,5,1), morphs=[0.4, 0.0]
+    fn build_rigged_morphed_mascot_glb() -> Vec<u8> {
+        use std::f32::consts::FRAC_PI_2;
+
+        let mut bin = Vec::new();
+        let mut bvs = Vec::new();
+        let mut accs = Vec::new();
+        fn push_f32s(
+            bin: &mut Vec<u8>,
+            bvs: &mut Vec<String>,
+            accs: &mut Vec<String>,
+            vals: &[f32],
+            acc_type: &str,
+            count: usize,
+        ) -> usize {
+            while bin.len() % 4 != 0 {
+                bin.push(0);
+            }
+            let off = bin.len();
+            for &v in vals {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+            let len = bin.len() - off;
+            let bv_idx = bvs.len();
+            bvs.push(format!(
+                r#"{{"buffer":0,"byteOffset":{off},"byteLength":{len}}}"#
+            ));
+            let acc_idx = accs.len();
+            accs.push(format!(
+                r#"{{"bufferView":{bv_idx},"componentType":5126,"count":{count},"type":"{acc_type}"}}"#
+            ));
+            acc_idx
+        }
+
+        // 0: POSITION (3 verts)
+        let pos_acc = push_f32s(
+            &mut bin,
+            &mut bvs,
+            &mut accs,
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            "VEC3",
+            3,
+        );
+        // 1: JOINTS_0 (u8x4 * 3 -> joint 1 = Head)
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let j_off = bin.len();
+        bin.extend_from_slice(&[1u8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        let j_bv = bvs.len();
+        bvs.push(format!(
+            r#"{{"buffer":0,"byteOffset":{j_off},"byteLength":12}}"#
+        ));
+        let joints_acc = accs.len();
+        accs.push(format!(
+            r#"{{"bufferView":{j_bv},"componentType":5121,"count":3,"type":"VEC4"}}"#
+        ));
+        // 2: WEIGHTS_0
+        let weights_acc = push_f32s(
+            &mut bin,
+            &mut bvs,
+            &mut accs,
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            "VEC4",
+            3,
+        );
+        // 3: inverseBindMatrices (2 identity MAT4s)
+        let mut ibms = Vec::with_capacity(32);
+        ibms.extend_from_slice(&model_math::IDENTITY);
+        ibms.extend_from_slice(&model_math::IDENTITY);
+        let ibm_acc = push_f32s(&mut bin, &mut bvs, &mut accs, &ibms, "MAT4", 2);
+        // 4, 5: morph target position deltas ("Blink", "Smile")
+        let morph0_acc = push_f32s(
+            &mut bin,
+            &mut bvs,
+            &mut accs,
+            &[0.0, 0.1, 0.0, 0.0, 0.1, 0.0, 0.0, 0.1, 0.0],
+            "VEC3",
+            3,
+        );
+        let morph1_acc = push_f32s(
+            &mut bin,
+            &mut bvs,
+            &mut accs,
+            &[0.0, 0.2, 0.0, 0.0, 0.2, 0.0, 0.0, 0.2, 0.0],
+            "VEC3",
+            3,
+        );
+
+        // Shared 2-keyframe time accessor [0.0, 1.0]
+        let time_acc = push_f32s(&mut bin, &mut bvs, &mut accs, &[0.0, 1.0], "SCALAR", 2);
+
+        let q_id = quat::IDENTITY;
+        let q_y90 = quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2);
+        // Explicitly negated quaternion for Wave to test shortest-path slerp!
+        let q_y90_neg = [-q_y90[0], -q_y90[1], -q_y90[2], -q_y90[3]];
+        let q_x90 = quat::from_axis_angle([1.0, 0.0, 0.0], FRAC_PI_2);
+
+        let mut make_clip = |name: &str,
+                             t: [f32; 3],
+                             r: [f32; 4],
+                             s: [f32; 3],
+                             w: [f32; 2]|
+         -> String {
+            let t_acc = push_f32s(
+                &mut bin,
+                &mut bvs,
+                &mut accs,
+                &[t[0], t[1], t[2], t[0], t[1], t[2]],
+                "VEC3",
+                2,
+            );
+            let r_acc = push_f32s(
+                &mut bin,
+                &mut bvs,
+                &mut accs,
+                &[r[0], r[1], r[2], r[3], r[0], r[1], r[2], r[3]],
+                "VEC4",
+                2,
+            );
+            let s_acc = push_f32s(
+                &mut bin,
+                &mut bvs,
+                &mut accs,
+                &[s[0], s[1], s[2], s[0], s[1], s[2]],
+                "VEC3",
+                2,
+            );
+            let w_acc = push_f32s(
+                &mut bin,
+                &mut bvs,
+                &mut accs,
+                &[w[0], w[1], w[0], w[1]],
+                "SCALAR",
+                4,
+            );
+            format!(
+                r#"{{"name":"{name}","samplers":[{{"input":{time_acc},"output":{t_acc},"interpolation":"LINEAR"}},{{"input":{time_acc},"output":{r_acc},"interpolation":"LINEAR"}},{{"input":{time_acc},"output":{s_acc},"interpolation":"LINEAR"}},{{"input":{time_acc},"output":{w_acc},"interpolation":"LINEAR"}}],"channels":[{{"sampler":0,"target":{{"node":2,"path":"translation"}}}},{{"sampler":1,"target":{{"node":2,"path":"rotation"}}}},{{"sampler":2,"target":{{"node":2,"path":"scale"}}}},{{"sampler":3,"target":{{"node":0,"path":"weights"}}}}]}}"#
+            )
+        };
+        let clip_idle = make_clip("Idle", [0.0, 2.0, 0.0], q_id, [1.0, 1.0, 1.0], [0.0, 0.2]);
+        let clip_wave = make_clip(
+            "Wave",
+            [0.0, 4.0, 0.0],
+            q_y90_neg,
+            [3.0, 3.0, 3.0],
+            [0.8, 1.0],
+        );
+        let clip_jump = make_clip("Jump", [2.0, 6.0, 0.0], q_x90, [1.0, 5.0, 1.0], [0.4, 0.0]);
+
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}],"meshes":[{{"extras":{{"targetNames":["Blink","Smile"]}},"weights":[0.0,0.0],"primitives":[{{"attributes":{{"POSITION":{pos_acc},"JOINTS_0":{joints_acc},"WEIGHTS_0":{weights_acc}}},"targets":[{{"POSITION":{morph0_acc}}},{{"POSITION":{morph1_acc}}}]}}]}}],"skins":[{{"joints":[1,2],"inverseBindMatrices":{ibm_acc}}}],"nodes":[{{"name":"BodyMesh","mesh":0,"skin":0}},{{"name":"Root","translation":[0,1,0],"children":[2]}},{{"name":"Head","translation":[0,2,0]}}],"animations":[{clip_idle},{clip_wave},{clip_jump}],"scenes":[{{"nodes":[0,1]}}],"scene":0}}"#,
+            bin.len(),
+            bvs.join(","),
+            accs.join(","),
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn mascot_crossfade_additive_bones_bone_sockets_and_morph_clear_rust_unit() {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+        use crate::scene::Scene;
+
+        let glb = build_rigged_morphed_mascot_glb();
+        let mut scene = Scene::with_size(320.0, 320.0);
+        scene
+            .register_model3d_asset(7, "mascot.glb", &glb)
+            .expect("register mascot glb");
+        let reg = Rc::clone(&scene.scene3d.registry);
+        let mut w = Scene3dWorld::new(NodeIdx::ROOT, Rc::clone(&reg), Rc::new(Cell::new(1)));
+        let e = w
+            .spawn_entity(EntityGeometrySource::Model {
+                asset_id: 7,
+                normalize: false,
+            })
+            .expect("spawn mascot");
+        let slot = e.slot as usize;
+
+        // 1. Crossfade Idle -> Wave over 0.4s: midpoint (0.2s) blends T, shortest-path R, S, morphs.
+        w.crossfade_clip(e, ClipSelector::Name("Idle"), 0.0, CrossfadeClipOptions::default());
+        assert!(w.anim_state[slot].as_ref().unwrap().crossfade.is_none());
+        assert_eq!(w.anim_state[slot].as_ref().unwrap().clip_index, Some(0));
+
+        w.crossfade_clip(e, ClipSelector::Index(1), 0.4, CrossfadeClipOptions::default());
+        assert!(w.has_playing_clips());
+        assert!(w.advance_clips(0.2));
+        {
+            let r = reg.borrow();
+            let model = &r.models_by_id.get(&7).unwrap().model;
+            let anim = w.anim_state[slot].as_ref().unwrap();
+            assert!(anim.crossfade.is_some());
+            let sampled = evaluate_entity_clip_pose(model, anim);
+            let head = sampled.parts[2].expect("head TRS");
+            assert!((head.translation[1] - 3.0).abs() < 1e-4, "{:?}", head.translation);
+            assert!((head.scale[0] - 2.0).abs() < 1e-4, "{:?}", head.scale);
+            // Shortest-path slerp midpoint between IDENTITY and -quat(Y, +90deg) is +45deg Y.
+            let expected_rot = quat::to_matrix(quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_4));
+            let actual_rot = quat::to_matrix(head.rotation);
+            for k in 0..16 {
+                assert!(
+                    (actual_rot[k] - expected_rot[k]).abs() < 1e-4,
+                    "crossfade midpoint rotation mismatch at {k}: {actual_rot:?} vs {expected_rot:?}"
+                );
+            }
+            assert!((sampled.weights[0][0] - 0.4).abs() < 1e-4);
+            assert!((sampled.weights[0][1] - 0.6).abs() < 1e-4);
+        }
+
+        // 2. Interrupt crossfade mid-flight into "Jump" over 0.4s -> ZERO snap at elapsed=0!
+        let pre_interrupt_pose = {
+            let r = reg.borrow();
+            let model = &r.models_by_id.get(&7).unwrap().model;
+            evaluate_entity_clip_pose(model, w.anim_state[slot].as_ref().unwrap())
+        };
+        w.crossfade_clip(e, ClipSelector::Name("Jump"), 0.4, CrossfadeClipOptions::default());
+        {
+            let r = reg.borrow();
+            let model = &r.models_by_id.get(&7).unwrap().model;
+            let at_zero = evaluate_entity_clip_pose(model, w.anim_state[slot].as_ref().unwrap());
+            let p0 = pre_interrupt_pose.parts[2].unwrap();
+            let p1 = at_zero.parts[2].unwrap();
+            for c in 0..3 {
+                assert!((p0.translation[c] - p1.translation[c]).abs() < 1e-5);
+                assert!((p0.scale[c] - p1.scale[c]).abs() < 1e-5);
+            }
+            assert!((at_zero.weights[0][0] - pre_interrupt_pose.weights[0][0]).abs() < 1e-5);
+            assert!((at_zero.weights[0][1] - pre_interrupt_pose.weights[0][1]).abs() < 1e-5);
+        }
+        // Midpoint of Snapshot -> Jump (0.2s): T=(1.0, 4.5, 0), S=(1.5, 3.5, 1.0), weights=[0.4, 0.3].
+        assert!(w.advance_clips(0.2));
+        {
+            let r = reg.borrow();
+            let model = &r.models_by_id.get(&7).unwrap().model;
+            let mid2 = evaluate_entity_clip_pose(model, w.anim_state[slot].as_ref().unwrap());
+            let head = mid2.parts[2].unwrap();
+            assert!((head.translation[0] - 1.0).abs() < 1e-4);
+            assert!((head.translation[1] - 4.5).abs() < 1e-4);
+            assert!((head.scale[0] - 1.5).abs() < 1e-4);
+            assert!((head.scale[1] - 3.5).abs() < 1e-4);
+            assert!(head.rotation.iter().all(|v| v.is_finite()));
+            assert!((mid2.weights[0][0] - 0.4).abs() < 1e-4);
+            assert!((mid2.weights[0][1] - 0.3).abs() < 1e-4);
+        }
+        // Complete crossfade -> crossfade drops cleanly (`None`), hands off to "Jump".
+        assert!(w.advance_clips(0.25));
+        assert!(w.anim_state[slot].as_ref().unwrap().crossfade.is_none());
+        assert_eq!(w.anim_state[slot].as_ref().unwrap().clip_index, Some(2));
+
+        // Non-positive / NaN duration switches immediately with no crossfade.
+        w.crossfade_clip(e, ClipSelector::Name("Wave"), f32::NAN, CrossfadeClipOptions::default());
+        assert!(w.anim_state[slot].as_ref().unwrap().crossfade.is_none());
+        assert_eq!(w.anim_state[slot].as_ref().unwrap().clip_index, Some(1));
+
+        // 3. Additive bone overrides + Bone world transform getters (with parent + entity transforms).
+        let parent = w.spawn_entity(EntityGeometrySource::Empty).expect("parent");
+        w.local_pos[parent.slot as usize] = [10.0, 0.0, 0.0];
+        w.local_rot[parent.slot as usize] = quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2);
+        w.dirty_world[parent.slot as usize] = true;
+        w.set_entity_parent(e, Some(parent)).expect("set parent");
+        w.local_pos[slot] = [0.0, 0.0, 2.0];
+        w.local_scale[slot] = [2.0, 2.0, 2.0];
+        w.dirty_world[slot] = true;
+        w.dirty_transforms = true;
+
+        // Wave places Head at model-space (0, 1 + 4, 0) = (0, 5, 0) with R_y(+90deg).
+        // Entity local scale 2 -> (0, 10, 0), + local pos (0, 0, 2) -> (0, 10, 2).
+        // Parent rotates +90deg around Y: (x,y,z)->(z,y,-x) => (2, 10, 0) + (10, 0, 0) = (12, 10, 0)!
+        // Total rotation = parent R_y(90) * Head R_y(90) = R_y(180deg).
+        let delta_pitch = quat::from_axis_angle([1.0, 0.0, 0.0], FRAC_PI_2);
+        w.set_bone_override(
+            e,
+            BoneQuery::Name("Head"),
+            delta_pitch,
+            nux_model3d::BoneOverrideMode::Additive,
+            0.5,
+        );
+        let (bpos, brot) = w
+            .bone_world_transform(e, BoneQuery::Name("Head"))
+            .expect("bone world transform");
+        assert!((bpos[0] - 12.0).abs() < 1e-4, "{bpos:?}");
+        assert!((bpos[1] - 10.0).abs() < 1e-4, "{bpos:?}");
+        assert!((bpos[2] - 0.0).abs() < 1e-4, "{bpos:?}");
+        let expected_wrot = quat::mul(
+            quat::from_axis_angle([0.0, 1.0, 0.0], std::f32::consts::PI),
+            quat::from_axis_angle([1.0, 0.0, 0.0], FRAC_PI_4),
+        );
+        let wm_actual = quat::to_matrix(brot);
+        let wm_expected = quat::to_matrix(expected_wrot);
+        for k in 0..16 {
+            assert!(
+                (wm_actual[k] - wm_expected[k]).abs() < 1e-4,
+                "boneWorldRotation mismatch at {k}: {wm_actual:?} vs {wm_expected:?}"
+            );
+        }
+        // Indexed bone lookup (1 -> Head) matches named lookup identically.
+        let (bpos_idx, brot_idx) = w
+            .bone_world_transform(e, BoneQuery::Index(1))
+            .expect("indexed bone world transform");
+        assert_eq!(bpos_idx, bpos);
+        assert_eq!(brot_idx, brot);
+        // Missing bone or non-model entity returns None.
+        assert!(w.bone_world_transform(e, BoneQuery::Name("Nope")).is_none());
+        assert!(w.bone_world_transform(e, BoneQuery::Index(9)).is_none());
+        assert!(w.bone_world_transform(parent, BoneQuery::Name("Head")).is_none());
+
+        // Clear additive bone override -> returns to pure clip rotation R_y(180deg).
+        w.clear_bone_override(e, Some(BoneQuery::Name("Head")));
+        let (_, brot_cleared) = w
+            .bone_world_transform(e, BoneQuery::Name("Head"))
+            .expect("cleared bone world transform");
+        let expected_pure = quat::to_matrix(quat::from_axis_angle(
+            [0.0, 1.0, 0.0],
+            std::f32::consts::PI,
+        ));
+        let actual_pure = quat::to_matrix(brot_cleared);
+        for k in 0..16 {
+            assert!((actual_pure[k] - expected_pure[k]).abs() < 1e-4);
+        }
+
+        // 4. Spatial pose cache key distinguishes crossfades and additive vs replace bone overrides.
+        let anim_a = w.anim_state[slot].as_ref().unwrap().clone();
+        w.set_bone_override(
+            e,
+            BoneQuery::Name("Head"),
+            delta_pitch,
+            nux_model3d::BoneOverrideMode::Replace,
+            1.0,
+        );
+        let key_rep = Scene3dWorld::spatial_pose_cache_key(
+            7,
+            false,
+            w.anim_state[slot].as_ref().unwrap(),
+            &[],
+        );
+        w.set_bone_override(
+            e,
+            BoneQuery::Name("Head"),
+            delta_pitch,
+            nux_model3d::BoneOverrideMode::Additive,
+            1.0,
+        );
+        let key_add = Scene3dWorld::spatial_pose_cache_key(
+            7,
+            false,
+            w.anim_state[slot].as_ref().unwrap(),
+            &[],
+        );
+        assert_ne!(key_rep, key_add);
+        let key_plain = Scene3dWorld::spatial_pose_cache_key(7, false, &anim_a, &[]);
+        assert_ne!(key_plain, key_add);
+    }
+
+    #[test]
+    fn mascot_luau_apis_crossfade_additive_bones_sockets_and_morph_clear() {
+        use crate::scene::Scene;
+
+        let glb = build_rigged_morphed_mascot_glb();
+        let luau = r#"
+            return function(scene)
+                local m = scene:model("mascot.glb")
+                local emptyModel = scene:model("plain.glb")
+                local morphs = m:morphNames()
+                local emptyMorphs = emptyModel:morphNames()
+                scene:emit("morph_count", #morphs)
+                scene:emit("morph_1", morphs[1] or "")
+                scene:emit("morph_2", morphs[2] or "")
+                scene:emit("empty_morphs", #emptyMorphs)
+
+                local e = scene:spawn(m, { position = vector.create(1, 0, 0) })
+                local boxEnt = scene:spawn(Mesh3D.box(1, 1, 1))
+                local plainEnt = scene:spawn(emptyModel)
+
+                -- Nil checks for missing bones and skeletonless entities
+                scene:emit("nil_box", boxEnt:boneWorldPosition("Head") == nil and boxEnt:boneWorldRotation("Head") == nil)
+                scene:emit("nil_plain_idx", plainEnt:boneWorldPosition(0) == nil)
+                scene:emit("nil_missing", e:boneWorldPosition("DoesNotExist") == nil and e:boneWorldRotation("DoesNotExist") == nil)
+
+                -- Play Idle, then crossfade to Wave over 0.4s with linear easing
+                e:playClip("Idle")
+                e:crossfadeClip("Wave", 0.4, { loop = true, speed = 1.0, easing = "linear" })
+
+                -- Additive bone euler (both 4-arg+opts and vec3+opts) + non-finite weight guard
+                e:setBoneEuler("Head", math.pi * 0.5, 0, 0, { additive = true, weight = 0.5 })
+                e:setBoneEuler("Head", 1, 2, 3, { additive = true, weight = 0/0 }) -- ignored!
+
+                -- Set indexed + named morph overrides
+                e:setMorphWeight(0, 0.15)
+                e:setMorphWeight("Smile", 0.25)
+
+                local stepCount = 0
+                return {
+                    advance = function(self, dt)
+                        stepCount += 1
+                        if stepCount == 1 then
+                            -- After 0.2s crossfade midpoint: Head local y=3 -> world (1, 1+3, 0) = (1, 4, 0)
+                            local p = e:boneWorldPosition("Head")
+                            local r = e:boneWorldRotation("Head")
+                            scene:emit("mid_x", p.x)
+                            scene:emit("mid_y", p.y)
+                            scene:emit("has_rot", r ~= nil and type(r.w) == "number")
+                            -- Clear single morph by index, keep Smile
+                            e:clearMorphWeight(0)
+                            -- Interrupt mid-flight into Jump over 0.2s
+                            e:crossfadeClip(2, 0.2)
+                        elseif stepCount == 2 then
+                            -- After 0.25s more, crossfade to Jump completed!
+                            -- Clear Smile morph and all bone overrides
+                            e:clearMorphWeight("Smile")
+                            e:clearBoneOverride("Head")
+                            -- Move entity and immediately query boneWorldPosition (no 1-frame lag)
+                            e:setPosition(5, 0, 0)
+                            local p = e:boneWorldPosition(1)
+                            scene:emit("end_x", p.x)
+                            scene:emit("end_y", p.y)
+                            -- Test clearMorphWeight() with no args clears everything
+                            e:setMorphWeight(0, 0.9)
+                            e:setMorphWeight("Smile", 0.9)
+                            e:clearMorphWeight()
+                            return false
+                        end
+                        return true
+                    end,
+                }
+            end
+        "#;
+
+        let plain_glb = build_test_glb_with_materials_and_unnamed_anim(&["Body"], false);
+        let mut s = Scene::with_size(300.0, 300.0);
+        s.register_model3d_asset(10, "mascot.glb", &glb)
+            .expect("mascot glb");
+        s.register_model3d_asset(11, "plain.glb", &plain_glb)
+            .expect("plain glb");
+        s.register_script_bytecode(1, "mascot.luau", compile_luau(luau));
+        s.apply_command_buffer(&build_scene3d_box_batch(1, false))
+            .expect("apply");
+
+        let r0 = s.step(0.2);
+        assert!(
+            s.scene3d.entry(Scene3dId(0)).unwrap().last_error.is_none(),
+            "script error: {:?}",
+            s.scene3d.entry(Scene3dId(0)).unwrap().last_error
+        );
+        assert!(r0.script_events.iter().any(|e| {
+            e.name == "morph_count" && e.payload == ScriptEventPayload::Number(2.0)
+        }));
+        assert!(r0.script_events.iter().any(|e| {
+            e.name == "morph_1" && e.payload == ScriptEventPayload::String("Blink".to_owned())
+        }));
+        assert!(r0.script_events.iter().any(|e| {
+            e.name == "morph_2" && e.payload == ScriptEventPayload::String("Smile".to_owned())
+        }));
+        assert!(r0.script_events.iter().any(|e| {
+            e.name == "empty_morphs" && e.payload == ScriptEventPayload::Number(0.0)
+        }));
+        assert!(r0.script_events.iter().any(|e| {
+            e.name == "nil_box" && e.payload == ScriptEventPayload::Bool(true)
+        }));
+        assert!(r0.script_events.iter().any(|e| {
+            e.name == "nil_plain_idx" && e.payload == ScriptEventPayload::Bool(true)
+        }));
+        assert!(r0.script_events.iter().any(|e| {
+            e.name == "nil_missing" && e.payload == ScriptEventPayload::Bool(true)
+        }));
+        let mid_y = r0.script_events.iter().find_map(|e| match (&e.name[..], &e.payload) {
+            ("mid_y", ScriptEventPayload::Number(v)) => Some(*v),
+            _ => None,
+        });
+        assert!(
+            mid_y.is_some_and(|v| (v - 4.0).abs() < 1e-3),
+            "expected crossfade midpoint Head world y == 4.0, got {mid_y:?}"
+        );
+        assert!(r0.script_events.iter().any(|e| {
+            e.name == "has_rot" && e.payload == ScriptEventPayload::Bool(true)
+        }));
+        // After step 1: index 0 cleared, named "Smile" still present; additive override weight 0.5 intact.
+        {
+            let w = s.scene3d.entry(Scene3dId(0)).unwrap().world.borrow();
+            let anim = w.anim_state[0].as_ref().expect("anim state");
+            assert_eq!(anim.morph_overrides.len(), 1);
+            assert!(matches!(
+                &anim.morph_overrides[0],
+                nux_model3d::MorphWeightOverride::Named(n, wt) if n == "Smile" && (*wt - 0.25).abs() < 1e-5
+            ));
+            assert_eq!(anim.bone_overrides.len(), 1);
+            assert_eq!(anim.bone_overrides[0].mode, nux_model3d::BoneOverrideMode::Additive);
+            assert!((anim.bone_overrides[0].weight - 0.5).abs() < 1e-5);
+        }
+
+        // Step 2: advance 0.25s completes interrupted crossfade into Jump (Head local T=(2,6,0), Root=(0,1,0), entity=(5,0,0) -> world (7, 7, 0)).
+        let r1 = s.step(0.25);
+        assert!(
+            s.scene3d.entry(Scene3dId(0)).unwrap().last_error.is_none(),
+            "script error step 2: {:?}",
+            s.scene3d.entry(Scene3dId(0)).unwrap().last_error
+        );
+        let end_x = r1.script_events.iter().find_map(|e| match (&e.name[..], &e.payload) {
+            ("end_x", ScriptEventPayload::Number(v)) => Some(*v),
+            _ => None,
+        });
+        let end_y = r1.script_events.iter().find_map(|e| match (&e.name[..], &e.payload) {
+            ("end_y", ScriptEventPayload::Number(v)) => Some(*v),
+            _ => None,
+        });
+        assert!(
+            end_x.is_some_and(|v| (v - 7.0).abs() < 1e-3),
+            "expected Jump Head world x == 7.0, got {end_x:?}"
+        );
+        assert!(
+            end_y.is_some_and(|v| (v - 7.0).abs() < 1e-3),
+            "expected Jump Head world y == 7.0, got {end_y:?}"
+        );
+        {
+            let w = s.scene3d.entry(Scene3dId(0)).unwrap().world.borrow();
+            let anim = w.anim_state[0].as_ref().expect("anim state");
+            assert!(anim.crossfade.is_none(), "completed crossfade must be cleared");
+            assert!(anim.bone_overrides.is_empty(), "clearBoneOverride must clear additive override");
+            assert!(anim.morph_overrides.is_empty(), "clearMorphWeight() must clear all morph overrides");
+        }
     }
 }
