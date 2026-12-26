@@ -1371,12 +1371,13 @@ end
 }
 
 #[test]
-fn model3d_and_scene3d_load_and_render_ext_texture_webp_glb_end_to_end() {
+fn model3d_and_scene3d_mount_and_spawn_ext_texture_webp_glb_end_to_end() {
     const VALID_2X1_WEBP: &[u8] = &[
         0x52, 0x49, 0x46, 0x46, 0x22, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
         0x4c, 0x15, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x10, 0x0f, 0x70, 0x04, 0xbc, 0x43,
         0xc2, 0x9f, 0x67, 0xb8, 0x80, 0x31, 0xa2, 0x02, 0x11, 0xfd, 0x0f, 0x00,
     ];
+    const EXPECTED_RGBA: [u8; 8] = [240, 120, 60, 128, 128, 128, 255, 0];
     let mut bin = Vec::new();
     for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
         bin.extend_from_slice(&f.to_le_bytes());
@@ -1489,21 +1490,52 @@ end
         })
         .expect("step 0");
     let _ = player.scene.draw(&mut renderer, &mut factory);
-    let (_, s3_id) = find_first_scene3d(&player.scene);
+
+    // Verify the standalone `<model3d>` node mounted the `EXT_texture_webp` asset cleanly
+    // with its WebP image and decoded straight-alpha RGBA8 pixels.
+    let mut mounted_model3d = None;
+    for raw in 0..player.scene.tree.slot_count() {
+        let idx = NodeIdx(raw as u32);
+        if !player.scene.tree.is_idx_alive(idx) {
+            continue;
+        }
+        if player.scene.tree.kind(idx) == NodeKind::Model3d {
+            mounted_model3d = Some(nux::engine::Model3dId(player.scene.tree.payload(idx)));
+            break;
+        }
+    }
+    let m3d_id = mounted_model3d.expect("expected mounted <model3d> node");
+    let m3d_entry = player.scene.models.model(m3d_id).expect("live <model3d> entry");
     assert!(
-        player
-            .scene
-            .scene3d
-            .entry(s3_id)
-            .expect("scene3d entry")
-            .last_error
-            .is_none(),
+        m3d_entry.last_error.is_none(),
+        "unexpected <model3d> error: {:?}",
+        m3d_entry.last_error
+    );
+    let m3d_asset_id = m3d_entry.asset_id.expect("<model3d> must resolve asset_id");
+    let registered = player
+        .scene
+        .models
+        .registered_asset(m3d_asset_id)
+        .expect("registered WebP model3d asset");
+    assert_eq!(registered.model.images.len(), 1);
+    assert_eq!(registered.model.images[0].format.mime_type(), "image/webp");
+    let decoded_tex = registered.baked.images[0]
+        .as_ref()
+        .expect("decoded WebP texture on <model3d> asset");
+    assert_eq!((decoded_tex.width, decoded_tex.height), (2, 1));
+    assert_eq!(decoded_tex.pixels, EXPECTED_RGBA);
+
+    // Verify `<scene3d>` mounted cleanly and spawned the WebP model entity in its 3D world.
+    let (_, s3_id) = find_first_scene3d(&player.scene);
+    let s3_entry = player.scene.scene3d.entry(s3_id).expect("scene3d entry");
+    assert!(
+        s3_entry.last_error.is_none(),
         "unexpected scene3d luau error: {:?}",
-        player
-            .scene
-            .scene3d
-            .entry(s3_id)
-            .expect("scene3d entry")
-            .last_error
+        s3_entry.last_error
+    );
+    assert_eq!(
+        s3_entry.world.borrow().live_entity_count,
+        1,
+        "scene3d must spawn the EXT_texture_webp model entity"
     );
 }
