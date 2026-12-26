@@ -26,6 +26,7 @@ pub const LIBRARIES: &[(&str, &str)] = &[
     ("nux/health", include_str!("library/nux/health.pr")),
     ("nux/auth", include_str!("library/nux/auth.pr")),
     ("nux/system", include_str!("library/nux/system.pr")),
+    (AUDIO, include_str!("library/nux/audio.pr")),
 ];
 
 /// Reserved prefixes for shipped open-core (`nux/*`) and Nuxie platform
@@ -531,6 +532,11 @@ pub const DEVICE_SUPPORTS_HAPTICS: &str = "supportsHaptics";
 /// `nux/app`'s send that opens an external link on the client.
 pub const OPEN_LINK: (&str, &str) = ("nux/app", "open_link");
 
+/// The library for declarative client audio playback (`nux/audio`).
+pub const AUDIO: &str = "nux/audio";
+pub const PLAY_AUDIO: (&str, &str) = (AUDIO, "play_audio");
+pub const STOP_AUDIO: (&str, &str) = (AUDIO, "stop_audio");
+
 /// The event an opened link's address raises while the Experience is
 /// open: the path of the library that declares it, and its name. The root
 /// hears it only in a program with a `routes` table (`navigate.routes`),
@@ -706,6 +712,14 @@ pub const MEDIA_MODEL3D: (&str, &str) = ("nuxie/media", "model3d");
 /// `nuxie/media`'s `Model3D` shape: the path of the library that declares it,
 /// and its name.
 pub const MEDIA_MODEL3D_SHAPE: (&str, &str) = ("nuxie/media", "Model3D");
+
+/// `nuxie/media`'s audio maker: the path of the library that declares it,
+/// and its name.
+pub const MEDIA_AUDIO: (&str, &str) = ("nuxie/media", "audio");
+
+/// `nuxie/media`'s `Audio` shape: the path of the library that declares it,
+/// and its name.
+pub const MEDIA_AUDIO_SHAPE: (&str, &str) = ("nuxie/media", "Audio");
 
 /// `nux/store`'s `Product` shape: the path of the library that declares
 /// it and its name. Reading `TRIAL_DAYS` on it is refused with a fix that

@@ -102,6 +102,7 @@ component Page
         width: 640,
         height: 360,
         bytes: 4096,
+        duration_ms: 0,
         poster: None,
     }];
     let gen_checked = check_in_with_media(&gen_files, &[], &[], &resolved, "main")
@@ -225,6 +226,7 @@ component Page
         width: 512,
         height: 512,
         bytes: 1024,
+        duration_ms: 0,
         poster: None,
     }];
     let resolved_b = [ResolvedMedia {
@@ -234,6 +236,7 @@ component Page
         width: 512,
         height: 512,
         bytes: 1024,
+        duration_ms: 0,
         poster: None,
     }];
     let after_a = check_in_with_media(&files, &[], &[], &resolved_a, "main")
@@ -932,6 +935,7 @@ component App
         width: 1024,
         height: 1024,
         bytes: 4096,
+        duration_ms: 0,
         poster: None,
     }];
     let second = check_in_with_media(&files, &[], &[], &resolved, "main")
@@ -1772,6 +1776,7 @@ component Card
             width: 640,
             height: 360,
             bytes: 4096,
+            duration_ms: 0,
             poster: None,
         },
         ResolvedMedia {
@@ -1781,6 +1786,7 @@ component Card
             width: 640,
             height: 360,
             bytes: 4096,
+            duration_ms: 0,
             poster: None,
         },
     ];
@@ -3873,6 +3879,7 @@ component Home
         width: 7680,
         height: 4320,
         bytes: 1_000_000,
+        duration_ms: 0,
         poster: Some(primer_compile::ResolvedPoster {
             path: &poster_path,
             width: 1280,
@@ -3947,6 +3954,7 @@ component Page
         width: 720,
         height: 1280,
         bytes: 500_000,
+        duration_ms: 0,
         poster: None,
     }];
     let mixed_checked = check_in_with_media(&mixed_files, &[], &[], &posterless, "main").unwrap();
@@ -4085,6 +4093,7 @@ component Page
             width: 0,
             height: 0,
             bytes: 1024,
+            duration_ms: 0,
             poster: None,
         },
         ResolvedMedia {
@@ -4094,6 +4103,7 @@ component Page
             width: 512,
             height: 512,
             bytes: 1024,
+            duration_ms: 0,
             poster: None,
         },
     ];
@@ -4111,6 +4121,7 @@ component Page
         width: 1024,
         height: 1024,
         bytes: 4096,
+        duration_ms: 0,
         poster: None,
     }];
     let after_front = check_in_with_media(&files, &[], &[], &front_ok, "main")
@@ -4127,6 +4138,7 @@ component Page
             width: 0,
             height: 0,
             bytes: 20_000,
+            duration_ms: 0,
             poster: None,
         },
     ];
@@ -4146,6 +4158,7 @@ component Page
             width: 0,
             height: 0,
             bytes: 32_000,
+            duration_ms: 0,
             poster: None,
         },
     ];
@@ -4256,4 +4269,421 @@ component Page
         "expected models/car.glb in GLB-only prop forwarding scene.assets: {:?}",
         glb_only_host.scene.assets
     );
+}
+
+#[test]
+fn media_audio_level1_level2_recipes_nux_audio_bundling_and_unused_tracking() {
+    let media_pr = r#"use audio, Audio, video, Video from "nuxie/media"
+
+shape SfxSettings
+  duration_seconds: number
+  loop: boolean
+
+shape VideoRef
+  video_url: string
+
+source server sfx(prompt: string, seconds: number, loop: boolean): Audio
+  let clip = audio(
+    model="elevenlabs/sound-effects/v3",
+    prompt=prompt,
+    settings=SfxSettings(duration_seconds=seconds, loop=loop)
+  )
+  clip
+
+source server mood_sfx(mood: enum<"calm", "hype">): Audio
+  let tone = mood == "calm" ? "soft ceramic chime" : "crisp celebratory sparkle"
+  let clip = audio(
+    model="elevenlabs/sound-effects/v3",
+    prompt=tone,
+    settings=SfxSettings(duration_seconds=0.8, loop=false)
+  )
+  clip
+
+source server foley_for_clip(): Audio
+  let vid = video(model="xai/grok-imagine-video", prompt="wax seal melting")
+  let foley = audio(
+    model="fal-ai/mmaudio-v2",
+    prompt="soft sizzling wax crack",
+    references=VideoRef(video_url=vid.address)
+  )
+  foley
+"#;
+    let main_pr = r#"use audio from "nuxie/media"
+use sfx, mood_sfx, foley_for_clip from "media"
+use play_audio, stop_audio from "nux/audio"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state mood: enum<"calm", "hype"> = "calm"
+  state muted = false
+  resource crack = sfx(prompt="crisp wax seal crack", seconds=0.8, loop=false)
+  resource ambience = sfx(prompt="warm hearth embers", seconds=6.0, loop=true)
+  resource chime = mood_sfx(mood=mood)
+  resource foley = foley_for_clip()
+  resource orphan = audio(model="elevenlabs/sound-effects/v3", prompt="never played")
+  resource stop_only = sfx(prompt="stopped without play", seconds=0.5, loop=false)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+    if not muted
+      play_audio(src=ambience.address, volume=0.35, loop=true)
+
+  action tap_seal
+    if not muted
+      let clip = crack.address
+      play_audio(src=clip, volume=0.95, pitch=1.05)
+      play_audio(src=chime.address, volume=0.8)
+      play_audio(src=foley.address)
+      play_audio(src="sfx/folder_click.wav", volume=0.6)
+
+  action play_branch(kind: enum<"soft", "hard">)
+    let chosen = kind == "soft" ? "sfx/folder_click.wav" : crack.address
+    play_audio(src=chosen)
+
+  action toggle_mute
+    muted = not muted
+    if muted
+      stop_audio(src=ambience.address)
+      stop_audio(src=stop_only.address)
+      stop_audio()
+
+  view
+    for e in stack(nav) key=e.id
+      Home(tap_seal=tap_seal, toggle_mute=toggle_mute)
+
+component Home
+  props
+    tap_seal: action
+    toggle_mute: action
+
+  view
+    column
+      button id="seal" press=tap_seal
+        text "Break seal"
+      button id="mute" press=toggle_mute
+        text "Mute"
+"#;
+    let files = [("main.pr", main_pr), ("media.pr", media_pr)];
+    let assets = [Asset {
+        path: "sfx/folder_click.wav",
+        kind: AssetKind::Audio,
+        bytes: 2048,
+    }];
+
+    // 1. Discover all publish-time audio + chained upstream video steps.
+    let discovered = check_in_with_media(&files, &assets, &[], &[], "main")
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    // crack/clip, ambience/clip, chime/calm/clip, chime/hype/clip, foley/vid, foley/foley, orphan/clip, stop_only/clip
+    assert_eq!(discovered.media_steps.len(), 8, "{:#?}", discovered.media_steps);
+    let crack = discovered.media_steps.iter().find(|s| s.key == "crack/clip").expect("crack step");
+    assert_eq!(crack.kind, primer_compile::MediaKind::Audio);
+    assert_eq!(crack.address, "media/crack/clip.mp3");
+    assert_eq!(crack.seconds, 0.0);
+    assert_eq!(
+        crack.recipe,
+        primer_compile::audio_recipe(
+            &crack.model,
+            &crack.settings,
+            crack.prompt.as_deref(),
+            &crack.references
+        )
+    );
+    let calm = discovered.media_steps.iter().find(|s| s.key == "chime/calm/clip").expect("calm step");
+    let hype = discovered.media_steps.iter().find(|s| s.key == "chime/hype/clip").expect("hype step");
+    assert_eq!(calm.kind, primer_compile::MediaKind::Audio);
+    assert_eq!(hype.kind, primer_compile::MediaKind::Audio);
+    assert_ne!(calm.recipe, hype.recipe);
+
+    // 2. Unused-media tracking: played steps (including Level-2 & upstream video referenced by foley)
+    //    are marked used; `orphan` and `stop_only` are flagged as unused.
+    let host_standin = emit_for_host(&discovered, &files, &HEADER)
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let unused_keys: Vec<&str> = host_standin
+        .unused_media_resources
+        .iter()
+        .map(|u| u.key.as_str())
+        .collect();
+    assert_eq!(
+        unused_keys,
+        vec!["orphan", "stop_only/clip"],
+        "only unplayed audio steps must be marked unused: {:?}",
+        host_standin.unused_media_resources
+    );
+    assert!(
+        host_standin
+            .warnings
+            .warnings
+            .iter()
+            .filter(|w| w.id == "media.unused_resource")
+            .count()
+            == 2
+    );
+
+    // 3. `scene.assets` bundles all played audio assets (folder + Level-1 + Level-2 + foley)
+    //    and `Plan::scene_screen_assets` includes `SceneAsset::Audio` even on a scriptless screen.
+    let audio_paths: Vec<&str> = host_standin
+        .scene
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            primer_plan::SceneAsset::Audio { path } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        "media/ambience/clip.mp3",
+        "media/crack/clip.mp3",
+        "media/chime/calm/clip.mp3",
+        "media/chime/hype/clip.mp3",
+        "media/foley/foley.mp3",
+        "sfx/folder_click.wav",
+    ] {
+        assert!(
+            audio_paths.contains(&expected),
+            "expected `{expected}` in SceneAsset::Audio, got {audio_paths:?}"
+        );
+    }
+    assert!(
+        !audio_paths.contains(&"media/orphan.mp3")
+            && !audio_paths.contains(&"media/stop_only/clip.mp3"),
+        "unplayed audio must not be bundled: {audio_paths:?}"
+    );
+    let home_comp = host_standin.plan.route_component("home").expect("home route");
+    let screen_ordinals = host_standin.plan.scene_screen_assets(home_comp, false);
+    let screen_audio_count = screen_ordinals
+        .iter()
+        .filter(|&&ord| matches!(host_standin.plan.assets().get(ord), Some(primer_plan::SceneAsset::Audio { .. })))
+        .count();
+    assert_eq!(
+        screen_audio_count,
+        audio_paths.len(),
+        "scriptless screen in declarative nux/audio plan must prefetch every SceneAsset::Audio"
+    );
+
+    // 4. ResolvedMedia extension checks: wrong ext (.png/.glb) is ignored for Audio,
+    //    valid audio ext (.mp3) resolves address + duration_ms -> seconds, and
+    //    resolving upstream video invalidates downstream foley audio recipe.
+    let crack_chosen = format!("sha256:{}", "1".repeat(64));
+    let vid_step = discovered.media_steps.iter().find(|s| s.key == "foley/vid").expect("foley vid");
+    let foley_step = discovered.media_steps.iter().find(|s| s.key == "foley/foley").expect("foley audio");
+    let vid_chosen = format!("sha256:{}", "2".repeat(64));
+    let wrong_ext = [ResolvedMedia {
+        recipe: &crack.recipe,
+        chosen: &crack_chosen,
+        path: ".nuxie/media/1111111111111111111111111111111111111111111111111111111111111111.png",
+        width: 512,
+        height: 512,
+        bytes: 4096,
+        duration_ms: 850,
+        poster: None,
+    }];
+    let ignored = check_in_with_media(&files, &assets, &[], &wrong_ext, "main").unwrap();
+    let crack_ignored = ignored.media_steps.iter().find(|s| s.key == "crack/clip").unwrap();
+    assert_eq!(crack_ignored.chosen, None, "PNG must not resolve an Audio media step");
+
+    let resolved_path = ".nuxie/media/1111111111111111111111111111111111111111111111111111111111111111.mp3";
+    let ok_resolved = [
+        ResolvedMedia {
+            recipe: &crack.recipe,
+            chosen: &crack_chosen,
+            path: resolved_path,
+            width: 0,
+            height: 0,
+            bytes: 12_800,
+            duration_ms: 850,
+            poster: None,
+        },
+        ResolvedMedia {
+            recipe: &vid_step.recipe,
+            chosen: &vid_chosen,
+            path: ".nuxie/media/2222222222222222222222222222222222222222222222222222222222222222.mp4",
+            width: 720,
+            height: 1280,
+            bytes: 40_000,
+            duration_ms: 3_000,
+            poster: None,
+        },
+    ];
+    let resolved_checked = check_in_with_media(&files, &assets, &[], &ok_resolved, "main")
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let crack_resolved = resolved_checked.media_steps.iter().find(|s| s.key == "crack/clip").unwrap();
+    assert_eq!(crack_resolved.address, resolved_path);
+    assert_eq!(crack_resolved.chosen.as_deref(), Some(crack_chosen.as_str()));
+    assert_eq!(crack_resolved.seconds, 0.85);
+    let vid_resolved = resolved_checked.media_steps.iter().find(|s| s.key == "foley/vid").unwrap();
+    assert_eq!(vid_resolved.seconds, 3.0);
+    let foley_after_vid = resolved_checked.media_steps.iter().find(|s| s.key == "foley/foley").unwrap();
+    assert_ne!(
+        foley_after_vid.recipe, foley_step.recipe,
+        "upstream video revision change must invalidate downstream audio recipe"
+    );
+    let resolved_host = emit_for_host(&resolved_checked, &files, &HEADER).unwrap();
+    assert!(
+        resolved_host.scene.assets.iter().any(|a| matches!(
+            a,
+            primer_plan::SceneAsset::Audio { path } if path == resolved_path
+        )),
+        "expected resolved MP3 in scene.assets: {:?}",
+        resolved_host.scene.assets
+    );
+}
+
+#[test]
+fn nux_audio_refuses_bare_audio_record_missing_non_audio_wrong_media_kind_and_dynamic_src() {
+    let media_pr = r#"use audio, Audio, picture, Picture from "nuxie/media"
+
+source server sfx(): Audio
+  let clip = audio(model="elevenlabs/sound-effects/v3", prompt="crisp click")
+  clip
+
+source server art(): Picture
+  let still = picture(model="nano-banana-2", prompt="moonlit lake")
+  still
+"#;
+    let folder_assets = [
+        Asset {
+            path: "assets/hero.png",
+            kind: AssetKind::Picture { width: 100, height: 100 },
+            bytes: 1024,
+        },
+        Asset {
+            path: "sfx/ok.mp3",
+            kind: AssetKind::Audio,
+            bytes: 1024,
+        },
+    ];
+
+    let check_case = |action_body: &str| {
+        let main = format!(
+            r#"use sfx, art from "media"
+use play_audio, stop_audio from "nux/audio"
+
+event client opened()
+
+component App
+  state name = "ok"
+  resource click = sfx()
+  resource hero = art()
+
+  on opened
+    go
+
+  action go
+{action_body}
+"#
+        );
+        let files = [("main.pr", main.as_str()), ("media.pr", media_pr)];
+        check_in_with_media(&files, &folder_assets, &[], &[], "main")
+    };
+
+    // 1. Bare `Audio` record instead of `.address`.
+    let err_bare = check_case("    play_audio(src=click)").expect_err("bare Audio must refuse");
+    assert!(
+        err_bare.refusals.iter().any(|r| r.message.contains("click.address")),
+        "expected click.address hint: {err_bare:?}"
+    );
+
+    // 2. Missing folder audio path.
+    let err_missing = check_case("    play_audio(src=\"sfx/missing.mp3\")").expect_err("missing audio must refuse");
+    assert_eq!(err_missing.refusals[0].id, "asset.missing");
+
+    // 3. Non-audio folder file (.png).
+    let err_png = check_case("    play_audio(src=\"assets/hero.png\")").expect_err("png in play_audio must refuse");
+    assert_eq!(err_png.refusals[0].id, "asset.kind");
+
+    // 4. Wrong `nuxie/media` kind (`Picture.address` in `play_audio`).
+    let err_pic = check_case("    play_audio(src=hero.address)").expect_err("Picture.address in play_audio must refuse");
+    assert_eq!(err_pic.refusals[0].id, "asset.kind");
+    assert!(err_pic.refusals[0].message.contains("picture"), "{:?}", err_pic.refusals);
+
+    // 5. Unresolvable dynamic template in `play_audio`.
+    let err_dyn = check_case("    play_audio(src=`sfx/${name}.mp3`)").expect_err("template in play_audio must refuse");
+    assert_eq!(err_dyn.refusals[0].id, "asset.kind");
+
+    // 6. `stop_audio` with typo path is refused; `stop_audio()` and `stop_audio(src=none)` pass.
+    let err_stop_typo = check_case("    stop_audio(src=\"sfx/nope.mp3\")").expect_err("stop_audio typo must refuse");
+    assert_eq!(err_stop_typo.refusals[0].id, "asset.missing");
+    check_case("    stop_audio()\n    stop_audio(src=none)\n    stop_audio(src=\"sfx/ok.mp3\")")
+        .expect("stop_audio() / none / valid folder audio must compile");
+
+    // 7. `refresh` on publish-time `audio(...)` resource is refused (`media.asset_fixed`).
+    let err_refresh = check_case("    refresh click").expect_err("refresh on audio resource must refuse");
+    assert_eq!(err_refresh.refusals[0].id, "media.asset_fixed");
+}
+
+#[test]
+fn audio_passed_into_visual_sinks_is_refused_as_asset_kind() {
+    let media_pr = r#"use audio, Audio from "nuxie/media"
+
+source server sfx(): Audio
+  let clip = audio(model="elevenlabs/sound-effects/v3", prompt="crisp click")
+  clip
+"#;
+    let assets = [Asset {
+        path: "sfx/hit.wav",
+        kind: AssetKind::Audio,
+        bytes: 1024,
+    }];
+    for (label, view_line) in [
+        ("image Audio.address", "      image click.address width=100 height=100"),
+        ("image bare Audio", "      image click width=100 height=100"),
+        ("image quoted audio", "      image \"sfx/hit.wav\" width=100 height=100"),
+        ("video Audio.address", "      video click.address width=100 height=100"),
+        ("video bare Audio", "      video click width=100 height=100"),
+        ("video quoted audio", "      video \"sfx/hit.wav\" width=100 height=100"),
+        ("video poster Audio.address", "      video \"\" poster=click.address width=100 height=100"),
+        ("video poster bare Audio", "      video \"\" poster=click width=100 height=100"),
+        ("model3d Audio.address", "      model3d click.address width=100 height=100"),
+        ("model3d bare Audio", "      model3d click width=100 height=100"),
+        ("model3d quoted audio", "      model3d \"sfx/hit.wav\" width=100 height=100"),
+    ] {
+        let main = format!(
+            r#"use sfx from "media"
+use Audio from "nuxie/media"
+use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource click = sfx()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Screen(click=click)
+
+component Screen
+  props
+    click: Audio
+
+  view
+    column
+{view_line}
+"#
+        );
+        let files = [("main.pr", main.as_str()), ("media.pr", media_pr)];
+        let err = check_in_with_media(&files, &assets, &[], &[], "main")
+            .err()
+            .unwrap_or_else(|| panic!("{label} must be refused"));
+        assert_eq!(
+            err.refusals[0].id, "asset.kind",
+            "{label} should refuse with asset.kind, got {:?}",
+            err.refusals
+        );
+    }
 }

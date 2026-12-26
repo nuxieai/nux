@@ -377,14 +377,19 @@ impl Plan {
             .iter()
             .enumerate()
             .any(|(i, &used)| used && matches!(assets.get(i), Some(SceneAsset::Script { .. })));
+        let has_declarative_audio = t.externs.iter().any(|row| {
+            !row.source
+                && row.place == Place::Client
+                && matches!(row.by, crate::tables::AnsweredBy::Library(lib) if t.string(lib) == Some("nux/audio"))
+                && t.string(row.name) == Some("play_audio")
+        });
 
         for (ordinal, asset) in assets.iter().enumerate() {
             let should_mark = match asset {
                 SceneAsset::Picture { .. } => mark_all_pictures,
                 SceneAsset::Video { .. } => mark_all_videos,
-                SceneAsset::Script { .. } | SceneAsset::Shader { .. } | SceneAsset::Audio { .. } => {
-                    has_script
-                }
+                SceneAsset::Script { .. } | SceneAsset::Shader { .. } => has_script,
+                SceneAsset::Audio { .. } => has_script || has_declarative_audio,
                 _ => false,
             };
             if should_mark && let Some(flag) = needed.get_mut(ordinal) {

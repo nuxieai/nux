@@ -79,6 +79,7 @@ pub(crate) fn media_kind_name(kind: MediaKind) -> &'static str {
         MediaKind::Picture => "picture",
         MediaKind::Video => "video",
         MediaKind::Model3d => "model3d",
+        MediaKind::Audio => "audio",
     }
 }
 

@@ -174,6 +174,7 @@ pub(crate) struct Scene3dAnalysis {
     pub(crate) unique_materials: Arc<[String]>,
     pub(crate) unique_images: Arc<[String]>,
     pub(crate) unique_audio: Arc<[String]>,
+    pub(crate) audio_input_refs: Vec<String>,
     pub(crate) unique_audio_processors: Arc<[String]>,
     pub(crate) problems: Vec<Scene3dProblem>,
     pub(crate) contract_known: bool,
@@ -2384,6 +2385,7 @@ fn parse_scene3d_inputs_table(
                             "Video" => Some(Scene3dInputKind::Video),
                             "Model3d" => Some(Scene3dInputKind::Model3d),
                             "Material3d" => Some(Scene3dInputKind::Material3d),
+                            "Audio" => Some(Scene3dInputKind::Audio),
                             _ => None,
                         },
                         _ => None,
@@ -3562,6 +3564,24 @@ fn run_scene3d_scan_pass(
                                                 "material" => out.materials.push(call),
                                                 "image" => out.images.push(call),
                                                 _ => out.audio.push(call),
+                                            }
+                                        }
+                                        [
+                                            Tok { kind: TokKind::Ident(recv), .. },
+                                            Tok { kind: TokKind::Punct('.'), .. },
+                                            Tok { kind: TokKind::Ident(field), .. },
+                                        ] if kind_str == "audio"
+                                            && recv == "self"
+                                            && out
+                                                .input_index
+                                                .get(field.as_str())
+                                                .and_then(|&idx| out.inputs.get(idx))
+                                                .is_some_and(|decl| decl.kind == Scene3dInputKind::Audio) =>
+                                        {
+                                            // Verified static/media audio binding supplied through
+                                            // `export type Inputs = { <field>: Input<Audio> }`.
+                                            if !out.audio_input_refs.iter().any(|existing| existing == field) {
+                                                out.audio_input_refs.push(field.clone());
                                             }
                                         }
                                         _ => {
@@ -4929,6 +4949,7 @@ fn scene3d_input_kind_label(kind: Scene3dInputKind) -> &'static str {
         Scene3dInputKind::Video => "Video",
         Scene3dInputKind::Model3d => "Model3d",
         Scene3dInputKind::Material3d => "Material3d",
+        Scene3dInputKind::Audio => "Audio",
     }
 }
 
@@ -5580,6 +5601,7 @@ type Inputs = {
     feed: Input<Video>,
     hero: Input<Model3d>,
     accentMat: Input<Material3d>,
+    crack: Input<Audio>,
     elapsed: number,
 }
 
@@ -5602,6 +5624,8 @@ return function(scene: Scene3D<Inputs, Events>)
     scene:emit("completed")
     return {
         advance = function(self, dt)
+            local bound_sfx = scene:audio(self.crack)
+            bound_sfx:play({ volume = 0.8 })
             return false
         end,
     }
@@ -5623,8 +5647,10 @@ end
                 ("feed", Scene3dInputKind::Video),
                 ("hero", Scene3dInputKind::Model3d),
                 ("accentMat", Scene3dInputKind::Material3d),
+                ("crack", Scene3dInputKind::Audio),
             ]
         );
+        assert_eq!(out.audio_input_refs, vec!["crack"]);
         let events: Vec<(&str, Scene3dEventKind)> = out.events.iter().map(|e| (e.name.as_str(), e.kind)).collect();
         assert_eq!(
             events,
@@ -5736,6 +5762,30 @@ end
         assert!(out.problems.iter().any(|p| matches!(p, Scene3dProblem::ComputedAsset { kind: "material", .. })));
         assert!(out.problems.iter().any(|p| matches!(p, Scene3dProblem::ComputedAsset { kind: "image", .. })));
         assert!(out.problems.iter().any(|p| matches!(p, Scene3dProblem::ComputedAsset { kind: "audio", .. })));
+
+        // `scene:audio(self.<non_audio_input>)` must still be rejected as a computed asset path.
+        let non_audio_input = r#"
+type Inputs = {
+    label: Input<string>,
+}
+return function(scene: Scene3D<Inputs>)
+    return {
+        init = function(self)
+            local bad = scene:audio(self.label)
+            return true
+        end,
+    }
+end
+"#;
+        let bad_out = analyze_scene3d(non_audio_input);
+        assert!(
+            bad_out
+                .problems
+                .iter()
+                .any(|p| matches!(p, Scene3dProblem::ComputedAsset { kind: "audio", .. })),
+            "expected ComputedAsset refusal for scene:audio(self.label) where label is Input<string>: {:?}",
+            bad_out.problems
+        );
         assert!(out.problems.iter().any(|p| matches!(p, Scene3dProblem::ComputedEmit { .. })));
     }
 

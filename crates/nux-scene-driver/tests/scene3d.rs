@@ -1539,3 +1539,186 @@ end
         "scene3d must spawn the EXT_texture_webp model entity"
     );
 }
+
+#[test]
+fn scene3d_media_audio_input_emits_resolved_and_reactive_audio_commands_end_to_end() {
+    let media_pr = r#"use audio, Audio from "nuxie/media"
+
+source server mood_sfx(mood: enum<"calm", "hype">): Audio
+  let prompt = mood == "calm" ? "soft ceramic chime" : "bright celebratory chime"
+  let clip = audio(model="elevenlabs/sound-effects/v3", prompt=prompt)
+  clip
+"#;
+    let main_pr = r#"use mood_sfx from "media"
+use scene3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  state mood: enum<"calm", "hype"> = "calm"
+  resource chime = mood_sfx(mood=mood)
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action toggle_mood
+    mood = mood == "calm" ? "hype" : "calm"
+
+  view
+    for e in stack(nav) key=e.id
+      Stage(chime=chime.address, toggle=toggle_mood)
+
+component Stage
+  props
+    chime: string
+    toggle: action
+
+  view
+    column width=320 height=320
+      scene3d "scripts/stage.luau" id="stage" width=320 height=240 chime=chime
+      button id="swap" press=toggle width=120 height=40
+        text "Swap"
+"#;
+    let stage_luau = r#"
+type Inputs = {
+  chime: Input<Audio>,
+}
+
+return function(scene: Scene3D<Inputs>)
+  return {
+    init = function(self)
+      local clip = scene:audio(self.chime)
+      clip:play({ volume = 0.85, pitch = 1.15 })
+      return true
+    end,
+    update = function(self)
+      local clip = scene:audio(self.chime)
+      clip:play({ volume = 0.95, pitch = 1.25 })
+    end,
+  }
+end
+"#;
+    let files = [
+        ("main.pr", main_pr),
+        ("media.pr", media_pr),
+        ("scripts/stage.luau", stage_luau),
+    ];
+    let discovered = primer_compile::check_in_with_media(&files, &[], &[], &[], "main")
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    assert_eq!(discovered.media_steps.len(), 2);
+
+    let calm_path = ".nuxie/media/1111111111111111111111111111111111111111111111111111111111111111.mp3";
+    let hype_path = ".nuxie/media/2222222222222222222222222222222222222222222222222222222222222222.mp3";
+    let resolved = [
+        primer_compile::ResolvedMedia {
+            recipe: &discovered.media_steps[0].recipe,
+            chosen: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            path: calm_path,
+            width: 0,
+            height: 0,
+            bytes: 1024,
+            duration_ms: 800,
+            poster: None,
+        },
+        primer_compile::ResolvedMedia {
+            recipe: &discovered.media_steps[1].recipe,
+            chosen: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            path: hype_path,
+            width: 0,
+            height: 0,
+            bytes: 1024,
+            duration_ms: 900,
+            poster: None,
+        },
+    ];
+    let checked = primer_compile::check_in_with_media(&files, &[], &[], &resolved, "main")
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let host = primer_compile::emit_for_host(&checked, &files, &HEADER)
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+    let (plan, names, scene) = (host.plan, host.names, host.scene);
+
+    assert!(
+        scene.assets.iter().any(|a| matches!(a, SceneAsset::Audio { path } if path == calm_path))
+            && scene.assets.iter().any(|a| matches!(a, SceneAsset::Audio { path } if path == hype_path)),
+        "expected both Level-2 audio clips in scene.assets: {:?}",
+        scene.assets
+    );
+
+    let mut file = EngineFile::new_empty(320.0, 480.0).expect("new_empty");
+    for asset in &scene.assets {
+        if let SceneAsset::Script { path } = asset {
+            let src = files
+                .iter()
+                .find(|(p, _)| *p == path.as_str())
+                .map(|(_, s)| *s)
+                .unwrap_or_else(|| panic!("missing script {path}"));
+            let bc = compile_script_asset(src).expect("compile scene3d audio script");
+            file.register_script(path.as_str(), bc);
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    let mut player = file.instantiate(0).expect("instantiate");
+    player.set_driver(Some(Box::new(TestDriver {
+        state: Rc::clone(&state),
+    })));
+
+    // Step 0: init runs `scene:audio(self.chime):play(...)` with resolved calm MP3 path!
+    let step0 = player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("step 0");
+    let (_, s3_id) = find_first_scene3d(&player.scene);
+    assert!(
+        player.scene.scene3d.entry(s3_id).expect("scene3d").last_error.is_none(),
+        "unexpected scene3d luau error: {:?}",
+        player.scene.scene3d.entry(s3_id).expect("scene3d").last_error
+    );
+    assert!(
+        step0.audio_commands.iter().any(|cmd| {
+            !cmd.stop
+                && cmd.path == calm_path
+                && (cmd.volume - 0.85).abs() < 1e-4
+                && (cmd.pitch - 1.15).abs() < 1e-4
+        }),
+        "expected init to emit calm MP3 audio command, got: {:?}",
+        step0.audio_commands
+    );
+    assert!(
+        step0.audio_commands.iter().all(|cmd| cmd.path == calm_path),
+        "expected only calm MP3 before mood swap, got: {:?}",
+        step0.audio_commands
+    );
+
+    // Trigger `toggle_mood` via pressing button "swap" -> reactive `self.chime` updates to hype MP3!
+    state.borrow_mut().tap_button("swap");
+    let step1 = player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("post-tap step");
+    assert!(
+        player.scene.scene3d.entry(s3_id).expect("scene3d").last_error.is_none(),
+        "unexpected scene3d luau error after mood swap: {:?}",
+        player.scene.scene3d.entry(s3_id).expect("scene3d").last_error
+    );
+    assert!(
+        step1.audio_commands.iter().any(|cmd| {
+            !cmd.stop
+                && cmd.path == hype_path
+                && (cmd.volume - 0.95).abs() < 1e-4
+                && (cmd.pitch - 1.25).abs() < 1e-4
+        }),
+        "expected reactive Level-2 update to emit hype MP3 audio command, got: {:?}",
+        step1.audio_commands
+    );
+}

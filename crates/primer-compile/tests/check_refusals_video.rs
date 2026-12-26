@@ -394,6 +394,7 @@ component Home
         width: 7680,
         height: 4320,
         bytes: 1_000_000,
+        duration_ms: 0,
         poster: None,
     }];
     primer_compile::check_in_with_media(&[("main.pr", source)], &[], &[], &resolved, "main")

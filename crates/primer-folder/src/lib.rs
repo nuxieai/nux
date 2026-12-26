@@ -120,6 +120,12 @@ pub fn media_asset_path(hash: &str, content_type: &str) -> String {
         "video/quicktime" => "mov",
         "video/webm" => "webm",
         "model/gltf-binary" => "glb",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => "m4a",
+        "audio/aac" => "aac",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/ogg" => "ogg",
         _ => "png",
     };
     format!("{MEDIA_ASSET_PREFIX}{hash}.{ext}")
@@ -233,14 +239,24 @@ pub(crate) fn is_valid_audio_header(ext: &str, header: &[u8]) -> bool {
         "ogg" => header.len() >= 4 && header.get(0..4) == Some(b"OggS"),
         "flac" => header.len() >= 4 && header.get(0..4) == Some(b"fLaC"),
         "mp3" => {
-            (header.len() >= 3 && header.get(0..3) == Some(b"ID3"))
-                || (header.len() >= 2 && header[0] == 0xFF && (header[1] & 0xE0) == 0xE0)
+            header.get(0..3) == Some(b"ID3")
+                || matches!(
+                    (header.first(), header.get(1), header.get(2)),
+                    (Some(&0xFF), Some(&b1), Some(&b2))
+                        if (b1 & 0xE0) == 0xE0
+                            && (b1 & 0x18) != 0x08
+                            && (b1 & 0x06) == 0x02
+                            && (b2 & 0xF0) != 0xF0
+                            && (b2 & 0x0C) != 0x0C
+                )
         }
         "m4a" => header.len() >= 8 && header.get(4..8) == Some(b"ftyp"),
         "aac" => {
-            (header.len() >= 2 && header[0] == 0xFF && (header[1] & 0xF6) == 0xF0)
-                || (header.len() >= 4 && header.get(0..4) == Some(b"ADIF"))
-                || (header.len() >= 3 && header.get(0..3) == Some(b"ID3"))
+            matches!(
+                (header.first(), header.get(1)),
+                (Some(&0xFF), Some(&b1)) if (b1 & 0xF6) == 0xF0
+            ) || header.get(0..4) == Some(b"ADIF")
+                || header.get(0..3) == Some(b"ID3")
         }
         _ => false,
     }

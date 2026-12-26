@@ -978,6 +978,7 @@ component Home
         width: 720,
         height: 1280,
         bytes: 128,
+        duration_ms: 0,
         poster: None,
     }];
     let second = match primer_folder::compile_with_media(&folder, &resolved_still) {
@@ -998,6 +999,7 @@ component Home
             width: 720,
             height: 1280,
             bytes: 256,
+            duration_ms: 0,
             poster: Some(primer_compile::ResolvedPoster {
                 path: &poster_path,
                 width: 1,
@@ -1897,4 +1899,113 @@ end
     let manifest_stored = pub_stored.bundle_manifest_v2(&built_stored, key, &opts);
     assert!(manifest_stored.contains("\"hasHaptics\":true"), "{manifest_stored}");
     assert_all_json_object_keys_sorted(&manifest_stored);
+}
+
+#[test]
+fn publication_bundles_generated_media_audio_played_via_nux_audio() {
+    let media_pr = r#"use audio, Audio from "nuxie/media"
+
+shape SfxSettings
+  duration_seconds: number
+  loop: boolean
+
+source server sfx(prompt: string, seconds: number, loop: boolean): Audio
+  let clip = audio(
+    model="elevenlabs/sound-effects/v3",
+    prompt=prompt,
+    settings=SfxSettings(duration_seconds=seconds, loop=loop)
+  )
+  clip
+"#;
+    let main_pr = r#"use sfx from "media"
+use play_audio, stop_audio from "nux/audio"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  resource crack = sfx(prompt="crisp wax seal crack", seconds=0.8, loop=false)
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action trigger_crack
+    play_audio(src=crack.address, volume=0.9, pitch=1.0)
+
+  action hush
+    stop_audio()
+
+  view
+    for e in stack(nav) key=e.id
+      Home(crack=trigger_crack, hush=hush)
+
+component Home
+  props
+    crack: action
+    hush: action
+
+  view
+    column
+      button id="crack" press=crack
+        text "Crack"
+      button id="hush" press=hush
+        text "Mute"
+"#;
+    let files = [("main.pr", main_pr), ("media.pr", media_pr)];
+    let folder = Folder {
+        root: "main",
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    };
+    let first = match primer_folder::compile_with_media(&folder, &[]) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("{}", refused.text(&files)),
+    };
+    assert_eq!(first.media_steps.len(), 1);
+    let step = &first.media_steps[0];
+    assert_eq!(step.kind, primer_compile::MediaKind::Audio);
+
+    let raw_sync_mp3 = vec![0xFFu8, 0xFB, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let hash = "c".repeat(64);
+    let audio_path = primer_folder::media_asset_path(&hash, "audio/mpeg");
+    assert_eq!(audio_path, format!(".nuxie/media/{hash}.mp3"));
+    let chosen = format!("sha256:{hash}");
+    let resolved = [primer_compile::ResolvedMedia {
+        recipe: &step.recipe,
+        chosen: &chosen,
+        path: &audio_path,
+        width: 0,
+        height: 0,
+        bytes: raw_sync_mp3.len() as u64,
+        duration_ms: 820,
+        poster: None,
+    }];
+    let built = match primer_folder::compile_with_media(&folder, &resolved) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("{}", refused.text(&files)),
+    };
+    assert!(built.unused_media_resources.is_empty(), "play_audio must mark audio step used: {:?}", built.unused_media_resources);
+    assert_eq!(built.media_steps[0].seconds, 0.82);
+
+    let pub_ok = publication(&built, |path| {
+        if path == audio_path {
+            Ok(raw_sync_mp3.clone())
+        } else {
+            Err(format!("unexpected {path}"))
+        }
+    })
+    .expect("raw-sync MP3 media audio must publish cleanly");
+    let drawn = pub_ok.drawn.iter().find(|d| d.path == audio_path).expect("audio drawn entry");
+    assert_eq!(drawn.kind, DrawnKind::Audio);
+    assert_eq!(drawn.content_type, "audio/mpeg");
+    let manifest = pub_ok.manifest(|_, stored| format!("blobs/{}", stored.sha256));
+    assert!(manifest.contains("\"kind\":\"audio\""), "{manifest}");
+    assert!(manifest.contains("\"contentType\":\"audio/mpeg\""), "{manifest}");
 }

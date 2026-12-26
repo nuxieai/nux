@@ -19,14 +19,14 @@ use crate::checked::{
     Argument, Call, Expr, ExprKind, Field, Part, Pattern, Read, Step, StepsOf, To, Ty,
 };
 use crate::library::{
-    MEDIA_MODEL3D, MEDIA_MODEL3D_SHAPE, MEDIA_PICTURE, MEDIA_PICTURE_SHAPE, MEDIA_VIDEO,
-    MEDIA_VIDEO_SHAPE,
+    MEDIA_AUDIO, MEDIA_AUDIO_SHAPE, MEDIA_MODEL3D, MEDIA_MODEL3D_SHAPE, MEDIA_PICTURE,
+    MEDIA_PICTURE_SHAPE, MEDIA_VIDEO, MEDIA_VIDEO_SHAPE, PLAY_AUDIO, STOP_AUDIO,
 };
 use crate::limits::MAX_EMIT_DEPTH;
 use crate::media::{
     MEDIA_STANDIN_PREFIX, MediaAsset, MediaCase, MediaFiniteTy, MediaKind, MediaReference,
     MediaSelector, MediaSetting, MediaStep, MediaSummaryRow, MediaValue, MediaWhen, ResolvedMedia,
-    model3d_recipe, picture_recipe, picture_revision, video_recipe,
+    audio_recipe, model3d_recipe, picture_recipe, picture_revision, video_recipe,
 };
 use crate::refusals as ids;
 use crate::syntax::{self as syn, Operator, Span};
@@ -45,6 +45,7 @@ pub(in crate::check) enum ViewMediaAccept {
     Image,
     Video,
     Model3d,
+    Audio,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,6 +139,15 @@ pub(in crate::check) enum ResolvedModel3dCandidate {
     FolderAsset { path: String, bytes: u64 },
 }
 
+/// One static audio candidate resolved by [`Checker::resolve_media_audios`]:
+/// either a discovered publish-time [`MediaStep`] (`MediaKind::Audio`) or an
+/// audio file present in the Experience folder's `assets`.
+#[derive(Debug, Clone)]
+pub(in crate::check) enum ResolvedAudioCandidate {
+    MediaStep(usize),
+    FolderAsset { path: String, bytes: u64 },
+}
+
 /// Precomputed lookup tables for `source server` and `send server` bodies,
 /// built once per `eval_media` pass so Level-2 combination expansion never
 /// deep-clones `StepsDecl` or re-walks syntax trees per combination.
@@ -193,12 +203,14 @@ enum EvalError {
 
 /// Bindings active during publish-time media evaluation.
 #[derive(Default)]
-struct Env {
+struct Env<'e> {
     component: Option<usize>,
     locals: Vec<Option<MediaValue>>,
     /// Level-2 publish-time `let` results inside a `send server` body, keyed by
     /// local slot index.
     local_media_assets: HashMap<usize, MediaAsset>,
+    /// Lexical `let` bindings in an action being evaluated by [`Checker::check_audio_sends`].
+    action_lets: Option<&'e HashMap<usize, &'e Expr>>,
     /// Names and types of runtime-only locals (for example `let who = customer()`),
     /// so reading one produces the exact variable name and parameter type in
     /// the refusal message (or expands when finite-domain).
@@ -309,9 +321,22 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// Whether `ext` is any `nuxie/media` maker (`picture`, `video`, or `model3d`).
+    /// Whether `ext` is `nuxie/media`'s `audio` source.
+    pub(in crate::check) fn is_media_audio(&self, ext: usize) -> bool {
+        let (path, name) = MEDIA_AUDIO;
+        self.externs.get(ext).is_some_and(|info| {
+            info.source
+                && info.syntax.name.text == name
+                && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path)
+        })
+    }
+
+    /// Whether `ext` is any `nuxie/media` maker (`picture`, `video`, `model3d`, or `audio`).
     pub(in crate::check) fn is_media_maker(&self, ext: usize) -> bool {
-        self.is_media_picture(ext) || self.is_media_video(ext) || self.is_media_model3d(ext)
+        self.is_media_picture(ext)
+            || self.is_media_video(ext)
+            || self.is_media_model3d(ext)
+            || self.is_media_audio(ext)
     }
 
     /// Whether `ty` is `nuxie/media`'s `Picture` shape.
@@ -344,6 +369,16 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// Whether `ty` is `nuxie/media`'s `Audio` shape.
+    pub(in crate::check) fn is_media_audio_shape(&self, ty: &Ty) -> bool {
+        let Ty::Shape(shape) = ty else { return false };
+        let (path, name) = MEDIA_AUDIO_SHAPE;
+        self.shapes.get(shape.0).is_some_and(|info| {
+            info.syntax.name.text == name
+                && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path)
+        })
+    }
+
     /// The `ShapeId` of `nuxie/media`'s `Picture` shape, if loaded.
     fn media_picture_shape_id(&self) -> Option<crate::checked::ShapeId> {
         let (path, name) = MEDIA_PICTURE_SHAPE;
@@ -367,6 +402,16 @@ impl<'a> Checker<'a> {
     /// The `ShapeId` of `nuxie/media`'s `Model3D` shape, if loaded.
     fn media_model3d_shape_id(&self) -> Option<crate::checked::ShapeId> {
         let (path, name) = MEDIA_MODEL3D_SHAPE;
+        self.meter.each(self.shapes.iter().enumerate()).find_map(|(index, info)| {
+            (info.syntax.name.text == name
+                && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path))
+            .then_some(crate::checked::ShapeId(index))
+        })
+    }
+
+    /// The `ShapeId` of `nuxie/media`'s `Audio` shape, if loaded.
+    fn media_audio_shape_id(&self) -> Option<crate::checked::ShapeId> {
+        let (path, name) = MEDIA_AUDIO_SHAPE;
         self.meter.each(self.shapes.iter().enumerate()).find_map(|(index, info)| {
             (info.syntax.name.text == name
                 && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path))
@@ -734,7 +779,7 @@ impl<'a> Checker<'a> {
         steps: &[Step],
         awaited: &[crate::checked::Awaited],
         let_names: &HashMap<Span, String>,
-        env: &mut Env,
+        env: &mut Env<'_>,
         send_name: &str,
         body_file: usize,
         resolved_mutations: &mut Vec<(usize, MediaAsset)>,
@@ -1163,7 +1208,7 @@ impl<'a> Checker<'a> {
         &mut self,
         ext: usize,
         arguments: &[Argument],
-        base_env: &Env,
+        base_env: &Env<'_>,
         key_prefix: &str,
         resource_name: &str,
         let_name: Option<&str>,
@@ -1358,7 +1403,7 @@ impl<'a> Checker<'a> {
         &mut self,
         ext: usize,
         arguments: &[Argument],
-        caller_env: &Env,
+        caller_env: &Env<'_>,
         key_prefix: &str,
         resource_name: &str,
         let_name: Option<&str>,
@@ -1423,6 +1468,19 @@ impl<'a> Checker<'a> {
         if self.is_media_model3d(ext) {
             return self.eval_media_maker_step(
                 MediaKind::Model3d,
+                &evaluated_args,
+                key_prefix,
+                resource_name,
+                let_name,
+                call_text,
+                call_file,
+                call_span,
+                dedup_from,
+            );
+        }
+        if self.is_media_audio(ext) {
+            return self.eval_media_maker_step(
+                MediaKind::Audio,
                 &evaluated_args,
                 key_prefix,
                 resource_name,
@@ -1498,7 +1556,7 @@ impl<'a> Checker<'a> {
         steps: &[Step],
         awaited: &[crate::checked::Awaited],
         let_names: &HashMap<Span, String>,
-        env: &mut Env,
+        env: &mut Env<'_>,
         key_prefix: &str,
         resource_name: &str,
         call_text: &str,
@@ -1643,6 +1701,7 @@ impl<'a> Checker<'a> {
             MediaKind::Picture => picture_recipe(&model, &settings, prompt.as_deref(), &references),
             MediaKind::Video => video_recipe(&model, &settings, prompt.as_deref(), &references),
             MediaKind::Model3d => model3d_recipe(&model, &settings, prompt.as_deref(), &references),
+            MediaKind::Audio => audio_recipe(&model, &settings, prompt.as_deref(), &references),
         };
         if !self.meter.charge(recipe.len().max(1)) {
             return Err(EvalError::Refused);
@@ -1651,6 +1710,7 @@ impl<'a> Checker<'a> {
             MediaKind::Picture => self.media_picture_shape_id(),
             MediaKind::Video => self.media_video_shape_id(),
             MediaKind::Model3d => self.media_model3d_shape_id(),
+            MediaKind::Audio => self.media_audio_shape_id(),
         };
         let Some(shape) = shape else {
             return Err(EvalError::Refused);
@@ -1679,6 +1739,13 @@ impl<'a> Checker<'a> {
                     shape,
                     fields: vec![
                         MediaValue::Text { value: address, media_step: Some(step_index) },
+                    ],
+                },
+                MediaKind::Audio => MediaValue::Record {
+                    shape,
+                    fields: vec![
+                        MediaValue::Text { value: address, media_step: Some(step_index) },
+                        MediaValue::Number(seconds),
                     ],
                 },
             }
@@ -1710,10 +1777,18 @@ impl<'a> Checker<'a> {
                 }
                 let ext = entry.path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
                 match (kind, ext.as_deref()) {
-                    (MediaKind::Picture, Some("mp4" | "mov" | "webm" | "glb")) => false,
-                    (MediaKind::Video, Some("png" | "jpg" | "jpeg" | "webp" | "glb")) => false,
+                    (
+                        MediaKind::Picture,
+                        Some("mp4" | "mov" | "webm" | "glb" | "mp3" | "wav" | "ogg" | "m4a" | "aac" | "flac"),
+                    ) => false,
+                    (
+                        MediaKind::Video,
+                        Some("png" | "jpg" | "jpeg" | "webp" | "glb" | "mp3" | "wav" | "ogg" | "m4a" | "aac" | "flac"),
+                    ) => false,
                     (MediaKind::Model3d, Some("glb")) => true,
                     (MediaKind::Model3d, _) => false,
+                    (MediaKind::Audio, Some("mp3" | "wav" | "ogg" | "m4a" | "aac" | "flac")) => true,
+                    (MediaKind::Audio, _) => false,
                     _ => true,
                 }
             })
@@ -1729,6 +1804,11 @@ impl<'a> Checker<'a> {
                     } else {
                         (None, 0, 0, 0)
                     };
+                    let resolved_seconds = if matches!(kind, MediaKind::Video | MediaKind::Audio) && entry.duration_ms > 0 {
+                        entry.duration_ms as f64 / 1000.0
+                    } else {
+                        0.0
+                    };
                     (
                         entry.path.to_owned(),
                         poster,
@@ -1737,7 +1817,7 @@ impl<'a> Checker<'a> {
                         pb,
                         entry.width,
                         entry.height,
-                        0.0,
+                        resolved_seconds,
                         Some(entry.chosen.to_owned()),
                         entry.bytes,
                     )
@@ -1757,6 +1837,7 @@ impl<'a> Checker<'a> {
                         0,
                     ),
                     MediaKind::Model3d => (format!("{MEDIA_STANDIN_PREFIX}{key}.glb"), None, 0, 0, 0, 0, 0, 0.0, None, 0),
+                    MediaKind::Audio => (format!("{MEDIA_STANDIN_PREFIX}{key}.mp3"), None, 0, 0, 0, 0, 0, 0.0, None, 0),
                 },
             };
         let revision = picture_revision(&recipe, chosen.as_deref());
@@ -1988,7 +2069,7 @@ impl<'a> Checker<'a> {
     /// Clones an evaluation environment while charging every [`MediaValue`]
     /// held in `locals`, `local_media_assets`, `matched`, `selector_values`,
     /// and `prop_values` through [`Self::clone_media_value`].
-    fn clone_media_env(&self, env: &Env, bump_depth: bool) -> Result<Env, EvalError> {
+    fn clone_media_env<'e>(&self, env: &Env<'e>, bump_depth: bool) -> Result<Env<'e>, EvalError> {
         let base = env
             .locals
             .len()
@@ -2043,6 +2124,7 @@ impl<'a> Checker<'a> {
             component: env.component,
             locals,
             local_media_assets,
+            action_lets: env.action_lets,
             runtime_locals: env.runtime_locals.clone(),
             matched,
             selector_values,
@@ -2059,7 +2141,7 @@ impl<'a> Checker<'a> {
     /// Looks up the active case of a Level-2 [`MediaAsset::Table`] using
     /// `env.selector_values`, returning `EvalError::FiniteSelector` for the
     /// first unbound selector.
-    fn lookup_media_table(&self, env: &Env, selectors: &[MediaSelector], cases: &[MediaCase]) -> Result<MediaValue, EvalError> {
+    fn lookup_media_table(&self, env: &Env<'_>, selectors: &[MediaSelector], cases: &[MediaCase]) -> Result<MediaValue, EvalError> {
         if !self.meter.charge(selectors.len().max(1)) {
             return Err(EvalError::Refused);
         }
@@ -2091,11 +2173,11 @@ impl<'a> Checker<'a> {
         Err(EvalError::Refused)
     }
 
-    fn eval_expr(&self, env: &Env, expr: &Expr, file: usize) -> Result<MediaValue, EvalError> {
+    fn eval_expr(&self, env: &Env<'_>, expr: &Expr, file: usize) -> Result<MediaValue, EvalError> {
         self.eval_expr_at(env, expr, file, 0)
     }
 
-    fn eval_expr_at(&self, env: &Env, expr: &Expr, file: usize, eval_depth: usize) -> Result<MediaValue, EvalError> {
+    fn eval_expr_at(&self, env: &Env<'_>, expr: &Expr, file: usize, eval_depth: usize) -> Result<MediaValue, EvalError> {
         if !self.meter.charge(1) {
             return Err(EvalError::Refused);
         }
@@ -2237,7 +2319,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn eval_call(&self, env: &Env, call: &Call, ty: &Ty, span: Span, file: usize, eval_depth: usize) -> Result<MediaValue, EvalError> {
+    fn eval_call(&self, env: &Env<'_>, call: &Call, ty: &Ty, span: Span, file: usize, eval_depth: usize) -> Result<MediaValue, EvalError> {
         if !self.meter.charge(1) {
             return Err(EvalError::Refused);
         }
@@ -2289,12 +2371,21 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn eval_read(&self, env: &Env, read: &Read, ty: &Ty, span: Span, file: usize, eval_depth: usize) -> Result<MediaValue, EvalError> {
+    fn eval_read(&self, env: &Env<'_>, read: &Read, ty: &Ty, span: Span, file: usize, eval_depth: usize) -> Result<MediaValue, EvalError> {
         if !self.meter.charge(1) {
             return Err(EvalError::Refused);
         }
         match read {
             Read::Parameter(idx) | Read::Let(idx) => {
+                if matches!(read, Read::Let(_))
+                    && let Some(let_expr) = env.action_lets.and_then(|lets| lets.get(idx))
+                {
+                    let next_depth = eval_depth.saturating_add(1);
+                    if next_depth >= MAX_EMIT_DEPTH {
+                        return Err(self.unsupported(file, span, "value"));
+                    }
+                    return self.eval_expr_at(env, let_expr, file, next_depth);
+                }
                 if let Some(asset) = env.local_media_assets.get(idx) {
                     return match asset {
                         MediaAsset::Constant(val) => self.clone_media_value(val),
@@ -2561,6 +2652,7 @@ impl<'a> Checker<'a> {
         self.folder_pictures = crate::hashed::HashMap::new();
         self.folder_videos = crate::hashed::HashMap::new();
         self.folder_model3ds = crate::hashed::HashMap::new();
+        self.folder_audios = crate::hashed::HashMap::new();
         self.fn_proj_summaries.borrow_mut().clear();
         for (idx, asset) in self.meter.each(self.assets.iter().enumerate()) {
             match asset.kind {
@@ -2581,6 +2673,12 @@ impl<'a> Checker<'a> {
                         return;
                     }
                     self.folder_model3ds.entry(asset.path).or_insert(idx);
+                }
+                crate::AssetKind::Audio => {
+                    if !self.meter.charge(asset.path.len().max(1)) {
+                        return;
+                    }
+                    self.folder_audios.entry(asset.path).or_insert(idx);
                 }
                 _ => {}
             }
@@ -4930,7 +5028,11 @@ impl<'a> Checker<'a> {
     /// reachability and folder pictures strictly isolated from preview-only
     /// callers (`UNIV-8020` Level 3, `UNIV-8327`).
     fn collect_media_props(&mut self) {
-        if self.media_steps.is_empty() && !self.has_folder_media() && self.folder_model3ds.is_empty() {
+        if self.media_steps.is_empty()
+            && !self.has_folder_media()
+            && self.folder_model3ds.is_empty()
+            && self.folder_audios.is_empty()
+        {
             return;
         }
         const PREVIEW_CALLER: usize = usize::MAX;
@@ -6540,7 +6642,7 @@ impl<'a> Checker<'a> {
                                 return None;
                             }
                         }
-                        MediaKind::Model3d => return None,
+                        MediaKind::Model3d | MediaKind::Audio => return None,
                     }
                 }
                 MediaValue::Text { value, media_step: None } => {
@@ -6842,6 +6944,618 @@ impl<'a> Checker<'a> {
         (!resolved.is_empty()).then_some(resolved)
     }
 
+    /// Resolves a checked audio expression in `component` (`scene3d` `Input<Audio>`
+    /// or `nux/audio` `play_audio`) to every distinct discovered publish-time
+    /// [`MediaStep`] (`MediaKind::Audio`) or folder audio asset it can evaluate
+    /// to at compile time.
+    pub(in crate::check) fn resolve_media_audios(
+        &self,
+        component: usize,
+        expr: &Expr,
+    ) -> Option<Vec<ResolvedAudioCandidate>> {
+        if self.media_steps.is_empty() && self.folder_audios.is_empty() {
+            return None;
+        }
+        let file = self.components.get(component).map_or(0, |info| info.file);
+        let candidates = self.eval_media_candidates(component, expr, file)?;
+        self.resolve_audio_candidates(candidates)
+    }
+
+    /// Returns the first compile-time audio address (`MediaKind::Audio` step
+    /// address or folder `AssetKind::Audio` path) produced by `expr`, if any.
+    /// Used by visual sinks (`image`, `video`, `poster`, `model3d`, shader
+    /// textures) to refuse known audio addresses as `asset.kind` instead of
+    /// falling through to runtime string bindings.
+    pub(in crate::check) fn audio_candidate_in_expr(
+        &self,
+        component: usize,
+        expr: &Expr,
+    ) -> Option<String> {
+        if self.media_steps.is_empty() && self.folder_audios.is_empty() {
+            return None;
+        }
+        let file = self.components.get(component).map_or(0, |info| info.file);
+        let candidates = self.eval_media_candidates(component, expr, file)?;
+        for val in candidates {
+            if !self.meter.charge(1) {
+                return None;
+            }
+            match val {
+                MediaValue::Text { value, media_step: Some(step_idx) }
+                    if self
+                        .media_steps
+                        .get(step_idx)
+                        .is_some_and(|step| step.kind == MediaKind::Audio && step.address == value) =>
+                {
+                    return Some(value);
+                }
+                MediaValue::Text { value, media_step: None } => {
+                    if !self.meter.charge(value.len().max(1)) {
+                        return None;
+                    }
+                    if self.folder_audios.contains_key(value.as_str()) {
+                        return Some(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn resolve_audio_candidates(
+        &self,
+        candidates: Vec<MediaValue>,
+    ) -> Option<Vec<ResolvedAudioCandidate>> {
+        let mut resolved: Vec<ResolvedAudioCandidate> = Vec::new();
+        let mut seen_addresses: HashSet<String> = HashSet::new();
+        for val in candidates {
+            if !self.meter.charge(1) {
+                return None;
+            }
+            match val {
+                MediaValue::Text { value, media_step: Some(step_idx) } => {
+                    let step = self.media_steps.get(step_idx)?;
+                    if step.kind == MediaKind::Audio && step.address == value {
+                        if seen_addresses.insert(step.address.clone()) {
+                            resolved.push(ResolvedAudioCandidate::MediaStep(step_idx));
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                MediaValue::Text { value, media_step: None } => {
+                    if !self.meter.charge(value.len().max(1)) {
+                        return None;
+                    }
+                    let &idx = self.folder_audios.get(value.as_str())?;
+                    let asset = self.assets.get(idx)?;
+                    if asset.kind != crate::AssetKind::Audio {
+                        return None;
+                    }
+                    if seen_addresses.insert(value.clone()) {
+                        resolved.push(ResolvedAudioCandidate::FolderAsset {
+                            path: value,
+                            bytes: asset.bytes,
+                        });
+                    }
+                }
+                _ => return None,
+            }
+        }
+        (!resolved.is_empty()).then_some(resolved)
+    }
+
+    /// Evaluates `expr` inside a root action, expanding finite-domain root
+    /// selectors, finite-domain action parameters (`enum` / `boolean`), and
+    /// lexical `Step::Let` bindings in scope.
+    fn eval_action_media_candidates(
+        &self,
+        component: usize,
+        expr: &Expr,
+        file: usize,
+        runtime_locals: &HashMap<usize, (String, Option<Ty>, Span, usize)>,
+        action_lets: &HashMap<usize, &Expr>,
+    ) -> Option<Vec<MediaValue>> {
+        let mut selectors: Vec<MediaSelector> = Vec::new();
+        loop {
+            if !self.meter.charge(1) {
+                return None;
+            }
+            if selectors.is_empty() {
+                let env = Env {
+                    component: Some(component),
+                    action_lets: Some(action_lets),
+                    runtime_locals: runtime_locals.clone(),
+                    ..Env::default()
+                };
+                match self.eval_expr(&env, expr, file) {
+                    Ok(val) => return Some(vec![val]),
+                    Err(EvalError::FiniteSelector { selector }) => {
+                        selectors.push(selector);
+                        continue;
+                    }
+                    Err(_) => return None,
+                }
+            }
+
+            let mut domains: Vec<Vec<MediaValue>> = Vec::with_capacity(selectors.len());
+            for selector in &selectors {
+                if !self.meter.charge(1) {
+                    return None;
+                }
+                let values: Vec<MediaValue> = self
+                    .finite_domain(selector.finite_ty())
+                    .ok()?
+                    .into_iter()
+                    .map(|(_, val)| val)
+                    .collect();
+                if values.is_empty() {
+                    return None;
+                }
+                domains.push(values);
+            }
+
+            let mut indices = vec![0usize; domains.len()];
+            let mut results: Vec<MediaValue> = Vec::new();
+            let mut added: Option<MediaSelector> = None;
+
+            loop {
+                if !self.meter.charge(selectors.len().max(1)) {
+                    return None;
+                }
+                let mut env = Env {
+                    component: Some(component),
+                    action_lets: Some(action_lets),
+                    runtime_locals: runtime_locals.clone(),
+                    ..Env::default()
+                };
+                for ((selector, domain), &idx) in selectors.iter().zip(domains.iter()).zip(indices.iter()) {
+                    let val = self.clone_media_value(domain.get(idx)?).ok()?;
+                    env.selector_values.insert(*selector, val);
+                }
+                match self.eval_expr(&env, expr, file) {
+                    Ok(val) => results.push(val),
+                    Err(EvalError::UnreachableBranch) => {}
+                    Err(EvalError::FiniteSelector { selector }) => {
+                        if selectors.contains(&selector) {
+                            return None;
+                        }
+                        added = Some(selector);
+                        break;
+                    }
+                    Err(_) => return None,
+                }
+
+                let mut advanced = false;
+                for pos in (0..indices.len()).rev() {
+                    if !self.meter.charge(1) {
+                        return None;
+                    }
+                    let limit = domains.get(pos).map_or(0, Vec::len);
+                    if let Some(slot) = indices.get_mut(pos) {
+                        let next = slot.saturating_add(1);
+                        if next < limit {
+                            *slot = next;
+                            advanced = true;
+                            break;
+                        }
+                        *slot = 0;
+                    }
+                }
+                if !advanced {
+                    break;
+                }
+            }
+
+            if let Some(next_sel) = added {
+                selectors.push(next_sel);
+                continue;
+            }
+            return (!results.is_empty()).then_some(results);
+        }
+    }
+
+    /// Validates all declarative `nux/audio` (`play_audio` / `stop_audio`) sends
+    /// in root actions against folder `AssetKind::Audio` files and publish-time
+    /// `MediaKind::Audio` steps, recording every played audio asset into
+    /// `self.action_audio_assets` and marking resolved `MediaStep`s as used.
+    pub(super) fn check_audio_sends(&mut self) {
+        let has_audio_send = self
+            .meter
+            .each(0..self.sends.len())
+            .any(|idx| self.is_shipped(idx, PLAY_AUDIO) || self.is_shipped(idx, STOP_AUDIO));
+        if !has_audio_send || self.meter.out() {
+            return;
+        }
+
+        enum AudioSendFinding {
+            Literal { span: Span, send_name: &'static str, path: String, bundle: bool },
+            Candidates {
+                span: Span,
+                candidates: Vec<ResolvedAudioCandidate>,
+                media_steps: Vec<usize>,
+                bundle: bool,
+            },
+            WrongMediaKind { span: Span, send_name: &'static str, kind: MediaKind },
+            InvalidFolderPath { span: Span, send_name: &'static str, path: String },
+            Unresolvable { span: Span, send_name: &'static str, is_template: bool },
+        }
+
+        let root = self.root;
+        let root_file = self.components.get(root).map_or(0, |info| info.file);
+        let mut findings: Vec<AudioSendFinding> = Vec::new();
+
+        {
+            let Some(root_info) = self.components.get(root) else {
+                return;
+            };
+            let classify_expr = |expr: &Expr,
+                                 send_name: &'static str,
+                                 bundle: bool,
+                                 allow_dynamic_option: bool,
+                                 runtime_locals: &HashMap<usize, (String, Option<Ty>, Span, usize)>,
+                                 action_lets: &HashMap<usize, &Expr>|
+             -> Option<AudioSendFinding> {
+                if expr.ty == Ty::Refused {
+                    return None;
+                }
+                if let ExprKind::Text(path) = &expr.kind {
+                    return Some(AudioSendFinding::Literal {
+                        span: expr.span,
+                        send_name,
+                        path: path.clone(),
+                        bundle,
+                    });
+                }
+                let eval_values = self.eval_action_media_candidates(
+                    root,
+                    expr,
+                    root_file,
+                    runtime_locals,
+                    action_lets,
+                );
+                let Some(raw_values) = eval_values else {
+                    if allow_dynamic_option {
+                        return None;
+                    }
+                    let is_template = matches!(expr.kind, ExprKind::Template(_));
+                    return Some(AudioSendFinding::Unresolvable {
+                        span: expr.span,
+                        send_name,
+                        is_template,
+                    });
+                };
+
+                let mut candidates: Vec<ResolvedAudioCandidate> = Vec::new();
+                let mut seen_addresses: HashSet<String> = HashSet::new();
+                let mut media_steps: Vec<usize> = Vec::new();
+                for raw in raw_values {
+                    if !self.meter.charge(1) {
+                        return None;
+                    }
+                    let val = match raw {
+                        MediaValue::None if allow_dynamic_option => continue,
+                        MediaValue::Some(inner) if allow_dynamic_option => *inner,
+                        other => other,
+                    };
+                    match val {
+                        MediaValue::Text { value, media_step: Some(step_idx) } => {
+                            let Some(step) = self.media_steps.get(step_idx) else {
+                                return Some(AudioSendFinding::Unresolvable {
+                                    span: expr.span,
+                                    send_name,
+                                    is_template: false,
+                                });
+                            };
+                            if step.kind == MediaKind::Audio && step.address == value {
+                                if !media_steps.contains(&step_idx) {
+                                    media_steps.push(step_idx);
+                                }
+                                if seen_addresses.insert(step.address.clone()) {
+                                    candidates.push(ResolvedAudioCandidate::MediaStep(step_idx));
+                                }
+                            } else {
+                                return Some(AudioSendFinding::WrongMediaKind {
+                                    span: expr.span,
+                                    send_name,
+                                    kind: step.kind,
+                                });
+                            }
+                        }
+                        MediaValue::Text { value, media_step: None } => {
+                            if let Some(&idx) = self.folder_audios.get(value.as_str())
+                                && let Some(asset) = self.assets.get(idx)
+                                && asset.kind == crate::AssetKind::Audio
+                            {
+                                if seen_addresses.insert(value.clone()) {
+                                    candidates.push(ResolvedAudioCandidate::FolderAsset {
+                                        path: value,
+                                        bytes: asset.bytes,
+                                    });
+                                }
+                            } else {
+                                return Some(AudioSendFinding::InvalidFolderPath {
+                                    span: expr.span,
+                                    send_name,
+                                    path: value,
+                                });
+                            }
+                        }
+                        _ => {
+                            return Some(AudioSendFinding::Unresolvable {
+                                span: expr.span,
+                                send_name,
+                                is_template: false,
+                            });
+                        }
+                    }
+                }
+                if candidates.is_empty() {
+                    if allow_dynamic_option {
+                        return None;
+                    }
+                    return Some(AudioSendFinding::Unresolvable {
+                        span: expr.span,
+                        send_name,
+                        is_template: false,
+                    });
+                }
+                Some(AudioSendFinding::Candidates {
+                    span: expr.span,
+                    candidates,
+                    media_steps,
+                    bundle,
+                })
+            };
+
+            enum WalkItem<'s> {
+                Step(&'s Step),
+                Block(&'s [Step]),
+                PopScope(usize),
+            }
+
+            for (action_idx, action) in root_info.actions.iter().enumerate() {
+                if !self.meter.charge(1) {
+                    return;
+                }
+                let mut runtime_locals: HashMap<usize, (String, Option<Ty>, Span, usize)> = HashMap::new();
+                if let Some(receives) = root_info.receives.get(action_idx) {
+                    for (p_idx, field) in receives.iter().enumerate() {
+                        if !self.meter.charge(1) {
+                            return;
+                        }
+                        runtime_locals.insert(
+                            p_idx,
+                            (field.name.text.clone(), Some(field.ty.clone()), field.name.span, root_file),
+                        );
+                    }
+                }
+
+                let mut action_lets: HashMap<usize, &Expr> = HashMap::new();
+                let mut undo: Vec<(usize, Option<&Expr>)> = Vec::new();
+                let mut work: Vec<WalkItem<'_>> = vec![WalkItem::Block(action.steps.as_slice())];
+                while let Some(item) = work.pop() {
+                    if !self.meter.charge(1) {
+                        return;
+                    }
+                    let step = match item {
+                        WalkItem::PopScope(mark) => {
+                            while undo.len() > mark {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                if let Some((local, prev)) = undo.pop() {
+                                    match prev {
+                                        Some(old) => {
+                                            action_lets.insert(local, old);
+                                        }
+                                        None => {
+                                            action_lets.remove(&local);
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        WalkItem::Block(steps) => {
+                            work.push(WalkItem::PopScope(undo.len()));
+                            for s in self.meter.each(steps.iter().rev()) {
+                                work.push(WalkItem::Step(s));
+                            }
+                            continue;
+                        }
+                        WalkItem::Step(step) => step,
+                    };
+                    match step {
+                        Step::Let { local, value, .. } => {
+                            let prev = action_lets.insert(*local, value);
+                            undo.push((*local, prev));
+                        }
+                        Step::If { condition, then, otherwise, .. } => {
+                            if !matches!(condition.kind, ExprKind::Boolean(true))
+                                && let Some(other) = otherwise
+                            {
+                                work.push(WalkItem::Block(other.as_slice()));
+                            }
+                            if !matches!(condition.kind, ExprKind::Boolean(false)) {
+                                work.push(WalkItem::Block(then.as_slice()));
+                            }
+                        }
+                        Step::Match { cases, .. } => {
+                            for case in self.meter.each(cases.iter().rev()) {
+                                work.push(WalkItem::Block(case.steps.as_slice()));
+                            }
+                        }
+                        Step::Send { send, arguments, .. } => {
+                            let is_play = self.is_shipped(send.0, PLAY_AUDIO);
+                            let is_stop = !is_play && self.is_shipped(send.0, STOP_AUDIO);
+                            if !is_play && !is_stop {
+                                continue;
+                            }
+                            let Some(src_arg) = arguments.iter().find(|arg| matches!(arg.to, To::Parameter(0))) else {
+                                continue;
+                            };
+                            if is_play {
+                                if let Some(finding) = classify_expr(
+                                    &src_arg.value,
+                                    PLAY_AUDIO.1,
+                                    true,
+                                    false,
+                                    &runtime_locals,
+                                    &action_lets,
+                                ) {
+                                    findings.push(finding);
+                                }
+                            } else {
+                                // `stop_audio(src: option<string>)`: omitted or `none` stops all clips;
+                                // explicit `src="..."` / `src=clip.address` (possibly wrapped in `As`
+                                // for `option<string>`) validates statically; dynamic `option<string>`
+                                // is allowed without bundling.
+                                match &src_arg.value.kind {
+                                    ExprKind::None => {}
+                                    ExprKind::As(inner) => {
+                                        if let Some(finding) = classify_expr(
+                                            inner,
+                                            STOP_AUDIO.1,
+                                            false,
+                                            true,
+                                            &runtime_locals,
+                                            &action_lets,
+                                        ) {
+                                            findings.push(finding);
+                                        }
+                                    }
+                                    _ => {
+                                        if let Some(finding) = classify_expr(
+                                            &src_arg.value,
+                                            STOP_AUDIO.1,
+                                            false,
+                                            true,
+                                            &runtime_locals,
+                                            &action_lets,
+                                        ) {
+                                            findings.push(finding);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        for finding in findings {
+            if !self.meter.charge(1) {
+                return;
+            }
+            match finding {
+                AudioSendFinding::Literal { span, send_name, path, bundle } => {
+                    let Some(row) = self.asset_row(root_file, span, &path) else {
+                        continue;
+                    };
+                    if row.kind != crate::AssetKind::Audio {
+                        let message = Self::non_audio_asset_message(&path, row.kind, send_name);
+                        self.refuse(root_file, span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                        continue;
+                    }
+                    if bundle {
+                        if !self.count_shown_asset_bytes(root_file, span, &path, row.bytes) {
+                            continue;
+                        }
+                        self.record_action_audio_asset(path);
+                    }
+                }
+                AudioSendFinding::Candidates { span, candidates, media_steps, bundle } => {
+                    if !bundle {
+                        continue;
+                    }
+                    {
+                        let entry = self.view_resolved_media_steps.entry(root).or_default();
+                        for step_idx in media_steps {
+                            entry.insert(step_idx);
+                        }
+                    }
+                    for candidate in candidates {
+                        if !self.meter.charge(1) {
+                            return;
+                        }
+                        match candidate {
+                            ResolvedAudioCandidate::MediaStep(step_idx) => {
+                                let Some((address, is_chosen, bytes)) = self.media_steps.get(step_idx).map(|step| {
+                                    (step.address.clone(), step.chosen.is_some(), step.bytes)
+                                }) else {
+                                    continue;
+                                };
+                                if is_chosen && !self.count_shown_asset_bytes(root_file, span, &address, bytes) {
+                                    continue;
+                                }
+                                self.record_action_audio_asset(address);
+                            }
+                            ResolvedAudioCandidate::FolderAsset { path, bytes } => {
+                                if !self.count_shown_asset_bytes(root_file, span, &path, bytes) {
+                                    continue;
+                                }
+                                self.record_action_audio_asset(path);
+                            }
+                        }
+                    }
+                }
+                AudioSendFinding::WrongMediaKind { span, send_name, kind } => {
+                    let kind_label = match kind {
+                        MediaKind::Picture => "a picture",
+                        MediaKind::Video => "a video",
+                        MediaKind::Model3d => "a 3D model",
+                        MediaKind::Audio => "an audio clip",
+                    };
+                    let message = format!(
+                        "`{send_name}` takes an audio clip (`Audio.address` or an audio file path), not {kind_label}"
+                    );
+                    self.refuse(root_file, span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                }
+                AudioSendFinding::InvalidFolderPath { span, send_name, path } => {
+                    let Some(row) = self.asset_row(root_file, span, &path) else {
+                        continue;
+                    };
+                    if row.kind != crate::AssetKind::Audio {
+                        let message = Self::non_audio_asset_message(&path, row.kind, send_name);
+                        self.refuse(root_file, span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                    }
+                }
+                AudioSendFinding::Unresolvable { span, send_name, is_template } => {
+                    let what = if is_template {
+                        "a template, worked out as the Experience runs"
+                    } else {
+                        "a dynamic value"
+                    };
+                    let message = format!(
+                        "`{send_name}` takes a quoted audio file path or a compile-time `nuxie/media` `Audio.address` so the compiler can verify and bundle the clip, and this is {what}"
+                    );
+                    self.refuse(root_file, span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                }
+            }
+        }
+    }
+
+    fn non_audio_asset_message(path: &str, kind: crate::AssetKind, target: &str) -> String {
+        match kind {
+            crate::AssetKind::Picture { .. } => format!("`{path}` is a picture, and `{target}` takes an audio file"),
+            crate::AssetKind::Font => format!("`{path}` is a font, and `{target}` takes an audio file"),
+            crate::AssetKind::Video { .. } => format!("`{path}` is a video, and `{target}` takes an audio file"),
+            crate::AssetKind::Shader => format!("`{path}` is a shader, and `{target}` takes an audio file"),
+            crate::AssetKind::Model3d => format!("`{path}` is a 3D model, and `{target}` takes an audio file"),
+            _ => format!("`{path}` is not a supported audio file (`.wav`, `.mp3`, `.ogg`, `.m4a`, `.aac`, or `.flac`)"),
+        }
+    }
+
+    fn record_action_audio_asset(&mut self, path: String) {
+        if self.action_audio_asset_set.insert(path.clone()) {
+            self.action_audio_assets.push(path);
+        }
+    }
+
     fn push_media_step(&mut self, step: MediaStep, file_idx: usize, call_span: Span) {
         self.media_steps.push(step);
         self.media_step_places.push((crate::checked::FileId(file_idx), call_span, None));
@@ -6888,6 +7602,7 @@ impl<'a> Checker<'a> {
                 }
                 ViewMediaAccept::Video => step.kind == MediaKind::Video && step.address == value,
                 ViewMediaAccept::Model3d => step.kind == MediaKind::Model3d && step.address == value,
+                ViewMediaAccept::Audio => step.kind == MediaKind::Audio && step.address == value,
             };
             if accepted {
                 entry.insert(step_idx);
@@ -7932,7 +8647,13 @@ impl<'a> Checker<'a> {
         }
         match val {
             MediaValue::Text { media_step: Some(step_idx), .. } if proj.is_empty() => {
-                found.insert(*step_idx);
+                if self
+                    .media_steps
+                    .get(*step_idx)
+                    .is_some_and(|step| step.kind != MediaKind::Audio)
+                {
+                    found.insert(*step_idx);
+                }
             }
             MediaValue::Record { shape, fields } => {
                 if let Some((&(proj_shape, field_idx), rest)) = proj.split_last() {

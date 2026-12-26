@@ -348,6 +348,7 @@ fn multi_choice_image_matches_single_image_intrinsic_sizing_and_live_switches() 
             width: 200,
             height: 100,
             bytes: 33,
+            duration_ms: 0,
             poster: None,
         },
         ResolvedMedia {
@@ -357,6 +358,7 @@ fn multi_choice_image_matches_single_image_intrinsic_sizing_and_live_switches() 
             width: 100,
             height: 200,
             bytes: 33,
+            duration_ms: 0,
             poster: None,
         },
     ];

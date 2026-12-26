@@ -1,0 +1,2 @@
+send client play_audio(src: string, volume: option<number>, pitch: option<number>, loop: option<boolean>)
+send client stop_audio(src: option<string>)
