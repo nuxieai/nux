@@ -412,7 +412,22 @@ pub fn decode_straight_rgba_with_limit(
         if !is_complete_webp_container(bounded) {
             return None;
         }
-        decode_apple_straight_image_rgba(bounded, expected_w, expected_h, effective_limit)?
+        let patches = webp_preserve_alpha_patches(bounded);
+        let patched = if patches.count == 0 {
+            None
+        } else {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(bounded.len()).ok()?;
+            buf.extend_from_slice(bounded);
+            for (offset, byte) in patches.as_slice() {
+                if let Some(slot) = buf.get_mut(*offset) {
+                    *slot = *byte;
+                }
+            }
+            Some(buf)
+        };
+        let webp_bytes = patched.as_deref().unwrap_or(bounded);
+        decode_apple_straight_image_rgba(webp_bytes, expected_w, expected_h, effective_limit)?
     } else {
         return None;
     };
@@ -552,6 +567,187 @@ fn decode_portable_straight_jpeg_rgba(
     Some((width, height, pixels))
 }
 
+#[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
+#[derive(Clone, Copy)]
+struct WebpBytePatches {
+    entries: [(usize, u8); 2],
+    count: usize,
+}
+
+#[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
+impl WebpBytePatches {
+    const EMPTY: Self = Self {
+        entries: [(usize::MAX, 0); 2],
+        count: 0,
+    };
+
+    fn push(&mut self, offset: usize, byte: u8) {
+        if let Some(slot) = self.entries.get_mut(self.count) {
+            *slot = (offset, byte);
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn as_slice(&self) -> &[(usize, u8)] {
+        self.entries.get(..self.count).unwrap_or(&[])
+    }
+}
+
+#[cfg(all(feature = "software-decoders", any(not(target_vendor = "apple"), test)))]
+struct PatchedByteReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    patches: WebpBytePatches,
+}
+
+#[cfg(all(feature = "software-decoders", any(not(target_vendor = "apple"), test)))]
+impl<'a> PatchedByteReader<'a> {
+    fn new(data: &'a [u8], patches: WebpBytePatches) -> Self {
+        Self {
+            data,
+            pos: 0,
+            patches,
+        }
+    }
+}
+
+#[cfg(all(feature = "software-decoders", any(not(target_vendor = "apple"), test)))]
+impl std::io::Read for PatchedByteReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let avail = std::io::BufRead::fill_buf(self)?;
+        let n = avail.len().min(buf.len());
+        if let (Some(dst), Some(src)) = (buf.get_mut(..n), avail.get(..n)) {
+            dst.copy_from_slice(src);
+        }
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+#[cfg(all(feature = "software-decoders", any(not(target_vendor = "apple"), test)))]
+impl std::io::BufRead for PatchedByteReader<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.pos >= self.data.len() {
+            return Ok(&[]);
+        }
+        let mut next_patch = self.data.len();
+        let active = self.patches.entries.get(..self.patches.count).unwrap_or(&[]);
+        for (idx, &(offset, _)) in active.iter().enumerate() {
+            if offset == self.pos {
+                if let Some((_, byte)) = self.patches.entries.get(idx) {
+                    return Ok(std::slice::from_ref(byte));
+                }
+            } else if offset > self.pos && offset < next_patch {
+                next_patch = offset;
+            }
+        }
+        Ok(self.data.get(self.pos..next_patch).unwrap_or(&[]))
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = self.pos.saturating_add(amt).min(self.data.len());
+    }
+}
+
+#[cfg(all(feature = "software-decoders", any(not(target_vendor = "apple"), test)))]
+impl std::io::Seek for PatchedByteReader<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let len_i64 = i64::try_from(self.data.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "slice exceeds i64")
+        })?;
+        let target: i64 = match pos {
+            std::io::SeekFrom::Start(offset) => i64::try_from(offset).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek overflow")
+            })?,
+            std::io::SeekFrom::End(delta) => len_i64.checked_add(delta).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek overflow")
+            })?,
+            std::io::SeekFrom::Current(delta) => {
+                let cur = i64::try_from(self.pos).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek overflow")
+                })?;
+                cur.checked_add(delta).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek overflow")
+                })?
+            }
+        };
+        if target < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        let target_usize = usize::try_from(target).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek overflow")
+        })?;
+        self.pos = target_usize;
+        Ok(u64::try_from(target_usize).unwrap_or(u64::MAX))
+    }
+}
+
+/// Returns the payload start offset of the first top-level `VP8L` chunk inside
+/// a validated `VP8X` RIFF slice, if present.
+#[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
+fn webp_vp8x_vp8l_payload_offset(bounded: &[u8]) -> Option<usize> {
+    let mut offset = 12usize;
+    while let Some(header) = bounded.get(offset..).and_then(|rest| rest.get(..8)) {
+        let header: &[u8; 8] = header.try_into().ok()?;
+        let [c0, c1, c2, c3, n0, n1, n2, n3] = *header;
+        let payload_start = offset.checked_add(8)?;
+        if &[c0, c1, c2, c3] == b"VP8L" {
+            return Some(payload_start);
+        }
+        let size = usize::try_from(u32::from_le_bytes([n0, n1, n2, n3])).ok()?;
+        let end = payload_start.checked_add(size)?;
+        offset = end.checked_add(size & 1)?;
+    }
+    None
+}
+
+/// RFC 9649 §3 defines the VP8L `alpha_is_used` header bit as a non-normative
+/// hint, yet both `image-webp` 0.2.4 and Apple ImageIO drop the decoded alpha
+/// channel when that bit (or the `VP8X` alpha flag) is clear. Force the
+/// lossless/animated alpha flag on so straight RGBA samples are always
+/// retained without discarding real transparency.
+#[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
+fn webp_preserve_alpha_patches(bounded: &[u8]) -> WebpBytePatches {
+    let mut patches = WebpBytePatches::EMPTY;
+    match bounded.get(12..16) {
+        Some(b"VP8L") => {
+            if let Some(&byte) = bounded.get(24)
+                && (byte & 0x10) == 0
+            {
+                patches.push(24, byte | 0x10);
+            }
+        }
+        Some(b"VP8X") => {
+            let Some(&flags) = bounded.get(20) else {
+                return patches;
+            };
+            let is_animated = (flags & 0x02) != 0;
+            let has_alpha_flag = (flags & 0x10) != 0;
+            if is_animated {
+                if !has_alpha_flag {
+                    patches.push(20, flags | 0x10);
+                }
+            } else if let Some(vp8l_payload) = webp_vp8x_vp8l_payload_offset(bounded) {
+                if !has_alpha_flag {
+                    patches.push(20, flags | 0x10);
+                }
+                if let Some(hint_off) = vp8l_payload.checked_add(4)
+                    && let Some(&hint_byte) = bounded.get(hint_off)
+                    && (hint_byte & 0x10) == 0
+                {
+                    patches.push(hint_off, hint_byte | 0x10);
+                }
+            }
+        }
+        _ => {}
+    }
+    patches
+}
+
 #[cfg(all(feature = "software-decoders", any(not(target_vendor = "apple"), test)))]
 fn decode_portable_straight_webp_rgba(
     data: &[u8],
@@ -564,7 +760,8 @@ fn decode_portable_straight_webp_rgba(
     if !is_complete_webp_container(bounded) {
         return None;
     }
-    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bounded)).ok()?;
+    let reader = PatchedByteReader::new(bounded, webp_preserve_alpha_patches(bounded));
+    let mut decoder = image_webp::WebPDecoder::new(reader).ok()?;
     let codec_limit = max_decoded_bytes.saturating_add(64 * 1024);
     decoder.set_memory_limit(codec_limit);
     let (width, height) = decoder.dimensions();
@@ -4710,6 +4907,41 @@ mod tests {
             .expect("platform straight-alpha WebP decode");
         assert_eq!((decoded.width, decoded.height), (2, 1));
         assert_eq!(decoded.pixels, straight_pixels);
+
+        // RFC 9649 §3: VP8L `alpha_is_used` (bit 4 of byte 24) is only a hint;
+        // clearing it on a transparent VP8L must still preserve exact RGBA pixels!
+        let mut lossless_rgba_hint_cleared = lossless_rgba.clone();
+        lossless_rgba_hint_cleared[24] &= !0x10;
+        let portable_hint_cleared =
+            super::decode_portable_straight_webp_rgba(&lossless_rgba_hint_cleared, 8)
+                .expect("portable VP8L decode with alpha_is_used cleared");
+        assert_eq!(portable_hint_cleared.2, straight_pixels);
+        let platform_hint_cleared =
+            super::decode_straight_rgba_with_limit(&lossless_rgba_hint_cleared, 8)
+                .expect("platform VP8L decode with alpha_is_used cleared");
+        assert_eq!(platform_hint_cleared.pixels, straight_pixels);
+
+        // Static VP8X + transparent VP8L with VP8X alpha flag cleared must also preserve alpha.
+        let vp8l_hint_cleared_chunk = &lossless_rgba_hint_cleared[12..];
+        let vp8l_hc_pad = vp8l_hint_cleared_chunk.len() & 1;
+        let vp8x_hc_body =
+            u32::try_from(4 + 18 + vp8l_hint_cleared_chunk.len() + vp8l_hc_pad).unwrap();
+        let mut vp8x_hint_cleared = Vec::new();
+        vp8x_hint_cleared.extend_from_slice(b"RIFF");
+        vp8x_hint_cleared.extend_from_slice(&vp8x_hc_body.to_le_bytes());
+        vp8x_hint_cleared.extend_from_slice(b"WEBPVP8X");
+        vp8x_hint_cleared.extend_from_slice(&10u32.to_le_bytes());
+        vp8x_hint_cleared.extend_from_slice(&[0x00, 0, 0, 0, 1, 0, 0, 0, 0, 0]); // alpha flag clear, 2x1
+        vp8x_hint_cleared.extend_from_slice(vp8l_hint_cleared_chunk);
+        if vp8l_hc_pad == 1 {
+            vp8x_hint_cleared.push(0);
+        }
+        let vp8x_hc_portable = super::decode_portable_straight_webp_rgba(&vp8x_hint_cleared, 8)
+            .expect("portable VP8X+VP8L decode with alpha flags cleared");
+        assert_eq!(vp8x_hc_portable.2, straight_pixels);
+        let vp8x_hc_platform = super::decode_straight_rgba_with_limit(&vp8x_hint_cleared, 8)
+            .expect("platform VP8X+VP8L decode with alpha flags cleared");
+        assert_eq!(vp8x_hc_platform.pixels, straight_pixels);
 
         // Opaque RGB lossless WebP expands alpha to 255.
         let mut lossless_rgb = Vec::new();
