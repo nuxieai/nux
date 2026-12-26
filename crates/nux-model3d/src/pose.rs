@@ -325,13 +325,51 @@ pub fn blend_sampled(from: &SampledPose, to: &SampledPose, alpha: f32) -> Sample
     SampledPose { parts, weights }
 }
 
+#[inline]
+fn scale_safe_len3([x, y, z]: [f32; 3]) -> f32 {
+    let max_abs = x.abs().max(y.abs()).max(z.abs());
+    if !max_abs.is_finite() || max_abs == 0.0 {
+        return 0.0;
+    }
+    let (sx, sy, sz) = (x / max_abs, y / max_abs, z / max_abs);
+    let len = max_abs * (sx * sx + sy * sy + sz * sz).sqrt();
+    if len.is_finite() { len } else { max_abs }
+}
+
+#[inline]
+fn normalized_det3(m: &Matrix) -> f32 {
+    let norm_col = |[x, y, z]: [f32; 3]| -> Option<[f32; 3]> {
+        let max_abs = x.abs().max(y.abs()).max(z.abs());
+        if !max_abs.is_finite() || max_abs == 0.0 {
+            return None;
+        }
+        let (sx, sy, sz) = (x / max_abs, y / max_abs, z / max_abs);
+        let len = (sx * sx + sy * sy + sz * sz).sqrt();
+        (len.is_finite() && len > 0.0).then_some([sx / len, sy / len, sz / len])
+    };
+    let Some(u0) = norm_col([m[0], m[1], m[2]]) else {
+        return 0.0;
+    };
+    let Some(u1) = norm_col([m[4], m[5], m[6]]) else {
+        return 0.0;
+    };
+    let Some(u2) = norm_col([m[8], m[9], m[10]]) else {
+        return 0.0;
+    };
+    let cx = u1[1] * u2[2] - u1[2] * u2[1];
+    let cy = u1[2] * u2[0] - u1[0] * u2[2];
+    let cz = u1[0] * u2[1] - u1[1] * u2[0];
+    u0[0] * cx + u0[1] * cy + u0[2] * cz
+}
+
 fn decompose_matrix_node_translation_scale(m: &Matrix) -> ([f32; 3], [f32; 3]) {
     let translation = [m[12], m[13], m[14]];
-    let mut sx = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
-    let sy = (m[4] * m[4] + m[5] * m[5] + m[6] * m[6]).sqrt();
-    let sz = (m[8] * m[8] + m[9] * m[9] + m[10] * m[10]).sqrt();
-    // Preserve reflection polarity for matrix-backed nodes with negative determinant.
-    if crate::math::determinant3(m) < 0.0 {
+    let mut sx = scale_safe_len3([m[0], m[1], m[2]]);
+    let sy = scale_safe_len3([m[4], m[5], m[6]]);
+    let sz = scale_safe_len3([m[8], m[9], m[10]]);
+    // Preserve reflection polarity for matrix-backed nodes using scale-invariant
+    // normalized columns so extreme scales (1e-20 / 1e20) never overflow/underflow.
+    if normalized_det3(m) < 0.0 {
         sx = -sx;
     }
     let scale = [
@@ -1224,5 +1262,58 @@ mod tests {
             &[],
         );
         assert_eq!(p_sing_add.locals[0], singular_rot_matrix);
+
+        // Extreme finite scales (1e20 and 1e-20, including reflection) must be preserved
+        // under additive identity overrides without squaring overflow/underflow.
+        for scale in [
+            [1e20_f32, 1e20, 1e20],
+            [-1e20_f32, 1e20, 1e20],
+            [1e-20_f32, 1e-20, 1e-20],
+            [-1e-20_f32, 1e-20, 1e-20],
+        ] {
+            let extreme_m = math::trs(
+                [0.0, 1.0, 0.0],
+                quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_4),
+                scale,
+            );
+            let extreme_model = Model {
+                meshes: Vec::new(),
+                materials: Vec::new(),
+                textures: Vec::new(),
+                images: Vec::new(),
+                nodes: vec![Node {
+                    name: Some("Extreme".to_owned()),
+                    parent: None,
+                    children: Vec::new(),
+                    transform: Transform::Matrix(extreme_m),
+                    mesh: None,
+                    skin: None,
+                    weights: None,
+                }],
+                scene: vec![0],
+                skins: Vec::new(),
+                animations: Vec::new(),
+                draws: Vec::new(),
+                bounds: Bounds::EMPTY,
+                skipped: Vec::new(),
+                order: vec![0],
+            };
+            let posed = evaluate_with_bone_overrides(
+                &extreme_model,
+                None,
+                0.0,
+                &[BoneRotationOverride::additive(0, quat::IDENTITY, 1.0)],
+                &[],
+            );
+            let tol = scale[0].abs() * 1e-4;
+            for i in 0..16 {
+                assert!(
+                    (posed.locals[0][i] - extreme_m[i]).abs() <= tol.max(1e-5),
+                    "extreme scale {scale:?} mismatch at {i}: {:?} vs {:?}",
+                    posed.locals[0],
+                    extreme_m
+                );
+            }
+        }
     }
 }
