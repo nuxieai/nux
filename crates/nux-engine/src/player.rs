@@ -3904,4 +3904,70 @@ mod tests {
             "overflow-x=clip must keep Y axis unclipped"
         );
     }
+
+    #[test]
+    fn register_model3d_validated_loads_ext_texture_webp_glb_with_exact_rgba_pixels() {
+        const VALID_2X1_WEBP: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, 0x22, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x4c, 0x15, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x10, 0x0f, 0x70, 0x04,
+            0xbc, 0x43, 0xc2, 0x9f, 0x67, 0xb8, 0x80, 0x31, 0xa2, 0x02, 0x11, 0xfd, 0x0f, 0x00,
+        ];
+        const EXPECTED_RGBA: [u8; 8] = [240, 120, 60, 128, 128, 128, 255, 0];
+
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let img_offset = bin.len();
+        bin.extend_from_slice(VALID_2X1_WEBP);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"extensionsUsed":["EXT_texture_webp"],"extensionsRequired":["EXT_texture_webp"],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":{img_offset},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],"images":[{{"bufferView":1,"mimeType":"image/webp"}}],"textures":[{{"extensions":{{"EXT_texture_webp":{{"source":0}}}}}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len(),
+            VALID_2X1_WEBP.len()
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let extracted = nux_model3d::extract_encoded_images(&glb).expect("extract WebP images");
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].format, nux_model3d::ImageFormat::WebP);
+        assert_eq!(extracted[0].format.mime_type(), "image/webp");
+
+        let baked = BakedModel3d::from_glb(&glb).expect("bake EXT_texture_webp GLB");
+        assert_eq!(baked.baked.images.len(), 1);
+        let decoded = baked.baked.images[0]
+            .as_ref()
+            .expect("decoded straight-alpha WebP texture");
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.pixels, EXPECTED_RGBA);
+
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        let (id, is_new) = file
+            .register_model3d_validated("trellis.glb", &glb)
+            .expect("register EXT_texture_webp GLB");
+        assert!(is_new);
+        let (id_again, is_new_again) = file
+            .register_model3d_validated("trellis.glb", &glb)
+            .expect("re-register EXT_texture_webp GLB");
+        assert_eq!(id_again, id);
+        assert!(!is_new_again);
+        assert!(file.has_model3d("trellis.glb"));
+        assert_eq!(file.model3d("trellis.glb").as_deref(), Some(glb.as_slice()));
+    }
 }

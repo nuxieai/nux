@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 default = ["software-decoders"]
-# Enable pure-Rust software PNG/JPEG texture decoding via `nux-image-codec`.
+# Enable pure-Rust software PNG/JPEG/WebP texture decoding via `nux-image-codec`.
 # Omit via `default-features = false` on browser WASM / Apple-only hosts that
 # decode textures externally or via native ImageIO.
 software-decoders = ["nux-image-codec/software-decoders"]

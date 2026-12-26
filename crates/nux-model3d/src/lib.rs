@@ -187,7 +187,7 @@ pub fn read(bytes: &[u8]) -> Result<Model, ReadError> {
     read_within(bytes, &Budget::for_file(bytes.len())).map_err(|e| *e)
 }
 
-/// Extracts the deduplicated raw encoded texture images (`PNG` / `JPEG`)
+/// Extracts the deduplicated raw encoded texture images (`PNG` / `JPEG` / `WebP`)
 /// referenced by a binary glTF (`.glb`) or self-contained `.gltf` payload in
 /// the exact index order used by [`Model::images`] and
 /// [`bake::try_bake_model_with_images`], without decoding pixel data or

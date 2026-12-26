@@ -336,6 +336,26 @@ pub fn decode_apple_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
     })
 }
 
+/// Inspect the header of an encoded PNG, JPEG, or WebP image and return its
+/// raw dimensions without enforcing dimension ceilings or allocating pixels.
+///
+/// Useful when a caller enforces its own cumulative decoded-pixel budget
+/// across multiple images and wants to distinguish an oversized image from
+/// corrupt/unsupported bytes.
+#[must_use]
+pub fn peek_encoded_image_dimensions(data: &[u8]) -> Option<DecodedImageDimensions> {
+    let (width, height) = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        parse_png_ihdr_dimensions(data)?
+    } else if data.starts_with(&[0xff, 0xd8]) {
+        parse_jpeg_sof_dimensions(data)?
+    } else if is_webp_container(data) {
+        parse_webp_header_dimensions(data)?
+    } else {
+        return None;
+    };
+    Some(DecodedImageDimensions { width, height })
+}
+
 /// Inspect the header of an encoded PNG or JPEG image and return its
 /// raw dimensions without enforcing dimension ceilings or allocating pixels.
 ///
@@ -354,7 +374,7 @@ pub fn peek_png_or_jpeg_dimensions(data: &[u8]) -> Option<DecodedImageDimensions
     Some(DecodedImageDimensions { width, height })
 }
 
-/// Decode an encoded PNG or JPEG image into tightly-packed **straight-alpha**
+/// Decode an encoded PNG, JPEG, or WebP image into tightly-packed **straight-alpha**
 /// RGBA8 pixels while enforcing `max_decoded_bytes` before pixel allocation.
 ///
 /// Unlike [`decode_image_rgba`], RGB channels are never premultiplied by alpha
@@ -385,6 +405,14 @@ pub fn decode_straight_rgba_with_limit(
             return None;
         }
         decode_apple_straight_image_rgba(data, expected_w, expected_h, effective_limit)?
+    } else if is_webp_container(data) {
+        let bounded = webp_riff_slice(data)?;
+        let (expected_w, expected_h) = parse_webp_header_dimensions(bounded)?;
+        decoded_rgba_len_with_limit(expected_w, expected_h, Some(effective_limit))?;
+        if !is_complete_webp_container(bounded) {
+            return None;
+        }
+        decode_apple_straight_image_rgba(bounded, expected_w, expected_h, effective_limit)?
     } else {
         return None;
     };
@@ -393,6 +421,8 @@ pub fn decode_straight_rgba_with_limit(
         decode_portable_straight_png_rgba(data, effective_limit)?
     } else if data.starts_with(&[0xff, 0xd8]) {
         decode_portable_straight_jpeg_rgba(data, effective_limit)?
+    } else if is_webp_container(data) {
+        decode_portable_straight_webp_rgba(data, effective_limit)?
     } else {
         return None;
     };
@@ -519,6 +549,40 @@ fn decode_portable_straight_jpeg_rgba(
             }
         }
     }
+    Some((width, height, pixels))
+}
+
+#[cfg(all(feature = "software-decoders", any(not(target_vendor = "apple"), test)))]
+fn decode_portable_straight_webp_rgba(
+    data: &[u8],
+    max_decoded_bytes: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let bounded = webp_riff_slice(data)?;
+    let (expected_w, expected_h) = parse_webp_header_dimensions(bounded)?;
+    let expected_rgba =
+        decoded_rgba_len_with_limit(expected_w, expected_h, Some(max_decoded_bytes))?;
+    if !is_complete_webp_container(bounded) {
+        return None;
+    }
+    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bounded)).ok()?;
+    let codec_limit = max_decoded_bytes.saturating_add(64 * 1024);
+    decoder.set_memory_limit(codec_limit);
+    let (width, height) = decoder.dimensions();
+    if (width, height) != (expected_w, expected_h) {
+        return None;
+    }
+    let has_alpha = decoder.has_alpha();
+    let output_buffer_size = decoder.output_buffer_size()?;
+    if output_buffer_size > expected_rgba {
+        return None;
+    }
+    let mut decoded = zeroed_buffer(output_buffer_size)?;
+    decoder.read_image(&mut decoded).ok()?;
+    let pixels = if has_alpha {
+        decoded
+    } else {
+        expand_pixels_to_rgba::<3>(&decoded, |[r, g, b]| [r, g, b, 255])?
+    };
     Some((width, height, pixels))
 }
 
@@ -3069,6 +3133,10 @@ mod preflight_tests {
             let straight = decode_straight_rgba_with_limit(VALID_1X1_PNG, 4)
                 .expect("Apple ImageIO straight PNG decode");
             assert_eq!(straight.pixels, [240, 120, 60, 128]);
+            let straight_webp = decode_straight_rgba_with_limit(VALID_2X2_LOSSY_WEBP, 16)
+                .expect("Apple ImageIO straight WebP decode");
+            assert_eq!((straight_webp.width, straight_webp.height), (2, 2));
+            assert!(straight_webp.pixels.chunks_exact(4).all(|px| px[3] == 255));
             let webp = decode_image_rgba(VALID_2X2_LOSSY_WEBP).expect("Apple ImageIO WebP decode");
             assert_eq!((webp.width, webp.height), (2, 2));
         }
@@ -3079,6 +3147,7 @@ mod preflight_tests {
             assert_eq!(decode_image_rgba(VALID_1X1_PNG), None);
             assert_eq!(decode_image_rgba_unbounded(VALID_1X1_PNG), None);
             assert_eq!(decode_straight_rgba_with_limit(VALID_1X1_PNG, 4), None);
+            assert_eq!(decode_straight_rgba_with_limit(VALID_2X2_LOSSY_WEBP, 16), None);
             assert_eq!(decode_image_rgba(VALID_2X2_LOSSY_WEBP), None);
         }
     }
@@ -4603,6 +4672,283 @@ mod tests {
         assert_eq!(
             profiled_straight, stripped_straight,
             "straight JPEG decode must ignore embedded ICC profiles and match unprofiled samples bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn decodes_webp_straight_alpha_without_premultiplication_and_enforces_limit() {
+        // 2x1 straight-alpha lossless WebP: pixel 0 has alpha=128, pixel 1 has alpha=0 with non-zero RGB.
+        let straight_pixels = [240u8, 120, 60, 128, 128, 128, 255, 0];
+        let mut lossless_rgba = Vec::new();
+        image_webp::WebPEncoder::new(&mut lossless_rgba)
+            .encode(&straight_pixels, 2, 1, image_webp::ColorType::Rgba8)
+            .expect("lossless RGBA WebP encodes");
+
+        assert_eq!(
+            super::peek_encoded_image_dimensions(&lossless_rgba),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 1,
+            })
+        );
+        // Tight budget rejects 8-byte decoded image when limit is 7.
+        assert_eq!(
+            super::decode_straight_rgba_with_limit(&lossless_rgba, 7),
+            None
+        );
+        assert_eq!(
+            super::decode_portable_straight_webp_rgba(&lossless_rgba, 7),
+            None
+        );
+
+        let portable = super::decode_portable_straight_webp_rgba(&lossless_rgba, 8)
+            .expect("portable straight-alpha WebP decode");
+        assert_eq!((portable.0, portable.1), (2, 1));
+        assert_eq!(portable.2, straight_pixels);
+
+        let decoded = super::decode_straight_rgba_with_limit(&lossless_rgba, 8)
+            .expect("platform straight-alpha WebP decode");
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.pixels, straight_pixels);
+
+        // Opaque RGB lossless WebP expands alpha to 255.
+        let mut lossless_rgb = Vec::new();
+        image_webp::WebPEncoder::new(&mut lossless_rgb)
+            .encode(&[10, 20, 30, 200, 150, 100], 2, 1, image_webp::ColorType::Rgb8)
+            .expect("lossless RGB WebP encodes");
+        let expected_rgb = [10, 20, 30, 255, 200, 150, 100, 255];
+        let portable_rgb = super::decode_portable_straight_webp_rgba(&lossless_rgb, 8)
+            .expect("portable RGB WebP decode");
+        assert_eq!(portable_rgb.2, expected_rgb);
+        let platform_rgb = super::decode_straight_rgba_with_limit(&lossless_rgb, 8)
+            .expect("platform RGB WebP decode");
+        assert_eq!(platform_rgb.pixels, expected_rgb);
+
+        // Lossy 2x2 VP8 WebP decodes cleanly with opaque alpha = 255.
+        let lossy = [
+            0x52, 0x49, 0x46, 0x46, 0x3c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x20, 0x30, 0x00, 0x00, 0x00, 0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00,
+            0x02, 0x00, 0x02, 0x00, 0x34, 0x25, 0xa0, 0x02, 0x74, 0xba, 0x01, 0xf8, 0x00, 0x03,
+            0xb0, 0x00, 0xfe, 0xf0, 0xc4, 0x0b, 0xff, 0x20, 0xb9, 0x61, 0x75, 0xc8, 0xd7, 0xff,
+            0x20, 0x3f, 0xe4, 0x07, 0xfc, 0x80, 0xff, 0xf8, 0xf2, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            super::peek_encoded_image_dimensions(&lossy),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 2,
+            })
+        );
+        assert_eq!(super::decode_straight_rgba_with_limit(&lossy, 15), None);
+        let lossy_decoded =
+            super::decode_straight_rgba_with_limit(&lossy, 16).expect("lossy WebP straight decode");
+        assert_eq!((lossy_decoded.width, lossy_decoded.height), (2, 2));
+        assert!(lossy_decoded.pixels.chunks_exact(4).all(|px| px[3] == 255));
+        let lossy_portable = super::decode_portable_straight_webp_rgba(&lossy, 16)
+            .expect("portable lossy WebP straight decode");
+        assert_eq!((lossy_portable.0, lossy_portable.1), (2, 2));
+        assert!(lossy_portable.2.chunks_exact(4).all(|px| px[3] == 255));
+
+        // Extended VP8X + ALPH (uncompressed straight alpha) + lossy VP8 decodes straight RGBA
+        // with exact alpha values (including alpha=0 and alpha=128) on both portable and Apple.
+        let vp8_chunk = &lossy[12..];
+        let alph_payload = [0x00u8, 0, 128, 200, 255]; // flags=0 (uncompressed, no filter), 4 alpha bytes
+        let mut vp8x_alph = Vec::new();
+        let vp8x_alph_body_len = u32::try_from(4 + 18 + 8 + alph_payload.len() + 1 + vp8_chunk.len()).unwrap();
+        vp8x_alph.extend_from_slice(b"RIFF");
+        vp8x_alph.extend_from_slice(&vp8x_alph_body_len.to_le_bytes());
+        vp8x_alph.extend_from_slice(b"WEBPVP8X");
+        vp8x_alph.extend_from_slice(&10u32.to_le_bytes());
+        vp8x_alph.extend_from_slice(&[0x10, 0, 0, 0, 1, 0, 0, 1, 0, 0]); // alpha flag, 2x2
+        vp8x_alph.extend_from_slice(b"ALPH");
+        vp8x_alph.extend_from_slice(&(alph_payload.len() as u32).to_le_bytes());
+        vp8x_alph.extend_from_slice(&alph_payload);
+        vp8x_alph.push(0); // odd-size RIFF chunk pad byte
+        vp8x_alph.extend_from_slice(vp8_chunk);
+        let vp8x_alph_portable = super::decode_portable_straight_webp_rgba(&vp8x_alph, 16)
+            .expect("portable VP8X+ALPH+VP8 straight decode");
+        let vp8x_alph_platform = super::decode_straight_rgba_with_limit(&vp8x_alph, 16)
+            .expect("platform VP8X+ALPH+VP8 straight decode");
+        assert_eq!((vp8x_alph_platform.width, vp8x_alph_platform.height), (2, 2));
+        let portable_alphas: Vec<u8> = vp8x_alph_portable.2.chunks_exact(4).map(|p| p[3]).collect();
+        let platform_alphas: Vec<u8> = vp8x_alph_platform.pixels.chunks_exact(4).map(|p| p[3]).collect();
+        assert_eq!(portable_alphas, vec![0, 128, 200, 255]);
+        assert_eq!(platform_alphas, vec![0, 128, 200, 255]);
+        // Non-zero RGB on the alpha=0 pixel must NOT be zeroed by premultiplication.
+        assert_eq!(
+            &vp8x_alph_platform.pixels[0..3],
+            &lossy_decoded.pixels[0..3],
+            "VP8X+ALPH straight decode must not premultiply alpha=0 pixel RGB"
+        );
+
+        // Extended VP8X + ICCP + VP8L preserves raw untransformed straight RGBA samples.
+        let vp8l_chunk = &lossless_rgba[12..];
+        let stream = nux_render_stream::RenderStream::parse(include_str!(
+            "../../../fixtures/renderer/streams/gm/image_aa_border.rive-stream"
+        ))
+        .expect("ICC stream");
+        let icc_png = stream
+            .resources
+            .iter()
+            .find_map(|resource| match resource {
+                nux_render_stream::Resource::Image { data, .. } => Some(data.as_slice()),
+                _ => None,
+            })
+            .expect("ICC PNG");
+        let icc_profile = png::Decoder::new(std::io::Cursor::new(icc_png))
+            .read_info()
+            .expect("ICC PNG header")
+            .info()
+            .icc_profile
+            .as_ref()
+            .expect("ICC profile")
+            .as_ref()
+            .to_vec();
+        let iccp_pad = icc_profile.len() & 1;
+        let vp8l_pad = vp8l_chunk.len() & 1;
+        let mut vp8x_iccp = Vec::new();
+        let vp8x_iccp_body_len = u32::try_from(
+            4 + 18 + 8 + icc_profile.len() + iccp_pad + vp8l_chunk.len() + vp8l_pad,
+        )
+        .unwrap();
+        vp8x_iccp.extend_from_slice(b"RIFF");
+        vp8x_iccp.extend_from_slice(&vp8x_iccp_body_len.to_le_bytes());
+        vp8x_iccp.extend_from_slice(b"WEBPVP8X");
+        vp8x_iccp.extend_from_slice(&10u32.to_le_bytes());
+        vp8x_iccp.extend_from_slice(&[0x30, 0, 0, 0, 1, 0, 0, 0, 0, 0]); // ICC + alpha, 2x1
+        vp8x_iccp.extend_from_slice(b"ICCP");
+        vp8x_iccp.extend_from_slice(&(icc_profile.len() as u32).to_le_bytes());
+        vp8x_iccp.extend_from_slice(&icc_profile);
+        if iccp_pad == 1 {
+            vp8x_iccp.push(0);
+        }
+        vp8x_iccp.extend_from_slice(vp8l_chunk);
+        if vp8l_pad == 1 {
+            vp8x_iccp.push(0);
+        }
+        let profiled_platform = super::decode_straight_rgba_with_limit(&vp8x_iccp, 8)
+            .expect("profiled VP8X+ICCP straight decode");
+        assert_eq!(
+            profiled_platform.pixels, straight_pixels,
+            "straight WebP decode must ignore embedded ICC profiles and preserve raw channels"
+        );
+        let profiled_portable = super::decode_portable_straight_webp_rgba(&vp8x_iccp, 8)
+            .expect("portable profiled VP8X+ICCP straight decode");
+        assert_eq!(profiled_portable.2, straight_pixels);
+
+        // Trailing GLB 4-byte alignment padding after RIFF extent is ignored cleanly.
+        let mut padded_webp = lossless_rgba.clone();
+        padded_webp.extend_from_slice(&[0, 0, 0]);
+        let padded_decoded = super::decode_straight_rgba_with_limit(&padded_webp, 8)
+            .expect("padded WebP straight decode");
+        assert_eq!(padded_decoded.pixels, straight_pixels);
+
+        // Corrupt/truncated WebP fails closed without panic.
+        let mut truncated = lossless_rgba.clone();
+        truncated.truncate(truncated.len() / 2);
+        assert_eq!(super::decode_straight_rgba_with_limit(&truncated, 1024), None);
+        assert_eq!(
+            super::decode_portable_straight_webp_rgba(&truncated, 1024),
+            None
+        );
+
+        // Valid RIFF+VP8L header with corrupt bitstream bytes fails closed in portable decode
+        // and strict admission validation (and never panics on Apple ImageIO).
+        let mut corrupt_vp8l = Vec::new();
+        corrupt_vp8l.extend_from_slice(b"RIFF");
+        corrupt_vp8l.extend_from_slice(&20u32.to_le_bytes()); // 4 + 8 + 8
+        corrupt_vp8l.extend_from_slice(b"WEBPVP8L");
+        corrupt_vp8l.extend_from_slice(&8u32.to_le_bytes());
+        corrupt_vp8l.extend_from_slice(&[0x2f, 0x01, 0x00, 0x00, 0x10]); // 2x1 with alpha flag
+        corrupt_vp8l.extend_from_slice(&[0xff, 0xff, 0xff]); // invalid bitstream
+        assert_eq!(
+            super::decode_portable_straight_webp_rgba(&corrupt_vp8l, 1024),
+            None
+        );
+        assert_eq!(validate_encoded_image(&corrupt_vp8l), None);
+        if let Some(apple_res) = super::decode_straight_rgba_with_limit(&corrupt_vp8l, 1024) {
+            assert_eq!((apple_res.width, apple_res.height), (2, 1));
+            assert_eq!(apple_res.pixels.len(), 8);
+        }
+
+        // Header-only 5-byte VP8L (no bitstream), VP8X without image chunk, and VP8X with
+        // mismatched inner frame dimensions fail closed on BOTH portable and Apple paths.
+        let header_only_vp8l: &[u8] = &[
+            b'R', b'I', b'F', b'F', 18, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'L',
+            5, 0, 0, 0, 0x2f, 0x01, 0x00, 0x00, 0x10, 0x00,
+        ];
+        let vp8x_no_image: &[u8] = &[
+            b'R', b'I', b'F', b'F', 22, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'X',
+            10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0,
+        ];
+        // VP8X claims 1x1 canvas, inner VP8 claims 2x2.
+        let mut vp8x_mismatch = Vec::new();
+        let mismatch_body = u32::try_from(4 + 18 + vp8_chunk.len()).unwrap();
+        vp8x_mismatch.extend_from_slice(b"RIFF");
+        vp8x_mismatch.extend_from_slice(&mismatch_body.to_le_bytes());
+        vp8x_mismatch.extend_from_slice(b"WEBPVP8X");
+        vp8x_mismatch.extend_from_slice(&10u32.to_le_bytes());
+        vp8x_mismatch.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // 1x1 canvas
+        vp8x_mismatch.extend_from_slice(vp8_chunk); // 2x2 inner VP8
+        for bad in [header_only_vp8l, vp8x_no_image, vp8x_mismatch.as_slice()] {
+            assert_eq!(super::decode_straight_rgba_with_limit(bad, 1024), None);
+            assert_eq!(
+                super::decode_portable_straight_webp_rgba(bad, 1024),
+                None
+            );
+        }
+
+        // Animated VP8X WebP (with required ANIM + ANMF chunks) decodes first frame
+        // cleanly on both portable and platform paths.
+        let anmf_payload_len = 16 + vp8_chunk.len();
+        let anmf_pad = anmf_payload_len & 1;
+        let anim_body = u32::try_from(4 + 18 + 14 + 8 + anmf_payload_len + anmf_pad).unwrap();
+        let mut anim_webp = Vec::new();
+        anim_webp.extend_from_slice(b"RIFF");
+        anim_webp.extend_from_slice(&anim_body.to_le_bytes());
+        anim_webp.extend_from_slice(b"WEBPVP8X");
+        anim_webp.extend_from_slice(&10u32.to_le_bytes());
+        anim_webp.extend_from_slice(&[0x02, 0, 0, 0, 1, 0, 0, 1, 0, 0]); // anim, 2x2
+        anim_webp.extend_from_slice(b"ANIM");
+        anim_webp.extend_from_slice(&6u32.to_le_bytes());
+        anim_webp.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // bg_color=0, loop_count=0
+        anim_webp.extend_from_slice(b"ANMF");
+        anim_webp.extend_from_slice(&(anmf_payload_len as u32).to_le_bytes());
+        anim_webp.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0]);
+        anim_webp.extend_from_slice(vp8_chunk);
+        if anmf_pad == 1 {
+            anim_webp.push(0);
+        }
+        let anim_platform = super::decode_straight_rgba_with_limit(&anim_webp, 16)
+            .expect("animated WebP platform straight decode");
+        assert_eq!((anim_platform.width, anim_platform.height), (2, 2));
+        let anim_portable = super::decode_portable_straight_webp_rgba(&anim_webp, 16)
+            .expect("animated WebP portable straight decode");
+        assert_eq!((anim_portable.0, anim_portable.1), (2, 2));
+
+        // Oversized WebP header peeks dimensions cleanly and rejects decoding.
+        let mut bomb = lossless_rgba.clone();
+        let vp8l_hdr = bomb
+            .windows(4)
+            .position(|w| w == b"VP8L")
+            .expect("VP8L chunk")
+            + 9;
+        let dim = PIXEL_BOMB_DIMENSION - 1;
+        bomb[vp8l_hdr..vp8l_hdr + 4].copy_from_slice(&((dim << 14) | dim).to_le_bytes());
+        assert_eq!(
+            super::peek_encoded_image_dimensions(&bomb),
+            Some(DecodedImageDimensions {
+                width: PIXEL_BOMB_DIMENSION,
+                height: PIXEL_BOMB_DIMENSION,
+            })
+        );
+        assert_eq!(
+            super::decode_straight_rgba_with_limit(&bomb, super::MAX_DECODED_IMAGE_BYTES),
+            None
+        );
+        assert_eq!(
+            super::decode_portable_straight_webp_rgba(&bomb, super::MAX_DECODED_IMAGE_BYTES),
+            None
         );
     }
 

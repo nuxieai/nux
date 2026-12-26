@@ -121,7 +121,7 @@ pub struct BakedPrimitiveBytes {
 
 /// Immutable parsed and baked `.glb` model payload shared across `EngineAssetStore`
 /// and every `Scene` / `Model3dTable` / `Scene3dTable` that mounts it so embedded
-/// PBR PNG/JPEG textures and vertex buffers are decoded and packed once.
+/// PBR PNG/JPEG/WebP textures and vertex buffers are decoded and packed once.
 pub struct BakedModel3d {
     pub model: Arc<Model>,
     pub baked: Arc<BakedScene>,

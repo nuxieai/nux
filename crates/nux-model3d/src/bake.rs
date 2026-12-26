@@ -89,7 +89,7 @@ pub fn decode_model_images(
             out.push(None);
             continue;
         }
-        if let Some(dims) = nux_image_codec::peek_png_or_jpeg_dimensions(&img.bytes) {
+        if let Some(dims) = nux_image_codec::peek_encoded_image_dimensions(&img.bytes) {
             let needed = usize::try_from(dims.width)
                 .ok()
                 .and_then(|w| {
@@ -2268,5 +2268,476 @@ mod tests {
             |slot: usize| f32::from_le_bytes(ubo[slot * 4..slot * 4 + 4].try_into().unwrap());
         assert_eq!(read_f32(35), 0.0, "shadow exposure must be 0.0");
         assert_eq!(read_f32(47), 2.0, "shadow alpha_mode must be 2 (Blend)");
+    }
+
+    // Valid 2x1 straight-alpha lossless WebP (`VP8L`) encoding exact RGBA pixels:
+    // pixel 0 = (240, 120, 60, 128), pixel 1 = (128, 128, 255, 0) (non-zero RGB at alpha=0).
+    const VALID_2X1_STRAIGHT_WEBP: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x22, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4c, 0x15, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x10, 0x0f, 0x70, 0x04, 0xbc, 0x43,
+        0xc2, 0x9f, 0x67, 0xb8, 0x80, 0x31, 0xa2, 0x02, 0x11, 0xfd, 0x0f, 0x00,
+    ];
+    const VALID_2X1_STRAIGHT_PIXELS: [u8; 8] = [240, 120, 60, 128, 128, 128, 255, 0];
+
+    // Valid 2x2 lossy VP8 WebP fixture.
+    const VALID_2X2_LOSSY_WEBP: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x3c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x20, 0x30, 0x00, 0x00, 0x00, 0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00,
+        0x02, 0x00, 0x34, 0x25, 0xa0, 0x02, 0x74, 0xba, 0x01, 0xf8, 0x00, 0x03, 0xb0, 0x00, 0xfe,
+        0xf0, 0xc4, 0x0b, 0xff, 0x20, 0xb9, 0x61, 0x75, 0xc8, 0xd7, 0xff, 0x20, 0x3f, 0xe4, 0x07,
+        0xfc, 0x80, 0xff, 0xf8, 0xf2, 0x00, 0x00, 0x00,
+    ];
+
+    fn minimal_triangle_bin() -> Vec<u8> {
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        bin
+    }
+
+    #[test]
+    fn reads_and_bakes_ext_texture_webp_required_without_fallback_source() {
+        // 1. `extensionsRequired: ["EXT_texture_webp"]`, `texture.source` omitted, explicit `image/webp`.
+        let mut bin = minimal_triangle_bin();
+        let webp_offset = bin.len();
+        bin.extend_from_slice(VALID_2X1_STRAIGHT_WEBP);
+        let json_required = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "extensionsUsed":["EXT_texture_webp"],
+              "extensionsRequired":["EXT_texture_webp"],
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":{webp_offset},"byteLength":{}}}
+              ],
+              "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+              "images":[{{"name":"albedo_webp","bufferView":1,"mimeType":"image/webp"}}],
+              "textures":[
+                {{"extensions":{{"EXT_texture_webp":{{"source":0}}}}}},
+                {{"extensions":{{"EXT_texture_webp":{{"source":0}}}}}}
+              ],
+              "materials":[{{
+                "pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}},
+                "emissiveTexture":{{"index":1}}
+              }}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len(),
+            VALID_2X1_STRAIGHT_WEBP.len()
+        );
+        let glb = wrap_glb(&json_required, &bin);
+        let model = crate::read(&glb).expect("EXT_texture_webp required GLB must read");
+        assert_eq!(model.textures.len(), 2);
+        assert_eq!(
+            model.images.len(),
+            1,
+            "shared WebP image must be deduplicated"
+        );
+        assert_eq!(model.images[0].name.as_deref(), Some("albedo_webp"));
+        assert_eq!(model.images[0].format, crate::ImageFormat::WebP);
+        assert_eq!(model.images[0].format.mime_type(), "image/webp");
+        assert_eq!(model.images[0].bytes, VALID_2X1_STRAIGHT_WEBP);
+        assert_eq!(
+            crate::extract_encoded_images(&glb).expect("extract WebP images"),
+            model.images
+        );
+
+        let baked = try_bake_model_with_texture_budget(&model, 8)
+            .expect("deduplicated 2x1 WebP fits 8-byte budget");
+        assert_eq!(baked.images.len(), 1);
+        if nux_image_codec::HAS_BUILT_IN_IMAGE_DECODER {
+            let decoded = baked.images[0].as_ref().expect("decoded WebP texture");
+            assert_eq!((decoded.width, decoded.height), (2, 1));
+            assert_eq!(
+                decoded.pixels, VALID_2X1_STRAIGHT_PIXELS,
+                "WebP straight-alpha RGBA8 pixels must be preserved without premultiplication"
+            );
+        } else {
+            assert_eq!(baked.images[0], None);
+        }
+        assert_eq!(
+            try_bake_model_with_texture_budget(&model, 7).unwrap_err(),
+            ReadError::TooLarge
+        );
+
+        // 2. Omitted `mimeType` (RIFF+WEBP magic bytes decide) + direct `texture.source` pointing to WebP.
+        let json_omitted_mime = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":{webp_offset},"byteLength":{}}}
+              ],
+              "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+              "images":[{{"bufferView":1}}],
+              "textures":[{{"source":0}}],
+              "materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len(),
+            VALID_2X1_STRAIGHT_WEBP.len()
+        );
+        let glb_omitted = wrap_glb(&json_omitted_mime, &bin);
+        let model_omitted = crate::read(&glb_omitted).expect("WebP without mimeType must read");
+        assert_eq!(model_omitted.images[0].format, crate::ImageFormat::WebP);
+        let baked_omitted = try_bake_model(&model_omitted).expect("bake WebP without mimeType");
+        if nux_image_codec::HAS_BUILT_IN_IMAGE_DECODER {
+            assert_eq!(
+                baked_omitted.images[0].as_ref().expect("decoded").pixels,
+                VALID_2X1_STRAIGHT_PIXELS
+            );
+        }
+
+        // 3. Lossy 2x2 VP8 WebP via `EXT_texture_webp` (with unknown `extras` skipped) reads & decodes.
+        let mut bin_lossy = minimal_triangle_bin();
+        let lossy_off = bin_lossy.len();
+        bin_lossy.extend_from_slice(VALID_2X2_LOSSY_WEBP);
+        let json_lossy = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "extensionsRequired":["EXT_texture_webp"],
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":{lossy_off},"byteLength":{}}}
+              ],
+              "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+              "images":[{{"bufferView":1,"mimeType":"image/webp"}}],
+              "textures":[{{"extensions":{{"EXT_texture_webp":{{"source":0,"extras":{{"hint":"lossy"}}}}}}}}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin_lossy.len(),
+            VALID_2X2_LOSSY_WEBP.len()
+        );
+        let model_lossy = crate::read(&wrap_glb(&json_lossy, &bin_lossy)).expect("lossy WebP GLB");
+        assert_eq!(model_lossy.images[0].format, crate::ImageFormat::WebP);
+        let baked_lossy = try_bake_model(&model_lossy).expect("bake lossy WebP GLB");
+        if nux_image_codec::HAS_BUILT_IN_IMAGE_DECODER {
+            let decoded = baked_lossy.images[0].as_ref().expect("lossy WebP decoded");
+            assert_eq!((decoded.width, decoded.height), (2, 2));
+            assert!(decoded.pixels.chunks_exact(4).all(|px| px[3] == 255));
+        }
+
+        // 4. Embedded `data:image/webp;base64,...` URI (no `bufferView`, no `mimeType`) reads & decodes.
+        let bin_tri = minimal_triangle_bin();
+        // Standard base64 of `VALID_2X1_STRAIGHT_WEBP`.
+        const VALID_2X1_WEBP_B64: &str =
+            "UklGRiIAAABXRUJQVlA4TBUAAAAvAQAAEA9wBLxDwp9nuIAxogIR/Q8A";
+        let json_data_uri = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "extensionsRequired":["EXT_texture_webp"],
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],
+              "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+              "images":[{{"uri":"data:image/webp;base64,{VALID_2X1_WEBP_B64}"}}],
+              "textures":[{{"extensions":{{"EXT_texture_webp":{{"source":0}}}}}}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin_tri.len()
+        );
+        let model_uri =
+            crate::read(&wrap_glb(&json_data_uri, &bin_tri)).expect("data URI WebP GLB");
+        assert_eq!(model_uri.images[0].format, crate::ImageFormat::WebP);
+        assert_eq!(model_uri.images[0].bytes, VALID_2X1_STRAIGHT_WEBP);
+        let baked_uri = try_bake_model(&model_uri).expect("bake data URI WebP GLB");
+        if nux_image_codec::HAS_BUILT_IN_IMAGE_DECODER {
+            assert_eq!(
+                baked_uri.images[0].as_ref().expect("decoded data URI WebP").pixels,
+                VALID_2X1_STRAIGHT_PIXELS
+            );
+        }
+    }
+
+    #[test]
+    fn prefers_ext_texture_webp_over_fallback_source_and_falls_back_when_omitted() {
+        let mut bin = minimal_triangle_bin();
+        let png_pixels = [10u8, 20, 30, 255];
+        let png = encode_rgba_png(1, 1, &png_pixels);
+        let png_offset = bin.len();
+        bin.extend_from_slice(&png);
+        let webp_offset = bin.len();
+        bin.extend_from_slice(VALID_2X1_STRAIGHT_WEBP);
+
+        // 1. Both fallback `texture.source` (PNG) and `EXT_texture_webp.source` (WebP) present:
+        //    must prefer WebP and skip reading the unused fallback PNG image.
+        let json_prefer = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "extensionsUsed":["EXT_texture_webp"],
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":{png_offset},"byteLength":{}}},
+                {{"buffer":0,"byteOffset":{webp_offset},"byteLength":{}}}
+              ],
+              "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+              "images":[
+                {{"name":"fallback_png","bufferView":1,"mimeType":"image/png"}},
+                {{"name":"primary_webp","bufferView":2,"mimeType":"image/webp"}}
+              ],
+              "textures":[{{
+                "source":0,
+                "extensions":{{"EXT_texture_webp":{{"source":1}}}}
+              }}],
+              "materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len(),
+            png.len(),
+            VALID_2X1_STRAIGHT_WEBP.len()
+        );
+        let model_prefer = crate::read(&wrap_glb(&json_prefer, &bin)).expect("read dual-source GLB");
+        assert_eq!(
+            model_prefer.images.len(),
+            1,
+            "unused PNG fallback must not be loaded when EXT_texture_webp resolves"
+        );
+        assert_eq!(model_prefer.images[0].name.as_deref(), Some("primary_webp"));
+        assert_eq!(model_prefer.images[0].format, crate::ImageFormat::WebP);
+        let baked_prefer = try_bake_model(&model_prefer).expect("bake dual-source GLB");
+        if nux_image_codec::HAS_BUILT_IN_IMAGE_DECODER {
+            assert_eq!(
+                baked_prefer.images[0].as_ref().expect("decoded WebP").pixels,
+                VALID_2X1_STRAIGHT_PIXELS
+            );
+        }
+
+        // 2. `EXT_texture_webp` present without `source` falls back to `texture.source` (PNG).
+        let json_fallback = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "extensionsUsed":["EXT_texture_webp"],
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":{png_offset},"byteLength":{}}}
+              ],
+              "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+              "images":[{{"name":"fallback_png","bufferView":1,"mimeType":"image/png"}}],
+              "textures":[{{
+                "source":0,
+                "extensions":{{"EXT_texture_webp":{{}}}}
+              }}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len(),
+            png.len()
+        );
+        let model_fallback =
+            crate::read(&wrap_glb(&json_fallback, &bin)).expect("fallback to texture.source");
+        assert_eq!(model_fallback.images.len(), 1);
+        assert_eq!(model_fallback.images[0].format, crate::ImageFormat::Png);
+        let baked_fallback = try_bake_model(&model_fallback).expect("bake fallback PNG");
+        if nux_image_codec::HAS_BUILT_IN_IMAGE_DECODER {
+            assert_eq!(
+                baked_fallback.images[0].as_ref().expect("decoded PNG").pixels,
+                png_pixels
+            );
+        }
+
+        // 3. Texture with BOTH `KHR_texture_basisu` and `EXT_texture_webp` (no `texture.source`)
+        //    resolves via `EXT_texture_webp`, whereas `KHR_texture_basisu` alone still returns Basis.
+        let json_basisu_and_webp = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "extensionsUsed":["KHR_texture_basisu","EXT_texture_webp"],
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":{webp_offset},"byteLength":{}}}
+              ],
+              "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+              "images":[{{"bufferView":1,"mimeType":"image/webp"}}],
+              "textures":[{{
+                "extensions":{{
+                  "KHR_texture_basisu":{{"source":0}},
+                  "EXT_texture_webp":{{"source":0}}
+                }}
+              }}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len(),
+            VALID_2X1_STRAIGHT_WEBP.len()
+        );
+        let model_both =
+            crate::read(&wrap_glb(&json_basisu_and_webp, &bin)).expect("WebP wins over Basis");
+        assert_eq!(model_both.images[0].format, crate::ImageFormat::WebP);
+
+        let json_basisu_only = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":{webp_offset},"byteLength":{}}}
+              ],
+              "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+              "images":[{{"bufferView":1}}],
+              "textures":[{{"extensions":{{"KHR_texture_basisu":{{"source":0}}}}}}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len(),
+            VALID_2X1_STRAIGHT_WEBP.len()
+        );
+        assert_eq!(
+            crate::read(&wrap_glb(&json_basisu_only, &bin)).unwrap_err(),
+            ReadError::Basis
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_and_oversized_webp_textures_without_oom() {
+        let make_webp_glb = |img_bytes: &[u8], texture_json: &str| -> Vec<u8> {
+            let mut bin = minimal_triangle_bin();
+            let img_offset = bin.len();
+            bin.extend_from_slice(img_bytes);
+            let json_str = format!(
+                r#"{{
+                  "asset":{{"version":"2.0"}},
+                  "extensionsRequired":["EXT_texture_webp"],
+                  "buffers":[{{"byteLength":{}}}],
+                  "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{img_offset},"byteLength":{}}}
+                  ],
+                  "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+                  "images":[{{"bufferView":1,"mimeType":"image/webp"}}],
+                  "textures":[{texture_json}],
+                  "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+                  "nodes":[{{"mesh":0}}],
+                  "scenes":[{{"nodes":[0]}}],
+                  "scene":0
+                }}"#,
+                bin.len(),
+                img_bytes.len()
+            );
+            wrap_glb(&json_str, &bin)
+        };
+
+        // 1. Malformed `EXT_texture_webp` shapes & out-of-bounds indices.
+        for bad_tex in [
+            r#"{"extensions":{"EXT_texture_webp":{"source":"0"}}}"#,
+            r#"{"extensions":{"EXT_texture_webp":{"source":-1}}}"#,
+            r#"{"extensions":{"EXT_texture_webp":123}}"#,
+            r#"{"extensions":{"EXT_texture_webp":{"source":99}}}"#,
+            r#"{"source":99,"extensions":{"EXT_texture_webp":{"source":0}}}"#,
+            r#"{"extensions":{"EXT_texture_webp":{}}}"#,
+        ] {
+            let glb = make_webp_glb(VALID_2X1_STRAIGHT_WEBP, bad_tex);
+            assert!(
+                matches!(crate::read(&glb), Err(ReadError::Damaged { .. })),
+                "expected Damaged for {bad_tex}, got {:?}",
+                crate::read(&glb)
+            );
+        }
+
+        // 2. Non-image bytes declared as `image/webp` fail with `UnsupportedImage`.
+        let garbage_glb = make_webp_glb(
+            b"not a webp image at all",
+            r#"{"extensions":{"EXT_texture_webp":{"source":0}}}"#,
+        );
+        assert_eq!(
+            crate::read(&garbage_glb).unwrap_err(),
+            ReadError::UnsupportedImage
+        );
+
+        // 3. Malformed RIFF+WEBP containers fail cleanly during `read()` without panic.
+        let mut truncated_riff = VALID_2X1_STRAIGHT_WEBP.to_vec();
+        truncated_riff.truncate(16);
+        let bad_vp8l_sig: &[u8] = &[
+            b'R', b'I', b'F', b'F', 18, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'L',
+            5, 0, 0, 0, 0xff, 0x01, 0x00, 0x00, 0x10, 0x00,
+        ];
+        let unknown_fourcc: &[u8] = &[
+            b'R', b'I', b'F', b'F', 16, 0, 0, 0, b'W', b'E', b'B', b'P', b'J', b'U', b'N', b'K',
+            4, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        for bad_bytes in [
+            b"RIFF\x04\x00\x00\x00WEBP".as_slice(),
+            truncated_riff.as_slice(),
+            bad_vp8l_sig,
+            unknown_fourcc,
+        ] {
+            let glb = make_webp_glb(
+                bad_bytes,
+                r#"{"extensions":{"EXT_texture_webp":{"source":0}}}"#,
+            );
+            assert!(
+                matches!(crate::read(&glb), Err(ReadError::Damaged { .. })),
+                "malformed WebP must fail with Damaged"
+            );
+        }
+
+        // 4. Incomplete VP8X (no image chunk) degrades cleanly during bake without panic.
+        let vp8x_no_image: &[u8] = &[
+            b'R', b'I', b'F', b'F', 22, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'X',
+            10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0,
+        ];
+        let model_no_img = crate::read(&make_webp_glb(
+            vp8x_no_image,
+            r#"{"extensions":{"EXT_texture_webp":{"source":0}}}"#,
+        ))
+        .expect("VP8X header reads");
+        let baked_no_img = try_bake_model(&model_no_img).expect("incomplete VP8X degrades safely");
+        assert_eq!(baked_no_img.images, vec![None]);
+
+        // 5. Oversized 4097x4097 VP8L WebP (~67.1 MiB > 64 MiB MAX_DECODED_TEXTURE_BYTES)
+        //    and 8193x1 VP8X WebP (> MAX_IMAGE_DIMENSION) both reject with TooLarge without OOM.
+        let mut bomb_vp8l = VALID_2X1_STRAIGHT_WEBP.to_vec();
+        let dim_4096 = 4097u32 - 1;
+        bomb_vp8l[21..25].copy_from_slice(&((dim_4096 << 14) | dim_4096).to_le_bytes());
+        let model_bomb = crate::read(&make_webp_glb(
+            &bomb_vp8l,
+            r#"{"extensions":{"EXT_texture_webp":{"source":0}}}"#,
+        ))
+        .expect("oversized VP8L header reads");
+        assert_eq!(
+            try_bake_model(&model_bomb).unwrap_err(),
+            ReadError::TooLarge
+        );
+
+        let w_8192 = nux_image_codec::MAX_IMAGE_DIMENSION; // stored as width - 1 => width = 8193
+        let w_bytes = w_8192.to_le_bytes();
+        let wide_vp8x: [u8; 30] = [
+            b'R', b'I', b'F', b'F', 22, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'X',
+            10, 0, 0, 0, 0, 0, 0, 0, w_bytes[0], w_bytes[1], w_bytes[2], 0, 0, 0,
+        ];
+        let model_wide = crate::read(&make_webp_glb(
+            &wide_vp8x,
+            r#"{"extensions":{"EXT_texture_webp":{"source":0}}}"#,
+        ))
+        .expect("oversized VP8X header reads");
+        assert_eq!(
+            try_bake_model(&model_wide).unwrap_err(),
+            ReadError::TooLarge
+        );
     }
 }

@@ -537,6 +537,52 @@ component Page
     bad_gltf.extend_from_slice(bad_gltf_json);
     let err_gltf = publication(&built, |_| Ok(bad_gltf.clone())).unwrap_err();
     assert_eq!(err_gltf.path, "assets/trophy.glb");
+
+    // Valid GLB with `EXT_texture_webp` in `extensionsRequired` (and omitted `texture.source`)
+    // publishes cleanly; a malformed WebP payload inside the GLB is rejected.
+    const VALID_2X1_WEBP: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x22, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4c, 0x15, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x10, 0x0f, 0x70, 0x04, 0xbc, 0x43,
+        0xc2, 0x9f, 0x67, 0xb8, 0x80, 0x31, 0xa2, 0x02, 0x11, 0xfd, 0x0f, 0x00,
+    ];
+    let build_webp_glb = |webp_bytes: &[u8]| -> Vec<u8> {
+        let mut wbin = bin.clone();
+        let img_offset = wbin.len();
+        wbin.extend_from_slice(webp_bytes);
+        while wbin.len() % 4 != 0 {
+            wbin.push(0);
+        }
+        let wjson_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"extensionsUsed":["EXT_texture_webp"],"extensionsRequired":["EXT_texture_webp"],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":{img_offset},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],"images":[{{"bufferView":1,"mimeType":"image/webp"}}],"textures":[{{"extensions":{{"EXT_texture_webp":{{"source":0}}}}}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            wbin.len(),
+            webp_bytes.len()
+        );
+        let mut wjson = wjson_str.into_bytes();
+        while wjson.len() % 4 != 0 {
+            wjson.push(b' ');
+        }
+        let wtotal = 12 + 8 + wjson.len() + 8 + wbin.len();
+        let mut out = Vec::with_capacity(wtotal);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(wtotal as u32).to_le_bytes());
+        out.extend_from_slice(&(wjson.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        out.extend_from_slice(&wjson);
+        out.extend_from_slice(&(wbin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        out.extend_from_slice(&wbin);
+        out
+    };
+    let valid_webp_glb = build_webp_glb(VALID_2X1_WEBP);
+    let stored_webp = publication(&built, |_| Ok(valid_webp_glb.clone()))
+        .expect("valid EXT_texture_webp GLB must publish");
+    let model_webp = stored_webp.drawn.iter().find(|d| d.path == "assets/trophy.glb").expect("webp model drawn");
+    assert_eq!(model_webp.content_type, "model/gltf-binary");
+
+    let bad_webp_glb = build_webp_glb(b"RIFF\x04\x00\x00\x00WEBP");
+    let err_webp = publication(&built, |_| Ok(bad_webp_glb.clone())).unwrap_err();
+    assert_eq!(err_webp.path, "assets/trophy.glb");
 }
 
 #[test]

@@ -18,7 +18,6 @@ pub enum ReadError {
     Draco,
     Meshopt,
     Basis,
-    WebP,
     UnsupportedExtension {
         name: String,
     },
@@ -111,8 +110,6 @@ impl fmt::Display for ReadError {
             Self::Basis => formatter.write_str(
                 "Its textures are Basis Universal (KTX2), which the editor does not decode.",
             ),
-            Self::WebP => formatter
-                .write_str("Its textures are WebP; the editor reads PNG and JPEG textures."),
             Self::UnsupportedExtension { name } => write!(
                 formatter,
                 "It needs the glTF extension {name}, which the editor does not read."
@@ -122,7 +119,7 @@ impl fmt::Display for ReadError {
                 "It refers to the outside file \"{uri}\"; the editor reads only self-contained files."
             ),
             Self::UnsupportedImage => {
-                formatter.write_str("One of its textures is not a PNG or JPEG image.")
+                formatter.write_str("One of its textures is not a PNG, JPEG, or WebP image.")
             }
             Self::NodeTree => formatter
                 .write_str("Its node tree loops back on itself or gives a node two parents."),
