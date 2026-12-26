@@ -7595,7 +7595,7 @@ impl Scene {
         self.sync_script_drawable_sizes();
         if !run_scene3d_advance {
             if self.scripts.has_dirty_advance(&self.tree) {
-                let post_script = self.scripts.settle_dirty(&self.tree);
+                let post_script = self.scripts.settle_dirty_post_layout(&self.tree);
                 if post_script.scripts_advanced > 0 {
                     self.revision = self.revision.saturating_add(1);
                 }
