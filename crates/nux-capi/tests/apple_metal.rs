@@ -1044,3 +1044,603 @@ fn uncollapsing_display_none_child_in_translated_ancestor_renders_in_place_on_me
         assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
     });
 }
+
+const DPR_CANVAS_LUAU: &str = r#"
+return function(factory_ctx)
+    local ctx = factory_ctx
+    local lastW, lastH = factory_ctx:size()
+    return {
+        init = function(self, context)
+            ctx = context
+            local w, h = context:size()
+            lastW, lastH = w, h
+            context:emit("dpr_init", context:pixelRatio())
+            return true
+        end,
+        resize = function(self, size)
+            lastW, lastH = size.x, size.y
+            if ctx ~= nil then
+                ctx:emit("dpr_resize", ctx:pixelRatio())
+            end
+        end,
+        draw = function(self, renderer)
+            local dpr = ctx and ctx:pixelRatio() or 1
+            local p = Path.new()
+            p:moveTo(Vector.xy(0, 0))
+            p:lineTo(Vector.xy(lastW, 0))
+            p:lineTo(Vector.xy(lastW, lastH))
+            p:lineTo(Vector.xy(0, lastH))
+            p:close()
+            local color = if dpr >= 2.5 then Color.rgb(0, 200, 0) else Color.rgb(200, 0, 0)
+            local paint = Paint.with({ style = "fill", color = color })
+            renderer:drawPath(p, paint)
+        end,
+    }
+end
+"#;
+
+fn compile_enveloped_luau(source: &str) -> Vec<u8> {
+    nux_luau_common::set_all_flags(true);
+    let bytecode = nux_luau_compiler::compile_source(source, &Default::default())
+        .expect("compile canvas luau");
+    let mut enveloped = Vec::with_capacity(1 + bytecode.len());
+    enveloped.push(0u8);
+    enveloped.extend_from_slice(&bytecode);
+    enveloped
+}
+
+fn step_with_number_events(
+    player: *mut NuxPlayer,
+) -> (NuxPlayerSchedulingInfo, Vec<(String, f32)>) {
+    let mut step_result = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_step(player, &NuxPlayerStep::default(), &raw mut step_result) },
+        NuxStatus::Ok
+    );
+    let mut sched = NuxPlayerSchedulingInfo::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_scheduling(step_result, &raw mut sched) },
+        NuxStatus::Ok
+    );
+    let mut info = NuxPlayerStepInfo::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_info(step_result, &raw mut info) },
+        NuxStatus::Ok
+    );
+    let mut events = Vec::new();
+    for i in 0..info.event_count {
+        let mut ev = NuxPlayerEventView::default();
+        assert_eq!(
+            unsafe { nux_player_step_result_event(step_result, i, &raw mut ev) },
+            NuxStatus::Ok
+        );
+        let name = if ev.name.data.is_null() || ev.name.len == 0 {
+            String::new()
+        } else {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(ev.name.data.cast::<u8>(), ev.name.len) };
+            String::from_utf8(bytes.to_vec()).expect("utf8 event name")
+        };
+        if ev.property_count > 0 {
+            let mut prop = NuxPlayerEventPropertyView::default();
+            assert_eq!(
+                unsafe { nux_player_step_result_event_property(step_result, i, 0, &raw mut prop) },
+                NuxStatus::Ok
+            );
+            if prop.kind == NUX_PLAYER_EVENT_PROPERTY_KIND_NUMBER {
+                events.push((name, prop.number_value));
+            }
+        }
+    }
+    assert_eq!(
+        unsafe { nux_player_step_result_free(step_result) },
+        NuxStatus::Ok
+    );
+    (sched, events)
+}
+
+fn apply_nxcb_batch_with_events(
+    player: *mut NuxPlayer,
+    bytes: Vec<u8>,
+) -> (NuxPlayerSchedulingInfo, Vec<(String, f32)>) {
+    struct ApplyOnce {
+        bytes: Vec<u8>,
+        applied: bool,
+    }
+    unsafe extern "C" fn drive(
+        context: *mut c_void,
+        round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *context.cast::<ApplyOnce>() };
+        if unsafe { (*round).index } != 0 || state.applied {
+            return NuxStatus::Ok;
+        }
+        state.applied = true;
+        let mut root: NuxSceneObject = unsafe { std::mem::zeroed() };
+        root.struct_size = std::mem::size_of::<NuxSceneObject>() as u32;
+        root.object_kind = NUX_SCENE_COMMAND_OBJECT_LOADED;
+        let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+        outcome.struct_size = std::mem::size_of::<NuxSceneCommandOutcome>() as u32;
+        let status = unsafe {
+            nux_scene_writer_apply_commands(
+                writer,
+                &root,
+                state.bytes.as_ptr(),
+                state.bytes.len(),
+                &mut outcome,
+            )
+        };
+        assert_eq!(status, NuxStatus::Ok);
+        assert_eq!(outcome.refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+        NuxStatus::Ok
+    }
+
+    let mut state = ApplyOnce {
+        bytes,
+        applied: false,
+    };
+    let driver = NuxPlayerDriver {
+        struct_size: std::mem::size_of::<NuxPlayerDriver>() as u32,
+        context: ptr::from_mut(&mut state).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    assert_eq!(
+        unsafe { nux_player_driver_set(player, &driver) },
+        NuxStatus::Ok
+    );
+    let result = step_with_number_events(player);
+    assert_eq!(unsafe { nux_player_driver_clear(player) }, NuxStatus::Ok);
+    assert!(state.applied);
+    result
+}
+
+fn render_layout_scale_readback(
+    renderer_handle: *mut NuxRenderer,
+    player_handle: *mut NuxPlayer,
+    pixel_size: u32,
+    scale: f32,
+) -> (Vec<u8>, usize) {
+    let surface = readable_layer(renderer_handle, pixel_size, pixel_size);
+    let drawable = surface
+        .nextDrawable()
+        .expect("live Metal drawable for high-DPI layout render");
+    let device = surface.device().expect("Metal device");
+    let stride = ((pixel_size as usize * 4) + 255) & !255;
+    let length = stride * pixel_size as usize;
+    let buffer = device
+        .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+        .expect("shared readback buffer");
+    let mut req = operation(
+        NUX_METAL_DRAWABLE_STATE_AVAILABLE,
+        Retained::as_ptr(&drawable).cast_mut().cast(),
+    );
+    req.clear_color = 0xFF00_0000;
+    req.fit = NUX_RENDERER_FIT_LAYOUT;
+    req.layout_scale_factor = scale;
+    req.readback_buffer = Retained::as_ptr(&buffer).cast_mut().cast();
+    req.readback_bytes_per_row = stride;
+    let outcome = unsafe { render(renderer_handle, player_handle, req, NuxStatus::Ok) };
+    assert_eq!(outcome.disposition, NUX_RENDERER_DISPOSITION_PRESENTED);
+    let pixels =
+        unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), length) }
+            .to_vec();
+    (pixels, stride)
+}
+
+fn build_canvas_input_scroll_batch(script_name: &str) -> Vec<u8> {
+    use nux::engine::{
+        NxcbBuilder, ObjectRef,
+        input::TYPE_TEXT_INPUT,
+        scene::TYPE_LAYOUT_COMPONENT,
+        scene3d::{PROP_SCENE3D_EVENT_PAYLOAD_KIND, TYPE_SCENE3D_EVENT_SLOT},
+        script::{PROP_COMPONENT_NAME, PROP_SCRIPTED_DRAWABLE_ASSET_ID, TYPE_SCRIPTED_DRAWABLE},
+        scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT},
+        semantics::{PROP_SEMANTIC_LABEL, PROP_SEMANTIC_ROLE, TYPE_SEMANTIC_DATA},
+    };
+
+    const LAYOUT_CSS_STYLE: u16 = 61000;
+    const DISPLAY: u16 = 61000;
+    const OVERFLOW_Y: u16 = 61004;
+    const FLEX_DIRECTION: u16 = 61006;
+    const FLEX_SHRINK: u16 = 61009;
+    const WIDTH_KIND: u16 = 61021;
+    const HEIGHT_KIND: u16 = 61024;
+    const ROOT: ObjectRef = ObjectRef::Loaded(0);
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+        .create(2, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), DISPLAY, 1)
+        .set_unsigned(ObjectRef::Id(2), FLEX_DIRECTION, 2)
+        .set_unsigned(ObjectRef::Id(2), WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(2), WIDTH_KIND + 1, ARTBOARD_SIZE as f32)
+        .set_unsigned(ObjectRef::Id(2), HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(2), HEIGHT_KIND + 1, ARTBOARD_SIZE as f32)
+        .set_unsigned(ObjectRef::Id(2), OVERFLOW_Y, 3)
+        .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+        // Child 1: <canvas> box (64x32)
+        .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+        .create(11, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+        .set_unsigned(ObjectRef::Id(11), DISPLAY, 1)
+        .set_unsigned(ObjectRef::Id(11), WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(11), WIDTH_KIND + 1, ARTBOARD_SIZE as f32)
+        .set_unsigned(ObjectRef::Id(11), HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(11), HEIGHT_KIND + 1, 32.0)
+        .set_number(ObjectRef::Id(11), FLEX_SHRINK, 0.0)
+        .create(12, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(10)), None)
+        .set_asset(
+            ObjectRef::Id(12),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            script_name,
+        )
+        .create(13, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(12)), None)
+        .set_text(ObjectRef::Id(13), PROP_COMPONENT_NAME, "dpr_init")
+        .set_unsigned(ObjectRef::Id(13), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 1)
+        .create(14, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(12)), None)
+        .set_text(ObjectRef::Id(14), PROP_COMPONENT_NAME, "dpr_resize")
+        .set_unsigned(ObjectRef::Id(14), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 1)
+        // Child 2: <input> box (64x32) with SemanticData
+        .create(
+            20,
+            TYPE_LAYOUT_COMPONENT,
+            Some(ObjectRef::Id(1)),
+            Some(ObjectRef::Id(10)),
+        )
+        .create(21, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+        .set_unsigned(ObjectRef::Id(21), DISPLAY, 1)
+        .set_unsigned(ObjectRef::Id(21), WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(21), WIDTH_KIND + 1, ARTBOARD_SIZE as f32)
+        .set_unsigned(ObjectRef::Id(21), HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(21), HEIGHT_KIND + 1, 32.0)
+        .set_number(ObjectRef::Id(21), FLEX_SHRINK, 0.0)
+        .create(22, TYPE_TEXT_INPUT, Some(ObjectRef::Id(20)), None)
+        .create(23, TYPE_SEMANTIC_DATA, Some(ObjectRef::Id(20)), None)
+        .set_unsigned(ObjectRef::Id(23), PROP_SEMANTIC_ROLE, 11)
+        .set_text(ObjectRef::Id(23), PROP_SEMANTIC_LABEL, "question")
+        // Child 3: overflow spacer (64x128) so vertical scroll range > 0
+        .create(
+            30,
+            TYPE_LAYOUT_COMPONENT,
+            Some(ObjectRef::Id(1)),
+            Some(ObjectRef::Id(20)),
+        )
+        .create(31, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(30)), None)
+        .set_unsigned(ObjectRef::Id(31), DISPLAY, 1)
+        .set_unsigned(ObjectRef::Id(31), WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(31), WIDTH_KIND + 1, ARTBOARD_SIZE as f32)
+        .set_unsigned(ObjectRef::Id(31), HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(31), HEIGHT_KIND + 1, 128.0)
+        .set_number(ObjectRef::Id(31), FLEX_SHRINK, 0.0);
+    b.finish()
+}
+
+fn assert_semantics_and_scroll_ok(player_handle: *mut NuxPlayer) {
+    let mut snap = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_semantic_snapshot(player_handle, &raw mut snap) },
+        NuxStatus::Ok,
+        "semantic snapshot immediately after PRESENTED must never return HandleMismatch"
+    );
+    assert_eq!(
+        unsafe { nux_player_validate_semantic_snapshot(player_handle, snap) },
+        NuxStatus::Ok
+    );
+    let mut info = NuxSemanticSnapshotInfo {
+        struct_size: std::mem::size_of::<NuxSemanticSnapshotInfo>() as u32,
+        ..NuxSemanticSnapshotInfo::default()
+    };
+    assert_eq!(
+        unsafe { nux_semantic_snapshot_info(snap, &raw mut info) },
+        NuxStatus::Ok
+    );
+    assert!(
+        info.node_count >= 1,
+        "expected semantic node for mounted <input>, got {}",
+        info.node_count
+    );
+    assert!(
+        info.scroll_region_count >= 1,
+        "expected scroll region for mounted <scroll>, got {}",
+        info.scroll_region_count
+    );
+    let mut region = NuxScrollRegionView {
+        struct_size: std::mem::size_of::<NuxScrollRegionView>() as u32,
+        ..NuxScrollRegionView::default()
+    };
+    assert_eq!(
+        unsafe { nux_semantic_snapshot_scroll_region(snap, 0, &raw mut region) },
+        NuxStatus::Ok
+    );
+    assert!(
+        region.range_y > 0.0,
+        "scroll region must report positive vertical range"
+    );
+    assert_eq!(unsafe { nux_semantic_snapshot_free(snap) }, NuxStatus::Ok);
+}
+
+#[test]
+fn frame0_high_dpi_metal_present_with_canvas_input_and_scroll_preserves_semantic_snapshot() {
+    let script_bytes = compile_enveloped_luau(DPR_CANVAS_LUAU);
+
+    autoreleasepool(|_| {
+        let renderer = renderer(ARTBOARD_SIZE * 3, ARTBOARD_SIZE * 3);
+        let mut file = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_new_empty_metal(
+                    renderer,
+                    ARTBOARD_SIZE as f32,
+                    ARTBOARD_SIZE as f32,
+                    &raw mut file,
+                    &raw mut result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(result, NuxStatus::Ok) };
+
+        let script_name = "sound.luau";
+        assert_eq!(
+            unsafe {
+                nux_file_register_script(
+                    file,
+                    NuxStringView {
+                        data: script_name.as_ptr().cast(),
+                        len: script_name.len(),
+                    },
+                    script_bytes.as_ptr(),
+                    script_bytes.len(),
+                )
+            },
+            NuxStatus::Ok
+        );
+
+        let mut artboard = ptr::null_mut();
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &raw mut artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_new_default(artboard, &raw mut player) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_enable_semantics(player) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe {
+                nux_player_layout_size_set(player, ARTBOARD_SIZE as f32, ARTBOARD_SIZE as f32)
+            },
+            NuxStatus::Ok
+        );
+
+        // Intentionally omit nux_player_pixel_ratio_set before Frame 0 to reproduce the exact
+        // Frame-0 DPR 1.0 -> 3.0 transition on Retina iOS.
+        let (sched_f0, events_f0) =
+            apply_nxcb_batch_with_events(player, build_canvas_input_scroll_batch(script_name));
+        assert!(sched_f0.render_required);
+        assert!(
+            events_f0
+                .iter()
+                .any(|(name, v)| name == "dpr_init" && (*v - 1.0).abs() < 1e-3),
+            "expected default DPR 1.0 on Frame-0 init, got {events_f0:?}"
+        );
+
+        // Frame 0: render at 3.0x scale; immediate semantic snapshot + scroll regions must be Ok.
+        let (pixels_f0, stride_f0) =
+            render_layout_scale_readback(renderer, player, ARTBOARD_SIZE * 3, 3.0);
+        assert_semantics_and_scroll_ok(player);
+
+        // Canvas draw() on Frame 0 must already observe context:pixelRatio() == 3.0 (green BGRA).
+        let o0 = 48 * stride_f0 + 96 * 4;
+        assert!(
+            pixels_f0[o0 + 1] >= 190 && pixels_f0[o0 + 2] <= 10,
+            "Frame-0 canvas draw() must observe pixelRatio=3.0 (green), got BGRA={:?}",
+            &pixels_f0[o0..o0 + 4]
+        );
+
+        // Frame 1 step: pending DPR resize callback delivers pixelRatio == 3.0 cleanly.
+        let (sched_f1, events_f1) = step_with_number_events(player);
+        assert!(
+            sched_f1.render_required,
+            "follow-up step after DPR change must mark render_required"
+        );
+        assert!(
+            events_f1
+                .iter()
+                .any(|(name, v)| name == "dpr_resize" && (*v - 3.0).abs() < 1e-3),
+            "expected dpr_resize=3.0 on follow-up step, got {events_f1:?}"
+        );
+        let _ = render_layout_scale_readback(renderer, player, ARTBOARD_SIZE * 3, 3.0);
+        assert_semantics_and_scroll_ok(player);
+
+        // Mid-session live DPR switch (3.0 -> 2.0, e.g. macOS window moving between monitors).
+        let mut resize_outcome = NuxRendererOutcome::default();
+        let mut resize_result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_renderer_resize(
+                    renderer,
+                    ARTBOARD_SIZE * 2,
+                    ARTBOARD_SIZE * 2,
+                    &raw mut resize_outcome,
+                    &raw mut resize_result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(resize_result, NuxStatus::Ok) };
+
+        let _ = render_layout_scale_readback(renderer, player, ARTBOARD_SIZE * 2, 2.0);
+        assert_semantics_and_scroll_ok(player);
+
+        let (sched_f2, events_f2) = step_with_number_events(player);
+        assert!(
+            sched_f2.render_required,
+            "step after live 3.0 -> 2.0 DPR switch must mark render_required"
+        );
+        assert!(
+            events_f2
+                .iter()
+                .any(|(name, v)| name == "dpr_resize" && (*v - 2.0).abs() < 1e-3),
+            "expected dpr_resize=2.0 on step after live DPR switch, got {events_f2:?}"
+        );
+        let _ = render_layout_scale_readback(renderer, player, ARTBOARD_SIZE * 2, 2.0);
+        assert_semantics_and_scroll_ok(player);
+
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+    });
+}
+
+#[test]
+fn pixel_ratio_set_before_frame0_initializes_canvas_at_3x_and_supports_live_dpr_switch() {
+    let script_bytes = compile_enveloped_luau(DPR_CANVAS_LUAU);
+
+    autoreleasepool(|_| {
+        let renderer = renderer(ARTBOARD_SIZE * 3, ARTBOARD_SIZE * 3);
+        let mut file = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_new_empty_metal(
+                    renderer,
+                    ARTBOARD_SIZE as f32,
+                    ARTBOARD_SIZE as f32,
+                    &raw mut file,
+                    &raw mut result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(result, NuxStatus::Ok) };
+
+        let script_name = "sound.luau";
+        assert_eq!(
+            unsafe {
+                nux_file_register_script(
+                    file,
+                    NuxStringView {
+                        data: script_name.as_ptr().cast(),
+                        len: script_name.len(),
+                    },
+                    script_bytes.as_ptr(),
+                    script_bytes.len(),
+                )
+            },
+            NuxStatus::Ok
+        );
+
+        let mut artboard = ptr::null_mut();
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &raw mut artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_new_default(artboard, &raw mut player) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_enable_semantics(player) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe {
+                nux_player_layout_size_set(player, ARTBOARD_SIZE as f32, ARTBOARD_SIZE as f32)
+            },
+            NuxStatus::Ok
+        );
+        // Set real 3.0x DPR BEFORE Frame-0 mount/step.
+        assert_eq!(
+            unsafe { nux_player_pixel_ratio_set(player, 3.0) },
+            NuxStatus::Ok
+        );
+
+        let (sched0, events0) =
+            apply_nxcb_batch_with_events(player, build_canvas_input_scroll_batch(script_name));
+        assert!(sched0.render_required);
+        assert!(
+            events0
+                .iter()
+                .any(|(name, v)| name == "dpr_init" && (*v - 3.0).abs() < 1e-3),
+            "canvas init must observe pixelRatio=3.0 on Frame 0 when set upfront, got {events0:?}"
+        );
+
+        // Render Frame 0 at 3.0x: green fill, immediate semantics Ok, and zero Frame-1 resize churn.
+        let (pixels0, stride0) =
+            render_layout_scale_readback(renderer, player, ARTBOARD_SIZE * 3, 3.0);
+        let o0 = 48 * stride0 + 96 * 4;
+        assert!(
+            pixels0[o0 + 1] >= 190 && pixels0[o0 + 2] <= 10,
+            "Frame-0 canvas at 3.0x must paint green, got BGRA={:?}",
+            &pixels0[o0..o0 + 4]
+        );
+        assert_semantics_and_scroll_ok(player);
+
+        let (sched1, events1) = step_with_number_events(player);
+        assert!(
+            !sched1.render_required && events1.is_empty(),
+            "zero wasted resize/render churn on Frame 1 when DPR was set upfront: sched={sched1:?}, events={events1:?}"
+        );
+
+        // Live DPR switch via nux_player_pixel_ratio_set(2.0) + step(0) + render(2.0x).
+        assert_eq!(
+            unsafe { nux_player_pixel_ratio_set(player, 2.0) },
+            NuxStatus::Ok
+        );
+        let (sched2, events2) = step_with_number_events(player);
+        assert!(sched2.render_required);
+        assert!(
+            events2
+                .iter()
+                .any(|(name, v)| name == "dpr_resize" && (*v - 2.0).abs() < 1e-3),
+            "expected dpr_resize=2.0 after nux_player_pixel_ratio_set(2.0), got {events2:?}"
+        );
+
+        let mut resize_outcome = NuxRendererOutcome::default();
+        let mut resize_result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_renderer_resize(
+                    renderer,
+                    ARTBOARD_SIZE * 2,
+                    ARTBOARD_SIZE * 2,
+                    &raw mut resize_outcome,
+                    &raw mut resize_result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(resize_result, NuxStatus::Ok) };
+
+        let (pixels2, stride2) =
+            render_layout_scale_readback(renderer, player, ARTBOARD_SIZE * 2, 2.0);
+        let o2 = 32 * stride2 + 64 * 4;
+        assert!(
+            pixels2[o2 + 2] >= 190 && pixels2[o2 + 1] <= 10,
+            "2.0x render after DPR switch must paint red (dpr < 2.5), got BGRA={:?}",
+            &pixels2[o2..o2 + 4]
+        );
+        assert_semantics_and_scroll_ok(player);
+
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+    });
+}

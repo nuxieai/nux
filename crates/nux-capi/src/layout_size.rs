@@ -72,6 +72,44 @@ pub unsafe extern "C" fn nux_player_layout_size_set(
     })
 }
 
+/// Set the player's display pixel ratio (surface pixels per artboard point).
+/// The ratio must be finite and positive. Call alongside
+/// `nux_player_layout_size_set` before the initial `nux_player_step` and
+/// whenever the display scale changes, then step by zero before drawing so
+/// `<canvas>` and `<scene3d>` scripts observe the updated scale cleanly.
+/// A changed pixel ratio invalidates the rendered frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_pixel_ratio_set(
+    player: *mut NuxPlayer,
+    pixel_ratio: f32,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if !pixel_ratio.is_finite() || pixel_ratio <= 0.0 {
+            return NuxStatus::InvalidArgument;
+        }
+        let _player_call = match enter_handle(player, HandleKind::Player) {
+            Ok(guard) => guard,
+            Err(status) => return status,
+        };
+        let Some(player) = (unsafe { player.as_ref() }) else {
+            return NuxStatus::NullArgument;
+        };
+        let _occurrence_call = match enter_occurrence(&player.artboard) {
+            Ok(guard) => guard,
+            Err(status) => return status,
+        };
+        let changed = if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            let Ok(mut engine) = engine_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            engine.player.set_pixel_ratio(pixel_ratio)
+        } else {
+            return NuxStatus::RuntimeError;
+        };
+        player.artboard.commit_runtime_change_or_poison(changed)
+    })
+}
+
 /// Read the laid-out root width and height in points into a caller-sized struct.
 /// After changing the layout size, step by zero before reading the settled size.
 #[unsafe(no_mangle)]

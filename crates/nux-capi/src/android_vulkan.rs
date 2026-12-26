@@ -41,7 +41,25 @@ pub const NUX_ANDROID_VULKAN_PIXEL_FORMAT_RGBA8_PREMULTIPLIED: NuxAndroidVulkanP
 struct PendingPresentation {
     occurrence: Rc<super::ArtboardOccurrence>,
     revision: u64,
-    invalidate_after_present: bool,
+}
+
+impl PendingPresentation {
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    fn complete(self) -> Result<(), ApiFailure> {
+        self.occurrence
+            .refresh_bound_view_model_invalidation()
+            .map_err(|status| ApiFailure::new(status, "pending occurrence revision overflowed"))?;
+        // Completion names the submitted revision, never a later phase/input
+        // write. Leave a newer revision dirty so it receives its own frame.
+        if self.occurrence.render_revision.get() == self.revision {
+            self.occurrence
+                .acknowledge_presented(self.revision)
+                .map_err(|status| {
+                    ApiFailure::new(status, "pending occurrence acknowledgement failed")
+                })?;
+        }
+        Ok(())
+    }
 }
 
 enum RenderDelivery {
@@ -78,24 +96,7 @@ impl AndroidVulkanRendererState {
                 "surface completion has no submitted occurrence",
             )
         })?;
-        pending
-            .occurrence
-            .refresh_bound_view_model_invalidation()
-            .map_err(|status| ApiFailure::new(status, "pending occurrence revision overflowed"))?;
-        // Completion names the submitted revision, never a later phase/input
-        // write. Leave a newer revision dirty so it receives its own frame.
-        if pending.occurrence.render_revision.get() == pending.revision {
-            pending
-                .occurrence
-                .acknowledge_presented(pending.revision)
-                .map_err(|status| {
-                    ApiFailure::new(status, "pending occurrence acknowledgement failed")
-                })?;
-            if pending.invalidate_after_present {
-                let _ = pending.occurrence.invalidate_render();
-            }
-        }
-        Ok(())
+        pending.complete()
     }
 
     fn discard_pending(&self) -> Result<(), ApiFailure> {
@@ -713,7 +714,6 @@ fn with_rendered_player<T>(
     session.record_ore_replay_marker();
     let mut recording = session.make_screen_renderer(0);
     recording.save();
-    let needs_pixel_ratio_step;
     if let Some(engine_cell) = player.artboard.engine.as_ref() {
         let mut engine = engine_cell.try_borrow_mut().map_err(|_| {
             ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
@@ -741,19 +741,22 @@ fn with_rendered_player<T>(
             .map(|t| t.0[0].hypot(t.0[1]).max(t.0[2].hypot(t.0[3])))
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(1.0);
+        // Sync the effective surface pixel ratio before drawing so offscreen
+        // targets and `context:pixelRatio()` observe it immediately, while any
+        // pending script `resize` callback runs on the next `nux_player_step`
+        // (which advances `render_revision` itself). Do not invalidate the
+        // occurrence after `acknowledge_presented`, or immediate post-present
+        // semantic captures fail with `HandleMismatch`.
         let _ = engine.player.set_pixel_ratio(pixel_ratio);
-        needs_pixel_ratio_step = engine.player.has_pending_pixel_ratio_resize();
         if let Some(transform) = transform {
             recording.transform(transform);
         }
         engine.draw_with_renderer(recording.as_mut());
     } else {
-        {
-            return Err(ApiFailure::new(
-                NuxStatus::RuntimeError,
-                "player occurrence has no nux-engine artboard",
-            ));
-        }
+        return Err(ApiFailure::new(
+            NuxStatus::RuntimeError,
+            "player occurrence has no nux-engine artboard",
+        ));
     }
     recording.restore();
     drop(recording);
@@ -765,7 +768,6 @@ fn with_rendered_player<T>(
         *state.pending.borrow_mut() = Some(PendingPresentation {
             occurrence: Rc::clone(&player.artboard),
             revision: rendered_revision,
-            invalidate_after_present: needs_pixel_ratio_step,
         });
     }
     if matches!(delivered, RenderDelivery::Completed) {
@@ -778,9 +780,6 @@ fn with_rendered_player<T>(
                     "presented player revision no longer matches the rendered occurrence",
                 )
             })?;
-        if needs_pixel_ratio_step {
-            let _ = player.artboard.invalidate_render();
-        }
     }
     Ok(output)
 }
@@ -1929,6 +1928,538 @@ mod tests {
                 assert_eq!(nux_renderer_android_vulkan_free(rejected), NuxStatus::Ok);
             }
 
+            assert_eq!(nux_renderer_android_vulkan_free(renderer), NuxStatus::Ok);
+        }
+    }
+
+    #[cfg(feature = "scripting")]
+    fn compile_dpr_canvas_luau() -> Vec<u8> {
+        const SRC: &str = r#"
+return function(factory_ctx)
+    local ctx = factory_ctx
+    return {
+        init = function(self, context)
+            ctx = context
+            context:emit("dpr_init", context:pixelRatio())
+            return true
+        end,
+        resize = function(self, _size)
+            if ctx ~= nil then
+                ctx:emit("dpr_resize", ctx:pixelRatio())
+            end
+        end,
+        draw = function(self, _renderer) end,
+    }
+end
+"#;
+        nux_luau_common::set_all_flags(true);
+        let bytecode = nux_luau_compiler::compile_source(SRC, &Default::default())
+            .expect("compile canvas luau");
+        let mut enveloped = Vec::with_capacity(1 + bytecode.len());
+        enveloped.push(0u8);
+        enveloped.extend_from_slice(&bytecode);
+        enveloped
+    }
+
+    #[cfg(feature = "scripting")]
+    fn build_canvas_input_scroll_batch(script_name: &str) -> Vec<u8> {
+        use nux::engine::{
+            NxcbBuilder, ObjectRef,
+            input::TYPE_TEXT_INPUT,
+            scene::TYPE_LAYOUT_COMPONENT,
+            scene3d::{PROP_SCENE3D_EVENT_PAYLOAD_KIND, TYPE_SCENE3D_EVENT_SLOT},
+            script::{
+                PROP_COMPONENT_NAME, PROP_SCRIPTED_DRAWABLE_ASSET_ID, TYPE_SCRIPTED_DRAWABLE,
+            },
+            scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT},
+            semantics::{PROP_SEMANTIC_LABEL, PROP_SEMANTIC_ROLE, TYPE_SEMANTIC_DATA},
+        };
+        const LAYOUT_CSS_STYLE: u16 = 61000;
+        const DISPLAY: u16 = 61000;
+        const OVERFLOW_Y: u16 = 61004;
+        const FLEX_DIRECTION: u16 = 61006;
+        const FLEX_SHRINK: u16 = 61009;
+        const WIDTH_KIND: u16 = 61021;
+        const HEIGHT_KIND: u16 = 61024;
+        const ROOT: ObjectRef = ObjectRef::Loaded(0);
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(2, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), WIDTH_KIND + 1, 64.0)
+            .set_unsigned(ObjectRef::Id(2), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), HEIGHT_KIND + 1, 64.0)
+            .set_unsigned(ObjectRef::Id(2), OVERFLOW_Y, 3)
+            .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), WIDTH_KIND + 1, 64.0)
+            .set_unsigned(ObjectRef::Id(11), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), HEIGHT_KIND + 1, 32.0)
+            .set_number(ObjectRef::Id(11), FLEX_SHRINK, 0.0)
+            .create(12, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_asset(
+                ObjectRef::Id(12),
+                PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                script_name,
+            )
+            .create(13, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(12)), None)
+            .set_text(ObjectRef::Id(13), PROP_COMPONENT_NAME, "dpr_init")
+            .set_unsigned(ObjectRef::Id(13), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 1)
+            .create(14, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(12)), None)
+            .set_text(ObjectRef::Id(14), PROP_COMPONENT_NAME, "dpr_resize")
+            .set_unsigned(ObjectRef::Id(14), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 1)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(21, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(21), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), WIDTH_KIND + 1, 64.0)
+            .set_unsigned(ObjectRef::Id(21), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), HEIGHT_KIND + 1, 32.0)
+            .set_number(ObjectRef::Id(21), FLEX_SHRINK, 0.0)
+            .create(22, TYPE_TEXT_INPUT, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_SEMANTIC_DATA, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(23), PROP_SEMANTIC_ROLE, 11)
+            .set_text(ObjectRef::Id(23), PROP_SEMANTIC_LABEL, "question")
+            .create(
+                30,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(20)),
+            )
+            .create(31, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(30)), None)
+            .set_unsigned(ObjectRef::Id(31), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(31), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), WIDTH_KIND + 1, 64.0)
+            .set_unsigned(ObjectRef::Id(31), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), HEIGHT_KIND + 1, 128.0)
+            .set_number(ObjectRef::Id(31), FLEX_SHRINK, 0.0);
+        b.finish()
+    }
+
+    #[cfg(feature = "scripting")]
+    unsafe fn step_with_number_events(
+        player: *mut NuxPlayer,
+    ) -> (crate::NuxPlayerSchedulingInfo, Vec<(String, f32)>) {
+        use crate::*;
+        let mut step_result = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_step(player, &NuxPlayerStep::default(), &raw mut step_result) },
+            NuxStatus::Ok
+        );
+        let mut sched = NuxPlayerSchedulingInfo::default();
+        assert_eq!(
+            unsafe { nux_player_step_result_scheduling(step_result, &raw mut sched) },
+            NuxStatus::Ok
+        );
+        let mut info = NuxPlayerStepInfo::default();
+        assert_eq!(
+            unsafe { nux_player_step_result_info(step_result, &raw mut info) },
+            NuxStatus::Ok
+        );
+        let mut events = Vec::new();
+        for i in 0..info.event_count {
+            let mut ev = NuxPlayerEventView::default();
+            assert_eq!(
+                unsafe { nux_player_step_result_event(step_result, i, &raw mut ev) },
+                NuxStatus::Ok
+            );
+            let name = if ev.name.data.is_null() || ev.name.len == 0 {
+                String::new()
+            } else {
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(ev.name.data.cast::<u8>(), ev.name.len) };
+                String::from_utf8(bytes.to_vec()).expect("utf8 event name")
+            };
+            if ev.property_count > 0 {
+                let mut prop = NuxPlayerEventPropertyView::default();
+                assert_eq!(
+                    unsafe {
+                        nux_player_step_result_event_property(step_result, i, 0, &raw mut prop)
+                    },
+                    NuxStatus::Ok
+                );
+                if prop.kind == NUX_PLAYER_EVENT_PROPERTY_KIND_NUMBER {
+                    events.push((name, prop.number_value));
+                }
+            }
+        }
+        assert_eq!(
+            unsafe { nux_player_step_result_free(step_result) },
+            NuxStatus::Ok
+        );
+        (sched, events)
+    }
+
+    #[cfg(feature = "scripting")]
+    unsafe fn mount_batch_and_step(
+        player: *mut NuxPlayer,
+        bytes: Vec<u8>,
+    ) -> (crate::NuxPlayerSchedulingInfo, Vec<(String, f32)>) {
+        use crate::*;
+        struct ApplyOnce {
+            bytes: Vec<u8>,
+            applied: bool,
+        }
+        unsafe extern "C" fn drive(
+            context: *mut c_void,
+            round: *const NuxPlayerDriverRound,
+            writer: *mut NuxSceneWriter,
+        ) -> NuxStatus {
+            let state = unsafe { &mut *context.cast::<ApplyOnce>() };
+            if unsafe { (*round).index } != 0 || state.applied {
+                return NuxStatus::Ok;
+            }
+            state.applied = true;
+            let mut root: NuxSceneObject = unsafe { std::mem::zeroed() };
+            root.struct_size = std::mem::size_of::<NuxSceneObject>() as u32;
+            root.object_kind = NUX_SCENE_COMMAND_OBJECT_LOADED;
+            let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+            outcome.struct_size = std::mem::size_of::<NuxSceneCommandOutcome>() as u32;
+            let status = unsafe {
+                nux_scene_writer_apply_commands(
+                    writer,
+                    &root,
+                    state.bytes.as_ptr(),
+                    state.bytes.len(),
+                    &mut outcome,
+                )
+            };
+            assert_eq!(status, NuxStatus::Ok);
+            assert_eq!(outcome.refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+            NuxStatus::Ok
+        }
+        let mut state = ApplyOnce {
+            bytes,
+            applied: false,
+        };
+        let driver = NuxPlayerDriver {
+            struct_size: std::mem::size_of::<NuxPlayerDriver>() as u32,
+            context: ptr::from_mut(&mut state).cast(),
+            drive: Some(drive),
+            release: None,
+        };
+        unsafe {
+            assert_eq!(nux_player_driver_set(player, &driver), NuxStatus::Ok);
+            let out = step_with_number_events(player);
+            assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+            assert!(state.applied);
+            out
+        }
+    }
+
+    #[cfg(feature = "scripting")]
+    unsafe fn assert_semantics_and_scroll_ok(player: *mut NuxPlayer) {
+        use crate::*;
+        unsafe {
+            let mut snap = ptr::null_mut();
+            assert_eq!(
+                nux_player_semantic_snapshot(player, &raw mut snap),
+                NuxStatus::Ok
+            );
+            assert_eq!(
+                nux_player_validate_semantic_snapshot(player, snap),
+                NuxStatus::Ok
+            );
+            let mut info = NuxSemanticSnapshotInfo {
+                struct_size: std::mem::size_of::<NuxSemanticSnapshotInfo>() as u32,
+                ..NuxSemanticSnapshotInfo::default()
+            };
+            assert_eq!(
+                nux_semantic_snapshot_info(snap, &raw mut info),
+                NuxStatus::Ok
+            );
+            assert!(info.node_count >= 1);
+            assert!(info.scroll_region_count >= 1);
+            let mut region = NuxScrollRegionView {
+                struct_size: std::mem::size_of::<NuxScrollRegionView>() as u32,
+                ..NuxScrollRegionView::default()
+            };
+            assert_eq!(
+                nux_semantic_snapshot_scroll_region(snap, 0, &raw mut region),
+                NuxStatus::Ok
+            );
+            assert!(region.range_y > 0.0);
+            assert_eq!(nux_semantic_snapshot_free(snap), NuxStatus::Ok);
+        }
+    }
+
+    #[cfg(feature = "scripting")]
+    #[test]
+    fn pending_presentation_completion_preserves_semantic_snapshot_across_dpr_changes() {
+        use crate::*;
+        let script_bytes = compile_dpr_canvas_luau();
+        unsafe {
+            let mut file = ptr::null_mut();
+            assert_eq!(
+                nux_file_new_empty(64.0, 64.0, &NuxRenderCallbacks::default(), &mut file),
+                NuxStatus::Ok
+            );
+            let script_name = "sound.luau";
+            assert_eq!(
+                nux_file_register_script(
+                    file,
+                    NuxStringView {
+                        data: script_name.as_ptr().cast(),
+                        len: script_name.len(),
+                    },
+                    script_bytes.as_ptr(),
+                    script_bytes.len(),
+                ),
+                NuxStatus::Ok
+            );
+            let mut artboard = ptr::null_mut();
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut artboard),
+                NuxStatus::Ok
+            );
+            let mut player = ptr::null_mut();
+            assert_eq!(nux_player_new_default(artboard, &mut player), NuxStatus::Ok);
+            assert_eq!(nux_player_enable_semantics(player), NuxStatus::Ok);
+            assert_eq!(
+                nux_player_layout_size_set(player, 64.0, 64.0),
+                NuxStatus::Ok
+            );
+
+            let (sched0, events0) =
+                mount_batch_and_step(player, build_canvas_input_scroll_batch(script_name));
+            assert!(
+                events0
+                    .iter()
+                    .any(|(name, v)| name == "dpr_init" && (*v - 1.0).abs() < 1e-3),
+                "expected initial mount at default DPR 1.0, got {events0:?}"
+            );
+
+            // Simulate Android Vulkan Frame-0 render at 3.0x DPR followed by deferred
+            // PendingPresentation completion: pixel_ratio updates to 3.0 (marking canvas
+            // pixel_ratio_dirty), yet completion must preserve render_revision == presented_revision.
+            let occurrence = Rc::clone(&(&*player).artboard);
+            {
+                let mut engine = occurrence.engine.as_ref().expect("engine").borrow_mut();
+                assert!(engine.player.set_pixel_ratio(3.0));
+                assert!(engine.player.has_pending_pixel_ratio_resize());
+            }
+            PendingPresentation {
+                occurrence: Rc::clone(&occurrence),
+                revision: sched0.render_revision,
+            }
+            .complete()
+            .expect("pending completion succeeds");
+            assert_eq!(
+                occurrence.presented_render_revision.get(),
+                occurrence.render_revision.get()
+            );
+            assert_semantics_and_scroll_ok(player);
+
+            // Follow-up step dispatches dpr_resize=3.0 and advances render_revision cleanly.
+            let (sched1, events1) = step_with_number_events(player);
+            assert!(sched1.render_required);
+            assert!(sched1.render_revision > sched0.render_revision);
+            assert!(
+                events1
+                    .iter()
+                    .any(|(name, v)| name == "dpr_resize" && (*v - 3.0).abs() < 1e-3),
+                "expected dpr_resize=3.0 on follow-up step, got {events1:?}"
+            );
+            PendingPresentation {
+                occurrence: Rc::clone(&occurrence),
+                revision: sched1.render_revision,
+            }
+            .complete()
+            .expect("post-resize completion succeeds");
+            assert_semantics_and_scroll_ok(player);
+
+            // Mid-session 3.0 -> 2.0 DPR switch via render-time set_pixel_ratio + PendingPresentation.
+            {
+                let mut engine = occurrence.engine.as_ref().expect("engine").borrow_mut();
+                assert!(engine.player.set_pixel_ratio(2.0));
+                assert!(engine.player.has_pending_pixel_ratio_resize());
+            }
+            PendingPresentation {
+                occurrence: Rc::clone(&occurrence),
+                revision: sched1.render_revision,
+            }
+            .complete()
+            .expect("mid-session DPR switch completion succeeds");
+            assert_eq!(
+                occurrence.presented_render_revision.get(),
+                occurrence.render_revision.get()
+            );
+            assert_semantics_and_scroll_ok(player);
+
+            let (sched2, events2) = step_with_number_events(player);
+            assert!(sched2.render_required);
+            assert!(
+                events2
+                    .iter()
+                    .any(|(name, v)| name == "dpr_resize" && (*v - 2.0).abs() < 1e-3),
+                "expected dpr_resize=2.0 after mid-session switch, got {events2:?}"
+            );
+            PendingPresentation {
+                occurrence: Rc::clone(&occurrence),
+                revision: sched2.render_revision,
+            }
+            .complete()
+            .expect("post-switch completion succeeds");
+            assert_semantics_and_scroll_ok(player);
+
+            // Mid-session 2.0 -> 1.0 switch via nux_player_pixel_ratio_set + step(0).
+            assert_eq!(nux_player_pixel_ratio_set(player, 1.0), NuxStatus::Ok);
+            let (sched3, events3) = step_with_number_events(player);
+            assert!(sched3.render_required);
+            assert!(
+                events3
+                    .iter()
+                    .any(|(name, v)| name == "dpr_resize" && (*v - 1.0).abs() < 1e-3),
+                "expected dpr_resize=1.0 after nux_player_pixel_ratio_set(1.0), got {events3:?}"
+            );
+            PendingPresentation {
+                occurrence: Rc::clone(&occurrence),
+                revision: sched3.render_revision,
+            }
+            .complete()
+            .expect("1.0x completion succeeds");
+            assert_semantics_and_scroll_ok(player);
+
+            assert_eq!(nux_player_free(player), NuxStatus::Ok);
+            assert_eq!(nux_artboard_instance_free(artboard), NuxStatus::Ok);
+            assert_eq!(nux_file_free(file), NuxStatus::Ok);
+        }
+    }
+
+    #[cfg(feature = "scripting")]
+    #[test]
+    fn high_dpi_vulkan_render_and_pending_completion_preserve_semantic_snapshot() {
+        use crate::*;
+        let _vk_guard = LIVE_VULKAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let script_bytes = compile_dpr_canvas_luau();
+        unsafe {
+            let mut renderer = ptr::null_mut();
+            let mut result = ptr::null_mut();
+            let status = nux_renderer_new_android_vulkan(192, 192, &mut renderer, &mut result);
+            if status != NuxStatus::Ok {
+                let mut diagnostic: NuxCapiDiagnosticView = std::mem::zeroed();
+                diagnostic.struct_size = std::mem::size_of::<NuxCapiDiagnosticView>() as u32;
+                let message = if !result.is_null()
+                    && nux_capi_result_diagnostic(result, &mut diagnostic) == NuxStatus::Ok
+                {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(
+                        diagnostic.message.data.cast::<u8>(),
+                        diagnostic.message.len,
+                    ))
+                    .into_owned()
+                } else {
+                    format!("{status:?}")
+                };
+                nux_capi_result_free(result);
+                assert_ne!(
+                    std::env::var("NUXIE_REQUIRE_LIVE_VULKAN_TESTS").as_deref(),
+                    Ok("1"),
+                    "Vulkan unavailable: {message}"
+                );
+                return;
+            }
+            nux_capi_result_free(result);
+
+            let mut file = ptr::null_mut();
+            result = ptr::null_mut();
+            assert_eq!(
+                nux_file_new_empty_android_vulkan(renderer, 64.0, 64.0, &mut file, &mut result),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+            let script_name = "sound.luau";
+            assert_eq!(
+                nux_file_register_script(
+                    file,
+                    NuxStringView {
+                        data: script_name.as_ptr().cast(),
+                        len: script_name.len(),
+                    },
+                    script_bytes.as_ptr(),
+                    script_bytes.len(),
+                ),
+                NuxStatus::Ok
+            );
+
+            let mut artboard = ptr::null_mut();
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut artboard),
+                NuxStatus::Ok
+            );
+            let mut player = ptr::null_mut();
+            assert_eq!(nux_player_new_default(artboard, &mut player), NuxStatus::Ok);
+            assert_eq!(nux_player_enable_semantics(player), NuxStatus::Ok);
+            assert_eq!(
+                nux_player_layout_size_set(player, 64.0, 64.0),
+                NuxStatus::Ok
+            );
+            let _ = mount_batch_and_step(player, build_canvas_input_scroll_batch(script_name));
+
+            // Frame 0: synchronous RenderDelivery::Completed at 3.0x DPR.
+            let _ = with_rendered_player(
+                renderer,
+                player,
+                0xff00_0000,
+                NUX_ANDROID_VULKAN_RENDERER_FIT_LAYOUT,
+                3.0,
+                |_, _| Ok(None),
+                |sink, _| Ok((sink.finish()?, RenderDelivery::Completed)),
+            )
+            .expect("3x render completes");
+            assert_semantics_and_scroll_ok(player);
+
+            // Mid-session 3.0 -> 2.0 switch via deferred RenderDelivery::Submitted + complete_pending.
+            result = ptr::null_mut();
+            assert_eq!(
+                nux_renderer_android_vulkan_resize(renderer, 128, 128, &mut result),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+            with_rendered_player(
+                renderer,
+                player,
+                0xff00_0000,
+                NUX_ANDROID_VULKAN_RENDERER_FIT_LAYOUT,
+                2.0,
+                |_, _| Ok(None),
+                |sink, _| {
+                    sink.finish()?;
+                    Ok(((), RenderDelivery::Submitted))
+                },
+            )
+            .expect("2x submitted");
+            with_rendered_player(
+                renderer,
+                player,
+                0,
+                NUX_ANDROID_VULKAN_RENDERER_FIT_LAYOUT,
+                2.0,
+                |state, player| {
+                    state.complete_pending(player)?;
+                    Ok(Some(()))
+                },
+                |_, _| panic!("completing pending frame must not re-record"),
+            )
+            .expect("2x pending completed");
+            assert_semantics_and_scroll_ok(player);
+
+            assert_eq!(nux_player_free(player), NuxStatus::Ok);
+            assert_eq!(nux_artboard_instance_free(artboard), NuxStatus::Ok);
+            assert_eq!(nux_file_free(file), NuxStatus::Ok);
             assert_eq!(nux_renderer_android_vulkan_free(renderer), NuxStatus::Ok);
         }
     }
