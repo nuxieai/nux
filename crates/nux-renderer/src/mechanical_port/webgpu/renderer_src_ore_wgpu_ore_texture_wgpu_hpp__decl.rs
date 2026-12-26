@@ -107,6 +107,9 @@ impl TextureApi for TextureWGPU {
     fn isRenderTarget(&self) -> bool {
         self.base.isRenderTarget()
     }
+    fn isTransient(&self) -> bool {
+        self.base.isTransient()
+    }
     fn uploadImpl(&self, data: &TextureDataDesc<'_>) -> Result<(), TextureUploadError> {
         super::ore_texture_wgpu_impl::uploadImpl(self, data)
     }

@@ -461,6 +461,16 @@ pub struct TextureDesc<'a> {
     pub format: TextureFormat,
     pub r#type: TextureType,
     pub renderTarget: bool,
+    /// Single-pass transient render-target attachment hint.
+    ///
+    /// Valid only when `renderTarget` is `true` and the texture is never
+    /// sampled, uploaded, copied, loaded (`LoadOp::load`), or stored
+    /// (`StoreOp::store`). On Apple TBDR Metal backends reporting
+    /// `Features::memorylessRenderTargets`, this allocates tile-only
+    /// `MTLStorageMode::Memoryless` storage (`MTLTextureUsage::RenderTarget`)
+    /// with zero resident RAM; other backends fall back to resident
+    /// render-target storage.
+    pub transient: bool,
     pub numMipmaps: u32,
     pub sampleCount: u32,
     pub label: Option<&'a str>,
@@ -475,6 +485,7 @@ impl Default for TextureDesc<'_> {
             format: TextureFormat::rgba8unorm,
             r#type: TextureType::texture2D,
             renderTarget: false,
+            transient: false,
             numMipmaps: 1,
             sampleCount: 1,
             label: None,
@@ -1394,6 +1405,7 @@ pub mod raw_abi {
                 format: self.format,
                 r#type: self.r#type,
                 renderTarget: self.renderTarget,
+                transient: false,
                 numMipmaps: self.numMipmaps,
                 sampleCount: self.sampleCount,
                 label: unsafe { optional_label(self.label)? },
@@ -1847,6 +1859,10 @@ pub struct Features {
     pub textureArrays: bool,
     pub computeShaders: bool,
     pub storageBuffers: bool,
+    // Backend supports tile-memory-only transient render-target attachments
+    // (e.g. Apple TBDR `MTLStorageMode::Memoryless`) that consume zero
+    // resident VRAM/RAM when created with `TextureDesc::transient = true`.
+    pub memorylessRenderTargets: bool,
 
     pub bc: bool,
     pub etc2: bool,
@@ -1881,6 +1897,7 @@ impl Default for Features {
             textureArrays: false,
             computeShaders: false,
             storageBuffers: false,
+            memorylessRenderTargets: false,
             bc: false,
             etc2: false,
             astc: false,
@@ -2400,6 +2417,8 @@ mod tests {
 
         let features = Features::default();
         assert!(!features.colorBufferFloat);
+        assert!(!features.memorylessRenderTargets);
+        assert!(!TextureDesc::default().transient);
         assert_eq!(features.maxColorAttachments, 4);
         assert_eq!(features.maxTextureSize2D, 4096);
         assert_eq!(features.maxTextureSizeCube, 4096);

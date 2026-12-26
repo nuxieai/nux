@@ -80,8 +80,9 @@ pub use scene3d_runner::{
     SCENE3D_UBO_BYTE_SIZE, SCENE3D_VERTEX_STRIDE, Scene3dAssetUpload, Scene3dBlendMode,
     Scene3dGeometryRef, Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw,
     Scene3dPassParams, Scene3dSurfaceState, decode_builtin_scene3d_pbr_artifact,
-    decode_builtin_scene3d_shadow_artifact, estimate_scene3d_target_bytes,
-    estimate_scene3d_target_bytes_with_samples, material3d_artifact_supports_instancing,
+    decode_builtin_scene3d_shadow_artifact, estimate_scene3d_resident_target_bytes,
+    estimate_scene3d_target_bytes, estimate_scene3d_target_bytes_with_samples,
+    material3d_artifact_supports_instancing,
     resolve_prewarm_ore, sort_scene3d_draw_indices,
 };
 pub use serializing::{SerializingFactory, SerializingRenderer};

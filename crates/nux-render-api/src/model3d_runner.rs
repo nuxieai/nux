@@ -275,10 +275,36 @@ pub(crate) fn ore_confirmed_max_samples(ctx: &dyn ContextApi) -> u32 {
     }
 }
 
+/// Returns `true` when the active ORE device has confirmed support for
+/// tile-memory-only (`MTLStorageMode::Memoryless`) transient render-target
+/// attachments (`msaa_color` + `depth`), meaning they consume zero resident
+/// RAM. Returns `false` while a deferred context has not yet been bound to a
+/// device (`!ctx.featuresKnown()`) or on non-TBDR backends.
+pub(crate) fn ore_supports_memoryless_render_targets(ctx: &dyn ContextApi) -> bool {
+    ctx.featuresKnown() && ctx.features().memorylessRenderTargets
+}
+
 /// Default hardware MSAA sample count for `<model3d>` and `<scene3d>` passes.
 pub const MODEL3D_MSAA_SAMPLES: u32 = 4;
-/// Pixel area threshold above which `<model3d>` falls back to 1x to bound GPU memory.
+/// Pixel area threshold above which `<model3d>` falls back to 1x to bound GPU
+/// memory on backends without memoryless transient attachments.
 const MODEL3D_MSAA_MAX_PIXELS: u64 = 2_097_152;
+
+fn select_model3d_sample_count(
+    max_samples: u32,
+    memoryless_targets: bool,
+    width: u32,
+    height: u32,
+) -> u32 {
+    if max_samples >= MODEL3D_MSAA_SAMPLES
+        && (memoryless_targets
+            || u64::from(width).saturating_mul(u64::from(height)) <= MODEL3D_MSAA_MAX_PIXELS)
+    {
+        MODEL3D_MSAA_SAMPLES
+    } else {
+        1
+    }
+}
 
 pub(crate) struct RetainedDepthTarget {
     pub(crate) _texture: AnyResourceHandle,
@@ -286,6 +312,7 @@ pub(crate) struct RetainedDepthTarget {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) sample_count: u32,
+    pub(crate) transient: bool,
 }
 
 pub(crate) struct RetainedMsaaColorTarget {
@@ -388,23 +415,18 @@ impl Model3dGpuCache {
         let Some(ore) = factory.ore() else {
             return Ok(None);
         };
-        let (profile, target_format, max_samples) = {
+        let (profile, target_format, max_samples, memoryless_targets) = {
             let ctx = ore.borrow();
             (
                 profile_for_target(ctx.shaderTarget()),
                 ctx.canvasTargetFormat(),
                 ore_confirmed_max_samples(&*ctx),
+                ore_supports_memoryless_render_targets(&*ctx),
             )
         };
 
-        let sample_count = if max_samples >= MODEL3D_MSAA_SAMPLES
-            && u64::from(params.width).saturating_mul(u64::from(params.height))
-                <= MODEL3D_MSAA_MAX_PIXELS
-        {
-            MODEL3D_MSAA_SAMPLES
-        } else {
-            1
-        };
+        let sample_count =
+            select_model3d_sample_count(max_samples, memoryless_targets, params.width, params.height);
 
         if !self.pipelines.contains_key(&sample_count) {
             let compiled = compile_pbr_pipelines(
@@ -1260,15 +1282,21 @@ pub(crate) fn make_solid_1x1_texture(
     Ok((tex, view))
 }
 
+/// Allocates or reuses a resident (non-transient) single-sample `depth32float`
+/// target (used by directional shadow passes).
 pub(crate) fn ensure_depth_target(
     ctx: &mut dyn ContextApi,
     slot: &mut Option<RetainedDepthTarget>,
     width: u32,
     height: u32,
 ) -> Result<(), String> {
-    ensure_depth_target_msaa(ctx, slot, width, height, 1)
+    ensure_depth_target_msaa_with_transient(ctx, slot, width, height, 1, false)
 }
 
+/// Allocates or reuses a single-pass transient `depth32float` target for
+/// `<model3d>` / `<scene3d>` main passes (`LoadOp::clear` + `StoreOp::discard`,
+/// never sampled). Uses tile-only `MTLStorageMode::Memoryless` on Apple TBDR
+/// GPUs and falls back to `Private` on non-TBDR backends.
 pub(crate) fn ensure_depth_target_msaa(
     ctx: &mut dyn ContextApi,
     slot: &mut Option<RetainedDepthTarget>,
@@ -1276,11 +1304,24 @@ pub(crate) fn ensure_depth_target_msaa(
     height: u32,
     sample_count: u32,
 ) -> Result<(), String> {
+    ensure_depth_target_msaa_with_transient(ctx, slot, width, height, sample_count, true)
+}
+
+fn ensure_depth_target_msaa_with_transient(
+    ctx: &mut dyn ContextApi,
+    slot: &mut Option<RetainedDepthTarget>,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+    transient: bool,
+) -> Result<(), String> {
     let samples = sample_count.max(1);
-    if slot
-        .as_ref()
-        .is_some_and(|d| d.width == width && d.height == height && d.sample_count == samples)
-    {
+    if slot.as_ref().is_some_and(|d| {
+        d.width == width
+            && d.height == height
+            && d.sample_count == samples
+            && d.transient == transient
+    }) {
         return Ok(());
     }
     let (tex, view) = make_render_target_texture_and_view(
@@ -1290,6 +1331,7 @@ pub(crate) fn ensure_depth_target_msaa(
         TextureFormat::depth32float,
         samples,
         TextureAspect::depthOnly,
+        transient,
         "nux.model3d.depth",
         "model3d depth texture",
         "model3d depth view",
@@ -1300,10 +1342,14 @@ pub(crate) fn ensure_depth_target_msaa(
         width,
         height,
         sample_count: samples,
+        transient,
     });
     Ok(())
 }
 
+/// Allocates or reuses a single-pass transient MSAA color attachment resolved
+/// via `MultisampleResolve` (`LoadOp::clear` + `StoreOp::discard`, never
+/// sampled). Uses tile-only `MTLStorageMode::Memoryless` on Apple TBDR GPUs.
 pub(crate) fn ensure_msaa_color_target(
     ctx: &mut dyn ContextApi,
     slot: &mut Option<RetainedMsaaColorTarget>,
@@ -1326,6 +1372,7 @@ pub(crate) fn ensure_msaa_color_target(
         format,
         samples,
         TextureAspect::all,
+        true,
         label,
         &format!("{label} texture"),
         &format!("{label} view"),
@@ -2668,5 +2715,21 @@ fn schlick_fresnel_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> v
                 && uploaded.textures.len() == 3
                 && uploaded.gpu_bytes == MAX_SINGLE_MODEL3D_ASSET_GPU_BYTES
         }));
+    }
+
+    #[test]
+    fn select_model3d_sample_count_respects_memoryless_and_non_tbdr_pixel_cap() {
+        // Non-TBDR (Private transient targets): drops to 1x above MODEL3D_MSAA_MAX_PIXELS.
+        assert_eq!(select_model3d_sample_count(4, false, 1024, 1024), 4);
+        assert_eq!(select_model3d_sample_count(4, false, 1320, 2868), 1);
+        assert_eq!(select_model3d_sample_count(4, false, 2048, 2048), 1);
+
+        // Apple TBDR (Memoryless transient targets): keeps 4x MSAA even above MODEL3D_MSAA_MAX_PIXELS.
+        assert_eq!(select_model3d_sample_count(4, true, 1320, 2868), 4);
+        assert_eq!(select_model3d_sample_count(4, true, 2048, 2048), 4);
+
+        // Devices without 4x MSAA support stay at 1x regardless of memoryless support.
+        assert_eq!(select_model3d_sample_count(1, true, 1024, 1024), 1);
+        assert_eq!(select_model3d_sample_count(2, true, 1024, 1024), 1);
     }
 }

@@ -91,6 +91,20 @@ fn uploadableTextureStorageMode(device: &NativeDevice) -> objc2_metal::MTLStorag
     objc2_metal::MTLStorageMode::Shared
 }
 
+// Memoryless render targets (`MTLStorageModeMemoryless`) are supported on Apple
+// TBDR GPUs (`MTLGPUFamilyApple1`+, macOS 11+ / iOS 10+ / tvOS 10+ / visionOS)
+// and are unsupported on discrete Intel/AMD macOS GPUs.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn supportsMemorylessRenderTargets(device: &NativeDevice) -> bool {
+    #[cfg(target_os = "macos")]
+    if !objc2::available!(macos = 11.0) {
+        return false;
+    }
+    device
+        .as_ref()
+        .is_some_and(|device| device.supportsFamily(objc2_metal::MTLGPUFamily::Apple1))
+}
+
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 type NativeQueue = Option<Retained<ProtocolObject<dyn objc2_metal::MTLCommandQueue>>>;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
@@ -1477,6 +1491,7 @@ impl ContextMetal {
         f.textureArrays = true;
         f.computeShaders = true;
         f.storageBuffers = true;
+        f.memorylessRenderTargets = supportsMemorylessRenderTargets(device);
 
         // #if defined(RIVE_IOS) || defined(RIVE_IOS_SIMULATOR)
         if cfg!(target_os = "ios") {
@@ -1581,8 +1596,19 @@ impl ContextMetal {
             );
             return None;
         }
+        if desc.transient && !desc.renderTarget {
+            self.base
+                .setLastError("makeTexture: transient textures must set renderTarget = true");
+            return None;
+        }
         let descriptor = MTLTextureDescriptor::new();
         let is_msaa = desc.sampleCount > 1 && desc.r#type == TextureType::texture2D;
+        let use_memoryless = desc.renderTarget
+            && desc.transient
+            && self.base.features().memorylessRenderTargets
+            && desc.r#type == TextureType::texture2D
+            && desc.depthOrArrayLayers == 1
+            && (is_msaa || desc.numMipmaps == 1);
         descriptor.setTextureType(if is_msaa {
             MTLTextureType::Type2DMultisample
         } else {
@@ -1596,14 +1622,23 @@ impl ContextMetal {
             descriptor.setSampleCount(desc.sampleCount as usize);
         }
 
-        // Render-target-only textures stay Private: replaceRegion upload is
-        // undefined there. Uploadable storage follows the actual GPU family.
-        descriptor.setStorageMode(if desc.renderTarget {
+        // Transient single-pass attachments use tile-only `Memoryless` storage
+        // on Apple TBDR GPUs (zero resident RAM, RenderTarget-only usage) and
+        // gracefully fall back to `Private` on non-TBDR GPUs. Non-transient
+        // render-target textures stay `Private`; uploadable storage follows the
+        // actual GPU family.
+        descriptor.setStorageMode(if use_memoryless {
+            objc2_metal::MTLStorageMode::Memoryless
+        } else if desc.renderTarget {
             objc2_metal::MTLStorageMode::Private
         } else {
             uploadableTextureStorageMode(&self.m_mtlDevice)
         });
-        let mut usage = MTLTextureUsage::ShaderRead;
+        let mut usage = if use_memoryless {
+            MTLTextureUsage::RenderTarget
+        } else {
+            MTLTextureUsage::ShaderRead
+        };
         descriptor.setUsage(usage);
 
         match desc.r#type {
@@ -1621,15 +1656,17 @@ impl ContextMetal {
             },
         }
 
-        if desc.renderTarget {
+        if desc.renderTarget && !use_memoryless {
             usage |= MTLTextureUsage::RenderTarget;
             descriptor.setUsage(usage);
         }
 
-        if matches!(
-            desc.format,
-            TextureFormat::depth24plusStencil8 | TextureFormat::depth32floatStencil8
-        ) {
+        if !use_memoryless
+            && matches!(
+                desc.format,
+                TextureFormat::depth24plusStencil8 | TextureFormat::depth32floatStencil8
+            )
+        {
             usage |= MTLTextureUsage::PixelFormatView;
             descriptor.setUsage(usage);
         }
@@ -1703,7 +1740,12 @@ impl ContextMetal {
         let mut view = TextureViewMetal::new(texture.clone(), desc);
 
         let source_texture = tex.m_mtlTexture.as_ref()?;
-        if source_texture.textureType() == MTLTextureType::Type2DMultisample {
+        // Metal disallows creating texture views on multisample textures and on
+        // `MTLStorageModeMemoryless` textures; leave `m_mtlTextureView` nil so
+        // `TextureViewMetal::mtlTexture()` resolves directly to the base texture.
+        if source_texture.textureType() == MTLTextureType::Type2DMultisample
+            || source_texture.storageMode() == objc2_metal::MTLStorageMode::Memoryless
+        {
             return Some(
                 ResourceHandle::new_in_domain(
                     self.base.state.manager(),
@@ -2213,8 +2255,19 @@ impl ContextMetal {
                 debug_assert!(false, "BindGroup texture must be TextureViewMetal");
                 continue;
             };
+            let mtl_texture = view.mtlTexture();
+            if view.baseTexture().is_some_and(|t| t.base().isTransient())
+                || mtl_texture
+                    .as_ref()
+                    .is_some_and(|t| t.storageMode() == objc2_metal::MTLStorageMode::Memoryless)
+            {
+                self.base.setLastError(
+                    "makeBindGroup: transient/memoryless texture cannot be sampled in a bind group",
+                );
+                return None;
+            }
             let mut binding = MTLTextureBinding::default();
-            binding.texture = view.mtlTexture();
+            binding.texture = mtl_texture;
             binding.binding = t.slot;
             bind_group.m_mtlTextures.push(binding);
             bind_group.base.m_retainedViews.push(viewHandle.clone());
@@ -2262,7 +2315,7 @@ impl ContextMetal {
     fn mtlBeginRenderPass(
         &mut self,
         desc: &RenderPassDesc<'_>,
-        _outError: Option<&mut String>,
+        mut outError: Option<&mut String>,
     ) -> Option<Box<dyn RenderPassApi>> {
         // A null command buffer is a failed source precondition.  Preserve
         // the public null-return/error contract instead of dereferencing the
@@ -2299,6 +2352,28 @@ impl ContextMetal {
                 debug_assert!(false, "TextureViewMetal base must be TextureMetal");
                 continue;
             };
+            let color_is_transient = baseTex.base().isTransient()
+                || mtlTex
+                    .as_ref()
+                    .is_some_and(|tex| tex.storageMode() == objc2_metal::MTLStorageMode::Memoryless);
+            if color_is_transient {
+                if ca.loadOp == LoadOp::load {
+                    let msg = "beginRenderPass: transient/memoryless color attachment cannot use LoadOp::load";
+                    self.base.setLastError(msg);
+                    if let Some(out) = outError.as_deref_mut() {
+                        *out = msg.to_owned();
+                    }
+                    return None;
+                }
+                if ca.storeOp == StoreOp::store {
+                    let msg = "beginRenderPass: transient/memoryless color attachment cannot use StoreOp::store";
+                    self.base.setLastError(msg);
+                    if let Some(out) = outError.as_deref_mut() {
+                        *out = msg.to_owned();
+                    }
+                    return None;
+                }
+            }
             baseTex.markBound();
             let attachment = unsafe { color_attachments.objectAtIndexedSubscript(i) };
             attachment.setTexture(mtlTex.as_ref().map(Retained::as_ref));
@@ -2329,8 +2404,20 @@ impl ContextMetal {
                     continue;
                 };
                 let resolveTex = resolveView.mtlTexture();
-                attachment.setResolveTexture(resolveTex.as_ref().map(Retained::as_ref));
                 let resolveBaseTex = resolveView.baseTexture();
+                if resolveBaseTex.is_some_and(|t| t.base().isTransient())
+                    || resolveTex.as_ref().is_some_and(|tex| {
+                        tex.storageMode() == objc2_metal::MTLStorageMode::Memoryless
+                    })
+                {
+                    let msg = "beginRenderPass: resolveTarget cannot be a transient/memoryless texture";
+                    self.base.setLastError(msg);
+                    if let Some(out) = outError.as_deref_mut() {
+                        *out = msg.to_owned();
+                    }
+                    return None;
+                }
+                attachment.setResolveTexture(resolveTex.as_ref().map(Retained::as_ref));
                 if let Some(resolveBaseTex) = resolveBaseTex {
                     resolveBaseTex.markBound();
                 }
@@ -2375,6 +2462,50 @@ impl ContextMetal {
                 debug_assert!(false, "depth view base must be TextureMetal");
                 return None;
             };
+            let has_stencil = matches!(
+                dsTex.format(),
+                TextureFormat::depth24plusStencil8 | TextureFormat::depth32floatStencil8
+            );
+            let depth_is_transient = dsTex.base().isTransient()
+                || depthTex
+                    .as_ref()
+                    .is_some_and(|tex| tex.storageMode() == objc2_metal::MTLStorageMode::Memoryless);
+            if depth_is_transient {
+                if desc.depthStencil.depthLoadOp == LoadOp::load {
+                    let msg = "beginRenderPass: transient/memoryless depth attachment cannot use LoadOp::load";
+                    self.base.setLastError(msg);
+                    if let Some(out) = outError.as_deref_mut() {
+                        *out = msg.to_owned();
+                    }
+                    return None;
+                }
+                if desc.depthStencil.depthStoreOp == StoreOp::store {
+                    let msg = "beginRenderPass: transient/memoryless depth attachment cannot use StoreOp::store";
+                    self.base.setLastError(msg);
+                    if let Some(out) = outError.as_deref_mut() {
+                        *out = msg.to_owned();
+                    }
+                    return None;
+                }
+                if has_stencil {
+                    if desc.depthStencil.stencilLoadOp == LoadOp::load {
+                        let msg = "beginRenderPass: transient/memoryless stencil attachment cannot use LoadOp::load";
+                        self.base.setLastError(msg);
+                        if let Some(out) = outError.as_deref_mut() {
+                            *out = msg.to_owned();
+                        }
+                        return None;
+                    }
+                    if desc.depthStencil.stencilStoreOp == StoreOp::store {
+                        let msg = "beginRenderPass: transient/memoryless stencil attachment cannot use StoreOp::store";
+                        self.base.setLastError(msg);
+                        if let Some(out) = outError.as_deref_mut() {
+                            *out = msg.to_owned();
+                        }
+                        return None;
+                    }
+                }
+            }
             dsTex.markBound();
             let depthHasView = !same_native_texture(depthTex.as_ref(), dsTex.m_mtlTexture.as_ref());
             let depth = descriptor.depthAttachment();
@@ -2393,10 +2524,7 @@ impl ContextMetal {
             depth.setStoreAction(oreStoreOpToMTL(desc.depthStencil.depthStoreOp));
             depth.setClearDepth(desc.depthStencil.depthClearValue as f64);
 
-            if matches!(
-                dsTex.format(),
-                TextureFormat::depth24plusStencil8 | TextureFormat::depth32floatStencil8
-            ) {
+            if has_stencil {
                 let stencil = descriptor.stencilAttachment();
                 stencil.setTexture(depthTex.as_ref().map(Retained::as_ref));
                 stencil.setLevel(if depthHasView {
@@ -5056,5 +5184,347 @@ fragment float4 fs_main(VOut in [[stage_in]]) {
             );
         }
         drop(context);
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[test]
+    fn memoryless_transient_targets_validate_and_fallback_cleanly() {
+        let Some(mut context) = live_context() else {
+            return;
+        };
+        let expected_memoryless = supportsMemorylessRenderTargets(&context.m_mtlDevice);
+        assert_eq!(
+            context.features().memorylessRenderTargets,
+            expected_memoryless
+        );
+
+        // `transient: true` without `renderTarget: true` must be rejected.
+        context.clearLastError();
+        assert!(
+            context
+                .makeTexture(&TextureDesc {
+                    width: 32,
+                    height: 32,
+                    format: TextureFormat::rgba8unorm,
+                    renderTarget: false,
+                    transient: true,
+                    ..TextureDesc::default()
+                })
+                .is_none()
+        );
+        assert!(context.lastError().contains("transient"));
+
+        // Resident non-transient render target (e.g. resolved color / shadow map)
+        // must remain `Private` with `ShaderRead | RenderTarget`.
+        let resident = context
+            .makeTexture(&TextureDesc {
+                width: 64,
+                height: 64,
+                format: TextureFormat::rgba8unorm,
+                renderTarget: true,
+                transient: false,
+                sampleCount: 1,
+                label: Some("resident_rt"),
+                ..TextureDesc::default()
+            })
+            .expect("resident render target");
+        let resident_mtl = resident
+            .downcast_ref::<TextureMetal>()
+            .expect("TextureMetal")
+            .mtlTexture()
+            .expect("MTLTexture");
+        assert_eq!(resident_mtl.storageMode(), objc2_metal::MTLStorageMode::Private);
+        assert!(resident_mtl.usage().contains(MTLTextureUsage::ShaderRead));
+        assert!(resident_mtl.usage().contains(MTLTextureUsage::RenderTarget));
+        let resident_view = context
+            .makeTextureView(&TextureViewDesc {
+                texture: Some(&resident),
+                ..TextureViewDesc::default()
+            })
+            .expect("resident view");
+
+        let expected_storage = if expected_memoryless {
+            objc2_metal::MTLStorageMode::Memoryless
+        } else {
+            objc2_metal::MTLStorageMode::Private
+        };
+
+        // 4x MSAA transient color attachment + 4x MSAA transient depth + 1x transient depth.
+        let msaa_color = context
+            .makeTexture(&TextureDesc {
+                width: 64,
+                height: 64,
+                format: TextureFormat::rgba8unorm,
+                renderTarget: true,
+                transient: true,
+                sampleCount: 4,
+                label: Some("transient_msaa_color"),
+                ..TextureDesc::default()
+            })
+            .expect("transient MSAA color");
+        assert_eq!(msaa_color.isTransient(), Some(true));
+        let msaa_color_mtl = msaa_color
+            .downcast_ref::<TextureMetal>()
+            .expect("TextureMetal")
+            .mtlTexture()
+            .expect("MTLTexture");
+        assert_eq!(msaa_color_mtl.storageMode(), expected_storage);
+        assert_eq!(msaa_color_mtl.textureType(), MTLTextureType::Type2DMultisample);
+        if expected_memoryless {
+            assert_eq!(msaa_color_mtl.usage(), MTLTextureUsage::RenderTarget);
+        }
+
+        let msaa_depth = context
+            .makeTexture(&TextureDesc {
+                width: 64,
+                height: 64,
+                format: TextureFormat::depth32float,
+                renderTarget: true,
+                transient: true,
+                sampleCount: 4,
+                label: Some("transient_msaa_depth"),
+                ..TextureDesc::default()
+            })
+            .expect("transient MSAA depth");
+        let msaa_depth_mtl = msaa_depth
+            .downcast_ref::<TextureMetal>()
+            .expect("TextureMetal")
+            .mtlTexture()
+            .expect("MTLTexture");
+        assert_eq!(msaa_depth_mtl.storageMode(), expected_storage);
+        if expected_memoryless {
+            assert_eq!(msaa_depth_mtl.usage(), MTLTextureUsage::RenderTarget);
+        }
+
+        // Single-sample transient depth must ALSO create a view without invoking
+        // Metal's `newTextureViewWithPixelFormat` on a Memoryless texture.
+        let single_depth = context
+            .makeTexture(&TextureDesc {
+                width: 64,
+                height: 64,
+                format: TextureFormat::depth32float,
+                renderTarget: true,
+                transient: true,
+                sampleCount: 1,
+                label: Some("transient_1x_depth"),
+                ..TextureDesc::default()
+            })
+            .expect("transient 1x depth");
+        let single_depth_mtl = single_depth
+            .downcast_ref::<TextureMetal>()
+            .expect("TextureMetal")
+            .mtlTexture()
+            .expect("MTLTexture");
+        assert_eq!(single_depth_mtl.storageMode(), expected_storage);
+        let single_depth_view = context
+            .makeTextureView(&TextureViewDesc {
+                texture: Some(&single_depth),
+                aspect: TextureAspect::depthOnly,
+                ..TextureViewDesc::default()
+            })
+            .expect("transient 1x depth view");
+        if expected_memoryless {
+            assert!(
+                single_depth_view
+                    .downcast_ref::<TextureViewMetal>()
+                    .expect("TextureViewMetal")
+                    .m_mtlTextureView
+                    .is_none(),
+                "memoryless 1x texture view must reference base texture directly"
+            );
+        }
+
+        // CPU upload to a transient/memoryless texture must be rejected cleanly.
+        let dummy = [0u8; 256];
+        let upload_err = single_depth.upload(&crate::types::TextureDataDesc {
+            data: Some(&dummy),
+            bytesPerRow: 256,
+            rowsPerImage: 1,
+            width: 1,
+            height: 1,
+            ..crate::types::TextureDataDesc::default()
+        });
+        assert!(upload_err.is_err(), "upload to transient texture must fail");
+
+        let msaa_color_view = context
+            .makeTextureView(&TextureViewDesc {
+                texture: Some(&msaa_color),
+                ..TextureViewDesc::default()
+            })
+            .expect("transient MSAA color view");
+        let msaa_depth_view = context
+            .makeTextureView(&TextureViewDesc {
+                texture: Some(&msaa_depth),
+                aspect: TextureAspect::depthOnly,
+                ..TextureViewDesc::default()
+            })
+            .expect("transient MSAA depth view");
+
+        // Sampling a transient/memoryless color texture in a bind group must be rejected.
+        let single_color = context
+            .makeTexture(&TextureDesc {
+                width: 64,
+                height: 64,
+                format: TextureFormat::rgba8unorm,
+                renderTarget: true,
+                transient: true,
+                sampleCount: 1,
+                label: Some("transient_1x_color"),
+                ..TextureDesc::default()
+            })
+            .expect("transient 1x color");
+        let single_color_view = context
+            .makeTextureView(&TextureViewDesc {
+                texture: Some(&single_color),
+                ..TextureViewDesc::default()
+            })
+            .expect("transient 1x color view");
+        let layout_entries = [BindGroupLayoutEntry {
+            binding: 0,
+            kind: BindingKind::sampledTexture,
+            visibility: crate::types::StageVisibility {
+                mask: crate::types::StageVisibility::kFragment,
+            },
+            ..BindGroupLayoutEntry::default()
+        }];
+        let layout = context
+            .makeBindGroupLayout(&BindGroupLayoutDesc {
+                groupIndex: 0,
+                entries: Some(&layout_entries),
+                entryCount: 1,
+                label: Some("sample_layout"),
+            })
+            .expect("bind group layout");
+        let tex_entries = [crate::types::TexEntry {
+            slot: 0,
+            view: Some(&single_color_view),
+        }];
+        context.clearLastError();
+        assert!(
+            context
+                .makeBindGroup(&BindGroupDesc {
+                    layout: Some(&layout),
+                    textures: &tex_entries,
+                    textureCount: 1,
+                    ..BindGroupDesc::default()
+                })
+                .is_none(),
+            "sampling transient/memoryless texture in bind group must fail"
+        );
+        assert!(
+            context.lastError().contains("transient/memoryless"),
+            "unexpected makeBindGroup error: {}",
+            context.lastError()
+        );
+
+        // Verify render pass load/store guards prevent Metal API validation aborts.
+        context.beginFrame(&FrameDescriptor::new(64, 64));
+
+        // 1. LoadOp::load on transient color -> rejected.
+        let mut bad_load_color = RenderPassDesc::default();
+        bad_load_color.colorAttachments[0] = ColorAttachment {
+            view: Some(&msaa_color_view),
+            resolveTarget: Some(&resident_view),
+            loadOp: LoadOp::load,
+            storeOp: StoreOp::discard,
+            ..ColorAttachment::default()
+        };
+        assert!(context.beginRenderPass(&bad_load_color, None).is_none());
+        assert!(context.lastError().contains("LoadOp::load"));
+
+        // 2. StoreOp::store on transient color (would become StoreAndMultisampleResolve) -> rejected.
+        let mut bad_store_color = bad_load_color;
+        bad_store_color.colorAttachments[0].loadOp = LoadOp::clear;
+        bad_store_color.colorAttachments[0].storeOp = StoreOp::store;
+        assert!(context.beginRenderPass(&bad_store_color, None).is_none());
+        assert!(context.lastError().contains("StoreOp::store"));
+
+        // 3. Transient resolveTarget -> rejected.
+        let mut bad_resolve = bad_store_color;
+        bad_resolve.colorAttachments[0].storeOp = StoreOp::discard;
+        bad_resolve.colorAttachments[0].resolveTarget = Some(&single_depth_view);
+        assert!(context.beginRenderPass(&bad_resolve, None).is_none());
+        assert!(context.lastError().contains("resolveTarget"));
+
+        // 4. LoadOp::load or StoreOp::store on transient depth -> rejected.
+        let mut bad_depth_load = RenderPassDesc::default();
+        bad_depth_load.colorAttachments[0] = ColorAttachment {
+            view: Some(&msaa_color_view),
+            resolveTarget: Some(&resident_view),
+            loadOp: LoadOp::clear,
+            storeOp: StoreOp::discard,
+            ..ColorAttachment::default()
+        };
+        bad_depth_load.depthStencil = crate::types::DepthStencilAttachment {
+            view: Some(&msaa_depth_view),
+            depthLoadOp: LoadOp::load,
+            depthStoreOp: StoreOp::discard,
+            ..crate::types::DepthStencilAttachment::default()
+        };
+        assert!(context.beginRenderPass(&bad_depth_load, None).is_none());
+        assert!(context.lastError().contains("depth"));
+
+        let mut bad_depth_store = bad_depth_load;
+        bad_depth_store.depthStencil.depthLoadOp = LoadOp::clear;
+        bad_depth_store.depthStencil.depthStoreOp = StoreOp::store;
+        assert!(context.beginRenderPass(&bad_depth_store, None).is_none());
+        assert!(context.lastError().contains("depth"));
+
+        // 5. Valid single-pass 4x MSAA memoryless resolve + memoryless depth -> succeeds cleanly!
+        let mut valid_pass_desc = bad_depth_store;
+        valid_pass_desc.depthStencil.depthStoreOp = StoreOp::discard;
+        let mut pass = context
+            .beginRenderPass(&valid_pass_desc, None)
+            .expect("valid memoryless 4x MSAA resolve pass");
+        pass.finish();
+        context.endFrame();
+        context.waitForGPU();
+
+        // Simulate non-TBDR Intel/AMD macOS fallback (`memorylessRenderTargets = false`):
+        // transient textures must gracefully allocate as `Private` and render cleanly.
+        context.base.features_mut_unpublished().memorylessRenderTargets = false;
+        let fallback_msaa = context
+            .makeTexture(&TextureDesc {
+                width: 64,
+                height: 64,
+                format: TextureFormat::rgba8unorm,
+                renderTarget: true,
+                transient: true,
+                sampleCount: 4,
+                label: Some("fallback_msaa"),
+                ..TextureDesc::default()
+            })
+            .expect("fallback private MSAA color");
+        let fallback_mtl = fallback_msaa
+            .downcast_ref::<TextureMetal>()
+            .expect("TextureMetal")
+            .mtlTexture()
+            .expect("MTLTexture");
+        assert_eq!(
+            fallback_mtl.storageMode(),
+            objc2_metal::MTLStorageMode::Private,
+            "non-TBDR fallback must allocate transient targets as Private"
+        );
+        let fallback_view = context
+            .makeTextureView(&TextureViewDesc {
+                texture: Some(&fallback_msaa),
+                ..TextureViewDesc::default()
+            })
+            .expect("fallback view");
+        context.beginFrame(&FrameDescriptor::new(64, 64));
+        let mut fallback_pass_desc = RenderPassDesc::default();
+        fallback_pass_desc.colorAttachments[0] = ColorAttachment {
+            view: Some(&fallback_view),
+            resolveTarget: Some(&resident_view),
+            loadOp: LoadOp::clear,
+            storeOp: StoreOp::discard,
+            ..ColorAttachment::default()
+        };
+        let mut fallback_pass = context
+            .beginRenderPass(&fallback_pass_desc, None)
+            .expect("valid fallback Private 4x MSAA resolve pass");
+        fallback_pass.finish();
+        context.endFrame();
+        context.waitForGPU();
     }
 }

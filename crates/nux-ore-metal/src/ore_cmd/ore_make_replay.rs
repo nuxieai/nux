@@ -217,6 +217,7 @@ pub fn replayOreLifecycle(
                 format: p.format,
                 r#type: p.r#type,
                 renderTarget: p.renderTarget,
+                transient: p.transient,
                 numMipmaps: p.numMipmaps,
                 sampleCount: p.sampleCount,
                 label: cstr(reader, p.label),

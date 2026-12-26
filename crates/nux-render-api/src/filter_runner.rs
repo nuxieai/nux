@@ -1475,6 +1475,7 @@ fn make_scratch_tex(
         format,
         1,
         TextureAspect::all,
+        false,
         "nux.css_filter.scratch",
         "css_filter scratch texture",
         "css_filter scratch view",

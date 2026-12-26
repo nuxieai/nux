@@ -40,7 +40,7 @@ use nux_render_api::{
     SCENE3D_UBO_BYTE_SIZE, Scene3dAssetUpload, Scene3dBlendMode, Scene3dGeometryRef,
     Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw, Scene3dPassParams,
     Scene3dSurfaceState, ShaderHookKind, ShaderHookTextureBinding, ShaderUniformValue,
-    SharedModel3dAssetCache, WeakOreContextHandle, estimate_scene3d_target_bytes_with_samples,
+    SharedModel3dAssetCache, WeakOreContextHandle, estimate_scene3d_resident_target_bytes,
     material3d_artifact_supports_instancing, resolve_prewarm_ore,
 };
 
@@ -7872,10 +7872,14 @@ impl Scene3dTable {
         // Reuse cached offscreen frame when clean, dimensions match, AND no
         // rendered video texture delivered a new decoded frame (checked by both
         // image identity and monotonic frame revision for recycled texture rings)!
+        let memoryless_targets = self.gpu.supports_memoryless_targets(factory);
         let msaa_capabilities_changed = e
             .surface
             .last_confirmed_max_samples()
-            .is_some_and(|prev| prev != self.gpu.confirmed_max_samples(factory));
+            .is_some_and(|prev| prev != self.gpu.confirmed_max_samples(factory))
+            || e.surface
+                .last_memoryless_targets()
+                .is_some_and(|prev| prev != memoryless_targets);
         {
             let w = e.world.borrow();
             let video_frame_changed =
@@ -7930,11 +7934,12 @@ impl Scene3dTable {
             let w = world_rc.borrow();
             let use_contact = w.shadow_mode == Scene3dShadowMode::Contact;
             let use_dir = w.shadow_mode == Scene3dShadowMode::Directional;
-            let msaa_target_bytes = estimate_scene3d_target_bytes_with_samples(
+            let msaa_target_bytes = estimate_scene3d_resident_target_bytes(
                 pixel_w,
                 pixel_h,
                 use_dir,
                 4,
+                memoryless_targets,
             );
             let mut msaa_feasible = self.gpu.select_sample_count(
                 factory,
@@ -8374,11 +8379,12 @@ impl Scene3dTable {
         // default material — we evict the failed material and rebuild draw
         // packets with exact PBR fallback alpha modes, culling, UBOs, and shadow
         // eligibility before `execute_pass`.
-        let target_bytes = estimate_scene3d_target_bytes_with_samples(
+        let target_bytes = estimate_scene3d_resident_target_bytes(
             pixel_w,
             pixel_h,
             use_directional_shadow,
             sample_count,
+            memoryless_targets,
         );
         let contact_shadow_quad_bytes = (self.contact_shadow_quad_vb.len() as u64)
             .saturating_add(self.contact_shadow_quad_ib.len() as u64);
