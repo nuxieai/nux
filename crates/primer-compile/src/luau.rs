@@ -175,6 +175,7 @@ pub(crate) struct Scene3dAnalysis {
     pub(crate) unique_images: Arc<[String]>,
     pub(crate) unique_audio: Arc<[String]>,
     pub(crate) audio_input_refs: Vec<String>,
+    pub(crate) unique_audio_input_refs: Arc<[String]>,
     pub(crate) unique_audio_processors: Arc<[String]>,
     pub(crate) problems: Vec<Scene3dProblem>,
     pub(crate) contract_known: bool,
@@ -430,6 +431,10 @@ pub(crate) fn read_scene3d(source: &str, meter: &Meter) -> Scene3dAnalysis {
     if meter.out() {
         return Scene3dAnalysis::default();
     }
+    out.unique_audio_input_refs = dedup_strings(&out.audio_input_refs, meter);
+    if meter.out() {
+        return Scene3dAnalysis::default();
+    }
     out.unique_audio_processors = dedup_asset_calls(&out.audio_processors, meter);
     if meter.out() {
         return Scene3dAnalysis::default();
@@ -602,6 +607,21 @@ fn scan_audio_processor_starts(
         i = i.saturating_add(1);
     }
     (calls, computed)
+}
+
+fn dedup_strings(items: &[String], meter: &Meter) -> Arc<[String]> {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for item in items {
+        meter.charge(1);
+        if meter.out() {
+            return Arc::from([]);
+        }
+        if seen.insert(item.as_str()) {
+            unique.push(item.clone());
+        }
+    }
+    Arc::from(unique)
 }
 
 fn dedup_asset_calls(calls: &[AssetCall], meter: &Meter) -> Arc<[String]> {
@@ -3580,9 +3600,7 @@ fn run_scene3d_scan_pass(
                                         {
                                             // Verified static/media audio binding supplied through
                                             // `export type Inputs = { <field>: Input<Audio> }`.
-                                            if !out.audio_input_refs.iter().any(|existing| existing == field) {
-                                                out.audio_input_refs.push(field.clone());
-                                            }
+                                            out.audio_input_refs.push(field.clone());
                                         }
                                         _ => {
                                             let span = match (args.first(), args.last()) {
@@ -5650,7 +5668,7 @@ end
                 ("crack", Scene3dInputKind::Audio),
             ]
         );
-        assert_eq!(out.audio_input_refs, vec!["crack"]);
+        assert_eq!(out.unique_audio_input_refs.as_ref(), ["crack"]);
         let events: Vec<(&str, Scene3dEventKind)> = out.events.iter().map(|e| (e.name.as_str(), e.kind)).collect();
         assert_eq!(
             events,

@@ -148,6 +148,12 @@ pub(in crate::check) enum ResolvedAudioCandidate {
     FolderAsset { path: String, bytes: u64 },
 }
 
+enum AudioValueError {
+    WrongMediaKind(MediaKind),
+    InvalidFolderPath(String),
+    Unresolvable,
+}
+
 /// Precomputed lookup tables for `source server` and `send server` bodies,
 /// built once per `eval_media` pass so Level-2 combination expansion never
 /// deep-clones `StepsDecl` or re-walks syntax trees per combination.
@@ -201,6 +207,8 @@ enum EvalError {
     Refused,
 }
 
+type RuntimeLocalMap = HashMap<usize, (String, Option<Ty>, Span, usize)>;
+
 /// Bindings active during publish-time media evaluation.
 #[derive(Default)]
 struct Env<'e> {
@@ -211,10 +219,13 @@ struct Env<'e> {
     local_media_assets: HashMap<usize, MediaAsset>,
     /// Lexical `let` bindings in an action being evaluated by [`Checker::check_audio_sends`].
     action_lets: Option<&'e HashMap<usize, &'e Expr>>,
+    /// Borrowed action parameter metadata for [`Checker::check_audio_sends`],
+    /// avoiding repeated clones of `runtime_locals` across selector combinations.
+    action_runtime_locals: Option<&'e RuntimeLocalMap>,
     /// Names and types of runtime-only locals (for example `let who = customer()`),
     /// so reading one produces the exact variable name and parameter type in
     /// the refusal message (or expands when finite-domain).
-    runtime_locals: HashMap<usize, (String, Option<Ty>, Span, usize)>,
+    runtime_locals: RuntimeLocalMap,
     matched: HashMap<usize, MediaValue>,
     /// Concrete values assigned to discovered Level-2 selectors for the current
     /// case being evaluated.
@@ -2125,6 +2136,7 @@ impl<'a> Checker<'a> {
             locals,
             local_media_assets,
             action_lets: env.action_lets,
+            action_runtime_locals: env.action_runtime_locals,
             runtime_locals: env.runtime_locals.clone(),
             matched,
             selector_values,
@@ -2392,7 +2404,11 @@ impl<'a> Checker<'a> {
                         MediaAsset::Table { selectors, cases } => self.lookup_media_table(env, selectors, cases),
                     };
                 }
-                if let Some((name, local_ty, _, _)) = env.runtime_locals.get(idx) {
+                if let Some((name, local_ty, _, _)) = env
+                    .runtime_locals
+                    .get(idx)
+                    .or_else(|| env.action_runtime_locals.and_then(|locals| locals.get(idx)))
+                {
                     let effective_ty = local_ty.as_ref().unwrap_or(ty);
                     if let Some(finite_ty) = self.finite_ty(effective_ty) {
                         let selector = MediaSelector::Local { index: *idx, ty: finite_ty };
@@ -6374,6 +6390,18 @@ impl<'a> Checker<'a> {
     }
 
     fn eval_media_candidates_in(&self, component: usize, expr: &Expr, file: usize, prod_only: bool) -> Option<Vec<MediaValue>> {
+        self.eval_media_candidates_with(component, expr, file, prod_only, None, None)
+    }
+
+    fn eval_media_candidates_with(
+        &self,
+        component: usize,
+        expr: &Expr,
+        file: usize,
+        prod_only: bool,
+        action_lets: Option<&HashMap<usize, &Expr>>,
+        action_runtime_locals: Option<&RuntimeLocalMap>,
+    ) -> Option<Vec<MediaValue>> {
         #[derive(PartialEq, Eq)]
         enum CandidateAxis {
             Selector(MediaSelector),
@@ -6383,13 +6411,21 @@ impl<'a> Checker<'a> {
             RowItem(usize),
         }
 
+        let allow_finite_props = action_lets.is_none();
         let mut axes: Vec<CandidateAxis> = Vec::new();
         loop {
             if !self.meter.charge(1) {
                 return None;
             }
             if axes.is_empty() {
-                let env = Env { component: Some(component), allow_finite_props: true, prod_only, ..Env::default() };
+                let env = Env {
+                    component: Some(component),
+                    action_lets,
+                    action_runtime_locals,
+                    allow_finite_props,
+                    prod_only,
+                    ..Env::default()
+                };
                 match self.eval_expr(&env, expr, file) {
                     Ok(val) => return Some(vec![val]),
                     Err(EvalError::FiniteSelector { selector }) => {
@@ -6485,7 +6521,14 @@ impl<'a> Checker<'a> {
                 if !self.meter.charge(axes.len().max(1)) {
                     return None;
                 }
-                let mut env = Env { component: Some(component), allow_finite_props: true, prod_only, ..Env::default() };
+                let mut env = Env {
+                    component: Some(component),
+                    action_lets,
+                    action_runtime_locals,
+                    allow_finite_props,
+                    prod_only,
+                    ..Env::default()
+                };
                 for ((axis, domain), &idx) in axes.iter().zip(domains.iter()).zip(indices.iter()) {
                     let val = self.clone_media_value(domain.get(idx)?).ok()?;
                     match axis {
@@ -6962,10 +7005,11 @@ impl<'a> Checker<'a> {
     }
 
     /// Returns the first compile-time audio address (`MediaKind::Audio` step
-    /// address or folder `AssetKind::Audio` path) produced by `expr`, if any.
-    /// Used by visual sinks (`image`, `video`, `poster`, `model3d`, shader
-    /// textures) to refuse known audio addresses as `asset.kind` instead of
-    /// falling through to runtime string bindings.
+    /// address or folder `AssetKind::Audio` path) produced by `expr` or any
+    /// statically reachable branch of a mixed runtime expression. Used by visual
+    /// sinks (`image`, `video`, `poster`, `model3d`, shader textures) to refuse
+    /// known audio addresses as `asset.kind` instead of falling through to
+    /// runtime string bindings.
     pub(in crate::check) fn audio_candidate_in_expr(
         &self,
         component: usize,
@@ -6974,27 +7018,61 @@ impl<'a> Checker<'a> {
         if self.media_steps.is_empty() && self.folder_audios.is_empty() {
             return None;
         }
-        let file = self.components.get(component).map_or(0, |info| info.file);
-        let candidates = self.eval_media_candidates(component, expr, file)?;
-        for val in candidates {
-            if !self.meter.charge(1) {
-                return None;
+        let mut work: Vec<(usize, &Expr)> = vec![(component, expr)];
+        let mut visited: HashSet<(usize, usize)> = HashSet::new();
+        while let Some((cur_comp, cur_expr)) = work.pop() {
+            if !self.meter.charge(1) || !visited.insert((cur_comp, cur_expr as *const Expr as usize)) {
+                continue;
             }
-            match val {
-                MediaValue::Text { value, media_step: Some(step_idx) }
-                    if self
-                        .media_steps
-                        .get(step_idx)
-                        .is_some_and(|step| step.kind == MediaKind::Audio && step.address == value) =>
-                {
-                    return Some(value);
-                }
-                MediaValue::Text { value, media_step: None } => {
-                    if !self.meter.charge(value.len().max(1)) {
+            let file = self.components.get(cur_comp).map_or(0, |info| info.file);
+            if let Some(candidates) = self.eval_media_candidates(cur_comp, cur_expr, file) {
+                for val in candidates {
+                    if !self.meter.charge(1) {
                         return None;
                     }
-                    if self.folder_audios.contains_key(value.as_str()) {
-                        return Some(value);
+                    if let Some(path) = self.media_value_audio_address(&val) {
+                        return Some(path);
+                    }
+                }
+                continue;
+            }
+            match &cur_expr.kind {
+                ExprKind::If { then, otherwise, .. } => {
+                    work.push((cur_comp, then));
+                    work.push((cur_comp, otherwise));
+                }
+                ExprKind::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        work.push((cur_comp, &case.value));
+                    }
+                }
+                ExprKind::Binary { operator: Operator::Otherwise, left, right } => {
+                    work.push((cur_comp, left));
+                    work.push((cur_comp, right));
+                }
+                ExprKind::As(of) | ExprKind::Unwrap(of) => work.push((cur_comp, of)),
+                ExprKind::Read(Read::Derive(idx)) => {
+                    if let Some(Some(body)) = self.components.get(cur_comp).and_then(|i| i.derive_values.get(*idx)) {
+                        work.push((cur_comp, body));
+                    }
+                }
+                ExprKind::Read(Read::State(idx)) => {
+                    if let Some(Some(start)) = self.components.get(cur_comp).and_then(|i| i.state_values.get(*idx)) {
+                        work.push((cur_comp, start));
+                    }
+                }
+                ExprKind::Read(Read::Fact(id)) => {
+                    if let Some(Some(val)) = self.facts.get(id.0).map(|i| &i.value) {
+                        work.push((self.root, val));
+                    }
+                }
+                ExprKind::Read(Read::Prop(idx)) => {
+                    if let Some(MediaPropValues::Known(vals)) = self.media_props.get(&(cur_comp, *idx)) {
+                        for val in self.meter.each(vals) {
+                            if let Some(path) = self.media_value_audio_address(val) {
+                                return Some(path);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -7003,163 +7081,221 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn resolve_audio_candidates(
-        &self,
-        candidates: Vec<MediaValue>,
-    ) -> Option<Vec<ResolvedAudioCandidate>> {
-        let mut resolved: Vec<ResolvedAudioCandidate> = Vec::new();
-        let mut seen_addresses: HashSet<String> = HashSet::new();
-        for val in candidates {
-            if !self.meter.charge(1) {
-                return None;
+    fn media_value_audio_address(&self, val: &MediaValue) -> Option<String> {
+        match val {
+            MediaValue::Text { value, media_step: Some(step_idx) }
+                if self
+                    .media_steps
+                    .get(*step_idx)
+                    .is_some_and(|step| step.kind == MediaKind::Audio && step.address == *value) =>
+            {
+                Some(value.clone())
             }
+            MediaValue::Text { value, media_step: None } => {
+                if !self.meter.charge(value.len().max(1)) {
+                    return None;
+                }
+                self.folder_audios.contains_key(value.as_str()).then(|| value.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn classify_audio_values(
+        &self,
+        raw_values: Vec<MediaValue>,
+        unwrap_option: bool,
+    ) -> Result<Vec<ResolvedAudioCandidate>, AudioValueError> {
+        let mut resolved: Vec<ResolvedAudioCandidate> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for raw in raw_values {
+            if !self.meter.charge(1) {
+                return Err(AudioValueError::Unresolvable);
+            }
+            let val = match raw {
+                MediaValue::None if unwrap_option => continue,
+                MediaValue::Some(inner) if unwrap_option => *inner,
+                other => other,
+            };
             match val {
                 MediaValue::Text { value, media_step: Some(step_idx) } => {
-                    let step = self.media_steps.get(step_idx)?;
+                    let Some(step) = self.media_steps.get(step_idx) else {
+                        return Err(AudioValueError::Unresolvable);
+                    };
                     if step.kind == MediaKind::Audio && step.address == value {
-                        if seen_addresses.insert(step.address.clone()) {
+                        if seen.insert(step.address.clone()) {
                             resolved.push(ResolvedAudioCandidate::MediaStep(step_idx));
                         }
                     } else {
-                        return None;
+                        return Err(AudioValueError::WrongMediaKind(step.kind));
                     }
                 }
                 MediaValue::Text { value, media_step: None } => {
                     if !self.meter.charge(value.len().max(1)) {
-                        return None;
+                        return Err(AudioValueError::Unresolvable);
                     }
-                    let &idx = self.folder_audios.get(value.as_str())?;
-                    let asset = self.assets.get(idx)?;
-                    if asset.kind != crate::AssetKind::Audio {
-                        return None;
-                    }
-                    if seen_addresses.insert(value.clone()) {
-                        resolved.push(ResolvedAudioCandidate::FolderAsset {
-                            path: value,
-                            bytes: asset.bytes,
-                        });
+                    if let Some(&idx) = self.folder_audios.get(value.as_str())
+                        && let Some(asset) = self.assets.get(idx)
+                        && asset.kind == crate::AssetKind::Audio
+                    {
+                        if seen.insert(value.clone()) {
+                            resolved.push(ResolvedAudioCandidate::FolderAsset { path: value, bytes: asset.bytes });
+                        }
+                    } else {
+                        return Err(AudioValueError::InvalidFolderPath(value));
                     }
                 }
-                _ => return None,
+                _ => return Err(AudioValueError::Unresolvable),
             }
         }
-        (!resolved.is_empty()).then_some(resolved)
+        Ok(resolved)
     }
 
-    /// Evaluates `expr` inside a root action, expanding finite-domain root
-    /// selectors, finite-domain action parameters (`enum` / `boolean`), and
-    /// lexical `Step::Let` bindings in scope.
-    fn eval_action_media_candidates(
-        &self,
-        component: usize,
-        expr: &Expr,
-        file: usize,
-        runtime_locals: &HashMap<usize, (String, Option<Ty>, Span, usize)>,
-        action_lets: &HashMap<usize, &Expr>,
-    ) -> Option<Vec<MediaValue>> {
-        let mut selectors: Vec<MediaSelector> = Vec::new();
-        loop {
-            if !self.meter.charge(1) {
-                return None;
-            }
-            if selectors.is_empty() {
-                let env = Env {
-                    component: Some(component),
-                    action_lets: Some(action_lets),
-                    runtime_locals: runtime_locals.clone(),
-                    ..Env::default()
-                };
-                match self.eval_expr(&env, expr, file) {
-                    Ok(val) => return Some(vec![val]),
-                    Err(EvalError::FiniteSelector { selector }) => {
-                        selectors.push(selector);
-                        continue;
-                    }
-                    Err(_) => return None,
-                }
-            }
+    fn resolve_audio_candidates(&self, candidates: Vec<MediaValue>) -> Option<Vec<ResolvedAudioCandidate>> {
+        self.classify_audio_values(candidates, false).ok().filter(|v| !v.is_empty())
+    }
 
-            let mut domains: Vec<Vec<MediaValue>> = Vec::with_capacity(selectors.len());
-            for selector in &selectors {
-                if !self.meter.charge(1) {
-                    return None;
-                }
-                let values: Vec<MediaValue> = self
-                    .finite_domain(selector.finite_ty())
-                    .ok()?
-                    .into_iter()
-                    .map(|(_, val)| val)
-                    .collect();
-                if values.is_empty() {
-                    return None;
-                }
-                domains.push(values);
+    /// Computes which root actions are reachable in production (from hearings,
+    /// tasks, router fills/`presentationend`, root animator `entered` actions,
+    /// root view presses/events/fills, and transitive `ActionWork.edges`).
+    fn reachable_root_actions(&self) -> Vec<bool> {
+        let Some(root) = self.components.get(self.root) else {
+            return Vec::new();
+        };
+        let mut reachable = vec![false; root.actions.len()];
+        let mut work: Vec<usize> = Vec::new();
+        let mut mark = |idx: usize| {
+            if let Some(slot) = reachable.get_mut(idx)
+                && !*slot
+            {
+                *slot = true;
+                work.push(idx);
             }
-
-            let mut indices = vec![0usize; domains.len()];
-            let mut results: Vec<MediaValue> = Vec::new();
-            let mut added: Option<MediaSelector> = None;
-
-            loop {
-                if !self.meter.charge(selectors.len().max(1)) {
-                    return None;
-                }
-                let mut env = Env {
-                    component: Some(component),
-                    action_lets: Some(action_lets),
-                    runtime_locals: runtime_locals.clone(),
-                    ..Env::default()
-                };
-                for ((selector, domain), &idx) in selectors.iter().zip(domains.iter()).zip(indices.iter()) {
-                    let val = self.clone_media_value(domain.get(idx)?).ok()?;
-                    env.selector_values.insert(*selector, val);
-                }
-                match self.eval_expr(&env, expr, file) {
-                    Ok(val) => results.push(val),
-                    Err(EvalError::UnreachableBranch) => {}
-                    Err(EvalError::FiniteSelector { selector }) => {
-                        if selectors.contains(&selector) {
-                            return None;
-                        }
-                        added = Some(selector);
-                        break;
-                    }
-                    Err(_) => return None,
-                }
-
-                let mut advanced = false;
-                for pos in (0..indices.len()).rev() {
-                    if !self.meter.charge(1) {
-                        return None;
-                    }
-                    let limit = domains.get(pos).map_or(0, Vec::len);
-                    if let Some(slot) = indices.get_mut(pos) {
-                        let next = slot.saturating_add(1);
-                        if next < limit {
-                            *slot = next;
-                            advanced = true;
-                            break;
-                        }
-                        *slot = 0;
-                    }
-                }
-                if !advanced {
-                    break;
-                }
-            }
-
-            if let Some(next_sel) = added {
-                selectors.push(next_sel);
-                continue;
-            }
-            return (!results.is_empty()).then_some(results);
+        };
+        for (hearing, _, _) in self.meter.each(&root.hearings) {
+            mark(hearing.action);
         }
+        for task in self.meter.each(&root.tasks) {
+            mark(task.action);
+        }
+        if let Some(router) = &root.router {
+            for route in self.meter.each(&router.routes) {
+                for fill in self.meter.each(&route.fills) {
+                    if let crate::checked::Fill::Action { action, .. } = fill {
+                        mark(*action);
+                    }
+                }
+                if let Some(action) = route.presentationend {
+                    mark(action);
+                }
+            }
+        }
+        if let Some(anim) = &root.animator {
+            for layer in self.meter.each(&anim.layers) {
+                for state in self.meter.each(&layer.states) {
+                    if let Some(crate::checked::Press::Action { action, .. }) = &state.entered {
+                        mark(*action);
+                    }
+                }
+            }
+        }
+        let mut nodes: Vec<&crate::checked::ViewNode> = self.meter.each(root.view.iter()).collect();
+        while let Some(node) = nodes.pop() {
+            if !self.meter.charge(1) {
+                return reachable;
+            }
+            match node {
+                crate::checked::ViewNode::Element(el) => {
+                    let presses = [
+                        el.press.as_ref(), el.swiperight.as_ref(), el.swipeleft.as_ref(),
+                        el.swipeup.as_ref(), el.swipedown.as_ref(), el.animationend.as_ref(),
+                        el.animationcue.as_ref(), el.transitionend.as_ref(),
+                        el.input.as_ref().and_then(|i| i.change.as_ref()),
+                        el.input.as_ref().and_then(|i| i.submit.as_ref()),
+                        el.toggle.as_ref().and_then(|t| t.change.as_ref()),
+                        el.slider.as_ref().and_then(|s| s.change.as_ref()),
+                        el.select.as_ref().and_then(|s| s.change.as_ref()),
+                        el.scroll.as_ref().and_then(|s| s.change.as_ref()),
+                        el.video.as_ref().and_then(|v| v.ended.as_ref()),
+                        el.video.as_ref().and_then(|v| v.pause.as_ref()),
+                        el.video.as_ref().and_then(|v| v.playing.as_ref()),
+                        el.video.as_ref().and_then(|v| v.timeupdate.as_ref()),
+                        el.video.as_ref().and_then(|v| v.durationchange.as_ref()),
+                    ];
+                    for press in presses.into_iter().flatten() {
+                        if let crate::checked::Press::Action { action, .. } = press {
+                            mark(*action);
+                        }
+                    }
+                    for press in el.canvas.iter().flat_map(|c| c.events.iter()).filter_map(|e| e.action.as_ref())
+                        .chain(el.scene3d.iter().flat_map(|s| s.events.iter()).filter_map(|e| e.action.as_ref()))
+                        .chain(el.app.iter().flat_map(|a| a.events.iter()).map(|e| &e.press))
+                    {
+                        if !self.meter.charge(1) {
+                            return reachable;
+                        }
+                        if let crate::checked::Press::Action { action, .. } = press {
+                            mark(*action);
+                        }
+                    }
+                    nodes.extend(self.meter.each(&el.children));
+                }
+                crate::checked::ViewNode::Use(used) => {
+                    for fill in self.meter.each(&used.fills) {
+                        if let crate::checked::Fill::Action { action, .. } = fill {
+                            mark(*action);
+                        }
+                    }
+                    nodes.extend(self.meter.each(&used.children));
+                }
+                crate::checked::ViewNode::For(row) if row.inline => nodes.extend(self.meter.each(&row.body)),
+                crate::checked::ViewNode::For(row) => {
+                    for fill in self.meter.each(&row.row.fills) {
+                        if let crate::checked::Fill::Action { action, .. } = fill {
+                            mark(*action);
+                        }
+                    }
+                    nodes.extend(self.meter.each(&row.row.children));
+                }
+                crate::checked::ViewNode::If { condition, then, otherwise, .. } => {
+                    if !matches!(condition.kind, ExprKind::Boolean(true))
+                        && let Some(other) = otherwise
+                    {
+                        nodes.push(other);
+                    }
+                    if !matches!(condition.kind, ExprKind::Boolean(false)) {
+                        nodes.push(then);
+                    }
+                }
+                crate::checked::ViewNode::Match { cases, .. } => {
+                    nodes.extend(self.meter.each(cases).map(|c| c.shows.as_ref()));
+                }
+                crate::checked::ViewNode::Children { .. } => {}
+            }
+        }
+        drop(mark);
+        while let Some(idx) = work.pop() {
+            if !self.meter.charge(1) {
+                return reachable;
+            }
+            if let Some(action) = root.actions.get(idx) {
+                for edge in self.meter.each(&action.edges) {
+                    if let Some(slot) = reachable.get_mut(edge.to)
+                        && !*slot
+                    {
+                        *slot = true;
+                        work.push(edge.to);
+                    }
+                }
+            }
+        }
+        reachable
     }
 
     /// Validates all declarative `nux/audio` (`play_audio` / `stop_audio`) sends
     /// in root actions against folder `AssetKind::Audio` files and publish-time
-    /// `MediaKind::Audio` steps, recording every played audio asset into
-    /// `self.action_audio_assets` and marking resolved `MediaStep`s as used.
+    /// `MediaKind::Audio` steps, recording audio assets played by reachable root
+    /// actions into `self.action_audio_assets` and marking those `MediaStep`s as used.
     pub(super) fn check_audio_sends(&mut self) {
         let has_audio_send = self
             .meter
@@ -7171,12 +7307,7 @@ impl<'a> Checker<'a> {
 
         enum AudioSendFinding {
             Literal { span: Span, send_name: &'static str, path: String, bundle: bool },
-            Candidates {
-                span: Span,
-                candidates: Vec<ResolvedAudioCandidate>,
-                media_steps: Vec<usize>,
-                bundle: bool,
-            },
+            Candidates { span: Span, candidates: Vec<ResolvedAudioCandidate>, bundle: bool },
             WrongMediaKind { span: Span, send_name: &'static str, kind: MediaKind },
             InvalidFolderPath { span: Span, send_name: &'static str, path: String },
             Unresolvable { span: Span, send_name: &'static str, is_template: bool },
@@ -7184,6 +7315,7 @@ impl<'a> Checker<'a> {
 
         let root = self.root;
         let root_file = self.components.get(root).map_or(0, |info| info.file);
+        let reachable_actions = self.reachable_root_actions();
         let mut findings: Vec<AudioSendFinding> = Vec::new();
 
         {
@@ -7201,112 +7333,34 @@ impl<'a> Checker<'a> {
                     return None;
                 }
                 if let ExprKind::Text(path) = &expr.kind {
-                    return Some(AudioSendFinding::Literal {
-                        span: expr.span,
-                        send_name,
-                        path: path.clone(),
-                        bundle,
-                    });
+                    return Some(AudioSendFinding::Literal { span: expr.span, send_name, path: path.clone(), bundle });
                 }
-                let eval_values = self.eval_action_media_candidates(
-                    root,
-                    expr,
-                    root_file,
-                    runtime_locals,
-                    action_lets,
-                );
-                let Some(raw_values) = eval_values else {
-                    if allow_dynamic_option {
-                        return None;
-                    }
-                    let is_template = matches!(expr.kind, ExprKind::Template(_));
-                    return Some(AudioSendFinding::Unresolvable {
+                let Some(raw_values) = self.eval_media_candidates_with(
+                    root, expr, root_file, true, Some(action_lets), Some(runtime_locals),
+                ) else {
+                    return (!allow_dynamic_option).then_some(AudioSendFinding::Unresolvable {
                         span: expr.span,
                         send_name,
-                        is_template,
+                        is_template: matches!(expr.kind, ExprKind::Template(_)),
                     });
                 };
-
-                let mut candidates: Vec<ResolvedAudioCandidate> = Vec::new();
-                let mut seen_addresses: HashSet<String> = HashSet::new();
-                let mut media_steps: Vec<usize> = Vec::new();
-                for raw in raw_values {
-                    if !self.meter.charge(1) {
-                        return None;
+                match self.classify_audio_values(raw_values, allow_dynamic_option) {
+                    Ok(candidates) if !candidates.is_empty() => {
+                        Some(AudioSendFinding::Candidates { span: expr.span, candidates, bundle })
                     }
-                    let val = match raw {
-                        MediaValue::None if allow_dynamic_option => continue,
-                        MediaValue::Some(inner) if allow_dynamic_option => *inner,
-                        other => other,
-                    };
-                    match val {
-                        MediaValue::Text { value, media_step: Some(step_idx) } => {
-                            let Some(step) = self.media_steps.get(step_idx) else {
-                                return Some(AudioSendFinding::Unresolvable {
-                                    span: expr.span,
-                                    send_name,
-                                    is_template: false,
-                                });
-                            };
-                            if step.kind == MediaKind::Audio && step.address == value {
-                                if !media_steps.contains(&step_idx) {
-                                    media_steps.push(step_idx);
-                                }
-                                if seen_addresses.insert(step.address.clone()) {
-                                    candidates.push(ResolvedAudioCandidate::MediaStep(step_idx));
-                                }
-                            } else {
-                                return Some(AudioSendFinding::WrongMediaKind {
-                                    span: expr.span,
-                                    send_name,
-                                    kind: step.kind,
-                                });
-                            }
-                        }
-                        MediaValue::Text { value, media_step: None } => {
-                            if let Some(&idx) = self.folder_audios.get(value.as_str())
-                                && let Some(asset) = self.assets.get(idx)
-                                && asset.kind == crate::AssetKind::Audio
-                            {
-                                if seen_addresses.insert(value.clone()) {
-                                    candidates.push(ResolvedAudioCandidate::FolderAsset {
-                                        path: value,
-                                        bytes: asset.bytes,
-                                    });
-                                }
-                            } else {
-                                return Some(AudioSendFinding::InvalidFolderPath {
-                                    span: expr.span,
-                                    send_name,
-                                    path: value,
-                                });
-                            }
-                        }
-                        _ => {
-                            return Some(AudioSendFinding::Unresolvable {
-                                span: expr.span,
-                                send_name,
-                                is_template: false,
-                            });
-                        }
+                    Ok(_) => (!allow_dynamic_option).then_some(AudioSendFinding::Unresolvable {
+                        span: expr.span, send_name, is_template: false,
+                    }),
+                    Err(AudioValueError::WrongMediaKind(kind)) => {
+                        Some(AudioSendFinding::WrongMediaKind { span: expr.span, send_name, kind })
+                    }
+                    Err(AudioValueError::InvalidFolderPath(path)) => {
+                        Some(AudioSendFinding::InvalidFolderPath { span: expr.span, send_name, path })
+                    }
+                    Err(AudioValueError::Unresolvable) => {
+                        Some(AudioSendFinding::Unresolvable { span: expr.span, send_name, is_template: false })
                     }
                 }
-                if candidates.is_empty() {
-                    if allow_dynamic_option {
-                        return None;
-                    }
-                    return Some(AudioSendFinding::Unresolvable {
-                        span: expr.span,
-                        send_name,
-                        is_template: false,
-                    });
-                }
-                Some(AudioSendFinding::Candidates {
-                    span: expr.span,
-                    candidates,
-                    media_steps,
-                    bundle,
-                })
             };
 
             enum WalkItem<'s> {
@@ -7347,12 +7401,8 @@ impl<'a> Checker<'a> {
                                 }
                                 if let Some((local, prev)) = undo.pop() {
                                     match prev {
-                                        Some(old) => {
-                                            action_lets.insert(local, old);
-                                        }
-                                        None => {
-                                            action_lets.remove(&local);
-                                        }
+                                        Some(old) => { action_lets.insert(local, old); }
+                                        None => { action_lets.remove(&local); }
                                     }
                                 }
                             }
@@ -7396,49 +7446,17 @@ impl<'a> Checker<'a> {
                             let Some(src_arg) = arguments.iter().find(|arg| matches!(arg.to, To::Parameter(0))) else {
                                 continue;
                             };
-                            if is_play {
-                                if let Some(finding) = classify_expr(
-                                    &src_arg.value,
-                                    PLAY_AUDIO.1,
-                                    true,
-                                    false,
-                                    &runtime_locals,
-                                    &action_lets,
-                                ) {
-                                    findings.push(finding);
-                                }
+                            let (target, send_name, bundle, allow_opt) = if is_play {
+                                (&src_arg.value, PLAY_AUDIO.1, reachable_actions.get(action_idx).copied().unwrap_or(false), false)
                             } else {
-                                // `stop_audio(src: option<string>)`: omitted or `none` stops all clips;
-                                // explicit `src="..."` / `src=clip.address` (possibly wrapped in `As`
-                                // for `option<string>`) validates statically; dynamic `option<string>`
-                                // is allowed without bundling.
                                 match &src_arg.value.kind {
-                                    ExprKind::None => {}
-                                    ExprKind::As(inner) => {
-                                        if let Some(finding) = classify_expr(
-                                            inner,
-                                            STOP_AUDIO.1,
-                                            false,
-                                            true,
-                                            &runtime_locals,
-                                            &action_lets,
-                                        ) {
-                                            findings.push(finding);
-                                        }
-                                    }
-                                    _ => {
-                                        if let Some(finding) = classify_expr(
-                                            &src_arg.value,
-                                            STOP_AUDIO.1,
-                                            false,
-                                            true,
-                                            &runtime_locals,
-                                            &action_lets,
-                                        ) {
-                                            findings.push(finding);
-                                        }
-                                    }
+                                    ExprKind::None => continue,
+                                    ExprKind::As(inner) => (inner.as_ref(), STOP_AUDIO.1, false, true),
+                                    _ => (&src_arg.value, STOP_AUDIO.1, false, true),
                                 }
+                            };
+                            if let Some(finding) = classify_expr(target, send_name, bundle, allow_opt, &runtime_locals, &action_lets) {
+                                findings.push(finding);
                             }
                         }
                         _ => {}
@@ -7461,22 +7479,13 @@ impl<'a> Checker<'a> {
                         self.refuse(root_file, span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                         continue;
                     }
-                    if bundle {
-                        if !self.count_shown_asset_bytes(root_file, span, &path, row.bytes) {
-                            continue;
-                        }
+                    if bundle && self.count_shown_asset_bytes(root_file, span, &path, row.bytes) {
                         self.record_action_audio_asset(path);
                     }
                 }
-                AudioSendFinding::Candidates { span, candidates, media_steps, bundle } => {
+                AudioSendFinding::Candidates { span, candidates, bundle } => {
                     if !bundle {
                         continue;
-                    }
-                    {
-                        let entry = self.view_resolved_media_steps.entry(root).or_default();
-                        for step_idx in media_steps {
-                            entry.insert(step_idx);
-                        }
                     }
                     for candidate in candidates {
                         if !self.meter.charge(1) {
@@ -7484,6 +7493,7 @@ impl<'a> Checker<'a> {
                         }
                         match candidate {
                             ResolvedAudioCandidate::MediaStep(step_idx) => {
+                                self.view_resolved_media_steps.entry(root).or_default().insert(step_idx);
                                 let Some((address, is_chosen, bytes)) = self.media_steps.get(step_idx).map(|step| {
                                     (step.address.clone(), step.chosen.is_some(), step.bytes)
                                 }) else {
@@ -7495,10 +7505,9 @@ impl<'a> Checker<'a> {
                                 self.record_action_audio_asset(address);
                             }
                             ResolvedAudioCandidate::FolderAsset { path, bytes } => {
-                                if !self.count_shown_asset_bytes(root_file, span, &path, bytes) {
-                                    continue;
+                                if self.count_shown_asset_bytes(root_file, span, &path, bytes) {
+                                    self.record_action_audio_asset(path);
                                 }
-                                self.record_action_audio_asset(path);
                             }
                         }
                     }
