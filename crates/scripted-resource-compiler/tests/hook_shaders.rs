@@ -1642,3 +1642,286 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         );
     }
 }
+
+#[test]
+fn procedurals_prelude_emits_only_referenced_helpers_and_transitive_deps() {
+    let contains = |haystack: &[u8], needle: &[u8]| {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    };
+
+    // 1. Minimal Material3d shader referencing zero procedural helpers omits all
+    //    `NUX_PROCEDURALS_PRELUDE` functions from both expanded WGSL and Metal MSL.
+    let no_proc_mat = r#"
+/// @hook material3d double_sided
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    var m = nux_pbr_default(f);
+    m.albedo = vec3<f32>(0.2, 0.4, 0.8);
+    m.roughness = 0.35;
+    return m;
+}
+"#;
+    let published_no_proc = assemble_hook_wgsl_publish_artifact(
+        no_proc_mat,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("lit Material3d without procedurals must compile on all 4 backends");
+    assert!(
+        validate_wgsl_shader_rstb(&published_no_proc.rstb).is_ok(),
+        "lit Material3d without procedurals must pass canonical publish validation"
+    );
+    for omitted in [
+        b"nux_noise3d".as_slice(),
+        b"nux_noise2d".as_slice(),
+        b"nux_fbm2d".as_slice(),
+        b"nux_voronoi2d".as_slice(),
+        b"nux_hash".as_slice(),
+        b"nux_rotl".as_slice(),
+        b"nux_srgb_to_linear".as_slice(),
+    ] {
+        assert!(
+            !contains(&published_no_proc.rstb, omitted),
+            "unused procedural helper '{}' must not bloat compiled RSTB/MSL",
+            std::str::from_utf8(omitted).unwrap()
+        );
+    }
+
+    // 2. Shader calling `nux_voronoi2d` + `nux_srgb_to_linear` + `NUX_TAU` emits
+    //    their exact transitive dependencies (`nux_random3`, `nux_random`, `nux_hash`,
+    //    `nux_rotl`, `nux_srgb_channel_to_linear`) while still omitting `nux_noise3d`/`nux_fbm2d`.
+    let voronoi_mat = r#"
+/// @hook material3d double_sided
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    var m = nux_pbr_default(f);
+    let v = nux_voronoi2d(f.uv * NUX_TAU);
+    m.albedo = nux_srgb_to_linear(vec3<f32>(v.x, v.y, 0.5));
+    return m;
+}
+"#;
+    let published_voronoi = assemble_hook_wgsl_publish_artifact(
+        voronoi_mat,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("voronoi Material3d must compile with transitive procedural dependencies");
+    assert!(validate_wgsl_shader_rstb(&published_voronoi.rstb).is_ok());
+    assert!(contains(&published_voronoi.rstb, b"nux_voronoi2d"));
+    assert!(contains(&published_voronoi.rstb, b"nux_random3"));
+    assert!(contains(&published_voronoi.rstb, b"nux_srgb_channel_to_linear"));
+    assert!(!contains(&published_voronoi.rstb, b"nux_noise3d"));
+    assert!(!contains(&published_voronoi.rstb, b"nux_fbm2d"));
+}
+
+#[test]
+fn material3d_unlit_fast_path_strips_pbr_and_preserves_lit_contracts() {
+    let contains = |haystack: &[u8], needle: &[u8]| {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    };
+
+    // 1. Pure `nux_unlit` Material3d omits PBR lighting, shadow PCF, and the 5 PBR
+    //    texture fetches while staying valid across all 4 backends + canonical validation.
+    let pure_unlit = r#"
+/// @hook material3d unlit double_sided alpha=add
+struct Inputs {
+    phase: f32,
+}
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    let glow = 0.5 + 0.5 * sin(f.uv.x * 6.283185 + input.phase);
+    return nux_unlit(vec3<f32>(0.2, 0.6, 1.0) * glow, 1.0);
+}
+"#;
+    let unlit_pub = assemble_hook_wgsl_publish_artifact(
+        pure_unlit,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("pure unlit Material3d must compile on all 4 backends");
+    assert!(
+        validate_wgsl_shader_rstb(&unlit_pub.rstb).is_ok(),
+        "pure unlit Material3d must pass canonical validation"
+    );
+    assert!(unlit_pub.interface.material_flags.unlit);
+    assert!(!unlit_pub.interface.material_flags.reads_shadow);
+    for omitted in [
+        b"_nux_eval_light".as_slice(),
+        b"_nux_sample_shadow".as_slice(),
+        b"nux_pbr_default".as_slice(),
+        b"nux_base_color_tex".as_slice(),
+        b"nux_noise3d".as_slice(),
+    ] {
+        assert!(
+            !contains(&unlit_pub.rstb, omitted),
+            "pure unlit Material3d must omit '{}'",
+            std::str::from_utf8(omitted).unwrap()
+        );
+    }
+
+    // 2. Tainted `nux_unlit` (overwriting `.unlit = 0.0`), manual `NuxMaterialOut(...)`
+    //    construction, and `@hook material3d unlit` with `nux_pbr_default` must ALL
+    //    preserve the full lit PBR shading path.
+    let tainted_unlit = r#"
+/// @hook material3d
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    var m = nux_unlit(vec3<f32>(1.0, 0.5, 0.2), 1.0);
+    m.unlit = 0.0;
+    return m;
+}
+"#;
+    let tainted_pub = assemble_hook_wgsl_publish_artifact(
+        tainted_unlit,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("tainted unlit Material3d must compile");
+    assert!(validate_wgsl_shader_rstb(&tainted_pub.rstb).is_ok());
+    assert!(!tainted_pub.interface.material_flags.unlit);
+    assert!(contains(&tainted_pub.rstb, b"_nux_eval_light"));
+    assert!(!contains(&tainted_pub.rstb, b"nux_pbr_default"));
+
+    let manual_struct = r#"
+/// @hook material3d
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    return NuxMaterialOut(
+        vec3<f32>(0.8, 0.2, 0.1),
+        1.0,
+        0.5,
+        0.4,
+        vec3<f32>(0.0),
+        normalize(f.world_normal),
+        1.0,
+        0.0,
+    );
+}
+"#;
+    let manual_pub = assemble_hook_wgsl_publish_artifact(
+        manual_struct,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("manual NuxMaterialOut Material3d must compile");
+    assert!(validate_wgsl_shader_rstb(&manual_pub.rstb).is_ok());
+    assert!(contains(&manual_pub.rstb, b"_nux_eval_light"));
+
+    let directive_with_pbr = r#"
+/// @hook material3d unlit double_sided
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    return nux_pbr_default(f);
+}
+"#;
+    let directive_pub = assemble_hook_wgsl_publish_artifact(
+        directive_with_pbr,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("directive unlit with nux_pbr_default must compile");
+    assert!(validate_wgsl_shader_rstb(&directive_pub.rstb).is_ok());
+    assert!(contains(&directive_pub.rstb, b"_nux_eval_light"));
+    assert!(contains(&directive_pub.rstb, b"nux_pbr_default"));
+
+    // Block comments without adjacent whitespace must still preserve WGSL token
+    // boundaries when detecting procedural helpers, `nux_pbr_default`, and `.unlit`.
+    let comment_delimited_pbr = r#"
+/// @hook material3d
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    let n = /* noise */nux_noise2d(f.uv * 4.0);
+    var m = /* default */nux_pbr_default(f);
+    m.albedo = m.albedo * (0.5 + 0.5 * n);
+    return/* final */m;
+}
+"#;
+    let comment_pbr_pub = assemble_hook_wgsl_publish_artifact(
+        comment_delimited_pbr,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("block-comment-delimited nux_pbr_default + nux_noise2d must compile");
+    assert!(validate_wgsl_shader_rstb(&comment_pbr_pub.rstb).is_ok());
+    assert!(contains(&comment_pbr_pub.rstb, b"nux_pbr_default"));
+    assert!(contains(&comment_pbr_pub.rstb, b"nux_noise2d"));
+    assert!(contains(&comment_pbr_pub.rstb, b"_nux_eval_light"));
+
+    let comment_delimited_unlit_mut = r#"
+/// @hook material3d
+fn fs_material(f: NuxFrag3d) ->/* ret */NuxMaterialOut {
+    var m = /* make */nux_unlit(vec3<f32>(1.0, 0.0, 0.0), 1.0);
+    m./* override */unlit = 0.0;
+    return m;
+}
+"#;
+    let comment_unlit_mut_pub = assemble_hook_wgsl_publish_artifact(
+        comment_delimited_unlit_mut,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("block-comment-delimited .unlit mutation must compile");
+    assert!(validate_wgsl_shader_rstb(&comment_unlit_mut_pub.rstb).is_ok());
+    assert!(contains(&comment_unlit_mut_pub.rstb, b"_nux_eval_light"));
+
+    // Directly referencing internal Material3D prelude helpers such as
+    // `_nux_sample_shadow` or `_nux_transform_uv` from an unlit hook must
+    // preserve their definitions and bindings.
+    let direct_shadow_helper = r#"
+/// @hook material3d
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    let s = _nux_sample_shadow(f.world_pos);
+    return nux_unlit(vec3<f32>(s, s, s), 1.0);
+}
+"#;
+    let direct_shadow_pub = assemble_hook_wgsl_publish_artifact(
+        direct_shadow_helper,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("unlit hook directly calling _nux_sample_shadow must compile");
+    assert!(validate_wgsl_shader_rstb(&direct_shadow_pub.rstb).is_ok());
+    assert!(contains(&direct_shadow_pub.rstb, b"_nux_sample_shadow"));
+
+    let direct_uv_helper = r#"
+/// @hook material3d
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    let uv = _nux_transform_uv(f.uv, vec4<f32>(0.0, 0.0, 1.0, 1.0), 0.0);
+    return nux_unlit(vec3<f32>(uv.x, uv.y, 0.0), 1.0);
+}
+"#;
+    let direct_uv_pub = assemble_hook_wgsl_publish_artifact(
+        direct_uv_helper,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("unlit hook directly calling _nux_transform_uv must compile");
+    assert!(validate_wgsl_shader_rstb(&direct_uv_pub.rstb).is_ok());
+    assert!(contains(&direct_uv_pub.rstb, b"_nux_transform_uv"));
+
+    let direct_em_and_ggx = r#"
+/// @hook material3d
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    let em = _nux_em_sample.rgb;
+    let lin = _nux_pbr_srgb_to_linear(em);
+    let d = _nux_ggx_distribution(0.5, 0.4);
+    let fres = _nux_schlick_fresnel(0.5, vec3<f32>(0.04));
+    let g = _nux_smith_g1(0.5, 0.25);
+    return nux_unlit(lin + fres * (d * g), 1.0);
+}
+"#;
+    let direct_em_and_ggx_pub = assemble_hook_wgsl_publish_artifact(
+        direct_em_and_ggx,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("unlit hook directly referencing _nux_em_sample/_nux_ggx_distribution must compile");
+    assert!(validate_wgsl_shader_rstb(&direct_em_and_ggx_pub.rstb).is_ok());
+    assert!(contains(&direct_em_and_ggx_pub.rstb, b"_nux_em_sample"));
+    assert!(contains(&direct_em_and_ggx_pub.rstb, b"_nux_ggx_distribution"));
+
+    // Unicode WGSL blankspace (e.g. U+200E) between `.` and `unlit` must still
+    // be recognized as a `.unlit` override so lighting is preserved.
+    let unicode_ws_unlit = "/// @hook material3d\nfn fs_material(f: NuxFrag3d) -> NuxMaterialOut {\n    var m = nux_unlit(vec3<f32>(1.0, 0.0, 0.0), 1.0);\n    m.\u{200E}unlit = 0.0;\n    return m;\n}\n";
+    let unicode_ws_pub = assemble_hook_wgsl_publish_artifact(
+        unicode_ws_unlit,
+        ShaderHookKind::Material3d,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("WGSL Unicode Pattern_White_Space before unlit must compile");
+    assert!(validate_wgsl_shader_rstb(&unicode_ws_pub.rstb).is_ok());
+    assert!(contains(&unicode_ws_pub.rstb, b"_nux_eval_light"));
+}
