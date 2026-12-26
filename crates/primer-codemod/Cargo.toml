@@ -1,0 +1,15 @@
+[package]
+name = "primer-codemod"
+version = "0.17.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Pure in-memory span-based static codemod and auto-fix engine for Primer (.pr) sources and Markdown Primer fences."
+
+[dependencies]
+primer-compile = { path = "../primer-compile" }
+primer-plan = { path = "../primer-plan" }
+
+[package.metadata.bazel]
+test-compile-memory-gib = 2

@@ -18,6 +18,7 @@ nux = { path = "../nux", default-features = false, features = ["scripting"] }
 nux-model3d = { path = "../nux-model3d" }
 nux-render-api = { path = "../nux-render-api" }
 primer-compile = { path = "../primer-compile" }
+primer-codemod = { path = "../primer-codemod" }
 # Compiles the folder and runs its tests, as every host does.
 primer-folder = { path = "../primer-folder" }
 nux-machine = { path = "../nux-machine" }
@@ -50,6 +51,16 @@ local_if_nux_signing_env = true
 local_if_nux_libraries = true
 inputs = [{ position = 0 }]
 outputs = [{ position = 1, directory = true, file_when = ["--archive"], local_when_present = ["signature.json"] }]
+
+[package.metadata.bazel.run.bin.nux.commands.fix]
+options = { "--write" = 0, "--diff" = 0, "--json" = 0, "--no-warnings" = 0, "--max-passes" = 1, "--root" = 1, "--standalone" = 0, "--platform" = 1, "--help" = 0, "-h" = 0 }
+local_options = ["--lib", "--write"]
+local_if_nux_libraries = true
+inputs = [{ position = 0 }]
+
+[package.metadata.bazel.run.bin.nux.commands.migrate]
+options = { "--list" = 0, "--write" = 0, "--diff" = 0, "--verify" = 0, "--markdown" = 0, "--include-refused" = 0, "--json" = 0, "--help" = 0, "-h" = 0 }
+local_options = ["--write"]
 
 [package.metadata.bazel]
 test-compile-memory-gib = 2

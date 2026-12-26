@@ -33,8 +33,10 @@ mod ask_eval;
 mod build;
 mod check;
 mod explain;
+mod fix;
 mod init;
 mod manifest_config;
+mod migrate;
 mod note;
 mod said;
 mod signing;
@@ -77,6 +79,8 @@ pub const COMMANDS: &[Command] =
         Command { name: "init", usage: init::USAGE, run: init::run },
         Command { name: "check", usage: check::USAGE, run: check::run },
         Command { name: "test", usage: check::TEST_USAGE, run: check::run_test },
+        Command { name: "fix", usage: fix::USAGE, run: fix::run },
+        Command { name: "migrate", usage: migrate::USAGE, run: migrate::run },
         Command { name: "build", usage: build::USAGE, run: build::run },
         Command { name: "keygen", usage: signing::KEYGEN_USAGE, run: signing::run_keygen },
         Command { name: "sign", usage: signing::SIGN_USAGE, run: signing::run_sign },
