@@ -1814,4 +1814,104 @@ component Page
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn check_accepts_ext_texture_webp_glb_and_rejects_malformed_webp_glb() {
+        const VALID_2X1_WEBP: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, 0x22, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x4c, 0x15, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x10, 0x0f, 0x70, 0x04,
+            0xbc, 0x43, 0xc2, 0x9f, 0x67, 0xb8, 0x80, 0x31, 0xa2, 0x02, 0x11, 0xfd, 0x0f, 0x00,
+        ];
+        let build_webp_glb = |webp_bytes: &[u8], with_mime: bool| -> Vec<u8> {
+            let mut bin = Vec::new();
+            for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+            let img_offset = bin.len();
+            bin.extend_from_slice(webp_bytes);
+            while bin.len() % 4 != 0 {
+                bin.push(0);
+            }
+            let image_entry = if with_mime {
+                r#"{"bufferView":1,"mimeType":"image/webp"}"#
+            } else {
+                r#"{"bufferView":1}"#
+            };
+            let json_str = format!(
+                r#"{{"asset":{{"version":"2.0"}},"extensionsUsed":["EXT_texture_webp"],"extensionsRequired":["EXT_texture_webp"],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":{img_offset},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],"images":[{image_entry}],"textures":[{{"extensions":{{"EXT_texture_webp":{{"source":0}}}}}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+                bin.len(),
+                webp_bytes.len()
+            );
+            let mut json = json_str.into_bytes();
+            while json.len() % 4 != 0 {
+                json.push(b' ');
+            }
+            let total = 12 + 8 + json.len() + 8 + bin.len();
+            let mut glb = Vec::with_capacity(total);
+            glb.extend_from_slice(b"glTF");
+            glb.extend_from_slice(&2u32.to_le_bytes());
+            glb.extend_from_slice(&(total as u32).to_le_bytes());
+            glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+            glb.extend_from_slice(&json);
+            glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+            glb.extend_from_slice(&bin);
+            glb
+        };
+
+        let dir = std::env::temp_dir().join(format!("nux-cli-webp-glb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        let main = r#"use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Page()
+
+component Page
+  view
+    model3d "assets/hero.glb" width=240 height=240
+"#;
+        fs::write(dir.join("main.pr"), main).unwrap();
+
+        // 1. Valid `EXT_texture_webp` GLB with explicit `image/webp` MIME passes `nux check`.
+        fs::write(dir.join("assets/hero.glb"), build_webp_glb(VALID_2X1_WEBP, true)).unwrap();
+        let mut out = Vec::new();
+        let code = run(&[dir.as_os_str().to_os_string()], &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, CLEAN, "valid EXT_texture_webp GLB must pass nux check:\n{text}");
+
+        // 2. Valid `EXT_texture_webp` GLB with omitted MIME type (magic bytes) also passes `nux check`.
+        fs::write(dir.join("assets/hero.glb"), build_webp_glb(VALID_2X1_WEBP, false)).unwrap();
+        let mut out_no_mime = Vec::new();
+        let code_no_mime = run(&[dir.as_os_str().to_os_string()], &mut out_no_mime);
+        let text_no_mime = String::from_utf8(out_no_mime).unwrap();
+        assert_eq!(
+            code_no_mime, CLEAN,
+            "valid EXT_texture_webp GLB without mimeType must pass nux check:\n{text_no_mime}"
+        );
+
+        // 3. Malformed WebP payload inside GLB fails `nux check` cleanly.
+        fs::write(dir.join("assets/hero.glb"), build_webp_glb(b"RIFF\x04\x00\x00\x00WEBP", true)).unwrap();
+        let mut out_bad = Vec::new();
+        let code_bad = run(&[dir.as_os_str().to_os_string()], &mut out_bad);
+        let text_bad = String::from_utf8(out_bad).unwrap();
+        assert_ne!(code_bad, CLEAN, "malformed WebP GLB must fail nux check:\n{text_bad}");
+        assert!(text_bad.contains("assets/hero.glb"), "expected error for assets/hero.glb:\n{text_bad}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

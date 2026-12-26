@@ -7,15 +7,17 @@ use super::accessor::Accessors;
 use super::budget::Budget;
 use super::container;
 use super::error::{ReadError, ReadResult};
+use super::json::JsonError;
 use super::math::{self, Matrix};
 use super::schema::{self, Document};
 
 /// Extensions a file may require that the reader fully reads.
-const READ_EXTENSIONS: [&str; 3] = [
+const READ_EXTENSIONS: [&str; 4] = [
     // Integer and normalized attributes, which every accessor read handles.
     "KHR_mesh_quantization",
     "KHR_texture_transform",
     "KHR_materials_emissive_strength",
+    WEBP,
 ];
 /// The glTF primitive modes the editor draws; the others are points and
 /// lines.
@@ -34,7 +36,7 @@ pub struct Model {
     pub meshes: Vec<Mesh>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
-    /// Only the images a texture uses, each PNG or JPEG.
+    /// Only the images a texture uses, each PNG, JPEG, or WebP.
     pub images: Vec<Image>,
     pub nodes: Vec<Node>,
     /// The default scene's top nodes: the file's `scene`, else its first
@@ -257,6 +259,7 @@ pub struct Image {
 pub enum ImageFormat {
     Png,
     Jpeg,
+    WebP,
 }
 
 impl ImageFormat {
@@ -264,6 +267,7 @@ impl ImageFormat {
         match self {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
+            Self::WebP => "image/webp",
         }
     }
 }
@@ -768,7 +772,6 @@ pub(super) fn check_required_extensions(document: &Document) -> ReadResult<()> {
             DRACO => return Err(ReadError::Draco.boxed()),
             name if MESHOPT.contains(&name) => return Err(ReadError::Meshopt.boxed()),
             BASISU => return Err(ReadError::Basis.boxed()),
-            WEBP => return Err(ReadError::WebP.boxed()),
             name if READ_EXTENSIONS.contains(&name) => {}
             name => {
                 return Err(ReadError::UnsupportedExtension {
@@ -841,14 +844,25 @@ pub(super) fn textures(
     budget.charge_for::<Option<usize>>(document.images.len())?;
     let mut kept = vec![None; document.images.len()];
     for (index, texture) in document.textures.iter().enumerate() {
-        // A texture carrying a Basis or WebP image keeps its PNG or JPEG
-        // fallback, if any, in `source`.
-        let source = match texture.source {
+        // `EXT_texture_webp` names the WebP image in `extensions.EXT_texture_webp.source`;
+        // prefer it over any PNG/JPEG fallback in `texture.source`, and fall back to
+        // `texture.source` when the extension is absent or omits `source`.
+        let webp_source =
+            schema::extension_strict::<schema::TextureWebp>(&texture.extensions, WEBP)
+                .map_err(JsonError::into_read_error)?
+                .and_then(|ext| ext.source);
+        if let Some(fallback) = texture.source
+            && fallback >= document.images.len()
+        {
+            return Err(ReadError::damaged_fmt(format_args!(
+                "texture {index} uses an image that does not exist"
+            )));
+        }
+        let source = match webp_source.or(texture.source) {
             Some(source) => source,
             None if texture.extensions.contains_key(BASISU) => {
                 return Err(ReadError::Basis.boxed());
             }
-            None if texture.extensions.contains_key(WEBP) => return Err(ReadError::WebP.boxed()),
             None => {
                 return Err(ReadError::damaged_fmt(format_args!(
                     "texture {index} has no image"
@@ -915,8 +929,15 @@ fn image(
         ImageFormat::Jpeg
     } else if bytes.starts_with(b"\xABKTX 20\xBB\r\n\x1A\n") {
         return Err(ReadError::Basis.boxed());
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Err(ReadError::WebP.boxed());
+    } else if bytes.get(..4) == Some(b"RIFF".as_slice())
+        && bytes.get(8..12) == Some(b"WEBP".as_slice())
+    {
+        if nux_image_codec::peek_encoded_image_dimensions(&bytes).is_none() {
+            return Err(ReadError::damaged_fmt(format_args!(
+                "image {index} is not a valid WebP image"
+            )));
+        }
+        ImageFormat::WebP
     } else {
         return Err(ReadError::UnsupportedImage.boxed());
     };

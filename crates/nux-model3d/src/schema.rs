@@ -1049,6 +1049,28 @@ impl FromJson for Transmission {
     }
 }
 
+/// `EXT_texture_webp` texture extension: names the WebP image in `images`.
+#[derive(Debug, Default)]
+pub(super) struct TextureWebp {
+    pub source: Option<usize>,
+}
+
+impl FromJson for TextureWebp {
+    fn from_json(r: &mut JsonReader<'_>) -> Result<Self, JsonError> {
+        let mut out = Self::default();
+        let mut seen = 0u32;
+        r.read_object(&mut |r, key| match key {
+            "source" => {
+                claim_field(&mut seen, 0)?;
+                out.source = r.read_opt(JsonReader::read_usize)?;
+                Ok(())
+            }
+            _ => r.skip_value(),
+        })?;
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Texture {
     pub sampler: Option<usize>,
@@ -1360,4 +1382,16 @@ pub(super) fn extension<T: FromJson>(extensions: &Extensions, name: &str) -> Opt
     extensions
         .get(name)
         .and_then(|value| parse_str(value, None, T::from_json).ok())
+}
+
+/// An extension object by name, strictly parsed into `T`; `Ok(None)` when
+/// absent, and `Err(JsonError)` when present with an invalid shape.
+pub(super) fn extension_strict<T: FromJson>(
+    extensions: &Extensions,
+    name: &str,
+) -> Result<Option<T>, JsonError> {
+    extensions
+        .get(name)
+        .map(|value| parse_str(value, None, T::from_json))
+        .transpose()
 }

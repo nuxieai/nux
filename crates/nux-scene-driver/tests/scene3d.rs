@@ -1369,3 +1369,141 @@ end
         .expect("apply complete hud");
     assert_eq!(state.borrow().bound_text("status_hud"), "Verified: 2");
 }
+
+#[test]
+fn model3d_and_scene3d_load_and_render_ext_texture_webp_glb_end_to_end() {
+    const VALID_2X1_WEBP: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x22, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4c, 0x15, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x10, 0x0f, 0x70, 0x04, 0xbc, 0x43,
+        0xc2, 0x9f, 0x67, 0xb8, 0x80, 0x31, 0xa2, 0x02, 0x11, 0xfd, 0x0f, 0x00,
+    ];
+    let mut bin = Vec::new();
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    let img_offset = bin.len();
+    bin.extend_from_slice(VALID_2X1_WEBP);
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let json_str = format!(
+        r#"{{"asset":{{"version":"2.0"}},"extensionsUsed":["EXT_texture_webp"],"extensionsRequired":["EXT_texture_webp"],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":{img_offset},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],"images":[{{"bufferView":1,"mimeType":"image/webp"}}],"textures":[{{"extensions":{{"EXT_texture_webp":{{"source":0}}}}}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+        bin.len(),
+        VALID_2X1_WEBP.len()
+    );
+    let mut json = json_str.into_bytes();
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    let mut webp_glb = Vec::with_capacity(total);
+    webp_glb.extend_from_slice(b"glTF");
+    webp_glb.extend_from_slice(&2u32.to_le_bytes());
+    webp_glb.extend_from_slice(&(total as u32).to_le_bytes());
+    webp_glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    webp_glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    webp_glb.extend_from_slice(&json);
+    webp_glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    webp_glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    webp_glb.extend_from_slice(&bin);
+
+    const WEBP_PR: &str = r##"use model3d, scene3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Page()
+
+component Page
+  view
+    column width=320 height=480
+      model3d "assets/webp_hero.glb" id="hero_m3d" width=160 height=160
+      scene3d "scripts/stage.luau" id="hero_s3d" width=160 height=160
+"##;
+
+    const STAGE_LUAU: &str = r#"type Inputs = {}
+
+return function(scene: Scene3D<Inputs>)
+    local m = scene:model("assets/webp_hero.glb")
+    assert(m ~= nil, "EXT_texture_webp model must load in scene3d")
+    scene:spawn(m, { tag = "hero" })
+    return {
+        advance = function(self: Inputs, dt: number): boolean
+            return false
+        end,
+    }
+end
+"#;
+
+    let files = [("main.pr", WEBP_PR), ("scripts/stage.luau", STAGE_LUAU)];
+    let assets = [Asset {
+        path: "assets/webp_hero.glb",
+        kind: AssetKind::Model3d,
+        bytes: webp_glb.len() as u64,
+    }];
+    let (plan, names, compiled_scene) =
+        compile_with_scene_in(&files, &assets, &[], "main", &HEADER)
+            .unwrap_or_else(|r| panic!("compile failed:\n{}", r.text(&files)));
+
+    let mut file = EngineFile::new_empty(320.0, 480.0).expect("new_empty");
+    for asset in &compiled_scene.assets {
+        match asset {
+            SceneAsset::Script { path } => {
+                let src = files
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .expect("script source")
+                    .1;
+                let bc = compile_script_asset(src).expect("compile luau");
+                file.register_script(path.as_str(), bc);
+            }
+            SceneAsset::Model3d { path } => {
+                file.register_model3d_validated(path.as_str(), webp_glb.clone())
+                    .expect("register EXT_texture_webp GLB");
+            }
+            _ => {}
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    let mut player = file.instantiate(0).expect("instantiate");
+    player.set_driver(Some(Box::new(TestDriver {
+        state: Rc::clone(&state),
+    })));
+
+    let mut factory = RecordingFactory::new();
+    let mut renderer = factory.make_renderer();
+    player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("step 0");
+    let _ = player.scene.draw(&mut renderer, &mut factory);
+    let (_, s3_id) = find_first_scene3d(&player.scene);
+    assert!(
+        player
+            .scene
+            .scene3d
+            .entry(s3_id)
+            .expect("scene3d entry")
+            .last_error
+            .is_none(),
+        "unexpected scene3d luau error: {:?}",
+        player
+            .scene
+            .scene3d
+            .entry(s3_id)
+            .expect("scene3d entry")
+            .last_error
+    );
+}
