@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use primer_plan::Tables;
 
-use super::system_ui_shared::{Summary, TextPiece, TextSite, run_detector};
+use super::system_ui_shared::{Summary, TextKind, TextPiece, TextSite, run_detector};
 use super::{Example, Kind, Warned};
 use crate::check::meter::Meter;
 use crate::checked::Checked;
@@ -123,12 +123,17 @@ impl Summary for SheetSummary {
     type Hit = (TextSite, &'static str);
 
     fn feed(&mut self, piece: &TextPiece, _meter: &Meter) -> Option<Self::Hit> {
+        if piece.kind != TextKind::Content {
+            return None;
+        }
         let trimmed = piece.lower.trim();
         let depunct = trimmed.trim_end_matches(['.', '!']);
-        for &phrase in EXACT_PURCHASE_LABELS {
-            // unmetered: fixed compile-time phrase table
-            if depunct == phrase {
-                return Some((piece.site, "this view looks like a hand-drawn StoreKit/Apple Pay purchase sheet"));
+        if !piece.approx {
+            for &phrase in EXACT_PURCHASE_LABELS {
+                // unmetered: fixed compile-time phrase table
+                if depunct == phrase {
+                    return Some((piece.site, "this view looks like a hand-drawn StoreKit/Apple Pay purchase sheet"));
+                }
             }
         }
         if trimmed.contains("tap a star to rate it on the app store") {
@@ -146,24 +151,28 @@ impl Summary for SheetSummary {
                 return Some((piece.site, "this view looks like a hand-drawn OAuth system alert"));
             }
         }
-        if (trimmed == "google play" || trimmed.starts_with("google play "))
+        if ((!piece.approx && trimmed == "google play") || trimmed.starts_with("google play "))
             && self.google_play_site.is_none()
         {
             self.google_play_site = Some(piece.site);
         }
-        if trimmed == "1-tap buy" || trimmed == "one-tap buy" || trimmed == "1-tap subscribe" {
+        if !piece.approx
+            && (trimmed == "1-tap buy" || trimmed == "one-tap buy" || trimmed == "1-tap subscribe")
+        {
             self.has_play_buy_cta = true;
         }
-        if (trimmed == "turn on all" || trimmed == "allow all")
+        if !piece.approx
+            && (trimmed == "turn on all" || trimmed == "allow all")
             && self.turn_on_all_site.is_none()
         {
             self.turn_on_all_site = Some(piece.site);
         }
-        if trimmed == "allow" || trimmed == "don't allow" || trimmed == "dont allow" || trimmed == "cancel" {
+        if !piece.approx
+            && (trimmed == "allow" || trimmed == "don't allow" || trimmed == "dont allow" || trimmed == "cancel")
+        {
             self.has_sheet_action = true;
         }
-        if trimmed == "health access"
-            || trimmed == "apple health access"
+        if (!piece.approx && (trimmed == "health access" || trimmed == "apple health access"))
             || trimmed.contains("would like to access your health data")
         {
             if self.health_access_site.is_none() {
@@ -209,6 +218,15 @@ impl Summary for SheetSummary {
             return Some((play_site, "this view looks like a hand-drawn Google Play purchase sheet"));
         }
         None
+    }
+
+    fn evidence_score(&self) -> u32 {
+        u32::from(self.health_access_site.is_some())
+            .saturating_add(u32::from(self.health_brand_site.is_some()))
+            .saturating_add(u32::from(self.turn_on_all_site.is_some()))
+            .saturating_add(u32::from(self.has_sheet_action))
+            .saturating_add(u32::from(self.google_play_site.is_some()))
+            .saturating_add(u32::from(self.has_play_buy_cta))
     }
 }
 

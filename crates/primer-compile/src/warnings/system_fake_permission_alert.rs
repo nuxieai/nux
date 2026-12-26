@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use primer_plan::Tables;
 
-use super::system_ui_shared::{Summary, TextPiece, TextSite, contains_whole_word, run_detector};
+use super::system_ui_shared::{Summary, TextKind, TextPiece, TextSite, contains_whole_word, run_detector};
 use super::{Example, Kind, Warned};
 use crate::check::meter::Meter;
 use crate::checked::Checked;
@@ -158,8 +158,11 @@ impl Summary for PermissionSummary {
     type Hit = TextSite;
 
     fn feed(&mut self, piece: &TextPiece, _meter: &Meter) -> Option<Self::Hit> {
+        if piece.kind != TextKind::Content {
+            return None;
+        }
         let trimmed = piece.lower.trim();
-        if trimmed == "ask app not to track" {
+        if !piece.approx && trimmed == "ask app not to track" {
             return Some(piece.site);
         }
         // Android system dialog titles always start with "Allow <AppName> to ...?"
@@ -187,13 +190,14 @@ impl Summary for PermissionSummary {
                 break;
             }
         }
-        if trimmed == "don't allow" || trimmed == "dont allow" {
+        if !piece.approx && (trimmed == "don't allow" || trimmed == "dont allow") {
             if self.dont_allow_site.is_none() {
                 self.dont_allow_site = Some(piece.site);
             }
-        } else if trimmed == "allow"
-            || trimmed == "allow while using app"
-            || trimmed == "while using the app"
+        } else if !piece.approx
+            && (trimmed == "allow"
+                || trimmed == "allow while using app"
+                || trimmed == "while using the app")
         {
             self.has_allow_button = true;
         }
@@ -234,6 +238,13 @@ impl Summary for PermissionSummary {
             });
         }
         None
+    }
+
+    fn evidence_score(&self) -> u32 {
+        u32::from(self.would_like_site.is_some())
+            .saturating_add(u32::from(self.dont_allow_site.is_some()))
+            .saturating_add(u32::from(self.has_allow_button))
+            .saturating_add(u32::from(self.context_site.is_some()))
     }
 }
 

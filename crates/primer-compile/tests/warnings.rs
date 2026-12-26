@@ -1482,6 +1482,2449 @@ component Home
 }
 
 #[test]
+fn fake_keyboard_detects_derived_lists_indexed_keys_and_button_labels_without_false_positives() {
+    let compile = |src: &str| -> Warnings {
+        let files = [("main.pr", src)];
+        let program = check_in(&files, &[], &[], "main")
+            .unwrap_or_else(|refused| panic!("refused:\n{}", refused.text(&files)));
+        let (written, warnings) = emit_with_warnings(&program, &files, &HEADER);
+        written.unwrap_or_else(|refused| panic!("emit refused:\n{}", refused.text(&files)));
+        warnings
+    };
+
+    // 1. `for` over component-local `derive` constant list rows (including shift ternary).
+    let derived_for = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state shift = false
+  derive row1 = shift ? [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\"] : [\"q\", \"w\", \"e\", \"r\", \"t\", \"y\", \"u\", \"i\", \"o\", \"p\"]
+  derive row2 = [\"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\", \"K\", \"L\"]
+  action flip
+    shift = not shift
+  view
+    column
+      row
+        for k in row1 key=k
+          button press=close
+            text k
+      row
+        for k in row2 key=k
+          button press=close
+            text k
+      button press=flip
+        text \"Shift\"
+";
+    let w = compile(derived_for);
+    let kb_count = w.warnings.iter().filter(|item| item.id == "system.fake_keyboard").count();
+    assert_eq!(kb_count, 1, "derived list `for` QWERTY rows must emit 1 system.fake_keyboard warning: {w:#?}");
+
+    // 2. Top-level `derive` (`Read::Fact`) passed through a component prop into `for`.
+    let fact_prop_for = "\
+derive ROW1 = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\"]
+derive ROW2 = [\"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\", \"K\", \"L\"]
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      KeyRow(keys=ROW1, tap=close)
+      KeyRow(keys=ROW2, tap=close)
+component KeyRow
+  props
+    keys: string[]
+    tap: action
+  view
+    row
+      for k in keys key=k
+        button press=tap
+          text k
+";
+    let w = compile(fact_prop_for);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "top-level derive + prop-forwarded list `for` must trigger system.fake_keyboard: {w:#?}"
+    );
+
+    // 3. Derived list of shape records + nested `for` over row shapes.
+    let shape_records_for = "\
+shape KeyRow
+  id: string
+  keys: string[]
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive rows = [
+    KeyRow(id=\"r1\", keys=[\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\"]),
+    KeyRow(id=\"r2\", keys=[\"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\", \"K\", \"L\"])
+  ]
+  view
+    column
+      for r in rows key=r.id
+        row
+          for k in r.keys key=k
+            button press=close
+              text k
+";
+    let w = compile(shape_records_for);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "shape-record nested `for` keyboard must trigger system.fake_keyboard: {w:#?}"
+    );
+
+    // 4. Real `wax-time-capsule`-style keyboard: helper `fn entry(values, index)` using
+    //    `match values.at(index)`, multi-mode `keymap` ternary (`digits` / `symbols` / `letters`),
+    //    slotted `CompositionPad`, `LetterKey` with `KeyPreview`, plus hidden `<input>`.
+    let wax_style = "\
+fn entry(values: string[], index: number): string = match values.at(index) { case some(v) => v, case none => \"\" }
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Studio(close=leave)
+component Studio
+  props
+    close: action
+  state typed = \"\"
+  state shift = false
+  state keypad = 0
+  state stage = 1
+  state pulse = false
+  state preview = \"\"
+  derive digits = [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\", \"0\", \"-\", \"/\", \":\", \";\", \"(\", \")\", \"$\", \"&\", \"@\", \".\", \",\", \"?\", \"!\", \"'\", \"+\", \"=\"]
+  derive symbols = [\"<\", \">\", \":\", \")\", \"(\", \"=\", \"^\", \"*\", \"~\", \"/\", \"[\", \"]\", \"{\", \"}\", \"#\", \"%\", \"&\", \"+\", \"|\", \"-\", \"_\", \".\", \"?\", \"!\", \",\", \"'\"]
+  derive keymap = keypad == 1 ? digits : (keypad == 2 ? symbols : letters)
+  derive letters = shift ? [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\", \"K\", \"L\", \"Z\", \"X\", \"C\", \"V\", \"B\", \"N\", \"M\"] : [\"q\", \"w\", \"e\", \"r\", \"t\", \"y\", \"u\", \"i\", \"o\", \"p\", \"a\", \"s\", \"d\", \"f\", \"g\", \"h\", \"j\", \"k\", \"l\", \"z\", \"x\", \"c\", \"v\", \"b\", \"n\", \"m\"]
+  derive key_q = entry(keymap, 0)
+  derive key_w = entry(keymap, 1)
+  derive key_e = entry(keymap, 2)
+  derive key_r = entry(keymap, 3)
+  derive key_t = entry(keymap, 4)
+  derive key_y = entry(keymap, 5)
+  derive key_u = entry(keymap, 6)
+  derive key_i = entry(keymap, 7)
+  derive key_o = entry(keymap, 8)
+  derive key_p = entry(keymap, 9)
+  derive key_a = entry(keymap, 10)
+  derive key_s = entry(keymap, 11)
+  derive key_d = entry(keymap, 12)
+  derive key_f = entry(keymap, 13)
+  derive key_g = entry(keymap, 14)
+  derive key_h = entry(keymap, 15)
+  derive key_j = entry(keymap, 16)
+  action rename(v: string)
+    typed = v
+  action keypress(ch: string)
+    typed = `${typed}${ch}`
+    preview = ch
+    pulse = not pulse
+  action toggle_mode
+    shift = not shift
+    keypad = keypad == 0 ? 1 : (keypad == 1 ? 2 : 0)
+  action next_stage
+    stage = stage == 1 ? 2 : 1
+  view
+    column
+      if stage == 1
+        input id=\"question\" value=typed change=rename label=\"Question\" autofocus=true return-key=\"done\"
+      if stage == 1
+        CompositionPad()
+          row
+            button id=\"key_q\" label=key_q press=keypress(key_q)
+              LetterKey(glyph=key_q, raised=(preview == key_q), pulse=pulse)
+            button id=\"key_w\" label=key_w press=keypress(key_w)
+              LetterKey(glyph=key_w, raised=(preview == key_w), pulse=pulse)
+            button id=\"key_e\" label=key_e press=keypress(key_e)
+              LetterKey(glyph=key_e, raised=(preview == key_e), pulse=pulse)
+            button id=\"key_r\" label=key_r press=keypress(key_r)
+              LetterKey(glyph=key_r, raised=(preview == key_r), pulse=pulse)
+            button id=\"key_t\" label=key_t press=keypress(key_t)
+              LetterKey(glyph=key_t, raised=(preview == key_t), pulse=pulse)
+            button id=\"key_y\" label=key_y press=keypress(key_y)
+              LetterKey(glyph=key_y, raised=(preview == key_y), pulse=pulse)
+            button id=\"key_u\" label=key_u press=keypress(key_u)
+              LetterKey(glyph=key_u, raised=(preview == key_u), pulse=pulse)
+            button id=\"key_i\" label=key_i press=keypress(key_i)
+              LetterKey(glyph=key_i, raised=(preview == key_i), pulse=pulse)
+            button id=\"key_o\" label=key_o press=keypress(key_o)
+              LetterKey(glyph=key_o, raised=(preview == key_o), pulse=pulse)
+            button id=\"key_p\" label=key_p press=keypress(key_p)
+              LetterKey(glyph=key_p, raised=(preview == key_p), pulse=pulse)
+          row
+            button id=\"key_a\" label=key_a press=keypress(key_a)
+              LetterKey(glyph=key_a, raised=(preview == key_a), pulse=pulse)
+            button id=\"key_s\" label=key_s press=keypress(key_s)
+              LetterKey(glyph=key_s, raised=(preview == key_s), pulse=pulse)
+            button id=\"key_d\" label=key_d press=keypress(key_d)
+              LetterKey(glyph=key_d, raised=(preview == key_d), pulse=pulse)
+            button id=\"key_f\" label=key_f press=keypress(key_f)
+              LetterKey(glyph=key_f, raised=(preview == key_f), pulse=pulse)
+            button id=\"key_g\" label=key_g press=keypress(key_g)
+              LetterKey(glyph=key_g, raised=(preview == key_g), pulse=pulse)
+            button id=\"key_h\" label=key_h press=keypress(key_h)
+              LetterKey(glyph=key_h, raised=(preview == key_h), pulse=pulse)
+            button id=\"key_j\" label=key_j press=keypress(key_j)
+              LetterKey(glyph=key_j, raised=(preview == key_j), pulse=pulse)
+          button press=toggle_mode
+            text \"123\"
+      button press=next_stage
+        text \"Next\"
+      button press=close
+        text \"Close\"
+component CompositionPad
+  slot
+  view
+    column
+      children
+component LetterKey
+  props
+    glyph: string
+    raised: boolean
+    pulse: boolean
+  view
+    stack
+      text glyph
+      if raised and pulse
+        KeyPreview(glyph=glyph)
+      if raised and not pulse
+        KeyPreview(glyph=glyph)
+component KeyPreview
+  props
+    glyph: string
+  view
+    box
+      text glyph
+";
+    let w = compile(wax_style);
+    let kb_warnings: Vec<_> = w.warnings.iter().filter(|item| item.id == "system.fake_keyboard").collect();
+    assert_eq!(
+        kb_warnings.len(),
+        1,
+        "wax-time-capsule pattern must emit exactly 1 system.fake_keyboard warning: {w:#?}"
+    );
+
+    // 5. Button `label=` key labels with no `text` children (icon/custom keycaps)
+    //    and accessible telephone keypad button labels (`"2 ABC"`, `"3 DEF"`, ...).
+    let button_label_qwerty = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive keys = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\"]
+  view
+    column
+      for k in keys key=k
+        button label=`Key ${k}` press=close
+          box width=32 height=40
+";
+    let w = compile(button_label_qwerty);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "button label-only QWERTY keys must trigger system.fake_keyboard: {w:#?}"
+    );
+
+    let button_label_phone = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      button label=\"2 ABC\" press=close
+        box width=44 height=44
+      button label=\"3 DEF\" press=close
+        box width=44 height=44
+      button label=\"4 GHI\" press=close
+        box width=44 height=44
+      button label=\"5 JKL\" press=close
+        box width=44 height=44
+";
+    let w = compile(button_label_phone);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "button label-only iOS telephone keypad must trigger system.fake_keyboard: {w:#?}"
+    );
+
+    // 6. Button `id="key_<c>"` fallback when both children and `label=` are unresolved.
+    let button_id_qwerty = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state caption = \"key\"
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    caption = \"done\"
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(caption=caption, close=leave)
+component Home
+  props
+    caption: string
+    close: action
+  view
+    column
+      button id=\"key_q\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_w\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_e\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_r\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_t\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_y\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_u\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_i\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_a\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_s\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_d\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_f\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_g\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_h\" label=caption press=close
+        box width=32 height=40
+      button id=\"key_j\" label=caption press=close
+        box width=32 height=40
+";
+    let w = compile(button_id_qwerty);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "button id `key_<c>` QWERTY fallback must trigger system.fake_keyboard: {w:#?}"
+    );
+
+    // 7. Inline `match keys.at(idx)` + `derive` list + per-key `if / else if / else`.
+    let indexed_match_and_elseif = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state mode = 0
+  derive keys = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\"]
+  action cycle
+    mode = mode == 0 ? 1 : (mode == 1 ? 2 : 0)
+  view
+    column
+      for item, idx in keys key=item
+        if mode == 1
+          button press=close
+            text \"1\"
+        else if mode == 2
+          button press=close
+            text \"!\"
+        else
+          button press=close
+            text (match keys.at(idx) { case some(v) => v, case none => \"\" })
+      button press=cycle
+        text \"Mode\"
+";
+    let w = compile(indexed_match_and_elseif);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "inline `match keys.at(idx)` + derive list + per-key `if/else if/else` must trigger system.fake_keyboard: {w:#?}"
+    );
+
+    // 8. Negative tests: legitimate non-keyboard `derive` lists, numeric/calculator keypads,
+    //    avatar chips, unused derives, real `<input>` forms, and normal form button labels
+    //    must all produce 0 warnings.
+    let legitimate_non_keyboards = [
+        (
+            "derived_alphabet_index",
+            "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive alpha = [\"A\", \"B\", \"C\", \"D\", \"E\", \"F\", \"G\", \"H\", \"I\", \"J\", \"K\", \"L\", \"M\", \"N\", \"O\", \"P\", \"Q\", \"R\", \"S\", \"T\", \"U\", \"V\", \"W\", \"X\", \"Y\", \"Z\"]
+  view
+    column
+      for ch in alpha key=ch
+        button label=ch press=close
+          text ch
+",
+        ),
+        (
+            "derived_numeric_pin_and_calculator",
+            "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive pad = [\"7\", \"8\", \"9\", \"/\", \"4\", \"5\", \"6\", \"*\", \"1\", \"2\", \"3\", \"-\", \"0\", \".\", \"=\", \"+\"]
+  view
+    column
+      for sym in pad key=sym
+        button label=sym press=close
+          text sym
+",
+        ),
+        (
+            "derived_avatar_initial_chips",
+            "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive initials = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\"]
+  view
+    row
+      for ch in initials key=ch
+        button press=close
+          text ch
+",
+        ),
+        (
+            "unused_qwerty_derive_and_real_input_form",
+            "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state name = \"\"
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action edit(v: string)
+    name = v
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(name=name, edit=edit, close=leave)
+component Home
+  props
+    name: string
+    edit: action(string)
+    close: action
+  derive unused_qwerty = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"O\", \"P\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\"]
+  view
+    column padding-bottom=\"env(bottom-inset)\"
+      input id=\"name\" label=\"Your name\" value=name change=edit autofocus=true return-key=\"done\"
+      button id=\"photo0\" label=\"Photo 1\" press=close
+        box width=44 height=44
+      button id=\"submit\" label=\"Submit\" press=close
+        text \"Continue\"
+",
+        ),
+        (
+            "button_labels_do_not_trigger_permission_alert_or_os_sheet",
+            "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      text \"Camera access settings\"
+      button label=\"Don't Allow\" press=close
+        box width=44 height=44
+      button label=\"Allow\" press=close
+        box width=44 height=44
+",
+        ),
+        (
+            "half_resolved_guarded_ternary_preserves_mutual_exclusion",
+            "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state ok = true
+  state dynamic_cta = \"Skip\"
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action toggle
+    ok = not ok
+    dynamic_cta = \"Later\"
+  view
+    for e in stack(nav) key=e.id
+      Home(ok=ok, dynamic_cta=dynamic_cta, toggle=toggle)
+component Home
+  props
+    ok: boolean
+    dynamic_cta: string
+    toggle: action
+  view
+    column
+      text \"Camera access\"
+      button press=toggle
+        text (ok ? dynamic_cta : \"Allow\")
+      if ok
+        button press=toggle
+          text \"Don't Allow\"
+",
+        ),
+    ];
+
+    for (label, src) in legitimate_non_keyboards {
+        let w = compile(src);
+        assert!(w.is_empty(), "{label} must emit zero warnings, got {w:#?}");
+    }
+
+    // 9. Codex P2 regressions:
+    // 9a. Unresolved forwarded prop condition (`ok=(mode < 2)`) must keep sibling
+    //     `if ok` / `if not ok` branches mutually exclusive inside the callee.
+    let forwarded_unresolved_prop = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state mode = 0
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action bump
+    mode = mode + 1
+  view
+    for e in stack(nav) key=e.id
+      Home(ok=(mode < 2), bump=bump)
+component Home
+  props
+    ok: boolean
+    bump: action
+  view
+    column
+      text \"Camera access\"
+      if ok
+        button press=bump
+          text \"Allow\"
+      if not ok
+        button press=bump
+          text \"Don't Allow\"
+";
+    assert!(
+        compile(forwarded_unresolved_prop).is_empty(),
+        "unresolved forwarded prop condition must preserve callee mutual exclusion"
+    );
+
+    // 9b. Independent mounted instances of the same component must NOT treat each
+    //     other's local state equality guards as mutually exclusive.
+    let two_panel_instances = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      PadPanel(start=1, close=close)
+      PadPanel(start=2, close=close)
+component PadPanel
+  props
+    start: number
+    close: action
+  state mode = start
+  action flip
+    mode = mode == 1 ? 2 : 1
+  view
+    column
+      if mode == 1
+        column
+          text \"ABC\"
+          text \"DEF\"
+      if mode == 2
+        column
+          text \"GHI\"
+          text \"JKL\"
+      button press=flip
+        text \"Switch\"
+      button press=close
+        text \"Close\"
+";
+    let w = compile(two_panel_instances);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "two sibling mounted instances with distinct local state guards must combine: {w:#?}"
+    );
+
+    // 9c. Enclosing view guard must suppress standalone hits from contradictory
+    //     derived branches (`derive msg = active ? \"Safe\" : \"Ask App Not to Track\"`).
+    let guarded_standalone_hit = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state active = true
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action flip
+    active = not active
+  view
+    for e in stack(nav) key=e.id
+      Home(active=active, flip=flip)
+component Home
+  props
+    active: boolean
+    flip: action
+  derive msg = active ? \"Safe\" : \"Ask App Not to Track\"
+  view
+    column
+      if active
+        text msg
+      button press=flip
+        text \"Continue\"
+";
+    assert!(
+        compile(guarded_standalone_hit).is_empty(),
+        "unreachable derived standalone hit under enclosing view guard must stay quiet"
+    );
+
+    // 9d. Per-iteration loop condition (`if idx < 1`) must prune false iterations.
+    let loop_idx_guard = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive labels = [\"ABC\", \"DEF\", \"GHI\", \"JKL\"]
+  view
+    column
+      for label, idx in labels key=label
+        if idx < 1
+          text label
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(loop_idx_guard).is_empty(),
+        "loop `if idx < 1` only shows ABC and must not trigger telephone keypad warning"
+    );
+
+    // 9e. View-level `match keys.at(idx)` must skip the unreachable `none` arm.
+    let view_match_reachable = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive keys = [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\"]
+  view
+    column
+      for k, idx in keys key=k
+        match keys.at(idx)
+          case some(v)
+            text \"ok\"
+          case none
+            button press=close
+              text k
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(view_match_reachable).is_empty(),
+        "unreachable `case none` in view `match keys.at(idx)` must not trigger fake_keyboard"
+    );
+
+    // 9f. Numeric template interpolation (`${k}${idx}` stays quiet; numeric OTP warns).
+    let numeric_template_quiet = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive labels = [\"ABC\", \"DEF\", \"GHI\", \"JKL\"]
+  view
+    column
+      for k, idx in labels key=k
+        text `${k}${idx}`
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(numeric_template_quiet).is_empty(),
+        "template `${{k}}${{idx}}` renders ABC0..JKL3 and must not trigger telephone keypad warning"
+    );
+
+    let numeric_template_otp = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive code = 482910
+  view
+    column
+      text \"From Messages\"
+      text `${code}`
+      button press=close
+        text \"Close\"
+";
+    let w = compile(numeric_template_otp);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "numeric OTP code interpolated in template must trigger system.fake_keyboard: {w:#?}"
+    );
+
+    // 10. Codex Round 2 regressions:
+    // 10a. Chained derived conditions (40 levels deep) must respect MAX_EXPR_DEPTH
+    //      without overflowing the stack.
+    let mut chained_derives = String::from(
+        "routes nav\n  home \"/\"\nevent client started()\ncomponent App\n  on started\n    begin\n  action begin\n    nav = push(nav, path(\"home\"))\n  action leave\n    exit\n  view\n    for e in stack(nav) key=e.id\n      Home(close=leave)\ncomponent Home\n  props\n    close: action\n  state v0 = 1\n",
+    );
+    for i in 1..=40 {
+        chained_derives.push_str(&format!(
+            "  derive v{i} = v{} > 0 ? 1 : 0\n",
+            i - 1
+        ));
+    }
+    chained_derives.push_str(
+        "  action bump\n    v0 = v0 + 1\n  view\n    column\n      if v40 > 0\n        text \"Safe\"\n      button press=bump\n        text \"Bump\"\n      button press=close\n        text \"Close\"\n",
+    );
+    assert!(
+        compile(&chained_derives).is_empty(),
+        "40 chained derived conditions must terminate cleanly without stack overflow"
+    );
+
+    // 10b. Binary comparisons with an unresolved branch must not fold to a constant.
+    let binary_unknown_branch = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state active = true
+  state mode = 1
+  action flip
+    active = not active
+    mode = mode == 1 ? 2 : 1
+  view
+    column
+      if (active ? mode : 0) == 1
+        text \"Ask App Not to Track\"
+      button press=flip
+        text \"Allow\"
+      button press=close
+        text \"Close\"
+";
+    let w = compile(binary_unknown_branch);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_permission_alert"),
+        "unresolved branch in `(active ? mode : 0) == 1` must not suppress visible alert: {w:#?}"
+    );
+
+    // 10c. Forwarded per-iteration loop condition `RowWidget(ok=(idx < 1))` must fold.
+    let forwarded_loop_cond = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive labels = [\"ABC\", \"DEF\", \"GHI\", \"JKL\"]
+  view
+    column
+      for label, idx in labels key=label
+        RowWidget(ok=(idx < 1), caption=label)
+      button press=close
+        text \"Close\"
+component RowWidget
+  props
+    ok: boolean
+    caption: string
+  view
+    column
+      if ok
+        text caption
+";
+    assert!(
+        compile(forwarded_loop_cond).is_empty(),
+        "forwarded `ok=(idx < 1)` only renders ABC and must not trigger telephone keypad warning"
+    );
+
+    // 10d. Match with unresolved subject + unresolved `some` arm must not fold `==`
+    //      using only the `none` arm.
+    let match_unresolved_some_arm = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state idx = 0
+  derive labels = [\"B\"]
+  derive picked = match labels.at(idx) { case some(v) => v, case none => \"A\" }
+  action bump
+    idx = idx + 1
+  view
+    column
+      if picked == \"B\"
+        text \"Ask App Not to Track\"
+      button press=bump
+        text \"Allow\"
+      button press=close
+        text \"Close\"
+";
+    let w = compile(match_unresolved_some_arm);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_permission_alert"),
+        "match with unresolved `some` arm must not fold `picked == \"B\"` to false: {w:#?}"
+    );
+
+    // 10e. Partially resolved template must not fold `==` against an exact string.
+    let partial_template_eq = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state mode = 1
+  derive tag = `mode:${mode}`
+  action bump
+    mode = mode + 1
+  view
+    column
+      if tag == \"mode:1\"
+        text \"Ask App Not to Track\"
+      button press=bump
+        text \"Allow\"
+      button press=close
+        text \"Close\"
+";
+    let w = compile(partial_template_eq);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_permission_alert"),
+        "partially resolved template must not fold `tag == \"mode:1\"` to false: {w:#?}"
+    );
+
+    // 10f. Literal list beyond 128 items (up to plan's row limit) must still be inspected.
+    let mut long_items: Vec<String> = (0..128).map(|i| format!("\"item{i}\"")).collect();
+    long_items.extend(["\"ABC\"", "\"DEF\"", "\"GHI\"", "\"JKL\""].into_iter().map(str::to_string));
+    let long_list_src = format!(
+        "routes nav\n  home \"/\"\nevent client started()\ncomponent App\n  on started\n    begin\n  action begin\n    nav = push(nav, path(\"home\"))\n  action leave\n    exit\n  view\n    for e in stack(nav) key=e.id\n      Home(close=leave)\ncomponent Home\n  props\n    close: action\n  view\n    column\n      for label in [{}] key=label\n        text label\n      button press=close\n        text \"Close\"\n",
+        long_items.join(", ")
+    );
+    let w = compile(&long_list_src);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "literal list items beyond 128 must still be inspected: {w:#?}"
+    );
+
+    // 10g. Nested approximate template preserves interpolated static suffix text.
+    let nested_approx_template = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state user = \"Alex\"
+  derive inner = `${user} 482 910`
+  derive banner = `From Messages ${inner}`
+  action rename
+    user = \"Sam\"
+  view
+    column
+      text banner
+      button press=rename
+        text \"Rename\"
+      button press=close
+        text \"Close\"
+";
+    let w = compile(nested_approx_template);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "nested approximate template must preserve interpolated OTP suffix: {w:#?}"
+    );
+
+    // 10h. Unwritten `state` initialized from a reactive prop retains its mount-time
+    //      value under live prop guards, while repeated reads never cross-combine.
+    let state_mount_vs_live_guard = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state active = true
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action toggle
+    active = not active
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(active=active, start=(active ? 1 : 2), toggle=toggle, close=leave)
+component Home
+  props
+    active: boolean
+    start: number
+    toggle: action
+    close: action
+  state saved = start
+  view
+    column
+      if not active
+        column
+          if saved == 1
+            text \"Ask App Not to Track\"
+      button press=toggle
+        text \"Toggle\"
+      button press=close
+        text \"Allow\"
+";
+    let w = compile(state_mount_vs_live_guard);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_permission_alert"),
+        "mount-time state initialized from reactive prop must stay reachable under live `if not active`: {w:#?}"
+    );
+
+    let state_mount_repeated_reads = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state active = true
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action toggle
+    active = not active
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(start=(active ? \"Allow\" : \"Don't Allow\"), toggle=toggle, close=leave)
+component Home
+  props
+    start: string
+    toggle: action
+    close: action
+  state saved = start
+  view
+    column
+      text \"Notifications\"
+      button press=toggle
+        text saved
+      button press=close
+        text saved
+";
+    assert!(
+        compile(state_mount_repeated_reads).is_empty(),
+        "repeated reads of a branched mount-time state must stay mutually exclusive"
+    );
+
+    // 10i. In-bounds indexing of unresolved non-optional list items is known `some`
+    //      (dead `case none` is skipped), while optional-element lists can still hit `case none`.
+    let in_bounds_non_opt_list = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state name = \"Alex\"
+  derive names = [name, name, name, name]
+  derive fallback = [\"ABC\", \"DEF\", \"GHI\", \"JKL\"]
+  action rename
+    name = \"Sam\"
+  view
+    column
+      for label, idx in fallback key=label
+        text (match names.at(idx) { case some(v) => v, case none => label })
+      button press=rename
+        text \"Rename\"
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(in_bounds_non_opt_list).is_empty(),
+        "in-bounds `.at(idx)` over non-optional list items must not visit dead `case none`"
+    );
+
+    let in_bounds_opt_list = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state maybe_name: option<string> = none
+  derive names = [maybe_name, maybe_name, maybe_name, maybe_name]
+  derive fallback = [\"ABC\", \"DEF\", \"GHI\", \"JKL\"]
+  action fill
+    maybe_name = some(\"Sam\")
+  view
+    column
+      for label, idx in fallback key=label
+        text (match names.at(idx) { case some(v) => v, case none => label })
+      button press=fill
+        text \"Fill\"
+      button press=close
+        text \"Close\"
+";
+    let w = compile(in_bounds_opt_list);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "in-bounds `.at(idx)` over optional list elements must still visit reachable `case none`: {w:#?}"
+    );
+
+    // 10j. Equality comparisons against `none` fold for resolved options.
+    let eq_none_dead_branch = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive labels = [\"ABC\", \"DEF\", \"GHI\", \"JKL\"]
+  view
+    column
+      for label, idx in labels key=label
+        if labels.at(idx) == none
+          text label
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(eq_none_dead_branch).is_empty(),
+        "`labels.at(idx) == none` is always false for in-bounds indices and must stay quiet"
+    );
+
+    // 10k. Reusable component with `key_*` button IDs must not falsely warn during
+    //      standalone scanning when every caller fills a resolved non-key `caption`.
+    let reusable_key_id_component = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      KeyPad(caption=\"Choice\", tap=close)
+component KeyPad
+  props
+    caption: string
+    tap: action
+  view
+    column
+      button id=\"key_q\" label=caption press=tap
+        text caption
+      button id=\"key_w\" label=caption press=tap
+        text caption
+      button id=\"key_e\" label=caption press=tap
+        text caption
+      button id=\"key_r\" label=caption press=tap
+        text caption
+      button id=\"key_t\" label=caption press=tap
+        text caption
+      button id=\"key_y\" label=caption press=tap
+        text caption
+      button id=\"key_u\" label=caption press=tap
+        text caption
+      button id=\"key_i\" label=caption press=tap
+        text caption
+      button id=\"key_a\" label=caption press=tap
+        text caption
+      button id=\"key_s\" label=caption press=tap
+        text caption
+      button id=\"key_d\" label=caption press=tap
+        text caption
+      button id=\"key_f\" label=caption press=tap
+        text caption
+      button id=\"key_g\" label=caption press=tap
+        text caption
+      button id=\"key_h\" label=caption press=tap
+        text caption
+      button id=\"key_j\" label=caption press=tap
+        text caption
+";
+    assert!(
+        compile(reusable_key_id_component).is_empty(),
+        "reusable `key_*` button IDs filled with resolved non-key captions must stay quiet"
+    );
+
+    // 10l. Fractional numeric comparisons and division fold accurately.
+    let fractional_guard_quiet = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive labels = [\"ABC\", \"DEF\", \"GHI\", \"JKL\"]
+  view
+    column
+      for label, idx in labels key=label
+        if idx < 1.5
+          text label
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(fractional_guard_quiet).is_empty(),
+        "`idx < 1.5` only renders ABC and DEF and must not trigger telephone keypad warning"
+    );
+
+    let fractional_division_template = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive ratio = (1 + 2) / 2
+  derive tag = `v${ratio}`
+  view
+    column
+      if tag == \"v1.5\"
+        text \"Ask App Not to Track\"
+      button press=close
+        text \"Allow\"
+";
+    let w = compile(fractional_division_template);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_permission_alert"),
+        "fractional division `(1 + 2) / 2` in template + equality must fold accurately: {w:#?}"
+    );
+
+    // 10m. Deeply nested view elements across 7 components must not overflow a 2 MiB stack.
+    let mut deep_src = String::from(
+        "routes nav\n  home \"/\"\nevent client started()\ncomponent App\n  on started\n    begin\n  action begin\n    nav = push(nav, path(\"home\"))\n  action leave\n    exit\n  view\n    for e in stack(nav) key=e.id\n      Layer0(close=leave)\n",
+    );
+    for layer in 0..7usize {
+        deep_src.push_str(&format!(
+            "component Layer{layer}\n  props\n    close: action\n  view\n"
+        ));
+        for depth in 0..22usize {
+            let indent = "  ".repeat(depth + 2);
+            deep_src.push_str(&format!("{indent}column\n"));
+        }
+        let leaf_indent = "  ".repeat(24);
+        if layer + 1 < 7 {
+            deep_src.push_str(&format!("{leaf_indent}Layer{}(close=close)\n", layer + 1));
+        } else {
+            deep_src.push_str(&format!("{leaf_indent}button press=close\n{leaf_indent}  text \"Done\"\n"));
+        }
+    }
+    let deep_result = std::thread::Builder::new()
+        .name("deep-view-warnings".to_string())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let files = [("main.pr", deep_src.as_str())];
+            let program = check_in(&files, &[], &[], "main")
+                .unwrap_or_else(|refused| panic!("refused:\n{}", refused.text(&files)));
+            let (written, warnings) = emit_with_warnings(&program, &files, &HEADER);
+            written.unwrap_or_else(|refused| panic!("emit refused:\n{}", refused.text(&files)));
+            warnings
+        })
+        .expect("spawn 2 MiB stack thread")
+        .join()
+        .expect("deep view traversal must not overflow 2 MiB stack");
+    assert!(
+        deep_result.is_empty(),
+        "deeply nested non-keyboard view must stay quiet: {deep_result:#?}"
+    );
+
+    // 10n. Derived condition preserves its source guard inside the branch.
+    let derived_cond_guard = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state active = true
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action toggle
+    active = not active
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(active=active, toggle=toggle, close=leave)
+component Home
+  props
+    active: boolean
+    toggle: action
+    close: action
+  derive msg = active ? \"Allow\" : \"Don't Allow\"
+  view
+    column
+      text \"Camera access\"
+      if msg == \"Allow\"
+        text msg
+      button press=toggle
+        text \"Toggle\"
+      button press=close
+        text \"Allow\"
+";
+    assert!(
+        compile(derived_cond_guard).is_empty(),
+        "branch `if msg == \"Allow\"` must exclude the \"Don't Allow\" variant of `msg`"
+    );
+
+    // 10o. Unresolved optional match arms carry complementary presence guards
+    //      so repeated reads never combine `some` and `none` branches.
+    let unresolved_opt_match_repeated = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state picked: option<string> = none
+  derive labels = match picked { case some(_) => [\"ABC\", \"DEF\"], case none => [\"GHI\", \"JKL\"] }
+  action select
+    picked = some(\"x\")
+  view
+    column
+      for a in labels key=a
+        text a
+      for b in labels key=b
+        text b
+      button press=select
+        text \"Select\"
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(unresolved_opt_match_repeated).is_empty(),
+        "repeated reads of a match over an optional state must not combine `some` and `none` arms"
+    );
+
+    // 10p. Approximate templates with dynamic suffixes must not match exact
+    //      telephone sublabels or single-letter keyboard keys.
+    let approx_template_no_exact_key = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state count = 1
+  derive labels = [\"ABC\", \"DEF\", \"GHI\", \"JKL\"]
+  action bump
+    count = count + 1
+  view
+    column
+      for k in labels key=k
+        text `${k}${count}`
+      button press=bump
+        text \"Bump\"
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(approx_template_no_exact_key).is_empty(),
+        "approximate template `${{k}}${{count}}` must not match exact telephone keypad sublabels"
+    );
+
+    // 10q. Button ID fallback applies per guarded state, so an empty-caption
+    //      mode still triggers `system.fake_keyboard` alongside a non-empty mode.
+    let per_state_button_id_fallback = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state use_name = false
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action toggle
+    use_name = not use_name
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(use_name=use_name, toggle=toggle, close=leave)
+component Home
+  props
+    use_name: boolean
+    toggle: action
+    close: action
+  view
+    column
+      KeyPad(caption=(use_name ? \"\" : \"Next\"), tap=close)
+      button press=toggle
+        text \"Toggle\"
+component KeyPad
+  props
+    caption: string
+    tap: action
+  view
+    column
+      button id=\"key_q\" label=caption press=tap
+        text caption
+      button id=\"key_w\" label=caption press=tap
+        text caption
+      button id=\"key_e\" label=caption press=tap
+        text caption
+      button id=\"key_r\" label=caption press=tap
+        text caption
+      button id=\"key_t\" label=caption press=tap
+        text caption
+      button id=\"key_y\" label=caption press=tap
+        text caption
+      button id=\"key_u\" label=caption press=tap
+        text caption
+      button id=\"key_i\" label=caption press=tap
+        text caption
+      button id=\"key_a\" label=caption press=tap
+        text caption
+      button id=\"key_s\" label=caption press=tap
+        text caption
+      button id=\"key_d\" label=caption press=tap
+        text caption
+      button id=\"key_f\" label=caption press=tap
+        text caption
+      button id=\"key_g\" label=caption press=tap
+        text caption
+      button id=\"key_h\" label=caption press=tap
+        text caption
+      button id=\"key_j\" label=caption press=tap
+        text caption
+";
+    let w = compile(per_state_button_id_fallback);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "empty-caption branch `use_name ? \"\" : \"Next\"` must still trigger button ID fallback: {w:#?}"
+    );
+
+    // 10r. Unmodeled condition inside a component `derive` keeps branch identity
+    //      across repeated reads so incompatible arms never combine.
+    let unmodeled_derive_cond_repeated = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state count = 0
+  derive labels = count < 1 ? [\"ABC\", \"DEF\"] : [\"GHI\", \"JKL\"]
+  action bump
+    count = count + 1
+  view
+    column
+      for a in labels key=a
+        text a
+      for b in labels key=b
+        text b
+      button press=bump
+        text \"Bump\"
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(unmodeled_derive_cond_repeated).is_empty(),
+        "repeated reads of `count < 1 ? [ABC, DEF] : [GHI, JKL]` must not combine incompatible arms"
+    );
+
+    // 10s. Completed detections rank ahead of higher-scoring incomplete evidence
+    //      when truncating beyond `MAX_STATES`.
+    let completed_beats_incomplete_cap = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state f1 = true
+  state f2 = true
+  state f3 = true
+  state f4 = true
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action toggle
+    f1 = not f1
+    f2 = not f2
+    f3 = not f3
+    f4 = not f4
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(f1=f1, f2=f2, f3=f3, f4=f4, toggle=toggle, close=leave)
+component Home
+  props
+    f1: boolean
+    f2: boolean
+    f3: boolean
+    f4: boolean
+    toggle: action
+    close: action
+  view
+    column
+      if f1
+        text \"ABC\"
+      else
+        row
+          text \"A\"
+          text \"B\"
+          text \"C\"
+          text \"D\"
+          text \"E\"
+      if f2
+        text \"DEF\"
+      else
+        row
+          text \"F\"
+          text \"G\"
+          text \"H\"
+          text \"I\"
+          text \"J\"
+      if f3
+        text \"GHI\"
+      else
+        row
+          text \"K\"
+          text \"L\"
+          text \"M\"
+          text \"N\"
+          text \"O\"
+      if f4
+        text \"JKL\"
+      else
+        row
+          text \"P\"
+          text \"Q\"
+          text \"R\"
+          text \"S\"
+          text \"T\"
+      button press=toggle
+        text \"Toggle\"
+      button press=close
+        text \"Close\"
+";
+    let w = compile(completed_beats_incomplete_cap);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "completed telephone keypad state must survive MAX_STATES truncation ahead of higher-scoring incomplete letter states: {w:#?}"
+    );
+
+    // 10t. Unbound visibility condition inside a button suppresses standalone
+    //      `id=` fallback when every caller passes `use_name=true`.
+    let unbound_button_cond_no_fp = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      KeyPad(use_name=true, tap=close)
+component KeyPad
+  props
+    use_name: boolean
+    tap: action
+  view
+    column
+      button id=\"key_q\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_w\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_e\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_r\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_t\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_y\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_u\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_i\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_a\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_s\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_d\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_f\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_g\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_h\" press=tap
+        if use_name
+          text \"Next\"
+      button id=\"key_j\" press=tap
+        if use_name
+          text \"Next\"
+";
+    assert!(
+        compile(unbound_button_cond_no_fp).is_empty(),
+        "unbound `if use_name` inside `key_*` buttons must not warn when every caller passes `use_name=true`"
+    );
+
+    // 10u. Approximate templates do not trigger exact OS sheet or permission copy matches.
+    let approx_os_copy_no_fp = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state count = 1
+  derive pay_line = `Double Click to Pay ${count}`
+  derive track_line = `Ask App Not to Track ${count}`
+  action bump
+    count = count + 1
+  view
+    column
+      text pay_line
+      text track_line
+      button press=bump
+        text \"Bump\"
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(approx_os_copy_no_fp).is_empty(),
+        "approximate templates with dynamic suffixes must not trigger exact OS sheet or permission copy matches"
+    );
+
+    // 10v. Statically resolved blank templates stay exact rather than making
+    //      outer templates approximate.
+    let exact_blank_template_spacer = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  derive spacer = `${\" \"}`
+  derive labels = [\"ABC\", \"DEF\", \"GHI\", \"JKL\"]
+  view
+    column
+      for k in labels key=k
+        text `${k}${spacer}`
+      button press=close
+        text \"Close\"
+";
+    let w = compile(exact_blank_template_spacer);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "resolved exact blank template spacer must not downgrade outer template to approximate: {w:#?}"
+    );
+
+    // 10w. Repeated reads of a helper-function `derive` with an unmodeled comparison
+    //      keep call-site branch identity without conflating independent calls.
+    let helper_fn_derive_repeated = "\
+fn get_labels(count: number): string[] = count < 1 ? [\"ABC\", \"DEF\"] : [\"GHI\", \"JKL\"]
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state count = 0
+  derive labels = get_labels(count)
+  action bump
+    count = count + 1
+  view
+    column
+      for a in labels key=a
+        text a
+      for b in labels key=b
+        text b
+      button press=bump
+        text \"Bump\"
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(helper_fn_derive_repeated).is_empty(),
+        "repeated reads of `derive labels = get_labels(count)` must not combine incompatible arms"
+    );
+
+    // 10x. Completed subtree detection survives when earlier sibling states were
+    //      truncated by `MAX_STATES`.
+    let orphaned_complete_subtree = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state f1 = true
+  state f2 = true
+  state f3 = true
+  state f4 = true
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action toggle
+    f1 = not f1
+    f2 = not f2
+    f3 = not f3
+    f4 = not f4
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(f1=f1, f2=f2, f3=f3, f4=f4, toggle=toggle, close=leave)
+component Home
+  props
+    f1: boolean
+    f2: boolean
+    f3: boolean
+    f4: boolean
+    toggle: action
+    close: action
+  view
+    column
+      if f1
+        text \"Welcome\"
+      else
+        text \"2026\"
+      if f2
+        text \"A\"
+      if f3
+        text \"B\"
+      if f4
+        text \"C\"
+      if f1
+        column
+          text \"ABC\"
+          text \"DEF\"
+          text \"GHI\"
+          text \"JKL\"
+      button press=toggle
+        text \"Toggle\"
+      button press=close
+        text \"Close\"
+";
+    let w = compile(orphaned_complete_subtree);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "completed keypad under `if f1` must not be dropped by earlier MAX_STATES truncation: {w:#?}"
+    );
+
+    // 10y. Unbound list condition in a `for` loop inside a button suppresses
+    //      standalone `id=` fallback when every caller binds `enabled=true`.
+    let unbound_for_list_button_no_fp = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      KeyPad(enabled=true, tap=close)
+component KeyPad
+  props
+    enabled: boolean
+    tap: action
+  derive captions = enabled ? [\"Choice\"] : []
+  view
+    column
+      button id=\"key_q\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_w\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_e\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_r\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_t\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_y\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_u\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_i\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_a\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_s\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_d\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_f\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_g\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_h\" press=tap
+        for cap in captions key=cap
+          text cap
+      button id=\"key_j\" press=tap
+        for cap in captions key=cap
+          text cap
+";
+    assert!(
+        compile(unbound_for_list_button_no_fp).is_empty(),
+        "unbound list condition inside button `for` must wait for caller binding before ID fallback"
+    );
+
+    // 10z. Truncated multi-variant non-empty button labels must not invent
+    //      an empty-caption state that triggers `id=` fallback.
+    let truncated_non_empty_button_labels = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state color = 0
+  derive shade = color == 0 ? \"Red\" : (color == 1 ? \"Blue\" : (color == 2 ? \"Green\" : (color == 3 ? \"Yellow\" : \"Purple\")))
+  derive caption = `Choice ${shade}`
+  action next_color
+    color = color + 1
+  view
+    column
+      button id=\"key_q\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_w\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_e\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_r\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_t\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_y\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_u\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_i\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_a\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_s\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_d\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_f\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_g\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_h\" label=caption press=next_color
+        box width=32 height=40
+      button id=\"key_j\" label=caption press=next_color
+        box width=32 height=40
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(truncated_non_empty_button_labels).is_empty(),
+        "truncated 5-way non-empty template labels must not invent an empty-caption ID fallback"
+    );
+
+    // 10aa. Incompatible template joins drop dead prefixes instead of retaining
+    //       an exact truncated prefix without its suffix interpolation.
+    let incompatible_template_join = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state flag = true
+  state a = 0
+  state b = 0
+  derive head = flag ? (a == 0 ? \"J\" : (a == 1 ? \"J\" : (a == 2 ? \"J\" : \"J\"))) : \"J\"
+  derive tail = not flag ? (b == 0 ? \"1\" : (b == 1 ? \"2\" : (b == 2 ? \"3\" : (b == 3 ? \"4\" : (b == 4 ? \"5\" : (b == 5 ? \"6\" : (b == 6 ? \"7\" : \"8\"))))))) : \"9\"
+  action flip
+    flag = not flag
+    a = a + 1
+    b = b + 1
+  view
+    column
+      text \"ABC\"
+      text \"DEF\"
+      text \"GHI\"
+      text `${head}KL${tail}`
+      button press=flip
+        text \"Flip\"
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(incompatible_template_join).is_empty(),
+        "incompatible template interpolation join must not retain exact prefix \"JKL\" without suffix"
+    );
+
+    // 10ab. Equality guards resolve computed row values (`item.id`, `idx + 1`)
+    //       so per-row mutually exclusive displays never combine.
+    let computed_row_eq_guard = "\
+shape RowItem
+  id: string
+  label: string
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state selected = \"r1\"
+  state chosen = 1
+  derive items = [
+    RowItem(id=\"r1\", label=\"ABC\"),
+    RowItem(id=\"r2\", label=\"DEF\"),
+    RowItem(id=\"r3\", label=\"GHI\"),
+    RowItem(id=\"r4\", label=\"JKL\")
+  ]
+  action pick(id: string)
+    selected = id
+    chosen = chosen + 1
+  view
+    column
+      for item, idx in items key=item.id
+        column
+          if selected == item.id
+            text item.label
+          if chosen == idx + 1
+            text item.label
+      button press=pick(\"r2\")
+        text \"Pick\"
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(computed_row_eq_guard).is_empty(),
+        "computed row equality guards (`selected == item.id`, `chosen == idx + 1`) must keep rows mutually exclusive"
+    );
+
+    // 10ac. Boolean literal equality on a derived condition canonicalizes to
+    //       the underlying condition guard (`if active == true`).
+    let derived_bool_eq_true = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state enabled = true
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action toggle
+    enabled = not enabled
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(enabled=enabled, toggle=toggle, close=leave)
+component Home
+  props
+    enabled: boolean
+    toggle: action
+    close: action
+  derive active = not enabled
+  derive msg = active ? \"Safe\" : \"Ask App Not to Track\"
+  view
+    column
+      if active == true
+        text msg
+      button press=toggle
+        text \"Toggle\"
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(derived_bool_eq_true).is_empty(),
+        "`if active == true` must exclude the false arm of `derive active = not enabled`"
+    );
+
+    // 10ad. Top-level facts (`Read::Fact`) preserve branch identity across
+    //       repeated reads of an unmodeled condition.
+    let fact_unmodeled_cond_repeated = "\
+derive LABELS = here ? [\"ABC\", \"DEF\"] : [\"GHI\", \"JKL\"]
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(labels=LABELS, close=leave)
+component Home
+  props
+    labels: string[]
+    close: action
+  view
+    column
+      for a in labels key=a
+        text a
+      for b in labels key=b
+        text b
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(fact_unmodeled_cond_repeated).is_empty(),
+        "repeated reads of a top-level fact with an unmodeled condition must not combine opposite arms"
+    );
+
+    // 10ae. Truncated list alternatives (> MAX_EXPR_VARIANTS) still run a
+    //       dynamic fallback iteration so omitted loop-body hits are not lost.
+    let truncated_nine_list_variants = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state mode = 0
+  derive items = mode == 0 ? [\"A\"] : (mode == 1 ? [\"B\"] : (mode == 2 ? [\"C\"] : (mode == 3 ? [\"D\"] : (mode == 4 ? [\"E\"] : (mode == 5 ? [\"F\"] : (mode == 6 ? [\"G\"] : (mode == 7 ? [\"H\"] : [\"Final\"])))))))
+  action next
+    mode = mode + 1
+  view
+    column
+      for label in items key=label
+        if label == \"Final\"
+          text \"Ask App Not to Track\"
+      button press=next
+        text \"Next\"
+      button press=close
+        text \"Allow\"
+";
+    let w = compile(truncated_nine_list_variants);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_permission_alert"),
+        "omitted 9th list variant beyond MAX_EXPR_VARIANTS must still inspect loop body dynamically: {w:#?}"
+    );
+
+    // 10af. Partially resolved OTP code label alongside static `"From Messages"`
+    //       still retains its static OTP digit evidence.
+    let partial_otp_code_label = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state user = \"Alex\"
+  action rename
+    user = \"Sam\"
+  view
+    column
+      text \"From Messages\"
+      text `${user} 482 910`
+      button press=rename
+        text \"Rename\"
+      button press=close
+        text \"Close\"
+";
+    let w = compile(partial_otp_code_label);
+    assert!(
+        w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+        "static OTP digits inside approximate template `${{user}} 482 910` must still pair with \"From Messages\": {w:#?}"
+    );
+
+    // 10ag. Pure derive guards inside a resolved `match` binding keep branch
+    //       identity across repeated reads.
+    let pure_derive_match_binding_repeated = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state count = 0
+  derive labels = match some(count) { case some(n) => n < 2 ? [\"ABC\", \"DEF\"] : [\"GHI\", \"JKL\"], case none => [] }
+  action bump
+    count = count + 1
+  view
+    column
+      for a in labels key=a
+        text a
+      for b in labels key=b
+        text b
+      button press=bump
+        text \"Bump\"
+      button press=close
+        text \"Close\"
+";
+    assert!(
+        compile(pure_derive_match_binding_repeated).is_empty(),
+        "repeated reads of a pure derive matching `some(count)` must keep branch identity"
+    );
+}
+
+#[test]
 fn target_web_only_warns_only_on_native_only_targets() {
     let src = "\
 routes nav
