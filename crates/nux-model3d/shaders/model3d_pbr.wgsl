@@ -97,21 +97,35 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
+fn decode_normal_map(tex_sample: vec3<f32>, scale: f32) -> vec3<f32> {
+    if abs(scale) < 1e-6 {
+        return vec3<f32>(0.0, 0.0, 1.0);
+    }
+    let map_n_raw = vec3<f32>(
+        (tex_sample.xy * 2.0 - vec2<f32>(1.0)) * scale,
+        tex_sample.z * 2.0 - 1.0,
+    );
+    let map_len = length(map_n_raw);
+    return select(vec3<f32>(0.0, 0.0, 1.0), map_n_raw / map_len, map_len > 1e-6);
+}
+
+// Returns `vec4(shading_normal, applied)` where `applied` is `1.0` iff a valid
+// cotangent frame perturbed `n`, and `0.0` when falling back to geometric `n`.
 fn perturb_normal(
     n: vec3<f32>,
     dp1: vec3<f32>,
     dp2: vec3<f32>,
     duv1: vec2<f32>,
     duv2: vec2<f32>,
-    tex_sample: vec3<f32>,
+    map_n: vec3<f32>,
     scale: f32,
-) -> vec3<f32> {
+) -> vec4<f32> {
     if abs(scale) < 1e-6 {
-        return n;
+        return vec4<f32>(n, 0.0);
     }
     let det = duv1.x * duv2.y - duv2.x * duv1.y;
     if abs(det) <= 1e-20 {
-        return n;
+        return vec4<f32>(n, 0.0);
     }
     let s = select(-1.0, 1.0, det > 0.0);
     let t_raw = (dp1 * duv2.y - dp2 * duv1.y) * s;
@@ -121,35 +135,61 @@ fn perturb_normal(
     let t_len = length(t_ortho);
     let b_len = length(b_ortho);
     if t_len <= 1e-12 || b_len <= 1e-12 {
-        return n;
+        return vec4<f32>(n, 0.0);
     }
     let t = t_ortho / t_len;
     let b = b_ortho / b_len;
-    let map_n_raw = vec3<f32>(
-        (tex_sample.xy * 2.0 - vec2<f32>(1.0)) * scale,
-        tex_sample.z * 2.0 - 1.0,
-    );
-    let map_len = length(map_n_raw);
-    if map_len <= 1e-6 {
-        return n;
-    }
-    let map_n = map_n_raw / map_len;
     let perturbed = t * map_n.x + b * map_n.y + n * map_n.z;
     let plen = length(perturbed);
-    return select(n, perturbed / plen, plen > 1e-6);
+    if plen <= 1e-6 {
+        return vec4<f32>(n, 0.0);
+    }
+    return vec4<f32>(perturbed / plen, 1.0);
 }
 
 fn ggx_distribution(ndoth: f32, roughness: f32) -> f32 {
     let a = roughness * roughness;
     let a2 = a * a;
     let d = (ndoth * ndoth) * (a2 - 1.0) + 1.0;
-    return a2 / (3.14159265 * d * d + 0.0001);
+    return a2 / max(3.14159265 * d * d, 1e-12);
+}
+
+// Kaplanyan & Hill / Tokuyoshi & Kaplanyan (2019) "Improved Geometric Specular
+// Antialiasing" (Filament defaults: variance = 0.15, threshold = 0.18).
+// Combines first-order screen-space variance of the geometric normal and
+// tangent-space normal map (avoiding undefined higher-order derivatives of
+// cotangent-frame TBN) directly in GGX alpha^2 space so sub-pixel curvature
+// and normal-map spikes widen the specular lobe cleanly without altering flat
+// or already-rough surfaces.
+fn filter_roughness(
+    base_roughness: f32,
+    dndu: vec3<f32>,
+    dndv: vec3<f32>,
+    dmn_du: vec3<f32>,
+    dmn_dv: vec3<f32>,
+    normal_map_applied: bool,
+) -> f32 {
+    let geom_var = dot(dndu, dndu) + dot(dndv, dndv);
+    let map_var = select(0.0, dot(dmn_du, dmn_du) + dot(dmn_dv, dmn_dv), normal_map_applied);
+    let variance = max(0.15 * (geom_var + map_var), 0.0);
+    let kernel_roughness2 = clamp(2.0 * variance, 0.0, 0.18);
+    let r = clamp(base_roughness, 0.05, 1.0);
+    let alpha = r * r;
+    let filtered_alpha2 = clamp(alpha * alpha + kernel_roughness2, 6.25e-6, 1.0);
+    return sqrt(sqrt(filtered_alpha2));
 }
 
 fn schlick_fresnel(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     let t = clamp(1.0 - cos_theta, 0.0, 1.0);
     let t2 = t * t;
     return f0 + (vec3<f32>(1.0) - f0) * (t2 * t2 * t);
+}
+
+fn schlick_fresnel_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let t = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let t2 = t * t;
+    let f90 = max(vec3<f32>(1.0 - roughness), f0);
+    return f0 + (f90 - f0) * (t2 * t2 * t);
 }
 
 fn smith_g1(ndotx: f32, k: f32) -> f32 {
@@ -252,6 +292,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
     let duv1 = dpdx(normal_uv);
     let duv2 = dpdy(normal_uv);
 
+    // Compute first-order derivatives of the geometric normal and decoded
+    // tangent-space normal map independently in uniform control flow (never
+    // differentiating the derivative-derived TBN output of `perturb_normal`).
+    let wn_len = length(in.world_normal);
+    let n_geom = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / wn_len, wn_len > 1e-6);
+    let n_geom_sided = select(-n_geom, n_geom, is_front);
+    let dndu = dpdx(n_geom_sided);
+    let dndv = dpdy(n_geom_sided);
+    let map_n = decode_normal_map(normal_sample.rgb, u.pbr_extra.y);
+    let dmn_du = dpdx(map_n);
+    let dmn_dv = dpdy(map_n);
+
     let base = vec4<f32>(srgb_to_linear(base_sample.rgb), base_sample.a) * u.base_color * in.color;
 
     let cutoff = u.surface.y;
@@ -260,15 +312,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         discard;
     }
 
-    var n = normalize(in.world_normal);
-    n = perturb_normal(n, dp1, dp2, duv1, duv2, normal_sample.rgb, u.pbr_extra.y);
-    if !is_front {
-        n = -n;
-    }
+    let perturbed = perturb_normal(n_geom, dp1, dp2, duv1, duv2, map_n, u.pbr_extra.y);
+    let n = select(-perturbed.xyz, perturbed.xyz, is_front);
+    let normal_map_applied = perturbed.w > 0.5;
 
-    let v = normalize(u.camera_pos.xyz - in.world_pos);
+    let to_eye = u.camera_pos.xyz - in.world_pos;
+    let v_len = length(to_eye);
+    let v = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / v_len, v_len > 1e-6);
     let metallic = clamp(u.emissive_mr.w * mr_sample.b, 0.0, 1.0);
-    let roughness = clamp(u.surface.x * mr_sample.g, 0.06, 1.0);
+    let roughness = filter_roughness(
+        u.surface.x * mr_sample.g,
+        dndu,
+        dndv,
+        dmn_du,
+        dmn_dv,
+        normal_map_applied,
+    );
     let albedo = base.rgb;
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
@@ -282,10 +341,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
     color += eval_light(n, v, l_fill, u.fill_color.rgb * u.fill_color.w, albedo, metallic, roughness, f0);
     color += eval_light(n, v, l_rim, u.rim_color.rgb * u.rim_color.w, albedo, metallic, roughness, f0);
 
-    // Hemisphere studio ambient + Fresnel grazing reflection modulated by AO.
+    // Hemisphere studio ambient + roughness-attenuated Fresnel grazing reflection modulated by AO.
     let up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
     let hemi = mix(u.fill_color.rgb * 0.16, u.rim_color.rgb * 0.34, up);
-    let fresnel = schlick_fresnel(max(dot(n, v), 0.0), f0);
+    let fresnel = schlick_fresnel_roughness(max(dot(n, v), 0.0), f0, roughness);
     let env_spec = fresnel * hemi * (1.0 - roughness * 0.65);
     let env_diff = (1.0 - metallic) * albedo * hemi * 0.55;
     let ao = mix(1.0, occ_sample.r, clamp(u.pbr_extra.z, 0.0, 1.0));
