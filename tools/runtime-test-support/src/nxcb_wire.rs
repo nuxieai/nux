@@ -12,6 +12,7 @@ const REFERENCE_NONE: u32 = 0;
 const REFERENCE_LOADED: u32 = 1;
 const REFERENCE_ID: u32 = 2;
 const VALUE_NUMBER: u8 = 1;
+const VALUE_UNSIGNED: u8 = 2;
 const VALUE_COLOR: u8 = 4;
 const VALUE_ID: u8 = 7;
 const VALUE_ASSET: u8 = 8;
@@ -60,6 +61,16 @@ impl WireCommandBuffer {
         self.out.extend_from_slice(&property.to_le_bytes());
         self.out.extend_from_slice(&[VALUE_NUMBER, 0]);
         self.out.extend_from_slice(&value.to_bits().to_le_bytes());
+        self.finish_record(start);
+        self
+    }
+
+    pub fn set_unsigned(&mut self, object: WireObjectRef, property: u16, value: u32) -> &mut Self {
+        let start = self.begin_record(TAG_SET);
+        self.put_ref(Some(object));
+        self.out.extend_from_slice(&property.to_le_bytes());
+        self.out.extend_from_slice(&[VALUE_UNSIGNED, 0]);
+        self.out.extend_from_slice(&value.to_le_bytes());
         self.finish_record(start);
         self
     }

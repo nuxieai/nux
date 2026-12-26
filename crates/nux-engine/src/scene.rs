@@ -6854,6 +6854,7 @@ impl Scene {
         marker_nodes: &[NodeIdx],
         factory: &mut dyn Factory,
     ) -> Vec<InterleavedDrawOp> {
+        self.shaders.prewarm_registered_assets(factory);
         let _ = self
             .shapes
             .rebuild_dirty(&self.tree, &self.transforms, &self.rigs, factory);
@@ -9850,9 +9851,7 @@ impl Scene {
                         .read_css_number(owner_box, css_keys::DISPLAY)
                         .is_some_and(|v| v as u32 == 3);
                     if owner_node.is_some() {
-                        if let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize()) {
-                            flags.set(NodeFlags::COLLAPSED, is_none);
-                        }
+                        self.tree.set_collapsed(owner_node, is_none);
                         self.dirty_node_and_parent_ctx(owner_node);
                         self.flights
                             .invalidate_departed_row_snapshot_for_node(owner_node, &self.tree);
@@ -37739,5 +37738,375 @@ mod tests {
                 "exited node {id} should be retired"
             );
         }
+    }
+
+    #[test]
+    fn uncollapsing_display_none_and_waking_sleep_recompute_descendant_transforms_and_opacity() {
+        use nux_render_api::{RenderImage, RenderImageSizeState};
+        use std::rc::Rc;
+
+        struct StubImg(u32, u32, RenderImageSizeState);
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.2
+            }
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(StubImg(self.0, self.1, RenderImageSizeState::default()))
+            }
+            fn image_identity(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+        }
+
+        // CheckedPicture::Choices pattern: rotated & translated ancestor containing a
+        // DISPLAY_NONE child at local (0, 0) with an Image grandchild.
+        let mut scene = Scene::with_size(400.0, 800.0);
+        scene.set_root_css_property(css_keys::DISPLAY, BorrowedValue::Unsigned(1));
+        scene.register_image(
+            42,
+            Rc::new(StubImg(600, 800, RenderImageSizeState::default())),
+        );
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_NODE_X, 50.0)
+            .set_number(ObjectRef::Id(1), PROP_NODE_Y, 100.0)
+            .set_number(ObjectRef::Id(1), PROP_ROTATION, 0.25)
+            .set_number(ObjectRef::Id(1), PROP_OPACITY, 0.8)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+            // picture_box (id 10)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 400.0)
+            // choice_box_1 (id 20): initially DISPLAY_NONE at local (0, 0)
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 3) // None
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 7) // Percent
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 2, 100.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 7) // Percent
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 2, 100.0)
+            // Image_1 grandchild (id 22) + LayoutParticipant (1066)
+            .create(22, crate::media::TYPE_IMAGE, Some(ObjectRef::Id(20)), None)
+            .create(23, 1066, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(22), crate::media::PROP_IMAGE_ASSET_ID, 42);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+
+        // Frame 0: choice_box_1 is collapsed; its SUBTREE_DIRTY and LAYOUT_SUBTREE stay stranded.
+        scene.advance(0.0);
+        let card_idx = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let pic_idx = scene.resolve_ref(ObjectRef::Id(10)).unwrap();
+        let choice_idx = scene.resolve_ref(ObjectRef::Id(20)).unwrap();
+        let img_idx = scene.resolve_ref(ObjectRef::Id(22)).unwrap();
+        assert!(scene.tree.flags(choice_idx).contains(NodeFlags::COLLAPSED));
+        assert!(
+            scene.tree.dirty(choice_idx).contains(DirtyBits::SUBTREE_DIRTY),
+            "Frame 0 must leave SUBTREE_DIRTY stranded on collapsed choice box"
+        );
+        assert_eq!(scene.transforms.world(choice_idx), Mat2D::default());
+        assert_eq!(scene.transforms.world(img_idx), Mat2D::default());
+
+        // Mutate ancestor opacity while choice_box_1 is still collapsed.
+        let mut b_op = NxcbBuilder::new();
+        b_op.set_number(ObjectRef::Id(1), PROP_OPACITY, 0.5);
+        scene.apply_command_buffer(&b_op.finish()).expect("opacity");
+        scene.advance(0.0);
+
+        // Frame 1: Un-collapse ONLY choice_box_1 (no sibling layout change).
+        let mut b_show = NxcbBuilder::new();
+        b_show.set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1); // Flex
+        scene.apply_command_buffer(&b_show.finish()).expect("show");
+        scene.advance(0.0);
+
+        assert!(!scene.tree.flags(choice_idx).contains(NodeFlags::COLLAPSED));
+        let expected_world = scene.transforms.world(pic_idx);
+        let (sin_r, cos_r) = 0.25f32.sin_cos();
+        assert!((expected_world[0] - cos_r).abs() < 1e-4);
+        assert!((expected_world[1] - sin_r).abs() < 1e-4);
+        assert!((expected_world[4] - 50.0).abs() < 1e-3);
+        assert!((expected_world[5] - 100.0).abs() < 1e-3);
+
+        let choice_world = scene.transforms.world(choice_idx);
+        let img_world = scene.transforms.world(img_idx);
+        for i in 0..6 {
+            assert!(
+                (choice_world[i] - expected_world[i]).abs() < 1e-4,
+                "un-collapsed choice_box world[{i}] mismatch: got {:?}, expected {:?}",
+                choice_world.values(),
+                expected_world.values()
+            );
+            assert!(
+                (img_world[i] - expected_world[i]).abs() < 1e-4,
+                "un-collapsed Image grandchild world[{i}] mismatch: got {:?}, expected {:?}",
+                img_world.values(),
+                expected_world.values()
+            );
+        }
+        assert!((scene.transforms.render_opacity(choice_idx) - 0.5).abs() < 1e-4);
+        assert!((scene.transforms.render_opacity(img_idx) - 0.5).abs() < 1e-4);
+        let choice_box_id = BoxId(scene.tree.payload(choice_idx));
+        let solved = scene.layout.solved_rect(choice_box_id);
+        assert!((solved.width - 300.0).abs() < 1e-3 && (solved.height - 400.0).abs() < 1e-3);
+        let leaf_rect = scene.layout.leaf_solved_rect(img_idx);
+        assert!((leaf_rect.width - 300.0).abs() < 1e-3 && (leaf_rect.height - 400.0).abs() < 1e-3);
+
+        // Regression check for set_sleep wake with stranded SUBTREE_DIRTY on sleeping node:
+        assert!(scene.set_sleep(ObjectRef::Id(20), true));
+        // Dirty grandchild while choice_box_1 is asleep so SUBTREE_DIRTY is stranded on choice_box_1.
+        scene.tree.mark_dirty(img_idx, DirtyBits::LOCAL_TRANSFORM);
+        let mut b_rot = NxcbBuilder::new();
+        b_rot
+            .set_number(ObjectRef::Id(1), PROP_NODE_X, 90.0)
+            .set_number(ObjectRef::Id(1), PROP_ROTATION, 0.5);
+        scene.apply_command_buffer(&b_rot.finish()).expect("rotate");
+        scene.advance(0.0);
+        assert!(
+            scene.tree.dirty(choice_idx).contains(DirtyBits::SUBTREE_DIRTY),
+            "sleeping choice_box must keep stranded SUBTREE_DIRTY"
+        );
+        assert!(!scene.tree.dirty(card_idx).contains(DirtyBits::SUBTREE_DIRTY));
+
+        assert!(scene.set_sleep(ObjectRef::Id(20), false));
+        scene.advance(0.0);
+        let updated_world = scene.transforms.world(pic_idx);
+        for i in 0..6 {
+            assert!(
+                (scene.transforms.world(choice_idx)[i] - updated_world[i]).abs() < 1e-4,
+                "woken choice_box world[{i}] must match rotated ancestor"
+            );
+            assert!(
+                (scene.transforms.world(img_idx)[i] - updated_world[i]).abs() < 1e-4,
+                "woken Image grandchild world[{i}] must match rotated ancestor"
+            );
+        }
+    }
+
+    #[test]
+    fn opacity_isolation_isolates_overlapping_shader_when_interleaved_ore_supported() {
+        use crate::shader::{PROP_SHADER_DRAWABLE_ASSET_ID, TYPE_SHADER_DRAWABLE};
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use nux_render_api::{
+            DeferredCanvasHost, DeferredCanvasHostHandle, RecordingFactory, RenderCanvas,
+            RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode, RenderCanvasHandle,
+            RenderImage, RenderImageSizeState,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct StubImg(u32, u32, RenderImageSizeState);
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.2
+            }
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(StubImg(self.0, self.1, RenderImageSizeState::default()))
+            }
+            fn image_identity(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+        }
+        struct StubCanvas(u32, u32, Rc<dyn RenderImage>);
+        impl RenderCanvas for StubCanvas {
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.2)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: nux_render_api::ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+        struct InterleavedToggleHost {
+            interleaved: bool,
+            inner: RecordingFactory,
+        }
+        impl DeferredCanvasHost for InterleavedToggleHost {
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                let img: Rc<dyn RenderImage> =
+                    Rc::new(StubImg(w, h, RenderImageSizeState::default()));
+                Some(Rc::new(RefCell::new(Box::new(StubCanvas(w, h, img)))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: nux_render_api::ColorInt,
+            ) -> Option<Box<dyn nux_render_api::Renderer>> {
+                Some(Box::new(self.inner.make_renderer()))
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+            fn supports_interleaved_ore(&self) -> bool {
+                self.interleaved
+            }
+        }
+        struct HostFactory {
+            inner: RecordingFactory,
+            host: DeferredCanvasHostHandle,
+        }
+        impl nux_render_api::Factory for HostFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: nux_render_api::RenderBufferType,
+                f: nux_render_api::RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn nux_render_api::RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[nux_render_api::ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                colors: &[nux_render_api::ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                raw: nux_render_api::RawPath,
+                rule: nux_render_api::FillRule,
+            ) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_render_path(raw, rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+            fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+                Some(Rc::clone(&self.host))
+            }
+        }
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let rstb = build_minimal_rstb_with_nxif(0, false, false, false);
+        scene
+            .register_shader_asset(1, "shaders/band.wgsl", rstb)
+            .expect("register shader");
+
+        // Translucent 0.5 container with dark fill + overlapping partial ShaderDrawable.
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_OPACITY, 0.5)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF18_1818)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(12, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        // 1. Non-interleaved host must still skip isolation to avoid sampling stale ORE output.
+        let mut non_interleaved = HostFactory {
+            inner: RecordingFactory::new(),
+            host: Rc::new(RefCell::new(InterleavedToggleHost {
+                interleaved: false,
+                inner: RecordingFactory::new(),
+            })),
+        };
+        let mut r1 = non_interleaved.inner.make_renderer();
+        let s1 = scene.draw(&mut r1, &mut non_interleaved);
+        assert_eq!(s1.draw.isolations_applied, 0);
+
+        // 2. Interleaved-ORE host (Metal) MUST isolate group opacity across fill + ShaderDrawable.
+        let mut interleaved = HostFactory {
+            inner: RecordingFactory::new(),
+            host: Rc::new(RefCell::new(InterleavedToggleHost {
+                interleaved: true,
+                inner: RecordingFactory::new(),
+            })),
+        };
+        let mut r2 = interleaved.inner.make_renderer();
+        let s2 = scene.draw(&mut r2, &mut interleaved);
+        assert_eq!(
+            s2.draw.isolations_applied, 1,
+            "interleaved ORE host must isolate translucent fill + overlapping ShaderDrawable"
+        );
+
+        // 3. At steady opacity=1.0, isolation must NOT run (zero steady-state overhead).
+        let mut b_opaque = NxcbBuilder::new();
+        b_opaque.set_number(ObjectRef::Id(1), PROP_OPACITY, 1.0);
+        scene
+            .apply_command_buffer(&b_opaque.finish())
+            .expect("opaque");
+        scene.advance(0.0);
+        let s3 = scene.draw(&mut r2, &mut interleaved);
+        assert_eq!(s3.draw.isolations_applied, 0);
     }
 }

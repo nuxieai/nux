@@ -287,7 +287,7 @@ pub struct ShaderTable {
     owner_to_paint: CompactFastU64U32Map<NodeIdx, ShaderId>,
     node_to_shader: CompactFastU64U32Map<NodeIdx, ShaderId>,
     gpu_cache: ShaderHookGpuCache,
-    prewarmed_assets: CompactFastU64HashSet<u32>,
+    prewarmed_assets: CompactFastU64HashSet<u64>,
     last_prewarm_ore: Option<WeakOreContextHandle>,
     pixel_ratio: f32,
     pub(crate) flush_ore_before_draw: bool,
@@ -321,8 +321,13 @@ impl ShaderTable {
         }
     }
 
-    /// Pre-compiles ORE pipelines for live referenced non-`Material3d` shader
-    /// assets not yet warmed on the active GPU context, eliminating mid-animation
+    #[inline]
+    fn prewarm_key(asset_id: u32, depth: bool) -> u64 {
+        (u64::from(asset_id) << 1) | u64::from(depth)
+    }
+
+    /// Pre-compiles ORE pipelines for registered non-`Material3d` shader assets
+    /// not yet warmed on the active GPU context, eliminating mid-animation
     /// pipeline compilation hitches when deferred screens mount new shaders.
     pub fn prewarm_registered_assets(&mut self, factory: &mut dyn Factory) {
         if self.assets.is_empty() {
@@ -341,6 +346,7 @@ impl ShaderTable {
             self.last_prewarm_ore = Some(Rc::downgrade(&ore));
         }
         let mut unwarmed: Vec<(u32, bool)> = Vec::new();
+        // 1. Collect exact depth variants needed by live mounted shaders and passes.
         for s in &self.shaders {
             if !s.alive {
                 continue;
@@ -348,20 +354,19 @@ impl ShaderTable {
             let Some(aid) = s.asset_id else {
                 continue;
             };
-            if self.prewarmed_assets.contains(&aid) {
+            let Some(asset) = self.assets.get(&aid) else {
+                continue;
+            };
+            if asset.interface.hook_kind == ShaderHookKind::Material3d {
                 continue;
             }
-            if self
-                .assets
-                .get(&aid)
-                .is_none_or(|a| a.interface.hook_kind == ShaderHookKind::Material3d)
-            {
+            let depth = s.depth && asset.interface.hook_kind != ShaderHookKind::Paint;
+            let key = Self::prewarm_key(aid, depth);
+            if self.prewarmed_assets.contains(&key) {
                 continue;
             }
-            if let Some((_, d)) = unwarmed.iter_mut().find(|(id, _)| *id == aid) {
-                *d |= s.depth;
-            } else {
-                unwarmed.push((aid, s.depth));
+            if !unwarmed.contains(&(aid, depth)) {
+                unwarmed.push((aid, depth));
             }
         }
         for p in &self.passes {
@@ -371,9 +376,6 @@ impl ShaderTable {
             let Some(aid) = p.asset_id else {
                 continue;
             };
-            if self.prewarmed_assets.contains(&aid) {
-                continue;
-            }
             if self
                 .assets
                 .get(&aid)
@@ -381,10 +383,29 @@ impl ShaderTable {
             {
                 continue;
             }
-            if !unwarmed.iter().any(|(id, _)| *id == aid) {
+            let key = Self::prewarm_key(aid, false);
+            if self.prewarmed_assets.contains(&key) {
+                continue;
+            }
+            if !unwarmed.contains(&(aid, false)) {
                 unwarmed.push((aid, false));
             }
         }
+        // 2. Also prewarm all remaining registered non-`Material3d` assets (such
+        // as deferred in-scene route shaders not yet mounted on Frame 0) with
+        // `depth = false`, skipping any asset already warmed or queued above.
+        for (aid, asset) in self.assets.iter() {
+            if asset.interface.hook_kind == ShaderHookKind::Material3d {
+                continue;
+            }
+            let already_warmed = self.prewarmed_assets.contains(&Self::prewarm_key(aid, false))
+                || self.prewarmed_assets.contains(&Self::prewarm_key(aid, true))
+                || unwarmed.iter().any(|&(id, _)| id == aid);
+            if !already_warmed {
+                unwarmed.push((aid, false));
+            }
+        }
+        unwarmed.sort_unstable();
         for (asset_id, depth) in unwarmed {
             if let Some(asset) = self.assets.get(&asset_id) {
                 self.gpu_cache.prewarm_asset(
@@ -396,7 +417,8 @@ impl ShaderTable {
                     depth,
                 );
             }
-            self.prewarmed_assets.insert(asset_id);
+            self.prewarmed_assets
+                .insert(Self::prewarm_key(asset_id, depth));
         }
     }
 
@@ -506,7 +528,10 @@ impl ShaderTable {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "shader asset has no NXIF hook interface section".to_owned())?;
         self.gpu_cache.invalidate_asset(asset_id);
-        self.prewarmed_assets.remove(&asset_id);
+        self.prewarmed_assets
+            .remove(&Self::prewarm_key(asset_id, false));
+        self.prewarmed_assets
+            .remove(&Self::prewarm_key(asset_id, true));
         if !name.is_empty() {
             self.asset_names.insert(name.clone(), asset_id);
         }
@@ -2868,7 +2893,7 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_skips_material3d_and_unreferenced_assets_and_resets_on_ore_switch() {
+    fn prewarm_warms_deferred_non_material3d_assets_skips_material3d_and_resets_on_ore_switch() {
         use nux_ore_metal::context::{Context, ContextApi, FrameDescriptor};
         use nux_ore_metal::gpu_resource::AnyResourceHandle;
         use nux_ore_metal::render_pass::RenderPassApi;
@@ -2880,25 +2905,28 @@ mod tests {
             ColorInt, FillRule, NullFactory, RenderBuffer, RenderBufferFlags, RenderBufferType,
             RenderPath, RenderShader,
         };
-        use std::cell::RefCell;
+        use std::cell::{Cell, RefCell};
         use std::ffi::c_void;
 
-        struct StubOre(Context);
+        struct StubOre {
+            base: Context,
+            shader_module_calls: Rc<Cell<usize>>,
+        }
         impl ContextApi for StubOre {
             fn contextBase(&self) -> &Context {
-                &self.0
+                &self.base
             }
             fn features(&self) -> Features {
-                self.0.features()
+                self.base.features()
             }
             fn lastError(&self) -> String {
-                self.0.lastError()
+                self.base.lastError()
             }
             fn clearLastError(&self) {
-                self.0.clearLastError();
+                self.base.clearLastError();
             }
             fn setLastError(&self, message: &str) {
-                self.0.setLastError(message);
+                self.base.setLastError(message);
             }
             fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
                 None
@@ -2913,6 +2941,8 @@ mod tests {
                 None
             }
             fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                self.shader_module_calls
+                    .set(self.shader_module_calls.get().saturating_add(1));
                 None
             }
             fn makeBindGroupLayout(
@@ -3030,9 +3060,23 @@ mod tests {
                 material_flags: Material3dFlags::default(),
             };
             let nxif = encode_shader_interface(&iface).unwrap_or_default();
+            let mut wgsl_container = Vec::new();
+            wgsl_container.push(2u8); // entry_count = 2 (vs_main + fs_main)
+            for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
+                wgsl_container.push(stage);
+                wgsl_container.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_container.extend_from_slice(name);
+                wgsl_container.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_container.extend_from_slice(name);
+            }
+            let src = b"@vertex fn vs_main() {} @fragment fn fs_main() {}";
+            wgsl_container.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            wgsl_container.extend_from_slice(src);
+            // Valid empty WGSL binding map (version=3, allocator=2, entry_size=18, counts=0).
+            let binding_map: [u8; 12] = [3, 2, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             let variants: &[(u8, &[u8])] = &[
-                (WGSL_SOURCE_TARGET, b"wgsl"),
-                (WGSL_BINDING_MAP_TARGET, b"{}"),
+                (WGSL_SOURCE_TARGET, wgsl_container.as_slice()),
+                (WGSL_BINDING_MAP_TARGET, binding_map.as_slice()),
             ];
             let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, nxif.as_slice())];
             let mut out = vec![0u8];
@@ -3061,61 +3105,129 @@ mod tests {
         let mut table = ShaderTable::new();
         assert!(
             table
-                .register_shader_asset(1, "live_surface.wgsl", build_envelope(ShaderHookKind::Surface))
+                .register_shader_asset(1, "live_depth.wgsl", build_envelope(ShaderHookKind::Surface))
                 .is_ok()
         );
         assert!(
             table
-                .register_shader_asset(2, "unused_surface.wgsl", build_envelope(ShaderHookKind::Surface))
+                .register_shader_asset(
+                    2,
+                    "deferred_surface.wgsl",
+                    build_envelope(ShaderHookKind::Surface),
+                )
                 .is_ok()
         );
         assert!(
             table
-                .register_shader_asset(3, "mat3d.wgsl", build_envelope(ShaderHookKind::Material3d))
+                .register_shader_asset(3, "deferred_paint.wgsl", build_envelope(ShaderHookKind::Paint))
+                .is_ok()
+        );
+        assert!(
+            table
+                .register_shader_asset(
+                    4,
+                    "deferred_effect.wgsl",
+                    build_envelope(ShaderHookKind::LayerEffect),
+                )
+                .is_ok()
+        );
+        assert!(
+            table
+                .register_shader_asset(5, "mat3d.wgsl", build_envelope(ShaderHookKind::Material3d))
                 .is_ok()
         );
 
-        // Reference asset 1 (Surface) and asset 3 (Material3d) from live shaders; leave asset 2 unreferenced.
+        // Mount only asset 1 (Surface with depth=true) and asset 5 (Material3d) on Frame 0;
+        // leave assets 2 (Surface), 3 (Paint), and 4 (LayerEffect) unmounted (deferred routes).
         let s1 = table.alloc_shader(NodeIdx(1), NodeIdx::NONE, ShaderNodeRole::Surface);
         table.set_shader_property(s1, PROP_SHADER_DRAWABLE_ASSET_ID, BorrowedValue::Unsigned(1));
-        let s3 = table.alloc_shader(NodeIdx(3), NodeIdx::NONE, ShaderNodeRole::Surface);
-        table.set_shader_property(s3, PROP_SHADER_DRAWABLE_ASSET_ID, BorrowedValue::Unsigned(3));
+        table.set_shader_property(s1, PROP_SHADER_DRAWABLE_DEPTH, BorrowedValue::Bool(true));
+        let s5 = table.alloc_shader(NodeIdx(5), NodeIdx::NONE, ShaderNodeRole::Surface);
+        table.set_shader_property(s5, PROP_SHADER_DRAWABLE_ASSET_ID, BorrowedValue::Unsigned(5));
 
-        let ore1: OreContextHandle = Rc::new(RefCell::new(StubOre(
-            nux_ore_metal::new_context_backend_base(Features::default(), None),
-        )));
+        let ore1_calls = Rc::new(Cell::new(0usize));
+        let ore1: OreContextHandle = Rc::new(RefCell::new(StubOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            shader_module_calls: Rc::clone(&ore1_calls),
+        }));
         let mut fac1 = OreFactory {
             inner: NullFactory,
             ore: Rc::clone(&ore1),
         };
         table.prewarm_registered_assets(&mut fac1);
         assert!(
-            table.prewarmed_assets.contains(&1),
-            "live referenced Surface asset must be prewarmed"
+            table.prewarmed_assets.contains(&ShaderTable::prewarm_key(1, true)),
+            "live depth=true Surface asset must be prewarmed with depth=true"
         );
         assert!(
-            !table.prewarmed_assets.contains(&2),
-            "unreferenced asset must NOT be prewarmed"
+            !table.prewarmed_assets.contains(&ShaderTable::prewarm_key(1, false)),
+            "live depth=true asset must not redundantly prewarm depth=false"
         );
         assert!(
-            !table.prewarmed_assets.contains(&3),
-            "Material3d asset must NOT be prewarmed as 2D hook"
+            table.prewarmed_assets.contains(&ShaderTable::prewarm_key(2, false)),
+            "deferred Surface asset must be prewarmed on Frame 0 with depth=false"
+        );
+        assert!(
+            table.prewarmed_assets.contains(&ShaderTable::prewarm_key(3, false)),
+            "deferred Paint asset must be prewarmed on Frame 0"
+        );
+        assert!(
+            table.prewarmed_assets.contains(&ShaderTable::prewarm_key(4, false)),
+            "deferred LayerEffect asset must be prewarmed on Frame 0"
+        );
+        assert!(
+            !table.prewarmed_assets.contains(&ShaderTable::prewarm_key(5, false))
+                && !table.prewarmed_assets.contains(&ShaderTable::prewarm_key(5, true)),
+            "Material3d asset must NOT be prewarmed as a 2D hook"
+        );
+        let calls_after_frame0 = ore1_calls.get();
+        assert_eq!(
+            calls_after_frame0, 4,
+            "exactly the 4 non-Material3d assets must compile on Frame 0"
         );
 
-        // Switching OreContext clears prewarmed set & gpu_cache and tracks the new context.
-        let ore2: OreContextHandle = Rc::new(RefCell::new(StubOre(
-            nux_ore_metal::new_context_backend_base(Features::default(), None),
-        )));
+        // Second Frame-0/steady call on same OreContext must be a zero-compile no-op.
+        table.prewarm_registered_assets(&mut fac1);
+        assert_eq!(ore1_calls.get(), calls_after_frame0);
+
+        // Mounting deferred asset 2 later with depth=true prewarms its depth=true variant cleanly.
+        let s2 = table.alloc_shader(NodeIdx(2), NodeIdx::NONE, ShaderNodeRole::Surface);
+        table.set_shader_property(s2, PROP_SHADER_DRAWABLE_ASSET_ID, BorrowedValue::Unsigned(2));
+        table.set_shader_property(s2, PROP_SHADER_DRAWABLE_DEPTH, BorrowedValue::Bool(true));
+        table.prewarm_registered_assets(&mut fac1);
+        assert!(table.prewarmed_assets.contains(&ShaderTable::prewarm_key(2, true)));
+        assert_eq!(ore1_calls.get(), calls_after_frame0 + 1);
+
+        // Switching OreContext clears prewarmed set & gpu_cache, tracks the new context,
+        // and re-warms registered non-Material3d assets on the new OreContext.
+        let ore2_calls = Rc::new(Cell::new(0usize));
+        let ore2: OreContextHandle = Rc::new(RefCell::new(StubOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            shader_module_calls: Rc::clone(&ore2_calls),
+        }));
         let mut fac2 = OreFactory {
             inner: NullFactory,
             ore: Rc::clone(&ore2),
         };
         table.retire_shader(s1);
+        table.retire_shader(s2);
         table.prewarm_registered_assets(&mut fac2);
         assert!(
-            !table.prewarmed_assets.contains(&1),
-            "OreContext switch must reset prewarmed_assets"
+            !table.prewarmed_assets.contains(&ShaderTable::prewarm_key(1, true)),
+            "OreContext switch must drop prior live-only depth=true entries"
         );
+        assert!(
+            table.prewarmed_assets.contains(&ShaderTable::prewarm_key(1, false))
+                && table.prewarmed_assets.contains(&ShaderTable::prewarm_key(2, false))
+                && table.prewarmed_assets.contains(&ShaderTable::prewarm_key(3, false))
+                && table.prewarmed_assets.contains(&ShaderTable::prewarm_key(4, false)),
+            "OreContext switch must re-warm registered non-Material3d assets on the new context"
+        );
+        assert!(
+            !table.prewarmed_assets.contains(&ShaderTable::prewarm_key(5, false)),
+            "Material3d asset must stay excluded after OreContext switch"
+        );
+        assert_eq!(ore2_calls.get(), 4);
         assert!(
             table
                 .last_prewarm_ore
